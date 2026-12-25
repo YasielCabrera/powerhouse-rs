@@ -46,6 +46,14 @@ pub(crate) fn reference_key(group: &str, source: &str) -> String {
     format!("{}:{group}:{source}", group.len())
 }
 impl Head {
+    /// The time of the newest operation, as far as the head knows it.
+    pub(crate) fn newest(&self) -> Option<i64> {
+        let checkpoint = self.checkpoint.as_ref();
+        checkpoint
+            .map(|checkpoint| checkpoint.through())
+            .or(self.newest)
+            .max(self.last_auth)
+    }
     pub(crate) fn index_references(&self, batch: &mut Commit, remove: bool) {
         let h = &self.document.header;
         let (namespace, name) = if h.branch != "main" || h.document_type == GROUP_DOCUMENT_TYPE {
@@ -74,10 +82,38 @@ pub struct Dispatch {
 
 const REPLAYED: &str = "replayed";
 /// The account that the signer was verified for at admission. The log keeps it
-/// beside the operation because nothing can derive it again later.
+/// beside the operation because nothing can derive it again later. A replayed
+/// copy has it too, or null, so that a replay can start behind the first event.
 const ACCOUNT: &str = "account";
 pub(crate) fn account(event: &Stored) -> Option<&str> {
     event.payload[ACCOUNT].as_str()
+}
+/// Whether an earlier version wrote this copy. Only the first event of the
+/// operation then tells if it has an account.
+pub(crate) fn lacks_account(event: &Stored) -> bool {
+    is_replay(event) && event.payload.get(ACCOUNT).is_none()
+}
+
+/// What new actions add to a document.
+pub(crate) struct Evaluated {
+    pub delta: ph_history::Delta,
+    pub projection: Projection,
+    pub head: Head,
+    /// The accounts of the operations that the actions move.
+    pub moved: SubjectBindings,
+    /// The result only extends the head, and `links` and `membership` of the
+    /// projection have just their entries.
+    pub appended: bool,
+}
+pub(crate) fn moved_accounts(
+    delta: &ph_history::Delta,
+    accounts: &SubjectBindings,
+) -> SubjectBindings {
+    let moved = delta.rows.iter().map(|row| &row.id);
+    let moved = moved.filter(|id| !delta.incoming.contains(*id));
+    moved
+        .filter_map(|id| Some((id.clone(), accounts.get(id)?.clone())))
+        .collect()
 }
 
 /// A physical log and the evidence that its replay needs.
@@ -390,31 +426,34 @@ impl Reactor {
         Ok(())
     }
 
-    /// The new rows and their result. True if they only extend the head, and
-    /// `links` and `membership` of the projection then have just their entries.
+    async fn are_new(&self, key: &DocumentKey, actions: &[ph_wire::Action]) -> Result<bool> {
+        let ids: Vec<_> = actions.iter().map(|a| a.operation_id(key)).collect();
+        let distinct = ids.iter().collect::<BTreeSet<_>>().len() == ids.len();
+        let (id, branch) = (&key.document_id, &key.branch);
+        Ok(distinct && !self.store().has_operations(id, branch, &ids).await?)
+    }
+    /// The new rows and their result.
     async fn evaluate_input(
         &self,
         input: &Input,
         previous: Option<&Head>,
         actions: &[ph_wire::Action],
         batch: &mut Commit,
-    ) -> Result<(ph_history::Delta, Projection, Head, bool)> {
+    ) -> Result<Evaluated> {
         let key = &input.key;
         if let Some(head) = previous
             && let Some(checkpoint) = head.checkpoint.as_ref()
             && head.document.key() == *key
-            && checkpoint.can_append(self.config().replay, actions)
+            && self.are_new(key, actions).await?
         {
-            let ids: Vec<_> = actions.iter().map(|a| a.operation_id(key)).collect();
-            let distinct = ids.iter().collect::<BTreeSet<_>>().len() == ids.len();
-            if distinct
-                && !self
-                    .store()
-                    .has_operations(&key.document_id, &key.branch, &ids)
-                    .await?
-                && let Some(groups) = self
-                    .memberships_after(checkpoint, &head.document.state, actions, batch)
-                    .await?
+            if !checkpoint.can_append(self.config().replay, actions) {
+                let late = Box::pin(self.insert_late(input, head, actions, batch));
+                if let Some(evaluated) = late.await? {
+                    return Ok(evaluated);
+                }
+            } else if let Some(groups) = self
+                .memberships_after(checkpoint, &head.document.state, actions, batch)
+                .await?
             {
                 let registry = self.registry();
                 let options = self.config().replay;
@@ -452,7 +491,13 @@ impl Reactor {
                     })
                     .await?
                 {
-                    return Ok((delta, projection, head, true));
+                    return Ok(Evaluated {
+                        delta,
+                        projection,
+                        head,
+                        moved: SubjectBindings::new(),
+                        appended: true,
+                    });
                 }
             }
         }
@@ -532,12 +577,19 @@ impl Reactor {
         for row in &delta.rows {
             log.history.push(row.clone())?;
         }
+        let moved = moved_accounts(&delta, &log.accounts);
         let (projection, head) = self.derive(key, log, batch).await?;
         if let Some(previous) = previous {
             self.note_reducer(key, previous, &saved, &projection, batch)
                 .await?;
         }
-        Ok((delta, projection, head, false))
+        Ok(Evaluated {
+            delta,
+            projection,
+            head,
+            moved,
+            appended: false,
+        })
     }
 
     /// Decide about a job. `made` gets the new head of each document, and the
@@ -763,7 +815,13 @@ impl Reactor {
                 None => Err(missing.into()),
             };
         }
-        let (delta, mut projection, mut head, appended) = self
+        let Evaluated {
+            delta,
+            mut projection,
+            mut head,
+            moved,
+            appended,
+        } = self
             .evaluate_input(input, previous.as_ref(), &actions, batch)
             .await?;
         self.note_unnamed(input, previous.as_ref(), &head, &delta, batch)
@@ -850,9 +908,9 @@ impl Reactor {
                 .get(row.id.as_str())
                 .context("missing effective operation")?;
             let mut payload = json!({"documentType":document_type,"operation":op});
-            // The first event of a replayed operation has its account.
             if !delta.incoming.contains(&op.id) {
                 payload[REPLAYED] = json!(true);
+                payload[ACCOUNT] = json!(moved.get(&op.id));
             } else if let Some(address) = input.bindings.get(&op.id) {
                 payload[ACCOUNT] = json!(address);
             }

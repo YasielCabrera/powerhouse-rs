@@ -6,7 +6,7 @@ use ph_history::SubjectBindings;
 use ph_identity::IdentityError;
 use ph_signing::{RefusalCode, SignatureError};
 use ph_wire::Fault;
-use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, millis_iso, parse_millis};
+use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use web_time::Instant;
@@ -541,16 +541,20 @@ impl Reactor {
                     "invalid header action"
                 );
             }
-            if local
+            let unsigned = local
                 && action
                     .context
                     .as_ref()
-                    .is_none_or(|c| c.get("signer").is_none_or(Value::is_null))
-            {
+                    .is_none_or(|c| c.get("signer").is_none_or(Value::is_null));
+            if unsigned {
                 if action.scope == AUTH {
-                    auth_stamp =
-                        parse_millis(&action.timestamp_utc_ms)?.max(auth_stamp.saturating_add(1));
-                    action.timestamp_utc_ms = millis_iso(auth_stamp)?;
+                    let time = parse_millis(&action.timestamp_utc_ms)?;
+                    let own = action.own_time().is_some();
+                    auth_stamp = time.max(auth_stamp.saturating_add(1));
+                    action.set_own_time(auth_stamp)?;
+                    if !own {
+                        action.keep_time();
+                    }
                 }
                 let foreign;
                 let current = if redirected {
@@ -569,6 +573,8 @@ impl Reactor {
                     .unwrap_or_default();
                 self.identity()
                     .sign_for(&key.document_id, &key.branch, action, previous)?;
+            } else {
+                action.keep_time();
             }
             let delegated = self.verify_submission(key, action, peer)?;
             if action.kind == "CREATE_DOCUMENT" {

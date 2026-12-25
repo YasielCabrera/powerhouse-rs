@@ -1,3 +1,4 @@
+use crate::execution::Head;
 use crate::{
     Action, BATCH, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
     Operation, PROJECT, QUEUE, Reactor, Subject, admission::Input, conflict, is_outage, over_limit,
@@ -8,7 +9,7 @@ use ph_model::ModelError;
 use ph_signing::SignatureError;
 use ph_store::{Commit, Entry, StoreError};
 use ph_wire::Fault;
-use ph_wire::timestamp;
+use ph_wire::{parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -346,6 +347,31 @@ pub(crate) fn unknown(id: &str) -> String {
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Queue {
     pub jobs: VecDeque<String>,
+    /// The latest time of an action in these jobs or before them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest: Option<i64>,
+}
+/// How far a new action of this process follows an operation from the future.
+/// An edit by somebody with the right time must not sort before what its author
+/// saw, so a clock that is further ahead gets no company.
+const FOLLOW_MS: i64 = 5_000;
+
+/// Move the times of new actions for one document behind `newest`. The result
+/// says whether anything changed.
+fn follow(actions: &mut [&mut Action], newest: i64, now: i64) -> Result<bool> {
+    let times: Option<Vec<_>> = actions.iter().map(|action| action.own_time()).collect();
+    // Somebody chose at least one of the times, and their order counts.
+    let Some(first) = times.iter().flatten().min().copied() else {
+        return Ok(false);
+    };
+    if first > newest || newest >= now.saturating_add(FOLLOW_MS) {
+        return Ok(false);
+    }
+    let later = now.max(newest + 1) - first;
+    for (action, time) in actions.iter_mut().zip(times.into_iter().flatten()) {
+        action.set_own_time(time + later)?;
+    }
+    Ok(true)
 }
 
 async fn pause(time: Duration) {
@@ -411,9 +437,53 @@ impl Reactor {
         ahead.settle().await?;
         Ok(handles)
     }
+    /// Give the actions that this process just made a place behind everything
+    /// that is stored or waits, so that they only append. The caller holds the
+    /// queues. The result has the latest time for each of them.
+    async fn follow_queues(
+        &self,
+        inputs: &mut [Input],
+        queues: &BTreeMap<String, (u64, Queue)>,
+    ) -> Result<BTreeMap<String, i64>> {
+        let mut newest = BTreeMap::new();
+        for input in inputs {
+            let mut targets = BTreeMap::<_, Vec<&mut Action>>::new();
+            for action in &mut input.actions {
+                let key = action.write_key(&input.key);
+                targets.entry(key).or_default().push(action);
+            }
+            for (key, mut actions) in targets {
+                let slot = key.storage_key();
+                let known = newest.get(&slot).copied();
+                let known = known.or_else(|| queues.get(&slot)?.1.newest);
+                let own = actions.iter().all(|action| action.own_time().is_some());
+                let last = match own {
+                    true => {
+                        let (_, head) = self.head(&key).await?;
+                        head.as_ref().and_then(Head::newest).max(known)
+                    }
+                    false => known,
+                };
+                if let Some(last) = last
+                    && follow(&mut actions, last, now_ms())?
+                {
+                    for action in &mut actions {
+                        self.identity()
+                            .sign_again(&key.document_id, &key.branch, action)?;
+                    }
+                }
+                for action in actions {
+                    let time = parse_millis(&action.timestamp_utc_ms)?;
+                    let last = newest.entry(slot.clone()).or_insert(time);
+                    *last = time.max(*last).max(known.unwrap_or(time));
+                }
+            }
+        }
+        Ok(newest)
+    }
     async fn reserve(
         &self,
-        inputs: Vec<Input>,
+        mut inputs: Vec<Input>,
         ids: Option<Vec<String>>,
     ) -> Result<Vec<WriteHandle>> {
         let ids =
@@ -469,9 +539,14 @@ impl Reactor {
                     .guard(crate::PURGED, id, 0)
                     .put(crate::ADMISSIONS, id, json!(true));
             }
-            for (key, additions) in &grouped {
+            let mut queues = BTreeMap::new();
+            for key in grouped.keys() {
                 let (rev, current) = self.record::<Queue>(QUEUE, key).await?;
-                let mut queue = current.unwrap_or_default();
+                queues.insert(key.clone(), (rev, current.unwrap_or_default()));
+            }
+            let newest = self.follow_queues(&mut inputs, &queues).await?;
+            for (key, (rev, mut queue)) in queues {
+                let additions = &grouped[&key];
                 let (waiting, most) = (queue.jobs.len(), self.config().queue_capacity);
                 ensure!(
                     waiting + additions.len() <= most,
@@ -482,7 +557,8 @@ impl Reactor {
                     )
                 );
                 queue.jobs.extend(additions.iter().cloned());
-                batch.guard(QUEUE, key, rev).put(QUEUE, key, json!(queue));
+                queue.newest = newest.get(&key).copied().or(queue.newest);
+                batch.guard(QUEUE, &key, rev).put(QUEUE, &key, json!(queue));
             }
             for (job, input) in jobs.iter().zip(&inputs) {
                 batch

@@ -1,12 +1,13 @@
 //! Measure the work that must not grow with the size of a server: children of
-//! a drive, pages of a drive, documents, history, drives and live operations of
-//! a processor, polls, accounts and analytics rows.
+//! a drive (also eight at once), pages of a drive, documents, history, drives
+//! and live operations of a processor, polls, accounts and analytics rows.
 //! Each case runs on SQLite, over the same calls that a client uses.
 //!
 //!     cargo run --release -p ph-switchboard --example scale -- children 5000
 //!
 //! Without arguments every case runs with the sizes in `docs/qualification.md`.
 use anyhow::{Context, Result, ensure};
+use futures::{StreamExt, TryStreamExt};
 use ph_analytics::{Analytics, Series};
 use ph_api::{
     Api, ApiBuilder, DriveGraph, Host, Identity, ModelGraph, Request, Value, async_trait, json,
@@ -20,7 +21,7 @@ use ph_store::Store;
 use ph_store_sqlite::SqliteStore;
 use ph_sync::{Remote, SyncManager};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -121,6 +122,76 @@ async fn children(count: usize) -> Result<()> {
     report(
         json!({"case":"children","count":count,"msFirst100":first,"msLast100":last,
         "ratio":(last / first * 100.0).round() / 100.0,"msPer100":sampled,"driveBytes":sizes}),
+    );
+    Ok(())
+}
+
+/// The processor time of this process, where the system tells it.
+fn cpu() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let fields: Vec<_> = stat.rsplit_once(") ")?.1.split(' ').collect();
+    let ticks = fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
+    Some(ticks * 10.0)
+}
+/// Many clients that create documents in one drive. Each creation also edits
+/// the drive, and these edits must not replay its history.
+async fn parallel(count: usize) -> Result<()> {
+    const AT_ONCE: usize = 8;
+    const SAMPLE: usize = 200;
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(dir.path().join("scale.sqlite")).await?);
+    let reactor = Reactor::builder(registry()?).store(store.clone()).build()?;
+    let api = open(reactor.clone())?;
+    let drive = Client::new(reactor.clone())
+        .create_named(system_models::DRIVE, "Imports")
+        .await?;
+    let create = format!(
+        r#"mutation{{createEmptyDocument(documentType:"{}",parentIdOrSlug:"{}"){{id}}}}"#,
+        ph_examples::SPRINT,
+        drive.header.id
+    );
+    // The middle time of a creation, and the processor time for each one.
+    let run = async |documents: usize, clients: usize| -> Result<(Vec<f64>, Option<f64>)> {
+        let before = cpu();
+        let one = async |_| {
+            let start = Instant::now();
+            ask(&api, &Identity::default(), &create).await?;
+            anyhow::Ok(ms(start.elapsed()))
+        };
+        let all = futures::stream::iter(0..documents).map(one);
+        let times = all.buffered(clients).try_collect().await?;
+        let used = cpu().zip(before).map(|(now, before)| now - before);
+        let each = used.map(|used| (used / documents as f64 * 100.0).round() / 100.0);
+        Ok((times, each))
+    };
+    let (times, _) = run(count, AT_ONCE).await?;
+    let middle = |times: &[f64]| {
+        let mut times = times.to_vec();
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
+    let groups: Vec<_> = times.chunks(100).map(middle).collect();
+    let (first, last) = (groups[0], groups[groups.len() - 1]);
+    let (_, one) = run(SAMPLE, 1).await?;
+    let (_, eight) = run(SAMPLE, AT_ONCE).await?;
+    let (mut seen, mut replays) = (BTreeSet::new(), 0);
+    let mut after = 0;
+    loop {
+        let rows = store
+            .document(&drive.header.id, "main", after, 1024)
+            .await?;
+        let Some(end) = rows.last() else { break };
+        after = end.ordinal;
+        // A replay appends the operations that it moves once more.
+        for row in rows {
+            replays += usize::from(!seen.insert(row.operation_id));
+        }
+    }
+    let ratio = |a: f64, b: f64| (a / b * 100.0).round() / 100.0;
+    report(
+        json!({"case":"parallel","count":count,"msFirst100":first,"msLast100":last,
+        "ratio":ratio(last, first),"cpuMsOneAtATime":one,"cpuMsEightAtOnce":eight,
+        "cpuRatio":eight.zip(one).map(|(eight, one)| ratio(eight, one)),"replayedRows":replays}),
     );
     Ok(())
 }
@@ -595,6 +666,7 @@ async fn analytics(rows: usize) -> Result<()> {
 async fn run(case: &str, size: usize) -> Result<()> {
     match case {
         "children" => children(size).await,
+        "parallel" => parallel(size).await,
         "list" => list(size).await,
         "pages" => pages(size).await,
         "operations" => operations(size).await,
@@ -619,6 +691,7 @@ async fn main() -> Result<()> {
     }
     for (case, sizes) in [
         ("children", &[5_000][..]),
+        ("parallel", &[1_000, 5_000, 10_000]),
         ("list", &[1_000, 10_000]),
         ("pages", &[500, 2_000]),
         ("operations", &[1_000, 20_000]),

@@ -29,7 +29,19 @@ pub struct Action {
     pub timestamp_utc_ms: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<Value>,
+    #[serde(skip)]
+    made: Made,
 }
+
+/// When this process made an action. Nothing about the action depends on it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Made(Option<i64>);
+impl PartialEq for Made {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for Made {}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,7 +109,24 @@ impl Action {
                 .is_none_or(|kind| kind == "child"),
         ))
     }
+    /// The time, if this process made the action and nobody chose the time.
+    /// Such an action can get a later time until somebody relies on it.
+    pub fn own_time(&self) -> Option<i64> {
+        let made = self.made.0?;
+        (parse_millis(&self.timestamp_utc_ms).ok()? == made).then_some(made)
+    }
+    /// Give an action of this process another time. It needs a new signature.
+    pub fn set_own_time(&mut self, millis: i64) -> Result<()> {
+        self.timestamp_utc_ms = millis_iso(millis)?;
+        self.made = Made(Some(millis));
+        Ok(())
+    }
+    /// From now on the time of this action belongs to it.
+    pub fn keep_time(&mut self) {
+        self.made = Made(None);
+    }
     pub fn new(kind: &str, input: Value) -> Self {
+        let now = Utc::now();
         Self {
             id: Uuid::now_v7().to_string(),
             kind: kind.into(),
@@ -107,8 +136,9 @@ impl Action {
                 _ => GLOBAL,
             }
             .into(),
-            timestamp_utc_ms: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            timestamp_utc_ms: now.to_rfc3339_opts(SecondsFormat::Millis, true),
             context: None,
+            made: Made(Some(now.timestamp_millis())),
         }
     }
 }
