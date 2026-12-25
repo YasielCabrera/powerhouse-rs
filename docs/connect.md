@@ -460,6 +460,7 @@ A tab can miss changes, for example while the browser holds a background tab sti
 
 All tabs of a site share one worker, which keeps one line about each document for all of them. So another tab does not read the documents again, and its start does not take longer when the store is large. An event reaches only the views that show the document.
 
+The worker sends an event about a server only when something changed for the user: its connection, the peer or the status of a document. A poll without news sends none. `inspect.remotes` always has the time of the last success.
 
 ### Sync status of a document
 

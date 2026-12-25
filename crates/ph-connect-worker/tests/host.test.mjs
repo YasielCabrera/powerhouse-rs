@@ -306,6 +306,32 @@ test(
   },
 );
 
+test(
+  "a tab that stands still keeps its subscriptions and the last sync events",
+  { timeout: 10000 },
+  async (t) => {
+    const { host, connection, tab, sent } = await subscribed(t, { a: 1 });
+    const publish = ReactorHost.prototype.publish.bind(host);
+    connection.asked = true;
+    tab.postMessage({ k: "ping", id: 3 });
+    await sent(1);
+    for (let n = 0; n < 1024; n++) publish("remotes", { n });
+    await sent(1024);
+    for (let n = 1024; n < 5000; n++) {
+      publish("remotes", { n });
+      publish("status:a", { status: n });
+    }
+    assert(connection.behind);
+    assert.equal(connection.unpublished.size, 2);
+    tab.postMessage({ k: "ping", id: 5 });
+    const [remotes, status, pong] = await sent(3);
+    assert.deepEqual([remotes, status], [{ n: 4999 }, { status: 4999 }]);
+    assert.equal(pong.k, "pong");
+    assert.equal(connection.subs.size, 1);
+    assert(host.clients.has(connection));
+  },
+);
+
 // The hooks of Connect tell a worker without policies apart only by this name.
 test(
   "a worker that enforces no policies answers with the name in TypeScript",

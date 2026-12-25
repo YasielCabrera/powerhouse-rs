@@ -16,7 +16,7 @@ for (const fail of [false, true]) {
       const host = {
         options: {},
         authorize: ReactorHost.prototype.authorize,
-        broadcast() {},
+        publish() {},
         async call(id, method) {
           if (["sync.details", "sync.greet"].includes(method)) return {};
           assert.equal(method, "sync.exchange");
@@ -74,7 +74,7 @@ test("a delayed endpoint decision cannot renew an expired session", async () => 
         return check.promise;
       },
     },
-    broadcast() {},
+    publish() {},
     async call() {
       sent++;
     },
@@ -111,7 +111,7 @@ test("a retired remote cannot request a credential under a reused name", async (
       },
     },
     authorize: ReactorHost.prototype.authorize,
-    broadcast() {},
+    publish() {},
     call() {
       throw new Error("unexpected network call");
     },
@@ -328,7 +328,7 @@ test("only saved remotes get restore negotiation, until the first successful exc
     },
     options: { autoSync: false },
     authorize: ReactorHost.prototype.authorize,
-    broadcast({ eventType, event }) {
+    publish(_, { eventType, event }) {
       if (eventType === 20005)
         events.push({ ...event, snapshot: event.snapshot.state });
     },
@@ -369,7 +369,7 @@ test("tabs follow the sync status of each document", async () => {
   const host = {
     options: { autoSync: false },
     instance: {},
-    broadcast: (message) => all.push(message),
+    publish: (_, message) => all.push(message),
     async call(_, method, [ids]) {
       assert.equal(method, "sync.statuses");
       assert.deepEqual(ids, ["hub-id"]);
@@ -565,7 +565,7 @@ test("a tab knows that the first download runs, and an idle remote is quiet", as
   });
   const seen = [];
   let events = 0;
-  host.broadcast = ({ eventType, event }) => {
+  host.publish = (_, { eventType, event }) => {
     if (eventType === 90001) return;
     events++;
     const states =
@@ -604,7 +604,7 @@ test("a first download that is interrupted is still the first one", async (t) =>
     return step instanceof Error ? Promise.reject(step) : step;
   });
   const states = [];
-  host.broadcast = ({ eventType, event }) => {
+  host.publish = (_, { eventType, event }) => {
     if (eventType === 20005)
       states.push([event.snapshot.state, firstDownload(event.snapshot)]);
   };
@@ -871,4 +871,64 @@ test("a failed change names the number of its operations", async () => {
   });
   const { results } = await network.op("deadLetters.list", ["hub"]);
   assert.equal(results[0].operations.length, 3);
+});
+
+test("an idle remote sends no events, and the inspector knows its last exchange", async (t) => {
+  let down = false;
+  let sent = 0;
+  let checks = 0;
+  const progress = { processed: 4, seen: 4, acknowledged: 2, emitted: 2 };
+  const info = { progress, staged: 0, pending: 0, failed: 0 };
+  let manifest = { revision: "1" };
+  const { host, network, add } = connected(t, (method) => {
+    // The peer names itself in each exchange.
+    const peer = { receivedAtUtcMs: ++sent, manifest };
+    if (method === "details") return { info, peer };
+    if (method === "statuses") {
+      checks++;
+      return { note: info.pending ? "OUTGOING" : "SYNCED" };
+    }
+    if (down) throw Error("browser peer request failed");
+  });
+  host.instance = {};
+  const events = [];
+  host.publish = (_, { eventType }) => events.push(eventType);
+  // The test starts each exchange, not a timer.
+  network.begin = () => {};
+  network.opened = true;
+  const settled = async () => {
+    while (network.checking) await new Promise((r) => setTimeout(r, 5));
+    return events.splice(0);
+  };
+  const exchange = () => network.op("triggerPull", ["team"]).catch(() => {});
+  await add("team");
+  assert(await settled());
+  checks = 0;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  for (let n = 0; n < 10; n++) {
+    t.mock.timers.tick(3000);
+    await exchange();
+  }
+  // The first of them ends the first download.
+  assert.deepEqual(await settled(), [20005]);
+  assert(checks <= 1, checks + " checks of the statuses");
+  const [{ connection }] = await network.op("inspect.remotes", []);
+  assert.equal(connection.snapshot.lastSuccessUtcMs, Date.now());
+
+  down = true;
+  await exchange();
+  assert.deepEqual(await settled(), [20005]);
+  down = false;
+  await exchange();
+  assert.deepEqual(await settled(), [20005]);
+  await exchange();
+  assert.deepEqual(await settled(), []);
+
+  // The server confirmed an edit, or has it no more.
+  info.pending = 1;
+  await exchange();
+  assert.deepEqual(await settled(), [90001]);
+  manifest = { revision: "2" };
+  await exchange();
+  assert.deepEqual(await settled(), [20005, 90002]);
 });

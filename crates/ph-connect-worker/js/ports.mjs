@@ -155,14 +155,16 @@ export class LocalPorts {
               entry.peer = (await this.network.inspect(entry)).peer;
               link.serves = arg.attachments === PORT_FILES;
             }
-            if (changed) this.network.changed();
-            else this.network.track();
+            if (changed) {
+              this.network.report(entry);
+              this.network.changed();
+            } else await this.network.advance(entry);
           }
         } catch {
           entry.state.failureCount++;
           entry.state.lastFailureUtcMs = Date.now();
           entry.state.state = "error";
-          this.network.changed();
+          this.network.report(entry);
         }
       })
       .finally(() => link.waiting--);

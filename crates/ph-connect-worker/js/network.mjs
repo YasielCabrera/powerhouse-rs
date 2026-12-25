@@ -16,15 +16,17 @@ const empty = () => ({
   receivingPages: false,
   requiresAuth: false,
 });
+// Without the time at which the peer sent it, which is new in each exchange.
+const manifestOf = ({ peer }) => JSON.stringify(peer?.manifest ?? null);
 // What a tab shows of a remote. The time of a poll alone is no news.
-const shown = ({ state, peer }) =>
+const shown = ({ state, ...entry }) =>
   JSON.stringify([
     state.state,
     state.receivingPages,
     state.failureCount,
     state.requiresAuth,
     !state.lastSuccessUtcMs,
-    peer,
+    manifestOf(entry),
   ]);
 // How long a new remote waits for the first answer of its server.
 const WELCOME_MS = 5000;
@@ -68,6 +70,10 @@ export class Network {
     this.touched = new Set();
     this.ports = new LocalPorts(this);
     this.files = new Transfers(this);
+  }
+  // Every tab gets the last message with this key, also one that stands still.
+  tell(key, eventType, event) {
+    this.host.publish(key, { k: "bus-event", eventType, event });
   }
   async open() {
     const raw = await this.host.journal.settings("remotes", "[]");
@@ -199,11 +205,7 @@ export class Network {
   changed() {
     if (this.host.locked) return;
     this.track();
-    this.host.broadcast({
-      k: "bus-event",
-      eventType: 90002,
-      event: { remotes: this.list() },
-    });
+    this.tell("remotes", 90002, { remotes: this.list() });
   }
   // Something can have changed the status of a document. All changes that come
   // during a check share the next one.
@@ -227,13 +229,13 @@ export class Network {
         for (const [documentId, status] of Object.entries(found)) {
           if (this.statuses.get(documentId) === status) continue;
           this.statuses.set(documentId, status);
-          host.broadcast(statusEvent(documentId, status));
+          this.tellStatus(documentId, status);
         }
         // As in TypeScript, nothing waits for a remote that is gone.
         for (const documentId of this.statuses.keys()) {
           if (Object.hasOwn(found, documentId)) continue;
           this.statuses.delete(documentId);
-          host.broadcast(statusEvent(documentId, "SYNCED"));
+          this.tellStatus(documentId, "SYNCED");
         }
         if (this.touched.size) {
           const { touched } = this;
@@ -242,6 +244,8 @@ export class Network {
         }
       } catch (error) {
         // The next exchange checks again.
+        for (const entry of this.entries.values())
+          this.plan(entry).info = undefined;
         if (!host.updating && !host.closed)
           console.error("The sync status is not known", error);
       }
@@ -250,6 +254,10 @@ export class Network {
       await new Promise((resolve) => setTimeout(resolve, pause));
     }
     this.checking = false;
+  }
+  tellStatus(documentId, status) {
+    const { eventType, event } = statusEvent(documentId, status);
+    this.tell("status:" + documentId, eventType, event);
   }
   // A tab asks for the remotes as soon as it listens.
   introduce(connection) {
@@ -284,24 +292,24 @@ export class Network {
   // Tells the tabs the new state of a remote.
   report({ name, id, state }) {
     if (this.host.locked) return;
-    this.host.broadcast({
-      k: "bus-event",
-      eventType: 20005,
-      event: {
-        remoteName: name,
-        remoteId: id,
-        // As in TypeScript, both are the new state.
-        previous: state.state,
-        current: state.state,
-        snapshot: { ...state },
-      },
+    this.tell("remote:" + name, 20005, {
+      remoteName: name,
+      remoteId: id,
+      // As in TypeScript, both are the new state.
+      previous: state.state,
+      current: state.state,
+      snapshot: { ...state },
     });
   }
-  // Whether the remote sent something since the last call.
+  // Whether the remote sent something since the last call. A document has
+  // another status only when the numbers of the channel are different.
   async advance(entry) {
     const { peer, info } = await this.inspect(entry);
     entry.peer = peer;
     const plan = this.plan(entry);
+    const numbers = JSON.stringify(info ?? null);
+    if (plan.info !== numbers) this.track();
+    plan.info = numbers;
     const { seen } = info?.progress ?? {};
     const moved = plan.seen !== seen;
     plan.seen = seen;
@@ -431,11 +439,13 @@ export class Network {
       // Until the first full exchange ends, a page that opens a link waits for
       // its document. A greeting tells it that the server answers.
       const downloads = !manual(entry) && !this.complete.has(entry);
-      const { peer } = entry;
+      const manifest = manifestOf(entry);
       let receivingPages = false;
+      let asked = false;
       try {
         const token = await this.credential(entry, check);
         check();
+        asked = true;
         // The channel of an earlier session starts with an exchange, which can
         // recover it.
         if (
@@ -497,6 +507,8 @@ export class Network {
           requiresAuth: needsAccount(error),
         });
         plan.failures++;
+        // What the server took or refused before this error.
+        if (asked) await this.advance(entry).catch(() => {});
         this.later(
           entry,
           manual(entry) && !plan.waiting
@@ -509,8 +521,7 @@ export class Network {
         if (this.active.get(entry.name) === operation)
           this.active.delete(entry.name);
         if (shown(entry) !== before) this.report(entry);
-        if (JSON.stringify(entry.peer) === JSON.stringify(peer)) this.track();
-        else this.changed();
+        if (manifestOf(entry) !== manifest) this.changed();
       }
     };
     const operation = (previous ?? Promise.resolve()).then(run, run);
