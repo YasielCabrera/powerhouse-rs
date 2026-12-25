@@ -490,6 +490,15 @@ impl SyncManager {
     /// The channels without their `candidates`, which are a record of their own.
     /// A server keeps the channel of every client that it ever had.
     pub async fn states(&self) -> Result<Vec<Channel>> {
+        self.states_where(|_| true).await
+    }
+    /// The states that `keep` selects. The others leave the memory page by
+    /// page. Use this for a question that anybody can ask often: the records
+    /// of 25,000 closed clients need 140 MB at once.
+    pub async fn states_where(
+        &self,
+        mut keep: impl FnMut(&Channel) -> bool,
+    ) -> Result<Vec<Channel>> {
         let mut result = vec![];
         let mut after = None;
         loop {
@@ -505,7 +514,9 @@ impl SyncManager {
                 channel.revision = entry.revision;
                 channel.saved_exchange_at = channel.last_exchange_at;
                 channel.track_letters();
-                result.push(channel);
+                if keep(&channel) {
+                    result.push(channel);
+                }
             }
             if done {
                 self.recall_exchanges(&mut result);
@@ -542,7 +553,14 @@ impl SyncManager {
     ) -> Result<Value> {
         let mut base = if available { 3 } else { 2 };
         if let Some(doc) = parent {
-            let channels = self.states().await?;
+            let earlier = |ch: &Channel| {
+                ch.peer.as_ref().is_none_or(|p| {
+                    !p.protocols
+                        .get("base-reducer")
+                        .is_some_and(|v| v.contains(&3))
+                })
+            };
+            let channels = self.states_where(earlier).await?;
             if !channels.is_empty() {
                 let mut ids = BTreeSet::from([doc.header.id.clone()]);
                 for rel in view.edges(&doc.key(), true, None).await? {
@@ -550,14 +568,7 @@ impl SyncManager {
                         ids.insert(rel.source_id);
                     }
                 }
-                if channels.iter().any(|ch| {
-                    ids.contains(&ch.drive)
-                        && ch.peer.as_ref().is_none_or(|p| {
-                            !p.protocols
-                                .get("base-reducer")
-                                .is_some_and(|v| v.contains(&3))
-                        })
-                }) {
+                if channels.iter().any(|ch| ids.contains(&ch.drive)) {
                     base = 2;
                 }
             }
@@ -573,12 +584,8 @@ impl SyncManager {
         let basis = self.agreement_basis();
         let mut members = vec![];
         let mut limits = BTreeMap::<String, Vec<String>>::new();
-        for ch in self
-            .states()
-            .await?
-            .into_iter()
-            .filter(|c| c.collection_id == collection)
-        {
+        let ours = self.states_where(|ch| ch.collection_id == collection);
+        for ch in ours.await? {
             let peer = ch.peer.as_ref();
             let support = peer
                 .map(|p| json!(p))

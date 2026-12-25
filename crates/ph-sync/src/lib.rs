@@ -171,20 +171,27 @@ impl SyncManager {
     /// Returns the number of resumed pages and documents. A channel where nothing
     /// waits costs no write, because most belong to clients that are gone.
     pub async fn recover_channels(&self) -> Result<usize> {
+        let mut all = vec![];
+        let list = |ch: &Channel| {
+            all.push((ch.storage_key(), ch.role, ch.id.clone(), ch.waits()));
+            false
+        };
+        self.states_where(list).await?;
         let mut waiting = vec![];
-        for states in self.states().await?.chunks(512) {
-            let keys: Vec<_> = states.iter().map(Channel::storage_key).collect();
-            let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+        for channels in all.chunks(512) {
+            let keys: Vec<_> = channels.iter().map(|(key, ..)| key.as_str()).collect();
             // An earlier version stored a page as a whole.
             let pages = self.reactor.store().lookup(INBOX, &keys).await?;
             let pages: BTreeSet<_> = pages.into_iter().map(|page| page.key).collect();
-            let waits = |ch: &&Channel| ch.waits() || pages.contains(&ch.storage_key());
-            waiting.extend(states.iter().filter(waits).cloned());
+            let waits = channels
+                .iter()
+                .filter(|(key, .., waits)| *waits || pages.contains(key));
+            waiting.extend(waits.map(|(key, role, id, _)| (key, *role, id)));
         }
         let mut count = 0;
-        for channel in waiting {
-            let _guard = self.lock(&channel.storage_key()).await;
-            let mut state = self.load(channel.role, &channel.id).await?;
+        for (key, role, id) in waiting {
+            let _guard = self.lock(key).await;
+            let mut state = self.load(role, id).await?;
             let result = match self.resume_inbox(&mut state).await {
                 Ok(resumed) => self
                     .retry_documents(&mut state)

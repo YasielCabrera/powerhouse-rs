@@ -140,7 +140,8 @@ impl Inspector {
         let Some(cache) = &self.cache else {
             return Ok(vec![]);
         };
-        let channels = self.host.sync.states().await?;
+        let ours = |ch: &ph_sync::Channel| ch.role == ph_sync::Role::Request;
+        let channels = self.host.sync.states_where(ours).await?;
         cache.failed_transfers(&channels).await
     }
     async fn processors(&self, field: &str) -> Result<Value> {

@@ -315,11 +315,9 @@ impl Telemetry {
             .count();
         m.chain.record(written as u64, &[]);
         let remote_count = SyncManager::new(reactor.clone())
-            .states()
+            .states_where(|c| c.role == Role::Request)
             .await?
-            .iter()
-            .filter(|c| c.role == Role::Request)
-            .count();
+            .len();
         m.remotes.record(remote_count as u64, &[]);
         m.head.record(head, &[]);
         // The store advances its head in the transaction of a write, so only
