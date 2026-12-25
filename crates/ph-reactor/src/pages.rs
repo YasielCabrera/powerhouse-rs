@@ -198,13 +198,46 @@ impl View {
         branch: &str,
         scopes: Option<&[String]>,
     ) -> Result<Vec<Document>> {
-        let mut found = vec![];
-        for id in ids {
-            let key = DocumentKey::new(id, branch);
-            let document = self.read(&key, scopes, false).await?;
-            found.extend(document.map(|(document, _)| document));
+        let keys: Vec<_> = ids.iter().map(|id| DocumentKey::new(id, branch)).collect();
+        let mut result = Vec::with_capacity(ids.len());
+        for keys in keys.chunks(128) {
+            let names: Vec<_> = keys.iter().map(DocumentKey::storage_key).collect();
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            self.reactor.verify_profile().await?;
+            let views = self.reactor.store().lookup(VIEW, &names).await?;
+            // After the content, so that it never shows what its reader lost.
+            let scoped = self.scopes_of(keys).await?;
+            let mut scoped: BTreeMap<_, _> = scoped
+                .into_iter()
+                .map(|(key, scopes)| (key.storage_key(), scopes))
+                .collect();
+            let mut found = BTreeMap::new();
+            for row in views {
+                let Some(allowed) = scoped.remove(&row.key) else {
+                    continue;
+                };
+                let view = Published::parse(row.value)?;
+                if view.document.ready()
+                    && !view.document.deleted()
+                    && let Some((document, _)) = Self::filtered(view, &allowed, scopes)
+                {
+                    found.insert(row.key, document);
+                }
+            }
+            // Two relationships can name the same document.
+            let mut places = BTreeMap::new();
+            for name in names {
+                if let Some(document) = found.remove(name) {
+                    places.insert(name, result.len());
+                    result.push(document);
+                } else if let Some(&place) = places.get(name) {
+                    let again: Document = result[place].clone();
+                    result.push(again);
+                }
+            }
+            pause().await;
         }
-        Ok(found)
+        Ok(result)
     }
 
     async fn oldest(&self, branch: &str, window: &Window<'_>) -> Result<Vec<String>> {
