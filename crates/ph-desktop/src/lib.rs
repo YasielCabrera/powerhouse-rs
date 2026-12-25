@@ -97,7 +97,8 @@ pub struct Pretend {
     /// The reactor is `lost`, or its store is `held` or `unusable`.
     pub connection: Option<String>,
     /// Open `drive-settings` or `delete-drive` for the open drive, or
-    /// `no-access` or `newer`, which need a certain server or file.
+    /// `no-access` or `newer`, which need a certain server or file, or
+    /// `inspector`.
     pub dialog: Option<String>,
     /// The name and the address of a person who signed in.
     pub person: Option<(String, String)>,

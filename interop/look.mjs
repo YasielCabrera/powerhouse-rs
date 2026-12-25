@@ -115,6 +115,20 @@ const history = [...click(955, 48), "wait 700"];
  * where no click leads to it. */
 const three = { size: wide, drives: 3 };
 const settings = { ...three, page: "settings" };
+/** `face` is a page of the inspector, whose tab is at `x`. */
+const inspectors = (all, face = "inspector", x = 204) =>
+  Object.fromEntries(
+    Object.entries(all).map(([name, steps]) => [
+      name,
+      {
+        ...{ ...three, over: face },
+        pretend: ["--dialog", "inspector", "--stored", "--remote"],
+        steps: ["wait 500", ...click(x, 98), "wait 500", ...steps, "wait 700"],
+      },
+    ]),
+  );
+/** The dead letters are the last table of a channel. */
+const letters = [...click(930, 236), "wait 500", "move 600 600", "wheel 2000"];
 const silent = "http://127.0.0.1:9/d/team";
 const address = (text) => [
   ...[...click(29, 224), ...click(689, 164), ...click(598, 232)],
@@ -344,6 +358,21 @@ const screens = {
     modal: "driveAuthRequired",
     pretend: ["--dialog", "no-access"],
   },
+  ...inspectors({
+    "inspector-tables": [],
+    "inspector-rows": click(200, 227),
+    "inspector-filter": [
+      ...[...click(200, 227), "wait 700", ...click(1058, 179)],
+    ],
+  }),
+  ...inspectors({ "inspector-remotes": [] }, "inspector-remotes", 468),
+  ...inspectors(
+    { "inspector-channel": click(930, 236), "inspector-letters": letters },
+    "inspector-remotes",
+    468,
+  ),
+  ...inspectors({ "inspector-queue": [] }, "inspector-queue", 732),
+  ...inspectors({ "inspector-integrity": [] }, "inspector-integrity", 996),
   "dialog-newer-version": {
     ...three,
     modal: "documentVersionUnsupported",
@@ -671,6 +700,7 @@ async function act(page, step) {
   if (name === "move") await page.mouse.move(...rest.map(Number));
   if (name === "down") await page.mouse.down();
   if (name === "up") await page.mouse.up();
+  if (name === "wheel") await page.mouse.wheel(0, Number(rest[0]));
   if (name === "key") await page.keyboard.press(value);
   if (name === "type") await page.keyboard.type(value);
   if (name === "wait") await page.waitForTimeout(Number(value));

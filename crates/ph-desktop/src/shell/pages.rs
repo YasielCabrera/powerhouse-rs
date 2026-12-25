@@ -13,6 +13,7 @@ mod account;
 mod connection;
 mod dialogs;
 mod document;
+mod inspector;
 mod settings;
 
 struct Window {
@@ -21,6 +22,8 @@ struct Window {
     shell: Shell,
     end: tokio::task::JoinHandle<Result<()>>,
     size: Vec2,
+    /// The last text for the clipboard.
+    copied: Option<String>,
 }
 #[derive(Clone, Debug)]
 struct Widget {
@@ -63,6 +66,7 @@ impl Window {
             ctx,
             end,
             size,
+            copied: None,
         })
     }
     /// Draw one frame. The answer has all controls in the order of the window.
@@ -80,6 +84,11 @@ impl Window {
             shell.above(ui.ctx());
         });
         output.textures_delta.clear();
+        for command in &output.platform_output.commands {
+            if let OutputCommand::CopyText(text) = command {
+                self.copied = Some(text.clone());
+            }
+        }
         let update = output.platform_output.accesskit_update.unwrap();
         let control = |kind| {
             matches!(

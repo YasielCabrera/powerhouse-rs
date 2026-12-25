@@ -240,7 +240,7 @@ pub(crate) fn state(
     (painter, color)
 }
 /// A color with the opacity of a disabled control.
-fn faded(t: &Tokens, color: Color32) -> Color32 {
+pub(crate) fn faded(t: &Tokens, color: Color32) -> Color32 {
     t.background.lerp_to_gamma(color, t.disabled)
 }
 pub(crate) fn focus(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
@@ -773,6 +773,7 @@ pub struct Field<'a> {
     password: bool,
     limit: usize,
     width: f32,
+    radius: f32,
 }
 impl<'a> Field<'a> {
     pub fn new(value: &'a mut String) -> Self {
@@ -784,6 +785,7 @@ impl<'a> Field<'a> {
             password: false,
             limit: usize::MAX,
             width: f32::INFINITY,
+            radius: 6.,
         }
     }
     /// What the empty field shows.
@@ -824,6 +826,16 @@ impl<'a> Field<'a> {
         let hint = Tokens::of(ui).muted_foreground;
         self.sized(ui, 14., 400., vec2(12., 7.), 20., hint)
     }
+    /// The low field of the inspector. A tiny one is in a line of a filter.
+    pub(crate) fn low(mut self, ui: &mut Ui, tiny: bool) -> Response {
+        self.radius = 4.;
+        let hint = Tokens::of(ui).foreground.gamma_multiply(0.5);
+        let (size, pad, line) = match tiny {
+            true => (12., vec2(8., 4.), 16.),
+            false => (14., vec2(12., 6.), 20.),
+        };
+        self.sized(ui, size, 400., pad, line, hint)
+    }
     fn sized(
         self,
         ui: &mut Ui,
@@ -844,7 +856,8 @@ impl<'a> Field<'a> {
         let (rect, _) = ui.allocate_exact_size(vec2(width, line + pad.y * 2. + 2.), Sense::hover());
         let edge = Stroke::new(1., border.gamma_multiply(fade));
         let fill = t.background.gamma_multiply(fade);
-        ui.painter().rect(rect, 6., fill, edge, StrokeKind::Inside);
+        ui.painter()
+            .rect(rect, self.radius, fill, edge, StrokeKind::Inside);
         let mut inner = rect.shrink2(pad + vec2(1., 1.));
         if let Some(glyph) = self.icon {
             let low = size < 16.;
@@ -882,7 +895,8 @@ impl<'a> Field<'a> {
         let response = place.add(edit);
         if response.has_focus() && self.error.is_none() {
             let line = Stroke::new(1., t.ring);
-            ui.painter().rect_stroke(rect, 6., line, StrokeKind::Inside);
+            ui.painter()
+                .rect_stroke(rect, self.radius, line, StrokeKind::Inside);
         }
         if let Some(error) = self.error {
             ui.add_space(4.);

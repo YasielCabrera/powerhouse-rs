@@ -1,6 +1,6 @@
 //! Administrative actions on a single durable channel. A repair never changes
 //! the channel owner.
-use crate::quarantine::Rejection;
+use crate::quarantine::Remedy;
 use crate::{ChannelInfo, Manifest, Role, SyncManager};
 use anyhow::{Context, Result, bail, ensure};
 use ph_store::Commit;
@@ -41,29 +41,30 @@ impl SyncManager {
                 let letter = letter.context("DeadLetterNotFound")?.clone();
                 let document = letter.document_id.as_str();
                 let retry = matches!(action, Repair::Retry(_));
-                let refused = |r: &Rejection| r.job == job && !r.reported;
-                if ch.rejected.get(document).is_some_and(refused) {
-                    if !ch.wait_again(document) {
-                        ch.offer_document(document);
+                match ch.remedy(&letter) {
+                    Remedy::Send => {
+                        if !ch.wait_again(document) {
+                            ch.offer_document(document);
+                        }
                     }
-                } else if ch.quarantined.get(document).is_some_and(|q| q.job == job) {
-                    if !retry {
-                        self.skip(&mut ch, document).await?;
-                    } else if !self
-                        .release(&mut ch, document, &mut Default::default())
-                        .await?
-                    {
-                        let letter = ch.dead_letters.iter().rfind(|d| d.document_id == document);
-                        let reason = letter.map_or("unknown", |d| d.error.as_str());
-                        bail!("DeadLetterRetryError: {reason}");
+                    Remedy::Apply if !retry => self.skip(&mut ch, document).await?,
+                    Remedy::Apply => {
+                        let mut read = Default::default();
+                        if !self.release(&mut ch, document, &mut read).await? {
+                            let letter =
+                                ch.dead_letters.iter().rfind(|d| d.document_id == document);
+                            let reason = letter.map_or("unknown", |d| d.error.as_str());
+                            bail!("DeadLetterRetryError: {reason}");
+                        }
                     }
-                } else {
-                    ensure!(
-                        !retry || letter.error_type != crate::quarantine::SIGNATURE,
-                        "DeadLetterRetryError: the operation was dropped, and its author must send it again"
-                    );
-                    ensure!(!retry, "RemoteRepairRequired");
-                    ch.dead_letters.retain(|d| d.job_id != job);
+                    Remedy::Report => {
+                        ensure!(
+                            !retry || letter.error_type != crate::quarantine::SIGNATURE,
+                            "DeadLetterRetryError: the operation was dropped, and its author must send it again"
+                        );
+                        ensure!(!retry, "RemoteRepairRequired");
+                        ch.dead_letters.retain(|d| d.job_id != job);
+                    }
                 }
             }
             Repair::Rebuild => {

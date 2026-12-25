@@ -371,6 +371,7 @@ impl Shell {
             }
             Some("delete-drive") => drive().map(|item| Dialog::DeleteDrive(item.key.clone())),
             Some("no-access") => Some(Dialog::NoAccess),
+            Some("inspector") => Some(Dialog::Inspector),
             Some("newer") => Some(Dialog::Newer(crate::uploads::NewerVersion {
                 model: "lab/sprint".into(),
                 required: 2,
@@ -746,6 +747,8 @@ impl eframe::App for Shell {
         }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A stopped queue must go on before the last jobs can end.
+        self.dialog = None;
         self.send(Command::Close);
     }
 }

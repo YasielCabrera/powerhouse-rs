@@ -5728,6 +5728,7 @@ dependencies = [
  "ph-examples",
  "ph-host",
  "ph-identity",
+ "ph-inspector",
  "ph-model",
  "ph-packages",
  "ph-policy",
@@ -5735,6 +5736,7 @@ dependencies = [
  "ph-sdk",
  "ph-signing",
  "ph-store",
+ "ph-store-sqlite",
  "ph-switchboard",
  "ph-sync",
  "ph-sync-graphql",
@@ -6361,6 +6363,7 @@ dependencies = [
 name = "ph-store-sqlite"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "ph-store",
  "serde_json",
  "sqlx",

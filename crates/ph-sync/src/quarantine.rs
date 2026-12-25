@@ -39,6 +39,19 @@ pub(crate) struct Quarantine {
     retry: bool,
 }
 
+/// What a repair does with the document of a dead letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remedy {
+    /// Its received operations wait here. A retry applies them, and a clear
+    /// drops them.
+    Apply,
+    /// The peer refused it. A retry and a clear both send it again.
+    Send,
+    /// Only a report, for example of a failure at the peer. A retry fails, and
+    /// a clear removes the report.
+    Report,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Cause {
@@ -608,6 +621,18 @@ impl Channel {
             .retain(|d| d.document_id != id || d.job_id != rejection.job);
     }
     /// The peer refuses the document, and no attempt runs at the moment.
+    pub fn remedy(&self, letter: &DeadLetter) -> Remedy {
+        let document = letter.document_id.as_str();
+        let refused = |r: &Rejection| r.job == letter.job_id && !r.reported;
+        let waits = |q: &Quarantine| q.job == letter.job_id;
+        if self.rejected.get(document).is_some_and(refused) {
+            Remedy::Send
+        } else if self.quarantined.get(document).is_some_and(waits) {
+            Remedy::Apply
+        } else {
+            Remedy::Report
+        }
+    }
     pub(crate) fn is_rejected(&self, id: &str) -> bool {
         self.rejected.get(id).is_some_and(Rejection::stops)
     }

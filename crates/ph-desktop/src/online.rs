@@ -41,6 +41,10 @@ impl<T: Send + 'static> Pending<T> {
         }
         self.value.as_ref()
     }
+    pub fn take(&mut self) -> Option<T> {
+        self.get();
+        self.value.take()
+    }
 }
 impl<T> Drop for Pending<T> {
     fn drop(&mut self) {
@@ -57,6 +61,8 @@ pub(crate) struct Online {
     pub manager: ph_runtime::PackageManager,
     /// Only for a person who signed in, as in Connect.
     pub token: Option<Token>,
+    /// The database of the account, if the store is a file of SQLite.
+    pub database: Option<std::path::PathBuf>,
 }
 impl Online {
     pub fn new(ws: &crate::Workspace) -> Self {
@@ -66,6 +72,7 @@ impl Online {
             sync: ws.sync.clone(),
             manager: runtime.manager.clone(),
             token: signed.then(|| Arc::new(runtime.token_provider(60, None)) as Token),
+            database: runtime.config.sqlite_file(),
         }
     }
     /// The connection to a drive that a person adds. It has no ID of a drive

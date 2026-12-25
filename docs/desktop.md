@@ -306,7 +306,7 @@ The switch is off at first, and only for the person who turns it on. The timelin
 | **Package Manager** | The packages that run, with their version, publisher, document types and editors, and the ones that you can install                                                       |
 | **Default Editors** | A choice for each document type that has two or more editors. The app remembers it. Connect has one choice, and only for the editor of document models                    |
 | **Danger Zone**     | [Clear the storage](#clear-the-storage), or delete a drive                                                                                                                |
-| **About**           | The version of the app, of the web view of the system and of each package, and the version of each server. A build with the variable `PH_GIT_HASH` also shows this commit |
+| **About**           | The version of the app, of the web view of the system and of each package, and the version of each server. A build with the variable `PH_GIT_HASH` also shows this commit. **Open Inspector** opens [the inspector](#look-into-the-store) |
 | **Account**         | The address and the end of the sign-in, and [the sign-in without a browser](#sign-in-without-a-browser)                                                                   |
 
 #### Install a package
@@ -322,6 +322,31 @@ The dialog names the package, its version and its source, because a package runs
 As in Connect, the keys of the account stay, and you stay signed in. The installed packages and your choices for the look and the editors stay too. The connections to servers go, so add your drives again.
 
 The app can clear only a store in the folder of its profile. For a profile in memory and for a PostgreSQL or Hypercore store the page says so.
+
+#### Look into the store
+
+**Open Inspector** in **Settings > About** shows what the app keeps and what it does with it. As in Connect, everyone has this button. The inspector has the pages of Connect that apply to a store on this computer:
+
+| Page of Connect | In this app | Reason |
+| --- | --- | --- |
+| **Database** | Yes, only to read | A change in a table would go around the history of the documents, so **Import** and **Export** are missing |
+| **Remotes** | Yes | The connections to servers, with their dead letters |
+| **Queue** | Yes | The jobs that change documents |
+| **Integrity** | Yes | A comparison of a document with its history |
+| **Processors** | No | Only an app with its own services has processors. The [inspector of its Switchboard](operations.md#view-a-server-in-reactor-monitor) shows them |
+| **Catch-up** | No | It shows how far the processors are |
+| **Worker** | No | The page of Connect has a worker in the browser. This app has none |
+
+- **Database** has the tables of a SQLite file. For another type of store the page says that it is not available here. It reads 25 rows at a time and counts the rows only once for each table and filter, so a large table opens fast. A value ends after 1,000 characters. **Copy row** copies the whole row, and **Copy All** all rows of the filter up to 32 MB. `LIKE` does not distinguish between capital and small letters.
+- **Remotes** has each server. **Pull** exchanges the changes with all servers now, and **Remove** ends the connection to one. To add a server, add its drive. **View** shows the versions that both sides know, the state of the connection and how many operations wait. There is no pause for one direction.
+- **A dead letter** tells that a document stopped, and **View** shows its details. It has the actions that help:
+  - The app cannot apply received operations, for example because it does not have the model. **Try again** applies them, for example after you installed the package. **Discard** drops them after a question, and the document goes on after them.
+  - The server refused a document. **Try again** sends it again. The app also does this by itself.
+  - The letter is only a report, for example of a failure at the server. **Discard** removes the report and changes no document.
+- **Queue** shows at most 100 jobs, the running ones first, and the number of all jobs. **Pause** lets no new job start. The queue goes on when you close the inspector or open another page of it.
+- **Integrity** compares what the app keeps of a document with a replay of its operations. Both **Rebuild** buttons do the same here: they replay the document and write its state again. The operations do not change.
+
+The inspector reads only the page in front. When you close it, it stops its work and closes its connection to the file. Only a repair or a rebuild that you started goes on to its end.
 
 ## Share documents and files
 

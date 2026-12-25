@@ -295,6 +295,16 @@ for (const name of [
   icons.push(["RENOWN_LIGHT", part(paths.filter(plain))]);
   icons.push(["RENOWN_STAR", part(paths.filter((path) => !plain(path)))]);
 }
+// A light line below the slash of this icon hides a part of the tree. It has
+// the color of one theme, so the font does without it.
+{
+  const parts = outline(
+    component(join(folder, "TreeViewSlash.tsx")),
+    () => true,
+  );
+  const dark = parts.filter(([color]) => color === "currentcolor");
+  icons.push(["TREE_VIEW_SLASH", dark.flatMap(([, contours]) => contours)]);
+}
 // The icons of documents have more colors. Each part with another color is a
 // glyph of its own.
 const layered = [
