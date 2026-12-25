@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 pub use ph_drive as drive;
 #[cfg(not(target_arch = "wasm32"))]
 pub use ph_sync_graphql::Changes;
-pub use ph_sync_graphql::{DriveInfo, Graphql};
+pub use ph_sync_graphql::{DriveInfo, Graphql, Refused};
 pub use ph_wire::{Action, ConsistencyToken, DocumentKey, Operation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

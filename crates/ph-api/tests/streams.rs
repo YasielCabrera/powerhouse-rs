@@ -1,8 +1,9 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use futures::StreamExt;
 use ph_api::{
-    Api, ApiBuilder, Events, FieldRequest, Host, RequestContext, Subgraph, Value, async_trait,
-    json, sdk::Reactor,
+    Api, ApiBuilder, Events, FieldRequest, Host, Identity, Request, RequestContext, Subgraph,
+    Value, async_trait, json,
+    sdk::{Action, Client, Reactor},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
@@ -93,5 +94,41 @@ async fn retired_graph_ends_only_its_own_events_and_shutdown_drains_idle_streams
     );
     timeout(Duration::from_secs(3), server.stop()).await??;
     completes(blue).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_subscription_that_falls_behind_ends_with_a_code() -> Result<()> {
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let client = Client::new(reactor.clone());
+    let key = client.create_named("lab/sprint", "Plan").await?.key();
+    let edit = async || {
+        let edit = Action::new("SET_GOAL", json!({"goal":"Ship"}));
+        client.apply(&key, edit).await
+    };
+    let api = Api::new(Host::open(reactor))?;
+    let request = Request::new("subscription{documentChanges{type}}")
+        .data(api.host.request(Identity::default()));
+    let mut events = api.schema("r")?.execute_stream(request);
+    // The subscription starts when something reads it.
+    let first = loop {
+        tokio::select! {
+            event = events.next() => break event.context("the subscription ended")?,
+            _ = tokio::time::sleep(Duration::from_millis(10)) => edit().await?,
+        };
+    };
+    ensure!(first.errors.is_empty(), "{:?}", first.errors);
+    // More events than the Reactor keeps for a subscriber.
+    for _ in 0..1100 {
+        edit().await?;
+    }
+    let last = loop {
+        let event = events.next().await.context("no error at the end")?;
+        if !event.errors.is_empty() {
+            break serde_json::to_value(&event.errors[0])?;
+        }
+    };
+    assert_eq!(last["extensions"]["code"], "SUBSCRIPTION_LAGGED", "{last}");
+    assert!(events.next().await.is_none());
     Ok(())
 }

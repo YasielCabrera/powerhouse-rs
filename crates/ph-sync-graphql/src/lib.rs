@@ -37,10 +37,27 @@ pub struct WrongBackend {
 #[derive(thiserror::Error, Debug, Clone)]
 #[error("{text}")]
 pub struct Refused {
+    /// The HTTP status. It is 200 for a subscription that was open.
     pub status: u16,
-    /// The `extensions.code` of the first GraphQL error, if it has one.
+    /// The `extensions.code` of the first GraphQL error, if it has one. When
+    /// the server closed the connection of a subscription, it is the reason,
+    /// such as `credential-revoked`.
     pub code: Option<String>,
     text: String,
+}
+impl Refused {
+    /// The first error of a GraphQL answer.
+    fn first(status: http::StatusCode, errors: &Value) -> Option<Self> {
+        let error = errors.as_array()?.first()?;
+        let code = error["extensions"]["code"].as_str();
+        let name = code.unwrap_or("GraphqlError");
+        let text = error["message"].as_str().unwrap_or("request failed");
+        Some(Self {
+            status: status.as_u16(),
+            code: code.map(str::to_owned),
+            text: format!("{name}: {text}"),
+        })
+    }
 }
 
 /// Whether the server gave no usable answer: the network failed, the time ran
@@ -226,12 +243,12 @@ impl Graphql {
                 MAX_BODY,
             )
             .await?;
-        let failure = |code: Option<&str>, text| Refused {
+        let failure = |text| Refused {
             status: status.as_u16(),
-            code: code.map(str::to_owned),
+            code: None,
             text,
         };
-        let plain = || failure(None, format!("GraphQL HTTP {status}"));
+        let plain = || failure(format!("GraphQL HTTP {status}"));
         ensure!(explained(status), plain());
         let refused = status.as_u16() == 400;
         let mut body: Value = match parse(&bytes) {
@@ -250,21 +267,13 @@ impl Graphql {
                 }
                 .into());
             }
-            bail!(failure(
-                None,
-                "unrecognized GraphQL HTTP 421 refusal".into()
-            ))
+            bail!(failure("unrecognized GraphQL HTTP 421 refusal".into()))
         }
-        if let Some(error) = body["errors"].as_array().and_then(|v| v.first()) {
-            let code = error["extensions"]["code"].as_str();
-            let name = code.unwrap_or("GraphqlError");
-            let text = error["message"].as_str().unwrap_or("request failed");
-            let text = if refused {
-                format!("GraphQL HTTP {status}: {name}: {text}")
-            } else {
-                format!("{name}: {text}")
-            };
-            bail!(failure(code, text))
+        if let Some(mut error) = Refused::first(status, &body["errors"]) {
+            if refused {
+                error.text = format!("GraphQL HTTP {status}: {}", error.text);
+            }
+            bail!(error)
         }
         ensure!(!refused, plain());
         serde_json::from_value(body["data"][field].take())

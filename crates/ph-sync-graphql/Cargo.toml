@@ -37,4 +37,5 @@ web-sys = { version = "0.3", features = [
 ph-api = { path="../ph-api" }
 ph-sdk = { path="../ph-sdk" }
 ph-examples = { path="../ph-examples" }
+ph-identity = { path="../ph-identity" }
 ph-store-sqlite = { path="../ph-store-sqlite" }

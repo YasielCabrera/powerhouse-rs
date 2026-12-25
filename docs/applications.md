@@ -272,6 +272,26 @@ This example creates a new drive on each run. Reuse its ID for subsequent edits.
 
 For dashboards without an offline store, see the [online Rust client](../crates/ph-remote/examples/online.rs). It exercises the GraphQL client against both server implementations. A remote client needs a reachable endpoint.
 
+### Follow changes without a gap
+
+A server ends a subscription for a reason that it tells. `subscribe` of `ph_remote::Graphql` then gives an error that is a `ph_remote::Refused`, and its `code` has the reason:
+
+| `code` | Meaning | What to do |
+| --- | --- | --- |
+| `credential-revoked` or `UNAUTHENTICATED` | The token ended, or somebody took back its access | Subscribe with a new token |
+| `UNAUTHENTICATED` with the HTTP status 401 | The token had already ended when the subscription started | Subscribe with a new token |
+| `SUBSCRIPTION_LAGGED` | The client took its changes slower than they came, and more than 1,024 waited | Subscribe again |
+| `shutdown` or `SERVER_SHUTDOWN` | The server stops | Subscribe again after a pause |
+| None, or another error | The connection was lost. A client that takes nothing for 10 seconds, or does not answer a ping for 12, also loses it | Subscribe again after a pause |
+
+**The server ends each subscription when its token ends, and the token of a subscription cannot be replaced.** To miss nothing, an app does the following before that time:
+
+1. It makes a new token and opens a second subscription.
+2. It waits until the second subscription gets changes, or for a second, because the server does not tell when a subscription starts.
+3. It reads the current state, and then closes the first subscription.
+
+After an end that it did not expect, an app also subscribes first and then reads the current state. After a restart of the server, all clients do this at the same moment, so read only the documents that the app shows. The [clients of the load test](../crates/ph-switchboard/examples/load_clients.rs) do both.
+
 ### Send a signed edit without a local database
 
 `ph-remote` can talk to an existing Switchboard. Supply a `ph_remote::Client` configured for the server's `/graphql/r` endpoint and the application's `Identity`. This example uses the Sprint model on a peer where that signer can write.
