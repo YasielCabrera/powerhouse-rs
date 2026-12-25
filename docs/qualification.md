@@ -138,11 +138,12 @@ cargo run --release -p ph-switchboard --example scale
 cargo run --release -p ph-switchboard --example scale -- children 5000
 ```
 
-Without arguments, every case runs with the sizes of this table. The times are from one Apple Silicon Mac, except those of `analytics`, `processors` and `live`, which are from a Linux x64 machine, and those of `pages`, which are from a Windows x64 machine. Compare the two sizes, not the times with those of another machine.
+Without arguments, every case runs with the sizes of this table. The times are from one Apple Silicon Mac, except those of `parallel`, `analytics`, `processors` and `live`, which are from a Linux x64 machine, and those of `pages`, which are from a Windows x64 machine. Compare the two sizes, not the times with those of another machine.
 
 | Case | Smaller | Larger |
 | --- | --- | --- |
 | `children`: create a document in a drive | 53 ms, the first 100 | 57 ms, the last 100 of 5,000 |
+| `parallel`: create a document in a drive, eight at once | 31 ms, the first 100 | 37 ms, the last 100 of 10,000 |
 | `list`: 50 children of one drive | 2.8 ms, 1,000 documents on the server | 3.3 ms, 10,000 documents |
 | `pages`: one node of a drive | 1.6 ms, 500 files | 1.5 ms, 2,000 files |
 | `pages`: 50 nodes of a drive | 11 ms, 500 files | 10 ms, 2,000 files |

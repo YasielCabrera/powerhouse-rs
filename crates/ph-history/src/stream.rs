@@ -99,6 +99,40 @@ pub struct Delta {
     pub rows: Vec<Operation>,
     pub incoming: BTreeSet<String>,
 }
+impl Delta {
+    /// Append new operations of one scope, and again every operation that sorts
+    /// after the first of them. `original` has the effective rows from the
+    /// physical index `first` on, and `next` is the next physical index.
+    pub(crate) fn insert(
+        &mut self,
+        mut incoming: Vec<Operation>,
+        original: &[&Operation],
+        first: u32,
+        next: u32,
+    ) -> Result<usize> {
+        incoming.sort_by(order);
+        let Some(earliest) = incoming.first() else {
+            return Ok(0);
+        };
+        let pivot = original.partition_point(|op| order(op, earliest) == Ordering::Less);
+        let start = original[..pivot].last().map_or(first, |op| op.index + 1);
+        incoming.extend(original[pivot..].iter().map(|op| (*op).clone()));
+        incoming.sort_by(order);
+        for (offset, mut op) in incoming.into_iter().enumerate() {
+            op.index = next
+                .checked_add(u32::try_from(offset)?)
+                .context("stream overflow")?;
+            op.skip = if offset == 0 { next - start } else { 0 };
+            op.hash.clear();
+            op.error = None;
+            op.error_code = None;
+            op.error_name = None;
+            op.denied_reason = None;
+            self.rows.push(op);
+        }
+        Ok(original.len() - pivot)
+    }
+}
 impl History {
     pub fn from_rows(rows: impl IntoIterator<Item = Operation>) -> Result<Self> {
         let mut result = Self::default();
@@ -267,22 +301,8 @@ impl History {
                     ))
                 );
             }
-            let start = original[..pivot].last().map(|op| op.index + 1).unwrap_or(0);
             let next = u32::try_from(stored.len())?;
-            incoming.extend(original[pivot..].iter().map(|op| (*op).clone()));
-            incoming.sort_by(order);
-            for (offset, mut op) in incoming.into_iter().enumerate() {
-                op.index = next
-                    .checked_add(u32::try_from(offset)?)
-                    .context("stream overflow")?;
-                op.skip = if offset == 0 { next - start } else { 0 };
-                op.hash.clear();
-                op.error = None;
-                op.error_code = None;
-                op.error_name = None;
-                op.denied_reason = None;
-                delta.rows.push(op);
-            }
+            delta.insert(incoming, &original, 0, next)?;
         }
         delta.rows.sort_by(merged_order);
         Ok(delta)

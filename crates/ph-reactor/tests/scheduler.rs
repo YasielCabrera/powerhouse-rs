@@ -47,6 +47,9 @@ fn plan(label: &str, key: &DocumentKey, parents: &[&str]) -> Plan {
 }
 
 fn counted(callback: impl Fn() + Send + Sync + 'static) -> Result<Reactor> {
+    counted_with(config(), callback)
+}
+fn counted_with(config: Config, callback: impl Fn() + Send + Sync + 'static) -> Result<Reactor> {
     let model = ph_examples::sprint()?;
     let mut catalog = Registry::new();
     catalog.register(Model::new(
@@ -57,7 +60,7 @@ fn counted(callback: impl Fn() + Send + Sync + 'static) -> Result<Reactor> {
             model.reduce(state, action, ctx)
         },
     )?)?;
-    Reactor::builder(catalog).config(config()).build()
+    Reactor::builder(catalog).config(config).build()
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -112,7 +115,10 @@ async fn independent_documents_reduce_in_parallel_under_a_shared_limit() -> Resu
 async fn timestamp_ties_use_utf16_order_and_replay_on_older_or_damaged_checkpoints() -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let visits = calls.clone();
-    let r = counted(move || {
+    // A stored state would shorten the replays.
+    let mut whole = config();
+    whole.keyframes.default.interval = Some(u32::MAX);
+    let r = counted_with(whole, move || {
         visits.fetch_add(1, SeqCst);
     })?;
     let key = sprint(&r).await?;

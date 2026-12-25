@@ -112,6 +112,30 @@ impl Checkpoint {
         }
         Ok(())
     }
+    /// Go on after these rows. It then has no checksum yet.
+    pub(crate) fn follow(
+        &mut self,
+        rows: &[Operation],
+        groups: BTreeMap<String, GroupMark>,
+    ) -> Result<()> {
+        for row in rows {
+            self.cover(&row.action)?;
+        }
+        self.groups = groups;
+        self.checksum.clear();
+        self.unsealed = true;
+        Ok(())
+    }
+    /// Make it valid for this state in a store.
+    pub(crate) fn seal_for(
+        &mut self,
+        doc: &Document,
+        targets: &BTreeMap<String, Targets>,
+    ) -> Result<()> {
+        self.checksum = self.seal(doc, targets)?;
+        self.unsealed = false;
+        Ok(())
+    }
     /// Construct only from a complete replay with this evidence.
     pub fn from_projection(
         p: &Projection,
@@ -268,8 +292,7 @@ impl Replay<'_> {
         let Projection {
             document, targets, ..
         } = &suffix.projection;
-        suffix.next.checksum = suffix.next.seal(document, targets)?;
-        suffix.next.unsealed = false;
+        suffix.next.seal_for(document, targets)?;
         Ok(Some(suffix))
     }
     /// The same for a state that stays in memory. Its checkpoint has no

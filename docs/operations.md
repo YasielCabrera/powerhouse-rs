@@ -1249,6 +1249,10 @@ Some settings stop startup instead, because continuing would be unsafe:
 
 **Limit how late an edit can be.** A late edit goes to its place in time, and the server applies the later operations of that scope again. An edit that would move more than `node.maxRewind` operations is refused. The default is 1,000, as in TypeScript, so that a mixed fleet agrees. Earlier Rust versions used 50,000. An operation that an earlier late edit moved already does not count again.
 
+**A late edit costs about the same in a long history.** The server starts again at the last keyframe before the edit, and not at the first operation. Only a late change of permissions, of the document itself or of the links in a drive replays everything. The first late edit after an update of the server or of a model can do that once, too.
+
+**An action that the server makes itself is not late.** The entry of a new document in its drive gets its time when it joins the queue of the drive, so many clients can create documents in one drive at once. The time is then also later than the last operation of the drive, if the clock of its author is up to 5 seconds ahead. An action that a client or a peer sends keeps its time, and so does every signed action.
+
 - **A local or client edit** fails with `ExcessiveReshuffleError`, and the message names the setting.
 - **An edit from a peer** waits on the server that refused it, with a dead letter of the type `EXCESSIVE_SHUFFLE`. The document of the author still has the edit and shows an error. To accept it, raise `node.maxRewind` on that server and restart it. The server then applies the waiting edits.
 - **History that is already stored** is not affected. A store, a backup, an exported document and a new peer keep an order that was made with a higher limit, up to 50,000 operations for one edit.

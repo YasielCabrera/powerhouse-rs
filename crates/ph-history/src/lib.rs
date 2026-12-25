@@ -3,10 +3,12 @@
 mod checkpoint;
 mod document;
 mod draft;
+mod late;
 mod links;
 mod members;
 mod placement;
-pub use checkpoint::Checkpoint;
+pub use checkpoint::{Checkpoint, Suffix};
+pub use late::{Late, LateEdit, Prefix};
 pub use links::{EdgeChange, Link};
 pub use members::{GroupMark, MemberChange, Membership};
 pub use placement::{DriveLayout, declared_node, detach_file, edges};

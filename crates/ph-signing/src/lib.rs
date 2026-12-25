@@ -158,6 +158,14 @@ impl Identity {
         context.insert("signer".into(), serde_json::to_value(signer)?);
         Ok(())
     }
+    /// Replace the signature that this identity made, after a change of the
+    /// action.
+    pub fn sign_again(&self, doc: &str, branch: &str, action: &mut Action) -> Result<()> {
+        let (did, _, last) = signed(action).map_err(|(_, reason)| anyhow::anyhow!(reason))?;
+        ensure!(did == self.did(), "another key signed the action");
+        let previous = last.split(", ").nth(3).unwrap_or_default().to_owned();
+        self.sign_for(doc, branch, action, &previous)
+    }
 }
 
 /// Verify the last signature against the document and the signed action.

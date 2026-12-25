@@ -3,19 +3,21 @@
 //! the job's final event across its streams. Ordinal reads can therefore
 //! never see an action that had not yet happened at their requested ordinal.
 use crate::{
-    Document, DocumentKey, HEAD, Operation, Reactor, Targets, event_row,
-    execution::{Head, account},
+    Action, Document, DocumentKey, HEAD, Operation, Reactor, Targets,
+    admission::Input,
+    event_row,
+    execution::{Evaluated, Head, account, lacks_account, moved_accounts},
     links::Linked,
     states::Kept,
 };
 use anyhow::{Context, Result, ensure};
-use ph_history::{Checkpoint, Evidence, Replay};
+use ph_history::{Checkpoint, Evidence, Late, LateEdit, Replay, SubjectBindings};
 use ph_store::{Commit, Entry, Stream};
-use ph_wire::{Fault, state_hash};
+use ph_wire::{Fault, GLOBAL, LOCAL, parse_millis, state_hash};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
@@ -148,7 +150,279 @@ fn forget(batch: &mut Commit, key: &str) {
     batch.delete(DATA, key).delete(INDEX, key);
 }
 
+fn put_frame(
+    saved: Saved,
+    scope: &str,
+    revision: u32,
+    anchor: &Operation,
+    batch: &mut Commit,
+) -> Result<String> {
+    let key = saved.document.key();
+    let name = slot(&key, scope, revision)?;
+    let mut meta = Meta {
+        key,
+        document_type: saved.document.header.document_type.clone(),
+        scope: scope.to_owned(),
+        revision,
+        anchor_scope: anchor.action.scope.clone(),
+        anchor_index: anchor.index,
+        anchor_id: anchor.id.clone(),
+        bytes: 0,
+        checksum: String::new(),
+        format: FORMAT,
+    };
+    let data = json!(saved);
+    meta.seal(&name, &data)?;
+    batch.put(INDEX, &name, json!(meta)).put(DATA, &name, data);
+    Ok(name)
+}
+
+/// All rows after a keyframe, and the accounts of their signers.
+type Tail = (Vec<Operation>, SubjectBindings);
+
 impl Reactor {
+    /// Add edits that are older than the newest operation without a replay of
+    /// the whole history. It starts at the last keyframe before them. `None` if
+    /// only the whole history gives the result.
+    pub(crate) async fn insert_late(
+        &self,
+        input: &Input,
+        head: &Head,
+        actions: &[Action],
+        batch: &mut Commit,
+    ) -> Result<Option<Evaluated>> {
+        let (key, options) = (&input.key, self.config().replay);
+        let kind = &head.document.header.document_type;
+        let content = |action: &Action| matches!(action.scope.as_str(), GLOBAL | LOCAL);
+        // The members of a group are stored as the changes in their order.
+        if head.checkpoint.is_none()
+            || kind == ph_policy::GROUP_DOCUMENT_TYPE
+            || !actions.iter().all(content)
+        {
+            return Ok(None);
+        }
+        let mut start = None;
+        if let Some((at, from)) = self.stored_before(key, head, actions).await? {
+            let tail = self.tail(key, head, at, &from).await?;
+            start = tail.map(|tail| (from, tail, false));
+        }
+        if start.is_none()
+            && let Some((at, from)) = self.derive_before(key, head, actions).await?
+        {
+            let tail = self.tail(key, head, at, &from).await?;
+            start = tail.map(|tail| (from, tail, true));
+        }
+        let Some((from, (tail, mut accounts), derived)) = start else {
+            return Ok(None);
+        };
+        accounts.extend(input.bindings.clone());
+        let every = tail.iter().map(|row| &row.action).chain(actions);
+        let every: Vec<_> = every.cloned().collect();
+        let Some(checkpoint) = from.checkpoint else {
+            return Ok(None);
+        };
+        let mut guards = Commit::default();
+        let state = &from.document.state;
+        let groups = self.memberships_after(&checkpoint, state, &every, &mut guards);
+        let Some(groups) = groups.await? else {
+            return Ok(None);
+        };
+        let evidence = Evidence {
+            bindings: accounts,
+            groups,
+        };
+        let (registry, actions) = (self.registry(), actions.to_vec());
+        let max_rewind = self.config().max_rewind;
+        let interval = self.config().keyframes.rule(kind).interval;
+        let middle = derived || tail.len() >= interval as usize;
+        let late = self.compute(move || {
+            let replay = Replay {
+                registry: &registry,
+                options,
+            };
+            let edit = LateEdit {
+                actions: &actions,
+                tail: &tail,
+                max_rewind,
+                middle,
+            };
+            let (doc, targets) = (&from.document, &from.targets);
+            let late = replay.insert_late(&checkpoint, doc, targets, edit, &evidence)?;
+            Ok(late.map(|late| {
+                let moved = moved_accounts(&late.suffix.delta, &evidence.bindings);
+                (late, moved)
+            }))
+        });
+        let Some((Late { suffix, middle }, moved)) = late.await? else {
+            return Ok(None);
+        };
+        if !suffix.projection.links.is_empty() {
+            return Ok(None);
+        }
+        batch.guards.extend(guards.guards);
+        // Without it, every edit after one from the future starts here again.
+        if let Some(prefix) = middle {
+            let saved = Saved {
+                document: prefix.document,
+                links: Some(head.links),
+                targets: prefix.targets,
+                checkpoint: Some(prefix.checkpoint),
+                groups: BTreeSet::new(),
+            };
+            let (scope, anchor) = (&prefix.anchor.action.scope, &prefix.anchor);
+            put_frame(saved, scope, anchor.index, anchor, batch)?;
+        }
+        let head = Head {
+            document: suffix.projection.document.without_links(),
+            targets: suffix.projection.targets.clone(),
+            checkpoint: Some(suffix.next),
+            newest: None,
+            bindings: Default::default(),
+            ..head.clone()
+        };
+        Ok(Some(Evaluated {
+            delta: suffix.delta,
+            projection: suffix.projection,
+            head,
+            moved,
+            appended: true,
+        }))
+    }
+
+    /// The rows after a keyframe of this head. `None` if only the events before
+    /// it tell the account of a signer.
+    async fn tail(
+        &self,
+        key: &DocumentKey,
+        head: &Head,
+        mut after: u64,
+        from: &Kept,
+    ) -> Result<Option<Tail>> {
+        let (mut tail, mut accounts) = (vec![], SubjectBindings::new());
+        let (mut told, mut open) = (HashSet::new(), HashSet::new());
+        let mut unknown = false;
+        loop {
+            let store = self.store();
+            let page = store.document(&key.document_id, &key.branch, after, 256);
+            let page = page.await?;
+            let done = page.len() < 256;
+            for event in page {
+                after = event.ordinal;
+                let id = event.operation_id.clone();
+                if let Some(account) = account(&event) {
+                    accounts.insert(id.clone(), account.to_owned());
+                } else {
+                    unknown = true;
+                }
+                match lacks_account(&event) {
+                    true => open.insert(id),
+                    false => told.insert(id),
+                };
+                tail.push(event_row(&event)?.operation);
+            }
+            if done {
+                break;
+            }
+        }
+        let stored: u32 = head.document.revisions.values().sum();
+        let found: u32 = from.document.revisions.values().sum();
+        if found as usize + tail.len() != stored as usize {
+            return Err(ph_store::StoreError::Conflict("history advanced".into()).into());
+        }
+        if !open.is_subset(&told) {
+            return Ok(None);
+        }
+        if unknown {
+            // The same order as for the whole log.
+            accounts.extend(self.earlier_accounts(key, Some(head)).await?);
+        }
+        Ok(Some((tail, accounts)))
+    }
+
+    /// The last keyframe that these actions can follow, and its place.
+    async fn stored_before(
+        &self,
+        key: &DocumentKey,
+        head: &Head,
+        actions: &[Action],
+    ) -> Result<Option<(u64, Kept)>> {
+        /// Beyond this many keyframes the whole history costs no more.
+        const FRAMES: u32 = 16;
+        let options = self.config().replay;
+        let mut place = u64::MAX;
+        let mut newest = None;
+        for steps in 0..FRAMES {
+            let Some((at, kept, links)) = self.keyframe_before(key, head, place).await? else {
+                return Ok(None);
+            };
+            // A link between them would also need a new position.
+            if links != Some(head.links) {
+                return Ok(None);
+            }
+            let before = kept.checkpoint.as_ref();
+            if before.is_some_and(|checkpoint| checkpoint.can_append(options, actions)) {
+                return Ok(Some((at, kept)));
+            }
+            // First one by one, and then with twice the distance each time.
+            let newest = *newest.get_or_insert(at);
+            let distance = if steps < 4 { 0 } else { newest - at };
+            let Some(next) = at.checked_sub(distance.saturating_add(1)) else {
+                return Ok(None);
+            };
+            place = next;
+        }
+        Ok(None)
+    }
+
+    /// The same without a keyframe, for example if one of the first operations
+    /// came from the future. This replays the history before the actions, so
+    /// it pays only if the caller then stores a keyframe.
+    async fn derive_before(
+        &self,
+        key: &DocumentKey,
+        head: &Head,
+        actions: &[Action],
+    ) -> Result<Option<(u64, Kept)>> {
+        let kind = &head.document.header.document_type;
+        let interval = self.config().keyframes.rule(kind).interval as usize;
+        let times = actions.iter().map(|a| parse_millis(&a.timestamp_utc_ms));
+        let times: Vec<_> = times.collect::<Result<_>>()?;
+        let Some(first) = times.into_iter().min() else {
+            return Ok(None);
+        };
+        let mut last = BTreeMap::new();
+        let (mut place, mut after, mut rows) = (None, 0, 0);
+        loop {
+            let store = self.store();
+            let page = store.document(&key.document_id, &key.branch, after, 1024);
+            let page = page.await?;
+            let done = page.len() < 1024;
+            for event in page {
+                after = event.ordinal;
+                rows += 1;
+                let action = event_row(&event)?.operation.action;
+                // A replay appends the operations that it moves, so the last
+                // row of a scope always has its latest time.
+                last.insert(action.scope, parse_millis(&action.timestamp_utc_ms)?);
+                if last.values().all(|time| *time < first) {
+                    place = Some((after, rows));
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        let Some((at, _)) = place.filter(|(_, before)| *before >= interval) else {
+            return Ok(None);
+        };
+        let log = self.log_through(key, Some(head), at).await?;
+        let (_, before) = Box::pin(self.derive(key, log, &mut Commit::default())).await?;
+        let options = self.config().replay;
+        let checkpoint = before.checkpoint.as_ref();
+        let follows = checkpoint.is_some_and(|cp| cp.can_append(options, actions));
+        Ok(follows.then(|| (at, Kept::new(before))))
+    }
+
     /// One for each scope that reached a multiple of the interval since
     /// `previous`. A job with many operations can pass it.
     pub(crate) async fn write_keyframes<'a>(
@@ -176,28 +450,14 @@ impl Reactor {
             if revision == 0 || !(passed || revision.is_multiple_of(rule.interval)) {
                 continue;
             }
-            let name = slot(&key, scope, revision)?;
-            let data = json!(Saved {
+            let saved = Saved {
                 document: doc.clone(),
                 links: Some(head.links),
                 targets: head.targets.clone(),
                 checkpoint: head.checkpoint.clone(),
                 groups: BTreeSet::new(),
-            });
-            let mut meta = Meta {
-                key: key.clone(),
-                document_type: ty.clone(),
-                scope: scope.clone(),
-                revision,
-                anchor_scope: anchor.action.scope.clone(),
-                anchor_index: anchor.index,
-                anchor_id: anchor.id.clone(),
-                bytes: 0,
-                checksum: String::new(),
-                format: FORMAT,
             };
-            meta.seal(&name, &data)?;
-            batch.put(INDEX, &name, json!(meta)).put(DATA, &name, data);
+            let name = put_frame(saved, scope, revision, anchor, batch)?;
             if let Some(keep) = rule.keep {
                 let mut remaining = keep - 1;
                 let mut after = None;
@@ -326,9 +586,17 @@ impl Reactor {
         key: &DocumentKey,
         ordinal: u64,
     ) -> Result<Option<(u64, Kept, Option<Linked>)>> {
-        let Some(current) = self.head(key).await?.1 else {
-            return Ok(None);
-        };
+        match self.head(key).await?.1 {
+            Some(current) => self.keyframe_before(key, &current, ordinal).await,
+            None => Ok(None),
+        }
+    }
+    async fn keyframe_before(
+        &self,
+        key: &DocumentKey,
+        current: &Head,
+        ordinal: u64,
+    ) -> Result<Option<(u64, Kept, Option<Linked>)>> {
         let mut best: Option<(u64, String, Meta)> = None;
         for scope in current.document.revisions.keys() {
             let kind = &current.document.header.document_type;
