@@ -179,8 +179,12 @@ export class ReactorHost {
       await requireAdmin(this.options, "db.query");
     return this.queryDatabase(sql, params);
   }
+  // A port that has asked for nothing yet can be one that gives the profile.
+  // Its page takes the first message for the answer, so it gets only the name
+  // of the next worker. A page that opens a session later reads the new state.
   broadcast(message) {
-    for (const client of this.clients) client.post(message);
+    for (const client of this.clients)
+      if (client.asked || message.workerGen) client.post(message);
   }
   authorize() {
     if (this.locked) throw Error("SessionRequiredError");
@@ -692,6 +696,7 @@ export class Connection {
         this.close(false);
         return;
       }
+      this.asked = true;
       this.message(e.data);
     };
     port.addEventListener("message", this.receive);
