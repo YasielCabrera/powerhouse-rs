@@ -361,6 +361,8 @@ The worker syncs each remote on its own schedule. An application can set these v
 
 A retry waits for a random time between half of its delay and all of it, so that many clients do not come back to a server at the same moment. The delay starts again when the browser is online again, when a tab starts the worker and with each new edit for that server. An edit is sent within the interval of the site, also to a manual remote.
 
+**The first download of a large drive takes time.** The worker stores up to 16 documents at once, so 300 small documents take about 7 seconds on a fast computer. A link to one of them opens the document when it arrives. As in TypeScript, Connect waits for it until 15 seconds after the drive itself arrived, and then shows the drive. The download goes on, and the link works after it.
+
 ### When a server refuses a drive
 
 When a server refuses a new drive because the user has no access, Connect asks the user to sign in. **The browser keeps the drive.** The worker tries it again after a delay, at the next start and after the sign-in, and the user does not enter the address again. `sync.add` still fails with `RemoteAccessError`, as in TypeScript. The refused drive is in the list of remotes in the inspector, and the user can remove it there. While it is in that list, Connect does not add the same drive a second time, so another try in the dialog shows no new question. Use the sign-in of Connect instead.
