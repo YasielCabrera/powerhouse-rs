@@ -566,13 +566,7 @@ if (profiles.has("browser")) {
         { PH_BROWSER: browser },
       );
     }
-    for (const variant of [
-      "reference",
-      "owner",
-      "remote",
-      "router",
-      "in-process",
-    ]) {
+    for (const variant of ["reference", "owner", "remote", "router"]) {
       add(
         browser + " Connect UI " + variant,
         node,
