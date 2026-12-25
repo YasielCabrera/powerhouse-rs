@@ -8,7 +8,7 @@ use crate::work::{Finished, Jobs, Step};
 use crate::workspace::{Command, Snapshot, Workspace, is_drive};
 use anyhow::Result;
 use futures::FutureExt;
-use ph_runtime::SyncReport;
+use ph_runtime::{SyncReport, Writer};
 use ph_sdk::{CancellationToken, Event};
 use serde_json::Value;
 use std::{
@@ -137,6 +137,9 @@ pub enum Update {
         channel: String,
         error: String,
     },
+    /// Whether the app can still write to its store.
+    Writer(Writer),
+    /// Nobody works for the window any more, and it did not ask for that.
     Closed,
 }
 struct ReturnPath {
@@ -144,6 +147,16 @@ struct ReturnPath {
     target: mpsc::Sender<Update>,
     /// For the account that is signed in now.
     online: watch::Sender<Online>,
+    /// The window asked for the end.
+    closing: bool,
+}
+impl Drop for ReturnPath {
+    /// Also after a panic, so that a window never waits for nobody.
+    fn drop(&mut self) {
+        if !self.closing {
+            self.send(Update::Closed);
+        }
+    }
 }
 impl ReturnPath {
     fn send(&self, msg: Update) {
@@ -269,6 +282,7 @@ pub(crate) fn launch(
         context,
         target,
         online,
+        closing: false,
     };
     let actor = actor(ws, start.catalog, start.events, receive, back);
     let job = executor.spawn(actor.boxed());
@@ -280,9 +294,9 @@ async fn actor(
     mut catalog: Catalog,
     mut events: broadcast::Receiver<Event>,
     mut commands: channel::UnboundedReceiver<Request>,
-    ui: ReturnPath,
+    mut ui: ReturnPath,
 ) -> Result<()> {
-    let mut lost: CancellationToken = ws.runtime.lost();
+    let mut writer = ws.runtime.writer();
     let mut servers = Servers::default();
     let mut jobs = Jobs::default();
     let mut uploads = Uploads::default();
@@ -305,9 +319,15 @@ async fn actor(
         // Nothing here waits for a server, a dialog or a large file. All of
         // that runs in `servers`, `jobs` and `uploads`.
         tokio::select! {
-            () = lost.cancelled() => {
-                ui.send(Update::Closed);
-                break;
+            Ok(()) = writer.changed() => {
+                let state = *writer.borrow_and_update();
+                ui.send(Update::Writer(state));
+                match state {
+                    Writer::Taken | Writer::Broken => break,
+                    // What the outage hid comes with the next snapshot.
+                    Writer::Ready => catalog.forget(),
+                    Writer::Waiting => continue,
+                }
             }
             request = commands.recv() => {
                 let Some(Request { cmd: command, answer: asked }) = request else { break };
@@ -337,7 +357,10 @@ async fn actor(
                     _ => None,
                 };
                 match &command {
-                    Command::Close => break,
+                    Command::Close => {
+                        ui.closing = true;
+                        break;
+                    }
                     Command::Sync => {
                         if servers.wake() {
                             ui.send(Update::Syncing);
@@ -431,7 +454,7 @@ async fn actor(
                 }
                 if account {
                     // The account can have a store of its own.
-                    lost = ws.runtime.lost();
+                    writer = ws.runtime.writer();
                     events = ws.runtime.reactor().subscribe();
                     ui.send(Update::Packages {
                         packages: ws.runtime.manager.packages(),

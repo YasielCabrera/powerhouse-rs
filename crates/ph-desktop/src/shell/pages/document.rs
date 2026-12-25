@@ -211,18 +211,14 @@ fn an_editor_that_stopped_shows_its_message_until_another_starts() -> Result<()>
     window.close()
 }
 
+/// The documents are on this computer, so a server is no reason for the
+/// message about a lost connection. Its state is beside each document.
 #[test]
-fn a_failed_exchange_has_a_message_and_a_button() -> Result<()> {
+fn a_server_that_fails_does_not_cover_the_page() -> Result<()> {
     // The server ends each connection without an answer.
     let server = std::net::TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/graphql/r", server.local_addr()?);
-    let visits = Arc::new(AtomicUsize::new(0));
-    let count = visits.clone();
-    std::thread::spawn(move || {
-        while server.accept().is_ok() {
-            count.fetch_add(1, SeqCst);
-        }
-    });
+    std::thread::spawn(move || while server.accept().is_ok() {});
     let mut window = Window::open(WIDE, async |ws| {
         a_plan(ws).await?;
         let drive = ws.prefs.drive.clone().unwrap().document_id;
@@ -233,12 +229,11 @@ fn a_failed_exchange_has_a_message_and_a_button() -> Result<()> {
         Ok(())
     })?;
     with_editor(&mut window);
-    let page = wait_for(&mut window, "Lost connection to the server")?;
-    assert!(page.contains("Reload"), "{page}");
-    window.until("the end", |shell| shell.syncing.is_empty())?;
-    let before = visits.load(SeqCst);
-    window.choose("Reload")?;
-    window.until("another try", |_| visits.load(SeqCst) > before)?;
+    window.until("the error", |shell| {
+        shell.sync.get("away").is_some_and(Result::is_err)
+    })?;
+    let page = words(&mut window);
+    assert!(!page.contains("Lost connection"), "{page}");
     window.close()
 }
 
@@ -332,20 +327,6 @@ fn a_document_without_its_model_has_a_banner_and_a_card() -> Result<()> {
     assert!(!window.shell.missing.open);
     window.choose("Dismiss")?;
     assert!(!words(&mut window).contains("missing model"));
-    window.close()
-}
-
-#[test]
-fn a_lost_store_has_a_message_and_keeps_the_page() -> Result<()> {
-    let mut window = Window::open(WIDE, a_plan)?;
-    with_editor(&mut window);
-    window.shell.lost = true;
-    let page = words(&mut window);
-    assert!(page.contains("Lost connection to the reactor"), "{page}");
-    assert!(page.contains("Plan"), "{page}");
-    assert!(!crate::start::RELOAD.load(SeqCst));
-    window.choose("Reload")?;
-    assert!(crate::start::RELOAD.swap(false, SeqCst));
     window.close()
 }
 

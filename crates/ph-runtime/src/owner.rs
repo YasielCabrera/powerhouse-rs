@@ -33,6 +33,19 @@ const RETRY: Duration = Duration::from_millis(500);
 #[error("{0}")]
 pub struct StoreInUse(pub(crate) String);
 
+/// Whether this process can write to its store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Writer {
+    #[default]
+    Ready,
+    /// The store gives no answer. The process asks again on its own.
+    Waiting,
+    /// Another process was the writer, so this one never writes again.
+    Taken,
+    /// The store works again only after it is opened again, if at all.
+    Broken,
+}
+
 fn lost() -> StoreError {
     StoreError::LeaseLost(NAME.into())
 }
@@ -115,6 +128,7 @@ struct Keeper {
     ttl: Duration,
     cancel: CancellationToken,
     regained: watch::Sender<u64>,
+    state: watch::Sender<Writer>,
 }
 enum Renewal {
     Kept {
@@ -194,8 +208,8 @@ impl Keeper {
             }
         }
     }
-    /// Ask until the store answers. False if another process was the writer.
-    async fn recover(&mut self) -> bool {
+    /// Ask until the store answers.
+    async fn recover(&mut self) -> Writer {
         let mut warned = Instant::now();
         loop {
             let asked = Instant::now();
@@ -207,23 +221,23 @@ impl Keeper {
                     if let Some(before) = self.store.replace(Some(term)) {
                         before.over.cancel();
                     }
-                    return true;
+                    return Writer::Ready;
                 }
                 Ok(Ok(None)) => {
                     self.report_taken();
-                    return false;
+                    return Writer::Taken;
                 }
                 // Another version changed the store. Waiting does not help.
                 Ok(Err(error @ (StoreError::Schema(_) | StoreError::Invalid(_)))) => {
                     tracing::error!("this process cannot use {} any more: {error}", self.name);
-                    return false;
+                    return Writer::Broken;
                 }
                 Ok(Err(error)) => error.to_string(),
                 Err(_) => "no answer".into(),
             };
             if !self.store.backend.healthy().await {
                 tracing::error!("{} must be opened again: {reason}", self.name);
-                return false;
+                return Writer::Broken;
             }
             if warned.elapsed() > Duration::from_secs(60) {
                 warned = Instant::now();
@@ -243,7 +257,7 @@ impl Keeper {
             let Some(term) = self.store.term() else {
                 return;
             };
-            let kept = match self.renew(&term).await {
+            let state = match self.renew(&term).await {
                 Renewal::Kept { retried } => {
                     // A short outage can end before the next renewal.
                     let uncertain = self.store.uncertain.swap(false, Relaxed);
@@ -255,7 +269,7 @@ impl Keeper {
                 }
                 Renewal::Taken => {
                     self.report_taken();
-                    false
+                    Writer::Taken
                 }
                 Renewal::Ended if self.cancel.is_cancelled() => return,
                 Renewal::Ended => {
@@ -265,14 +279,16 @@ impl Keeper {
                     );
                     // Commits that still wait for an answer end now.
                     term.over.cancel();
+                    self.state.send_replace(Writer::Waiting);
                     let cancel = self.cancel.clone();
                     match cancel.run_until_cancelled(self.recover()).await {
-                        Some(kept) => kept,
+                        Some(state) => state,
                         None => return,
                     }
                 }
             };
-            if !kept {
+            self.state.send_replace(state);
+            if state != Writer::Ready {
                 if let Some(term) = self.store.replace(None) {
                     term.over.cancel();
                 }
@@ -294,6 +310,7 @@ pub(crate) struct Owner {
     store: Arc<GuardedStore>,
     cancel: CancellationToken,
     regained: watch::Receiver<u64>,
+    state: watch::Receiver<Writer>,
     renewal: Option<JoinHandle<()>>,
 }
 impl Owner {
@@ -359,6 +376,7 @@ impl Owner {
         });
         let cancel = CancellationToken::new();
         let (regained, receiver) = watch::channel(0);
+        let (state, current) = watch::channel(Writer::Ready);
         let keeper = Keeper {
             store: store.clone(),
             name,
@@ -367,6 +385,7 @@ impl Owner {
             ttl,
             cancel: cancel.clone(),
             regained,
+            state,
         };
         store.replace(Some(Term::new(lease, asked + ttl)));
         let renewal = tokio::spawn(keeper.run());
@@ -374,6 +393,7 @@ impl Owner {
             store,
             cancel,
             regained: receiver,
+            state: current,
             renewal: Some(renewal),
         })
     }
@@ -385,6 +405,9 @@ impl Owner {
     }
     pub(crate) fn regained(&self) -> watch::Receiver<u64> {
         self.regained.clone()
+    }
+    pub(crate) fn state(&self) -> watch::Receiver<Writer> {
+        self.state.clone()
     }
     pub(crate) async fn close(mut self) -> Result<()> {
         self.cancel.cancel();

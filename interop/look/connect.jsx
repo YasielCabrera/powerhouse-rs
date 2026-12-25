@@ -433,24 +433,42 @@ const Missing = () => (
     </Modal>
   </>
 );
-const Lost = () => (
-  <>
-    <NoEditor />
-    <div className="fixed inset-x-0 top-0 z-30 flex justify-center p-3">
-      <div className="flex max-w-3xl items-center gap-3 rounded-lg border border-destructive bg-warning px-4 py-3 text-sm text-warning-foreground shadow-lg">
-        <div className="flex-1">
-          <div className="font-semibold">Lost connection to the reactor</div>
-          <div className="text-foreground">
-            Another window or program has the documents of this profile now.
-            Reload to reconnect.
-          </div>
-        </div>
-        <button className="rounded-sm bg-primary px-3 py-1 text-sm font-medium text-primary-foreground">
-          Reload
-        </button>
+/** `connection-banner.tsx`, which needs a worker that stopped. The native
+ * window has another text where Connect names its tabs. */
+const Connection = ({ title, children, clears }) => (
+  <div className="fixed inset-x-0 top-0 z-30 flex justify-center p-3">
+    <div className="flex max-w-3xl items-center gap-3 rounded-lg border border-destructive bg-warning px-4 py-3 text-sm text-warning-foreground shadow-lg">
+      <div className="flex-1">
+        <div className="font-semibold">{title}</div>
+        <div className="text-foreground">{children}</div>
       </div>
+      {(clears ? ["Clear storage", "Reload"] : ["Reload"]).map((name) => (
+        <button
+          key={name}
+          className="rounded-sm bg-primary px-3 py-1 text-sm font-medium text-primary-foreground"
+        >
+          {name}
+        </button>
+      ))}
     </div>
-  </>
+  </div>
+);
+const Lost = () => (
+  <Connection title="Lost connection to the reactor">
+    The background worker stopped responding. Reload to reconnect.
+  </Connection>
+);
+const Held = () => (
+  <Connection title="Waiting for another Connect tab">
+    Another Connect tab still holds local storage. Close or reload the other
+    Connect tabs to continue.
+  </Connection>
+);
+const Unusable = () => (
+  <Connection title="Local storage is unusable" clears>
+    The local database stopped responding. Clear storage to start over, or
+    reload to retry.
+  </Connection>
 );
 const Stopped = () => (
   <div className="flex size-full items-center justify-center">
@@ -500,6 +518,8 @@ const Screen = {
   ),
   missing: Missing,
   lost: Lost,
+  held: Held,
+  unusable: Unusable,
   stopped: Stopped,
 }[face ?? location.hash.slice(1)];
 // Connect does this when it starts.

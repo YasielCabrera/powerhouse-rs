@@ -40,7 +40,6 @@ impl Shell {
     pub(super) fn document(&mut self, ui: &mut Ui) {
         let data = self.data.clone();
         let Some(doc) = &data.selected else { return };
-        self.connection_banner(ui);
         if self.history.is_some() {
             return self.revisions(ui, doc);
         }
@@ -64,6 +63,8 @@ impl Shell {
             return self.refuse(ui, doc, &Problem::Editor);
         }
         if editor && self.web.shows(doc, &data.prefs) {
+            // A web page is always in front of what this window draws.
+            ui.add_space(self.below_banner(ui));
             if developer {
                 self.developer_tabs(ui);
             }
@@ -222,44 +223,6 @@ impl Shell {
         let key = doc.key();
         (open && !self.current.contains(&key)).then_some(key)
     }
-    /// A line about a lost store or a server that does not answer.
-    fn connection_banner(&mut self, ui: &mut Ui) {
-        let drive = self.data.prefs.drive.as_ref();
-        let server = |id: &str| {
-            let mut peers = self.data.prefs.peers.iter();
-            let peer = peers.find(|peer| peer.id == id);
-            peer.is_some_and(|peer| drive.is_some_and(|d| d.document_id == peer.drive))
-        };
-        let failed = self.sync.iter().find_map(|(id, result)| {
-            let error = result.as_ref().err()?;
-            server(id).then(|| error.clone())
-        });
-        let (title, detail) = if self.lost {
-            (
-                "Lost connection to the reactor",
-                "Another window or program has the documents of this profile now. Reload to reconnect.".to_owned(),
-            )
-        } else if let Some(error) = failed.filter(|_| !self.data.prefs.offline) {
-            (
-                "Lost connection to the server",
-                format!("{error}. Your changes stay on this computer. Reload to reconnect."),
-            )
-        } else {
-            return;
-        };
-        if banner(ui, title, &detail) {
-            if self.lost {
-                self.reload(ui.ctx());
-            } else {
-                self.send(Command::Sync);
-            }
-        }
-    }
-    /// Start the app again after its window closed.
-    pub(super) fn reload(&self, ctx: &Context) {
-        crate::start::reload_after_close();
-        ctx.send_viewport_cmd(ViewportCommand::Close);
-    }
     pub(super) fn export(&self, doc: &Document) {
         let model = self.session.models.get(&doc.header.document_type);
         let name = archive_name(doc, model);
@@ -319,47 +282,4 @@ pub(crate) fn error_card(ui: &mut Ui, width: f32, title: &str, body: &str, butto
         });
         inner.inner
     })
-}
-/// The line that Connect shows above a page without a connection. True if
-/// the person wants to try it again.
-fn banner(ui: &mut Ui, title: &str, detail: &str) -> bool {
-    let t = Tokens::of(ui);
-    ui.add_space(12.);
-    let room = (ui.available_width() - 24.).clamp(200., 768.) - 34.;
-    let reload = "Reload";
-    let button = Line::new(14., 500., t.primary_foreground).galley(ui, reload);
-    let button = button.size().x.ceil() + 24. + 12.;
-    let lay = |value: &str, weight: f32, color: Color32| {
-        let mut format = Line::new(14., weight, color).format(14.);
-        format.line_height = Some(20.);
-        let mut job = text::LayoutJob::single_section(value.into(), format);
-        job.wrap.max_width = wrap_at(14., room - button);
-        ui.painter().layout_job(job)
-    };
-    let title = lay(title, 600., t.warning_foreground);
-    let detail = lay(detail, 400., t.foreground);
-    let words = title.size().x.max(detail.size().x).min(room - button);
-    let lines = title.size().y + detail.size().y;
-    let size = vec2(words + button + 34., lines + 26.);
-    // Connect has it in the middle of the window, not of the page.
-    let page = ui.available_rect_before_wrap();
-    let most = (page.right() - 12. - size.x).max(page.left() + 12.);
-    let middle = ui.ctx().content_rect().center().x;
-    let left = (middle - size.x / 2.).clamp(page.left() + 12., most);
-    let place = Rect::from_min_size(pos2(left, page.top()), size);
-    ui.allocate_space(vec2(1., size.y));
-    shadows(ui.painter(), place, 8., LARGE);
-    let edge = Stroke::new(1., t.destructive);
-    ui.painter()
-        .rect(place, 8., t.warning, edge, StrokeKind::Inside);
-    let inside = place.shrink2(vec2(17., 13.));
-    let mut left = ui.new_child(UiBuilder::new().max_rect(inside));
-    left.spacing_mut().item_spacing.y = 0.;
-    left.add(Label::new(title));
-    left.add(Label::new(detail));
-    let layout = Layout::right_to_left(Align::Center);
-    let mut right = ui.new_child(UiBuilder::new().max_rect(inside).layout(layout));
-    let clicked = small_button(&mut right, reload).clicked();
-    ui.add_space(12.);
-    clicked
 }
