@@ -147,6 +147,24 @@ pub enum Command {
     Refresh,
     Close,
 }
+impl Command {
+    /// It does not matter which account this command came from.
+    pub(crate) fn is_of_window(&self) -> bool {
+        matches!(
+            self,
+            Self::Account(_)
+                | Self::Cancel(_)
+                | Self::Close
+                | Self::Developer(_)
+                | Self::Look(_)
+                | Self::Offline(_)
+                | Self::Package(_)
+                | Self::Refresh
+                | Self::Sync
+                | Self::UseEditor(..)
+        )
+    }
+}
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Preferences {

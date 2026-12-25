@@ -447,20 +447,23 @@ impl Desktop {
         );
         closed.cancel();
         instance.close();
+        let mut commands = None;
         let ended = match actor {
-            Some((task, commands)) => {
-                commands.send(Command::Close);
+            Some((task, last)) => {
+                last.send(Command::Close);
+                commands = Some(last);
                 rt.block_on(task).map_err(Into::into).flatten()
             }
             None => Ok(()),
         };
+        let is_now = |shown| commands.is_none_or(|commands| commands.is_now(shown));
         // The person can have changed the account since the start.
         let followed = if accounts {
             accounts::follow(&mut profile)
         } else {
             Ok(())
         };
-        let cleared = followed.and_then(|()| rt.block_on(start::clear(&profile)));
+        let cleared = followed.and_then(|()| rt.block_on(start::clear(&profile, is_now)));
         // A thread that waits for a name server or a file cannot be stopped.
         rt.shutdown_timeout(Duration::from_millis(200));
         drop(instance);

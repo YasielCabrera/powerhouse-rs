@@ -17,9 +17,16 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub(crate) const STATE: &str = "runtime.packages";
 pub(crate) const KEY: &str = "catalog-v1";
-/// Give the store this list of installed packages before it starts.
-pub(crate) async fn install(store: &dyn Store, installed: serde_json::Value) -> Result<()> {
+/// Give the store this list of installed packages before it starts. It keeps
+/// its other ones, because its documents can need them.
+pub(crate) async fn install(store: &dyn Store, mut installed: serde_json::Value) -> Result<()> {
     let before = store.get(STATE, KEY).await?;
+    let own = before.value.as_ref().and_then(|value| value.as_object());
+    if let (Some(own), Some(installed)) = (own, installed.as_object_mut()) {
+        for (name, package) in own {
+            installed.entry(name).or_insert_with(|| package.clone());
+        }
+    }
     if before.value.as_ref() != Some(&installed) {
         let mut batch = Commit::default();
         batch
@@ -626,5 +633,20 @@ impl PackageChange {
             );
         }
         Ok(self.info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn another_store_keeps_the_packages_that_its_documents_need() -> Result<()> {
+        let store = ph_store::MemoryStore::default();
+        install(&store, json!({"notes": 1, "plans": 1})).await?;
+        install(&store, json!({"plans": 2, "tasks": 1})).await?;
+        let found = store.get(STATE, KEY).await?.value;
+        assert_eq!(found, Some(json!({"notes": 1, "plans": 2, "tasks": 1})));
+        Ok(())
     }
 }

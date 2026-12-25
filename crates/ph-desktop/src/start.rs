@@ -69,18 +69,37 @@ pub(crate) fn describe(title: &str, profile: &Config) {
 
 /// What a person keeps when they delete the local data, until the window is
 /// closed.
-static CLEAR: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+static CLEAR: Mutex<Option<Clear>> = Mutex::new(None);
+struct Clear {
+    kept: serde_json::Value,
+    /// Whose documents these are, for `Commands::is_now`.
+    shown: Option<u64>,
+}
 /// Delete the local data when the window is closed, and start again.
-pub(crate) fn clear_after_close(prefs: &Preferences) {
+pub(crate) fn clear_after_close(prefs: &Preferences, shown: Option<u64>) {
     let kept = prefs.without_data();
     let mut clear = CLEAR.lock().unwrap_or_else(PoisonError::into_inner);
-    *clear = Some(serde_json::json!(kept));
+    *clear = Some(Clear {
+        kept: serde_json::json!(kept),
+        shown,
+    });
     reload_after_close();
 }
 /// Do what `clear_after_close` promised. No other program has this profile.
-pub(crate) async fn clear(profile: &Config) -> Result<()> {
-    let kept = CLEAR.lock().unwrap_or_else(PoisonError::into_inner).take();
-    let Some(kept) = kept else { return Ok(()) };
+/// `is_now` tells if the profile still has the account of that time. Another
+/// account keeps its documents.
+pub(crate) async fn clear(
+    profile: &Config,
+    is_now: impl FnOnce(Option<u64>) -> bool,
+) -> Result<()> {
+    let clear = CLEAR.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let Some(Clear { kept, shown }) = clear else {
+        return Ok(());
+    };
+    if !is_now(shown) {
+        tracing::warn!("the account changed, so the app did not clear the storage");
+        return Ok(());
+    }
     let record = (crate::workspace::UI, "active", kept);
     let cleared = profile.clear_storage(vec![record]).await;
     cleared.context("The local data is still there")
@@ -209,6 +228,10 @@ fn message(error: &anyhow::Error, log: Option<PathBuf>) -> String {
     format!("{error:#}{}", log.unwrap_or_default())
 }
 
+/// The tests of a new start share its flags.
+#[cfg(test)]
+pub(crate) static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +245,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cleared_profile_keeps_only_what_the_person_chose() -> Result<()> {
+        let _alone = ALONE.lock().await;
         use crate::{Workspace, runtime::Runtime, theme::Look, workspace::Command};
         let dir = tempfile::tempdir()?;
         let config = Config::at(dir.path());
@@ -238,13 +262,17 @@ mod tests {
         prefs.peers.push(peer);
         ws.close().await?;
         // Nobody asked for it yet.
-        clear(&config).await?;
+        clear(&config, |_| true).await?;
         let ws = Workspace::open(Runtime::open(config.clone()).await?).await?;
         assert_eq!(ws.snapshot().await?.documents.len(), 1);
         ws.close().await?;
 
-        clear_after_close(&prefs);
-        clear(&config).await?;
+        // Another account came meanwhile.
+        clear_after_close(&prefs, Some(0));
+        clear(&config, |shown| shown != Some(0)).await?;
+        assert!(config.data_dir.join("reactor.sqlite3").exists());
+        clear_after_close(&prefs, Some(1));
+        clear(&config, |shown| shown == Some(1)).await?;
         assert!(RELOAD.swap(false, SeqCst), "the app does not start again");
         let ws = Workspace::open(Runtime::open(config).await?).await?;
         assert!(ws.snapshot().await?.documents.is_empty());
