@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Connection, ReactorHost } from "../js/host.mjs";
+import { Listings } from "../js/listings.mjs";
 
 test("a worker that cannot open its Reactor again gives up the profile", async () => {
   let opened = 0;
@@ -49,6 +50,8 @@ async function subscribed(t, documents) {
       lastModifiedAtUtcIso: 0,
     },
   });
+  // What the store tells of a document without its state.
+  const summary = (id) => ({ ...row(id).header, slug: id, documentType: "x" });
   const arrived = [];
   const host = {
     options: {},
@@ -59,19 +62,45 @@ async function subscribed(t, documents) {
     arrived: ({ documentId }) => arrived.push(documentId),
     held: Promise.resolve(),
     searches: 0,
-    async call(_, method, [event]) {
-      if (method === "read.find") {
-        this.searches++;
-        const ids = event?.ids ?? this.listed ?? Object.keys(documents);
-        return { results: ids.filter((id) => documents[id]).map(row) };
+    methods: [],
+    async call(_, method, [event, { ids, after } = {}]) {
+      this.methods.push(method);
+      if (method === "internal.summaries") {
+        const some = (ids) => ids.filter((id) => id in documents).map(summary);
+        if (ids) {
+          this.searches++;
+          return { results: some(ids), after: null };
+        }
+        // A list comes in pages of two documents.
+        const all = this.listed ?? Object.keys(documents);
+        const from = after ? all.indexOf(after) + 1 : 0;
+        if (!from) this.searches++;
+        const page = all.slice(from, from + 2);
+        const more = from + 2 < all.length;
+        const answer = {
+          results: some(page),
+          after: more ? page.at(-1) : null,
+        };
+        await this.paged?.(page);
+        return answer;
       }
+      assert.equal(method, "internal.change");
       await this.held;
-      return { type: "updated", documents: [row(event.key.documentId)] };
+      const { type, key } = event;
+      return type === "DELETED"
+        ? {
+            type: "deleted",
+            documents: [],
+            context: { childId: key.documentId },
+          }
+        : { type: type.toLowerCase(), documents: [row(key.documentId)] };
     },
   };
+  host.listings = new Listings(host);
   const { port1, port2 } = new MessageChannel();
   t.after(() => port1.close());
   const connection = new Connection(host, port2);
+  host.clients.add(connection);
   connection.ready = true;
   const messages = [];
   port1.onmessage = ({ data }) => messages.push(data);
@@ -81,9 +110,25 @@ async function subscribed(t, documents) {
     return messages.splice(0);
   };
   port1.postMessage({ k: "sub", id: 2 });
-  while (connection.subs.get(2)?.opening !== false)
-    await new Promise((resolve) => setImmediate(resolve));
-  return { host, connection, sent, messages, tab: port1, arrived };
+  const lists = () => [...host.listings.lists.values()];
+  while (!connection.subs.size) await new Promise(setImmediate);
+  // Until every event is with the tab, or waits for it.
+  const quiet = async () => {
+    const busy = () => lists().some(({ working }) => working);
+    while (busy() || connection.delivering) await new Promise(setImmediate);
+  };
+  await quiet();
+  const update = (event) => host.listings.update(event);
+  return {
+    host,
+    connection,
+    sent,
+    messages,
+    tab: port1,
+    arrived,
+    update,
+    quiet,
+  };
 }
 const changes = (messages) =>
   messages.map(({ k, change }) => [
@@ -97,20 +142,23 @@ test(
   { timeout: 10000 },
   async (t) => {
     const documents = { a: 1, b: 1, c: 1 };
-    const { host, connection, sent, arrived } = await subscribed(t, documents);
+    const { host, sent, arrived, update, quiet } = await subscribed(
+      t,
+      documents,
+    );
     documents.b = 40;
     delete documents.c;
     documents.d = 1;
-    connection.update({ type: "RESYNC" });
+    update({ type: "RESYNC" });
     assert.deepEqual(changes(await sent(3)), [
       ["event", "updated", "b"],
       ["event", "created", "d"],
       ["event", "deleted", "c"],
     ]);
     assert.deepEqual(arrived, ["d"]);
-    connection.update({ type: "RESYNC" });
+    update({ type: "RESYNC" });
     documents.a = 2;
-    connection.update({
+    update({
       type: "UPDATED",
       key: { documentId: "a", branch: "main" },
     });
@@ -119,9 +167,8 @@ test(
     host.listed = ["b"];
     documents.b = 41;
     host.searches = 0;
-    for (let n = 0; n < 50; n++) connection.update({ type: "RESYNC" });
-    while (connection.delivering)
-      await new Promise((resolve) => setImmediate(resolve));
+    for (let n = 0; n < 50; n++) update({ type: "RESYNC" });
+    await quiet();
     assert.deepEqual(changes(await sent(1)), [["event", "updated", "b"]]);
     assert(host.searches <= 4, host.searches + " searches");
   },
@@ -132,20 +179,24 @@ test(
   { timeout: 10000 },
   async (t) => {
     const documents = { a: 0 };
-    const { host, connection, sent } = await subscribed(t, documents);
+    const { host, connection, sent, update, quiet } = await subscribed(
+      t,
+      documents,
+    );
     const gate = Promise.withResolvers();
     host.held = gate.promise;
     for (let n = 1; n <= 5000; n++) {
       documents.a = n;
-      connection.update({
+      update({
         type: "UPDATED",
         key: { documentId: "a", branch: "main" },
       });
+      const [{ events }] = host.listings.lists.values();
+      assert(events.length <= 1024);
       assert(connection.waiting.length <= 1024);
     }
     gate.resolve();
-    while (connection.delivering)
-      await new Promise((resolve) => setImmediate(resolve));
+    await quiet();
     const last = (await sent(1)).at(-1).change;
     assert.equal(last.documents[0].header.revision.global, 5000);
   },
@@ -156,20 +207,17 @@ test(
   { timeout: 10000 },
   async (t) => {
     const documents = { a: 1 };
-    const { host, connection, sent, messages, tab } = await subscribed(
-      t,
-      documents,
-    );
+    const { host, connection, sent, messages, tab, update, quiet } =
+      await subscribed(t, documents);
     tab.postMessage({ k: "ping", id: 3 });
     await sent(1);
     const change = async (n) => {
       documents.a = n;
-      connection.update({
+      update({
         type: "UPDATED",
         key: { documentId: "a", branch: "main" },
       });
-      while (connection.delivering)
-        await new Promise((resolve) => setImmediate(resolve));
+      await quiet();
     };
     for (let n = 2; n <= 1500; n++) await change(n);
     connection.show(4, ["old"]);
@@ -183,9 +231,78 @@ test(
     assert.deepEqual(live, { k: "event-live", id: 4, results: ["new"] });
     assert.equal(pong.k, "pong");
     assert.equal(last.change.documents[0].header.revision.global, 1500);
-    assert.equal(host.searches, 1);
+    assert(host.searches <= 1, host.searches + " searches");
     await change(1501);
     assert.deepEqual(changes(await sent(1)), [["event", "updated", "a"]]);
+  },
+);
+
+test(
+  "a new tab reads no document state, and tabs share one list",
+  { timeout: 10000 },
+  async (t) => {
+    const documents = { a: 1, b: 1, c: 1 };
+    const { host, connection, tab, sent, update, quiet } = await subscribed(
+      t,
+      documents,
+    );
+    assert.deepEqual(new Set(host.methods), new Set(["internal.summaries"]));
+    host.methods = [];
+    tab.postMessage({ k: "sub", id: 3, search: { ids: ["b"] } });
+    tab.postMessage({ k: "sub", id: 4, search: { type: "x" } });
+    while (connection.subs.size < 3) await new Promise(setImmediate);
+    await quiet();
+    assert.deepEqual(host.methods, []);
+    for (const documentId of ["a", "b"])
+      update({ type: "UPDATED", key: { documentId, branch: "main" } });
+    const told = await sent(5);
+    assert.deepEqual(
+      told.map(({ id, change }) => [id, change.documents[0].header.id]).sort(),
+      [
+        [2, "a"],
+        [2, "b"],
+        [3, "b"],
+        [4, "a"],
+        [4, "b"],
+      ],
+    );
+    // The list ends with the last subscription.
+    for (const id of [2, 3, 4]) tab.postMessage({ k: "unsub", id });
+    while (connection.subs.size) await new Promise(setImmediate);
+    assert.equal(host.listings.lists.size, 0);
+  },
+);
+
+test(
+  "a deletion reaches a tab whatever the list knows of the document",
+  { timeout: 10000 },
+  async (t) => {
+    const documents = { a: 1, b: 1, c: 1 };
+    const gone = (documentId) => ({
+      type: "DELETED",
+      key: { documentId, branch: "main" },
+    });
+    const { host, tab, sent, update, quiet } = await subscribed(t, documents);
+    // The tab read the document before the list got to it.
+    const view = { subject: { address: "0x1" } };
+    let deleted = false;
+    host.paged = async () => {
+      if (deleted) return;
+      deleted = true;
+      delete documents.c;
+      update(gone("c"));
+    };
+    tab.postMessage({ k: "sub", id: 3, view });
+    const first = await sent(2);
+    assert.deepEqual(changes(first), Array(2).fill(["event", "deleted", "c"]));
+    assert.deepEqual(first.map(({ id }) => id).sort(), [2, 3]);
+
+    // Both events come before the list looks for the document.
+    update({ type: "CREATED", key: { documentId: "d", branch: "main" } });
+    update(gone("d"));
+    await quiet();
+    const told = changes(await sent(2));
+    assert.deepEqual(told, Array(2).fill(["event", "deleted", "d"]));
   },
 );
 

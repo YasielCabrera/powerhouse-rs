@@ -30,7 +30,9 @@ const TYPES: &str = "reactor.type";
 /// The version of the stored records, beside the replay profile. An earlier
 /// release refuses a version that it does not know.
 pub(crate) const RECORDS: &str = "records";
-pub(crate) const VERSION: u32 = 4;
+pub(crate) const VERSION: u32 = 5;
+/// The index of the last changes had no summaries of the documents.
+const WITH_PAGES: u32 = 4;
 /// The version before the entries for the pages of a drive.
 const WITH_DECISIONS: u32 = 3;
 /// An upgrade also changed the order of the permissions.
@@ -729,8 +731,9 @@ impl Reactor {
 
     /// Convert the records of a version that kept every link inside its
     /// document, then those of its groups, and then add the entries for pages.
-    /// Each commit converts complete documents or one part of a drive, so another process can do the same work, and the next start
-    /// continues after a stop.
+    /// Each commit converts complete documents or one part of a drive, so
+    /// another process can do the same work, and the next start continues after
+    /// a stop.
     pub(crate) async fn upgrade_records(&self) -> Result<()> {
         if self.0.records_checked.load(Ordering::Acquire) {
             return Ok(());
@@ -738,7 +741,7 @@ impl Reactor {
         let _only = self.0.upgrading.lock().await;
         loop {
             let (revision, version) = self.record::<u32>(SETTINGS, RECORDS).await?;
-            if let Some(old @ (WITH_LINKS | WITH_GROUPS | WITH_DECISIONS)) = version {
+            if let Some(old @ (WITH_LINKS | WITH_GROUPS | WITH_DECISIONS | WITH_PAGES)) = version {
                 // First the version, so that an earlier release never reads a
                 // group whose record is gone, and never decides again.
                 let mut batch = Commit::default();
@@ -748,7 +751,7 @@ impl Reactor {
                 if old == WITH_LINKS {
                     self.begin_groups(&mut batch);
                 }
-                if old != WITH_DECISIONS {
+                if old < WITH_DECISIONS {
                     self.begin_upgrades(&mut batch).await?;
                 }
                 self.begin_pages(&mut batch);

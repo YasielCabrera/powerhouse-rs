@@ -80,14 +80,6 @@ fn search(args: &Value, view: &Value) -> Result<Filter> {
         include_deleted: false,
     })
 }
-fn selected(args: &Value, doc: &ph_sdk::Document) -> bool {
-    args["ids"]
-        .as_array()
-        .is_none_or(|ids| ids.iter().any(|v| v == &doc.header.id))
-        && args["slugs"]
-            .as_array()
-            .is_none_or(|slugs| slugs.iter().any(|v| v == &doc.header.slug))
-}
 struct Call<'a> {
     session: &'a str,
     method: &'a str,
@@ -208,6 +200,12 @@ impl Service {
         }
         if method == "internal.change" {
             return self.change(&args[0], &args[1], &args[2]).await;
+        }
+        if method == "internal.summaries" {
+            return self.summaries(&args[0], &args[1]).await;
+        }
+        if method == "internal.children" {
+            return self.children(&args[0], &args[1]).await;
         }
         if method == "internal.parents" {
             return self.parents(&args[0]).await;

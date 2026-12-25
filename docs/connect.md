@@ -456,6 +456,11 @@ The worker writes edits that arrive together to the browser storage in groups. I
 
 A tab can miss changes, for example while the browser holds a background tab still. The worker stores at most 1,024 messages for such a tab. When the tab answers again, the worker sends it each document of its open views that changed, once and in its current state. The page does not reload, so text that is not saved yet stays in its form.
 
+### Several tabs
+
+All tabs of a site share one worker, which keeps one line about each document for all of them. So another tab does not read the documents again, and its start does not take longer when the store is large. An event reaches only the views that show the document.
+
+
 ### Sync status of a document
 
 Each document in a shared drive has the status icon of TypeScript.

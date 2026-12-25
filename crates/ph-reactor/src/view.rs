@@ -12,7 +12,10 @@ use ph_wire::Fault;
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use web_time::Instant;
 
 /// The in-memory store never waits. Let other tasks and timers run between
@@ -194,7 +197,7 @@ impl View {
         filter: impl Fn(&Subject, &str) -> bool + Send + Sync + 'static,
     ) -> Self {
         let prior = self.permissions.take();
-        self.permissions = Some(std::sync::Arc::new(move |subject, id| {
+        self.permissions = Some(Arc::new(move |subject, id| {
             prior.as_ref().is_none_or(|p| p(subject, id)) && filter(subject, id)
         }));
         self
@@ -295,11 +298,19 @@ impl View {
         self.access_head(key, &head).await
     }
     async fn access_head(&self, key: &DocumentKey, head: &Head) -> Result<BTreeSet<String>> {
+        let kind = &head.document.header.document_type;
+        self.scopes(key, kind, &head.document.state).await
+    }
+    async fn scopes(
+        &self,
+        key: &DocumentKey,
+        document_type: &str,
+        state: &Value,
+    ) -> Result<BTreeSet<String>> {
         if self.unrestricted {
             return Ok(every_scope());
         }
         let mut scopes = BTreeSet::new();
-        let state = &head.document.state;
         let groups = self.reactor.groups(state).await?;
         let gate = self.gate(&groups);
         let unprotected = !self.reactor.config().replay.auth_enforcement;
@@ -311,7 +322,7 @@ impl View {
             }
         }
         if self.reactor.config().replay.auth_groups
-            && head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+            && document_type == ph_policy::GROUP_DOCUMENT_TYPE
             && key.branch == "main"
             && !scopes.contains(GLOBAL)
             && self.serves_roster(&key.document_id).await?
@@ -324,6 +335,14 @@ impl View {
     /// The documents among these that this subject may see, without their
     /// content. It asks the same as `access`, with a small record of each.
     pub(crate) async fn may_read(&self, keys: &[DocumentKey]) -> Result<Vec<DocumentKey>> {
+        let readable = self.scopes_of(keys).await?;
+        Ok(readable.into_iter().map(|(key, _)| key).collect())
+    }
+    /// Like `may_read`, with the scopes that `access` gives for each one.
+    pub(crate) async fn scopes_of(
+        &self,
+        keys: &[DocumentKey],
+    ) -> Result<Vec<(DocumentKey, Arc<BTreeSet<String>>)>> {
         let keys = keys.iter().filter(|key| self.permitted(&key.document_id));
         let keys: BTreeMap<_, _> = keys.map(|key| (key.storage_key(), key)).collect();
         let names: Vec<_> = keys.keys().map(String::as_str).collect();
@@ -336,28 +355,26 @@ impl View {
             let Some((_, access)) = found.remove(&name).filter(|(_, access)| access.ready) else {
                 continue;
             };
-            let visible = if self.unrestricted || !replay.auth_enforcement {
-                true
-            } else if replay.auth_conditions && reads_on_state(&access.auth) {
-                !self.access(key).await?.is_empty()
+            let conditions = replay.auth_conditions && reads_on_state(&access.auth);
+            let scopes = if !self.unrestricted && replay.auth_enforcement && conditions {
+                Arc::new(self.access(key).await?)
             } else {
-                let state = access.state();
-                let rules = state.to_string();
-                let visible = match decided.get(&rules) {
-                    Some(visible) => *visible,
-                    None => {
-                        let groups = self.reactor.groups(&state).await?;
-                        let visible = self.gate(&groups).visible(&state);
-                        decided.insert(rules, visible);
-                        visible
-                    }
-                };
                 // The members of a group can also read it through a document.
                 let group = access.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
-                visible || (group && !self.access(key).await?.is_empty())
+                let state = access.state();
+                let rules = (state.to_string(), group.then_some(&name).cloned());
+                match decided.get(&rules) {
+                    Some(scopes) => Arc::clone(scopes),
+                    None => {
+                        let scopes = self.scopes(key, &access.document_type, &state).await?;
+                        let scopes = Arc::new(scopes);
+                        decided.insert(rules, scopes.clone());
+                        scopes
+                    }
+                }
             };
-            if visible {
-                result.push(key.clone());
+            if !scopes.is_empty() {
+                result.push((key.clone(), scopes));
             }
         }
         Ok(result)
