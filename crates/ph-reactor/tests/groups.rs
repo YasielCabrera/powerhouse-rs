@@ -1,10 +1,12 @@
 //! What a group costs the documents that name it. Every shortcut must decide as
 //! a full replay does, so each test counts the work or compares the results.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_policy::GROUP_DOCUMENT_TYPE;
-use ph_reactor::{Action, Config, Creation, DocumentKey, MemoryStore, Reactor, Store, Subject};
+use ph_reactor::{
+    Action, Config, Creation, DocumentKey, Job, MemoryStore, Reactor, Store, Subject,
+};
 use ph_signing::{Identity, User};
 use ph_store::{
     Commit, Entry, Event as Stored, Keys, Receipt, Record, Result as Read, Snapshot, StoreError,
@@ -51,6 +53,7 @@ fn mix(version: u32, calls: &Arc<AtomicUsize>) -> Result<Model> {
 }
 
 struct Call {
+    kind: &'static str,
     /// The namespace and the key, or the document.
     place: String,
     bytes: usize,
@@ -70,8 +73,8 @@ impl Counted {
             commits: AtomicUsize::new(usize::MAX),
         })
     }
-    fn note(&self, place: String, bytes: usize) {
-        self.calls.lock().unwrap().push(Call { place, bytes });
+    fn note(&self, kind: &'static str, place: String, bytes: usize) {
+        self.calls.lock().unwrap().push(Call { kind, place, bytes });
     }
     /// The reads since the last call.
     fn take(&self) -> Vec<Call> {
@@ -85,13 +88,13 @@ fn size(value: &impl Serialize) -> usize {
 impl Store for Counted {
     async fn get(&self, namespace: &str, key: &str) -> Read<Record> {
         let record = self.inner.get(namespace, key).await?;
-        self.note(format!("{namespace} {key}"), size(&record));
+        self.note("get", format!("{namespace} {key}"), size(&record));
         Ok(record)
     }
     async fn lookup(&self, namespace: &str, keys: &[&str]) -> Read<Vec<Entry>> {
         let rows = self.inner.lookup(namespace, keys).await?;
         for row in &rows {
-            self.note(format!("{namespace} {}", row.key), size(row));
+            self.note("lookup", format!("{namespace} {}", row.key), size(row));
         }
         Ok(rows)
     }
@@ -104,26 +107,26 @@ impl Store for Counted {
     ) -> Read<Vec<Entry>> {
         let rows = self.inner.scan(namespace, prefix, after, limit).await?;
         for row in &rows {
-            self.note(format!("{namespace} {}", row.key), size(row));
+            self.note("scan", format!("{namespace} {}", row.key), size(row));
         }
         Ok(rows)
     }
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Read<()> {
         let mut noted = |index: usize, row: Entry| {
             let place = format!("{} {}", ranges[index].namespace, row.key);
-            self.note(place, size(&row));
+            self.note("visit", place, size(&row));
             each(index, row);
         };
         self.inner.visit(ranges, &mut noted).await
     }
     async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Read<Vec<Stored>> {
         let rows = self.inner.stream(stream, from, limit).await?;
-        self.note(stream.document_id.clone(), size(&rows));
+        self.note("stream", stream.document_id.clone(), size(&rows));
         Ok(rows)
     }
     async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Read<Vec<Stored>> {
         let rows = self.inner.document(id, branch, after, limit).await?;
-        self.note(id.to_owned(), size(&rows));
+        self.note("document", id.to_owned(), size(&rows));
         Ok(rows)
     }
     async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Read<bool> {
@@ -199,6 +202,7 @@ struct Lab {
     store: Arc<Counted>,
     r: Reactor,
     owner: Identity,
+    calls: Arc<AtomicUsize>,
     /// Every action gets its own time, so that a test can submit one late.
     now: i64,
 }
@@ -207,11 +211,12 @@ impl Lab {
         Self::on(MemoryStore::default(), person("0xowner"))
     }
     fn on(store: MemoryStore, owner: Identity) -> Result<Self> {
-        let store = Counted::new(store);
+        let (store, calls) = (Counted::new(store), Arc::default());
         Ok(Self {
-            r: open(store.clone(), &owner, &Arc::default())?,
+            r: open(store.clone(), &owner, &calls)?,
             store,
             owner,
+            calls,
             now: parse_millis(&timestamp())? + 1000,
         })
     }
@@ -249,6 +254,18 @@ impl Lab {
         self.send(&key, vec![init]).await?;
         Ok(key)
     }
+    async fn edits(&mut self, key: &DocumentKey, count: usize) -> Result<()> {
+        let mut left = count;
+        while left > 0 {
+            let most = left.min(50);
+            let actions = (0..most)
+                .map(|n| self.fold(n as i64))
+                .collect::<Result<_>>();
+            self.send(key, actions?).await?;
+            left -= most;
+        }
+        Ok(())
+    }
     async fn denied(&self, key: &DocumentKey) -> Result<usize> {
         let head = self.r.view(subject(&self.owner)).unrestricted();
         let stored = head.require(key).await?;
@@ -275,6 +292,16 @@ fn grants(principal: &Value) -> Vec<Value> {
         grants.push(grant(&format!("{can}-{scope}"), principal, can, scope));
     }
     grants
+}
+/// The reads of the log of this document.
+fn log_reads(calls: &[Call], key: &DocumentKey) -> usize {
+    let mut reads = 0;
+    for call in calls {
+        reads += usize::from(
+            matches!(call.kind, "document" | "stream") && call.place == key.document_id,
+        );
+    }
+    reads
 }
 async fn stored_bytes(store: &dyn Store, namespaces: &[&str]) -> Result<usize> {
     let image = store.export().await?;
@@ -344,6 +371,52 @@ async fn the_stored_members_grow_with_the_changes() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn an_edit_with_a_group_reads_no_history() -> Result<()> {
+    let mut lab = Lab::new()?;
+    let owner = lab.owner.user().address.clone();
+    let group = lab.create(GROUP_DOCUMENT_TYPE, "main").await?;
+    let join = lab.member("ADD_MEMBER", &owner)?;
+    lab.send(&group, vec![join]).await?;
+    let key = lab.guarded(&group, "main").await?;
+    let mut reads = vec![];
+    for more in [100, 900] {
+        lab.edits(&key, more).await?;
+        for change in [false, true] {
+            // A member who joined just now changes no earlier decision.
+            if change {
+                let join = lab.member("ADD_MEMBER", &format!("0xnew{more}"))?;
+                lab.send(&group, vec![join]).await?;
+                lab.r.project_pending().await?;
+            }
+            let edit = lab.fold(1)?;
+            let before = lab.calls.load(SeqCst);
+            lab.store.take();
+            lab.send(&key, vec![edit]).await?;
+            reads.push(log_reads(&lab.store.take(), &key));
+            assert_eq!(lab.calls.load(SeqCst), before + 1);
+        }
+    }
+    assert_eq!(reads, [reads[0]; 4]);
+    assert_eq!(lab.denied(&key).await?, 0);
+
+    // The keyframes come at the interval, and a past state continues from one.
+    let frames = lab.r.keyframes(&key).await?;
+    assert!(frames.iter().any(|f| f.scope == GLOBAL));
+    assert!(frames.iter().all(|f| f.revision.is_multiple_of(INTERVAL)));
+    for _ in 0..INTERVAL {
+        let edit = lab.fold(2)?;
+        lab.send(&key, vec![edit]).await?;
+    }
+    assert!(lab.r.keyframes(&key).await?.len() > frames.len());
+    let last = lab.store.head().await?;
+    let expected = lab.r.replay(&key).await?.document;
+    let before = lab.calls.load(SeqCst);
+    assert_eq!(lab.r.document_through(&key, last).await?, expected);
+    assert!(lab.calls.load(SeqCst) - before < INTERVAL as usize);
+    Ok(())
+}
+
 /// A guest edits and then leaves with a time before the edits.
 async fn left_early(lab: &mut Lab, branch: &str) -> Result<(DocumentKey, DocumentKey, Action)> {
     let owner = lab.owner.user().address.clone();
@@ -362,6 +435,170 @@ async fn left_early(lab: &mut Lab, branch: &str) -> Result<(DocumentKey, Documen
     }
     assert_eq!(lab.denied(&key).await?, 0);
     Ok((group, key, leave))
+}
+
+/// Submit to `r`, and to a copy without checkpoints, which replays all.
+async fn both(lab: &Lab, author: &Identity, keys: [&DocumentKey; 2], action: Action) -> Result<()> {
+    let copy = MemoryStore::resume(lab.store.export().await?)?;
+    let mut stripped = Commit::default();
+    for key in keys {
+        let slot = key.storage_key();
+        let mut head = copy.get("reactor.head", &slot).await?.value.unwrap();
+        head["checkpoint"] = Value::Null;
+        stripped.put("reactor.head", slot, head);
+    }
+    copy.commit(stripped).await?;
+    let full = open(Arc::new(copy), &lab.owner, &Arc::default())?;
+    let outcome = |job: Result<Job>| match job {
+        Ok(job) => json!(job.result.map(|result| result.outcomes)),
+        Err(error) => json!(format!("{error:#}")),
+    };
+    let copied = as_author(&full, author);
+    let expected = outcome(copied.execute(keys[0], vec![action.clone()]).await);
+    let result = outcome(
+        as_author(&lab.r, author)
+            .execute(keys[0], vec![action])
+            .await,
+    );
+    assert_eq!(result, expected);
+    lab.r.project_pending().await?;
+    for key in keys {
+        let replay = lab.r.replay(key).await?;
+        let wanted = full.rebuild(key).await?;
+        assert_eq!(replay.document, wanted);
+        let head = lab.store.get("reactor.head", &key.storage_key()).await?;
+        let head = head.value.context("missing head")?;
+        assert_eq!(head["targets"], json!(replay.targets));
+        let view = lab.r.local().unrestricted().require(key).await?;
+        assert_eq!(view, replay.document);
+        assert!(lab.r.validate_document(key).await?.is_consistent);
+        let sent = lab.r.history(key).await?.streams;
+        let rows = full.history(key).await?.streams;
+        for (scope, rows) in rows {
+            let decisions = |rows: &[ph_wire::Operation]| -> Vec<_> {
+                let rows = rows.iter();
+                rows.map(|op| {
+                    (
+                        op.action.id.clone(),
+                        op.denied_reason.clone(),
+                        op.error.clone(),
+                    )
+                })
+                .collect()
+            };
+            assert_eq!(decisions(&sent[&scope]), decisions(&rows));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_of_changing_groups_equal_a_full_replay() -> Result<()> {
+    let seeds = (1..=5).map(|seed| tokio::spawn(Box::pin(changing_groups(seed))));
+    let mut appended = 0;
+    for done in futures::future::join_all(seeds).await {
+        appended += done??;
+    }
+    assert!(appended > 10, "{appended} edits needed no replay");
+    Ok(())
+}
+/// Random edits of a group and of a document that names it. Returns how many
+/// edits needed no replay.
+async fn changing_groups(seed: u64) -> Result<usize> {
+    let mut appended = 0;
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut next = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let mut lab = Lab::new()?;
+    let people = [lab.owner.clone(), person("0xAnna"), person("0xben")];
+    let address = |who: usize| people[who].user().address.clone();
+    let group = lab.create(GROUP_DOCUMENT_TYPE, "main").await?;
+    let start = lab.now;
+    let join = lab.member("ADD_MEMBER", &address(0))?;
+    lab.send(&group, vec![join]).await?;
+    let key = lab.guarded(&group, "main").await?;
+    let mut version = 1;
+    for step in 0..45 {
+        let context = format!("seed {seed}, step {step}");
+        let who = next(3);
+        let edit = next(16);
+        let mut action = match edit {
+            0..=4 => lab.fold(next(100) as i64)?,
+            5 | 6 => lab.member("ADD_MEMBER", &address(who))?,
+            7 | 8 => lab.member("REMOVE_MEMBER", &address(who).to_uppercase())?,
+            9 | 10 => {
+                let of = if edit == 9 { &key } else { &group };
+                let targets = lab.r.local().unrestricted().targets(of, GLOBAL).await?;
+                let Some(target) = targets.undo_target else {
+                    continue;
+                };
+                lab.stamp(Action::new("RETRACT", json!({"target":target})))?
+            }
+            11 | 12 => {
+                // A right that a person has without the group.
+                let id = format!("own-{who}");
+                let principal = json!({"address":address(next(3))});
+                let grant = grant(&id, &principal, "execute", GLOBAL);
+                let policy = Action::scoped(AUTH, "SET_GRANT", json!({"grant":grant}));
+                lab.stamp(policy)?
+            }
+            13 => {
+                let ids = ["own-0", "own-1", "own-2", "execute-auth"];
+                let id = json!({"id":ids[next(4)]});
+                lab.stamp(Action::scoped(AUTH, "REMOVE_GRANT", id))?
+            }
+            14 if version < 3 => {
+                let doc = lab.r.replay(&key).await?.document;
+                let from = doc.version();
+                version = from + 1;
+                let input = json!({"fromVersion":from,"toVersion":from + 1,
+                    "revision":doc.revisions,"documentId":key.document_id,"model":KIND});
+                lab.stamp(Action::scoped(DOCUMENT, "UPGRADE_DOCUMENT", input))?
+            }
+            _ => {
+                let input = json!({"grant":grant("group", &json!({"group":group.document_id}),
+                    "execute", GLOBAL)});
+                lab.stamp(Action::scoped(AUTH, "SET_GRANT", input))?
+            }
+        };
+        if edit <= 8 && next(4) == 0 {
+            let time = start + next((lab.now - start) as usize) as i64;
+            action.timestamp_utc_ms = millis_iso(time)?;
+        }
+        let of_group = matches!(edit, 5..=8 | 10);
+        let keys = if of_group {
+            [&group, &key]
+        } else {
+            [&key, &group]
+        };
+        let author = &people[if of_group { 0 } else { who }];
+        let before = lab.calls.load(SeqCst);
+        let folds = lab.r.history(&key).await?.stream(GLOBAL).len();
+        let written = both(&lab, author, keys, action).await;
+        written.with_context(|| context.clone())?;
+        // `both` replays twice itself. A write that replays adds a third.
+        let calls = lab.calls.load(SeqCst) - before;
+        appended += usize::from(edit <= 4 && folds > 8 && calls < folds * 5 / 2);
+    }
+    // Every past state is the one of the replay up to there.
+    for event in lab
+        .store
+        .document(&key.document_id, "main", 0, 1024)
+        .await?
+    {
+        let past = lab.r.document_through(&key, event.ordinal).await;
+        let wanted = lab.r.replay_through(&key, event.ordinal).await;
+        match (past, wanted) {
+            (Ok(past), Ok(wanted)) => assert_eq!(past, wanted.document, "seed {seed}"),
+            (past, wanted) => assert!(past.is_err() && wanted.is_err()),
+        }
+    }
+    lab.r.check().await?.passed()?;
+    Ok(appended)
 }
 
 /// The records as the version before this one stored them.
