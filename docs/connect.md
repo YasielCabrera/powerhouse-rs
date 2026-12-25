@@ -460,6 +460,8 @@ A tab can miss changes, for example while the browser holds a background tab sti
 
 All tabs of a site share one worker, which keeps one line about each document for all of them. So another tab does not read the documents again, and its start does not take longer when the store is large. An event reaches only the views that show the document.
 
+When a tab closes, reloads or crashes, the worker removes its connection and its views within about two seconds. It still finishes the edits that the tab sent. The tab tells this with a Web Lock with a name that starts with `ph-tab:`, because browsers do not tell a shared worker that a page is gone. A tab that only stands still keeps its lock and its views. A page that opens the worker itself, without `prepareConnect` or the client of this repository, has no such lock. Its connection stays until it sends `disconnect` or the worker ends.
+
 The worker sends an event about a server only when something changed for the user: its connection, the peer or the status of a document. A poll without news sends none. `inspect.remotes` always has the time of the last success.
 
 ### Sync status of a document

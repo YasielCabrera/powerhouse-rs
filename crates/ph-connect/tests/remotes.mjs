@@ -330,6 +330,63 @@ try {
   await close();
   console.log("PASS a link and an earlier choice keep the worker of the site");
 
+  // Connect opens the port to the worker itself, and the page names itself.
+  page = await open(host.url, () => {
+    const { SharedWorker } = globalThis;
+    globalThis.workers = [];
+    globalThis.SharedWorker = class extends SharedWorker {
+      constructor(...args) {
+        super(...args);
+        workers.push(this.port);
+      }
+    };
+  });
+  await page.getByText("Harbor log").first().waitFor();
+  const reloaded = await page.context().newPage();
+  const clients = () =>
+    page.evaluate(
+      () =>
+        new Promise((resolve) => {
+          const id = crypto.randomUUID();
+          for (const port of workers) {
+            const heard = ({ data }) => {
+              if (data?.id !== id || data.k !== "res") return;
+              port.removeEventListener("message", heard);
+              resolve(data.value.connectedClients);
+            };
+            port.addEventListener("message", heard);
+            port.postMessage({ k: "admin", id, method: "info" });
+          }
+        }),
+    );
+  const alone = await clients();
+  for (let n = 0; n < 4; n++) {
+    await reloaded.goto(host.url);
+    await reloaded.getByText("Harbor log").first().waitFor();
+  }
+  await until(
+    async () => assert.equal(await clients(), 2 * alone),
+    "only the connections of the two open tabs",
+  );
+  // A poll without news sends no event about the server to any tab.
+  const events = await page.evaluate(async () => {
+    const found = [];
+    for (const port of workers)
+      port.addEventListener("message", ({ data }) => {
+        if (data?.k === "bus-event") found.push(data.eventType);
+      });
+    await new Promise((resolve) => setTimeout(resolve, 10_000));
+    return found;
+  });
+  assert.deepEqual(events, []);
+  await reloaded.close();
+  await until(
+    async () => assert.equal(await clients(), alone),
+    "only the connections of the tab that is left",
+  );
+  await close();
+  console.log("PASS a tab of Connect that reloads or closes leaves the worker");
+
   // Only this API is missing, as in Chrome for Android before version 148.
   const old = () => delete globalThis.SharedWorker;
   page = await open(host.url, old);

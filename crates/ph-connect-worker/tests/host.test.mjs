@@ -56,6 +56,7 @@ async function subscribed(t, documents) {
   const host = {
     options: {},
     clients: new Set(),
+    leaving: new Set(),
     accepted: new Set(),
     tasks: Promise.resolve(),
     authorize() {},
@@ -307,6 +308,30 @@ test(
 );
 
 test(
+  "no edit of a tab that is gone goes on under the next account",
+  { timeout: 10000 },
+  async (t) => {
+    const { host, connection, tab } = await subscribed(t, { a: 1 });
+    const write = Promise.withResolvers();
+    host.call = () => write.promise;
+    let aborted = false;
+    host.options.approve = ({ signal }) => {
+      signal.addEventListener("abort", () => (aborted = true));
+      return true;
+    };
+    tab.postMessage({ k: "req", id: 9, method: "write.execute", args: [] });
+    while (!connection.pending.has(9)) await new Promise(setImmediate);
+    connection.close();
+    assert(!aborted);
+    assert(host.leaving.has(connection));
+    ReactorHost.prototype.endSessions.call(host);
+    assert(aborted, "the edit went on");
+    write.resolve({});
+    while (host.leaving.size) await new Promise(setImmediate);
+  },
+);
+
+test(
   "a tab that stands still keeps its subscriptions and the last sync events",
   { timeout: 10000 },
   async (t) => {
@@ -329,6 +354,49 @@ test(
     assert.equal(pong.k, "pong");
     assert.equal(connection.subs.size, 1);
     assert(host.clients.has(connection));
+  },
+);
+
+test(
+  "a tab that is gone leaves no connection, and its edits finish",
+  { timeout: 10000 },
+  async (t) => {
+    // The lock is what a browser takes from a page that is gone. Node also
+    // tells the other side of a port.
+    for (const end of ["lock", "port", "disconnect"]) {
+      const { host, connection, tab } = await subscribed(t, { a: 1 });
+      const lock = "ph-tab:" + crypto.randomUUID();
+      const held = Promise.withResolvers();
+      const taken = Promise.withResolvers();
+      navigator.locks.request(lock, () => {
+        taken.resolve();
+        return held.promise;
+      });
+      await taken.promise;
+      tab.postMessage({ k: "ph-tab", lock });
+      const write = Promise.withResolvers();
+      let aborted;
+      host.call = () => write.promise;
+      host.options.approve = ({ signal }) => {
+        signal.addEventListener("abort", () => (aborted = true));
+        return true;
+      };
+      tab.postMessage({ k: "req", id: 9, method: "write.execute", args: [] });
+      while (!connection.pending.has(9)) await new Promise(setImmediate);
+      assert.equal(host.clients.size, 1);
+      if (end === "lock") held.resolve();
+      else if (end === "port") tab.close();
+      else tab.postMessage({ k: "disconnect" });
+      while (host.clients.size)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(connection.subs.size, 0);
+      assert.equal(host.listings.lists.size, 0);
+      assert(!aborted, "the edit was stopped");
+      assert.equal(host.accepted.size, 1);
+      write.resolve({});
+      while (host.accepted.size) await new Promise(setImmediate);
+      held.resolve();
+    }
   },
 );
 

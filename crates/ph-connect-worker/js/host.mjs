@@ -9,6 +9,7 @@ import { appKey } from "./identity.mjs";
 import { walletPolicy, accountId, profileNamespace } from "./session.mjs";
 import { Network } from "./network.mjs";
 import { eventLimit, Listings, Subscription } from "./listings.mjs";
+import { isPresence, whenGone } from "./presence.mjs";
 import { binary } from "./binary.mjs";
 import { attachmentLimits } from "./transfer.mjs";
 import { ProcessorOwner } from "./processors.mjs";
@@ -119,6 +120,8 @@ export class ReactorHost {
       options.profiles?.load.bind(options.profiles) ??
       appKey;
     this.clients = new Set();
+    // The tabs that are gone and still have edits to finish.
+    this.leaving = new Set();
     this.inflight = new Set();
     this.accepted = new Set();
     this.arrivals = [];
@@ -588,12 +591,15 @@ export class ReactorHost {
     client.ready = true;
     return { ok: true, ...this.info };
   }
+  // No edit of one account goes on under the next one.
+  endSessions() {
+    for (const client of [...this.clients, ...this.leaving])
+      client.resetSubscriptions();
+  }
   async retireProfile(forget = false) {
     this.locked = true;
-    for (const client of this.clients) {
-      client.ready = false;
-      client.resetSubscriptions();
-    }
+    for (const client of this.clients) client.ready = false;
+    this.endSessions();
     try {
       await this.shutdown({ forget });
     } finally {
@@ -626,7 +632,7 @@ export class ReactorHost {
         !(await this.options.verifyIdentity(user)))
     )
       throw new Error("IdentityNotAuthorizedError");
-    for (const client of this.clients) client.resetSubscriptions();
+    this.endSessions();
     if (this.instance) await this.reconfigure(this.names, user);
     else this.user = user;
     this.broadcast({ k: "reload", reason: "identity changed" });
@@ -688,7 +694,13 @@ export class Connection {
     this.unread = 0;
     this.held = new Map();
     this.unpublished = new Map();
+    this.gone = () => this.close();
     this.receive = (e) => {
+      if (isPresence(e.data)) {
+        this.unwatch?.();
+        this.unwatch = whenGone(e.data, this.gone);
+        return;
+      }
       if (!this.ready && e.data?.k === "ph-profile") {
         const ok = Boolean(
           host.options.profiles &&
@@ -704,19 +716,21 @@ export class Connection {
       this.message(e.data);
     };
     port.addEventListener("message", this.receive);
+    port.addEventListener("close", this.gone);
     port.start?.();
   }
   post(msg) {
     if (!this.closed) this.port.postMessage(msg);
   }
-  resetSubscriptions() {
+  resetSubscriptions({ finish = false } = {}) {
     for (const id of [...this.subs.keys()]) this.drop(id);
     this.waiting = [];
     for (const dispose of this.live.values()) dispose();
     this.live.clear();
     this.held.clear();
     this.unpublished.clear();
-    for (const controller of this.pending.values()) controller.abort();
+    for (const { control, writes } of this.pending.values())
+      if (!(finish && writes)) control.abort();
     this.host.instance?.forget(this.session);
   }
   drop(id) {
@@ -763,12 +777,16 @@ export class Connection {
       this.notify({ k: "event-live", id, results });
     } else this.held.set(id, results);
   }
+  // The worker finishes the edits that the tab sent before its end.
   close(notify = true) {
     if (this.closed) return;
     this.closed = true;
-    this.resetSubscriptions();
+    this.resetSubscriptions({ finish: true });
     this.host.clients.delete(this);
+    if (this.pending.size) this.host.leaving.add(this);
+    this.unwatch?.();
     this.port.removeEventListener("message", this.receive);
+    this.port.removeEventListener("close", this.gone);
     this.port.close?.();
     if (notify && !this.host.clients.size)
       this.host.options.onIdle?.(this.host);
@@ -852,19 +870,19 @@ export class Connection {
       return;
     }
     if (k === "abort") {
-      this.pending.get(msg.targetId)?.abort();
+      this.pending.get(msg.targetId)?.control.abort();
       return;
     }
     if (k === "unsub") {
       this.drop(id);
-      this.pending.get(id)?.abort();
+      this.pending.get(id)?.control.abort();
       return;
     }
     if (k === "unsub-live") {
       this.live.get(id)?.();
       this.live.delete(id);
       this.held.delete(id);
-      this.pending.get(id)?.abort();
+      this.pending.get(id)?.control.abort();
       return;
     }
     if (this.pending.has(id) && id !== undefined) return;
@@ -881,7 +899,9 @@ export class Connection {
     }
     const control = new AbortController();
     const { signal } = control;
-    if (id !== undefined) this.pending.set(id, control);
+    const named = typeof msg.method === "string" ? msg.method : "";
+    const writes = ["req", "sync-op"].includes(k) && writing(named);
+    if (id !== undefined) this.pending.set(id, { control, writes });
     const work = async () => {
       if (signal.aborted) throw abortError();
       if (this.processor) {
@@ -986,6 +1006,7 @@ export class Connection {
       .finally(() => {
         signal.removeEventListener("abort", onAbort);
         this.pending.delete(id);
+        if (!this.pending.size) host.leaving.delete(this);
       });
   }
   refuse({ k, id }, error) {
