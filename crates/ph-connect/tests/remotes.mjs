@@ -453,12 +453,36 @@ try {
   );
 
   // Someone gets a link to the last document, in a browser without the drive.
+  // Connect waits for it until 15 seconds after the drive arrived, and then
+  // shows the drive. Here the download takes about 7 seconds, but a busy
+  // computer can need 20.
   page = await open(`${host.url}/d/${large}/${last}`);
-  // The download takes about 20 seconds, and longer on a busy computer.
+  await page.waitForFunction(() => window.ph?.reactorClientModule?.client);
+  const arrivals = await page.evaluate(
+    async (ids) => {
+      const seen = [];
+      for (const id of ids) {
+        const read = () => window.ph.reactorClientModule.client.read.get(id);
+        while (!(await read().catch(() => undefined)))
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        seen.push(performance.now());
+      }
+      return seen;
+    },
+    [large, last],
+  );
+  const seconds = (arrivals[1] - arrivals[0]) / 1000;
   const editor = page.locator("#document-editor-container");
-  await editor.waitFor({ timeout: 120_000 });
-  assert(page.url().endsWith(last), page.url());
-  console.log("PASS a new browser opens a link to the last of 300 documents");
+  const overview = page.getByText("Create New Document").first();
+  await editor.or(overview).first().waitFor();
+  if (seconds < 14) {
+    await editor.waitFor();
+    assert(page.url().endsWith(last), page.url());
+  } else await page.goto(`${host.url}/d/${large}/${last}`);
+  await editor.waitFor();
+  console.log(
+    `PASS a new browser opens a link to the last of 300 documents, which arrived ${seconds.toFixed(1)} seconds after their drive`,
+  );
 
   // Connect also takes its Reactor from a link or from an earlier visit.
   const kind = () => page.evaluate(() => window.ph?.reactorClientModule?.kind);

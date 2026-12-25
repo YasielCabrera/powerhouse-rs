@@ -4,11 +4,15 @@ use crate::{
     received::{pack, unpack},
 };
 use anyhow::{Context, Result, ensure};
+use futures::stream::{self, StreamExt};
 use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, protocols};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+/// How many documents of a page run at the same time, if the store can put
+/// their commits in one write.
+const TOGETHER: usize = 16;
 /// The job of a dead letter for a stored page that cannot be read.
 const UNREADABLE: &str = "inbox";
 const OUTSIDE_FILTER: &str = "operation outside channel filter";
@@ -530,8 +534,19 @@ impl SyncManager {
         receipt: &mut ProgressReceipt,
     ) -> Result<()> {
         let mut failures = vec![];
+        // The page of an earlier session is checked in its order.
+        let together = fresh && self.reactor.store().ahead().is_some();
+        let mut ready = vec![];
         for rows in group_page(&part.envelopes)? {
-            let id = rows[0].context.document_id.clone();
+            let context = &rows[0].context;
+            let id = context.document_id.clone();
+            // The rules for other documents can depend on these two.
+            let shared =
+                id == state.drive || context.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
+            if shared || !together {
+                self.apply_all(state, &mut ready, fresh, receipt, &mut failures)
+                    .await?;
+            }
             let marker = rows
                 .iter()
                 .find(|r| r.operation.action.kind == ph_reactor::PURGE_ACTION);
@@ -544,13 +559,16 @@ impl SyncManager {
                 receipt.refused += rows.len();
             } else if state.quarantined.contains_key(&id) {
                 self.park(state, &id, rows, receipt).await?;
-            } else if let Some(failure) = self.apply(state, rows, fresh, receipt).await? {
-                receipt.rejected += failure.rows.len();
-                failures.push(failure);
             } else {
-                state.forget_letters(&id);
+                ready.push(rows);
+                if shared {
+                    self.apply_all(state, &mut ready, fresh, receipt, &mut failures)
+                        .await?;
+                }
             }
         }
+        self.apply_all(state, &mut ready, fresh, receipt, &mut failures)
+            .await?;
         state.progress.processed = state.progress.processed.max(part.processed);
         state.parts = state.parts.saturating_sub(1);
         state.staged = if state.parts == 0 {
@@ -640,27 +658,81 @@ impl SyncManager {
     }
     /// Store the rows of one document. A returned failure holds the rows from
     /// the first one that could not be stored. An error is not about them.
+    /// Runs the rows of several documents at the same time.
+    async fn apply_all(
+        &self,
+        state: &mut Channel,
+        documents: &mut Vec<Vec<Row>>,
+        fresh: bool,
+        receipt: &mut ProgressReceipt,
+        failures: &mut Vec<Failure>,
+    ) -> Result<()> {
+        let mut checked = vec![];
+        for rows in std::mem::take(documents) {
+            match self.check_document(state, &rows, fresh) {
+                Ok(()) => checked.push(rows),
+                Err(error) => {
+                    receipt.rejected += rows.len();
+                    failures.push(Failure { rows, error });
+                }
+            }
+        }
+        let channel = state.storage_key();
+        // All of them end, also after an error. A write that loses its caller
+        // closes the store.
+        let runs = checked.iter().map(|rows| self.run_rows(&channel, rows));
+        let runs: Vec<_> = runs.collect();
+        let runs: Vec<_> = stream::iter(runs).buffered(TOGETHER).collect().await;
+        for (rows, run) in checked.into_iter().zip(runs) {
+            let id = rows[0].context.document_id.clone();
+            match self.record(state, rows, run?, receipt) {
+                Some(failure) => {
+                    receipt.rejected += failure.rows.len();
+                    failures.push(failure);
+                }
+                None => state.forget_letters(&id),
+            }
+        }
+        Ok(())
+    }
     pub(crate) async fn apply(
         &self,
         state: &mut Channel,
-        mut rows: Vec<Row>,
+        rows: Vec<Row>,
         fresh: bool,
         receipt: &mut ProgressReceipt,
     ) -> Result<Option<Failure>> {
         if let Err(error) = self.check_document(state, &rows, fresh) {
             return Ok(Some(Failure { rows, error }));
         }
-        let mut done = 0;
+        let run = self.run_rows(&state.storage_key(), &rows).await?;
+        Ok(self.record(state, rows, run, receipt))
+    }
+    async fn run_rows(&self, channel: &str, rows: &[Row]) -> Result<Run> {
+        let mut run = Run::default();
         for chunk in rows.chunks(self.reactor.config().max_actions) {
-            let job = match self.reactor.ingest(&state.storage_key(), chunk).await {
+            let job = match self.reactor.ingest(channel, chunk).await {
                 Ok(job) => job,
                 Err(error) if temporary(&error) => return Err(error),
                 Err(error) => {
-                    let rows = rows.split_off(done);
-                    return Ok(Some(Failure { rows, error }));
+                    run.error = Some(error);
+                    break;
                 }
             };
             self.reactor.wait_for(&job.consistency_token).await?;
+            run.jobs.push(job);
+        }
+        Ok(run)
+    }
+    fn record(
+        &self,
+        state: &mut Channel,
+        mut rows: Vec<Row>,
+        run: Run,
+        receipt: &mut ProgressReceipt,
+    ) -> Option<Failure> {
+        let mut done = 0;
+        for (chunk, job) in rows.chunks(self.reactor.config().max_actions).zip(run.jobs) {
             done += chunk.len();
             if let Some(result) = job.result {
                 receipt.duplicates += result.duplicates;
@@ -682,8 +754,17 @@ impl SyncManager {
                 }
             }
         }
-        Ok(None)
+        run.error.map(|error| Failure {
+            rows: rows.split_off(done),
+            error,
+        })
     }
+}
+/// The jobs of the rows of one document, and why the next one failed.
+#[derive(Default)]
+struct Run {
+    jobs: Vec<ph_reactor::Job>,
+    error: Option<anyhow::Error>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
