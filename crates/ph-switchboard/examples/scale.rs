@@ -1,5 +1,5 @@
 //! Measure the work that must not grow with the size of a server: children of
-//! a drive, documents, history, drives of a processor, polls, accounts and analytics rows.
+//! a drive, pages of a drive, documents, history, drives of a processor, polls, accounts and analytics rows.
 //! Each case runs on SQLite, over the same calls that a client uses.
 //!
 //!     cargo run --release -p ph-switchboard --example scale -- children 5000
@@ -7,7 +7,9 @@
 //! Without arguments every case runs with the sizes in `docs/qualification.md`.
 use anyhow::{Context, Result, ensure};
 use ph_analytics::{Analytics, Series};
-use ph_api::{Api, Host, Identity, Request, Value, async_trait, json};
+use ph_api::{
+    Api, ApiBuilder, DriveGraph, Host, Identity, ModelGraph, Request, Value, async_trait, json,
+};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use ph_processors::{Commit, Delivery, DriveFactory, FactoryHost, Processor, Runner};
 use ph_sdk::{
@@ -172,6 +174,127 @@ async fn list(documents: usize) -> Result<()> {
         times.insert(*name, spent);
     }
     report(json!({"case":"list","documents":documents,"ms":times}));
+    Ok(())
+}
+
+/// Pages of one drive with this number of files.
+async fn pages(files: usize) -> Result<()> {
+    let (source, drives) = seed(1, files).await?;
+    let dir = tempfile::tempdir()?;
+    let reactor = on_disk(&source, dir.path()).await?;
+    let mut api = ApiBuilder::new(Host::open(reactor));
+    api.mount(Arc::new(DriveGraph))?;
+    let models = registry()?;
+    let sprint = models.latest(ph_examples::SPRINT).context("no model")?;
+    let api = api.graph(ModelGraph::new(sprint)?)?.build()?;
+    let who = Identity::default();
+    let id = &drives[0].header.id;
+    let edges = source.read().edges(&drives[0].key(), false, None).await?;
+    let file = &edges.last().context("missing child")?.target_id;
+    let (kind, child) = (ph_examples::SPRINT, ph_drive::CHILD);
+    let node = "... on DriveFileNode{id name}";
+    let item = "items{id name}";
+    let mut times = BTreeMap::new();
+    for (name, graph, query, rows, path) in [
+        (
+            "driveNode",
+            "r",
+            format!(r#"{{found:driveNode(driveId:"{id}",id:"{file}"){{{node}}}}}"#),
+            0,
+            "/found/id",
+        ),
+        (
+            "driveNodes",
+            "r",
+            format!(
+                r#"{{found:driveNodes(driveId:"{id}",paging:{{limit:50}}){{results{{{node}}}}}}}"#
+            ),
+            50,
+            "/found/results",
+        ),
+        (
+            "rootNodes",
+            "reactor-drive-nodes",
+            format!(
+                r#"{{found:reactorDrive(id:"{id}"){{rootNodes(paging:{{limit:50}}){{results{{... on ReactorDriveFileNode{{id name}}}}}}}}}}"#
+            ),
+            50,
+            "/found/rootNodes/results",
+        ),
+        (
+            "findByType",
+            "r",
+            format!(
+                r#"{{found:findDocuments(search:{{type:"{kind}"}},paging:{{limit:10}}){{{item}}}}}"#
+            ),
+            10,
+            "/found/items",
+        ),
+        (
+            "findByParent",
+            "r",
+            format!(
+                r#"{{found:findDocuments(search:{{parentId:"{id}"}},paging:{{limit:10}}){{{item}}}}}"#
+            ),
+            10,
+            "/found/items",
+        ),
+        (
+            "typedDocuments",
+            "",
+            format!(r#"{{found:Sprint{{documents(paging:{{limit:10}}){{{item}}}}}}}"#),
+            10,
+            "/found/documents/items",
+        ),
+        (
+            "outgoing",
+            "r",
+            format!(
+                r#"{{found:documentOutgoingRelationships(sourceIdOrSlug:"{id}",relationshipType:"{child}",paging:{{limit:10}}){{{item}}}}}"#
+            ),
+            10,
+            "/found/items",
+        ),
+    ] {
+        let spent = median(async || {
+            let request = Request::new(query.clone());
+            let answer = api.execute(graph, who.clone(), request).await?;
+            ensure!(answer.errors.is_empty(), "{name}: {:?}", answer.errors);
+            let answer = answer.data.into_json()?;
+            let found = answer.pointer(path).context("no result")?;
+            let count = found.as_array().map_or(0, Vec::len);
+            ensure!(count == rows && !found.is_null(), "{name}: {answer}");
+            Ok(())
+        })
+        .await?;
+        times.insert(name, spent);
+    }
+    let start = Instant::now();
+    let (mut cursor, mut count) = (String::new(), 0);
+    loop {
+        let page = format!(
+            r#"{{page:driveNodes(driveId:"{id}",paging:{{limit:100,cursor:"{cursor}"}}){{nextCursor results{{{node}}}}}}}"#
+        );
+        let page = ask(&api, &who, &page).await?;
+        count += page["page"]["results"].as_array().map_or(0, Vec::len);
+        match page["page"]["nextCursor"].as_str() {
+            Some(next) => next.clone_into(&mut cursor),
+            None => break,
+        }
+    }
+    ensure!(count == files, "{count} nodes");
+    let all = ms(start.elapsed());
+    // What the store keeps beside the operations.
+    let records = source.reactor().store().export().await?.records;
+    let size = records.iter().map(|record| {
+        let value = record.value.as_ref().map(Value::to_string);
+        record.namespace.len() + record.key.len() + value.map_or(0, |value| value.len())
+    });
+    let size: usize = size.sum();
+    report(
+        json!({"case":"pages","files":files,"ms":times,"msAllNodes":all,
+        "recordsPerFile":records.len() / files,"recordBytesPerFile":size / files}),
+    );
     Ok(())
 }
 
@@ -411,6 +534,7 @@ async fn run(case: &str, size: usize) -> Result<()> {
     match case {
         "children" => children(size).await,
         "list" => list(size).await,
+        "pages" => pages(size).await,
         "operations" => operations(size).await,
         "processors" => processors(size).await,
         "poll" => poll(size).await,
@@ -433,6 +557,7 @@ async fn main() -> Result<()> {
     for (case, sizes) in [
         ("children", &[5_000][..]),
         ("list", &[1_000, 10_000]),
+        ("pages", &[500, 2_000]),
         ("operations", &[1_000, 20_000]),
         ("processors", &[20, 200]),
         ("poll", &[100, 1_000]),
