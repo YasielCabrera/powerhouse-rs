@@ -175,6 +175,12 @@ pub(crate) fn version(input: &Value, k: &str) -> Result<u32> {
     )?)
 }
 
+/// The complete state that an upgrade can bring.
+fn snapshot(input: &Value) -> Option<&Value> {
+    let states = ["initialState", "state"].map(|name| input.get(name));
+    states.into_iter().flatten().find(|state| !state.is_null())
+}
+
 impl Document {
     pub fn key(&self) -> DocumentKey {
         self.header.key()
@@ -281,10 +287,17 @@ impl Document {
         let from = version(input, "fromVersion")?;
         let to = version(input, "toVersion")?;
         let kind = &self.header.document_type;
+        // Two peers can upgrade the same version before they sync. As in
+        // TypeScript, both migrations then run, one after the other.
+        let follows = if from == 0 {
+            self.version() == 0
+        } else {
+            self.ready()
+        };
         ensure!(
             input["model"] == *kind
                 && input["documentId"] == self.header.id
-                && self.version() == from
+                && follows
                 && to >= from
                 && to > 0,
             "invalid upgrade chain"
@@ -293,10 +306,7 @@ impl Document {
             return Ok(());
         }
         let model = model_at(models, kind, to)?;
-        let snapshot = input
-            .get("initialState")
-            .filter(|s| !s.is_null())
-            .or_else(|| input.get("state").filter(|s| !s.is_null()));
+        let snapshot = snapshot(input);
         // A signed snapshot on accepted history can bridge a missing path.
         // It must never conceal a failure inside an installed migration.
         let (mut state, initial) = if from == 0 {
@@ -347,6 +357,30 @@ impl Document {
             .filter(|_| snapshot.is_none())
             .unwrap_or_else(|| state.clone());
         self.state = state;
+        Ok(())
+    }
+
+    /// Take the policy of an upgrade that brings a complete state. The replay
+    /// of the upgrade itself reports a policy that is wrong here.
+    pub(crate) fn adopt_policy(&mut self, a: &Action) {
+        let auth = snapshot(&a.input).and_then(|state| state.get(AUTH));
+        let (id, kind) = (&self.header.id, &self.header.document_type);
+        if let Some(auth) = auth
+            && let Ok(auth) = ph_policy::resolve_snapshot_auth(id, kind, &self.state[AUTH], auth)
+        {
+            self.state[AUTH] = auth;
+        }
+    }
+
+    pub(crate) fn delete(&mut self, a: &Action) -> Result<()> {
+        ensure!(
+            a.input["documentId"] == self.header.id,
+            "deletion target mismatch"
+        );
+        let state = &mut self.state[DOCUMENT];
+        state["isDeleted"] = true.into();
+        state["deletedAtUtcIso"] = a.timestamp_utc_ms.clone().into();
+        self.keep_slug = a.input["keepSlug"] == true;
         Ok(())
     }
 

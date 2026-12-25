@@ -1,18 +1,18 @@
 use crate::{
-    Document, GroupMark, History, Link, MemberChange, Membership, Retractions, Targets, is_header,
-    merged_order, model_at, targets,
+    Document, GroupMark, History, Link, MemberChange, Membership, Retractions, Targets,
+    genesis_rank, is_header, model_at, targets, upgrades,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_drive::document_drive;
 use ph_model::{ModelError, Registry};
-use ph_policy::{Conditions, Groups, Request, Subject, apply_auth, evaluate};
+use ph_policy::{Conditions, Groups, PolicyError, Request, Subject, apply_auth, evaluate};
 use ph_wire::Fault;
 use ph_wire::{
     AUTH, Action, DOCUMENT, DocumentKey, GLOBAL, LOCAL, Operation, parse_millis, state_hash,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Persist the verified address at admission. A self-asserted address in a
 /// signature is insufficient evidence of the right to act for that account.
@@ -115,6 +115,45 @@ pub struct Projection {
     pub membership: Vec<MemberChange>,
     /// The changes of the links that these rows made, in their order.
     pub links: Vec<Link>,
+    /// Whether this document also decides about later operations. After an
+    /// upgrade, a decision can depend on what only a replay knows.
+    pub(crate) continues: bool,
+}
+impl Projection {
+    fn new(document: Document, targets: BTreeMap<String, Targets>, rows: usize) -> Self {
+        Self {
+            document,
+            rows: Vec::with_capacity(rows),
+            targets,
+            applied: HashSet::new(),
+            dispatches: BTreeMap::new(),
+            membership: vec![],
+            links: vec![],
+            continues: true,
+        }
+    }
+}
+
+/// What a replay knows before it reduces the first row of an upgraded document.
+#[derive(Default)]
+pub(crate) struct Decisions {
+    /// The reason of each refused operation, by its ID.
+    denied: HashMap<String, String>,
+    /// The policy that the last operation in time left.
+    auth: Value,
+    /// Whether a condition read the content of the document.
+    reads_content: bool,
+    /// The model version for each operation of the content, by its ID.
+    versions: HashMap<String, u32>,
+}
+
+/// What the reduction of an edit needs beside the document.
+struct Edits<'a> {
+    /// The document after its first upgrade.
+    seed: Option<Document>,
+    /// Retraction targets, also those that did not arrive yet.
+    named: HashSet<(String, String)>,
+    decided: Option<&'a Decisions>,
 }
 
 pub struct Replay<'a> {
@@ -140,26 +179,69 @@ impl<'a> Replay<'a> {
         let mut rows = history.effective();
         let first = *rows.first().context(Fault::DOCUMENT_NOT_FOUND)?;
         let document = Document::genesis(key, first, self.registry)?;
-        let upgrades: Vec<_> = rows
-            .iter()
-            .copied()
-            .filter(|r| is_migration(&r.action))
-            .collect();
-        if !upgrades.is_empty() {
-            // An explicit scope revision is a stronger boundary than wall time.
-            rows.sort_by(|a, b| {
-                segment(a, &upgrades)
-                    .cmp(&segment(b, &upgrades))
-                    .then_with(|| merged_order(a, b))
-            });
+        let (revisions, targets) = (history.revisions(), BTreeMap::new());
+        if !rows.iter().any(|row| upgrades::is_migration(&row.action)) {
+            return self.reduce_ordered(document, rows, revisions, targets, evidence, None);
         }
-        self.reduce_ordered(
-            document,
-            rows,
-            history.revisions(),
-            BTreeMap::new(),
-            evidence,
-        )
+        // Permissions follow the time. The place of an accepted upgrade among
+        // the revisions then selects the reducer of each row.
+        let mut decisions = self.decide(document.clone(), &rows, evidence)?;
+        decisions.versions = upgrades::arrange(&mut rows, |id| decisions.denied.contains_key(id))?;
+        let decided = Some(&decisions);
+        let mut p = self.reduce_ordered(document, rows, revisions, targets, evidence, decided)?;
+        p.continues = !decisions.reads_content && p.document.state[AUTH] == decisions.auth;
+        Ok(p)
+    }
+
+    /// Decide about every row in the order of time. An upgrade to a later
+    /// version changes no content here: as in TypeScript, a condition reads
+    /// the document as the first version reduces it.
+    fn decide(
+        &self,
+        document: Document,
+        rows: &[&Operation],
+        evidence: &Evidence,
+    ) -> Result<Decisions> {
+        let brings_policy = |a: &Action| a.scope == AUTH || a.kind == "UPGRADE_DOCUMENT";
+        let mut decisions = Decisions {
+            reads_content: self.options.auth_conditions
+                && rows.iter().any(|row| {
+                    brings_policy(&row.action) && ph_policy::reads_document(&row.action.input)
+                }),
+            ..Default::default()
+        };
+        let mut p = Projection::new(document, BTreeMap::new(), 0);
+        let mut edits = Edits::new(None);
+        for row in rows {
+            let a = &row.action;
+            let content = matches!(a.scope.as_str(), GLOBAL | LOCAL);
+            let mut op = fresh(row);
+            if genesis_rank(row) >= 2 {
+                op.denied_reason = self.denied(&p.document, row, evidence);
+            }
+            if let Some(reason) = &op.denied_reason {
+                decisions.denied.insert(op.id.clone(), reason.clone());
+            } else if a.scope == AUTH {
+                if let Ok(auth) = change_policy(&p.document, a)? {
+                    p.document.state[AUTH] = auth;
+                }
+            } else if upgrades::is_migration(a) {
+                p.document.adopt_policy(a);
+            } else if a.kind == "UPGRADE_DOCUMENT" {
+                p.document.upgrade(a, self.registry)?;
+                edits.seed.get_or_insert_with(|| p.document.clone());
+            } else if a.kind == "DELETE_DOCUMENT" {
+                p.document.delete(a)?;
+            } else if content && decisions.reads_content {
+                ensure!(p.document.ready(), "missing genesis upgrade");
+                self.edit(&mut p, &mut edits, &mut op)?;
+            }
+            if content && decisions.reads_content {
+                p.rows.push(op);
+            }
+        }
+        decisions.auth = p.document.state[AUTH].take();
+        Ok(decisions)
     }
 
     /// Both cold replay and the guarded append path execute this same loop.
@@ -172,31 +254,18 @@ impl<'a> Replay<'a> {
         revisions: BTreeMap<String, u32>,
         previous: BTreeMap<String, Targets>,
         evidence: &Evidence,
+        decided: Option<&Decisions>,
     ) -> Result<Projection> {
-        let key = document.key();
         let group = document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
         // Members of the first state count from the first operation on.
         let mut members = match document.revision(GLOBAL) {
             0 => Value::Null,
             _ => document.state[GLOBAL]["members"].clone(),
         };
-        let mut p = Projection {
-            document,
-            rows: Vec::with_capacity(rows.len()),
-            targets: previous,
-            applied: HashSet::new(),
-            dispatches: BTreeMap::new(),
-            membership: vec![],
-            links: vec![],
-        };
-        let mut seed = None;
-        let mut named = HashSet::new();
+        let mut p = Projection::new(document, previous, rows.len());
+        let mut edits = Edits::new(decided);
         for row in rows {
-            let mut op = row.clone();
-            op.denied_reason = None;
-            op.error = None;
-            op.error_code = None;
-            op.error_name = None;
+            let mut op = fresh(row);
             let a = &op.action;
             let scope = &a.scope;
             let id = &a.id;
@@ -208,10 +277,11 @@ impl<'a> Replay<'a> {
                     "missing genesis upgrade"
                 );
             }
-            if !matches!(kind, "CREATE_DOCUMENT")
-                && !(kind == "UPGRADE_DOCUMENT" && a.input["fromVersion"] == 0)
-            {
-                op.denied_reason = self.denied(&p.document, &op, evidence);
+            if genesis_rank(&op) >= 2 {
+                op.denied_reason = match decided {
+                    Some(decisions) => decisions.denied.get(&op.id).cloned(),
+                    None => self.denied(&p.document, &op, evidence),
+                };
             }
             if op.denied_reason.is_none() {
                 match scope.as_str() {
@@ -221,20 +291,9 @@ impl<'a> Replay<'a> {
                         }
                         "UPGRADE_DOCUMENT" => {
                             p.document.upgrade(a, self.registry)?;
-                            if seed.is_none() {
-                                seed = Some(p.document.clone());
-                            }
+                            edits.seed.get_or_insert_with(|| p.document.clone());
                         }
-                        "DELETE_DOCUMENT" => {
-                            ensure!(
-                                a.input["documentId"] == key.document_id,
-                                "deletion target mismatch"
-                            );
-                            p.document.state[DOCUMENT]["isDeleted"] = true.into();
-                            p.document.keep_slug = a.input["keepSlug"] == true;
-                            p.document.state[DOCUMENT]["deletedAtUtcIso"] =
-                                a.timestamp_utc_ms.clone().into();
-                        }
+                        "DELETE_DOCUMENT" => p.document.delete(a)?,
                         kind if ph_drive::FOLDER_ACTIONS.contains(&kind)
                             && p.document.header.document_type != document_drive::ID =>
                         {
@@ -254,7 +313,8 @@ impl<'a> Replay<'a> {
                             ph_drive::DRIVE | document_drive::ID
                         ) =>
                         {
-                            dispatched = self.apply_row(&mut p.document, &mut op)?;
+                            let version = p.document.version();
+                            dispatched = self.apply_row(&mut p.document, &mut op, version)?;
                             if op.error.is_none() {
                                 let row = p.document.place(&op.action)?;
                                 p.links.extend(Link::of(None, row));
@@ -273,48 +333,14 @@ impl<'a> Replay<'a> {
                             p.applied.insert(id.clone());
                         }
                     }
-                    AUTH => {
-                        ensure!(
-                            ph_policy::AUTH_ACTION_TYPES.contains(&kind),
-                            "invalid auth operation"
-                        );
-                        match apply_auth(
-                            &key.document_id,
-                            &p.document.header.document_type,
-                            &p.document.header.sig["publicKey"],
-                            &p.document.state[AUTH],
-                            &serde_json::to_value(a)?,
-                        ) {
-                            Ok(auth) => p.document.state[AUTH] = auth,
-                            Err(error) => {
-                                op.error_name = Some(error.name().into());
-                                op.error = Some(error.to_string());
-                            }
+                    AUTH => match change_policy(&p.document, a)? {
+                        Ok(auth) => p.document.state[AUTH] = auth,
+                        Err(error) => {
+                            op.error_name = Some(error.name().into());
+                            op.error = Some(error.to_string());
                         }
-                    }
-                    GLOBAL | LOCAL => {
-                        let rewritten =
-                            kind == "RETRACT" || named.contains(&(scope.clone(), id.clone()));
-                        if let Some(target) = a.input.get("target").and_then(Value::as_str)
-                            && kind == "RETRACT"
-                        {
-                            named.insert((scope.clone(), target.to_owned()));
-                        }
-                        if rewritten {
-                            self.rebuild_scope(
-                                &mut p,
-                                seed.as_ref().context("missing seed")?,
-                                &mut op,
-                            )?;
-                        } else {
-                            dispatched = self.apply_row(&mut p.document, &mut op)?;
-                            if op.error.is_none() {
-                                p.applied.insert(op.action.id.clone());
-                                let row = p.document.place(&op.action)?;
-                                p.links.extend(Link::of(None, row));
-                            }
-                        }
-                    }
+                    },
+                    GLOBAL | LOCAL => dispatched = self.edit(&mut p, &mut edits, &mut op)?,
                     _ => bail!("unsupported operation scope {scope}"),
                 }
             }
@@ -367,6 +393,36 @@ impl<'a> Replay<'a> {
         Ok(p)
     }
 
+    /// Reduce an operation of the content. A retraction, or the arrival of
+    /// what an earlier one named, reduces its scope again.
+    fn edit(
+        &self,
+        p: &mut Projection,
+        edits: &mut Edits,
+        op: &mut Operation,
+    ) -> Result<Vec<Value>> {
+        let a = &op.action;
+        let mut rewritten = edits.named.contains(&(a.scope.clone(), a.id.clone()));
+        if a.kind == "RETRACT" {
+            rewritten = true;
+            if let Some(target) = a.input["target"].as_str() {
+                edits.named.insert((a.scope.clone(), target.to_owned()));
+            }
+        }
+        if rewritten {
+            self.rebuild_scope(p, edits, op)?;
+            return Ok(Vec::new());
+        }
+        let version = edits.version(op, &p.document);
+        let dispatched = self.apply_row(&mut p.document, op, version)?;
+        if op.error.is_none() {
+            p.applied.insert(op.action.id.clone());
+            let row = p.document.place(&op.action)?;
+            p.links.extend(Link::of(None, row));
+        }
+        Ok(dispatched)
+    }
+
     fn denied(&self, doc: &Document, op: &Operation, evidence: &Evidence) -> Option<String> {
         if self.options.document_decisions && doc.deleted() {
             return Some("document deleted".into());
@@ -393,9 +449,9 @@ impl<'a> Replay<'a> {
 
     /// A rule scope can name an operation before it arrives. On either end
     /// of that reference, resolve the graph for the prefix just observed.
-    fn rebuild_scope(&self, p: &mut Projection, seed: &Document, op: &mut Operation) -> Result<()> {
+    fn rebuild_scope(&self, p: &mut Projection, edits: &Edits, op: &mut Operation) -> Result<()> {
         let scope = op.action.scope.clone();
-        let mut document = seed.clone();
+        let mut document = edits.seed.clone().context("missing seed")?;
         let rows: Vec<_> = p
             .rows
             .iter()
@@ -405,7 +461,7 @@ impl<'a> Replay<'a> {
         let resolved = Retractions::resolve(&rows);
         let mut last_error = None;
         for row in p.rows.iter().chain(std::iter::once(&*op)) {
-            if is_migration(&row.action) && row.denied_reason.is_none() {
+            if upgrades::is_migration(&row.action) && row.denied_reason.is_none() {
                 document.upgrade(&row.action, self.registry)?;
             }
             if row.action.scope != scope {
@@ -420,7 +476,8 @@ impl<'a> Replay<'a> {
             }
             let mut next = row.clone();
             next.error = None;
-            self.apply_row(&mut document, &mut next)?;
+            let version = edits.version(&next, &document);
+            self.apply_row(&mut document, &mut next, version)?;
             if next.error.is_none() {
                 p.applied.insert(next.action.id.clone());
             }
@@ -433,7 +490,12 @@ impl<'a> Replay<'a> {
         Ok(())
     }
 
-    fn apply_row(&self, doc: &mut Document, op: &mut Operation) -> Result<Vec<Value>> {
+    fn apply_row(
+        &self,
+        doc: &mut Document,
+        op: &mut Operation,
+        version: u32,
+    ) -> Result<Vec<Value>> {
         let a = &op.action;
         if is_header(&a.kind) {
             let name = doc.header.name.clone();
@@ -449,7 +511,7 @@ impl<'a> Replay<'a> {
         if matches!(a.kind.as_str(), "NOOP" | "RETRACT") {
             return Ok(Vec::new());
         }
-        let model = model_at(self.registry, &doc.header.document_type, doc.version())?;
+        let model = model_at(self.registry, &doc.header.document_type, version)?;
         let context = json!({"header":doc.header,"state":doc.state,"operation":op,"initialState":doc.initial_state});
         match model.reduce(&doc.state[&a.scope], &serde_json::to_value(a)?, &context) {
             Ok(transition) => {
@@ -491,37 +553,41 @@ fn has_levels(value: &Value, most: usize) -> bool {
     }
 }
 
-pub(crate) fn is_migration(a: &Action) -> bool {
-    a.scope == DOCUMENT
-        && a.kind == "UPGRADE_DOCUMENT"
-        && a.input["fromVersion"].as_u64().is_some_and(|v| v > 0)
+impl<'a> Edits<'a> {
+    fn new(decided: Option<&'a Decisions>) -> Self {
+        Self {
+            seed: None,
+            named: HashSet::new(),
+            decided,
+        }
+    }
+    fn version(&self, op: &Operation, doc: &Document) -> u32 {
+        let version = self.decided.and_then(|all| all.versions.get(&op.id));
+        version.copied().unwrap_or_else(|| doc.version())
+    }
 }
 
-fn segment(op: &Operation, upgrades: &[&Operation]) -> usize {
-    if crate::genesis_rank(op) < 2 {
-        return 0;
-    }
-    let mut position = 1;
-    for upgrade in upgrades {
-        if op.id == upgrade.id {
-            return position + 1;
-        }
-        let before = if op.action.scope == DOCUMENT {
-            op.index < upgrade.index
-        } else if let Some(revision) = upgrade
-            .action
-            .input
-            .get("revision")
-            .filter(|v| v.is_object())
-        {
-            u64::from(op.index) < revision[&op.action.scope].as_u64().unwrap_or(0)
-        } else {
-            parse_millis(&op.timestamp_utc_ms).ok() < parse_millis(&upgrade.timestamp_utc_ms).ok()
-        };
-        if before {
-            break;
-        }
-        position += 2;
-    }
-    position
+/// The row without the results of an earlier replay.
+fn fresh(row: &Operation) -> Operation {
+    let mut op = row.clone();
+    op.denied_reason = None;
+    op.error = None;
+    op.error_code = None;
+    op.error_name = None;
+    op
+}
+
+/// The policy after this action, or why the action changes nothing.
+fn change_policy(doc: &Document, a: &Action) -> Result<Result<Value, PolicyError>> {
+    ensure!(
+        ph_policy::AUTH_ACTION_TYPES.contains(&a.kind.as_str()),
+        "invalid auth operation"
+    );
+    Ok(apply_auth(
+        &doc.header.id,
+        &doc.header.document_type,
+        &doc.header.sig["publicKey"],
+        &doc.state[AUTH],
+        &serde_json::to_value(a)?,
+    ))
 }

@@ -15,6 +15,8 @@ mod retraction;
 pub use document::{Created, Creation, Document, Edge, Header, ModelUnavailable, model_at};
 pub use replay::{Evidence, Projection, Replay, ReplayOptions, SubjectBindings};
 mod stream;
+mod upgrades;
+pub use upgrades::is_migration;
 
 pub use retraction::{Retractions, Targets, grouped_targets, is_content, is_header, targets};
 pub use stream::{Delta, History, genesis_rank, merged_order, positional};

@@ -22,6 +22,8 @@ This page lists the known differences between this port and Powerhouse `6.3.0-de
 | Only code-first models load. TypeScript also loads models in the earlier format | A package with only earlier models stops the import with `Package has no code-first document-model exports` | [Convert the models](packages.md#convert-models-of-the-earlier-format) with the TypeScript CLI |
 | A document needs base-reducer 3 and signature 2. TypeScript also opens earlier protocols | A sync, an import and a check refuse the document and name its protocol | [Copy it in TypeScript](operations.md#copy-documents-of-an-earlier-protocol) first |
 | `powerhouse/document-model`, the design of a model in Vetra, is not supported | The design does not open. The other documents of its drive synchronize | [Edit designs in TypeScript](interop.md#designs-of-document-models) |
+| [An upgrade of a document runs once on each peer](#upgrades-of-a-document). In TypeScript it can run again when a late operation moves it | Two TypeScript peers can have different states after two upgrades at the same time. The state here is the one of a TypeScript peer that got the upgrades in their order | Write migrations that [accept their own result](../crates/ph-model/README.md#execution-and-evolution) and do not change it |
+| [Some more cases of upgrades](#upgrades-of-a-document) with permissions or with two scopes are decided in another way | A local edit can be refused in only one of both | See the list |
 | A document whose model is not installed is read-only. TypeScript can still rename or delete it | Each write fails with `ModelUnavailable` | [Install the model](operations.md#models-that-change-or-disappear) |
 | A JavaScript reducer gets the state as stored JSON for every operation. TypeScript keeps the live value until it reads a stored copy | A reducer that puts `NaN`, `undefined` in a list, a `Date` or a `Map` into the state can compute another state, or fail | Keep only JSON values in the state |
 | [A new write is refused at once](operations.md#writes-that-the-store-refuses) if its input or context has more than 115 lists and objects in each other. A stored record can have 120. TypeScript has no such limit | An edit from a TypeScript peer with more levels waits as a [dead letter](operations.md#repair-one-document-of-a-channel), and the other documents go on. If a TypeScript client pushes an input with more than 119 levels, the server refuses the request with status 400, and the client keeps the operations of that request as its own dead letters. A state can have up to 117 levels, and the edit that adds more fails | Use lists of entries with the id of their parent instead of deep trees |
@@ -44,6 +46,29 @@ This page lists the known differences between this port and Powerhouse `6.3.0-de
 | Jobs and models have [limits](operations.md#job-and-model-limits) for size, time and memory | A very large document or a slow reducer can fail | Raise `node.limits` or `node.modelLimits` |
 
 [Drive cases](../interop/drive-cases.json), [workflow documents](../interop/workflow-documents.json), [reducer results](../interop/reducer-cases.json) and [signatures](../interop/signature-cases.mjs) are recorded from TypeScript and compared in the tests.
+
+### Upgrades of a document
+
+Both decide about permissions in the order of time. The revisions that an upgrade records only choose the model version for each operation, and only if the upgrade was accepted.
+
+These results are the same in both, and they can surprise you:
+
+- Two people can upgrade the same document from the same version before their peers sync. Both upgrades count, so the migration runs twice, and the second run gets the result of the first one. A new local upgrade from a version that is not the present one is refused.
+- If these upgrades name different versions, the later one in time decides about the version of the document. This can be the lower version. The later edits then run with the lower version, and before the migration to the higher one.
+- A late edit gets a new place among the operations. It can then run with the new version although it is from before the upgrade.
+- A condition such as `doc.global.status` in a permission reads the state without the migrations. For this decision, the first version of the model reduces every operation.
+
+These results differ:
+
+- An upgrade counts once. In TypeScript a second copy of it also counts, for example after an earlier upgrade arrived late, or after the permissions refused it later. So the migration can run three times for two upgrades, or once for a refused one.
+- A Rust model checks the state after each migration, and a JavaScript model does not. If a Rust migration cannot run on its own result, for example because it renames a field, a second upgrade stops the sync of the document. [Write it so that it accepts its result](../crates/ph-model/README.md#execution-and-evolution).
+- The removal of a right can arrive late and refuse an edit from before an upgrade. The other edits keep their place then. TypeScript writes the ones after it again with new numbers, so they run after the migration, with the new version. If the removal arrives in its order, TypeScript has the state of Rust.
+- An edit that got a new place counts only there. In TypeScript the replaced copy can still start a migration, so the migration to a higher version can run before edits that use a lower one.
+- An upgrade without recorded revisions gives the same state in every order of arrival. In TypeScript an edit that arrives after it, but is from before it, can run after the migration. A new TypeScript peer that loads the whole history has the state of Rust.
+- A condition decides about a local edit as about an edit of a peer. TypeScript uses the migrated state for a local edit, and the state without the migrations when a peer sends the same edit.
+- The permissions that an upgrade brings in its state count for all later operations. TypeScript stores them, but ignores them for the operations of a peer.
+- A migration sees the present state of the other scope. In TypeScript it sees the first state of the other scope. Do not read the `local` state in a migration of `global`, or the other way round.
+- A second first upgrade, from version 0, stops the sync of the document. TypeScript replaces the first state with it. No client creates such an operation.
 
 ### Signatures that differ
 
