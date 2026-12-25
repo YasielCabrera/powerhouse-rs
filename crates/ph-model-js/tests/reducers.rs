@@ -1,7 +1,7 @@
 //! Reducers that throw, return values outside JSON or never return. The rows
 //! in `interop/reducer-cases.json` come from a real TypeScript Reactor.
 use ph_model::{Model, ModelError, Value, json};
-use ph_model_js::{NodeOptions, Recheck};
+use ph_model_js::{Crashed, NodeOptions, Recheck};
 use std::{
     fs,
     io::Write,
@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const FIXTURE: &str = "../../interop/reducers.ts";
@@ -174,6 +174,41 @@ fn a_stopped_process_restarts_on_the_next_call() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("could not restart"), "{lines:?}");
     assert!(lines[0].contains("artifact changed"), "{lines:?}");
+}
+
+#[test]
+fn an_idle_process_ends_until_the_next_call() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let log = Log::default();
+    let _guard = log.capture();
+    let model = traced(
+        dir.path(),
+        NodeOptions {
+            idle: Some(Duration::from_millis(300)),
+            crashed: Some(Crashed::new(|_, _| panic!("an idle end is no crash"))),
+            ..Default::default()
+        },
+    );
+    let pid = || fs::read_to_string(dir.path().join("pid")).unwrap();
+    let ended = |pid: &str| {
+        let script = "try{process.kill(+process.argv[1],0)}catch{process.exit(3)}";
+        let mut check = Command::new("node");
+        let status = check.args(["-e", script, pid]).status().unwrap();
+        status.code() == Some(3)
+    };
+    for _ in 0..2 {
+        bump(&model).unwrap();
+        let first = pid();
+        let late = Instant::now() + Duration::from_secs(30);
+        while !ended(&first) {
+            assert!(Instant::now() < late, "the idle process did not end");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        bump(&model).unwrap();
+        assert_ne!(pid(), first);
+        assert_eq!(model.unavailable(), None);
+    }
+    assert_eq!(log.take(), Vec::<String>::new());
 }
 
 #[test]

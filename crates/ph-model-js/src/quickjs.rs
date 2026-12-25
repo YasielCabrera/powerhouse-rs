@@ -159,7 +159,7 @@ impl QuickJsOptions {
     pub fn load(&self, bundle: &str) -> Result<Vec<Model>> {
         let (options, bundle) = (self.clone(), bundle.to_owned());
         let start = move || options.start(&bundle);
-        super::host_models(Host::new(start()?, start))
+        super::host_models(Host::new(start()?, start).shared(None)?)
     }
 
     fn start(&self, bundle: &str) -> Result<(Session, Value)> {

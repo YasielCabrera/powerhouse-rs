@@ -56,10 +56,16 @@ pub struct Desktop {
 }
 impl Desktop {
     pub fn new(config: Config) -> Self {
+        let mut runtime = runtime::Builder::new(config);
+        // A person looks at one document for a long time, and each package has
+        // a process with tens of megabytes.
+        if let Some(node) = &mut runtime.loader.node {
+            node.idle = Some(std::time::Duration::from_secs(60));
+        }
         Self {
             #[cfg(feature = "embedded")]
             services: None,
-            runtime: runtime::Builder::new(config),
+            runtime,
             title: "Powerhouse".into(),
             editors: BTreeMap::new(),
             demo: false,

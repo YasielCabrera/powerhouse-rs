@@ -2,7 +2,7 @@
 //! reducer, and when a host needs a new engine.
 use ph_model::{DomainError, ModelError, Result, Value};
 use std::{
-    sync::{Mutex, MutexGuard, PoisonError, TryLockError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak},
     time::{Duration, Instant},
 };
 
@@ -86,17 +86,22 @@ pub(crate) struct Host<E> {
     slot: Mutex<Slot<E>>,
     down: Mutex<Option<String>>,
     crashed: Option<Box<dyn Fn() + Send + Sync>>,
+    idle: Option<(Duration, Weak<Self>)>,
 }
 
 struct Slot<E> {
     engine: Option<E>,
-    /// Why there is no engine.
+    /// The end of the last call.
+    used: Instant,
+    /// Whether a thread waits until the engine is idle.
+    watched: bool,
+    /// Why there is no engine. Empty if it stopped because nobody used it.
     cause: String,
     failures: u32,
     retry_at: Option<Instant>,
 }
 
-impl<E: Engine> Host<E> {
+impl<E: Engine + 'static> Host<E> {
     /// `restart` repeats the checks that the caller made before this start.
     pub fn new(
         first: (E, Value),
@@ -117,13 +122,56 @@ impl<E: Engine> Host<E> {
             models,
             slot: Mutex::new(Slot {
                 engine: Some(engine),
+                used: Instant::now(),
+                watched: false,
                 cause: String::new(),
                 failures: 0,
                 retry_at: None,
             }),
             down: Mutex::new(None),
             crashed: None,
+            idle: None,
         }
+    }
+    /// End the engine when it had no call for so long. The next call starts it
+    /// again.
+    pub fn shared(mut self, idle: Option<Duration>) -> Result<Arc<Self>> {
+        let host = Arc::new_cyclic(|host| {
+            self.idle = idle.map(|idle| (idle, host.clone()));
+            self
+        });
+        host.watch(&mut host.slot.lock().unwrap_or_else(PoisonError::into_inner))?;
+        Ok(host)
+    }
+    /// One thread sleeps until the engine can end, and then ends too. A host
+    /// without an engine has none.
+    fn watch(&self, slot: &mut Slot<E>) -> Result<()> {
+        let Some((idle, host)) = self.idle.clone().filter(|_| !slot.watched) else {
+            return Ok(());
+        };
+        let run = move || {
+            let mut wait = idle;
+            loop {
+                std::thread::sleep(wait);
+                let Some(host) = host.upgrade() else { return };
+                let mut slot = host.slot.lock().unwrap_or_else(PoisonError::into_inner);
+                wait = idle.saturating_sub(slot.used.elapsed());
+                if slot.engine.is_some() && wait.is_zero() {
+                    slot.engine = None;
+                    slot.cause.clear();
+                }
+                if slot.engine.is_none() {
+                    slot.watched = false;
+                    return;
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .name("ph-model-idle".into())
+            .spawn(run)
+            .map_err(|error| ModelError::Host(error.to_string()))?;
+        slot.watched = true;
+        Ok(())
     }
     pub fn on_crash(&mut self, report: impl Fn() + Send + Sync + 'static) {
         self.crashed = Some(Box::new(report));
@@ -142,7 +190,10 @@ impl<E: Engine> Host<E> {
             let fresh = slot.engine.is_none();
             let engine = self.engine(&mut slot)?;
             let fault = match engine.exchange(&mut request) {
-                Ok(reply) => return decode_reply(reply),
+                Ok(reply) => {
+                    slot.used = Instant::now();
+                    return decode_reply(reply);
+                }
                 Err(fault) => fault,
             };
             if matches!(fault, Fault::Refused(_)) {
@@ -168,6 +219,8 @@ impl<E: Engine> Host<E> {
     fn engine<'a>(&self, slot: &'a mut Slot<E>) -> Result<&'a mut E> {
         if slot.engine.is_none() {
             slot.engine = Some(self.restart(slot)?);
+            slot.used = Instant::now();
+            self.watch(slot)?;
         }
         slot.engine
             .as_mut()
@@ -191,7 +244,11 @@ impl<E: Engine> Host<E> {
         });
         match started {
             Ok(engine) => {
-                tracing::warn!(model = %self.names, cause = %slot.cause, "restarted the model host");
+                if slot.cause.is_empty() {
+                    tracing::debug!(model = %self.names, "started the idle model host");
+                } else {
+                    tracing::warn!(model = %self.names, cause = %slot.cause, "restarted the model host");
+                }
                 slot.failures = 0;
                 slot.retry_at = None;
                 *self.down() = None;
