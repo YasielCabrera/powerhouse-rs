@@ -59,6 +59,11 @@ pub fn now() -> i64 {
 pub struct Config {
     /// The folder of the store, the keys and the attachments.
     pub data_dir: PathBuf,
+    /// Another folder for the SQLite store and the attachments, so that a
+    /// profile can have the documents of each account apart. The keys and the
+    /// sign-in stay in `data_dir`.
+    #[serde(skip)]
+    pub documents: Option<PathBuf>,
     #[serde(skip)]
     pub project_root: Option<PathBuf>,
     /// Drives that the first start creates.
@@ -153,6 +158,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             data_dir: ".powerhouse".into(),
+            documents: None,
             project_root: None,
             drives: vec![],
             postgres_env: None,
@@ -298,6 +304,9 @@ impl Config {
                 Err(e) => return Err(e.into()),
             }
         }
+        if let Some(folder) = self.documents.as_ref().filter(|_| !self.memory) {
+            private::create_folder(folder)?;
+        }
         // The folder of a volume or of a user can belong to somebody else, so
         // its permissions stay.
         if cfg!(windows) && !self.memory {
@@ -377,9 +386,19 @@ pub struct Runtime {
     pub key: AppKey,
     pub account: Claims,
     pub config: Config,
+    parts: Parts,
     owner: owner::Owner,
     session: CancellationToken,
     cleanup: Cleanup,
+}
+
+/// What a runtime was built with, to open another store in the same way.
+struct Parts {
+    config: Config,
+    registry: Registry,
+    loader: ph_packages::PackageLoader,
+    reactor: ph_reactor::Config,
+    trust: Option<Arc<dyn ph_sdk::reactor::SignerTrust>>,
 }
 
 /// What a server prints when `Runtime::lost` ends it.
@@ -499,6 +518,8 @@ pub struct Builder {
     pub reactor: ph_reactor::Config,
     trust: Option<Arc<dyn ph_sdk::reactor::SignerTrust>>,
     wait: owner::Wait,
+    /// The installed packages of another store, for this one.
+    installed: Option<Value>,
 }
 impl Builder {
     pub fn new(config: Config) -> Self {
@@ -515,6 +536,7 @@ impl Builder {
             reactor: Default::default(),
             trust: None,
             wait: Default::default(),
+            installed: None,
         }
     }
     /// Decide here which account a key signs for, not with the credentials and
@@ -554,6 +576,13 @@ impl Builder {
     }
     async fn open_now(self) -> Result<Runtime> {
         self.config.validate()?;
+        let parts = Parts {
+            config: self.config.clone(),
+            registry: self.registry.clone(),
+            loader: self.loader.clone(),
+            reactor: self.reactor.clone(),
+            trust: self.trust.clone(),
+        };
         let mut cfg = self.config;
         if self.backend.is_none() {
             cfg.check_storage().await?;
@@ -590,6 +619,9 @@ impl Builder {
         let owner = owner::Owner::acquire(backend, name, cfg.lease_ms, self.wait).await?;
         let session = CancellationToken::new();
         let startup = async {
+            if let Some(installed) = self.installed {
+                management::install(owner.store().as_ref(), installed).await?;
+            }
             let (catalog, manager) =
                 PackageManager::restore(&cfg, catalog, self.loader, owner.store()).await?;
             // This start could have waited for `identity rotate`.
@@ -660,6 +692,7 @@ impl Builder {
             session,
             client,
             drives,
+            parts,
             config: cfg,
             key,
             account,

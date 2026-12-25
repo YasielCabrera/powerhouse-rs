@@ -17,6 +17,18 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub(crate) const STATE: &str = "runtime.packages";
 pub(crate) const KEY: &str = "catalog-v1";
+/// Give the store this list of installed packages before it starts.
+pub(crate) async fn install(store: &dyn Store, installed: serde_json::Value) -> Result<()> {
+    let before = store.get(STATE, KEY).await?;
+    if before.value.as_ref() != Some(&installed) {
+        let mut batch = Commit::default();
+        batch
+            .guard(STATE, KEY, before.revision)
+            .put(STATE, KEY, installed);
+        store.commit(batch).await?;
+    }
+    Ok(())
+}
 fn local_registry() -> String {
     "ph+local://approved".into()
 }

@@ -55,3 +55,56 @@ async fn wallet_sign_in_and_out_invalidate_handles_and_preserve_history() -> Res
     rt.client.apply(&doc.key(), edit("Local")).await?;
     rt.close().await
 }
+
+/// The documents of each account are in a folder of their own, and the key,
+/// the credential and the installed packages belong to the profile.
+#[tokio::test]
+async fn an_account_opens_its_own_documents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::at(dir.path());
+    let mut guest = Runtime::open(config.clone()).await?;
+    let wallet = Wallet::create(config.wallet_path(), "temporary passphrase")?;
+    let proof = config.delegate(&guest.key, &wallet, 1)?;
+    let sprint = |rt: &Runtime, name: &'static str| {
+        let client = rt.client.clone();
+        async move { client.create_named(ph_examples::SPRINT, name).await }
+    };
+    let names = async |rt: &Runtime| -> Result<Vec<String>> {
+        let found = rt.client.read().find(&Default::default()).await?;
+        Ok(found.into_iter().map(|doc| doc.header.name).collect())
+    };
+    sprint(&guest, "Of the guest").await?;
+    let installed = json!({});
+    let mut batch = ph_store::Commit::default();
+    batch.put("runtime.packages", "catalog-v1", installed.clone());
+    guest.store().commit(batch).await?;
+
+    // A folder that cannot have a store. The guest goes on.
+    let file = dir.path().join("file");
+    std::fs::write(&file, "")?;
+    let failed = guest.switch(Some(&proof), Some(file.join("below"))).await;
+    assert!(failed.is_err());
+    assert_eq!(config.profile().read()?, None);
+    sprint(&guest, "After the error").await?;
+
+    let folder = dir.path().join("accounts/a");
+    let mut member = guest.switch(Some(&proof), Some(folder.clone())).await?;
+    guest.close().await?;
+    assert!(member.account.expires_at.is_some());
+    assert!(names(&member).await?.is_empty());
+    let kept = member.store().get("runtime.packages", "catalog-v1").await?;
+    assert_eq!(kept.value, Some(installed));
+    sprint(&member, "Of the member").await?;
+    assert!(folder.join("reactor.sqlite3").exists());
+    assert!(!folder.join("app-key.der").exists());
+
+    let guest = member.switch(None, None).await?;
+    let key = member.key.did().to_owned();
+    member.close().await?;
+    assert_eq!(guest.key.did(), key);
+    assert!(guest.account.expires_at.is_none());
+    let mut found = names(&guest).await?;
+    found.sort();
+    assert_eq!(found, ["After the error", "Of the guest"]);
+    guest.close().await
+}

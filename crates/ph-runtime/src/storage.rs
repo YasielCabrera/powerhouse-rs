@@ -139,8 +139,14 @@ impl Config {
             format!("could not read {}", self.store_name())
         })?))
     }
-    fn sqlite(&self) -> std::path::PathBuf {
-        self.data_dir.join("reactor.sqlite3")
+    fn documents(&self) -> &Path {
+        self.documents.as_deref().unwrap_or(&self.data_dir)
+    }
+    fn sqlite(&self) -> PathBuf {
+        self.documents().join("reactor.sqlite3")
+    }
+    pub(crate) fn attachments(&self) -> PathBuf {
+        self.documents().join("attachments")
     }
 
     /// The database file of this profile. Close it before you move the file:
@@ -192,9 +198,9 @@ impl Config {
         owner.close().await?;
         old.close().await;
 
-        let fresh = self.data_dir.join("reactor.cleared.sqlite3");
-        let files = self.data_dir.join("attachments");
-        let aside = self.data_dir.join("attachments.cleared");
+        let fresh = self.documents().join("reactor.cleared.sqlite3");
+        let files = self.attachments();
+        let aside = self.documents().join("attachments.cleared");
         let parts = |path: &Path| {
             ["-wal", "-shm"].map(|end| {
                 let mut name = path.as_os_str().to_owned();

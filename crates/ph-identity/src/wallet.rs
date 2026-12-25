@@ -243,6 +243,11 @@ impl Profile {
     pub fn deactivate(&self) -> Result<()> {
         LockedFile::acquire(&self.0)?.write(b"null")
     }
+    /// Write what `read` gave earlier, also after its time ended.
+    pub fn restore(&self, proof: Option<&Value>) -> Result<()> {
+        let data = serde_json::to_vec(&proof).map_err(|_| IdentityError::Proof)?;
+        LockedFile::acquire(&self.0)?.write(&data)
+    }
     /// Sign out if the credential belongs to this app key, and keep it at
     /// `target` as a proof for the operations that the key signed.
     pub fn retire(&self, app_did: &str, target: impl AsRef<Path>) -> Result<bool> {

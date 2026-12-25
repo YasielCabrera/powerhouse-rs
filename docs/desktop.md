@@ -305,7 +305,7 @@ The dialog names the package, its version and its source, because a package runs
 
 #### Clear the storage
 
-**Clear Storage** removes all documents, drives and files of this profile. The app then starts again with an empty store. The question has the text of Connect, and says how many drives and documents exist only on this computer. Without a server they are gone. It also counts the documents with changes that no server has yet.
+**Clear Storage** removes all documents, drives and files of the account that is signed in, or of the workspace without an account. The [others](#documents-of-each-account) stay. The app then starts again with an empty store. The question has the text of Connect, and says how many drives and documents exist only on this computer. Without a server they are gone. It also counts the documents with changes that no server has yet.
 
 As in Connect, the keys of the account stay, and you stay signed in. The installed packages and your choices for the look and the editors stay too. The connections to servers go, so add your drives again.
 
@@ -323,7 +323,15 @@ Some commands take long: to connect to a server, to change the account, and to i
 
 When you close the window, it saves your last edits, ends the exchanges and the slow commands, and is gone within two seconds. The rest of a large import runs at the next start, and its document is then outside of the drive. Only an app with an [embedded server](#run-local-subgraphs-and-processors) can take longer: it first answers the requests that are already there, for as long as `server.drainSeconds` allows.
 
-The account panel supports a local encrypted wallet, an existing Web3 keystore or a delegation for the profile's application key. Wallet login requires a persistent profile. Changing accounts puts the workspace offline and resets the current selection. Explicitly reconnect as the new user. Keep backups of the application key, encrypted wallet and its recovery material separately. Document exports exclude these keys.
+The account panel supports a local encrypted wallet, an existing Web3 keystore or a delegation for the profile's application key. Wallet login requires a persistent profile. Keep backups of the application key, encrypted wallet and its recovery material separately. Document exports exclude these keys.
+
+#### Documents of each account
+
+Each account has its own documents, connections to servers and open drive, as in the packaged site of Connect. What you make before you sign in stays in the workspace without an account. The app does not copy it to the account, and it is there again after you sign out. To take a document with you, export it and import it again, or put its drive on a server first. The theme, your choice of editors, the offline mode and the installed packages are the same for all accounts.
+
+The workspace of the first person is directly in the folder of the profile. The others are in `accounts/` there, and `accounts.json` tells whose documents the first ones are. A profile of an earlier version had one workspace for everybody. It stays with the account that is signed in when you start the new version, or without an account if nobody is. Another program that uses the same folder, such as `ph-rs`, opens only the first workspace, also for a [backup](operations.md#backup-and-recovery-drill). To back up the workspaces of all accounts, close the app and copy the whole folder.
+
+Some apps have one workspace for all accounts: an app with a configured `actor`, with [subgraphs and processors of its own](#run-local-subgraphs-and-processors), with a store in PostgreSQL or Hypercore, or with [a window of its own](#choose-how-much-ui-to-own). There, a change of the account turns on the offline mode and closes the open document. Turn off the offline mode to connect as the new user.
 
 Create a private document or use the sharing panel to manage scope permissions and group grants. Host permissions and the signed document policy each apply independently. Use the native attachment editor to add or save files. Uploading bytes and signing the action containing the typed `AttachmentRef` are distinct operations. The attachment cache synchronizes separately. Reconnect to fetch missing bytes. A document archive does not include its referenced binaries. Use [profile backups](operations.md#backup-and-recovery-drill) to preserve both.
 

@@ -6,6 +6,7 @@ pub use smoke::drive_test_input;
 #[doc(hidden)]
 pub use smoke::{Step, Still};
 pub mod account;
+mod accounts;
 mod catalog;
 mod dialogs;
 mod downloads;
@@ -120,6 +121,8 @@ pub struct Desktop {
     min_size: [f32; 2],
     /// The window asks where the documents go that the system opens.
     picks: bool,
+    /// Each account has its own documents.
+    accounts: bool,
     files: Vec<PathBuf>,
 }
 impl Desktop {
@@ -145,6 +148,7 @@ impl Desktop {
             initial_size: [1200., 780.],
             min_size: [720., 520.],
             picks: false,
+            accounts: false,
             files: vec![],
         }
         .editor(editor::SprintEditor::default)
@@ -237,6 +241,14 @@ impl Desktop {
             Ok(config.database().await?.restore(snapshot).await?)
         })
     }
+    #[cfg(feature = "embedded")]
+    fn has_services(&self) -> bool {
+        self.services.is_some()
+    }
+    #[cfg(not(feature = "embedded"))]
+    fn has_services(&self) -> bool {
+        false
+    }
     pub fn run(mut self) -> Result<()> {
         let editors = std::mem::take(&mut self.editors);
         let smoke = self.smoke.take();
@@ -259,6 +271,8 @@ impl Desktop {
         let settings = page.as_deref() == Some("settings");
         self.min_size = [360., 480.];
         self.picks = true;
+        // The data of the services belongs to the only store of their app.
+        self.accounts = !self.has_services() && self.runtime.backend.is_none();
         self.run_window(
             async |ws| {
                 // The page of the history reads what it shows.
@@ -315,12 +329,11 @@ impl Desktop {
     /// clean shutdown. Startup runs on Tokio before the first egui frame.
     /// If the profile already has a window, this shows it and returns.
     pub fn run_window(
-        self,
+        mut self,
         prepare: impl AsyncFnOnce(&mut Workspace) -> Result<()>,
         create: impl FnOnce(&eframe::CreationContext<'_>, Session) -> Result<Box<dyn eframe::App>>,
     ) -> Result<()> {
         let config = &self.runtime.config;
-        let profile = config.clone();
         let picks = self.picks;
         let opened = self.files.clone();
         let mut instance = if config.memory {
@@ -332,6 +345,11 @@ impl Desktop {
                 None => return Ok(()),
             }
         };
+        let accounts = self.accounts && accounts::separate(&self.runtime.config);
+        if accounts {
+            accounts::follow(&mut self.runtime.config)?;
+        }
+        let mut profile = self.runtime.config.clone();
         start::open::watch();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(3)
@@ -339,6 +357,7 @@ impl Desktop {
             .build()?;
         let (workspace, initial) = rt.block_on(async {
             let mut ws = Workspace::open(self.runtime.open().await?).await?;
+            ws.accounts = accounts;
             let start = async {
                 #[cfg(feature = "embedded")]
                 if let Some(services) = self.services {
@@ -423,7 +442,13 @@ impl Desktop {
             }
             None => Ok(()),
         };
-        let cleared = rt.block_on(start::clear(&profile));
+        // The person can have changed the account since the start.
+        let followed = if accounts {
+            accounts::follow(&mut profile)
+        } else {
+            Ok(())
+        };
+        let cleared = followed.and_then(|()| rt.block_on(start::clear(&profile)));
         // A thread that waits for a name server or a file cannot be stopped.
         rt.shutdown_timeout(Duration::from_millis(200));
         drop(instance);

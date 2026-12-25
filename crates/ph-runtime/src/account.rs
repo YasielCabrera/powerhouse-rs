@@ -1,8 +1,9 @@
 //! Keep app signing keys local. A new delegation switches the SDK's
 //! session without replacing the store or changing existing signatures.
 use super::{
-    AppKey, CancellationToken, Claims, Client, Config, Profile, Reactor, Runtime, Wallet, now,
-    verify_credential,
+    AppKey, Builder, CancellationToken, Claims, Client, Config, Profile, Reactor, Runtime, Wallet,
+    management::{KEY, STATE},
+    now, verify_credential,
 };
 use anyhow::{Result, ensure};
 use ph_signing::{Identity, User};
@@ -118,6 +119,50 @@ impl Runtime {
             self.config.profile().deactivate()?;
         }
         self.switch_account(self.config.local_account(&self.key));
+        Ok(())
+    }
+    /// Sign in with this credential, or sign out without one, and open the
+    /// documents in another folder. The new runtime has the same models,
+    /// installed packages and settings, and this one only has to be closed.
+    /// After an error, this one goes on with its account.
+    pub async fn switch(
+        &mut self,
+        proof: Option<&Value>,
+        documents: Option<PathBuf>,
+    ) -> Result<Runtime> {
+        ensure!(!self.config.memory, "sign-in requires a persistent profile");
+        let installed = self.store().get(STATE, KEY).await?.value;
+        let before = self.config.profile().read()?;
+        match proof {
+            Some(proof) => drop(self.config.activate(&self.key, proof)?),
+            None => self.config.profile().deactivate()?,
+        }
+        let parts = &self.parts;
+        let builder = Builder {
+            config: Config {
+                documents,
+                ..parts.config.clone()
+            },
+            registry: parts.registry.clone(),
+            loader: parts.loader.clone(),
+            backend: None,
+            reactor: parts.reactor.clone(),
+            trust: parts.trust.clone(),
+            wait: Default::default(),
+            installed,
+        };
+        let opened = builder.open().await;
+        if opened.is_err() {
+            self.take_back(before.as_ref())?;
+        }
+        opened
+    }
+    /// Go on with the account of this runtime after a [`Self::switch`] whose
+    /// result nobody can use. `credential` is the one from before.
+    pub fn take_back(&mut self, credential: Option<&Value>) -> Result<()> {
+        self.config.profile().restore(credential)?;
+        // The session ends with each change of the credential file.
+        self.switch_account(self.account.clone());
         Ok(())
     }
     pub fn token_provider(

@@ -153,7 +153,7 @@ impl Shell {
             if let Some(version) = crate::web::version() {
                 part(ui, "web view of the system", version);
             }
-            let installed = self.session.manager.installed();
+            let installed = self.session.online.borrow().manager.installed();
             for package in packages.iter() {
                 let mut known = installed.iter().filter(|known| known.name == package.name);
                 let version = known.next().and_then(|known| known.version.as_deref());
