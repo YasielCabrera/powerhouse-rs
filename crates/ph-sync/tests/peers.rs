@@ -111,6 +111,35 @@ async fn a_late_edit_reaches_other_peers_without_resending_the_tail() -> Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn each_received_signature_is_checked_once() -> Result<()> {
+    let (host, server) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Hub").await?;
+    for n in 0..3 {
+        let files = host.drive(&drive.key());
+        let file = files.create(ph_examples::SPRINT, "Sprint", None).await?;
+        for goal in 0..=n {
+            let edit = Action::new("SET_GOAL", json!({"goal":goal.to_string()}));
+            host.apply(&file.key(), edit).await?;
+        }
+    }
+    let (client, replica) = app()?;
+    let remote = Remote::drive("replica", &drive.header.id);
+    let peer = server.peer(user());
+    let got = replica.sync(&remote, &peer, TIME).await?;
+    assert_eq!(got.received, got.applied);
+    let checks = || replica.reactor().signature_checks();
+    assert_eq!(checks(), got.applied as u64);
+    // The replica signs its own edit, and the host checks it.
+    let edit = Action::new("SET_NAME", json!({"name":"Renamed"}));
+    client.apply(&drive.key(), edit).await?;
+    let (own, before) = (checks(), server.reactor().signature_checks());
+    assert_eq!(replica.sync(&remote, &peer, TIME).await?.pushed, 1);
+    assert_eq!(checks(), own);
+    assert_eq!(server.reactor().signature_checks(), before + 1);
+    Ok(())
+}
+
 struct LostReply<T>(T);
 #[async_trait]
 impl<T: Transport> Transport for LostReply<T> {

@@ -5,13 +5,14 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use futures::stream::{self, StreamExt};
+use ph_reactor::Reactor;
 use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, protocols};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// How many documents of a page run at the same time, if the store can put
-/// their commits in one write.
+/// their commits in one write. Otherwise as many as there are executors.
 const TOGETHER: usize = 16;
 /// The job of a dead letter for a stored page that cannot be read.
 const UNREADABLE: &str = "inbox";
@@ -268,6 +269,8 @@ impl SyncManager {
             envelopes.len(),
             self.max_push)));
         ordered(envelopes)?;
+        let rows = envelopes.iter().flat_map(Envelope::rows);
+        self.reactor.check_page(rows).await?;
         let (mut signatures, mut unrequested, mut checked) = (0, 0, 0);
         let mut admitted = Vec::with_capacity(envelopes.len());
         let mut positions = BTreeMap::new();
@@ -535,7 +538,6 @@ impl SyncManager {
     ) -> Result<()> {
         let mut failures = vec![];
         // The page of an earlier session is checked in its order.
-        let together = fresh && self.reactor.store().ahead().is_some();
         let mut ready = vec![];
         for rows in group_page(&part.envelopes)? {
             let context = &rows[0].context;
@@ -543,7 +545,7 @@ impl SyncManager {
             // The rules for other documents can depend on these two.
             let shared =
                 id == state.drive || context.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
-            if shared || !together {
+            if shared || !fresh {
                 self.apply_all(state, &mut ready, fresh, receipt, &mut failures)
                     .await?;
             }
@@ -680,12 +682,19 @@ impl SyncManager {
         let channel = state.storage_key();
         // All of them end, also after an error. A write that loses its caller
         // closes the store.
-        let runs = checked.iter().map(|rows| self.run_rows(&channel, rows));
+        let runs = checked
+            .into_iter()
+            .map(|rows| self.run_apart(&channel, rows));
         let runs: Vec<_> = runs.collect();
-        let runs: Vec<_> = stream::iter(runs).buffered(TOGETHER).collect().await;
-        for (rows, run) in checked.into_iter().zip(runs) {
+        let together = match self.reactor.store().ahead() {
+            Some(_) => TOGETHER,
+            None => self.reactor.config().executors.max(1),
+        };
+        let runs: Vec<_> = stream::iter(runs).buffered(together).collect().await;
+        for run in runs {
+            let (rows, run) = run?;
             let id = rows[0].context.document_id.clone();
-            match self.record(state, rows, run?, receipt) {
+            match self.record(state, rows, run, receipt) {
                 Some(failure) => {
                     receipt.rejected += failure.rows.len();
                     failures.push(failure);
@@ -705,24 +714,20 @@ impl SyncManager {
         if let Err(error) = self.check_document(state, &rows, fresh) {
             return Ok(Some(Failure { rows, error }));
         }
-        let run = self.run_rows(&state.storage_key(), &rows).await?;
+        let run = run_rows(&self.reactor, &state.storage_key(), &rows).await?;
         Ok(self.record(state, rows, run, receipt))
     }
-    async fn run_rows(&self, channel: &str, rows: &[Row]) -> Result<Run> {
-        let mut run = Run::default();
-        for chunk in rows.chunks(self.reactor.config().max_actions) {
-            let job = match self.reactor.ingest(channel, chunk).await {
-                Ok(job) => job,
-                Err(error) if temporary(&error) => return Err(error),
-                Err(error) => {
-                    run.error = Some(error);
-                    break;
-                }
-            };
-            self.reactor.wait_for(&job.consistency_token).await?;
-            run.jobs.push(job);
-        }
-        Ok(run)
+    /// The rows of one document in a task of their own, because most of the
+    /// work needs a processor.
+    async fn run_apart(&self, channel: &str, rows: Vec<Row>) -> Result<(Vec<Row>, Run)> {
+        let (reactor, channel) = (self.reactor.clone(), channel.to_owned());
+        let run = async move {
+            let run = run_rows(&reactor, &channel, &rows).await?;
+            anyhow::Ok((rows, run))
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let run = async { tokio::spawn(run).await? };
+        run.await
     }
     fn record(
         &self,
@@ -759,6 +764,22 @@ impl SyncManager {
             error,
         })
     }
+}
+async fn run_rows(reactor: &Reactor, channel: &str, rows: &[Row]) -> Result<Run> {
+    let mut run = Run::default();
+    for chunk in rows.chunks(reactor.config().max_actions) {
+        let job = match reactor.ingest(channel, chunk).await {
+            Ok(job) => job,
+            Err(error) if temporary(&error) => return Err(error),
+            Err(error) => {
+                run.error = Some(error);
+                break;
+            }
+        };
+        reactor.wait_for(&job.consistency_token).await?;
+        run.jobs.push(job);
+    }
+    Ok(run)
 }
 /// The jobs of the rows of one document, and why the next one failed.
 #[derive(Default)]

@@ -4,10 +4,7 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use p256::{
-    ecdsa::{
-        Signature, SigningKey, VerifyingKey,
-        signature::{Signer as _, Verifier as _},
-    },
+    ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer as _},
     elliptic_curve::rand_core::OsRng,
 };
 use ph_wire::Action;
@@ -15,6 +12,7 @@ pub use ph_wire::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod curve;
 mod refusal;
 pub use refusal::{RefusalCode, SignatureError};
 
@@ -178,7 +176,7 @@ pub fn verify(doc: &str, action: &Action) -> Result<(), SignatureError> {
 /// them can be a delegation, and the caller must check its authority with
 /// `ph_identity::verify_delegated_action`.
 pub fn verify_for(doc: &str, branch: &str, action: &Action) -> Result<(), SignatureError> {
-    check(doc, branch, action)
+    check(doc, branch, action, curve::FASTEST)
         .map_err(|(code, reason)| SignatureError::new(doc, &action.id, code, reason))
 }
 
@@ -272,7 +270,7 @@ fn signed(action: &Action) -> Checked<(&str, &Value, &str)> {
     }
 }
 
-fn check(doc: &str, branch: &str, action: &Action) -> Checked<()> {
+fn check(doc: &str, branch: &str, action: &Action, signed_by: curve::Check) -> Checked<()> {
     use RefusalCode::*;
     let (signer, user, last) = signed(action)?;
     let Ok::<[&str; 5], _>([time, did, hash, previous, sig]) =
@@ -325,11 +323,9 @@ fn check(doc: &str, branch: &str, action: &Action) -> Checked<()> {
     let Some(key) = verifying_key(did) else {
         return refuse(MalformedTuple, "key is not a compressed P-256 did:key");
     };
-    let valid = Signature::from_slice(&bytes)
-        .and_then(|signature| key.verify(&message([time, did, hash, previous]), &signature));
-    match valid {
-        Ok(()) => Ok(()),
-        Err(_) => refuse(BadSignature, "signature does not verify under its key"),
+    match signed_by(&key, &message([time, did, hash, previous]), &bytes) {
+        true => Ok(()),
+        false => refuse(BadSignature, "signature does not verify under its key"),
     }
 }
 
@@ -345,6 +341,85 @@ fn verifying_key(did: &str) -> Option<VerifyingKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The operations of the released contract, as they are and with each part
+    /// of the signature changed.
+    #[test]
+    fn both_libraries_decide_the_contract_cases_equally() -> Result<()> {
+        let page: ph_wire::Page =
+            serde_json::from_str(include_str!("../../../contracts/v1/ledger.json"))?;
+        let refusals: Value = serde_json::from_str(include_str!(
+            "../../../contracts/operations/signatures.json"
+        ))?;
+        let mut refused = 0;
+        for step in refusals["steps"].as_array().unwrap() {
+            let (sent, expected) = (&step["send"], &step["expect"]["refused"]);
+            let Ok(action) = Action::deserialize(&sent["operation"]["action"]) else {
+                continue;
+            };
+            let doc = sent["documentId"].as_str().unwrap();
+            let ring = check(doc, "main", &action, curve::with_ring);
+            assert_eq!(ring, check(doc, "main", &action, curve::with_p256));
+            let code = ring.err().map(|(code, _)| code.as_str());
+            // The other refusals are not about the signature, and come first.
+            let others = ["ID_MISMATCH", "TIMESTAMP_MISMATCH", "DUPLICATE_ACTION"];
+            match code {
+                Some(code) => {
+                    refused += 1;
+                    let first = expected.as_str().unwrap();
+                    assert!(first == code || others.contains(&first), "{expected}");
+                }
+                None => {
+                    let other = expected.as_str();
+                    assert!(
+                        other.is_none_or(|code| others.contains(&code)),
+                        "{expected}"
+                    );
+                }
+            }
+        }
+        assert!(refused > 0);
+        let mut codes = std::collections::BTreeMap::new();
+        for row in page.envelopes.iter().flat_map(|envelope| envelope.rows()) {
+            let (doc, branch) = (&row.context.document_id, &row.context.branch);
+            let mut decide = |action: &Action| {
+                let ring = check(doc, branch, action, curve::with_ring);
+                assert_eq!(ring, check(doc, branch, action, curve::with_p256));
+                let code = ring.err().map(|(code, _)| code.as_str());
+                *codes.entry(code).or_insert(0) += 1;
+                code
+            };
+            let action = &row.operation.action;
+            assert_eq!(decide(action), None);
+            let list =
+                |action: &Action| action.context.as_ref().unwrap()["signer"]["signatures"].clone();
+            let entry = list(action).as_array().unwrap().last().unwrap().clone();
+            let parts: Vec<_> = entry.as_str().unwrap().split(", ").collect();
+            for at in 0..parts.len() {
+                let part = parts[at];
+                let shorter = &part[..part.len().saturating_sub(1)];
+                let (upper, longer) = (part.to_uppercase(), format!("{part}0"));
+                let other = part.replace(['1', 'b'], "2");
+                for changed in ["", "0x", shorter, &upper, &longer, &other] {
+                    let mut parts = parts.clone();
+                    parts[at] = changed;
+                    let mut action = action.clone();
+                    let context = action.context.as_mut().unwrap();
+                    context["signer"]["signatures"] = json!([parts.join(", ")]);
+                    if changed != part {
+                        assert!(decide(&action).is_some(), "{at}: {changed}");
+                    }
+                }
+            }
+            let mut other = action.clone();
+            other.input["changed"] = json!(true);
+            let mismatch = RefusalCode::HashMismatch.as_str();
+            assert_eq!(decide(&other), Some(mismatch));
+        }
+        let bad = RefusalCode::BadSignature.as_str();
+        assert!(codes[&None] > 0 && codes[&Some(bad)] > 0, "{codes:?}");
+        Ok(())
+    }
 
     #[test]
     fn every_entry_of_the_list_has_the_shape_of_a_signature() -> Result<()> {
