@@ -170,20 +170,11 @@ fn open_external(address: &str, probe: bool, events: &Events) -> Result<()> {
             events.send(Event::Opened(url.into()));
             return Ok(());
         }
-        let mut browser = external::open(&url)?;
         let events = events.clone();
-        let started = Instant::now();
-        std::thread::spawn(move || {
-            // The process of a browser can also run until the user closes it.
-            if browser.wait().is_ok_and(|status| !status.success())
-                && started.elapsed() < Duration::from_secs(10)
-            {
-                events.send(Event::Failed(
-                    "The system browser did not open the page".into(),
-                ));
-            }
-        });
-        Ok(())
+        external::browse(&url, move || {
+            let message = "The system browser did not open the page";
+            events.send(Event::Failed(message.into()));
+        })
     });
     if let Err(error) = &result {
         let shown: String = address.chars().take(120).collect();

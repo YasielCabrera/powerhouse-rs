@@ -60,6 +60,14 @@ struct Options {
     /// Runtime JSON, with paths resolved relative to the file.
     #[arg(long)]
     config: Option<PathBuf>,
+    /// The address of the Renown service for the sign-in.
+    #[arg(
+        long,
+        value_name = "URL",
+        env = "PH_CONNECT_RENOWN_URL",
+        default_value = ph_identity::RENOWN
+    )]
+    renown_url: String,
     #[arg(long, default_value_t = 1200)]
     width: u16,
     #[arg(long, default_value_t = 780)]
@@ -121,6 +129,7 @@ fn run(args: Options) -> Result<()> {
     let disposable = args.smoke_account.then(tempfile::tempdir).transpose()?;
     let mut app = Desktop::new(config)
         .title(title)
+        .renown(args.renown_url)
         .demo(args.demo)
         .open(args.files)
         .window_size(args.width.into(), args.height.into());

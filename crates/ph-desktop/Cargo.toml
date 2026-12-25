@@ -15,7 +15,7 @@ features=["webview","embedded"]
 dunce = "1"
 zeroize="1"
 tempfile.workspace=true
-ph-identity={path="../ph-identity"}
+ph-identity={path="../ph-identity",features=["renown-http"]}
 anyhow.workspace = true
 ph-runtime = { path = "../ph-runtime" }
 ph-host = { path="../ph-host",optional=true }

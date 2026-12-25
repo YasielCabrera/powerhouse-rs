@@ -2,7 +2,9 @@
 //! in its own task, so that edits never wait for it. Only its result comes
 //! back to the task that applies edits.
 use crate::{
-    Command, EditorQuery, Workspace, downloads, editor_files,
+    Command, EditorQuery, Workspace,
+    account::{Change, SignIn},
+    downloads, editor_files,
     save::{self, Access},
     session::{Answer as Answered, Job},
     workspace::{ARCHIVES, is_drive},
@@ -37,6 +39,8 @@ pub(crate) struct Work {
     network: bool,
     /// The result goes to a web editor and not to the window.
     pub quiet: bool,
+    /// It changes the account, and ends an earlier one that still waits.
+    account: bool,
     pub task: BoxFuture<'static, Result<Finished>>,
 }
 /// The dialog that asked for a task closed and so cancelled it.
@@ -64,7 +68,7 @@ pub(crate) enum Finished {
         document: Box<Document>,
         place: Place,
     },
-    Account(Option<Value>),
+    Account(Option<Box<SignIn>>),
     /// The change, and what to tell the person when it is done.
     Package(Box<(PackageChange, String)>),
 }
@@ -240,6 +244,7 @@ impl Workspace {
         let files = self.attachments.clone();
         let mut network = false;
         let mut quiet = false;
+        let mut account = false;
         let (name, task): (String, BoxFuture<'static, _>) = match command {
             Command::Connect(peer) => {
                 network = true;
@@ -268,9 +273,16 @@ impl Workspace {
                 (name, Box::pin(task))
             }
             Command::Account(change) => {
-                let task = change.prepare(&self.runtime)?;
-                let task = async move { Ok(Finished::Account(task.await?)) };
-                ("Changing the account".into(), Box::pin(task))
+                account = true;
+                network = matches!(change, Change::Browser);
+                let name = if network {
+                    "Waiting for the sign-in in your browser"
+                } else {
+                    "Changing the account"
+                };
+                let task = change.prepare(&self.runtime, &self.portal)?;
+                let task = async move { Ok(Finished::Account(task.await?.map(Box::new))) };
+                (name.into(), Box::pin(task))
             }
             Command::Package(change) => {
                 let name = change.job();
@@ -384,6 +396,7 @@ impl Workspace {
             name,
             network,
             quiet,
+            account,
             task,
         }))
     }
@@ -393,7 +406,7 @@ impl Workspace {
         let mut prefs = self.prefs.clone();
         match finished {
             Finished::Nothing | Finished::Told(_) | Finished::Added(None) => return Ok(()),
-            Finished::Account(proof) => return self.change_account(proof).await,
+            Finished::Account(signed) => return self.change_account(signed.map(|it| *it)).await,
             Finished::Package(change) => {
                 let reactor = self.runtime.reactor().clone();
                 change.0.commit(&reactor, || Ok(()), || ()).await?;
@@ -459,12 +472,16 @@ struct Running {
     name: String,
     network: bool,
     quiet: bool,
+    account: bool,
     /// It has no answer if the person cancels the job.
     answer: Option<Answered>,
     task: AbortHandle,
 }
 impl Jobs {
     pub fn start(&mut self, work: Work, answer: Option<Answered>) {
+        if work.account {
+            self.stop(|job| job.account);
+        }
         let left = answer.as_ref().and_then(Answered::left);
         let task = self.tasks.spawn(async move {
             let Some(left) = left else {
@@ -481,6 +498,7 @@ impl Jobs {
             name: work.name,
             network: work.network,
             quiet: work.quiet,
+            account: work.account,
             answer,
             task: task.clone(),
         };

@@ -277,6 +277,24 @@ for (const name of [
   const svg = h("svg", line, ...nodes.map(([type, props]) => h(type, props)));
   icons.push(["LUCIDE_" + constant(name), icon(svg)]);
 }
+// The star of this logo has a gradient, so it is a glyph of its own.
+{
+  const { props, children } = component(join(folder, "RenownLight.tsx"));
+  const paths = children.filter(({ type }) => type === "path");
+  const plain = ({ props }) => props.fill === "currentcolor";
+  const part = (list) =>
+    icon(
+      h(
+        "svg",
+        props,
+        ...list.map(({ props: { d } }) =>
+          h("path", { d, fill: "currentcolor" }),
+        ),
+      ),
+    );
+  icons.push(["RENOWN_LIGHT", part(paths.filter(plain))]);
+  icons.push(["RENOWN_STAR", part(paths.filter((path) => !plain(path)))]);
+}
 // The icons of documents have more colors. Each part with another color is a
 // glyph of its own.
 const layered = [

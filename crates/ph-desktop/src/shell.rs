@@ -28,6 +28,7 @@ use std::{
 };
 
 mod about;
+mod account;
 pub(crate) mod assets;
 mod document;
 mod documents;
@@ -119,6 +120,10 @@ pub(crate) struct Shell {
     expected: Option<(String, Instant)>,
     servers: crate::online::Servers,
     packages: packages::Packages,
+    /// The page of the account in the settings.
+    account: crate::account::Panel,
+    /// When the person copied the address of the account.
+    copied: Option<Instant>,
     /// The person wants to see the versions of the parts of the app.
     versions: bool,
     actions: Actions,
@@ -180,6 +185,8 @@ impl Shell {
             expected: None,
             servers: Default::default(),
             packages: Default::default(),
+            account: Default::default(),
+            copied: None,
             versions: false,
             actions: Default::default(),
             factories,
@@ -223,6 +230,7 @@ impl Shell {
                     self.sync.clear();
                     self.syncing.clear();
                     self.statuses = Default::default();
+                    self.account = Default::default();
                 }
                 Update::Closed => self.lost = true,
                 Update::Saved => {
@@ -344,6 +352,12 @@ impl Shell {
             self.web.fail(&self.data, message);
         }
         self.lost = it.lost;
+        if let Some((name, address)) = it.person {
+            let account = &mut Arc::make_mut(&mut self.data).account;
+            account.name = Some(name).filter(|name| !name.is_empty());
+            account.address = address;
+            account.expires_at = Some(i64::MAX);
+        }
         let drive = || {
             let key = self.data.prefs.drive.clone()?;
             let drives = &self.data.drives;

@@ -11,16 +11,18 @@ pub(super) enum Settings {
     Editors,
     Danger,
     About,
+    Account,
     Documents,
     Sync,
     Developer,
 }
 impl Settings {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Packages,
         Self::Editors,
         Self::Danger,
         Self::About,
+        Self::Account,
         Self::Documents,
         Self::Sync,
         Self::Developer,
@@ -32,6 +34,7 @@ impl Settings {
             Self::Editors => (icon::LUCIDE_PEN_LINE, "Default Editors"),
             Self::Danger => (icon::LUCIDE_TRIANGLE_ALERT, "Danger Zone"),
             Self::About => (icon::LUCIDE_CIRCLE_QUESTION_MARK, "About"),
+            Self::Account => (icon::PERSON, "Account"),
             Self::Documents => (icon::FILES_EARMARK, "All documents"),
             Self::Sync => (icon::SYNCING, "Sync"),
             Self::Developer => (icon::BRACES, "Developer"),
@@ -144,6 +147,11 @@ impl Shell {
                 Settings::Editors => page(ui, &mut |ui| self.default_editors(ui)),
                 Settings::Danger => page(ui, &mut |ui| self.danger_zone(ui)),
                 Settings::About => page(ui, &mut |ui| self.about(ui)),
+                Settings::Account => titled(ui, &mut |ui| {
+                    ui.set_max_width(526.);
+                    let account = &self.data.account;
+                    self.account.show(ui, account, &self.session.commands);
+                }),
                 Settings::Documents => titled(ui, &mut |ui| self.all_documents(ui)),
                 Settings::Sync => titled(ui, &mut |ui| self.sync_status(ui)),
                 Settings::Developer => titled(ui, &mut |ui| self.developer(ui)),

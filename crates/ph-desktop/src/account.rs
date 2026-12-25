@@ -1,9 +1,10 @@
 //! Native wallet controls. Passwords stay in process, are redacted in
 //! diagnostics and are never copied into the persisted workspace state.
 use crate::{Commands, egui::*, icons as icon, theme::*, workspace::Command};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
+use ph_identity::{CONSOLE_LIMIT, ConsoleLogin, Person, RENOWN};
 use ph_runtime::{Runtime, Wallet, now, verify_credential};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
@@ -18,8 +19,62 @@ impl std::fmt::Debug for Password {
         f.write_str("[redacted]")
     }
 }
+/// Opens a page. The second value runs if the system finds no browser.
+type Open = Arc<dyn Fn(&str, Box<dyn FnOnce() + Send>) -> Result<()> + Send + Sync>;
+/// The Renown service where a person signs in with the browser of the system.
+#[derive(Clone)]
+pub(crate) struct Portal {
+    pub address: String,
+    pub open: Open,
+    pub limit: Duration,
+}
+impl Default for Portal {
+    fn default() -> Self {
+        Self {
+            address: RENOWN.into(),
+            open: Arc::new(|page, failed| {
+                crate::external::browse(&crate::external::permit(page)?, failed)
+            }),
+            limit: CONSOLE_LIMIT,
+        }
+    }
+}
+impl Portal {
+    /// Each attempt has a session of its own, so an answer to an earlier one
+    /// never signs in anybody.
+    async fn sign_in(self, app_did: String) -> Result<SignIn> {
+        let login = ConsoleLogin::new(&self.address, &app_did)?;
+        let (sender, failed) = tokio::sync::oneshot::channel();
+        (self.open)(
+            login.url(),
+            Box::new(move || {
+                let _ = sender.send(());
+            }),
+        )?;
+        let credential = tokio::select! {
+            credential = login.wait(self.limit) => credential?,
+            Ok(()) = failed => bail!("the system browser did not open the page of Renown"),
+        };
+        let address = verify_credential(&credential, now())?.address;
+        // The name is only for the eye, and it comes with the next start too.
+        let person = Person::find(&self.address, &address).await;
+        Ok(SignIn {
+            credential,
+            person: Some(person.unwrap_or_default()),
+        })
+    }
+}
+/// What a person signs in with.
+pub(crate) struct SignIn {
+    pub credential: serde_json::Value,
+    /// Only for an account of a Renown service. Nobody else knows a name.
+    pub person: Option<Person>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Change {
+    /// Sign in with Renown, on its page in the browser of the system.
+    Browser,
     Unlock {
         path: Option<PathBuf>,
         create: bool,
@@ -34,15 +89,27 @@ impl Change {
     pub(crate) fn prepare(
         self,
         rt: &Runtime,
-    ) -> Result<impl Future<Output = Result<Option<serde_json::Value>>> + Send + use<>> {
-        ensure!(!rt.config.memory, "wallet sign-in requires a saved profile");
+        portal: &Portal,
+    ) -> Result<impl Future<Output = Result<Option<SignIn>>> + Send + use<>> {
+        ensure!(
+            !rt.config.memory,
+            "This workspace exists only in memory, so nobody can sign in"
+        );
+        let portal = portal.clone();
         let key = rt.key.clone();
         let config = rt.config.clone();
         let account = rt.account.clone();
         Ok(async move {
             let did = key.did().to_owned();
+            let mut person = None;
             let proof = match self {
                 Self::Logout => return Ok(None),
+                Self::Browser => {
+                    let signed = portal.sign_in(did.clone()).await;
+                    let signed = signed.context("You are not signed in")?;
+                    person = signed.person;
+                    signed.credential
+                }
                 Self::Import(path) => {
                     ensure!(
                         tokio::fs::metadata(&path).await?.len() <= 256 * 1024,
@@ -76,7 +143,10 @@ impl Change {
                 claims.chain_id == account.chain_id && claims.network_id == account.network_id,
                 "the credential belongs to a different network"
             );
-            Ok(Some(proof))
+            Ok(Some(SignIn {
+                credential: proof,
+                person,
+            }))
         })
     }
 }
@@ -88,6 +158,10 @@ pub struct Account {
     pub expires_at: Option<i64>,
     pub wallet: Option<PathBuf>,
     pub configured: bool,
+    /// From the profile of the person at Renown.
+    pub name: Option<String>,
+    /// The address of a picture.
+    pub picture: Option<Arc<str>>,
 }
 impl Account {
     pub(crate) fn from_runtime(rt: &Runtime) -> Self {
@@ -98,7 +172,23 @@ impl Account {
             expires_at: rt.account.expires_at,
             wallet: (!rt.config.memory).then(|| rt.config.wallet_path()),
             configured: rt.config.actor.is_some(),
+            name: None,
+            picture: None,
         }
+    }
+    pub(crate) fn with(self, person: Option<&Person>) -> Self {
+        let text = |value: &Option<String>| value.clone().filter(|text| !text.is_empty());
+        Self {
+            name: person.and_then(|person| text(&person.username)),
+            picture: person
+                .and_then(|person| text(&person.user_image))
+                .map(Into::into),
+            ..self
+        }
+    }
+    /// Whether the credential of this person ended.
+    pub fn expired(&self) -> bool {
+        self.expires_at.is_some_and(|expiry| expiry <= now())
     }
     /// Whether a person signed in. The app has a key of its own without that.
     pub fn signed_in(&self) -> bool {
@@ -106,8 +196,8 @@ impl Account {
     }
     pub fn label(&self) -> &str {
         match self.expires_at {
-            Some(expiry) if expiry <= now() => "Renew sign-in",
-            Some(_) => "Wallet",
+            Some(_) if self.expired() => "The sign-in ended",
+            Some(_) => "Signed in",
             None if self.configured => "Configured account",
             None => "Device account",
         }
@@ -122,10 +212,8 @@ pub(crate) struct Panel {
 }
 
 impl Panel {
-    pub(crate) fn show(&mut self, ui: &mut Ui, data: &Account, commands: &Commands) -> bool {
+    pub(crate) fn show(&mut self, ui: &mut Ui, data: &Account, commands: &Commands) {
         let t = Tokens::of(ui);
-        let mut close = false;
-        ui.data_mut(|d| d.insert_temp(Id::unique("account-visible"), true));
         ui.spacing_mut().item_spacing.y = 8.;
         group(ui).fill(t.muted).inner_margin(13).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -166,19 +254,18 @@ impl Panel {
         });
         ui.add_space(10.);
         let Some(default) = &data.wallet else {
-            muted(ui, "Open a saved workspace to sign in with a wallet.");
-            return false;
+            muted(ui, "Open a saved workspace to sign in.");
+            return;
         };
         if data.expires_at.is_some() && !self.renew {
             muted(
                 ui,
-                "Signing out pauses sync. Your local documents and this device’s app key stay here.",
+                "After you sign out, the documents of this account and the key of this app stay on this computer.",
             );
             ui.add_space(8.);
             ui.horizontal(|ui| {
                 if secondary(ui, "Sign out").clicked() {
                     commands.send(Command::Account(Change::Logout));
-                    close = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if primary(ui, "Renew sign-in").clicked() {
@@ -190,11 +277,10 @@ impl Panel {
                             .save_file()
                     {
                         commands.send(Command::SaveCredential(path));
-                        close = true;
                     }
                 });
             });
-            return close;
+            return;
         }
         let create = self.path.is_none() && !default.exists();
         ui.horizontal(|ui| {
@@ -243,10 +329,7 @@ impl Panel {
             field(ui, &mut self.password, "Wallet password");
         }
         ui.add_space(6.);
-        muted(
-            ui,
-            "This app key gets a one-year credential. Sync pauses until you resume it.",
-        );
+        muted(ui, "The key of this app gets a credential for one year.");
         ui.add_space(5.);
         ui.horizontal(|ui| {
             if secondary(ui, "Import credential…").clicked()
@@ -255,7 +338,7 @@ impl Panel {
                     .pick_file()
             {
                 commands.send(Command::Account(Change::Import(path)));
-                close = true;
+                self.renew = false;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(
@@ -276,12 +359,12 @@ impl Panel {
                                 create,
                                 password: Password(std::mem::take(&mut self.password)),
                             }));
-                            close = true;
+                            self.confirm = Default::default();
+                            self.renew = false;
                         }
                     },
                 );
             });
         });
-        close
     }
 }

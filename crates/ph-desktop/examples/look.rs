@@ -57,6 +57,9 @@ struct Options {
     #[arg(long)]
     open: Vec<PathBuf>,
     /// What the person does, for example `move 200 120`, `down` and `up`.
+    /// `NAME=ADDRESS` of a person who signed in.
+    #[arg(long)]
+    person: Option<String>,
     #[arg(long)]
     step: Vec<Step>,
     #[arg(long)]
@@ -108,6 +111,10 @@ fn main() -> Result<()> {
                     broken: options.broken,
                     lost: options.lost,
                     dialog: options.dialog,
+                    person: options.person.map(|person| {
+                        let (name, address) = person.rsplit_once('=').unwrap_or_default();
+                        (name.to_owned(), address.to_owned())
+                    }),
                 },
             })
             .run();

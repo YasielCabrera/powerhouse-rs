@@ -42,7 +42,7 @@ pub use authorization::{
 };
 pub use bearer::{Claims, TokenRules, verify_bearer, websocket_authorization};
 #[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
-pub use console::{ConsoleError, ConsoleLogin};
+pub use console::{CONSOLE_LIMIT, ConsoleError, ConsoleLogin, Person, RENOWN};
 pub use credentials::{Credentials, IssuedCredentials};
 pub use delegation::{Delegation, delegation_binding, verify_delegated_action, verify_delegation};
 #[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]

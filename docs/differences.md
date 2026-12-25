@@ -156,6 +156,8 @@ The other rows are about an app without `--tauri`:
 | The native window installs only packages that its operator approved, and names the source and the version first. Connect also installs from a registry | Other packages come with `--package` | [Install a package](desktop.md#install-a-package) |
 | The native window asks before it deletes a drive in the settings, and does not add a drive again that was deleted on the same computer | Clear the storage to add it again | [Read why](desktop.md#create-add-and-delete-a-drive) |
 | The native window says how many documents exist only on this computer before it clears its storage | The question has one more line | [Clear the storage](desktop.md#clear-the-storage) |
+| The account of the native window has the name and the picture of the Renown profile. Connect also asks the Ethereum Name Service | A person with only a name there sees their address | [See the sign-in](desktop.md#sign-in-to-the-native-app) |
+| The documents of an account stay open to read in the native window after its sign-in ended. Connect signs the person out | The popover has **Sign in again** | [See the sign-in](desktop.md#sign-in-to-the-native-app) |
 | The native window has no Inspector, no debug settings, no cookie page and no disclaimer | Use Connect to look into a local database. The question about a download with errors is missing too, because Connect asks it only for documents of the type `powerhouse/document-model` | [See the pages](desktop.md#change-the-settings) |
 | The app opens only `.phd` and `.phdm` files of up to 64 MiB | A larger file is refused with a reason | [Synchronize the document](desktop.md#share-documents-and-files) instead |
 

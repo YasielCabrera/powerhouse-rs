@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod sign_in;
+
 const SOON: Duration = Duration::from_secs(20);
 
 struct Window {
@@ -253,7 +255,7 @@ fn each_account_has_its_own_documents() -> Result<()> {
     // The exchange with a silent server still runs.
     let stale = window.session.client.clone();
     window.send(import(0));
-    let data = window.snapshot("the account", &signed)?;
+    let data = window.snapshot("the account", signed)?;
     let ada = data.account.address.clone();
     assert!(titles(&data).is_empty(), "{:?}", titles(&data));
     // Its servers belong to the guest, and the theme to the window.

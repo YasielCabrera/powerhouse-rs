@@ -1,7 +1,10 @@
 //! Open a page in the browser of the system. The window shows only its own
 //! site, so a sign-in or a link to another site has to leave it.
 use anyhow::{Context, Result, ensure};
-use std::process::{Child, Command, Stdio};
+use std::{
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
 use url::{Host, Url};
 
 /// Accept a web page. A page must not start a file or a program, and an
@@ -38,9 +41,22 @@ pub(crate) fn permit(address: &str) -> Result<Url> {
     Ok(url)
 }
 
-/// Start the browser. The caller waits for the process, and a failure there
-/// means that the system found no browser.
-pub(crate) fn open(url: &Url) -> Result<Child> {
+/// Open the page and let the browser run on its own. `failed` runs if the
+/// system finds no browser.
+pub(crate) fn browse(url: &Url, failed: impl FnOnce() + Send + 'static) -> Result<()> {
+    let mut browser = open(url)?;
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        // The process of a browser can also run until the person closes it.
+        if browser.wait().is_ok_and(|status| !status.success())
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            failed();
+        }
+    });
+    Ok(())
+}
+fn open(url: &Url) -> Result<Child> {
     // No shell reads the address, and it starts with its scheme.
     let mut command = if cfg!(target_os = "macos") {
         Command::new("/usr/bin/open")
@@ -60,18 +76,12 @@ pub(crate) fn open(url: &Url) -> Result<Child> {
         .context("The system browser did not start")
 }
 
-/// Open a page of a server that the person added to the app, and let the
-/// browser run on its own. Such a server can be in a network without `https`.
+/// Open a page of a server that the person added to the app. Such a server can
+/// be in a network without `https`.
 pub(crate) fn browse_server(address: &str) -> Result<()> {
-    let mut browser = open(&page(address)?)?;
-    std::thread::spawn(move || {
-        if let Ok(status) = browser.wait()
-            && !status.success()
-        {
-            tracing::warn!("the system browser did not open the page: {status}");
-        }
-    });
-    Ok(())
+    browse(&page(address)?, || {
+        tracing::warn!("the system browser did not open the page");
+    })
 }
 
 #[cfg(test)]

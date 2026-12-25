@@ -2,6 +2,7 @@
 //! UI code only sends commands. All reads, files and networking run off the UI thread.
 use crate::{
     ModelInfo,
+    account::{Account, Portal, SignIn},
     catalog::Catalog,
     save::{self, Access},
     theme::Look,
@@ -11,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use futures::{FutureExt, future::BoxFuture, stream};
 use ph_attachments::Service;
 use ph_drive::Node;
+use ph_identity::Person;
 use ph_runtime::SyncReport;
 use ph_runtime::{Peer, Runtime};
 use ph_sdk::{
@@ -28,6 +30,8 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+/// The person with this address, or nothing without an answer.
+pub(crate) type Named = Option<(String, Person)>;
 pub(crate) const UI: &str = "connect.workspace";
 /// How many operations a snapshot has.
 pub(crate) const PAGE: usize = 50;
@@ -160,6 +164,9 @@ pub struct Preferences {
     pub look: Look,
     /// Whether a document also has its actions, its state and its timeline.
     pub developer: bool,
+    /// The person of the account, if it is one of a Renown service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) person: Option<Person>,
 }
 impl Preferences {
     /// Add the peers of the host configuration.
@@ -183,6 +190,8 @@ impl Preferences {
             editors: self.editors.clone(),
             look: self.look,
             developer: self.developer,
+            // They stay signed in.
+            person: self.person.clone(),
             ..Self::default()
         }
     }
@@ -274,6 +283,7 @@ pub struct Workspace {
     pub(crate) save_dialog: crate::work::SaveDialog,
     /// Opens a page in the browser of the system.
     pub(crate) browser: fn(&str) -> Result<()>,
+    pub(crate) portal: Portal,
     pub(crate) imports: crate::work::Turns,
     /// How often the person went to another place.
     pub(crate) moves: u64,
@@ -341,6 +351,7 @@ impl Workspace {
             prefs,
             save_dialog: crate::work::save_dialog(),
             browser: crate::external::browse_server,
+            portal: Portal::default(),
             imports: Default::default(),
             moves: 0,
             revision,
@@ -500,7 +511,7 @@ impl Workspace {
             .map(|c| c.holds.len())
             .sum();
         Ok(Snapshot {
-            account: crate::account::Account::from_runtime(&self.runtime),
+            account: Account::from_runtime(&self.runtime).with(prefs.person.as_ref()),
             sharing,
             prefs,
             selected,
@@ -922,16 +933,19 @@ impl Workspace {
         Ok(())
     }
     /// Sign in with this credential, or sign out without one.
-    pub(crate) async fn change_account(&mut self, proof: Option<Value>) -> Result<()> {
+    pub(crate) async fn change_account(&mut self, signed: Option<SignIn>) -> Result<()> {
+        let (proof, person) = signed.map(|it| (it.credential, it.person)).unzip();
+        let person = person.flatten();
         if self.accounts {
             let documents = crate::accounts::next(&self.runtime.config, proof.as_ref())?;
             if documents != self.runtime.config.documents {
-                return self.enter(proof, documents).await;
+                return self.enter(proof, person, documents).await;
             }
         }
         self.clear_transfers().await;
         self.prefs.editor_epoch = self.prefs.editor_epoch.wrapping_add(1);
-        if !self.is_renewal(proof.as_ref()) {
+        let renewal = self.is_renewal(proof.as_ref());
+        if !renewal {
             // Pause all saved endpoints before changing who would sign
             // their requests, including after a crash during this step.
             let previous = self.prefs.clone();
@@ -955,7 +969,33 @@ impl Workspace {
         self.follow_runtime()?;
         #[cfg(feature = "embedded")]
         self.mount_services().await?;
-        changed
+        changed?;
+        self.name(person, renewal).await
+    }
+    /// Keep how the person shows their account. Without a new answer, the one
+    /// of the same account stays.
+    async fn name(&mut self, person: Option<Person>, same: bool) -> Result<()> {
+        let mut prefs = self.prefs.clone();
+        prefs.person = person.or(prefs.person.filter(|_| same));
+        self.keep(prefs).await
+    }
+    /// Ask again for the name of the person, as Connect does at each start.
+    pub(crate) fn find_person(&self) -> Option<impl Future<Output = Named> + Send + use<>> {
+        let account = &self.runtime.account;
+        let known = self.prefs.person.is_some() && account.expires_at.is_some();
+        let (portal, address) = (self.portal.address.clone(), account.address.clone());
+        (known && !self.prefs.offline).then_some(async move {
+            let person = Person::find(&portal, &address).await.ok()?;
+            Some((address, person))
+        })
+    }
+    /// Use the answer to `find_person`, unless another account is here now.
+    pub(crate) async fn found_person(&mut self, named: Named) -> Result<()> {
+        let now = &self.runtime.account.address;
+        match named.filter(|(address, _)| address == now) {
+            Some((_, person)) => self.name(Some(person), true).await,
+            None => Ok(()),
+        }
     }
     /// The runtime has another session.
     fn follow_runtime(&mut self) -> Result<()> {
@@ -972,7 +1012,12 @@ impl Workspace {
     }
     /// Change the account together with its documents. After an error, this
     /// workspace goes on as it was.
-    async fn enter(&mut self, proof: Option<Value>, documents: Option<PathBuf>) -> Result<()> {
+    async fn enter(
+        &mut self,
+        proof: Option<Value>,
+        person: Option<Person>,
+        documents: Option<PathBuf>,
+    ) -> Result<()> {
         self.clear_transfers().await;
         let before = self.runtime.config.profile().read()?;
         let changed = async {
@@ -984,6 +1029,7 @@ impl Workspace {
             prefs.editors.clone_from(&self.prefs.editors);
             prefs.developer = self.prefs.developer;
             prefs.offline = self.prefs.offline;
+            prefs.person = person.or(prefs.person);
             if let Err(error) = next.keep(prefs).await {
                 let _ = next.close().await;
                 return Err(error);
@@ -1001,6 +1047,7 @@ impl Workspace {
         next.accounts = true;
         next.save_dialog = self.save_dialog.clone();
         next.browser = self.browser;
+        next.portal = self.portal.clone();
         next.include_history = self.include_history;
         // An answer to a question from before must not fit any more.
         next.prefs.editor_epoch = self.prefs.editor_epoch.wrapping_add(1);

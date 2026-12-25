@@ -157,7 +157,9 @@ fn a_drive_without_permission_asks_for_the_account() -> Result<()> {
     add(&mut window)?;
     window.choose("Log in with Renown")?;
     assert!(!words(&mut window).contains(LOGIN));
-    assert!(words(&mut window).contains("Account"));
+    // It goes to the browser at once. This window has no place for an account.
+    let error = "This workspace exists only in memory, so nobody can sign in";
+    wait_for(&mut window, error)?;
     assert!(window.shell.data.prefs.peers.is_empty());
     assert_eq!(window.shell.data.drives.len(), 2);
     window.close()

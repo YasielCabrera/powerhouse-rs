@@ -37,12 +37,13 @@ fn the_settings_have_the_pages_of_connect_first() -> Result<()> {
     let all = names(&widgets);
     let start = all.iter().position(|name| *name == "Package Manager");
     assert_eq!(
-        all[start.unwrap()..][..7],
+        all[start.unwrap()..][..8],
         [
             "Package Manager",
             "Default Editors",
             "Danger Zone",
             "About",
+            "Account",
             "All documents",
             "Sync",
             "Developer",

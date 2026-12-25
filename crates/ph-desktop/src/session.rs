@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::{
     sync::{broadcast, mpsc as channel, oneshot, watch},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::DropGuard;
 const ADDED: &str = "New drive successfully added";
@@ -287,6 +287,8 @@ async fn actor(
     let mut jobs = Jobs::default();
     let mut uploads = Uploads::default();
     let mut links = Links::default();
+    let mut people = JoinSet::new();
+    people.extend(ws.find_person());
     if servers.follow(&ws).await {
         ui.send(Update::Syncing);
     }
@@ -467,6 +469,11 @@ async fn actor(
                     continue;
                 }
                 catalog.note(event.ok());
+            }
+            Some(Ok(named)) = people.join_next() => {
+                if let Err(error) = ws.found_person(named).await {
+                    ui.send(Update::Error(format!("{error:#}")));
+                }
             }
             (found, first) = links.next() => {
                 let found = match found {

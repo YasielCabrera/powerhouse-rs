@@ -37,7 +37,6 @@ pub(crate) enum Dialog {
     Duplicate(DocumentKey, String),
     Delete(DocumentKey, String),
     Network,
-    Account,
     Sharing(DocumentKey),
     /// The name and the other settings of a drive.
     DriveSettings(DocumentKey, String),
@@ -110,7 +109,6 @@ pub(crate) struct DialogState {
     authenticate: bool,
     audience: String,
     focus: bool,
-    account: crate::account::Panel,
     sharing: crate::sharing::Panel,
     protected: bool,
 }
@@ -132,7 +130,6 @@ impl DialogState {
             authenticate: false,
             audience: String::new(),
             focus: true,
-            account: Default::default(),
             sharing: Default::default(),
             protected: false,
         }
@@ -170,7 +167,7 @@ impl DialogState {
             _ => (),
         }
         let mut close = false;
-        let wide = matches!(self.kind, Dialog::Account | Dialog::Sharing(_));
+        let wide = matches!(self.kind, Dialog::Sharing(_));
         let width = if wide { 526. } else { 448. };
         let modal = modal(ctx, Id::unique("workspace-dialog"), width, |ui| {
             let (title, submit) = match self.kind {
@@ -179,7 +176,6 @@ impl DialogState {
                 Dialog::Duplicate(..) => ("Duplicate document", "Duplicate"),
                 Dialog::Delete(..) => ("Delete document?", "Delete"),
                 Dialog::Network => ("Sync settings", "Connect"),
-                Dialog::Account => ("Account", ""),
                 Dialog::Sharing(_) => ("Manage access", ""),
                 _ => ("", ""),
             };
@@ -203,16 +199,6 @@ impl DialogState {
                 } else {
                     close = true;
                 }
-                return;
-            }
-            if matches!(self.kind, Dialog::Account) {
-                let height = room.max(180.);
-                ScrollArea::vertical()
-                    .min_scrolled_height(height.min(420.))
-                    .max_height(height)
-                    .show(ui, |ui| {
-                        close |= self.account.show(ui, &data.account, commands);
-                    });
                 return;
             }
             let (valid, enter) = self.form(ui, data, commands, sync);
