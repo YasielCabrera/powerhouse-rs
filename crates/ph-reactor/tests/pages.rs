@@ -1,0 +1,736 @@
+//! A page of a drive or of a search reads only what it shows. These tests
+//! compare the pages with the complete drive, and count the reads.
+use anyhow::{Context, Result};
+use ph_drive::{Kind, Listing, Node};
+use ph_reactor::{
+    Action, Creation, DocumentKey, DriveLayout, DrivePages, Filter, MemoryStore, Page, Place,
+    Reactor, Store, View, Window,
+};
+use ph_wire::{AUTH, DOCUMENT, GLOBAL, Relationship, millis_iso, parse_millis, timestamp};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, atomic::Ordering::SeqCst},
+};
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+use watched::{Pause, Watched};
+
+const DRIVE: &str = ph_system_models::DRIVE;
+const TREE: &str = ph_system_models::document_drive::ID;
+const FILE: &str = ph_examples::SPRINT;
+const CHILD: &str = ph_drive::CHILD;
+
+fn open(store: Arc<dyn Store>) -> Result<Reactor> {
+    let mut registry = ph_examples::registry()?;
+    ph_system_models::register(&mut registry)?;
+    if registry.latest(TREE).is_none() {
+        registry.register(ph_system_models::document_drive::model()?)?;
+    }
+    Reactor::builder(registry).store(store).build()
+}
+async fn create(r: &Reactor, kind: &str, name: &str) -> Result<DocumentKey> {
+    let options = Creation {
+        name: name.into(),
+        ..Default::default()
+    };
+    Ok(r.create(kind, options).await?.document().await?.key())
+}
+async fn send(r: &Reactor, key: &DocumentKey, actions: Vec<Action>) -> Result<()> {
+    let job = r.submit(key, actions).await?.readable().await?;
+    job.ensure_applied()
+}
+
+/// The nodes from all documents of the drive.
+async fn complete(view: &View, drive: &DocumentKey, hidden: &str) -> Result<Listing> {
+    let layout = DriveLayout::read(&view.require(drive).await?)?;
+    let mut children = BTreeMap::new();
+    for id in layout.files().into_iter().filter(|id| *id != hidden) {
+        let key = DocumentKey::new(id, &drive.branch);
+        if let Some(file) = view.bare(&key, true).await? {
+            children.insert(id.to_owned(), file.child()?);
+        }
+    }
+    layout.nodes(children)
+}
+fn all(nodes: Vec<&Node>) -> Vec<Node> {
+    nodes.into_iter().cloned().collect()
+}
+async fn walk(drive: &DrivePages<'_>, page: Page<'_>) -> Result<Vec<Node>> {
+    let (mut page, mut found) = (page, vec![]);
+    loop {
+        let (nodes, next) = drive.page(&page).await?;
+        assert!(nodes.len() <= page.limit && (next.is_none() || nodes.len() == page.limit));
+        assert!(next.is_none() || next == nodes.last().map(Place::of));
+        found.extend(nodes);
+        if next.is_none() {
+            return Ok(found);
+        }
+        page.after = next;
+    }
+}
+async fn compare(r: &Reactor, drive: &DocumentKey, hidden: &str) -> Result<Listing> {
+    let view = r.local();
+    let expected = complete(&view, drive, hidden).await?;
+    let nodes = all(expected.list(None, None));
+    let open = || async {
+        let pages = view.drive_pages(drive, |id| id != hidden).await?;
+        pages.context("missing drive")
+    };
+    let pages = open().await?;
+    let listed = open().await?.listing().await?;
+    assert_eq!(all(listed.list(None, None)), nodes);
+    assert!(pages.node(hidden).await?.is_none());
+    let mut folders = vec![None];
+    for node in &nodes {
+        assert_eq!(pages.node(&node.id).await?.as_ref(), Some(node));
+        folders.push(Some(node.id.as_str()));
+    }
+    let folders = folders.into_iter().map(Some).chain([None]);
+    for folder in folders {
+        for kind in [None, Some(Kind::File), Some(Kind::Folder)] {
+            let page = Page {
+                folder,
+                kind,
+                after: None,
+                limit: 3,
+            };
+            assert_eq!(walk(&pages, page).await?, all(expected.list(folder, kind)));
+        }
+    }
+    for node in &nodes {
+        let mut below = all(expected.descendants(&node.id));
+        below.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
+        assert_eq!(pages.descendants(&node.id).await?, below);
+    }
+    Ok(expected)
+}
+
+/// Edits of a drive in no special order.
+struct Editor {
+    random: u64,
+    now: i64,
+    drive: DocumentKey,
+    model: &'static str,
+    files: Vec<DocumentKey>,
+}
+impl Editor {
+    fn next(&mut self, end: u64) -> u64 {
+        self.random = self
+            .random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (self.random >> 33) % end
+    }
+    fn stamp(&mut self, mut action: Action) -> Result<Action> {
+        // Some edits arrive late, and then everything after them replays.
+        self.now += 10;
+        let late = if self.next(8) == 0 { 25 } else { 0 };
+        action.timestamp_utc_ms = millis_iso(self.now - late)?;
+        Ok(action)
+    }
+    fn link(&self, kind: &str, id: &str, folder: Option<&str>) -> Action {
+        let link = Relationship::new(&self.drive, id, CHILD);
+        let link = link.metadata(ph_drive::metadata(FILE, folder));
+        link.action(&format!("{kind}_RELATIONSHIP"))
+    }
+    async fn edit(&mut self, r: &Reactor) -> Result<()> {
+        let name = ["Notes", "Notes (2)", "Plan"][self.next(3) as usize];
+        let id = format!("folder-{}", self.next(5));
+        let folder = match self.next(4) {
+            0 => None,
+            n => Some(format!("folder-{n}")),
+        };
+        let folder = folder.as_deref();
+        let count = self.files.len() as u64;
+        let file = self.next(count) as usize;
+        let file = self.files[file].clone();
+        let file_id = file.document_id.clone();
+        let declares = self.model == TREE;
+        let step = self.next(10);
+        let drive = self.drive.clone();
+        let (key, actions) = match step {
+            0 | 1 if declares => {
+                let input = json!({"id":id,"name":name,"parentFolder":folder});
+                (drive, vec![Action::new("ADD_FOLDER", input)])
+            }
+            2 if declares => {
+                let input = json!({"id":id,"name":name});
+                (drive, vec![Action::new("UPDATE_NODE", input)])
+            }
+            3 if declares => (drive, vec![Action::new("DELETE_NODE", json!({"id":id}))]),
+            0 | 1 => (drive, vec![ph_drive::add_folder(&id, name, folder)]),
+            2 => {
+                let action = ph_drive::update_folder(&id, Some(name), Some(folder));
+                (drive, vec![action])
+            }
+            3 => (drive, vec![ph_drive::remove_folder(&id)]),
+            4 => (file, vec![Action::new("SET_NAME", json!({"name":name}))]),
+            5 if self.next(4) == 0 => {
+                let input = json!({"documentId":file_id});
+                let delete = Action::scoped(DOCUMENT, "DELETE_DOCUMENT", input);
+                (file, vec![delete])
+            }
+            6 => (drive, vec![self.link("REMOVE", &file_id, None)]),
+            7 => {
+                let moved = [("REMOVE", None), ("ADD", folder)];
+                let moved = moved.map(|(kind, folder)| self.link(kind, &file_id, folder));
+                (drive, moved.into())
+            }
+            _ => {
+                let mut actions = vec![self.link("ADD", &file_id, folder)];
+                if declares {
+                    let input = json!({"id":file_id,"name":name,"documentType":FILE,
+                        "parentFolder":folder});
+                    actions.push(Action::new("ADD_FILE", input));
+                }
+                (drive, actions)
+            }
+        };
+        let actions = actions.into_iter().map(|action| self.stamp(action));
+        // An edit of a node that is gone is refused, and changes nothing.
+        let job = r.submit(&key, actions.collect::<Result<_>>()?).await?;
+        job.readable().await?;
+        Ok(())
+    }
+}
+
+async fn edits_keep_the_pages(model: &'static str, seed: u64) -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(store.clone())?;
+    let drive = create(&r, model, "Drive").await?;
+    let mut files = vec![];
+    for name in ["Notes", "Notes", "Plan", "Notes (2)", "Other", "Notes"] {
+        files.push(create(&r, FILE, name).await?);
+    }
+    let mut editor = Editor {
+        random: seed,
+        now: parse_millis(&timestamp())? + 1000,
+        drive: drive.clone(),
+        model,
+        files: files.clone(),
+    };
+    for step in 0..60 {
+        editor.edit(&r).await?;
+        if step % 6 == 5 {
+            compare(&r, &drive, "").await?;
+            compare(&r, &drive, &files[0].document_id).await?;
+        }
+    }
+    r.check().await?.passed()?;
+    // Another process reads the same, also after it wrote every entry again.
+    let again = open(Arc::new(MemoryStore::resume(store.export().await?)?))?;
+    let before = compare(&again, &drive, "").await?;
+    again.rebuild_all().await?;
+    let after = compare(&again, &drive, "").await?;
+    assert_eq!(all(before.list(None, None)), all(after.list(None, None)));
+    again.check().await?.passed()
+}
+#[tokio::test]
+async fn the_pages_of_a_drive_equal_all_of_its_rows() -> Result<()> {
+    for seed in 1..=6 {
+        edits_keep_the_pages(DRIVE, seed).await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn the_pages_of_a_document_drive_equal_its_state() -> Result<()> {
+    for seed in 1..=6 {
+        edits_keep_the_pages(TREE, seed).await?;
+    }
+    Ok(())
+}
+
+/// One row changes several nodes.
+#[tokio::test]
+async fn a_drive_without_parts_still_has_pages() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let file = create(&r, FILE, "Notes").await?;
+    let link = Relationship::new(&drive, &file.document_id, CHILD);
+    let link = link.metadata(ph_drive::metadata(FILE, Some("a")));
+    let folder = |id: &str, parent| ph_drive::add_folder(id, "Notes", parent);
+    let rows = vec![folder("a", None), folder("b", Some("a")), folder("c", None)];
+    send(&r, &drive, rows).await?;
+    send(&r, &drive, vec![link.action("ADD_RELATIONSHIP")]).await?;
+    assert_eq!(compare(&r, &drive, "").await?.list(None, None).len(), 4);
+    let row = Action::scoped(DOCUMENT, "DELETE_NODE", json!({"id":"a"}));
+    send(&r, &drive, vec![row]).await?;
+    assert_eq!(compare(&r, &drive, "").await?.list(None, None).len(), 1);
+    send(&r, &drive, vec![folder("d", None)]).await?;
+    let nodes = compare(&r, &drive, "").await?;
+    // The second one keeps its number, and the next one gets the free name.
+    assert_eq!(nodes.get("c").context("no folder")?.name, "Notes (2)");
+    assert_eq!(nodes.get("d").context("no folder")?.name, "Notes");
+    r.check().await?.passed()
+}
+
+/// A replay takes back the row that changed several nodes, because permissions
+/// that arrive late refuse it.
+#[tokio::test]
+async fn a_drive_gets_its_parts_back() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let file = create(&r, FILE, "Notes").await?;
+    let link = Relationship::new(&drive, &file.document_id, CHILD);
+    let link = link.metadata(ph_drive::metadata(FILE, Some("a")));
+    let rows = vec![ph_drive::add_folder("a", "Notes", None)];
+    send(&r, &drive, rows).await?;
+    send(&r, &drive, vec![link.action("ADD_RELATIONSHIP")]).await?;
+    let now = parse_millis(&timestamp())?;
+    let mut row = Action::scoped(DOCUMENT, "DELETE_NODE", json!({"id":"a"}));
+    row.timestamp_utc_ms = millis_iso(now + 2000)?;
+    send(&r, &drive, vec![row]).await?;
+    assert_eq!(compare(&r, &drive, "").await?.list(None, None).len(), 0);
+    // No entry of the drive follows this name.
+    let rename = Action::new("SET_NAME", json!({"name":"Plan"}));
+    send(&r, &file, vec![rename]).await?;
+    let me = r.identity().user().address.clone();
+    let read = |scope: &str| {
+        json!({"id":scope,"effect":"allow","description":"",
+            "principal":{"address":me},"capability":{"can":"read","scope":scope}})
+    };
+    let grants = json!({"version":1,"grants":[read(DOCUMENT), read(AUTH), read(GLOBAL)]});
+    let mut late = Action::scoped(AUTH, "INITIALIZE_AUTH", grants);
+    late.timestamp_utc_ms = millis_iso(now + 1000)?;
+    send(&r, &drive, vec![late]).await?;
+    let nodes = compare(&r, &drive, "").await?;
+    assert_eq!(
+        nodes.get(&file.document_id).context("no file")?.name,
+        "Plan"
+    );
+    r.check().await?.passed()
+}
+
+/// No reducer refuses a file as the parent of a node.
+#[tokio::test]
+async fn a_node_below_a_file_is_a_descendant() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let file = create(&r, FILE, "Notes").await?;
+    let link = Relationship::new(&drive, &file.document_id, CHILD);
+    let link = link.metadata(ph_drive::metadata(FILE, Some("a")));
+    let below = ph_drive::add_folder("b", "Below", Some(&file.document_id));
+    let rows = vec![ph_drive::add_folder("a", "Folder", None), below];
+    send(&r, &drive, rows).await?;
+    send(&r, &drive, vec![link.action("ADD_RELATIONSHIP")]).await?;
+    let all = compare(&r, &drive, "").await?;
+    assert_eq!(all.descendants("a").len(), 3);
+    // A hidden file hides what is below it.
+    let some = compare(&r, &drive, &file.document_id).await?;
+    assert_eq!(some.descendants("a").len(), 1);
+    Ok(())
+}
+
+/// A peer can send a relationship before the document, and two processes can
+/// publish the drive and its file at the same time.
+#[tokio::test]
+async fn a_file_can_arrive_after_its_drive_lists_it() -> Result<()> {
+    let from = open(Arc::new(MemoryStore::default()))?;
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let (r, other) = (open(store.clone())?, open(store.clone())?);
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let mut files = vec![];
+    for n in 0..12 {
+        let file = create(&from, FILE, &format!("Notes {}", n % 3)).await?;
+        let history = from.history(&file).await?;
+        let rows = history.streams.into_values().flatten();
+        let actions: Vec<_> = rows.map(|op| op.action).collect();
+        let link = Relationship::new(&drive, &file.document_id, CHILD);
+        let link = link.metadata(ph_drive::metadata(FILE, None));
+        let link = vec![link.action("ADD_RELATIONSHIP")];
+        let first = async {
+            let job = r.submit(&file, actions).await?;
+            job.readable().await?.ensure_applied()
+        };
+        let second = send(&other, &drive, link);
+        match n % 3 {
+            0 => {
+                second.await?;
+                assert!(
+                    compare(&r, &drive, "")
+                        .await?
+                        .get(&file.document_id)
+                        .is_none()
+                );
+                first.await?;
+            }
+            1 => {
+                tokio::try_join!(first, second)?;
+            }
+            _ => {
+                tokio::try_join!(second, first)?;
+            }
+        }
+        files.push(file);
+        assert_eq!(compare(&r, &drive, "").await?.list(None, None).len(), n + 1);
+    }
+    let name = |r: &Reactor, file: &DocumentKey, name: &str| {
+        let action = Action::new("SET_NAME", json!({"name":name}));
+        let (r, file) = (r.clone(), file.clone());
+        async move { send(&r, &file, vec![action]).await }
+    };
+    for pair in files.chunks(2) {
+        tokio::try_join!(name(&r, &pair[0], "Same"), name(&other, &pair[1], "Same"))?;
+    }
+    let nodes = compare(&other, &drive, "").await?;
+    let names: BTreeSet<_> = nodes.list(None, None).iter().map(|n| &n.name).collect();
+    assert_eq!(names.len(), files.len());
+    r.check().await?.passed()
+}
+
+/// Another process links a file again while this one gives it a new name.
+#[tokio::test]
+async fn a_new_name_reaches_a_drive_that_links_the_file_at_the_same_time() -> Result<()> {
+    let inner = Arc::new(MemoryStore::default());
+    let held = Watched::new(inner.clone());
+    let (r, other) = (open(held.clone())?, open(inner)?);
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let file = create(&r, FILE, "Notes").await?;
+    let link = Relationship::new(&drive, &file.document_id, CHILD);
+    let link = link.metadata(ph_drive::metadata(FILE, None));
+    for kind in ["ADD_RELATIONSHIP", "REMOVE_RELATIONSHIP"] {
+        send(&r, &drive, vec![link.action(kind)]).await?;
+    }
+    // The new name waits with everything that it read about the drive.
+    held.held.store(true, SeqCst);
+    let rename = Action::new("SET_NAME", json!({"name":"Plan"}));
+    let rename = tokio::spawn({
+        let (r, file) = (r.clone(), file.clone());
+        async move { send(&r, &file, vec![rename]).await }
+    });
+    held.waiting.notified().await;
+    send(&other, &drive, vec![link.action("ADD_RELATIONSHIP")]).await?;
+    held.held.store(false, SeqCst);
+    rename.await??;
+    let nodes = compare(&r, &drive, "").await?;
+    assert_eq!(
+        nodes.get(&file.document_id).context("no file")?.name,
+        "Plan"
+    );
+    r.check().await?.passed()
+}
+
+/// A purge leaves the rows of the drives, and nothing that is wrong.
+#[tokio::test]
+async fn a_purged_file_leaves_its_drives_in_order() -> Result<()> {
+    for model in [DRIVE, TREE] {
+        let r = open(Arc::new(MemoryStore::default()))?;
+        let drive = create(&r, model, "Drive").await?;
+        let mut files = vec![];
+        for name in ["Kept", "Purged", "Unlinked"] {
+            let file = create(&r, FILE, name).await?;
+            let link = Relationship::new(&drive, &file.document_id, CHILD);
+            let link = link.metadata(ph_drive::metadata(FILE, None));
+            send(&r, &drive, vec![link.action("ADD_RELATIONSHIP")]).await?;
+            if name == "Unlinked" {
+                send(&r, &drive, vec![link.action("REMOVE_RELATIONSHIP")]).await?;
+            }
+            files.push(file);
+        }
+        for file in &files[1..] {
+            let input = json!({"documentId":file.document_id});
+            let delete = Action::scoped(DOCUMENT, "DELETE_DOCUMENT", input);
+            send(&r, file, vec![delete]).await?;
+            r.purge(&file.document_id).await?;
+            r.check().await?.passed()?;
+        }
+        compare(&r, &drive, "").await?;
+        r.rebuild_all().await?;
+        r.check().await?.passed()?;
+    }
+    Ok(())
+}
+
+/// The first file of a page moves after the page found its nodes.
+#[tokio::test]
+async fn a_move_during_a_page_loses_no_other_node() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open(store.clone())?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let (mut files, mut links) = (vec![], vec![]);
+    for n in 0..6 {
+        let file = create(&r, FILE, &format!("File {n}")).await?;
+        let link = Relationship::new(&drive, &file.document_id, CHILD);
+        let link = link.metadata(ph_drive::metadata(FILE, None));
+        send(&r, &drive, vec![link.action("ADD_RELATIONSHIP")]).await?;
+        files.push(file.document_id);
+        links.push(link);
+    }
+    let expected = compare(&r, &drive, "").await?;
+    let expected: Vec<_> = expected
+        .list(None, None)
+        .iter()
+        .map(|n| n.id.clone())
+        .collect();
+    let first = files.iter().position(|id| *id == expected[0]);
+    let first = &links[first.context("no file")?];
+    let view = r.local();
+    let pages = view.drive_pages(&drive, |_| true).await?;
+    let pages = pages.context("no drive")?;
+    let mut page = Page {
+        limit: 2,
+        ..Page::default()
+    };
+    let pause = Pause {
+        namespace: "reactor.drive-order",
+        read: Arc::default(),
+        resume: Arc::default(),
+    };
+    *store.pause.lock().unwrap() = Some(pause.clone());
+    let edit = async {
+        pause.read.notified().await;
+        let kinds = ["REMOVE_RELATIONSHIP", "ADD_RELATIONSHIP"];
+        send(&r, &drive, kinds.map(|kind| first.action(kind)).into()).await?;
+        pause.resume.notify_one();
+        Ok(())
+    };
+    let ((nodes, next), ()) = tokio::try_join!(pages.page(&page), edit)?;
+    let mut found: Vec<_> = nodes.into_iter().map(|node| node.id).collect();
+    page.after = Some(next.context("no next page")?);
+    found.extend(walk(&pages, page).await?.into_iter().map(|node| node.id));
+    // The moved file is the last one now, and each file is there once.
+    let mut moved = expected[1..].to_vec();
+    moved.push(expected[0].clone());
+    assert_eq!(found, moved);
+    Ok(())
+}
+
+/// The number of records that each of these reads.
+async fn reads(files: usize) -> Result<BTreeMap<&'static str, usize>> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open(store.clone())?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    send(&r, &drive, vec![ph_drive::add_folder("last", "Last", None)]).await?;
+    let mut ids = vec![];
+    for n in 0..files {
+        let file = create(&r, FILE, &format!("File {n:05}")).await?;
+        ids.push(file.document_id);
+    }
+    for (n, ids) in ids.chunks(100).enumerate() {
+        let links = ids.iter().enumerate().map(|(i, id)| {
+            let folder = (n == 0 && i < 20).then_some("last");
+            let link = Relationship::new(&drive, id, CHILD);
+            let link = link.metadata(ph_drive::metadata(FILE, folder));
+            link.action("ADD_RELATIONSHIP")
+        });
+        send(&r, &drive, links.collect()).await?;
+    }
+    let view = r.local();
+    let mut work = BTreeMap::new();
+    let pages = view
+        .drive_pages(&drive, |_| true)
+        .await?
+        .context("no drive")?;
+    store.take();
+    let mut note = |name, reads| assert!(work.insert(name, reads).is_none());
+    let node = pages.node(&ids[files / 2]).await?.context("no node")?;
+    assert_eq!(node.name, format!("File {:05}", files / 2));
+    note("node", store.take().read);
+    drop(view.drive_pages(&drive, |_| true).await?);
+    note("drive", store.take().read);
+    let mut page = Page {
+        limit: 20,
+        ..Page::default()
+    };
+    for name in ["first page", "second page"] {
+        let (nodes, next) = pages.page(&page).await?;
+        assert!(nodes.len() == 20 && next.is_some());
+        page.after = next;
+        note(name, store.take().read);
+    }
+    let folder = Page {
+        folder: Some(Some("last")),
+        limit: 50,
+        ..Page::default()
+    };
+    let (nodes, next) = pages.page(&folder).await?;
+    assert!(nodes.len() == 20 && next.is_none());
+    note("folder", store.take().read);
+    assert_eq!(pages.descendants("last").await?.len(), 21);
+    note("descendants", store.take().read);
+    let mut filter = Filter {
+        document_type: Some(FILE.into()),
+        ..Filter::default()
+    };
+    let window = Window {
+        offset: 0,
+        limit: 10,
+        visible: &|_| true,
+    };
+    let (found, more) = view.find_page(&filter, &window).await?;
+    assert!(found.len() == 10 && more);
+    let changed = found.iter().map(|doc| &doc.header.last_modified_at_utc_iso);
+    assert!(changed.is_sorted_by(|a, b| a >= b));
+    note("type", store.take().read);
+    filter.parent_id = Some(drive.document_id.clone());
+    let (found, more) = view.find_page(&filter, &window).await?;
+    assert!(found.len() == 10 && more);
+    assert_eq!(found[0].header.id, ids[0]);
+    note("parent", store.take().read);
+    let (found, more) = view
+        .edge_page(&drive, false, Some(CHILD), true, &window)
+        .await?;
+    assert!(found.len() == 10 && more);
+    note("relationships", store.take().read);
+    let (found, more) = view
+        .edge_page(&DocumentKey::main(&ids[0]), true, None, true, &window)
+        .await?;
+    assert!(found.len() == 1 && !more);
+    note("parents", store.take().read);
+    Ok(work)
+}
+
+#[tokio::test]
+async fn a_page_reads_the_same_in_a_small_and_in_a_large_drive() -> Result<()> {
+    let (small, large) = tokio::try_join!(reads(100), reads(1000))?;
+    assert_eq!(small, large);
+    assert!(
+        small["node"] <= 6 && small["first page"] <= 5 * 21,
+        "{small:?}"
+    );
+    Ok(())
+}
+
+/// The relationships and the search, with hidden and deleted documents.
+#[tokio::test]
+async fn the_pages_of_a_search_leave_out_what_the_reader_may_not_see() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let mut files = vec![];
+    for n in 0..30 {
+        let file = create(&r, FILE, &format!("File {n}")).await?;
+        let mut links = vec![];
+        for kind in ["child", CHILD] {
+            let link = Relationship::new(&drive, &file.document_id, kind);
+            links.push(link.action("ADD_RELATIONSHIP"));
+        }
+        send(&r, &drive, links).await?;
+        files.push(file.document_id);
+    }
+    let gone = DocumentKey::main(&files[4]);
+    let delete = json!({"documentId":gone.document_id});
+    let delete = Action::scoped(DOCUMENT, "DELETE_DOCUMENT", delete);
+    send(&r, &gone, vec![delete]).await?;
+    // A relationship that ends and starts again goes to the end.
+    let again = Relationship::new(&drive, &files[2], CHILD);
+    send(&r, &drive, vec![again.action("REMOVE_RELATIONSHIP")]).await?;
+    send(&r, &drive, vec![again.action("ADD_RELATIONSHIP")]).await?;
+    // The newest change comes first.
+    let first = DocumentKey::main(&files[9]);
+    let name = Action::new("SET_NAME", json!({"name":"Changed"}));
+    send(&r, &first, vec![name]).await?;
+
+    let hidden = files[6].clone();
+    let view = r.local();
+    let visible = |id: &str| id != hidden;
+    let shown: Vec<_> = files
+        .iter()
+        .filter(|id| **id != gone.document_id && visible(id))
+        .collect();
+    let mut by_type = shown.clone();
+    by_type.retain(|id| **id != first.document_id);
+    by_type.push(&first.document_id);
+    by_type.reverse();
+    let mut linked = shown.clone();
+    linked.retain(|id| **id != files[2]);
+    linked.push(&files[2]);
+    for (parent, kind, expected) in [
+        (None, None, by_type),
+        (Some(&drive), None, shown),
+        (Some(&drive), Some(CHILD), linked),
+    ] {
+        let mut found = vec![];
+        for offset in (0..).step_by(7) {
+            let window = Window {
+                offset,
+                limit: 7,
+                visible: &visible,
+            };
+            let (ids, more): (Vec<_>, _) = if let (Some(parent), Some(kind)) = (parent, kind) {
+                let page = view.edge_page(parent, false, Some(kind), true, &window);
+                let (edges, more) = page.await?;
+                (edges.into_iter().map(|edge| edge.target_id).collect(), more)
+            } else {
+                let filter = Filter {
+                    document_type: Some(FILE.into()),
+                    parent_id: parent.map(|parent| parent.document_id.clone()),
+                    ..Filter::default()
+                };
+                let (docs, more) = view.find_page(&filter, &window).await?;
+                (docs.into_iter().map(|doc| doc.header.id).collect(), more)
+            };
+            assert_eq!(ids.len() == 7, more || offset + 7 == expected.len());
+            found.extend(ids);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(found.iter().collect::<Vec<_>>(), expected);
+    }
+    r.check().await?.passed()
+}
+
+/// A drive that is larger than one step of the conversion.
+#[tokio::test]
+async fn a_large_drive_of_an_earlier_version_is_prepared_in_steps() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(store.clone())?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let file = create(&r, FILE, "Notes").await?;
+    let folder = |n| ph_drive::add_folder(&format!("folder-{n:03}"), "Notes", None);
+    let link = Relationship::new(&drive, &file.document_id, CHILD);
+    let link = link.metadata(ph_drive::metadata(FILE, Some("folder-007")));
+    for part in 0..6 {
+        let folders = (part * 100..(part + 1) * 100).map(folder);
+        send(&r, &drive, folders.collect()).await?;
+    }
+    send(&r, &drive, vec![link.action("ADD_RELATIONSHIP")]).await?;
+    let mut image = store.export().await?;
+    let whole = image.records.clone();
+    let added = [
+        "reactor.access",
+        "reactor.card",
+        "reactor.recent",
+        "reactor.drive",
+        "reactor.drive-node",
+        "reactor.drive-name",
+        "reactor.drive-order",
+    ];
+    image
+        .records
+        .retain(|r| !added.contains(&r.namespace.as_str()));
+    for record in &mut image.records {
+        if (record.namespace.as_str(), record.key.as_str()) == ("reactor.settings", "records") {
+            record.value = Some(json!(3));
+        }
+    }
+    let mut stops = 0;
+    loop {
+        let store = Watched::new(Arc::new(MemoryStore::resume(image.clone())?));
+        store.commits.store(stops, SeqCst);
+        let finished = open(store.clone())?.verify_profile().await.is_ok();
+        store.commits.store(usize::MAX, SeqCst);
+        let largest = store.take();
+        assert!(largest.written < 256 * 8 * (stops + 1), "{largest:?}");
+        open(store.clone())?.verify_profile().await?;
+        let live = |records: Vec<ph_store::StoredRecord>| {
+            let live = records
+                .into_iter()
+                .filter(|r| added.contains(&r.namespace.as_str()));
+            let live = live.filter_map(|r| Some(((r.namespace, r.key), r.value?)));
+            live.collect::<BTreeMap<_, _>>()
+        };
+        assert!(
+            live(store.export().await?.records) == live(whole.clone()),
+            "{stops}"
+        );
+        if finished {
+            break;
+        }
+        stops += 1;
+    }
+    // The version, three steps of the drive, its file, and the end.
+    assert!(stops >= 6, "{stops}");
+    Ok(())
+}

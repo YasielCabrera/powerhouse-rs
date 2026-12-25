@@ -9,7 +9,10 @@
 //! removing the first does not rename the second. This module keeps the rows
 //! and applies them again for each listing, in the order of their timestamps,
 //! so every peer that has the same rows shows the same names.
-use crate::{Kind, Listing, Node};
+use crate::{
+    Kind, Listing, Node,
+    names::{Names, base},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -54,6 +57,97 @@ impl Row {
         };
         filled(&self.input, key)
     }
+    pub fn at(&self) -> i64 {
+        self.at
+    }
+    /// The node that this row adds to a document-drive.
+    pub fn added(&self) -> Option<&str> {
+        let key = match self.kind.as_str() {
+            "ADD_FILE" | "ADD_FOLDER" => "id",
+            "COPY_NODE" => "targetId",
+            _ => return None,
+        };
+        filled(&self.input, key)
+    }
+    /// Whether this row can make a document a file of the drive.
+    pub fn is_link(&self) -> bool {
+        self.kind == "ADD_RELATIONSHIP"
+    }
+    /// The node that this row can change.
+    pub fn about(&self) -> About<'_> {
+        let input = &self.input;
+        let id = match self.kind.as_str() {
+            "ADD_FOLDER" => filled(input, "folderId").or_else(|| filled(input, "id")),
+            "UPDATE_FOLDER" | "REMOVE_FOLDER" => filled(input, "folderId"),
+            "ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP" => filled(input, "targetId"),
+            "ADD_FILE" | "UPDATE_FILE" | "UPDATE_NODE" => filled(input, "id"),
+            "MOVE_NODE" | "COPY_NODE" | "DELETE_NODE" => return About::Several,
+            _ => None,
+        };
+        id.map_or(About::Nothing, About::Node)
+    }
+}
+
+/// What a row can change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About<'a> {
+    Node(&'a str),
+    /// The result depends on other nodes, or the row changes them too.
+    Several,
+    Nothing,
+}
+
+/// A row about one node, apart from the other rows of its drive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    pub position: u32,
+    /// The latest time of this row and of all rows before it. A change of a
+    /// document with this time or an earlier one comes first.
+    pub seen: i64,
+    pub row: Row,
+}
+
+/// What the rows about one node say without the other nodes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Placed {
+    /// Its name has no number yet.
+    pub node: Option<Node>,
+    /// Each folder that it was ever in, with the name that it asked for there,
+    /// also without a number at the end. Only a node that has one of these in
+    /// common can change the number in its name.
+    pub names: BTreeSet<(Option<String>, String)>,
+}
+
+/// Apply only the rows about this node.
+pub fn placed(
+    drive: &str,
+    edges: &'static [&'static str],
+    id: &str,
+    steps: &[Step],
+    child: Option<Child>,
+) -> Placed {
+    let mut live = Live::empty(drive, edges);
+    live.asked = Some(BTreeSet::new());
+    live.replay(steps.iter(), child.map(|child| (id.to_owned(), child)));
+    Placed {
+        node: live.node(id),
+        names: live.asked.take().unwrap_or_default(),
+    }
+}
+/// Apply only the rows about these nodes. The numbers in the names are right
+/// for each node whose complete group is here, see [`Placed::names`]. As in
+/// [`Tree::listing`], `children` leaves out the documents that stay hidden.
+pub fn numbered<'a>(
+    drive: &str,
+    edges: &'static [&'static str],
+    steps: impl IntoIterator<Item = &'a Step>,
+    children: BTreeMap<String, Child>,
+) -> Live {
+    let mut steps: Vec<_> = steps.into_iter().collect();
+    steps.sort_by_key(|step| step.position);
+    let mut live = Live::empty(drive, edges);
+    live.replay(steps, children);
+    live
 }
 
 impl Extend<Row> for Tree {
@@ -102,7 +196,7 @@ impl From<Stored> for Tree {
 }
 
 /// What a listing needs from the document behind a file.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Child {
     /// The name at creation.
     pub name: String,
@@ -112,6 +206,7 @@ pub struct Child {
     pub document_type: String,
     /// The drive has a relationship to the document now. A file row alone
     /// never makes a document part of the drive.
+    #[serde(skip)]
     pub linked: bool,
 }
 
@@ -152,12 +247,7 @@ impl Tree {
     pub fn created(&self) -> BTreeMap<&str, i64> {
         let mut created = BTreeMap::new();
         for row in &self.0 {
-            let key = match row.kind.as_str() {
-                "ADD_FILE" | "ADD_FOLDER" => "id",
-                "COPY_NODE" => "targetId",
-                _ => continue,
-            };
-            if let Some(id) = filled(&row.input, key) {
+            if let Some(id) = row.added() {
                 created.insert(id, row.at);
             }
         }
@@ -182,20 +272,7 @@ impl Tree {
         edges: &'static [&'static str],
         children: BTreeMap<String, Child>,
     ) -> Live {
-        let mut live = Live {
-            drive: drive.into(),
-            edges,
-            children: BTreeMap::new(),
-            nodes: BTreeMap::new(),
-            inside: BTreeSet::new(),
-            taken: BTreeSet::new(),
-            numbers: BTreeMap::new(),
-            unknown: BTreeSet::new(),
-            files: BTreeMap::new(),
-            touched: BTreeSet::new(),
-            row: i64::MIN,
-            event: i64::MIN,
-        };
+        let mut live = Live::empty(drive, edges);
         let mut events = vec![];
         for (id, child) in children {
             events.extend(
@@ -205,7 +282,7 @@ impl Tree {
             );
             live.children.insert(id.as_str().into(), Known::new(child));
         }
-        live.advance(events, &self.0);
+        live.advance(events, self.0.iter().map(|row| (row.at, row)));
         live.touched.clear();
         live
     }
@@ -253,8 +330,6 @@ struct Entry {
     edges: u8,
 }
 
-type Label = (Option<Arc<str>>, Arc<str>);
-
 /// The nodes of a drive after its rows. It can take the next rows without the
 /// ones before, so a change costs the same in a small and in a large drive.
 pub struct Live {
@@ -263,30 +338,37 @@ pub struct Live {
     children: BTreeMap<Arc<str>, Known>,
     nodes: BTreeMap<Arc<str>, Entry>,
     /// The parent and id of every node.
-    inside: BTreeSet<Label>,
-    taken: BTreeSet<Label>,
-    /// Only for a name that two nodes wanted.
-    numbers: BTreeMap<Label, Numbers>,
+    inside: BTreeSet<(Option<Arc<str>>, Arc<str>)>,
+    names: Names,
     /// Files in the rows whose document is not in `children`.
     unknown: BTreeSet<String>,
     /// How many files each folder has.
     files: BTreeMap<Arc<str>, usize>,
     touched: BTreeSet<Arc<str>>,
+    /// Collects the names for [`Placed`].
+    asked: Option<BTreeSet<(Option<String>, String)>>,
     /// The latest time of a row and of an event.
     row: i64,
     event: i64,
 }
 
-/// The numbers of one requested name in one folder. A peer chooses the rows,
-/// and every listing applies them, so a search must not start at 1 each time.
-struct Numbers {
-    /// Numbers from here on were never tried.
-    next: u64,
-    /// Smaller numbers that a node gave back.
-    freed: BTreeSet<u64>,
-}
-
 impl Live {
+    fn empty(drive: &str, edges: &'static [&'static str]) -> Self {
+        Self {
+            drive: drive.into(),
+            edges,
+            children: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            inside: BTreeSet::new(),
+            names: Names::default(),
+            unknown: BTreeSet::new(),
+            files: BTreeMap::new(),
+            touched: BTreeSet::new(),
+            asked: None,
+            row: i64::MIN,
+            event: i64::MIN,
+        }
+    }
     /// Apply the changes of these documents and the rows that follow. It
     /// returns the IDs of the nodes that can be different now. Without an
     /// answer, something belongs between the rows before, and the caller has
@@ -339,7 +421,7 @@ impl Live {
                 self.children.insert(id.into(), Known::new(child));
             }
         }
-        self.advance(events, rows);
+        self.advance(events, rows.iter().map(|row| (row.at, row)));
         for id in rows.iter().filter_map(Row::file) {
             if let Some(known) = self.children.get_mut(id) {
                 known.child.linked = known.edges != 0;
@@ -347,28 +429,54 @@ impl Live {
         }
         Some(std::mem::take(&mut self.touched))
     }
-    fn advance(&mut self, mut events: Vec<(i64, String, Event)>, rows: &[Row]) {
+    /// Apply rows that come without the ones between them.
+    fn replay<'a>(
+        &mut self,
+        steps: impl IntoIterator<Item = &'a Step>,
+        children: impl IntoIterator<Item = (String, Child)>,
+    ) {
+        let mut events = vec![];
+        for (id, child) in children {
+            let new = child.events(0, false);
+            events.extend(new.map(|(at, event)| (at, id.clone(), event)));
+            self.children.insert(id.into(), Known::new(child));
+        }
+        self.advance(events, steps.into_iter().map(|step| (step.seen, &step.row)));
+        for known in self.children.values_mut() {
+            known.child.linked = known.edges != 0;
+        }
+    }
+    /// Each row comes with the time up to which the events go before it.
+    fn advance<'a>(
+        &mut self,
+        mut events: Vec<(i64, String, Event)>,
+        rows: impl Iterator<Item = (i64, &'a Row)>,
+    ) {
         events.sort_by_key(|(at, ..)| *at);
         self.event = events
             .last()
             .map_or(self.event, |(at, ..)| self.event.max(*at));
         let mut events = events.into_iter().peekable();
-        let ends = rows.iter().map(|row| (row.at, Some(row)));
+        let ends = rows.map(|(until, row)| (until, Some(row)));
         for (until, row) in ends.chain([(i64::MAX, None)]) {
             while let Some((_, id, event)) = events.next_if(|(at, ..)| *at <= until) {
-                match event {
-                    Event::Name(name) => self.rename(&id, name),
-                    Event::Deleted => {
-                        if let Some(known) = self.children.get_mut(id.as_str()) {
-                            known.name.clear();
-                        }
-                        self.remove(&id);
-                    }
-                }
+                self.happen(&id, event);
             }
             if let Some(row) = row {
                 self.row = self.row.max(row.at);
                 self.apply(row);
+            }
+        }
+    }
+
+    fn happen(&mut self, id: &str, event: Event) {
+        match event {
+            Event::Name(name) => self.rename(id, name),
+            Event::Deleted => {
+                if let Some(known) = self.children.get_mut(id) {
+                    known.name.clear();
+                }
+                self.remove(id);
             }
         }
     }
@@ -434,24 +542,11 @@ impl Live {
 
     fn remove(&mut self, id: &str) -> Option<Entry> {
         let (id, entry) = self.nodes.remove_entry(id)?;
-        self.taken
-            .remove(&(entry.parent.clone(), entry.name.clone()));
+        self.names.free(&entry.parent, &entry.name);
         self.inside.remove(&(entry.parent.clone(), id.clone()));
         self.touched.insert(id);
         if entry.edges != 0 {
             self.count(entry.parent.as_ref(), false);
-        }
-        if !self.numbers.is_empty() {
-            let name = &*entry.name;
-            let numbered = name.strip_suffix(')').and_then(|s| s.rsplit_once(" ("));
-            let numbered = numbered.and_then(|(base, n)| Some((base, n.parse().ok()?)));
-            for (base, number) in numbered.into_iter().chain([(name, 1)]) {
-                if let Some(numbers) = self.numbers.get_mut(&(entry.parent.clone(), base.into()))
-                    && number < numbers.next
-                {
-                    numbers.freed.insert(number);
-                }
-            }
         }
         Some(entry)
     }
@@ -460,30 +555,13 @@ impl Live {
     fn put(&mut self, at: i64, id: &str, kind: Kind, requested: &str, parent: Option<Arc<str>>) {
         let previous = self.remove(id);
         let requested: Arc<str> = requested.into();
-        let mut slot = (parent, requested.clone());
-        let label = slot.clone();
-        if self.taken.contains(&slot) || self.numbers.contains_key(&label) {
-            let numbers = self.numbers.entry(label).or_insert_with(|| Numbers {
-                next: 2,
-                freed: BTreeSet::new(),
-            });
-            loop {
-                // Another node can have asked for a name that ends in a number.
-                let number = numbers.freed.pop_first().unwrap_or_else(|| {
-                    numbers.next += 1;
-                    numbers.next - 1
-                });
-                slot.1 = match number {
-                    1 => requested.clone(),
-                    n => format!("{requested} ({n})").into(),
-                };
-                if !self.taken.contains(&slot) {
-                    break;
-                }
-            }
+        let name = self.names.take(&parent, &requested);
+        if let Some(asked) = &mut self.asked {
+            asked.insert((
+                parent.as_deref().map(str::to_owned),
+                base(&requested).into(),
+            ));
         }
-        let (parent, name) = slot.clone();
-        self.taken.insert(slot);
         let id: Arc<str> = id.into();
         self.inside.insert((parent.clone(), id.clone()));
         self.touched.insert(id.clone());
@@ -730,6 +808,100 @@ mod tests {
         fn listing(&self) -> Listing {
             self.tree
                 .listing("drive", &[crate::CHILD], self.children.clone())
+        }
+    }
+
+    /// The result of the parts, as a store that keeps them apart reads it.
+    fn in_parts(drive: &Drive, hidden: &str) -> BTreeMap<String, Node> {
+        let edges = &[crate::CHILD];
+        let mut parts = BTreeMap::<String, Vec<Step>>::new();
+        let mut seen = i64::MIN;
+        for (position, row) in drive.tree.0.iter().enumerate() {
+            seen = seen.max(row.at);
+            match row.about() {
+                About::Node(id) => parts.entry(id.into()).or_default().push(Step {
+                    position: position as u32,
+                    seen,
+                    row: row.clone(),
+                }),
+                About::Several => panic!("not in parts"),
+                About::Nothing => {}
+            }
+        }
+        let child = |id: &str| drive.children.get(id).cloned();
+        let names: BTreeMap<_, _> = parts
+            .iter()
+            .map(|(id, steps)| (id, placed("drive", edges, id, steps, child(id)).names))
+            .collect();
+        let mut nodes = BTreeMap::new();
+        for id in parts.keys().filter(|id| *id != hidden) {
+            let group: Vec<_> = names
+                .iter()
+                .filter(|(_, other)| !other.is_disjoint(&names[id]))
+                .map(|(id, _)| *id)
+                .collect();
+            let shown = group.iter().filter(|id| **id != hidden);
+            let children = shown.filter_map(|id| Some(((*id).clone(), child(id)?)));
+            let steps = group.iter().flat_map(|id| &parts[*id]);
+            let live = numbered("drive", edges, steps, children.collect());
+            nodes.extend(live.node(id).map(|node| (id.clone(), node)));
+        }
+        nodes
+    }
+
+    #[test]
+    fn the_parts_give_the_same_nodes_as_all_rows() {
+        let mut random = 7_u64;
+        let mut next = move |end: u64| {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (random >> 33) % end
+        };
+        for _ in 0..300 {
+            let mut drive = Drive::default();
+            let names = ["a", "a (2)", "a (2) (3)", "b"];
+            for n in 0..40 {
+                let name = names[next(4) as usize];
+                let folder = match next(3) {
+                    0 => Value::Null,
+                    n => json!(format!("folder{n}")),
+                };
+                let id = format!("folder{}", next(4));
+                let file = format!("file{}", next(6));
+                let known = drive
+                    .children
+                    .get(&file)
+                    .is_some_and(|c| c.deleted.is_none());
+                let step = match next(8) {
+                    0 | 1 => json!({"type":"ADD_FOLDER",
+                        "input":{"folderId":id,"name":name,"parentFolderId":folder}}),
+                    2 => json!({"type":"UPDATE_FOLDER","input":{"folderId":id,"name":name}}),
+                    3 => json!({"type":"REMOVE_FOLDER","input":{"folderId":id}}),
+                    4 if known => json!({"rename":file,"name":name}),
+                    5 if known => json!({"move":file,"parent":folder}),
+                    6 if known && next(2) == 0 => json!({"remove":file}),
+                    7 if known => json!({"unlink":file}),
+                    _ => json!({"file":format!("file{}", 10 + n),"name":name,"parent":folder}),
+                };
+                drive.step(&step);
+                // Some rows arrive with an earlier time.
+                drive.now -= next(3) as i64;
+            }
+            for hidden in ["", "file12", "file20"] {
+                let mut shown = Drive {
+                    tree: drive.tree.clone(),
+                    children: drive.children.clone(),
+                    now: 0,
+                };
+                shown.children.remove(hidden);
+                let expected = shown.listing();
+                let expected = expected
+                    .nodes
+                    .into_iter()
+                    .map(|node| (node.id.clone(), node));
+                assert_eq!(in_parts(&drive, hidden), expected.collect());
+            }
         }
     }
 

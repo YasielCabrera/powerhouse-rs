@@ -159,7 +159,17 @@ async fn both_databases_compact_a_store_of_an_earlier_version() -> anyhow::Resul
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
 async fn two_processes_convert_the_links_of_an_earlier_version() -> anyhow::Result<()> {
-    let fixture = include_str!("../../ph-reactor/tests/fixtures/inline-links.json");
+    let cluster = Cluster::start();
+    let url = cluster.url();
+    for fixture in [
+        include_str!("../../ph-reactor/tests/fixtures/inline-links.json"),
+        include_str!("../../ph-reactor/tests/fixtures/records-3.json"),
+    ] {
+        convert_twice_at_once(&url, fixture).await?;
+    }
+    Ok(())
+}
+async fn convert_twice_at_once(url: &str, fixture: &str) -> anyhow::Result<()> {
     let mut fixture: serde_json::Value = serde_json::from_str(fixture)?;
     let earlier: ph_store::Snapshot = serde_json::from_value(fixture["store"].take())?;
     let open = |store: Arc<dyn Store>| {
@@ -182,18 +192,14 @@ async fn two_processes_convert_the_links_of_an_earlier_version() -> anyhow::Resu
     let alone = Arc::new(ph_store::MemoryStore::resume(earlier.clone())?);
     open(alone.clone())?.verify_profile().await?;
     let expected = values(alone.export().await?);
-    assert!(
-        expected
-            .keys()
-            .any(|(namespace, _)| namespace == "reactor.link")
-    );
-
-    let cluster = Cluster::start();
-    let url = cluster.url();
+    for expects in ["reactor.link", "reactor.drive-order"] {
+        let found = expected.keys().any(|(namespace, _)| namespace == expects);
+        assert!(found, "{expects}");
+    }
     for _ in 0..5 {
-        let first = Arc::new(PgStore::connect(&url).await?);
+        let first = Arc::new(PgStore::connect(url).await?);
         first.restore(earlier.clone()).await?;
-        let second = Arc::new(PgStore::connect(&url).await?);
+        let second = Arc::new(PgStore::connect(url).await?);
         let (a, b) = (open(first.clone())?, open(second)?);
         let (a, b) = tokio::join!(a.verify_profile(), b.verify_profile());
         a?;

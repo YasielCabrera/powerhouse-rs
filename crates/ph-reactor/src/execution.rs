@@ -863,6 +863,7 @@ impl Reactor {
             if let Some(previous) = &previous {
                 self.move_accounts(previous, batch).await?;
             }
+            Self::index_access(previous.as_ref(), &head, batch);
             batch.put(HEAD, key.storage_key(), json!(head));
             if document_type == GROUP_DOCUMENT_TYPE && key.branch == "main" {
                 let changes = &projection.membership;

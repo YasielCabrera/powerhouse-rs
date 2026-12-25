@@ -1,12 +1,13 @@
 use crate::execution::Head;
+use crate::index::{ACCESS, Access};
 use crate::links::{Linked, Published};
 use crate::{
     ConsistencyToken, Document, DocumentKey, Edge, Followed, Job, LinkPosition, MAX_TRIES, Reactor,
-    Row, Subject, Targets, VIEW, event_row, over_limit,
+    Row, Subject, Targets, VIEW, Window, event_row, over_limit,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::grouped_targets;
-use ph_policy::{Groups, ReadGate, referenced_group_ids};
+use ph_policy::{Groups, ReadGate, reads_on_state, referenced_group_ids};
 use ph_wire::Fault;
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, parse_millis};
 use serde::{Deserialize, Serialize};
@@ -306,6 +307,48 @@ impl View {
         Ok(scopes)
     }
 
+    /// The documents among these that this subject may see, without their
+    /// content. It asks the same as `access`, with a small record of each.
+    pub(crate) async fn may_read(&self, keys: &[DocumentKey]) -> Result<Vec<DocumentKey>> {
+        let keys = keys.iter().filter(|key| self.permitted(&key.document_id));
+        let keys: BTreeMap<_, _> = keys.map(|key| (key.storage_key(), key)).collect();
+        let names: Vec<_> = keys.keys().map(String::as_str).collect();
+        self.reactor.verify_profile().await?;
+        let mut found = self.reactor.found::<Access>(ACCESS, &names).await?;
+        let replay = &self.reactor.config().replay;
+        let mut decided = BTreeMap::new();
+        let mut result = vec![];
+        for (name, key) in keys {
+            let Some((_, access)) = found.remove(&name).filter(|(_, access)| access.ready) else {
+                continue;
+            };
+            let visible = if self.unrestricted || !replay.auth_enforcement {
+                true
+            } else if replay.auth_conditions && reads_on_state(&access.auth) {
+                !self.access(key).await?.is_empty()
+            } else {
+                let state = access.state();
+                let rules = state.to_string();
+                let visible = match decided.get(&rules) {
+                    Some(visible) => *visible,
+                    None => {
+                        let groups = self.reactor.groups(&state).await?;
+                        let visible = self.gate(&groups).visible(&state);
+                        decided.insert(rules, visible);
+                        visible
+                    }
+                };
+                // The members of a group can also read it through a document.
+                let group = access.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
+                visible || (group && !self.access(key).await?.is_empty())
+            };
+            if visible {
+                result.push(key.clone());
+            }
+        }
+        Ok(result)
+    }
+
     async fn heads(&self, keys: &[DocumentKey]) -> Result<Vec<Head>> {
         let keys = keys
             .iter()
@@ -455,7 +498,7 @@ impl View {
         Err(over_limit())
     }
     /// The visible part of a document, and which links its caller may add.
-    async fn read(
+    pub(crate) async fn read(
         &self,
         key: &DocumentKey,
         scopes: Option<&[String]>,
@@ -678,59 +721,27 @@ impl View {
         incoming: bool,
         kind: Option<&str>,
     ) -> Result<Vec<Edge>> {
-        if incoming {
-            return match self.get_bare(key).await? {
-                Some(doc) => self.sources(&doc.key(), kind).await,
-                None => Ok(vec![]),
-            };
-        }
-        let mut result = vec![];
-        let Some(doc) = self.get(key).await? else {
-            return Ok(vec![]);
+        let all = Window {
+            offset: 0,
+            limit: usize::MAX,
+            visible: &|_| true,
         };
-        for edge in doc.relationships {
-            if kind.is_none_or(|kind| kind == edge.relationship_type)
-                && self
-                    .get_bare(&DocumentKey::new(&edge.target_id, &key.branch))
-                    .await?
-                    .is_some()
-            {
-                result.push(edge);
-            }
-        }
-        Ok(result)
+        let (edges, _) = self.edge_page(key, incoming, kind, false, &all).await?;
+        Ok(edges)
     }
     /// The visible relationships to a document, also after its own deletion.
+    /// The oldest one comes first, as in TypeScript.
     pub async fn sources(&self, key: &DocumentKey, kind: Option<&str>) -> Result<Vec<Edge>> {
-        let mut result = vec![];
-        let mut sources = BTreeMap::<DocumentKey, Vec<Edge>>::new();
-        for link in self.reactor.incoming(key).await? {
-            if let Some(edge) = link.edge
-                && kind.is_none_or(|kind| kind == edge.relationship_type)
-            {
-                sources.entry(link.source).or_default().push(edge);
-            }
-        }
-        let keys = sources.keys().cloned().collect::<Vec<_>>();
-        let mut found = vec![];
-        for chunk in keys.chunks(64) {
-            for head in self.heads(chunk).await? {
-                let key = head.document.key();
-                // Edges survive a source's soft delete. Its document stays
-                // hidden in related(), and access still gates the edge.
-                if head.document.ready() && self.access_head(&key, &head).await?.contains(DOCUMENT)
-                {
-                    let edges = sources.remove(&key).unwrap_or_default();
-                    found.push((head.document.header.created_at_utc_iso, key, edges));
-                }
-            }
-        }
-        found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-        for (_, _, mut edges) in found {
-            edges.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-            result.extend(edges);
-        }
-        Ok(result)
+        let mut edges = self.incoming_edges(key).await?;
+        edges.retain(|edge| kind.is_none_or(|kind| kind == edge.relationship_type));
+        let sources: BTreeSet<_> = edges.iter().map(|edge| &edge.source_id).collect();
+        let sources = sources
+            .into_iter()
+            .map(|id| DocumentKey::new(id, &key.branch));
+        let readable = self.may_read(&sources.collect::<Vec<_>>()).await?;
+        let readable: BTreeSet<_> = readable.into_iter().map(|key| key.document_id).collect();
+        edges.retain(|edge| readable.contains(&edge.source_id));
+        Ok(edges)
     }
 
     pub async fn related(

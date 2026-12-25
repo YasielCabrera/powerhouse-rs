@@ -337,7 +337,7 @@ async fn the_first_start_decides_again_about_upgraded_documents() -> Result<()> 
         let first = open(old.clone(), &[KIND, OTHER])?.verify_profile().await;
         // The first commit already keeps the earlier version out.
         let version = old.get("reactor.settings", "records").await?.value;
-        assert_eq!(version, Some(json!(if stops == 0 { 2 } else { 3 })));
+        assert_eq!(version, Some(json!(if stops == 0 { 2 } else { 4 })));
         let store = Arc::new(MemoryStore::resume(old.export().await?)?);
         let r = open(store.clone(), &[KIND, OTHER])?;
         let check = r.check().await?;

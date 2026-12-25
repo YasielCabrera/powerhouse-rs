@@ -5,6 +5,7 @@ use crate::{
     check::{SavedRows, rebuilt_through},
     conflict,
     execution::Head,
+    index::Index,
     links::{ChangedEdges, Published, difference},
     over_limit,
     protocol::SETTINGS,
@@ -106,6 +107,7 @@ impl Reactor {
             keys.insert(job.key());
         }
         let mut changes = vec![];
+        let mut index = Index::new(self);
         for key in keys {
             let slot = key.storage_key();
             let (head_rev, head) = self.head(&key).await?;
@@ -123,8 +125,13 @@ impl Reactor {
                 .guard(VIEW, &slot, view_rev)
                 .put(VIEW, &slot, Published::value(&document, links)?);
             self.forget_replaced(&slot, before, links, &mut batch);
+            let old = previous.as_ref().map(|view| &view.document);
+            index
+                .publish(old, &document, links, None, &mut batch)
+                .await?;
             changes.push((previous.map(|view| view.document), document, edges));
         }
+        index.finish(&mut batch).await?;
         job.status = JobStatus::ReadReady;
         batch
             .guard(JOB, id, rev)
@@ -260,6 +267,7 @@ impl Reactor {
                 }
                 None => difference(&[], &p.document.relationships),
             };
+            let links = p.links.clone();
             self.repair_links(old.links, &mut head, p.links, &mut batch)
                 .await?;
             batch
@@ -269,6 +277,13 @@ impl Reactor {
                 .put(HEAD, &slot, json!(head))
                 .put(VIEW, &slot, Published::value(&head.document, head.links)?)
                 .put(SETTINGS, REBUILDS, json!(through));
+            Self::index_access(None, &head, &mut batch);
+            let old = previous.as_ref().map(|(document, _)| document);
+            let mut index = Index::new(self);
+            index
+                .publish(old, &head.document, head.links, Some(&links), &mut batch)
+                .await?;
+            index.finish(&mut batch).await?;
             let regrouped = head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
                 && key.branch == "main"
                 && self

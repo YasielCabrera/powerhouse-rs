@@ -1,0 +1,271 @@
+//! One page of a search or of the relationships of a document. The entries of
+//! the indexes say which documents belong to the page, and only these are read.
+use crate::{
+    Document, DocumentKey, Edge, Filter, View,
+    index::{CARD, Card, RECENT, placed, recent_prefix},
+    links::Linked,
+};
+use anyhow::{Context, Result};
+use ph_history::EdgeChange;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A part of a list, and what else the caller hides from its reader. A hidden
+/// document leaves no gap in a page.
+pub struct Window<'a> {
+    pub offset: usize,
+    pub limit: usize,
+    pub visible: &'a (dyn Fn(&str) -> bool + Send + Sync),
+}
+impl Window<'_> {
+    /// The items that a walk needs to know whether more follow the page.
+    fn end(&self) -> usize {
+        self.offset.saturating_add(self.limit).saturating_add(1)
+    }
+    fn cut<T>(&self, mut items: Vec<T>) -> (Vec<T>, bool) {
+        let more = items.len() >= self.end();
+        items.truncate(self.offset.saturating_add(self.limit));
+        items.drain(..self.offset.min(items.len()));
+        (items, more)
+    }
+    /// How many entries to read next.
+    fn next(&self, found: usize) -> usize {
+        self.end().saturating_sub(found).clamp(16, 1024)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Wanted<'a> {
+    Edges {
+        incoming: bool,
+        kind: Option<&'a str>,
+        live: bool,
+    },
+    /// The targets, each one once, of this type.
+    Children(Option<&'a str>),
+}
+
+/// The relationships of a document that a page can have.
+enum Walk {
+    /// The next position in its links.
+    Links {
+        name: String,
+        at: Linked,
+        next: usize,
+    },
+    All(Vec<Edge>),
+}
+
+impl View {
+    /// The documents of a type, the last changed one first, or the documents
+    /// below a parent, in the order of their relationships. They come without
+    /// their own relationships. The result also says whether more follow.
+    pub async fn find_page(
+        &self,
+        filter: &Filter,
+        window: &Window<'_>,
+    ) -> Result<(Vec<Document>, bool)> {
+        let branch = filter.branch.as_deref().unwrap_or("main");
+        let kind = filter.document_type.as_deref();
+        let (ids, more) = if let Some(parent) = &filter.parent_id {
+            let key = DocumentKey::new(parent, branch);
+            let edges = self.walk(&key, Wanted::Children(kind), window).await?;
+            let (edges, more) = window.cut(edges);
+            let ids = edges.into_iter().map(|edge| edge.target_id);
+            (ids.collect(), more)
+        } else {
+            let kind = kind.context("a page needs a type or a parent")?;
+            window.cut(self.latest(branch, kind, window).await?)
+        };
+        let documents = self.documents(&ids, branch, filter.scopes.as_deref());
+        Ok((documents.await?, more))
+    }
+
+    /// The relationships of a document whose other documents the reader may
+    /// see. An incoming one stays after the deletion of its source, unless
+    /// `live` asks only for sources that a reader can open.
+    pub async fn edge_page(
+        &self,
+        key: &DocumentKey,
+        incoming: bool,
+        kind: Option<&str>,
+        live: bool,
+        window: &Window<'_>,
+    ) -> Result<(Vec<Edge>, bool)> {
+        let wanted = Wanted::Edges {
+            incoming,
+            kind,
+            live,
+        };
+        let edges = self.walk(key, wanted, window).await?;
+        Ok(window.cut(edges))
+    }
+
+    /// The documents with these IDs in this order, without their
+    /// relationships. One that is gone meanwhile is left out.
+    pub async fn documents(
+        &self,
+        ids: &[String],
+        branch: &str,
+        scopes: Option<&[String]>,
+    ) -> Result<Vec<Document>> {
+        let mut found = vec![];
+        for id in ids {
+            let key = DocumentKey::new(id, branch);
+            let document = self.read(&key, scopes, false).await?;
+            found.extend(document.map(|(document, _)| document));
+        }
+        Ok(found)
+    }
+
+    async fn latest(
+        &self,
+        branch: &str,
+        document_type: &str,
+        window: &Window<'_>,
+    ) -> Result<Vec<String>> {
+        self.reactor.verify_profile().await?;
+        let prefix = recent_prefix(branch, document_type);
+        let (mut found, mut after) = (vec![], None);
+        while found.len() < window.end() {
+            let count = window.next(found.len());
+            let store = self.reactor.store();
+            let rows = store.scan(RECENT, &prefix, after.as_deref(), count as u32);
+            let rows = rows.await?;
+            let done = rows.len() < count;
+            after = rows.last().map(|row| row.key.clone());
+            let ids = rows.iter().map(|row| placed(&row.key[prefix.len()..]));
+            let ids = ids.map(|place| Ok(place.context("invalid order of a type")?.1));
+            let ids = ids.collect::<Result<Vec<_>>>()?;
+            let ids = ids.into_iter().filter(|id| (window.visible)(id));
+            let keys: Vec<_> = ids.map(|id| DocumentKey::new(id, branch)).collect();
+            let readable: BTreeSet<_> = self.may_read(&keys).await?.into_iter().collect();
+            let keys = keys.into_iter().filter(|key| readable.contains(key));
+            found.extend(keys.map(|key| key.document_id));
+            if done {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    /// The visible relationships up to the end of the window.
+    async fn walk(
+        &self,
+        key: &DocumentKey,
+        wanted: Wanted<'_>,
+        window: &Window<'_>,
+    ) -> Result<Vec<Edge>> {
+        let (incoming, kind, live, document_type) = match wanted {
+            Wanted::Edges {
+                incoming,
+                kind,
+                live,
+            } => (incoming, kind, live, None),
+            Wanted::Children(document_type) => (false, None, true, document_type),
+        };
+        let once = matches!(wanted, Wanted::Children(_));
+        let key = self.reactor.resolve(key).await?;
+        let Some((document, links)) = self.read(&key, None, false).await? else {
+            return Ok(vec![]);
+        };
+        let mut walk = if incoming {
+            // Their number is the number of the parents.
+            Walk::All(self.incoming_edges(&key).await?)
+        } else {
+            let (_, head) = self.reactor.head(&key).await?;
+            if head.is_some_and(|head| head.links == links) {
+                let name = key.storage_key();
+                Walk::Links {
+                    name,
+                    at: links,
+                    next: 0,
+                }
+            } else {
+                // The index of the relationships is newer than the view.
+                drop(document);
+                let document = self.get(&key).await?;
+                Walk::All(document.map(|d| d.relationships).unwrap_or_default())
+            }
+        };
+        let (mut found, mut seen) = (vec![], BTreeSet::new());
+        while found.len() < window.end() {
+            let (edges, done) = match &mut walk {
+                Walk::All(edges) => (std::mem::take(edges), true),
+                Walk::Links { name, at, next } => {
+                    let count = at.count as usize;
+                    let end = count.min(*next + window.next(found.len()));
+                    let through = Linked {
+                        count: end as u32,
+                        ..*at
+                    };
+                    let slots = self.reactor.slots_from(name, through, *next).await?;
+                    let Some(slots) = slots else {
+                        // A replay replaced them, so read the document again.
+                        let document = self.get(&key).await?;
+                        walk = Walk::All(document.map(|d| d.relationships).unwrap_or_default());
+                        found.clear();
+                        seen.clear();
+                        continue;
+                    };
+                    *next = end;
+                    let added = slots.into_iter().filter_map(|slot| match slot.link.edge {
+                        Some(EdgeChange::Added(edge)) => Some(edge),
+                        _ => None,
+                    });
+                    let current = self.reactor.current_edges(&key, added.collect()).await?;
+                    (current, end == count)
+                }
+            };
+            let edges = edges.into_iter();
+            let edges = edges.filter(|e| kind.is_none_or(|kind| kind == e.relationship_type));
+            let other = |edge: &Edge| match incoming {
+                true => edge.source_id.clone(),
+                false => edge.target_id.clone(),
+            };
+            let edges: Vec<_> = edges
+                .filter(|edge| (window.visible)(&other(edge)))
+                .collect();
+            let others: BTreeSet<_> = edges.iter().map(other).collect();
+            let keys = others
+                .into_iter()
+                .map(|id| DocumentKey::new(id, &key.branch));
+            let keys = self.may_read(&keys.collect::<Vec<_>>()).await?;
+            let names: BTreeMap<_, _> = keys.iter().map(|key| (key.storage_key(), key)).collect();
+            let mut shown = BTreeSet::new();
+            if live || !incoming {
+                let names_ref: Vec<_> = names.keys().map(String::as_str).collect();
+                let cards = self.reactor.found::<Card>(CARD, &names_ref).await?;
+                for (name, (_, card)) in cards {
+                    let child = card.child.filter(|child| child.deleted.is_none());
+                    let wanted = |child: &ph_drive::Child| {
+                        document_type.is_none_or(|kind| kind == child.document_type)
+                    };
+                    if child.as_ref().is_some_and(wanted) {
+                        shown.insert(names[&name].document_id.clone());
+                    }
+                }
+            } else {
+                shown.extend(names.values().map(|key| key.document_id.clone()));
+            }
+            for edge in edges {
+                let id = other(&edge);
+                let kind = (!once).then(|| edge.relationship_type.clone());
+                if shown.contains(&id) && seen.insert((id, kind)) {
+                    found.push(edge);
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Every relationship to a document, the oldest first.
+    pub(crate) async fn incoming_edges(&self, key: &DocumentKey) -> Result<Vec<Edge>> {
+        let links = self.reactor.incoming(key).await?;
+        let mut edges: Vec<_> = links.into_iter().filter_map(|link| link.edge).collect();
+        edges.sort_by(|a, b| (&a.created_at, &a.source_id).cmp(&(&b.created_at, &b.source_id)));
+        Ok(edges)
+    }
+}

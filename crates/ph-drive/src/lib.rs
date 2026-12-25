@@ -6,9 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod names;
 mod tree;
+pub use names::base;
 pub use ph_system_models::{DRIVE, document_drive};
-pub use tree::{Child, Live, NODE_ACTIONS, Row, Tree};
+pub use tree::{About, Child, Live, NODE_ACTIONS, Placed, Row, Step, Tree, numbered, placed};
 pub const CHILD: &str = "drive/child";
 pub const FOLDER_ACTIONS: [&str; 3] = ["ADD_FOLDER", "UPDATE_FOLDER", "REMOVE_FOLDER"];
 
