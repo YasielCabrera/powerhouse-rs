@@ -6276,6 +6276,7 @@ dependencies = [
  "hex",
  "p256",
  "ph-wire",
+ "ring",
  "serde",
  "serde_json",
 ]

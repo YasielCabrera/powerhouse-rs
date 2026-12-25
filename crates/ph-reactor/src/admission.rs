@@ -163,22 +163,27 @@ impl Stored {
 impl Reactor {
     /// Direct submissions fail as a unit. During a peer load, the channel
     /// drops the refused action and may still process independently valid rows.
-    pub fn verify_submission(
+    fn verify_submission(
         &self,
         key: &DocumentKey,
         action: &Action,
         peer: bool,
     ) -> Result<Option<String>> {
-        let environment = (!peer).then_some(self.identity().did());
         check_created_id(key, action)
-            .and_then(|()| check_signature(key, action, environment))
+            .and_then(|()| match peer {
+                true => self.check_admitted(key, action),
+                false => check_signature(key, action, Some(self.identity().did())),
+            })
             .map_err(|error| self.refuse_signature(key, action, peer, error))
     }
 
     /// Check an operation that a peer sent. An error refuses only this one.
     pub fn verify_received(&self, row: &Row) -> Result<Option<String>> {
         self.check_time(row)?;
-        self.verify_submission(&row.context.key(), &row.operation.action, true)
+        let (key, action) = (row.context.key(), &row.operation.action);
+        check_created_id(&key, action)
+            .and_then(|()| self.check_received(&key, action))
+            .map_err(|error| self.refuse_signature(&key, action, true, error))
     }
 
     fn check_time(&self, row: &Row) -> Result<()> {
@@ -576,7 +581,14 @@ impl Reactor {
             } else {
                 action.keep_time();
             }
-            let delegated = self.verify_submission(key, action, peer)?;
+            // Nobody needs a proof of the signature that was just made here. It
+            // is the only one, so there is no delegation either.
+            let delegated = match unsigned {
+                true => check_created_id(key, action)
+                    .map(|()| None)
+                    .map_err(|error| self.refuse_signature(key, action, peer, error))?,
+                false => self.verify_submission(key, action, peer)?,
+            };
             if action.kind == "CREATE_DOCUMENT" {
                 ph_wire::check_genesis(key, action)?;
             }

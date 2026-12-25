@@ -10,6 +10,7 @@ mod catalog;
 pub use catalog::ModelUpdate;
 mod batch;
 mod check;
+mod checked;
 pub use check::{Check, Problem};
 mod client;
 mod compaction;
@@ -250,6 +251,7 @@ struct Inner {
     structure: tokio::sync::Mutex<structure::Structure>,
     reads: reads::Reads,
     states: states::States,
+    checked: checked::Checked,
     parents: std::sync::OnceLock<ParentIndex>,
     read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
     held: std::sync::RwLock<readonly::Held>,
@@ -300,6 +302,7 @@ impl Builder {
                 structure: Default::default(),
                 reads: Default::default(),
                 states: states::States::new(self.config.state_cache),
+                checked: checked::Checked::default(),
                 store: self.store,
                 registry: std::sync::RwLock::new(Arc::new(self.registry)),
                 model_gate: Default::default(),

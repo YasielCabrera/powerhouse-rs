@@ -115,7 +115,8 @@ impl SyncManager {
             forget_after: std::time::Duration::from_secs(600),
             health: Arc::default(),
             page_size: 128,
-            max_buffered: 8192,
+            // Every poll writes the queue again. The rest stays in the log.
+            max_buffered: 1024,
             max_push: MAX_PUSH_OPERATIONS,
         }
     }
