@@ -20,6 +20,9 @@ export const rows = [
   { key: "scrolledMemory", name: "Memory after a scroll", show: mb },
   { key: "frame", name: "Frame during a scroll", show: ms },
   { key: "slowFrame", name: "Slowest 5% of these frames", show: ms },
+  { key: "historyStart", name: "Start with a long history", show: ms },
+  { key: "historyPage", name: "First page of this history", show: ms },
+  { key: "historyMemory", name: "Memory with a long history", show: mb },
 ];
 
 const middle = (values) => {
@@ -65,6 +68,7 @@ const measured = {
     memory: 134.2,
     largeMemory: 242,
     scrolledMemory: 440.8,
+    historyMemory: 139,
   },
 };
 
