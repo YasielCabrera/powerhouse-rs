@@ -71,6 +71,8 @@ pub struct Tools {
 
 /// What the tools are for and how to combine them.
 pub const INSTRUCTIONS: &str = include_str!("instructions.md");
+/// The most rows of one list, as in TypeScript.
+const MAX_LISTED: usize = 500;
 const INSTRUCTIONS_URI: &str = "reactor://instructions";
 /// The tools that change documents, and whether they delete.
 const WRITES: [(&str, bool); 8] = [
@@ -255,15 +257,18 @@ fn validate(tool: &Tool, args: &Value) -> Result<()> {
 /// Like TypeScript, tell only an administrator that a document is missing.
 /// Everybody else cannot tell it from one that they may not read.
 pub(crate) async fn read(ctx: &ph_api::RequestContext, key: &DocumentKey) -> Result<Document> {
+    let document = ctx.require(key).await;
+    document.map_err(|error| refused(ctx, key, error))
+}
+fn refused(ctx: &ph_api::RequestContext, key: &DocumentKey, error: anyhow::Error) -> anyhow::Error {
     let hidden = [Fault::DOCUMENT_NOT_FOUND, Fault::DOCUMENT_PURGED];
-    let refused = |error| match ctx.is_admin() {
+    match ctx.is_admin() {
         Ok(false) if hidden.iter().any(|fault| fault.caused(&error)) => {
             let message = format!("Forbidden: you may not read {}", key.document_id);
             ToolError::forbidden(message).into()
         }
         _ => error,
-    };
-    ctx.require(key).await.map_err(refused)
+    }
 }
 pub(crate) fn not_a_drive(doc: &Document) -> ToolError {
     let header = &doc.header;
@@ -361,14 +366,17 @@ impl Tools {
                 let parent = if drives {
                     None
                 } else {
-                    Some(read(&ctx, &target(&args)?).await?.header.id)
+                    let parent = target(&args)?;
+                    let found = ctx.require_bare(&parent).await;
+                    let found = found.map_err(|error| refused(&ctx, &parent, error))?;
+                    Some(found.header.id)
                 };
                 let types = if drives {
                     vec![Some(DRIVE), Some(document_drive::ID)]
                 } else {
                     vec![None]
                 };
-                let mut docs = vec![];
+                let (mut docs, mut cut) = (vec![], false);
                 for document_type in types {
                     let filter = Filter {
                         document_type: document_type.map(str::to_owned),
@@ -376,14 +384,19 @@ impl Tools {
                         parent_id: parent.clone(),
                         ..Default::default()
                     };
-                    docs.extend(ctx.find(&filter).await?);
+                    let page = ctx.find_page(&filter, 0..MAX_LISTED - docs.len());
+                    let (found, more) = page.await?;
+                    docs.extend(found);
+                    cut |= more;
                 }
                 let items = docs.iter().map(views::summary).collect::<Vec<_>>();
-                if drives {
-                    json!({"drives":items})
-                } else {
-                    json!({"documents":items})
+                let what = if drives { "drives" } else { "documents" };
+                let mut list = json!({what:items});
+                if cut {
+                    let note = format!("Only the first {MAX_LISTED} {what} are listed.");
+                    list["note"] = json!(note);
                 }
+                list
             }
             "getDocument" | "getDrive" => {
                 let doc = read(&ctx, &target(&args)?).await?;

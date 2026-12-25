@@ -1,0 +1,52 @@
+//! A list for an agent has a fixed largest size, and says when it is cut.
+use anyhow::Result;
+use ph_api::{Host, Identity};
+use ph_mcp::{Options, Tools};
+use ph_sdk::{Client, Reactor, system_models};
+use ph_store::MemoryStore;
+use serde_json::json;
+use std::sync::Arc;
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+use watched::Watched;
+
+#[tokio::test]
+async fn a_long_list_stops_at_500_rows_and_says_so() -> Result<()> {
+    let mut registry = ph_examples::registry()?;
+    system_models::register(&mut registry)?;
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let reactor = Reactor::builder(registry).store(store.clone()).build()?;
+    let client = Client::new(reactor.clone());
+    let identity = Identity::default();
+    let tools = Tools::local(Host::open(reactor), identity.clone(), Options::default());
+    let team = client.create_named(system_models::DRIVE, "Team").await?;
+    let folder = client.drive(&team.key());
+    for n in 1..500 {
+        let name = format!("Drive {n}");
+        let drive = client.create_named(system_models::DRIVE, &name).await?;
+        folder.put(&drive, None).await?;
+    }
+    let all = tools.call(identity.clone(), "getDrives", json!({})).await?;
+    assert_eq!(all["drives"].as_array().map(Vec::len), Some(500));
+    assert!(all["note"].is_null(), "{}", all["note"]);
+
+    let last = client.create_named(system_models::DRIVE, "Last").await?;
+    folder.put(&last, None).await?;
+    store.take_documents();
+    let cut = tools.call(identity.clone(), "getDrives", json!({})).await?;
+    assert_eq!(cut["drives"].as_array().map(Vec::len), Some(500));
+    assert_eq!(cut["note"], "Only the first 500 drives are listed.");
+    assert!(store.take_documents().len() <= 500);
+
+    let args = json!({"documentId":team.header.id});
+    let below = tools.call(identity.clone(), "getDocuments", args.clone());
+    let below = below.await?;
+    assert_eq!(below["documents"].as_array().map(Vec::len), Some(500));
+    assert!(below["note"].is_null(), "{}", below["note"]);
+    let more = client.create_named(ph_examples::SPRINT, "Plan").await?;
+    folder.put(&more, None).await?;
+    let below = tools.call(identity, "getDocuments", args).await?;
+    assert_eq!(below["documents"].as_array().map(Vec::len), Some(500));
+    assert_eq!(below["note"], "Only the first 500 documents are listed.");
+    Ok(())
+}
