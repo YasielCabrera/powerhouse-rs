@@ -1,5 +1,6 @@
 //! Measure the work that must not grow with the size of a server: children of
-//! a drive, pages of a drive, documents, history, drives of a processor, polls, accounts and analytics rows.
+//! a drive, pages of a drive, documents, history, drives and live operations of
+//! a processor, polls, accounts and analytics rows.
 //! Each case runs on SQLite, over the same calls that a client uses.
 //!
 //!     cargo run --release -p ph-switchboard --example scale -- children 5000
@@ -11,11 +12,10 @@ use ph_api::{
     Api, ApiBuilder, DriveGraph, Host, Identity, ModelGraph, Request, Value, async_trait, json,
 };
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_processors::{Commit, Delivery, DriveFactory, FactoryHost, Processor, Runner};
-use ph_sdk::{
-    Action, Client, Document, DocumentKey, Filter, OperationFilter, Reactor, Subject, reactor::Row,
-    system_models,
+use ph_processors::{
+    CancellationToken, Commit, Delivery, DriveFactory, FactoryHost, Processor, Runner,
 };
+use ph_sdk::{Action, Client, Document, DocumentKey, Reactor, Subject, system_models};
 use ph_store::Store;
 use ph_store_sqlite::SqliteStore;
 use ph_sync::{Remote, SyncManager};
@@ -335,6 +335,8 @@ async fn operations(count: usize) -> Result<()> {
 struct Every {
     reactor: Reactor,
     driver: DriveFactory,
+    /// Read the state of each operation, as a package does.
+    states: bool,
 }
 #[async_trait]
 impl Processor for Every {
@@ -360,25 +362,31 @@ impl FactoryHost for Guest<'_> {
     fn describe(&self) -> Result<Value> {
         Ok(json!({}))
     }
-    async fn find(&self, filter: &Filter) -> Result<Vec<Document>> {
-        self.0.reactor.local().find(filter).await
-    }
-    async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
-        self.0.reactor.local().get(key).await
-    }
-    async fn operations(&self, key: &DocumentKey, filter: &OperationFilter) -> Result<Vec<Row>> {
-        self.0.reactor.local().operations(key, filter).await
-    }
     async fn request(&self, payload: Value, _: Duration) -> Result<Value> {
         Ok(match payload["method"].as_str() {
             Some("openDrive") => json!({"records":[{"slot":"0","index":0,"clearable":true}]}),
+            // A package asks for the state of each operation that is not replayed.
+            Some("deliver") if self.0.states => {
+                let view = self.0.reactor.local().unrestricted();
+                for row in payload["rows"].as_array().context("missing rows")? {
+                    let context = &row["context"];
+                    let key = DocumentKey::main(context["documentId"].as_str().unwrap_or_default());
+                    let at = context["ordinal"].as_u64();
+                    let document = view.processor_state(&key, at).await?;
+                    let state = document.context("missing state")?.state;
+                    std::hint::black_box(state.to_string());
+                }
+                json!({})
+            }
             _ => json!({}),
         })
     }
 }
 
+const DOCUMENTS: usize = 1_000;
+/// Each drive has its own processor, and every one of them gets the edit.
 async fn processors(drives: usize) -> Result<()> {
-    let (source, created) = seed(drives, 50).await?;
+    let (source, created) = seed(drives, DOCUMENTS / drives).await?;
     let dir = tempfile::tempdir()?;
     let reactor = on_disk(&source, dir.path()).await?;
     let client = Client::new(reactor.clone());
@@ -387,6 +395,7 @@ async fn processors(drives: usize) -> Result<()> {
     let every = Every {
         reactor: reactor.clone(),
         driver: DriveFactory::new(&Value::Null)?,
+        states: false,
     };
     let runner = Runner::new(reactor, every)?;
     let start = Instant::now();
@@ -399,17 +408,70 @@ async fn processors(drives: usize) -> Result<()> {
         let start = Instant::now();
         let sent = runner.step().await?;
         ensure!(
-            sent == 1,
-            "{sent} events instead of one: {:?}",
+            sent == drives,
+            "{sent} deliveries instead of {drives}: {:?}",
             runner.records().await?.first()
         );
         times.push(start.elapsed());
     }
     times.sort();
     report(
-        json!({"case":"processors","drives":drives,"documents":drives * 50,
-        "msPerEvent":ms(times[7]),"msBackfill":backfill}),
+        json!({"case":"processors","drives":drives,"documents":DOCUMENTS,
+        "msPerEdit":ms(times[7]),"msPerDelivery":ms(times[7] / drives as u32),"msBackfill":backfill}),
     );
+    Ok(())
+}
+
+const LINKS: usize = 20;
+/// An empty processor runs while one drive gets many documents.
+async fn live(documents: usize) -> Result<()> {
+    for kind in [system_models::DRIVE, system_models::document_drive::ID] {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(SqliteStore::open(dir.path().join("scale.sqlite")).await?);
+        let mut registry = registry()?;
+        registry.register(system_models::document_drive::model()?)?;
+        let reactor = Reactor::builder(registry).store(store.clone()).build()?;
+        let every = Every {
+            reactor: reactor.clone(),
+            driver: DriveFactory::new(&Value::Null)?,
+            states: true,
+        };
+        let runner = Runner::new(reactor.clone(), every)?;
+        let stop = CancellationToken::new();
+        let running = tokio::spawn({
+            let (runner, stop) = (runner.clone(), stop.clone());
+            async move { runner.run(stop).await }
+        });
+        let client = Client::new(reactor);
+        let drive = client.create_named(kind, "Imports").await?;
+        let start = Instant::now();
+        // As an import does. The processor needs the state between the links of
+        // one job, which the writer does not have.
+        for from in (0..documents).step_by(LINKS) {
+            let layout = ph_sdk::DriveLayout::read(&drive)?;
+            let mut links = Vec::new();
+            for n in from..from + LINKS {
+                let name = format!("File {n}");
+                let file = client.create_named(ph_examples::SPRINT, &name).await?;
+                links.extend(layout.attach(&file.header.id, &name, ph_examples::SPRINT, None)?);
+            }
+            let written = client.execute(&drive.key(), links).await?;
+            written.document().await?;
+        }
+        let writes = start.elapsed();
+        let head = store.head().await?;
+        let start = Instant::now();
+        while runner.checkpoint().await?.ordinal < head {
+            ensure!(!running.is_finished(), "the processor stopped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let behind = start.elapsed();
+        ensure!(behind < Duration::from_secs(2), "{behind:?} behind");
+        stop.cancel();
+        running.await??;
+        report(json!({"case":"live","drive":kind,"documents":documents,
+            "msPerDocument":ms(writes / documents as u32),"msBehind":ms(behind)}));
+    }
     Ok(())
 }
 
@@ -537,6 +599,7 @@ async fn run(case: &str, size: usize) -> Result<()> {
         "pages" => pages(size).await,
         "operations" => operations(size).await,
         "processors" => processors(size).await,
+        "live" => live(size).await,
         "poll" => poll(size).await,
         "accounts" => accounts(size).await,
         "analytics" => analytics(size).await,
@@ -560,6 +623,7 @@ async fn main() -> Result<()> {
         ("pages", &[500, 2_000]),
         ("operations", &[1_000, 20_000]),
         ("processors", &[20, 200]),
+        ("live", &[100, 1_000]),
         ("poll", &[100, 1_000]),
         ("accounts", &[0, 2_000]),
         ("analytics", &[100, 100_000]),
