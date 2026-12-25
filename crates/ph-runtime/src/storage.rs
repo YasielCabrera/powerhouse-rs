@@ -4,7 +4,19 @@
 use crate::{Config, StoreInUse};
 use anyhow::{Context, Result, bail, ensure};
 use ph_store::Store;
-use std::{path::Path, sync::Arc};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+};
+
+/// The program has the code of such a future only once.
+type Work<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+fn sqlite_at(path: PathBuf) -> Work<'static, ph_store_sqlite::SqliteStore> {
+    Box::pin(async { Ok(ph_store_sqlite::SqliteStore::open(path).await?) })
+}
 
 const GUIDE: &str =
     "\"Move the documents of a TypeScript server\" in docs/operations.md tells how to move them";
@@ -17,6 +29,16 @@ fn refuse_pglite(folder: &Path) -> Result<()> {
         folder.display()
     );
     Ok(())
+}
+
+/// It is no error if there is nothing to delete.
+fn remove(result: std::io::Result<()>) -> Result<()> {
+    match result {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).context("could not delete the old store")
+        }
+        _ => Ok(()),
+    }
 }
 
 impl Config {
@@ -124,7 +146,88 @@ impl Config {
     /// The database file of this profile. Close it before you move the file:
     /// `Store::close` keeps the connections, and Windows moves no open file.
     pub async fn open_sqlite(&self) -> Result<ph_store_sqlite::SqliteStore> {
-        Ok(ph_store_sqlite::SqliteStore::open(self.sqlite()).await?)
+        sqlite_at(self.sqlite()).await
+    }
+
+    /// Whether `clear_storage` can empty the store, or why not.
+    pub fn clearable(&self) -> Result<()> {
+        ensure!(!self.memory, "this profile exists only in memory");
+        ensure!(
+            self.hypercore.is_none() && self.postgres_env.is_none(),
+            "the documents are in {}, which this app does not delete",
+            self.store_name()
+        );
+        Ok(())
+    }
+    /// Delete all documents of this profile, their history and their files, so
+    /// that the next start has an empty store. The keys, the sign-in, the list
+    /// of the installed packages stay, and the new store also gets these
+    /// records, each with its namespace and its key. No program can have the
+    /// store open.
+    ///
+    /// The new store takes the place of the old one in one step, so an error
+    /// leaves the documents as they were.
+    pub fn clear_storage<'a>(
+        &'a self,
+        records: Vec<(&'a str, &'a str, Value)>,
+    ) -> impl Future<Output = Result<()>> + Send + 'a {
+        let work: Work<'a, ()> = Box::pin(self.replace_storage(records));
+        work
+    }
+    async fn replace_storage(&self, records: Vec<(&str, &str, Value)>) -> Result<()> {
+        use crate::management::{KEY, STATE};
+        self.clearable()?;
+        self.existing_store()?;
+        let old = self.open_sqlite().await?;
+        let store: Arc<dyn Store> = Arc::new(old.clone());
+        let wait = crate::owner::Wait::default();
+        let owner = crate::owner::Owner::acquire(store, self.store_name(), self.lease_ms, wait);
+        let owner = owner.await?;
+        let mut batch = ph_store::Commit::default();
+        let packages = old.get(STATE, KEY).await?.value;
+        let packages = packages.map(|value| (STATE, KEY, value));
+        for (namespace, key, value) in records.into_iter().chain(packages) {
+            batch.guard(namespace, key, 0).put(namespace, key, value);
+        }
+        owner.close().await?;
+        old.close().await;
+
+        let fresh = self.data_dir.join("reactor.cleared.sqlite3");
+        let files = self.data_dir.join("attachments");
+        let aside = self.data_dir.join("attachments.cleared");
+        let parts = |path: &Path| {
+            ["-wal", "-shm"].map(|end| {
+                let mut name = path.as_os_str().to_owned();
+                name.push(end);
+                PathBuf::from(name)
+            })
+        };
+        // An earlier attempt can have stopped before its end.
+        for path in parts(&fresh).iter().chain([&fresh]) {
+            remove(std::fs::remove_file(path))?;
+        }
+        remove(std::fs::remove_dir_all(&aside))?;
+        let store = sqlite_at(fresh.clone()).await?;
+        store.commit(batch).await?;
+        store.close().await;
+        // This fails while a program has one of the files open, on Windows.
+        remove(std::fs::rename(&files, &aside))?;
+        let replaced = (|| {
+            for path in parts(&self.sqlite()) {
+                remove(std::fs::remove_file(path))?;
+            }
+            std::fs::rename(&fresh, self.sqlite()).context("could not replace the store")
+        })();
+        if replaced.is_err() {
+            let _ = std::fs::rename(&aside, &files);
+            return replaced;
+        }
+        // Without their documents nothing uses these files. The next time
+        // deletes what this one could not.
+        if let Err(error) = remove(std::fs::remove_dir_all(&aside)) {
+            tracing::warn!(path = %aside.display(), error = format!("{error:#}"), "files of a cleared store are still there");
+        }
+        Ok(())
     }
 
     /// For offline restore and migration tools. Application code should use
