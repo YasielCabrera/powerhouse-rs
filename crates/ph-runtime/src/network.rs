@@ -328,10 +328,7 @@ impl Runtime {
         if self.config.memory {
             Ok(Service::memory(self.reactor().clone()))
         } else {
-            Service::filesystem(
-                self.reactor().clone(),
-                self.config.data_dir.join("attachments"),
-            )
+            Service::filesystem(self.reactor().clone(), self.config.attachments())
         }
     }
 }

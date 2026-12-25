@@ -20,7 +20,7 @@ use ph_sdk::{
 use ph_store::Commit;
 use ph_sync::SyncManager;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -262,6 +262,8 @@ pub struct Snapshot {
     pub holds: usize,
 }
 pub struct Workspace {
+    /// Each account has its own documents.
+    pub(crate) accounts: bool,
     #[cfg(feature = "embedded")]
     pub(crate) host: crate::services::LocalHost,
     pub runtime: Runtime,
@@ -293,6 +295,18 @@ pub(crate) async fn never_deleted(client: &ph_sdk::Client, peer: &Peer) -> Resul
 }
 impl Workspace {
     pub async fn open(runtime: Runtime) -> Result<Self> {
+        match Self::read(&runtime).await {
+            Ok((sync, attachments, prefs, revision)) => {
+                Ok(Self::with(runtime, sync, attachments, prefs, revision))
+            }
+            Err(error) => {
+                // The next one must not wait for the end of the lease.
+                let _ = runtime.close().await;
+                Err(error)
+            }
+        }
+    }
+    async fn read(runtime: &Runtime) -> Result<(SyncManager, Service, Preferences, u64)> {
         let sync = SyncManager::new(runtime.reactor().clone());
         sync.recover().await?;
         let attachments = runtime.attachment_cache()?;
@@ -307,7 +321,17 @@ impl Workspace {
         // without its server yet waits for `link`, because that needs the
         // network.
         prefs.attach(runtime.known_peers().await?)?;
-        Ok(Self {
+        Ok((sync, attachments, prefs, record.revision))
+    }
+    fn with(
+        runtime: Runtime,
+        sync: SyncManager,
+        attachments: Service,
+        prefs: Preferences,
+        revision: u64,
+    ) -> Self {
+        Self {
+            accounts: false,
             #[cfg(feature = "embedded")]
             host: Default::default(),
             runtime,
@@ -319,9 +343,9 @@ impl Workspace {
             browser: crate::external::browse_server,
             imports: Default::default(),
             moves: 0,
-            revision: record.revision,
+            revision,
             include_history: true,
-        })
+        }
     }
     /// An app that does not show a history can leave the operations out of its
     /// snapshots. Undo targets still come from the head.
@@ -898,20 +922,28 @@ impl Workspace {
         Ok(())
     }
     /// Sign in with this credential, or sign out without one.
-    pub(crate) async fn change_account(&mut self, proof: Option<serde_json::Value>) -> Result<()> {
-        // Pause all saved endpoints before changing who would sign
-        // their requests, including after a crash during this step.
-        let previous = self.prefs.clone();
-        self.prefs.offline = true;
-        self.prefs.editor_epoch = self.prefs.editor_epoch.wrapping_add(1);
+    pub(crate) async fn change_account(&mut self, proof: Option<Value>) -> Result<()> {
+        if self.accounts {
+            let documents = crate::accounts::next(&self.runtime.config, proof.as_ref())?;
+            if documents != self.runtime.config.documents {
+                return self.enter(proof, documents).await;
+            }
+        }
         self.clear_transfers().await;
-        self.prefs.selected = None;
-        self.prefs.drive = None;
-        self.prefs.folder = None;
-        self.moves += 1;
-        if let Err(error) = self.persist().await {
-            self.prefs = previous;
-            return Err(error);
+        self.prefs.editor_epoch = self.prefs.editor_epoch.wrapping_add(1);
+        if !self.is_renewal(proof.as_ref()) {
+            // Pause all saved endpoints before changing who would sign
+            // their requests, including after a crash during this step.
+            let previous = self.prefs.clone();
+            self.prefs.offline = true;
+            self.prefs.selected = None;
+            self.prefs.drive = None;
+            self.prefs.folder = None;
+            self.moves += 1;
+            if let Err(error) = self.persist().await {
+                self.prefs = previous;
+                return Err(error);
+            }
         }
         #[cfg(feature = "embedded")]
         self.host.stop().await?;
@@ -920,11 +952,64 @@ impl Workspace {
         } else {
             self.runtime.sign_out()
         };
-        self.sync = SyncManager::new(self.runtime.reactor().clone());
-        self.attachments = self.runtime.attachment_cache()?;
+        self.follow_runtime()?;
         #[cfg(feature = "embedded")]
         self.mount_services().await?;
         changed
+    }
+    /// The runtime has another session.
+    fn follow_runtime(&mut self) -> Result<()> {
+        self.sync = SyncManager::new(self.runtime.reactor().clone());
+        self.attachments = self.runtime.attachment_cache()?;
+        Ok(())
+    }
+    /// Whether this is a newer credential of the same account.
+    fn is_renewal(&self, proof: Option<&Value>) -> bool {
+        let now = &self.runtime.account;
+        let next = proof.and_then(|proof| ph_runtime::verify_issued_credential(proof).ok());
+        now.expires_at.is_some()
+            && next.is_some_and(|next| next.address.eq_ignore_ascii_case(&now.address))
+    }
+    /// Change the account together with its documents. After an error, this
+    /// workspace goes on as it was.
+    async fn enter(&mut self, proof: Option<Value>, documents: Option<PathBuf>) -> Result<()> {
+        self.clear_transfers().await;
+        let before = self.runtime.config.profile().read()?;
+        let changed = async {
+            let runtime = self.runtime.switch(proof.as_ref(), documents).await?;
+            let mut next = Self::open(runtime).await?;
+            // These belong to the window, and not to the documents.
+            let mut prefs = next.prefs.clone();
+            prefs.look = self.prefs.look;
+            prefs.editors.clone_from(&self.prefs.editors);
+            prefs.developer = self.prefs.developer;
+            prefs.offline = self.prefs.offline;
+            if let Err(error) = next.keep(prefs).await {
+                let _ = next.close().await;
+                return Err(error);
+            }
+            anyhow::Ok(next)
+        };
+        let mut next = match changed.await {
+            Ok(next) => next,
+            Err(error) => {
+                self.runtime.take_back(before.as_ref())?;
+                self.follow_runtime()?;
+                return Err(error.context("The account did not change"));
+            }
+        };
+        next.accounts = true;
+        next.save_dialog = self.save_dialog.clone();
+        next.browser = self.browser;
+        next.include_history = self.include_history;
+        // An answer to a question from before must not fit any more.
+        next.prefs.editor_epoch = self.prefs.editor_epoch.wrapping_add(1);
+        next.moves = self.moves + 1;
+        let old = std::mem::replace(self, next);
+        if let Err(error) = old.close().await {
+            tracing::warn!("the documents of the earlier account did not close well: {error:#}");
+        }
+        Ok(())
     }
     /// Leave a drive or folder that the snapshot no longer found, for example
     /// because another person deleted it.

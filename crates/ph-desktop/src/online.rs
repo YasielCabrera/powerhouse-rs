@@ -53,6 +53,8 @@ type Token = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct Online {
     pub sync: SyncManager,
+    /// The packages that the store of the account has installed.
+    pub manager: ph_runtime::PackageManager,
     /// Only for a person who signed in, as in Connect.
     pub token: Option<Token>,
 }
@@ -62,6 +64,7 @@ impl Online {
         let signed = crate::account::Account::from_runtime(runtime).signed_in();
         Self {
             sync: ws.sync.clone(),
+            manager: runtime.manager.clone(),
             token: signed.then(|| Arc::new(runtime.token_provider(60, None)) as Token),
         }
     }

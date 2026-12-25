@@ -218,6 +218,108 @@ fn another_account_drops_what_the_earlier_one_started() -> Result<()> {
     window.close().map(drop)
 }
 
+/// A credential of a new wallet for the app key of this profile.
+fn credential(config: &Config, file: &Path) -> Result<()> {
+    let wallet = file.with_extension("wallet");
+    let wallet = ph_runtime::Wallet::create(wallet, "temporary passphrase")?;
+    let proof = config.delegate(&config.identity()?.0, &wallet, 1)?;
+    Ok(std::fs::write(file, proof.to_string())?)
+}
+fn titles(data: &Snapshot) -> Vec<&str> {
+    let documents = data.documents.iter();
+    documents.map(|item| item.title.as_str()).collect()
+}
+
+#[test]
+fn each_account_has_its_own_documents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::at(dir.path().join("profile"));
+    let files = ["ada", "eve"].map(|name| dir.path().join(name));
+    for file in &files {
+        credential(&config, file)?;
+    }
+    let (_server, url) = silent()?;
+    let window = Window::open(config.clone(), async |ws| {
+        ws.accounts = true;
+        ws.apply(sprint("Of the guest")).await?;
+        ws.apply(Command::Look(crate::theme::Look::Dark)).await?;
+        let mut prefs = ws.prefs.clone();
+        let url = format!("{url}/graphql/r");
+        prefs.peers = vec![Peer::new("silent", &url, "drive")];
+        ws.keep(prefs).await
+    })?;
+    let import = |i: usize| Command::Account(account::Change::Import(files[i].clone()));
+    let signed = |data: &Snapshot| data.account.expires_at.is_some();
+    // The exchange with a silent server still runs.
+    let stale = window.session.client.clone();
+    window.send(import(0));
+    let data = window.snapshot("the account", &signed)?;
+    let ada = data.account.address.clone();
+    assert!(titles(&data).is_empty(), "{:?}", titles(&data));
+    // Its servers belong to the guest, and the theme to the window.
+    assert!(data.prefs.peers.is_empty() && !data.prefs.offline);
+    assert_eq!(data.prefs.look, crate::theme::Look::Dark);
+    let late = stale.create_named(ph_examples::SPRINT, "Late");
+    assert!(window.runtime.block_on(late).is_err());
+    window.send(sprint("Of Ada"));
+    window.snapshot("her document", |data| titles(data) == ["Of Ada"])?;
+    // One account can follow the other.
+    window.send(import(1));
+    let data = window.snapshot("Eve", |data| signed(data) && data.account.address != ada)?;
+    assert!(titles(&data).is_empty(), "{:?}", titles(&data));
+    window.send(Command::Account(account::Change::Logout));
+    let data = window.snapshot("the guest", |data| !signed(data))?;
+    assert_eq!(titles(&data), ["Of the guest"]);
+    assert_eq!(data.prefs.peers.len(), 1);
+    window.send(import(0));
+    window.snapshot("Ada again", |data| titles(data) == ["Of Ada"])?;
+    // The next credential of the same account changes nothing else.
+    window.send(import(0));
+    let before = window.until("the renewal", |update| {
+        matches!(update, Update::Account(_)).then_some(())
+    });
+    before?;
+    window.send(goal(
+        &DocumentKey::new("missing", "main"),
+        "It still works after an error",
+    ));
+    window.error()?;
+    window.send(sprint("Another one"));
+    let both = ["Another one", "Of Ada"];
+    window.snapshot("the second document", |data| titles(data) == both)?;
+    window.close()?;
+
+    // The next start finds the documents of the account.
+    let mut config = config;
+    crate::accounts::follow(&mut config)?;
+    let window = Window::open(config, async |_| Ok(()))?;
+    assert_eq!(titles(&window.session.initial), both);
+    window.close().map(drop)
+}
+
+/// A store that does not open must not take the account or the documents.
+#[test]
+fn an_account_without_its_store_leaves_the_earlier_one() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::at(dir.path().join("profile"));
+    let file = dir.path().join("ada");
+    credential(&config, &file)?;
+    std::fs::write(config.data_dir.join("accounts"), "not a folder")?;
+    let window = Window::open(config.clone(), async |ws| {
+        ws.accounts = true;
+        ws.apply(sprint("Of the guest")).await
+    })?;
+    window.send(Command::Account(account::Change::Import(file)));
+    let error = window.error()?;
+    assert!(error.contains("The account did not change"), "{error}");
+    window.send(sprint("Later"));
+    let both = ["Later", "Of the guest"];
+    let data = window.snapshot("another edit", |data| titles(data) == both)?;
+    assert!(data.account.expires_at.is_none());
+    assert_eq!(config.profile().read()?, None);
+    window.close().map(drop)
+}
+
 #[test]
 fn a_silent_server_does_not_delay_another_one() -> Result<()> {
     let (_silent, url) = silent()?;

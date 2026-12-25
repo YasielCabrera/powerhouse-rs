@@ -177,7 +177,6 @@ pub struct Session {
     pub(crate) online: watch::Receiver<Online>,
     pub executor: tokio::runtime::Handle,
     pub packages: ph_runtime::Packages,
-    pub(crate) manager: ph_runtime::PackageManager,
     pub commands: Commands,
     pub updates: mpsc::Receiver<Update>,
     /// The documents that the system opens, for a window that asks for their
@@ -258,7 +257,6 @@ pub(crate) fn launch(
         online: current,
         executor: executor.clone(),
         packages: ws.runtime.manager.packages(),
-        manager: ws.runtime.manager.clone(),
         commands: Commands(sender),
         updates,
         offers: mpsc::channel().1,
@@ -284,7 +282,7 @@ async fn actor(
     mut commands: channel::UnboundedReceiver<Request>,
     ui: ReturnPath,
 ) -> Result<()> {
-    let lost: CancellationToken = ws.runtime.lost();
+    let mut lost: CancellationToken = ws.runtime.lost();
     let mut servers = Servers::default();
     let mut jobs = Jobs::default();
     let mut uploads = Uploads::default();
@@ -430,6 +428,13 @@ async fn actor(
                     ui.send(Update::Told(Notice::Success, message));
                 }
                 if account {
+                    // The account can have a store of its own.
+                    lost = ws.runtime.lost();
+                    events = ws.runtime.reactor().subscribe();
+                    ui.send(Update::Packages {
+                        packages: ws.runtime.manager.packages(),
+                        models: models(&ws),
+                    });
                     ui.online.send_replace(Online::new(&ws));
                     ui.send(Update::Account(ws.runtime.client.clone()));
                 }

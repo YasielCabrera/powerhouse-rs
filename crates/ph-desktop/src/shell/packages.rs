@@ -32,11 +32,10 @@ enum Action {
 impl Shell {
     pub(super) fn packages(&mut self, ui: &mut Ui) {
         let t = Tokens::of(ui);
-        let manager = &self.session.manager;
         let list = self
             .packages
             .list
-            .get_or_insert_with(|| List::read(manager).into());
+            .get_or_insert_with(|| List::read(&self.session.online.borrow().manager).into());
         let list = list.clone();
         ui.set_max_width(768. - 24.);
         ui.spacing_mut().interact_size.y = 0.;
