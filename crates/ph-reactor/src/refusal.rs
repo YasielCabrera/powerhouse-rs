@@ -43,6 +43,19 @@ pub(crate) fn check_new(action: &Action) -> Result<()> {
             .because(format!("{field} of {kind} {problem}"))
             .into())
     };
+    if action.scope == DOCUMENT
+        && matches!(
+            kind.as_str(),
+            "ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP" | "UPDATE_RELATIONSHIP"
+        )
+    {
+        for name in ["sourceId", "targetId", "relationshipType"] {
+            let value = action.input[name].as_str();
+            if value.is_none_or(|text| validate_name(text).is_err()) {
+                return refuse(&format!("input.{name}"), "must be a text of 1 to 512 bytes");
+            }
+        }
+    }
     // The errors below name the type, which has a limit from here on.
     action.validate()?;
     for (name, value) in [
