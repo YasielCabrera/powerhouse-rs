@@ -483,7 +483,7 @@ pub(crate) fn outlined_action(ui: &mut Ui, value: &str) -> Response {
         padding: vec2(25., 11.),
         min: Vec2::ZERO,
         radius: 8.,
-        fill: t.background,
+        fill: t.card,
         border: Some(t.border),
         fades: true,
     };
@@ -492,6 +492,29 @@ pub(crate) fn outlined_action(ui: &mut Ui, value: &str) -> Response {
     let shadow = shades(response.rect, shape.radius, SMALL);
     ui.painter().set(slot, egui::Shape::Vec(shadow));
     response
+}
+/// The same button with the logo of Renown as its last word.
+pub(crate) fn renown_action(ui: &mut Ui) -> Response {
+    const LOGO: f32 = 58.;
+    let t = Tokens::of(ui);
+    let words = Line::new(14., 600., t.foreground).galley(ui, "Log in with");
+    let width = words.size().x.ceil() + 8. + LOGO;
+    let (rect, response) = ui.allocate_exact_size(vec2(width + 50., 42.), Sense::click());
+    let name = "Log in with Renown";
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let (painter, color) = state(ui, &response);
+    painter.extend(shades(rect, 8., SMALL));
+    let edge = Stroke::new(1., color(t.border));
+    painter.rect(rect, 8., color(t.card), edge, StrokeKind::Inside);
+    let text = color(t.foreground);
+    let left = rect.left_center() + vec2(25., 0.);
+    let at = left - vec2(0., words.rect.center().y);
+    painter.galley_with_override_text_color(at, words, text);
+    // Connect also has it a bit higher than the words.
+    let logo = rect.right_center() - vec2(25. + LOGO / 2., 3.);
+    icon_at(ui, logo, icon::RENOWN, LOGO, text);
+    focus(ui, &response, rect, 8.);
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 /// A small button with an edge in the color of the theme.
 pub(crate) fn edge_button(ui: &mut Ui, value: &str, color: Color32) -> Response {

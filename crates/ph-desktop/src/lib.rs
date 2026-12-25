@@ -99,6 +99,8 @@ pub struct Pretend {
     /// Open `drive-settings` or `delete-drive` for the open drive, or
     /// `no-access` or `newer`, which need a certain server or file.
     pub dialog: Option<String>,
+    /// The name and the address of a person who signed in.
+    pub person: Option<(String, String)>,
 }
 
 type EditorFactory = Box<dyn Fn() -> Box<dyn Editor>>;
@@ -123,6 +125,7 @@ pub struct Desktop {
     picks: bool,
     /// Each account has its own documents.
     accounts: bool,
+    renown: String,
     files: Vec<PathBuf>,
 }
 impl Desktop {
@@ -149,6 +152,7 @@ impl Desktop {
             min_size: [720., 520.],
             picks: false,
             accounts: false,
+            renown: ph_identity::RENOWN.into(),
             files: vec![],
         }
         .editor(editor::SprintEditor::default)
@@ -157,6 +161,12 @@ impl Desktop {
     }
     pub fn title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
+        self
+    }
+    /// The address of the Renown service for the sign-in with the browser. It
+    /// needs `https`, except on this computer.
+    pub fn renown(mut self, address: impl Into<String>) -> Self {
+        self.renown = address.into();
         self
     }
     pub fn window_size(mut self, width: f32, height: f32) -> Self {
@@ -358,6 +368,7 @@ impl Desktop {
         let (workspace, initial) = rt.block_on(async {
             let mut ws = Workspace::open(self.runtime.open().await?).await?;
             ws.accounts = accounts;
+            ws.portal.address = self.renown;
             let start = async {
                 #[cfg(feature = "embedded")]
                 if let Some(services) = self.services {

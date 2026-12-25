@@ -537,17 +537,15 @@ pub(super) struct NoAccess;
 impl Card for NoAccess {
     fn show(&mut self, ctx: &Context, around: &mut Around) -> Next {
         let signed = around.data.account.signed_in();
-        let (title, words, button) = if signed {
+        let (title, words) = if signed {
             (
                 "You don't have access to this drive",
                 "The account you're signed in with isn't authorized to view or edit this drive. Only its owner has access.",
-                "Log out".to_owned(),
             )
         } else {
             (
                 "Log in to access this drive",
                 "This drive requires you to sign in with Renown to view or edit it.",
-                "Log in with Renown".to_owned(),
             )
         };
         let t = Tokens::in_mode(ctx.theme() == Theme::Dark);
@@ -571,7 +569,12 @@ impl Card for NoAccess {
                 ui.add_space(16.);
                 write(ui, words, Line::new(14., 400., t.muted_foreground), 20.);
                 ui.add_space(16. + 8.);
-                clicked = outlined_action(ui, &button).clicked();
+                let button = if signed {
+                    outlined_action(ui, "Log out")
+                } else {
+                    renown_action(ui)
+                };
+                clicked = button.clicked();
             });
             (close.clicked(), clicked)
         });
@@ -580,7 +583,9 @@ impl Card for NoAccess {
             let logout = crate::account::Change::Logout;
             around.commands.send(Command::Account(logout));
         } else if clicked {
-            return Next::Open(Dialog::Account);
+            let login = crate::account::Change::Browser;
+            around.commands.send(Command::Account(login));
+            return Next::Close;
         }
         // Connect leaves this message open for a click outside.
         let outside = shown.backdrop_response.clicked();

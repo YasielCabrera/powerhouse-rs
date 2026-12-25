@@ -5,7 +5,8 @@ use crate::{
     http::{client, endpoint, read_json},
 };
 use reqwest::{Client, Url};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -13,6 +14,10 @@ use std::{
 use thiserror::Error;
 use tokio::time::{sleep, timeout};
 
+/// The public Renown service.
+pub const RENOWN: &str = "https://www.renown.id";
+/// How long the TypeScript SDK waits for a person.
+pub const CONSOLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// The pace of the TypeScript SDK.
 const POLL: Duration = Duration::from_millis(500);
 /// How long the credential of a finished session can take to arrive.
@@ -155,5 +160,34 @@ impl ConsoleLogin {
             Some(Ok(client)) => Ok(client),
             _ => RenownClient::rest(self.origin.as_str()),
         }
+    }
+}
+
+/// How a person shows their account to others.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Person {
+    pub username: Option<String>,
+    /// The address of a picture.
+    pub user_image: Option<String>,
+}
+impl Person {
+    /// Ask the Renown service at `origin` for the person with this address. A
+    /// person without a profile has no name and no picture.
+    pub async fn find(origin: &str, address: &str) -> crate::Result<Self> {
+        let mut url = endpoint(origin)?;
+        url.set_path("/api/profile");
+        let request = client(&url)?
+            .post(url)
+            .json(&json!({"ethAddress": address}));
+        let answer = request
+            .send()
+            .await
+            .map_err(|_| IdentityError::Unavailable)?;
+        if !answer.status().is_success() {
+            return Err(IdentityError::Unavailable);
+        }
+        let body = read_json(answer).await?;
+        Ok(serde_json::from_value(body["profile"].clone()).unwrap_or_default())
     }
 }

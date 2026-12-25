@@ -12,7 +12,7 @@ There are three ways to ship a desktop app. Choose one by what the app contains:
 | User interface                                          | Connect                                                                         | Connect                                                     | Rust widgets, and React editors if you add them               |
 | Name, icon, window title and size                       | Yes                                                                             | Yes                                                         | Yes                                                           |
 | Sign-in page before the app opens                       | Yes                                                                             | No                                                          | No                                                            |
-| Renown sign-in in the system browser                    | Yes                                                                             | Yes                                                         | No. The account panel has a local wallet and credential files |
+| Renown sign-in in the system browser                    | Yes                                                                             | Yes                                                         | Yes, and a local wallet and credential files without a browser |
 | Tray icon, and an app that continues without its window | Yes                                                                             | No                                                          | No                                                            |
 | Signed updates                                          | Yes                                                                             | No                                                          | No                                                            |
 | `settings.json` for the person who uses the app         | [If the app has a sign-in page](#settings-of-the-person-who-uses-the-app)       | No                                                          | No                                                            |
@@ -136,7 +136,7 @@ Known differences from Connect:
 - A name in the path of a drive gets shorter when the window is too narrow for all of them. In Connect the path covers the page below it.
 - A dialog makes the strip at the left darker too, and its first field has the focus.
 - The own picture of a drive has to be a PNG or JPEG file. Connect also shows SVG, WebP and GIF. The native app would need a large library for them, so such a drive has the icon of a drive without a picture.
-- The account button opens the account panel at once. Connect first shows a small window with one button.
+- The popover of the account also has **Sign in again** after a sign-in ended. Connect signs you out then. [Sign in](#sign-in-to-the-native-app) has the other differences.
 - In a narrow window the list of the settings is above their content. Connect keeps both side by side, and the content does not fit.
 - Letters are drawn by egui and not by the browser, so a text can be up to half a pixel apart, and a little lighter on macOS. The background of the start screen can be one of 255 steps of color apart.
 - The page of a React editor stays light in the dark theme.
@@ -288,7 +288,7 @@ The switch is off at first, and only for the person who turns it on. The timelin
 
 ### Change the settings
 
-**Settings** in the strip has the pages of Connect in the same order, then **All documents**, **Sync** and **Developer**, which only this app has.
+**Settings** in the strip has the pages of Connect in the same order, then **Account**, **All documents**, **Sync** and **Developer**, which only this app has.
 
 | Page                | What it has                                                                                                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -296,6 +296,7 @@ The switch is off at first, and only for the person who turns it on. The timelin
 | **Default Editors** | A choice for each document type that has two or more editors. The app remembers it. Connect has one choice, and only for the editor of document models                    |
 | **Danger Zone**     | [Clear the storage](#clear-the-storage), or delete a drive                                                                                                                |
 | **About**           | The version of the app, of the web view of the system and of each package, and the version of each server. A build with the variable `PH_GIT_HASH` also shows this commit |
+| **Account**         | The address and the end of the sign-in, and [the sign-in without a browser](#sign-in-without-a-browser)                                                                   |
 
 #### Install a package
 
@@ -323,7 +324,29 @@ Some commands take long: to connect to a server, to change the account, and to i
 
 When you close the window, it saves your last edits, ends the exchanges and the slow commands, and is gone within two seconds. The rest of a large import runs at the next start, and its document is then outside of the drive. Only an app with an [embedded server](#run-local-subgraphs-and-processors) can take longer: it first answers the requests that are already there, for as long as `server.drainSeconds` allows.
 
-The account panel supports a local encrypted wallet, an existing Web3 keystore or a delegation for the profile's application key. Wallet login requires a persistent profile. Keep backups of the application key, encrypted wallet and its recovery material separately. Document exports exclude these keys.
+### Sign in to the native app
+
+1. Select the account in the strip at the left, then **Connect**. The app opens the page of [Renown](https://www.renown.id) in your usual browser.
+2. Sign in there, and approve this app.
+3. Go back to the app. It continues when Renown has your approval.
+
+The account then has your picture. Its popover shows the name of your Renown profile and your address. A click on the address copies it. **View on Etherscan** opens the page of the address in the browser, and **Disconnect** signs you out. The app keeps the sign-in for the next start, and asks Renown for your name and your picture again.
+
+| What happens | Result |
+| --- | --- |
+| You go on in the app before you finish in the browser | You can work as before. A message in the corner says that the app waits, and its cross cancels the wait |
+| You close the page in the browser, or never finish | The wait ends after five minutes with a message. Nothing changed, and you can select **Connect** again at once |
+| The system opens no browser | A message says so. Use a wallet or a credential file |
+| You select **Connect** again while the app waits | A new page opens, and only this one counts. An approval on an earlier page does nothing |
+| You sign out while the app waits for the browser | The wait ends |
+| You sign out while the app exchanges documents | The exchange ends. The changes that a server does not have yet stay in the workspace of the account, and go to the server after you sign in again |
+| Your sign-in ends, because its date is over | You can read your documents. An edit and the servers ask you to sign in again, and the popover has **Sign in again** for that |
+
+The app asks no other service for your account. Connect also looks for a name and a picture of your address in the Ethereum Name Service. To use another Renown service, for example one on your computer, start the app with `--renown-url <address>` or the environment variable `PH_CONNECT_RENOWN_URL`. An app of your own calls `Desktop::renown`.
+
+#### Sign in without a browser
+
+**Settings**, **Account** has a local encrypted wallet, an existing Web3 keystore and a credential file for the key of this app. An account from there has no name and no picture. A profile that exists only in memory has no sign-in. Keep backups of the key of the app, the encrypted wallet and its recovery material separately. Exports of documents do not have these keys.
 
 #### Documents of each account
 

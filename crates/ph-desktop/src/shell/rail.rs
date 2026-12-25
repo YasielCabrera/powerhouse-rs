@@ -154,35 +154,6 @@ impl Shell {
             self.open_settings();
         }
     }
-    fn account_button(&mut self, ui: &mut Ui, center: Pos2) {
-        let account = &self.data.account;
-        let signed_in = account.expires_at.is_some();
-        let name = if signed_in {
-            format!("Open Account, {}", terse(&account.address))
-        } else {
-            "Open Account".to_owned()
-        };
-        let size = if signed_in { 40. } else { LOGIN };
-        let rect = Rect::from_center_size(center, Vec2::splat(size));
-        let response = ui.interact(rect, ui.scope_id().with("account"), Sense::click());
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
-        let dark = ui.visuals().dark_mode;
-        let picture = match (signed_in, dark, response.hovered() || response.has_focus()) {
-            (true, ..) => Asset::Avatar,
-            (_, false, false) => Asset::Login,
-            (_, false, true) => Asset::LoginHover,
-            (_, true, false) => Asset::LoginDark,
-            (_, true, true) => Asset::LoginDarkHover,
-        };
-        let radius = if signed_in { size / 2. } else { 0. };
-        let texture = self.assets.get(ui.ctx(), picture);
-        Image::new(texture).corner_radius(radius).paint_at(ui, rect);
-        focus(ui, &response, rect, radius.max(8.));
-        ui.data_mut(|d| d.insert_temp(Id::unique("account-control"), rect.center()));
-        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            self.open(Dialog::Account);
-        }
-    }
 }
 /// One icon of the strip. The person sees its name when the pointer is there.
 fn item(ui: &mut Ui, size: Vec2, mark: &Mark, name: &str, active: bool) -> Response {

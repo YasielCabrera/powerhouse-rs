@@ -293,7 +293,7 @@ pub struct Login {
         long,
         value_name = "URL",
         env = "PH_CONNECT_RENOWN_URL",
-        default_value = "https://www.renown.id"
+        default_value = ph_identity::RENOWN
     )]
     renown_url: String,
     /// How many seconds to wait for the approval.

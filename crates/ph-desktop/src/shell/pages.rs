@@ -9,6 +9,7 @@ use crate::{Config, Workspace, session::Start, uploads::Stage};
 use anyhow::{Context as _, Result};
 use serde_json::json;
 
+mod account;
 mod dialogs;
 mod document;
 mod settings;

@@ -104,6 +104,8 @@ const edits = {
 /** The steps for a click at this place. */
 const click = (x, y) => [`move ${x} ${y}`, "down", "up"];
 const studio = { drives: 3, page: "Product studio" };
+const account = click(29, 701);
+const wallet = "0x52908400098527886E0F7030069857D2E4169EE7";
 const plan = { drives: 3, document: "Launch plan", page: "Research" };
 /** `face` is a part of the design system that Connect shows only in a certain
  * state. `interop/look/connect.jsx` draws it over the page of the document. */
@@ -141,6 +143,13 @@ const screens = {
   "start-tooltip": { size: wide, drives: 3, steps: ["move 29 96"] },
   "start-tile": { size: wide, drives: 3, steps: ["move 541 128"] },
   "start-login": { size: wide, drives: 3, steps: ["move 29 701"] },
+  account: { size: wide, drives: 3, steps: account },
+  "account-person": { size: wide, drives: 3, steps: account, person: "Ada" },
+  "account-address": { size: wide, drives: 3, steps: account, person: "" },
+  "account-copied": {
+    ...{ size: wide, drives: 3, person: "Ada" },
+    steps: [...account, ...click(120, 588), "move 700 700"],
+  },
   "drive-empty": { size: wide, drives: 3, page: "Research" },
   drive: { size: wide, ...studio },
   "drive-narrow": { size: narrow, ...studio },
@@ -617,6 +626,23 @@ async function show(page, type, drive) {
     [type, drive],
   );
 }
+/** Show the window as this person sees it after the sign-in. */
+async function signIn(page, username) {
+  await page.waitForFunction(() => window.ph?.renown?.on);
+  await page.evaluate(
+    ([address, username]) => {
+      const user = { address, profile: { username } };
+      const renown = Object.create(window.ph.renown, {
+        user: { value: user },
+        status: { value: "authorized" },
+        on: { value: () => () => {} },
+      });
+      dispatchEvent(new CustomEvent("ph:setRenown", { detail: { renown } }));
+    },
+    [wallet, username],
+  );
+  await page.waitForTimeout(300);
+}
 async function act(page, step) {
   const [name, ...rest] = step.split(" ");
   const value = rest.join(" ");
@@ -687,6 +713,7 @@ async function start(page, origin, screen) {
   if (place === "settings" && screen.face)
     await draw(page, origin, screen.face, packages);
   await page.evaluate(() => document.activeElement?.blur());
+  if (screen.person !== undefined) await signIn(page, screen.person);
   if (screen.modal) await show(page, screen.modal, place);
   if (screen.opens)
     await page.evaluate(
@@ -791,6 +818,8 @@ try {
         app.push("--page", path);
       } else if (place) app.push("--page", place);
       app.push(...pretend);
+      if (screen.person !== undefined)
+        app.push("--person", `${screen.person}=${wallet}`);
       for (const file of screen.opens ?? [])
         app.push("--open", join(temp, file));
       for (const step of [...(screen.native ?? []), ...(screen.steps ?? [])]) {

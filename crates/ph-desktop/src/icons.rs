@@ -126,8 +126,10 @@ pub const LUCIDE_SMARTPHONE: &str = "\u{f0079}";
 pub const LUCIDE_SUN: &str = "\u{f007a}";
 pub const LUCIDE_TRIANGLE_ALERT: &str = "\u{f007b}";
 pub const LUCIDE_WALLET: &str = "\u{f007c}";
+pub const RENOWN_LIGHT: &str = "\u{f007d}";
+pub const RENOWN_STAR: &str = "\u{f007e}";
 /// Each name with its icon.
-pub const ALL: [(&str, &str); 125] = [
+pub const ALL: [(&str, &str); 127] = [
     ("ARROW_COUTERCLOCKWISE", ARROW_COUTERCLOCKWISE),
     ("ARROW_FILLED_RIGHT", ARROW_FILLED_RIGHT),
     ("ARROW_LEFT", ARROW_LEFT),
@@ -253,55 +255,55 @@ pub const ALL: [(&str, &str); 125] = [
     ("LUCIDE_SUN", LUCIDE_SUN),
     ("LUCIDE_TRIANGLE_ALERT", LUCIDE_TRIANGLE_ALERT),
     ("LUCIDE_WALLET", LUCIDE_WALLET),
+    ("RENOWN_LIGHT", RENOWN_LIGHT),
+    ("RENOWN_STAR", RENOWN_STAR),
 ];
 /// The parts of an icon with more colors, from the back to the front. A part
 /// without a color takes the one of the text around it.
 pub type Layers = [(Option<[u8; 3]>, &'static str)];
 pub const ANALYTICS_PROCESSOR_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f007d}"),
-    (Some([50, 146, 237]), "\u{f007e}"),
+    (Some([243, 245, 247]), "\u{f007f}"),
+    (Some([50, 146, 237]), "\u{f0080}"),
 ];
 pub const APP_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f007f}"),
-    (Some([255, 137, 29]), "\u{f0080}"),
+    (Some([243, 245, 247]), "\u{f0081}"),
+    (Some([255, 137, 29]), "\u{f0082}"),
 ];
 pub const CODEGEN_PROCESSOR_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f0081}"),
-    (Some([50, 146, 237]), "\u{f0082}"),
-];
-pub const DOCUMENT_ICONS: &Layers = &[
     (Some([243, 245, 247]), "\u{f0083}"),
     (Some([50, 146, 237]), "\u{f0084}"),
-    (Some([243, 245, 247]), "\u{f0085}"),
-    (Some([255, 137, 29]), "\u{f0086}"),
-    (Some([243, 245, 247]), "\u{f0087}"),
-    (Some([255, 106, 85]), "\u{f0088}"),
 ];
-pub const DOCUMENT_MODEL_MODULE: &Layers = &[
+pub const DOCUMENT_ICONS: &Layers = &[
+    (Some([243, 245, 247]), "\u{f0085}"),
+    (Some([50, 146, 237]), "\u{f0086}"),
+    (Some([243, 245, 247]), "\u{f0087}"),
+    (Some([255, 137, 29]), "\u{f0088}"),
     (Some([243, 245, 247]), "\u{f0089}"),
     (Some([255, 106, 85]), "\u{f008a}"),
 ];
-pub const EDITOR_MODULE: &Layers = &[
+pub const DOCUMENT_MODEL_MODULE: &Layers = &[
     (Some([243, 245, 247]), "\u{f008b}"),
-    (Some([255, 137, 29]), "\u{f008c}"),
+    (Some([255, 106, 85]), "\u{f008c}"),
+];
+pub const EDITOR_MODULE: &Layers = &[
+    (Some([243, 245, 247]), "\u{f008d}"),
+    (Some([255, 137, 29]), "\u{f008e}"),
 ];
 pub const PACKAGE_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f008d}"),
-    (Some([255, 106, 85]), "\u{f008e}"),
+    (Some([243, 245, 247]), "\u{f008f}"),
+    (Some([255, 106, 85]), "\u{f0090}"),
 ];
 pub const POWERHOUSE_DOCUMENT_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f008f}"),
-    (Some([52, 56, 57]), "\u{f0090}"),
-    (Some([50, 55, 59]), "\u{f0091}"),
+    (Some([243, 245, 247]), "\u{f0091}"),
+    (Some([52, 56, 57]), "\u{f0092}"),
+    (Some([50, 55, 59]), "\u{f0093}"),
 ];
 pub const RELATIONAL_PROCESSOR_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f0092}"),
-    (Some([50, 146, 237]), "\u{f0093}"),
-];
-pub const SUBGRAPH_MODULE: &Layers = &[
     (Some([243, 245, 247]), "\u{f0094}"),
     (Some([50, 146, 237]), "\u{f0095}"),
-    (Some([255, 255, 255]), "\u{f0096}"),
+];
+pub const SUBGRAPH_MODULE: &Layers = &[
+    (Some([243, 245, 247]), "\u{f0096}"),
     (Some([50, 146, 237]), "\u{f0097}"),
     (Some([255, 255, 255]), "\u{f0098}"),
     (Some([50, 146, 237]), "\u{f0099}"),
@@ -313,5 +315,7 @@ pub const SUBGRAPH_MODULE: &Layers = &[
     (Some([50, 146, 237]), "\u{f009f}"),
     (Some([255, 255, 255]), "\u{f00a0}"),
     (Some([50, 146, 237]), "\u{f00a1}"),
+    (Some([255, 255, 255]), "\u{f00a2}"),
+    (Some([50, 146, 237]), "\u{f00a3}"),
 ];
-pub const DEFAULT_FILE: &Layers = &[(None, "\u{f00a2}"), (Some([255, 106, 85]), "\u{f00a3}")];
+pub const DEFAULT_FILE: &Layers = &[(None, "\u{f00a4}"), (Some([255, 106, 85]), "\u{f00a5}")];
