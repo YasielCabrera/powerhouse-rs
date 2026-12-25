@@ -44,7 +44,7 @@ impl Window {
             let start = Start::read(&ws).await?;
             anyhow::Ok((ws, start))
         })?;
-        let (session, end) = launch(&runtime, ws, start, egui::Context::default());
+        let (session, end) = launch(runtime.handle(), ws, start, egui::Context::default());
         Ok(Self {
             runtime,
             session,

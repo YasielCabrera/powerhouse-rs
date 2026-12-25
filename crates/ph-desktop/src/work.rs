@@ -4,7 +4,7 @@
 use crate::{
     Command, EditorQuery, Workspace, downloads, editor_files,
     save::{self, Access},
-    session::Job,
+    session::{Answer as Answered, Job},
     workspace::{ARCHIVES, is_drive},
 };
 use anyhow::{Context, Result, ensure};
@@ -410,10 +410,12 @@ struct Running {
     name: String,
     network: bool,
     quiet: bool,
+    /// It has no answer if the person cancels the job.
+    answer: Option<Answered>,
     task: AbortHandle,
 }
 impl Jobs {
-    pub fn start(&mut self, work: Work) {
+    pub fn start(&mut self, work: Work, answer: Option<Answered>) {
         let task = self.tasks.spawn(work.task);
         self.last += 1;
         let running = Running {
@@ -421,6 +423,7 @@ impl Jobs {
             name: work.name,
             network: work.network,
             quiet: work.quiet,
+            answer,
             task: task.clone(),
         };
         self.running.insert(task.id(), running);
@@ -464,14 +467,14 @@ impl Jobs {
     }
     /// The next result, and whether the window has to know that it worked. It
     /// never has the result of a task that was cancelled. None without a task.
-    pub async fn next(&mut self) -> Option<(bool, Result<Finished>)> {
+    pub async fn next(&mut self) -> Option<(bool, Option<Answered>, Result<Finished>)> {
         loop {
             let (id, result) = match self.tasks.join_next_with_id().await? {
                 Ok((id, result)) => (id, result),
                 Err(error) => (error.id(), Err(error.into())),
             };
             if let Some(job) = self.running.remove(&id) {
-                return Some((job.quiet, result));
+                return Some((job.quiet, job.answer, result));
             }
         }
     }

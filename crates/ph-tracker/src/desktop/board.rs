@@ -458,10 +458,10 @@ impl Window {
         }
     }
     fn move_card(&self, id: &str, stage: Stage, before: Option<&str>) {
-        self.actions(vec![Action::new(
-            "MOVE_CARD",
-            json!({"id":id,"stage":stage,"before":before}),
-        )]);
+        let input = json!({"id":id,"stage":stage,"before":before});
+        if let Some(key) = self.key() {
+            self.send(Command::Execute(key, vec![Action::new("MOVE_CARD", input)]));
+        }
     }
 }
 fn colors(t: &Tokens, name: &str) -> (Color32, Color32) {

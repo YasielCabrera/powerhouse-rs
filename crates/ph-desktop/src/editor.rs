@@ -1,4 +1,4 @@
-use crate::{Commands, ModelInfo, egui::*, icons as icon, theme::*, workspace::Command};
+use crate::{Commands, ModelInfo, Ticket, egui::*, icons as icon, theme::*, workspace::Command};
 use ph_sdk::{Action, Document};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -19,11 +19,13 @@ pub struct EditorContext<'a> {
     pub commands: &'a Commands,
 }
 impl EditorContext<'_> {
-    pub fn dispatch(&self, action: Action) {
-        self.commands
-            .send(Command::Execute(self.document.key(), vec![action]));
+    /// Send an edit. The ticket tells whether the document took it. The window
+    /// shows the reason if it did not. See [`Draft`] for a text field.
+    pub fn dispatch(&self, action: Action) -> Ticket {
+        let edit = Command::Execute(self.document.key(), vec![action]);
+        self.commands.track(edit)
     }
-    pub fn dispatch_input(&self, kind: &str, input: Value) {
+    pub fn dispatch_input(&self, kind: &str, input: Value) -> Ticket {
         self.dispatch(Action::new(kind, input))
     }
     pub fn state(&self) -> &Value {
@@ -31,10 +33,53 @@ impl EditorContext<'_> {
     }
 }
 
+/// The text of a field that becomes a part of the document. It stays in the
+/// field until the document took it, so that a person can repair a text that the
+/// model refuses.
+#[derive(Default)]
+pub struct Draft {
+    pub text: String,
+    sent: Option<(String, Ticket)>,
+}
+impl Draft {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            sent: None,
+        }
+    }
+    /// The text is on its way with this edit.
+    pub fn sent(&mut self, ticket: Ticket) {
+        self.sent = Some((self.text.clone(), ticket));
+    }
+    /// Whether an edit with this text has no answer yet.
+    pub fn waits(&self) -> bool {
+        self.sent.is_some()
+    }
+    /// Call this in each frame, before the field. It takes the text out of the
+    /// field and tells `true` when the document has it. What the person wrote
+    /// since then stays.
+    pub fn settle(&mut self) -> bool {
+        let Some((text, ticket)) = &mut self.sent else {
+            return false;
+        };
+        let Some(answer) = ticket.answer() else {
+            return false;
+        };
+        if answer.is_ok()
+            && let Some(rest) = self.text.strip_prefix(text.as_str())
+        {
+            self.text = rest.to_owned();
+        }
+        self.sent = None;
+        answer.is_ok()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SprintEditor {
-    task: String,
-    goal: Option<String>,
+    task: Draft,
+    goal: Option<Draft>,
     hide_completed: bool,
 }
 impl Editor for SprintEditor {
@@ -48,11 +93,14 @@ impl Editor for SprintEditor {
         ui.horizontal(|ui| {
             label(ui, "Sprint goal");
             if self.goal.is_none() && tool(ui, icon::PENCIL, "Edit goal").clicked() {
-                self.goal = Some(goal.to_string());
+                self.goal = Some(Draft::new(goal));
             }
         });
+        if self.goal.as_mut().is_some_and(Draft::settle) {
+            self.goal = None;
+        }
         if let Some(draft) = self.goal.as_mut() {
-            let response = Field::new(draft)
+            let response = Field::new(&mut draft.text)
                 .hint("What should this sprint achieve?")
                 .small(ui);
             let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -62,15 +110,16 @@ impl Editor for SprintEditor {
                 submit |= primary(ui, "Save goal").clicked();
                 cancel |= secondary(ui, "Cancel").clicked();
             });
-            if submit {
-                ctx.dispatch_input("SET_GOAL", json!({"goal":draft.trim()}));
+            if submit && !draft.waits() {
+                let goal = json!({"goal":draft.text.trim()});
+                draft.sent(ctx.dispatch_input("SET_GOAL", goal));
             }
-            if cancel || submit {
+            if cancel {
                 self.goal = None;
             }
         } else if goal.is_empty() {
             if secondary(ui, format!("{}  Set a goal", icon::PLUS)).clicked() {
-                self.goal = Some(String::new());
+                self.goal = Some(Draft::default());
             }
         } else {
             ui.label(text(goal, 17., t.foreground));
@@ -148,14 +197,15 @@ impl Editor for SprintEditor {
         }
         ui.add_space(6.);
         let mut add = false;
+        self.task.settle();
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 90.).max(56.);
-            let field = Field::new(&mut self.task).hint("Add a task");
+            let field = Field::new(&mut self.task.text).hint("Add a task");
             let response = field.width(width).small(ui);
             ui.ctx()
                 .data_mut(|d| d.insert_temp(Id::unique("task-field"), response.rect.center()));
             add |= response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.add_enabled_ui(!self.task.trim().is_empty(), |ui| {
+            ui.add_enabled_ui(!self.task.text.trim().is_empty(), |ui| {
                 let b = primary(ui, format!("{}  Add", icon::PLUS));
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(Id::unique("task-add"), b.rect.center()));
@@ -165,18 +215,15 @@ impl Editor for SprintEditor {
                 response.request_focus();
             }
         });
-        if add && !self.task.trim().is_empty() {
-            ctx.dispatch_input(
-                "ADD_TASK",
-                json!({"id":Uuid::now_v7().to_string(),"title":self.task.trim()}),
-            );
-            self.task.clear();
+        if add && !self.task.text.trim().is_empty() && !self.task.waits() {
+            let task = json!({"id":Uuid::now_v7().to_string(),"title":self.task.text.trim()});
+            self.task.sent(ctx.dispatch_input("ADD_TASK", task));
         }
     }
 }
 #[derive(Default)]
 pub(crate) struct LedgerEditor {
-    title: String,
+    title: Draft,
     points: i32,
 }
 impl Editor for LedgerEditor {
@@ -198,7 +245,7 @@ impl Editor for LedgerEditor {
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if tool(ui, icon::XMARK_LIGHT, "Remove entry").clicked() {
-                        ctx.dispatch_input("REMOVE_ENTRY", json!({"id":item["id"]}))
+                        ctx.dispatch_input("REMOVE_ENTRY", json!({"id":item["id"]}));
                     }
                     pill(ui, &format!("{} pts", item["points"]));
                 });
@@ -206,22 +253,22 @@ impl Editor for LedgerEditor {
             divider(ui);
         }
         ui.add_space(10.);
+        if self.title.settle() {
+            self.points = 0;
+        }
         ui.horizontal_wrapped(|ui| {
             let width = (ui.available_width() - 200.).max(85.);
-            let field = Field::new(&mut self.title).hint("Entry label");
+            let field = Field::new(&mut self.title.text).hint("Entry label");
             field.width(width).small(ui);
             ui.add(
                 DragValue::new(&mut self.points)
                     .range(0..=1_000_000)
                     .suffix(" pts"),
             );
-            if primary(ui, "Add entry").clicked() && !self.title.trim().is_empty() {
-                ctx.dispatch_input(
-                    "ADD_ENTRY",
-                    json!({"id":Uuid::now_v7().to_string(),"label":self.title.trim(),"points":self.points}),
-                );
-                self.title.clear();
-                self.points = 0;
+            let ready = !self.title.text.trim().is_empty() && !self.title.waits();
+            if primary(ui, "Add entry").clicked() && ready {
+                let entry = json!({"id":Uuid::now_v7().to_string(),"label":self.title.text.trim(),"points":self.points});
+                self.title.sent(ctx.dispatch_input("ADD_ENTRY", entry));
             }
         });
     }
@@ -382,3 +429,6 @@ impl Actions {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

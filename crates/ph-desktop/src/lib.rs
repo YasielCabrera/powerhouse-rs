@@ -10,6 +10,15 @@ mod catalog;
 mod dialogs;
 mod downloads;
 mod editor;
+/// The names that the editor of a new project uses. A test runs that editor.
+#[cfg(all(test, feature = "embedded"))]
+extern crate self as ph_desktop;
+#[cfg(all(test, feature = "embedded"))]
+mod models {
+    pub mod note {
+        pub const TYPE: &str = "test/note";
+    }
+}
 mod editor_bridge;
 mod editor_files;
 mod external;
@@ -44,10 +53,10 @@ mod web;
 mod work;
 pub mod workspace;
 use anyhow::{Context, Result};
-pub use editor::{Editor, EditorContext};
+pub use editor::{Draft, Editor, EditorContext};
 pub use ph_runtime::{self as runtime, Config};
 use ph_sdk::CancellationToken;
-pub use session::{Commands, Job, ModelInfo, Session, Update};
+pub use session::{Commands, Job, ModelInfo, Session, Ticket, Update};
 use start::{Arrival, Instance};
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, time::Duration};
 pub use workspace::{Command, Workspace};
@@ -371,7 +380,8 @@ impl Desktop {
                 theme::configure(&cc.egui_ctx);
                 initial.look().apply(&cc.egui_ctx);
                 rt.spawn(close_on_request(cc.egui_ctx.clone(), closed.clone()));
-                let (session, task) = session::launch(&rt, workspace, initial, cc.egui_ctx.clone());
+                let (session, task) =
+                    session::launch(rt.handle(), workspace, initial, cc.egui_ctx.clone());
                 actor = Some((task, session.commands.clone()));
                 let commands = session.commands.clone();
                 instance.show(cc.egui_ctx.clone(), move |arrival| {

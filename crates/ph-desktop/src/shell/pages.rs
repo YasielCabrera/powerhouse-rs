@@ -47,7 +47,7 @@ impl Window {
         let ctx = Context::default();
         crate::theme::configure(&ctx);
         ctx.enable_accesskit();
-        let (session, end) = crate::session::launch(&runtime, ws, start, ctx.clone());
+        let (session, end) = crate::session::launch(runtime.handle(), ws, start, ctx.clone());
         let folder = std::env::temp_dir();
         let web = crate::web::Editors::new(crate::web::approved(&session.packages)?, folder);
         Ok(Self {
