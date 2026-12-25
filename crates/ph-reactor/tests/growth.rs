@@ -415,8 +415,7 @@ async fn compare(
         assert_eq!(stored["document"], json!(replay.document));
         assert_eq!(stored["targets"], json!(replay.targets));
         if !replay.membership.is_empty() {
-            let states = replay.membership.iter().map(|c| &c.state);
-            assert_eq!(stored["members"], json!(states.collect::<Vec<_>>()));
+            assert_eq!(stored["members"], json!(replay.membership));
         }
         assert!(r.validate_document(key).await?.is_consistent);
     }
@@ -429,9 +428,9 @@ async fn stored(r: &Reactor, key: &DocumentKey) -> Result<Value> {
     assert_eq!(head["links"]["count"], 0);
     head["document"]["relationships"] = json!([]);
     head["document"]["folders"] = json!({});
-    let group = r.store().get("reactor.group", &key.document_id).await?;
-    let members = group.value.unwrap_or(json!([]));
-    let members = members.as_array().context("invalid members")?;
+    let group = format!("{}:{}:", key.document_id.len(), key.document_id);
+    let changes = r.store().scan("reactor.group-change", &group, None, 1000);
+    let members: Vec<_> = changes.await?.into_iter().map(|row| row.value).collect();
     let mut rows = vec![];
     for (scope, stream) in r.history(key).await?.streams {
         for op in stream {
@@ -450,7 +449,7 @@ async fn stored(r: &Reactor, key: &DocumentKey) -> Result<Value> {
     Ok(
         json!({"document":head["document"],"targets":head["targets"],"rows":rows,
         "hash":ph_wire::state_hash(&head["document"]["state"])?,
-        "members":members.iter().map(|m| &m["state"]).collect::<Vec<_>>()}),
+        "members":members}),
     )
 }
 

@@ -4,14 +4,16 @@ mod checkpoint;
 mod document;
 mod draft;
 mod links;
+mod members;
 mod placement;
 pub use checkpoint::Checkpoint;
 pub use links::{EdgeChange, Link};
+pub use members::{GroupMark, MemberChange, Membership};
 pub use placement::{DriveLayout, detach_file};
 mod replay;
 mod retraction;
 pub use document::{Created, Creation, Document, Edge, Header, ModelUnavailable, model_at};
-pub use replay::{Evidence, MemberChange, Projection, Replay, ReplayOptions, SubjectBindings};
+pub use replay::{Evidence, Projection, Replay, ReplayOptions, SubjectBindings};
 mod stream;
 
 pub use retraction::{Retractions, Targets, grouped_targets, is_content, is_header, targets};

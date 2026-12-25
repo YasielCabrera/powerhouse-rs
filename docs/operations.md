@@ -778,11 +778,13 @@ The command converts the old records, deletes expired receipts and gives the fre
 
 **The first start after an upgrade also converts the store** if the earlier version kept the children of a drive inside the record of the drive. This needs no command. It takes longer for a store with many documents, and it continues where it stopped after a crash. Stop every process of the earlier version before you start the new one, also when several servers share one PostgreSQL database.
 
-The same is true for the rows of analytics sources, if analytics is on. The server moves them before it accepts requests. It writes "preparing the stored analytics rows for this version" to the log. Connect does it in the browser before the first use.
+**The members of a group are stored as one record for each change now.** An earlier version stored the complete list again for each change. The first start converts these lists in small commits, also in the browser. A crash does no harm, because the next start goes on. If the server logs `cannot prepare group`, the old record is damaged. Edits that need this group then fail with `cannot be read`, until you stop the server and run `ph-rs rebuild`.
+
+The first start also converts the rows of analytics sources, if analytics is on. The server moves them before it accepts requests. It writes "preparing the stored analytics rows for this version" to the log. Connect does it in the browser before the first use.
 
 **The permissions of each document have a record of their own now.** The first start of this version divides the one record of the earlier version, and the log says so. It keeps every permission and takes less than a second for some thousand documents. The start works for a server with document permissions and for all others.
 
-**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` `` or an unsupported schema version. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
+**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` ``, `this version cannot read the stored records, version 2` or an unsupported schema version. This holds from the first step of the conversion on. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
 
 ### Tested load
 

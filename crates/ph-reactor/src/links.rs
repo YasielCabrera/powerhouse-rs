@@ -27,9 +27,13 @@ const REPLACED: &str = "reactor.link-replaced";
 const INCOMING: &str = "reactor.link-incoming";
 /// `<branch>:<hash of the type>:<document>`, every document by its type.
 const TYPES: &str = "reactor.type";
-/// The version of the stored records, beside the replay profile.
+/// The version of the stored records, beside the replay profile. An earlier
+/// release refuses a version that it does not know.
 pub(crate) const RECORDS: &str = "records";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
+/// The version whose documents have their links apart, but whose groups repeat
+/// the member list for each operation.
+const WITH_LINKS: u32 = 1;
 
 /// Which entries belong to a stored document.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,7 +356,7 @@ impl Reactor {
         });
         keys.collect()
     }
-    async fn prefixed(&self, namespace: &str, prefix: &str) -> Result<Vec<Entry>> {
+    pub(crate) async fn prefixed(&self, namespace: &str, prefix: &str) -> Result<Vec<Entry>> {
         let mut rows: Vec<Entry> = vec![];
         loop {
             let after = rows.last().map(|row| row.key.as_str());
@@ -659,8 +663,9 @@ impl Reactor {
     }
 
     /// Convert the records of a version that kept every link inside its
-    /// document. Each commit converts complete documents, so another process
-    /// can do the same work, and the next start continues after a stop.
+    /// document, and then those of its groups. Each commit converts complete
+    /// documents, so another process can do the same work, and the next start
+    /// continues after a stop.
     pub(crate) async fn upgrade_records(&self) -> Result<()> {
         if self.0.records_checked.load(Ordering::Acquire) {
             return Ok(());
@@ -668,11 +673,26 @@ impl Reactor {
         let _only = self.0.upgrading.lock().await;
         loop {
             let (revision, version) = self.record::<u32>(SETTINGS, RECORDS).await?;
+            if version == Some(WITH_LINKS) {
+                // First the version, so that an earlier release never reads a
+                // group whose record is gone.
+                let mut batch = Commit::default();
+                batch
+                    .guard(SETTINGS, RECORDS, revision)
+                    .put(SETTINGS, RECORDS, json!(VERSION));
+                self.begin_groups(&mut batch);
+                match self.store().commit(batch).await {
+                    Err(e) if e.is_conflict() => continue,
+                    result => result?,
+                };
+                continue;
+            }
             if let Some(version) = version {
                 ensure!(
                     version == VERSION,
                     "this version cannot read the stored records, version {version}"
                 );
+                self.upgrade_groups().await?;
                 self.0.records_checked.store(true, Ordering::Release);
                 return Ok(());
             }
@@ -699,7 +719,7 @@ impl Reactor {
             let mut batch = Commit::default();
             batch
                 .guard(SETTINGS, RECORDS, revision)
-                .put(SETTINGS, RECORDS, json!(VERSION));
+                .put(SETTINGS, RECORDS, json!(WITH_LINKS));
             match self.store().commit(batch).await {
                 Err(e) if e.is_conflict() => continue,
                 result => result?,

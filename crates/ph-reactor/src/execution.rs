@@ -1,15 +1,15 @@
 use crate::check::SavedRows;
 use crate::{
-    ACCOUNTS, ConsistencyToken, Document, DocumentKey, GROUP, GROUP_DIRTY, HEAD, History, Job,
-    JobStatus, Outcome, Projection, Reactor, ResultSet, SLUG, Targets, admission::Input,
-    links::Linked,
+    ACCOUNTS, ConsistencyToken, Document, DocumentKey, HEAD, History, Job, JobStatus, Outcome,
+    Projection, Reactor, ResultSet, SLUG, Targets, admission::Input, links::Linked,
+    members::OTHER_REFERENCES,
 };
 use anyhow::{Context, Result, ensure};
-use ph_history::{Evidence, MemberChange, Replay, SubjectBindings};
+use ph_history::{Evidence, Replay, SubjectBindings};
 use ph_policy::{GROUP_DOCUMENT_TYPE, mentioned_group_ids, referenced_group_ids};
 use ph_store::{Append, Commit, Event as Stored, Stream};
 use ph_wire::Fault;
-use ph_wire::{AUTH, Coordinate, Coordinates, DOCUMENT, GLOBAL, Row, parse_millis, timestamp};
+use ph_wire::{AUTH, Coordinate, Coordinates, DOCUMENT, Row, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -44,15 +44,17 @@ pub(crate) fn reference_key(group: &str, source: &str) -> String {
 impl Head {
     pub(crate) fn index_references(&self, batch: &mut Commit, remove: bool) {
         let h = &self.document.header;
-        if h.branch != "main" || h.document_type == GROUP_DOCUMENT_TYPE {
-            return;
-        }
+        let (namespace, name) = if h.branch != "main" || h.document_type == GROUP_DOCUMENT_TYPE {
+            (OTHER_REFERENCES, self.document.key().storage_key())
+        } else {
+            (crate::REFERENCES, h.id.clone())
+        };
         for group in &self.groups {
-            let slot = reference_key(group, &h.id);
+            let slot = reference_key(group, &name);
             if remove {
-                batch.delete(crate::REFERENCES, slot);
+                batch.delete(namespace, slot);
             } else {
-                batch.put(crate::REFERENCES, slot, json!(h.id));
+                batch.put(namespace, slot, json!(name));
             }
         }
     }
@@ -266,19 +268,10 @@ impl Reactor {
                 referenced.extend(referenced_group_ids(&op.action.input[field]["auth"]));
             }
         }
-        let mut evidence = Evidence {
+        let evidence = Evidence {
             bindings: accounts,
-            groups: BTreeMap::new(),
+            groups: self.memberships(&referenced, batch).await?,
         };
-        if self.config().replay.auth_groups {
-            for group in &referenced {
-                let (rev, values) = self.record::<Vec<MemberChange>>(GROUP, group).await?;
-                batch.guard(GROUP, group, rev);
-                evidence
-                    .groups
-                    .insert(group.clone(), values.unwrap_or_default());
-            }
-        }
         let registry = self.registry();
         let key = key.clone();
         let options = self.config().replay;
@@ -381,7 +374,7 @@ impl Reactor {
     }
 
     /// The new rows and their result. True if they only extend the head, and
-    /// `links` of the projection then has just their entries.
+    /// `links` and `membership` of the projection then have just their entries.
     async fn evaluate_input(
         &self,
         input: &Input,
@@ -403,7 +396,6 @@ impl Reactor {
                     .store()
                     .has_operations(&key.document_id, &key.branch, &ids)
                     .await?
-                && let Some(mut membership) = self.membership(head, batch).await?
             {
                 let registry = self.registry();
                 let options = self.config().replay;
@@ -415,7 +407,7 @@ impl Reactor {
                 next.bindings.clear();
                 next.document.relationships = self.named_edges(key, actions).await?;
                 let suffix = actions.to_vec();
-                if let Some((delta, mut projection, head)) = self
+                if let Some((delta, projection, head)) = self
                     .compute(move || {
                         let replay = Replay {
                             registry: &registry,
@@ -441,8 +433,6 @@ impl Reactor {
                     })
                     .await?
                 {
-                    membership.append(&mut projection.membership);
-                    projection.membership = membership;
                     return Ok((delta, projection, head, true));
                 }
             }
@@ -529,37 +519,6 @@ impl Reactor {
                 .await?;
         }
         Ok((delta, projection, head, false))
-    }
-
-    /// The member changes that precede an append. Documents that rely on a
-    /// group read them from its record. `None` asks for a full replay, because
-    /// the record does not end where the head does.
-    async fn membership(
-        &self,
-        head: &Head,
-        batch: &mut Commit,
-    ) -> Result<Option<Vec<MemberChange>>> {
-        let document = &head.document;
-        let key = document.key();
-        if document.header.document_type != GROUP_DOCUMENT_TYPE || key.branch != "main" {
-            return Ok(Some(vec![]));
-        }
-        let (revision, changes) = self
-            .record::<Vec<MemberChange>>(GROUP, &key.document_id)
-            .await?;
-        let changes = changes.unwrap_or_default();
-        let current = match changes.last() {
-            Some(last) => {
-                last.operation.index.checked_add(1) == Some(document.revision(GLOBAL))
-                    && last.state == document.state[GLOBAL]
-            }
-            None => document.revision(GLOBAL) == 0,
-        };
-        if !current {
-            return Ok(None);
-        }
-        batch.guard(GROUP, &key.document_id, revision);
-        Ok(Some(changes))
     }
 
     pub(crate) async fn execute_input(
@@ -895,9 +854,9 @@ impl Reactor {
             }
             batch.put(HEAD, key.storage_key(), json!(head));
             if document_type == GROUP_DOCUMENT_TYPE && key.branch == "main" {
-                batch
-                    .put(GROUP, &key.document_id, json!(projection.membership))
-                    .put(GROUP_DIRTY, &key.document_id, json!(job.id));
+                let changes = &projection.membership;
+                self.write_members(&key.document_id, changes, appended, batch)
+                    .await?;
             }
             for (id, dispatches) in &projection.dispatches {
                 // A replay reconstructs effects, but never schedules old ones.

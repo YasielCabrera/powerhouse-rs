@@ -1,11 +1,11 @@
 use crate::execution::Head;
 use crate::links::{Linked, Published};
 use crate::{
-    ConsistencyToken, Document, DocumentKey, Edge, GROUP, Job, MAX_TRIES, Reactor, Row, Subject,
-    Targets, VIEW, event_row, over_limit,
+    ConsistencyToken, Document, DocumentKey, Edge, Job, MAX_TRIES, Reactor, Row, Subject, Targets,
+    VIEW, event_row, over_limit,
 };
 use anyhow::{Context, Result, ensure};
-use ph_history::{MemberChange, grouped_targets};
+use ph_history::grouped_targets;
 use ph_policy::{Groups, ReadGate, referenced_group_ids};
 use ph_wire::Fault;
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, parse_millis};
@@ -160,24 +160,6 @@ impl Reactor {
                 if token.coordinates.iter().any(|c|c.document_id==key.document_id&&c.branch==key.branch))).await;
         }
         Ok(())
-    }
-
-    pub async fn groups(&self, state: &Value) -> Result<Groups> {
-        let mut groups = Groups::new();
-        if self.config().replay.auth_groups {
-            for id in referenced_group_ids(&state[AUTH]) {
-                let (_, rows) = self.record::<Vec<MemberChange>>(GROUP, &id).await?;
-                if let Some(last) = rows.and_then(|mut v| v.pop()) {
-                    groups.insert(id, last.state);
-                } else if let (_, Some(head)) = self.head(&DocumentKey::main(&id)).await?
-                    && head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
-                    && !head.document.deleted()
-                {
-                    groups.insert(id, head.document.state[GLOBAL].clone());
-                }
-            }
-        }
-        Ok(groups)
     }
 }
 

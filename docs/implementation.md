@@ -57,11 +57,18 @@ The log is the only record that cannot be lost. This table tells what the store 
 | `reactor.view` | The state that readers get, also without the relationships and folders | Yes, by `rebuild` |
 | `reactor.link` | One record for each relationship or folder of the document | Yes, by `rebuild` |
 | `reactor.link-incoming`, `reactor.type` | Indexes: the relationships by their target, and the documents by their type | Yes, by `rebuild`. A relationship that ended keeps a small mark, which a purge reads |
-| `reactor.group` | The members of a group after each change | Yes, by `rebuild` |
+| `reactor.group-members` | The revision of the members of a group. A change of the name does not raise it | Yes, by `rebuild` |
+| `reactor.group-change` | One record for each change of the members: its time and who came or left | Yes, by `rebuild` |
+| `reactor.auth-references`, `reactor.auth-references-apart` | Indexes: the documents that name a group. The second one has the documents on other branches, and groups | Yes, by `rebuild` |
 | `reactor.keyframe` | State, undo targets and checkpoint at one position. A read ignores a damaged one | Yes. The next writes add new ones |
 | `reactor.job`, `reactor.batch` | Receipts. Nothing reads them to decide a write, except that a waiting job reads the ones it depends on | No. [Deleted after a time](operations.md#storage-growth-and-cleanup) |
 
 An edit in the `global` or `local` scope continues from the checkpoint in the head, also after a model upgrade and in a group. A late action, an undo, a change in another scope and a document that refers to a group need a replay of the complete log.
+
+**The members of a group come from two places.** [Members](../crates/ph-reactor/src/members.rs) describes the records.
+
+- An access check uses the present members in the head of the group. It never reads the earlier changes.
+- A replay needs the members at the time of each operation, so it reads the records of the changes.
 
 **The records beside the log must not grow with the children of a drive.** A new child adds one `reactor.link` record and its index entries, in the commit that changes the head. The head tells how many entries belong to it, and a read adds them to the document. `get_bare` in the view skips them. Use it when the relationships are not needed, and `edges` or `sources` for those of one document. The first start after an upgrade [converts an older store](operations.md#storage-growth-and-cleanup). A [benchmark](qualification.md#growth-with-the-size-of-a-server) measures this kind of growth.
 
