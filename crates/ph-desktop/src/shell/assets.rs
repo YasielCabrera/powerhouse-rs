@@ -34,6 +34,18 @@ fn decode(bytes: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
     let rgba = info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight;
     rgba.then_some(([info.width as usize, info.height as usize], pixels))
 }
+/// `powerhouse.svg` with 128 pixels, for the systems where a window has an icon.
+/// macOS takes the icon of the bundle.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(crate) fn icon() -> IconData {
+    decode(include_bytes!("../../assets/powerhouse.png"))
+        .map(|([width, height], rgba)| IconData {
+            rgba,
+            width: width as u32,
+            height: height as u32,
+        })
+        .unwrap_or_default()
+}
 
 #[derive(Default)]
 pub(super) struct Assets(BTreeMap<Asset, TextureHandle>);
@@ -60,5 +72,6 @@ mod tests {
             let (size, pixels) = decode(asset.bytes()).unwrap();
             assert_eq!(pixels.len(), size[0] * size[1] * 4);
         }
+        assert_eq!((icon().width, icon().height), (128, 128));
     }
 }

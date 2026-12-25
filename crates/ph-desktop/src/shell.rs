@@ -32,6 +32,8 @@ mod documents;
 mod home;
 mod rail;
 mod settings;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use assets::icon;
 use assets::{Asset, Assets};
 use settings::Settings;
 
