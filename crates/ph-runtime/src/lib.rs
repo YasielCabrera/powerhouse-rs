@@ -11,7 +11,7 @@ mod management;
 pub use ph_identity::{Profile, Wallet, verify_credential, verify_issued_credential};
 mod network;
 mod owner;
-pub use owner::StoreInUse;
+pub use owner::{StoreInUse, Writer};
 mod registry;
 mod rotation;
 mod shutdown;
@@ -475,6 +475,11 @@ impl Runtime {
     /// an answer can have reached the store, so read caches again.
     pub fn regained(&self) -> watch::Receiver<u64> {
         self.owner.regained()
+    }
+    /// Changes when this process loses its store or has it again. The last
+    /// value stays after [`Self::lost`].
+    pub fn writer(&self) -> watch::Receiver<Writer> {
+        self.owner.state()
     }
     pub fn bearer(&self, duration: u64, audience: Option<&str>) -> Result<String> {
         self.token_provider(duration, audience.map(str::to_owned))()

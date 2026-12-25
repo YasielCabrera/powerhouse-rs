@@ -3,7 +3,7 @@
 mod outage;
 use anyhow::Result;
 use outage::{Outage, WRITER};
-use ph_runtime::{Builder, Config, Runtime};
+use ph_runtime::{Builder, Config, Runtime, Writer};
 use ph_sdk::{Action, Admission};
 use ph_store::{Commit, Store, StoreError};
 use serde_json::json;
@@ -55,9 +55,15 @@ async fn a_writer_continues_after_an_outage_that_is_longer_than_its_lease() -> R
     let refused = timeout(Duration::from_millis(500), put(&node, "during")).await?;
     assert!(matches!(refused, Err(StoreError::LeaseLost(_))));
     assert!(!node.lost().is_cancelled());
+    let writer = node.writer();
+    until("the outage is known", || {
+        *writer.borrow() == Writer::Waiting
+    })
+    .await;
 
     store.down.store(false, SeqCst);
     until("the lease comes back", || node.store().writable()).await;
+    until("the end is known", || *writer.borrow() == Writer::Ready).await;
     assert!(regained.has_changed()?);
     put(&node, "after").await?;
     assert_eq!(stored(&store).await, "after");
@@ -104,6 +110,7 @@ async fn replaced(release: bool) -> Result<()> {
     }
     store.down.store(false, SeqCst);
     until("the writer stops", || node.lost().is_cancelled()).await;
+    assert_eq!(*node.writer().borrow(), Writer::Taken);
     assert!(!node.store().writable());
     let sent = store.commits.load(SeqCst);
     assert!(matches!(
@@ -134,6 +141,18 @@ async fn a_writer_never_writes_again_after_another_process_took_the_lease() -> R
 #[tokio::test]
 async fn a_writer_never_writes_again_after_another_process_wrote_and_left() -> Result<()> {
     replaced(true).await
+}
+
+#[tokio::test]
+async fn a_store_that_needs_a_new_start_ends_the_writer() -> Result<()> {
+    let store = Outage::new();
+    let node = open(&store).await?;
+    assert_eq!(*node.writer().borrow(), Writer::Ready);
+    store.broken.store(true, SeqCst);
+    store.down.store(true, SeqCst);
+    until("the writer stops", || node.lost().is_cancelled()).await;
+    assert_eq!(*node.writer().borrow(), Writer::Broken);
+    Ok(())
 }
 
 #[tokio::test]

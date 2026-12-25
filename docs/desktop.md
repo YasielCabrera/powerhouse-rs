@@ -104,6 +104,7 @@ An app that used an earlier version of the SDK needs these changes:
 | `Snapshot::operations` with the whole history                                                                       | It has the newest 50 operations, with the results of the time when they were stored: a later change of a group is not in `denied_reason`. For the others call `session.client.read().recent_operations(&key, snapshot.older.as_ref(), 50)` in a task, and again with `older` of its result until that is `None` |
 | `Command::Connect`, `Account`, `Import`, `Export`, `Attach` and `SaveAttachment` one after the other with the edits | They run beside the edits. `Update::Jobs` has the ones that run, and `Command::Cancel` ends one. A `match` on `Update` needs an arm for `Jobs`. `Workspace::apply` still waits for the end                                                                                                                      |
 | A `match` on `Update` without `Uploads` and `Told`                                                                  | `Uploads` has the files that go to a drive. Send `Command::Upload` to change them. `Told` has a short message for the person                                                                                                                                                                                    |
+| `Update::Closed` when another program has the store | `Update::Writer` tells that, and also when the store does not answer. `Closed` now means that nobody works for the window any more. A `match` on `Update` needs an arm for `Writer` |
 | `Snapshot::documents` and `visible` with a list of `Item`                                                           | They have shared lists of shared items: `Arc<Vec<Arc<Item>>>`                                                                                                                                                                                                                                                   |
 | `Snapshot::folders` with nodes of a drive                                                                           | Each `Folder` has its node and the number of its files, and reads like the node                                                                                                                                                                                                                                 |
 | `Command::Folder` stays where it is                                                                                 | It also opens the new folder                                                                                                                                                                                                                                                                                    |
@@ -261,9 +262,19 @@ Escape or the arrow closes the history.
 | **Document version not supported**                                   | The document is newer than the model. Update the package                                                                                                                                                |
 | **No editor available**                                              | The model is there, but no editor. The document stays complete, and you can still download it and read its history. Its menu in **Settings**, **All documents** has both                                |
 | A message of the editor in the middle of the page                    | The editor stopped. Open the document again, or select another editor                                                                                                                                   |
-| **Lost connection to the server**                                    | The last exchange failed. **Reload** tries it at once                                                                                                                                                   |
-| **Lost connection to the reactor**                                   | Another window or program has the documents of this profile now. **Reload** starts the app again                                                                                                        |
 | A dialog instead of the window                                       | The app could not open its documents. **Reload** starts it again                                                                                                                                        |
+
+A message at the top of the window means that the app lost its store. It has the cases and the text of Connect:
+
+| Message | When it comes | What to do |
+| --- | --- | --- |
+| **Lost connection to the reactor** | The part of the app that works with the documents stopped | **Reload** starts the app again |
+| **Waiting for another window** | Another window or program took the documents of this profile, for example after the computer slept. Connect calls it another tab | Close the other one, then select **Reload** |
+| **Local storage is unusable** | The store does not answer, for example because the disk is full or away. The app asks again, and the message goes when the store is back | Wait, select **Reload**, or start with an empty store: **Clear storage** asks first |
+
+Connect also has a message for a worker that did not load, and one for tabs with different versions. The native app opens no window without its documents: a dialog gives the reason. One profile has only one window, so there are no different versions.
+
+A server that does not answer is not in this message, as in Connect. The documents are on your computer, so you can continue. The icon beside a document shows that a server does not have it yet, and **Settings**, **Sync** has the reason.
 
 #### See the actions and the state
 

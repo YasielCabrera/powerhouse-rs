@@ -150,6 +150,19 @@ const screens = {
     ...{ size: wide, drives: 3, person: "Ada" },
     steps: [...account, ...click(120, 588), "move 700 700"],
   },
+  ...Object.fromEntries(
+    ["lost", "held", "unusable"].map((state) => [
+      "connection-" + state,
+      {
+        ...{ size: wide, drives: 3, over: state },
+        pretend: ["--connection", state, "--stored"],
+      },
+    ]),
+  ),
+  "connection-narrow": {
+    ...{ size: narrow, drives: 3, over: "unusable" },
+    pretend: ["--connection", "unusable", "--stored"],
+  },
   "drive-empty": { size: wide, drives: 3, page: "Research" },
   drive: { size: wide, ...studio },
   "drive-narrow": { size: narrow, ...studio },
@@ -268,12 +281,6 @@ const screens = {
     face: "missing",
     pretend: ["--model", "lab/sprint=none"],
     native: [...click(1140, 23), "move 1199 779"],
-  },
-  "document-lost-store": {
-    size: wide,
-    ...plan,
-    face: "lost",
-    pretend: ["--lost", "--without-editors"],
   },
   "document-stopped-editor": {
     size: wide,
@@ -498,6 +505,21 @@ async function draw(page, origin, face, packages) {
   );
   await page.waitForSelector("#ready", { state: "attached", timeout: 10000 });
 }
+/** Draw a part of Connect over a page that stays as it is. */
+async function cover(page, origin, face) {
+  await serve(page, origin);
+  await page.evaluate((face) => {
+    window.LOOK = { face };
+    const over = document.createElement("div");
+    over.id = "gallery";
+    document.body.append(over);
+    const script = document.createElement("script");
+    script.type = "module";
+    script.src = "/look.js?" + face;
+    document.head.append(script);
+  }, face);
+  await page.waitForSelector("#ready", { state: "attached", timeout: 10000 });
+}
 async function gallery(page, origin, _screen, name) {
   script ??= await bundle();
   const html = await (await fetch(origin)).text();
@@ -714,6 +736,7 @@ async function start(page, origin, screen) {
     await draw(page, origin, screen.face, packages);
   await page.evaluate(() => document.activeElement?.blur());
   if (screen.person !== undefined) await signIn(page, screen.person);
+  if (screen.over) await cover(page, origin, screen.over);
   if (screen.modal) await show(page, screen.modal, place);
   if (screen.opens)
     await page.evaluate(

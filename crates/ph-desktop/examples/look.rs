@@ -40,7 +40,7 @@ struct Options {
     #[arg(long)]
     broken: Option<String>,
     #[arg(long)]
-    lost: bool,
+    connection: Option<String>,
     /// Open this dialog, for example `drive-settings`.
     #[arg(long)]
     dialog: Option<String>,
@@ -109,7 +109,7 @@ fn main() -> Result<()> {
                     without_editors: options.without_editors,
                     developer: options.developer,
                     broken: options.broken,
-                    lost: options.lost,
+                    connection: options.connection,
                     dialog: options.dialog,
                     person: options.person.map(|person| {
                         let (name, address) = person.rsplit_once('=').unwrap_or_default();

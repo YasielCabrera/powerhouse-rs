@@ -18,6 +18,8 @@ pub struct Outage {
     pub inner: MemoryStore,
     /// While true, no request reaches the database.
     pub down: AtomicBool,
+    /// While true, only a new start can reach the database again.
+    pub broken: AtomicBool,
     /// The next commit to this namespace reaches the database, and its answer
     /// is lost.
     pub silent: Mutex<Option<&'static str>>,
@@ -63,6 +65,9 @@ impl Outage {
 
 #[async_trait]
 impl Store for Outage {
+    async fn healthy(&self) -> bool {
+        !self.broken.load(SeqCst)
+    }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
         self.connect()?.get(namespace, key).await
     }

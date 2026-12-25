@@ -30,6 +30,7 @@ use std::{
 mod about;
 mod account;
 pub(crate) mod assets;
+mod connection;
 mod document;
 mod documents;
 mod drive;
@@ -109,7 +110,7 @@ pub(crate) struct Shell {
     current: BTreeSet<DocumentKey>,
     missing: missing::Missing,
     /// Another program has the store now.
-    lost: bool,
+    connection: connection::Connection,
     search: String,
     dialog: Option<DialogState>,
     /// The documents that the system opened. They wait for a drive.
@@ -177,7 +178,7 @@ impl Shell {
             upgrade: None,
             current: Default::default(),
             missing: Default::default(),
-            lost: false,
+            connection: Default::default(),
             search: String::new(),
             dialog: None,
             offered: vec![],
@@ -232,7 +233,8 @@ impl Shell {
                     self.statuses = Default::default();
                     self.account = Default::default();
                 }
-                Update::Closed => self.lost = true,
+                Update::Writer(writer) => self.connection.writer = writer,
+                Update::Closed => self.connection.closed = true,
                 Update::Saved => {
                     // An error stays until the person closes it.
                     self.saved = Some(Instant::now());
@@ -351,7 +353,7 @@ impl Shell {
         if let Some(message) = it.broken {
             self.web.fail(&self.data, message);
         }
-        self.lost = it.lost;
+        self.connection.pretend(it.connection.as_deref());
         if let Some((name, address)) = it.person {
             let account = &mut Arc::make_mut(&mut self.data).account;
             account.name = Some(name).filter(|name| !name.is_empty());
@@ -623,6 +625,7 @@ fn rows(ui: &mut Ui, count: usize, height: f32, line: f32, mut add: impl FnMut(&
 impl Shell {
     fn window(&mut self, ui: &mut Ui) {
         self.missing_banner(ui);
+        self.connection_banner(ui.ctx());
         self.rail(ui);
         match (self.page(), self.settings) {
             (Page::Settings, Some(tab)) => self.plain(ui, |shell, ui| shell.settings(ui, tab)),

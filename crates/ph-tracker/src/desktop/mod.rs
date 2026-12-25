@@ -15,7 +15,7 @@ use ph_desktop::{
     Command, Config, Desktop, Session, Update, Workspace, eframe,
     egui::*,
     icons as icon,
-    runtime::Peer,
+    runtime::{Peer, Writer},
     sdk::{Action, DocumentKey, Filter, system_models},
     start::Report,
     workspace::Snapshot,
@@ -270,9 +270,13 @@ impl Window {
                     self.syncing = false;
                     self.channels.fail(channel, error);
                 }
-                Update::Closed => {
+                Update::Writer(Writer::Taken) => {
                     self.notice = Some("This workspace is now owned by another process.".into())
                 }
+                Update::Closed if self.notice.is_none() => {
+                    self.notice = Some("This workspace stopped. Start the app again.".into())
+                }
+                Update::Writer(_) | Update::Closed => {}
             }
         }
     }

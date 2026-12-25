@@ -94,8 +94,8 @@ pub struct Pretend {
     pub developer: bool,
     /// The message of an editor that stopped.
     pub broken: Option<String>,
-    /// Another program has the store.
-    pub lost: bool,
+    /// The reactor is `lost`, or its store is `held` or `unusable`.
+    pub connection: Option<String>,
     /// Open `drive-settings` or `delete-drive` for the open drive, or
     /// `no-access` or `newer`, which need a certain server or file.
     pub dialog: Option<String>,
