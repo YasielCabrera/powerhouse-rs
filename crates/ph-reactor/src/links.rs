@@ -48,6 +48,21 @@ struct Slot {
     link: Link,
 }
 
+/// How far a caller has read the links of a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkPosition(Linked);
+
+/// A document without its links, and the links that a caller has not read.
+#[derive(Clone, Debug)]
+pub struct Followed {
+    pub document: Document,
+    pub links: Vec<Link>,
+    /// The links follow the ones that the caller has. Otherwise a replay
+    /// changed those, and these are all links.
+    pub continued: bool,
+    pub position: LinkPosition,
+}
+
 /// An entry that a replay replaced, and the first generation without it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Replaced {
@@ -190,15 +205,20 @@ impl Reactor {
     /// The entries of a stored document, or `None` if they changed since. The
     /// caller then reads the document again.
     async fn slots(&self, key: &str, at: Linked) -> Result<Option<Vec<Slot>>> {
-        if at.count == 0 {
+        self.slots_from(key, at, 0).await
+    }
+    /// Like `slots`, without the entries before this position.
+    async fn slots_from(&self, key: &str, at: Linked, first: usize) -> Result<Option<Vec<Slot>>> {
+        let count = (at.count as usize).saturating_sub(first);
+        if count == 0 {
             return Ok(Some(vec![]));
         }
         let prefix = format!("{key}:");
-        let mut slots: Vec<Slot> = Vec::with_capacity(at.count as usize);
+        let mut slots: Vec<Slot> = Vec::with_capacity(count);
         let mut old = None;
-        let mut after = None;
-        while slots.len() < at.count as usize {
-            let limit = (at.count - slots.len() as u32).min(1024);
+        let mut after = first.checked_sub(1).map(|before| slot(key, before));
+        while slots.len() < count {
+            let limit = (count - slots.len()).min(1024) as u32;
             let page = self.store().scan(LINKS, &prefix, after.as_deref(), limit);
             let page = page.await?;
             after = page.last().map(|row| row.key.clone());
@@ -206,13 +226,13 @@ impl Reactor {
                 break;
             }
             for row in page {
-                if row.key != slot(key, slots.len()) {
+                if row.key != slot(key, first + slots.len()) {
                     return Ok(None);
                 }
                 slots.push(serde_json::from_value(row.value)?);
             }
         }
-        for position in 0..at.count as usize {
+        for position in 0..count {
             if slots
                 .get(position)
                 .is_some_and(|s| s.generation <= at.generation)
@@ -229,7 +249,7 @@ impl Reactor {
                 }
             };
             let row = old
-                .remove(&position)
+                .remove(&(first + position))
                 .filter(|old| old.slot.generation <= at.generation && at.generation < old.until);
             let Some(Replaced { slot: row, .. }) = row else {
                 return Ok(None);
@@ -253,6 +273,25 @@ impl Reactor {
         let Some(slots) = slots else { return Ok(false) };
         document.set_links(slots.into_iter().map(|slot| slot.link));
         Ok(true)
+    }
+    /// The links after a position, or `None` to read the document again.
+    pub(crate) async fn follow(
+        &self,
+        document: Document,
+        at: Linked,
+        seen: Option<LinkPosition>,
+    ) -> Result<Option<Followed>> {
+        let seen = seen.map(|seen| seen.0);
+        let seen = seen.filter(|s| s.generation == at.generation && s.count <= at.count);
+        let first = seen.map_or(0, |seen| seen.count as usize);
+        let key = document.key().storage_key();
+        let slots = self.slots_from(&key, at, first).await?;
+        Ok(slots.map(|slots| Followed {
+            document,
+            links: slots.into_iter().map(|slot| slot.link).collect(),
+            continued: seen.is_some(),
+            position: LinkPosition(at),
+        }))
     }
     /// Like `head`, with the links of the document.
     pub(crate) async fn linked_head(&self, key: &DocumentKey) -> Result<(u64, Option<Head>)> {

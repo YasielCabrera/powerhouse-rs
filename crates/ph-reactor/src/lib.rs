@@ -27,6 +27,7 @@ mod structure;
 pub use scheduler::WorkerStats;
 pub mod keyframes;
 mod links;
+pub use links::{Followed, LinkPosition};
 mod maintenance;
 mod members;
 mod paging;

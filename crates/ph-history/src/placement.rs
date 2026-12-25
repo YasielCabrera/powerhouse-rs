@@ -3,7 +3,7 @@
 //! record on its own must never make a child readable or deletable.
 use crate::{Document, Edge};
 use anyhow::{Context, Result, ensure};
-use ph_drive::{self as drive, CHILD, Child, Kind, Listing, Node, Row, document_drive};
+use ph_drive::{self as drive, CHILD, Child, Kind, Listing, Live, Node, Row, document_drive};
 use ph_wire::{Action, DOCUMENT, DocumentKey, GLOBAL, Relationship, parse_millis};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,8 +43,8 @@ impl Document {
         self.folders.retain_files(keep);
     }
 
-    /// The name, deletion and type that a drive listing needs.
-    fn child(&self, linked: bool) -> Result<Child> {
+    /// The names, deletion and type that a drive listing needs.
+    pub fn child(&self) -> Result<Child> {
         let previous = self.renames.iter().map(|(_, name)| name);
         let mut names = previous.chain([&self.header.name]).cloned();
         let name = names.next().unwrap_or_default();
@@ -59,7 +59,7 @@ impl Document {
                 .map(parse_millis)
                 .transpose()?,
             document_type: self.header.document_type.clone(),
-            linked,
+            linked: false,
         })
     }
 }
@@ -83,6 +83,8 @@ pub struct DriveLayout {
     /// Folders and files that the state of a document-drive declares.
     records: BTreeMap<String, Node>,
     folders: Listing,
+    /// Every relationship has its row, so later rows can follow.
+    complete: bool,
 }
 
 impl DriveLayout {
@@ -98,6 +100,7 @@ impl DriveLayout {
                     let input = json!({"targetId":edge.target_id,
                         "relationshipType":edge.relationship_type,"metadata":edge.metadata});
                     let at = parse_millis(&edge.created_at)?;
+                    layout.complete = false;
                     layout.tree.push(at, "ADD_RELATIONSHIP", input);
                 }
                 let links = layout.links.entry(edge.target_id.clone());
@@ -140,6 +143,7 @@ impl DriveLayout {
                 .cloned()
                 .collect(),
             records,
+            complete: true,
         })
     }
     fn structured(&self) -> bool {
@@ -160,15 +164,24 @@ impl DriveLayout {
         }
     }
     pub fn listing(&self, documents: &BTreeMap<String, Document>) -> Result<Listing> {
+        let mut children = BTreeMap::new();
+        for id in self.files() {
+            if let Some((id, doc)) = documents.get_key_value(id)
+                && !(self.structured() && doc.deleted())
+            {
+                children.insert(id.clone(), doc.child()?);
+            }
+        }
+        self.nodes(children)
+    }
+    /// Like `listing`, for a caller that keeps only the needed part of each
+    /// document.
+    pub fn nodes(&self, children: BTreeMap<String, Child>) -> Result<Listing> {
         let drive = &self.key.document_id;
         if !self.structured() {
-            let children = self
-                .files()
-                .into_iter()
-                .filter_map(|id| documents.get_key_value(id))
-                .map(|(id, doc)| Ok((id.clone(), doc.child(self.links.contains_key(id))?)))
-                .collect::<Result<_>>()?;
-            return Ok(self.tree.listing(drive, edges(&self.model), &children));
+            return Ok(self
+                .tree
+                .listing(drive, edges(&self.model), self.linked(children)));
         }
         let created = self.tree.created();
         let mut nodes: Vec<_> = self
@@ -178,7 +191,7 @@ impl DriveLayout {
             .cloned()
             .collect();
         for (id, edge) in &self.links {
-            let Some(doc) = documents.get(id).filter(|doc| !doc.deleted()) else {
+            let Some(child) = children.get(id).filter(|child| child.deleted.is_none()) else {
                 continue;
             };
             let record = self.records.get(id);
@@ -187,14 +200,14 @@ impl DriveLayout {
             }
             let mut node = record.cloned().unwrap_or_else(|| Node {
                 id: id.clone(),
-                name: doc.header.name.clone(),
+                name: child.latest().into(),
                 kind: Kind::File,
                 drive_id: drive.clone(),
                 parent_folder: edge.metadata["parentFolderId"].as_str().map(str::to_owned),
                 document_type: None,
                 created: 0,
             });
-            node.document_type = Some(doc.header.document_type.clone());
+            node.document_type = Some(child.document_type.clone());
             node.created = parse_millis(&edge.created_at)?;
             nodes.push(node);
         }
@@ -204,6 +217,20 @@ impl DriveLayout {
             }
         }
         Ok(nodes.into_iter().collect())
+    }
+    /// The nodes for a caller that continues with the rows of later links.
+    /// `None` if the model or an earlier version does not store all rows. Such
+    /// a drive needs a new listing after each change.
+    pub fn live(&self, children: BTreeMap<String, Child>) -> Option<Live> {
+        let (drive, edges) = (&self.key.document_id, edges(&self.model));
+        (self.complete && !self.structured())
+            .then(|| self.tree.live(drive, edges, self.linked(children)))
+    }
+    fn linked(&self, mut children: BTreeMap<String, Child>) -> BTreeMap<String, Child> {
+        for (id, child) in &mut children {
+            child.linked = self.links.contains_key(id);
+        }
+        children
     }
     pub fn mkdir(&self, id: &str, name: &str, parent: Option<&str>) -> Action {
         if self.structured() {

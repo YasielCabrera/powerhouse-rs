@@ -1,5 +1,6 @@
 use crate::{
-    Action, Client, Creation, Document, DocumentKey, Relationship, View, WriteHandle, WriteSet,
+    Action, Client, Creation, Document, DocumentKey, Filter, Relationship, View, WriteHandle,
+    WriteSet,
 };
 use anyhow::{Context, Result, ensure};
 use ph_drive::{Kind, Listing, Node};
@@ -22,16 +23,21 @@ pub async fn listing_for(
     visible: impl Fn(&str) -> bool,
 ) -> Result<Listing> {
     let layout = DriveLayout::read(&view.require(key).await?)?;
-    let mut documents = BTreeMap::new();
-    for id in layout.files() {
-        let child = DocumentKey::new(id, &key.branch);
-        if visible(id)
-            && let Some(doc) = view.get_scopes(&child, None, true).await?
-        {
-            documents.insert(id.to_owned(), doc);
-        }
-    }
-    layout.listing(&documents)
+    let ids = layout.files().into_iter().filter(|id| visible(id));
+    let filter = Filter {
+        branch: Some(key.branch.clone()),
+        include_deleted: true,
+        ..Default::default()
+    };
+    let mut children = BTreeMap::new();
+    let mut failed = None;
+    let each = |doc: Document| match doc.child() {
+        Ok(child) => drop(children.insert(doc.header.id, child)),
+        Err(error) => failed = Some(error),
+    };
+    view.each_of(ids, &filter, each).await?;
+    failed.map_or(Ok(()), Err)?;
+    layout.nodes(children)
 }
 
 /// The files and folders of one drive.
@@ -58,14 +64,33 @@ impl Drive {
             .cloned()
             .context("NodeNotFoundError")
     }
-    async fn parent(&self, folder: Option<&str>) -> Result<()> {
-        if let Some(folder) = folder {
+    /// Check a parent folder without the documents of the drive.
+    async fn parent(&self, layout: &DriveLayout, folder: Option<&str>) -> Result<()> {
+        if let Some(folder) = folder
+            && layout.folders().get(folder).is_none()
+        {
             ensure!(
                 self.node(folder).await?.kind == Kind::Folder,
                 "expected parent folder"
             )
         }
         Ok(())
+    }
+    /// Find a file or a folder without the other documents of the drive. The
+    /// number in its name can be another one.
+    async fn alone(&self, layout: &DriveLayout, id: &str) -> Result<Node> {
+        if let Some(folder) = layout.folders().get(id) {
+            return Ok(folder.clone());
+        }
+        let key = DocumentKey::new(id, &self.key.branch);
+        let document = match layout.files().contains(id) {
+            true => self.client.read().bare(&key, true).await?,
+            false => None,
+        };
+        let document = document.map(|doc| Ok((id.to_owned(), doc.child()?)));
+        let children = document.into_iter().collect::<Result<_>>()?;
+        let nodes = layout.nodes(children)?;
+        nodes.get(id).cloned().context("NodeNotFoundError")
     }
     async fn records(&self) -> Result<DriveLayout> {
         let doc = self.client.read().require(&self.key).await?;
@@ -113,12 +138,21 @@ impl Drive {
         name: &str,
         parent: Option<&str>,
     ) -> Result<(Node, WriteSet)> {
-        self.parent(parent).await?;
+        let receipt = self.put_folder(id, name, parent).await?;
+        Ok((self.node(id).await?, receipt))
+    }
+    /// Add a folder with a new ID. Like [`Self::put`], [`Self::set_name`] and
+    /// [`Self::set_parent`], this does not answer with the node, because its
+    /// name can depend on all documents of the drive. A caller that keeps a
+    /// listing then waits less in a large drive.
+    pub async fn put_folder(&self, id: &str, name: &str, parent: Option<&str>) -> Result<WriteSet> {
+        let layout = self.records().await?;
+        self.parent(&layout, parent).await?;
         ensure!(!name.trim().is_empty(), "missing folder name");
-        let h = self
-            .commit(vec![self.records().await?.mkdir(id, name, parent)])
-            .await?;
-        Ok((self.node(id).await?, h.into()))
+        Ok(self
+            .commit(vec![layout.mkdir(id, name, parent)])
+            .await?
+            .into())
     }
     /// Add an existing document as a file.
     pub async fn add(&self, child: &Document, parent: Option<&str>) -> Result<Node> {
@@ -130,19 +164,23 @@ impl Drive {
         child: &Document,
         parent: Option<&str>,
     ) -> Result<(Node, WriteSet)> {
+        let receipt = self.put(child, parent).await?;
+        Ok((self.node(&child.header.id).await?, receipt))
+    }
+    /// Add an existing document without reading the others.
+    pub async fn put(&self, child: &Document, parent: Option<&str>) -> Result<WriteSet> {
         ensure!(
             self.key.branch == child.header.branch,
             "drive and document branch mismatch"
         );
-        self.parent(parent).await?;
+        let records = self.records().await?;
+        self.parent(&records, parent).await?;
         let key = self.client.reactor().resolve(&self.key).await?;
         let child = self.client.read().require(&child.key()).await?;
         ensure!(key != child.key(), "cannot add drive to itself");
-        let records = self.records().await?;
         let h = &child.header;
         let actions = records.attach(&h.id, &h.name, &h.document_type, parent)?;
-        let h = self.commit(actions).await?;
-        Ok((self.node(&child.header.id).await?, h.into()))
+        Ok(self.commit(actions).await?.into())
     }
     /// Create a document as a file of this drive.
     pub async fn create(&self, model: &str, name: &str, parent: Option<&str>) -> Result<Document> {
@@ -185,7 +223,8 @@ impl Drive {
         parent: Option<&str>,
         protected: bool,
     ) -> Result<Document> {
-        self.parent(parent).await?;
+        let records = self.records().await?;
+        self.parent(&records, parent).await?;
         let options = Creation {
             name: name.into(),
             branch: self.key.branch.clone(),
@@ -204,10 +243,7 @@ impl Drive {
             options
         };
         let created = options.prepare(descriptor, self.client.reactor().identity())?;
-        let changes =
-            self.records()
-                .await?
-                .attach(&created.key.document_id, name, model, parent)?;
+        let changes = records.attach(&created.key.document_id, name, model, parent)?;
         // The relationship writes to the drive in the same durable ticket
         // as the child's genesis. A structured drive's file-node operation
         // follows only once that ticket has been applied.
@@ -236,34 +272,28 @@ impl Drive {
     }
     /// As [`Self::rename`], with the jobs of the write.
     pub async fn rename_with_receipt(&self, id: &str, name: &str) -> Result<(Node, WriteSet)> {
-        let node = self.node(id).await?;
+        let receipt = self.set_name(id, name).await?;
+        Ok((self.node(id).await?, receipt))
+    }
+    /// Rename a file or a folder without reading the others.
+    pub async fn set_name(&self, id: &str, name: &str) -> Result<WriteSet> {
+        let layout = self.records().await?;
+        let node = self.alone(&layout, id).await?;
         ensure!(!name.trim().is_empty(), "missing node name");
-        let changes = self
-            .records()
-            .await?
-            .rename(&node, name)
-            .into_iter()
-            .collect::<Vec<_>>();
-        let result = if node.kind == Kind::File {
-            self.check(&changes).await?;
-            let key = DocumentKey::new(id, &self.key.branch);
-            let h = self
-                .client
-                .execute(
-                    &key,
-                    vec![Action::new("SET_NAME", serde_json::json!({"name":name}))],
-                )
-                .await?;
-            h.readable().await?.ensure_applied()?;
-            let mut result = WriteSet::from(h);
-            if !changes.is_empty() {
-                result.related.push(self.commit(changes).await?);
-            }
-            result
-        } else {
-            self.commit(changes).await?.into()
-        };
-        Ok((self.node(id).await?, result))
+        let changes: Vec<_> = layout.rename(&node, name).into_iter().collect();
+        if node.kind == Kind::Folder {
+            return Ok(self.commit(changes).await?.into());
+        }
+        self.check(&changes).await?;
+        let key = DocumentKey::new(id, &self.key.branch);
+        let action = Action::new("SET_NAME", serde_json::json!({"name":name}));
+        let job = self.client.execute(&key, vec![action]).await?;
+        job.readable().await?.ensure_applied()?;
+        let mut result = WriteSet::from(job);
+        if !changes.is_empty() {
+            result.related.push(self.commit(changes).await?);
+        }
+        Ok(result)
     }
     /// Move a file or a folder. No parent is the top of the drive.
     pub async fn move_node(&self, id: &str, parent: Option<&str>) -> Result<Node> {
@@ -275,18 +305,18 @@ impl Drive {
         id: &str,
         parent: Option<&str>,
     ) -> Result<(Node, WriteSet)> {
-        self.parent(parent).await?;
-        let node = self.node(id).await?;
+        let receipt = self.set_parent(id, parent).await?;
+        Ok((self.node(id).await?, receipt))
+    }
+    /// Move a file or a folder without reading the others.
+    pub async fn set_parent(&self, id: &str, parent: Option<&str>) -> Result<WriteSet> {
         let doc = self.client.read().require(&self.key).await?;
-        let changes = Self::layout(&doc)?.relocate(
-            &node,
-            parent,
-            doc.relationships
-                .iter()
-                .filter(|e| e.target_id == id)
-                .map(|e| e.relationship_type.as_str()),
-        )?;
-        let h = self.commit(changes).await?;
-        Ok((self.node(id).await?, h.into()))
+        let layout = Self::layout(&doc)?;
+        self.parent(&layout, parent).await?;
+        let node = self.alone(&layout, id).await?;
+        let edges = doc.relationships.iter().filter(|e| e.target_id == id);
+        let edges = edges.map(|e| e.relationship_type.as_str());
+        let changes = layout.relocate(&node, parent, edges)?;
+        Ok(self.commit(changes).await?.into())
     }
 }

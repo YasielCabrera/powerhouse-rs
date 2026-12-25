@@ -12,7 +12,10 @@
 use crate::{Kind, Listing, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Actions of `powerhouse/document-drive`. TypeScript also applies them to the
 /// tree of a Reactor Drive, whose model ignores them.
@@ -41,6 +44,15 @@ impl Row {
             kind: kind.into(),
             input,
         }
+    }
+    /// The file that this row adds or removes.
+    fn file(&self) -> Option<&str> {
+        let key = match self.kind.as_str() {
+            "ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP" | "COPY_NODE" => "targetId",
+            "ADD_FILE" => "id",
+            _ => return None,
+        };
+        filled(&self.input, key)
     }
 }
 
@@ -103,14 +115,18 @@ pub struct Child {
     pub linked: bool,
 }
 
+impl Child {
+    /// The name now.
+    pub fn latest(&self) -> &str {
+        self.renames.last().map_or(&self.name, |(_, name)| name)
+    }
+}
+
 fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input[key].as_str()
 }
 fn filled<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     text(input, key).filter(|id| !id.is_empty())
-}
-fn owned(value: Option<&str>) -> Option<String> {
-    value.map(str::to_owned)
 }
 
 impl Tree {
@@ -122,14 +138,7 @@ impl Tree {
     }
     /// Forget the files that `keep` refuses.
     pub fn retain_files(&mut self, keep: impl Fn(&str) -> bool) {
-        self.0.retain(|row| {
-            let key = match row.kind.as_str() {
-                "ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP" | "COPY_NODE" => "targetId",
-                "ADD_FILE" => "id",
-                _ => return true,
-            };
-            filled(&row.input, key).is_none_or(&keep)
-        });
+        self.0.retain(|row| row.file().is_none_or(&keep));
     }
     /// Every document that the drive has or had a relationship to.
     pub fn files(&self) -> BTreeSet<&str> {
@@ -160,86 +169,113 @@ impl Tree {
     pub fn listing(
         &self,
         drive: &str,
-        edges: &[&str],
-        children: &BTreeMap<String, Child>,
+        edges: &'static [&'static str],
+        children: BTreeMap<String, Child>,
     ) -> Listing {
-        enum Event<'a> {
-            Name(&'a str),
-            Deleted,
-        }
-        let mut events: Vec<_> = children
-            .iter()
-            .flat_map(|(id, child)| {
-                let names = child
-                    .renames
-                    .iter()
-                    .map(|(at, name)| (*at, Event::Name(name)));
-                let deleted = child.deleted.map(|at| (at, Event::Deleted));
-                names.chain(deleted).map(move |(at, event)| (at, id, event))
-            })
-            .collect();
-        events.sort_by_key(|(at, ..)| *at);
-        let mut events = events.into_iter().peekable();
-        let mut fold = Fold {
-            drive,
+        let live = self.live(drive, edges, children);
+        live.nodes.keys().filter_map(|id| live.node(id)).collect()
+    }
+    /// Like `listing`, for a caller that continues with later rows.
+    pub fn live(
+        &self,
+        drive: &str,
+        edges: &'static [&'static str],
+        children: BTreeMap<String, Child>,
+    ) -> Live {
+        let mut live = Live {
+            drive: drive.into(),
             edges,
-            children,
-            names: children
-                .iter()
-                .map(|(id, child)| (id.as_str(), child.name.as_str()))
-                .collect(),
+            children: BTreeMap::new(),
             nodes: BTreeMap::new(),
-            children_of: BTreeSet::new(),
+            inside: BTreeSet::new(),
             taken: BTreeSet::new(),
             numbers: BTreeMap::new(),
+            unknown: BTreeSet::new(),
+            touched: BTreeSet::new(),
+            row: i64::MIN,
+            event: i64::MIN,
         };
-        let ends = self.0.iter().map(|row| (row.at, Some(row)));
-        for (until, row) in ends.chain([(i64::MAX, None)]) {
-            while let Some((_, id, event)) = events.next_if(|(at, ..)| *at <= until) {
-                match event {
-                    Event::Name(name) => fold.rename(id, name),
-                    Event::Deleted => {
-                        fold.names.remove(id.as_str());
-                        fold.remove(id);
-                    }
-                }
-            }
-            if let Some(row) = row {
-                fold.apply(row);
-            }
+        let mut events = vec![];
+        for (id, child) in children {
+            events.extend(
+                child
+                    .events(0, false)
+                    .map(|(at, event)| (at, id.clone(), event)),
+            );
+            live.children.insert(id.as_str().into(), Known::new(child));
         }
-        let linked = |node: &Node| {
-            node.kind == Kind::Folder || children.get(&node.id).is_some_and(|child| child.linked)
-        };
-        let nodes = fold.nodes.into_values().map(|entry| entry.node);
-        nodes.filter(linked).collect()
+        live.advance(events, &self.0);
+        live.touched.clear();
+        live
+    }
+}
+
+enum Event {
+    Name(String),
+    Deleted,
+}
+impl Child {
+    /// The later names after this number of them, and the deletion.
+    fn events(&self, names: usize, deleted: bool) -> impl Iterator<Item = (i64, Event)> + use<> {
+        let later = self.renames[names.min(self.renames.len())..].to_vec();
+        let names = later.into_iter().map(|(at, name)| (at, Event::Name(name)));
+        let deleted = self.deleted.filter(|_| !deleted);
+        names.chain(deleted.map(|at| (at, Event::Deleted)))
+    }
+}
+
+struct Known {
+    child: Child,
+    /// The name at this point of the history.
+    name: String,
+    /// The relationships now, one bit for each type.
+    edges: u8,
+}
+impl Known {
+    fn new(child: Child) -> Self {
+        Self {
+            name: child.name.clone(),
+            child,
+            edges: 0,
+        }
     }
 }
 
 struct Entry {
-    node: Node,
+    kind: Kind,
+    name: Arc<str>,
     /// The name before a number was added.
-    requested: String,
-    edges: BTreeSet<String>,
+    requested: Arc<str>,
+    parent: Option<Arc<str>>,
+    created: i64,
+    /// One bit for each type of a relationship that keeps the file here.
+    edges: u8,
 }
 
-type Label = (Option<String>, String);
+type Label = (Option<Arc<str>>, Arc<str>);
 
-struct Fold<'a> {
-    drive: &'a str,
-    edges: &'a [&'a str],
-    children: &'a BTreeMap<String, Child>,
-    names: BTreeMap<&'a str, &'a str>,
-    nodes: BTreeMap<String, Entry>,
-    /// The parent and id of every node that has a parent.
-    children_of: BTreeSet<(String, String)>,
+/// The nodes of a drive after its rows. It can take the next rows without the
+/// ones before, so a change costs the same in a small and in a large drive.
+pub struct Live {
+    drive: String,
+    edges: &'static [&'static str],
+    children: BTreeMap<Arc<str>, Known>,
+    nodes: BTreeMap<Arc<str>, Entry>,
+    /// The parent and id of every node.
+    inside: BTreeSet<Label>,
     taken: BTreeSet<Label>,
+    /// Only for a name that two nodes wanted.
     numbers: BTreeMap<Label, Numbers>,
+    /// Files in the rows whose document is not in `children`.
+    unknown: BTreeSet<String>,
+    touched: BTreeSet<Arc<str>>,
+    /// The latest time of a row and of an event.
+    row: i64,
+    event: i64,
 }
 
 /// The numbers of one requested name in one folder. A peer chooses the rows,
 /// and every listing applies them, so a search must not start at 1 each time.
-#[derive(Default)]
 struct Numbers {
     /// Numbers from here on were never tried.
     next: u64,
@@ -247,87 +283,197 @@ struct Numbers {
     freed: BTreeSet<u64>,
 }
 
-impl<'a> Fold<'a> {
-    fn rename(&mut self, id: &'a str, name: &'a str) {
-        self.names.insert(id, name);
+impl Live {
+    /// Apply the changes of these documents and the rows that follow. It
+    /// returns the IDs of the nodes that can be different now. Without an
+    /// answer, something belongs between the rows before, and the caller has
+    /// to read everything again.
+    pub fn follow<'a>(
+        &mut self,
+        changed: impl IntoIterator<Item = &'a str>,
+        rows: &[Row],
+        child: impl Fn(&str) -> Option<Child>,
+    ) -> Option<BTreeSet<Arc<str>>> {
+        let mut events = vec![];
+        for id in changed {
+            let Some(known) = self.children.get_mut(id) else {
+                if self.unknown.contains(id) && child(id).is_some() {
+                    return None;
+                }
+                continue;
+            };
+            let (old, mut new) = (&known.child, child(id)?);
+            let same = old.name == new.name
+                && old.document_type == new.document_type
+                && new.renames.starts_with(&old.renames)
+                && (old.deleted.is_none() || old.deleted == new.deleted);
+            if !same {
+                return None;
+            }
+            for (at, event) in new.events(old.renames.len(), old.deleted.is_some()) {
+                if at <= self.row.max(self.event) {
+                    return None;
+                }
+                events.push((at, id.to_owned(), event));
+            }
+            new.linked = old.linked;
+            known.child = new;
+            self.touched
+                .extend(self.children.get_key_value(id).map(|(id, _)| id.clone()));
+        }
+        if rows.iter().any(|row| row.at < self.event) {
+            return None;
+        }
+        for id in rows.iter().filter_map(Row::file) {
+            if self.children.contains_key(id) || self.unknown.contains(id) {
+                continue;
+            }
+            // No earlier row names this file, so the order of its names among
+            // them is of no importance.
+            if let Some(child) = child(id) {
+                let new = child.events(0, false);
+                events.extend(new.map(|(at, event)| (at, id.to_owned(), event)));
+                self.children.insert(id.into(), Known::new(child));
+            }
+        }
+        self.advance(events, rows);
+        for id in rows.iter().filter_map(Row::file) {
+            if let Some(known) = self.children.get_mut(id) {
+                known.child.linked = known.edges != 0;
+            }
+        }
+        Some(std::mem::take(&mut self.touched))
+    }
+    fn advance(&mut self, mut events: Vec<(i64, String, Event)>, rows: &[Row]) {
+        events.sort_by_key(|(at, ..)| *at);
+        self.event = events
+            .last()
+            .map_or(self.event, |(at, ..)| self.event.max(*at));
+        let mut events = events.into_iter().peekable();
+        let ends = rows.iter().map(|row| (row.at, Some(row)));
+        for (until, row) in ends.chain([(i64::MAX, None)]) {
+            while let Some((_, id, event)) = events.next_if(|(at, ..)| *at <= until) {
+                match event {
+                    Event::Name(name) => self.rename(&id, name),
+                    Event::Deleted => {
+                        if let Some(known) = self.children.get_mut(id.as_str()) {
+                            known.name.clear();
+                        }
+                        self.remove(&id);
+                    }
+                }
+            }
+            if let Some(row) = row {
+                self.row = self.row.max(row.at);
+                self.apply(row);
+            }
+        }
+    }
+
+    /// A node of the drive. A file needs a relationship and a document.
+    pub fn node(&self, id: &str) -> Option<Node> {
+        let (id, entry) = self.nodes.get_key_value(id)?;
+        let known = self.children.get(id).filter(|_| entry.kind == Kind::File);
+        if entry.kind == Kind::File && !known?.child.linked {
+            return None;
+        }
+        Some(Node {
+            id: id.to_string(),
+            name: entry.name.to_string(),
+            drive_id: self.drive.clone(),
+            kind: entry.kind,
+            parent_folder: entry.parent.as_deref().map(str::to_owned),
+            document_type: known.map(|known| known.child.document_type.clone()),
+            created: entry.created,
+        })
+    }
+    /// The IDs of all nodes, also of files without a relationship.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.nodes.keys().map(|id| &**id)
+    }
+    /// The IDs in a folder, or in the drive itself.
+    pub fn inside(&self, folder: Option<&str>) -> impl Iterator<Item = &str> {
+        let folder: Option<Arc<str>> = folder.map(Into::into);
+        let start = (folder.clone(), Arc::from(""));
+        let ids = self.inside.range(start..);
+        ids.take_while(move |(parent, _)| *parent == folder)
+            .map(|(_, id)| &**id)
+    }
+
+    fn rename(&mut self, id: &str, name: String) {
         if self
             .nodes
             .get(id)
-            .is_some_and(|entry| entry.node.kind == Kind::File)
+            .is_some_and(|entry| entry.kind == Kind::File)
         {
-            self.update(id, Some(name), None);
+            self.update(id, Some(&name), None);
+        }
+        if let Some(known) = self.children.get_mut(id) {
+            known.name = name;
         }
     }
 
     fn remove(&mut self, id: &str) -> Option<Entry> {
-        let entry = self.nodes.remove(id)?;
-        let label = (entry.node.parent_folder.clone(), entry.node.name.clone());
-        self.taken.remove(&label);
-        let (parent, name) = label;
-        if let Some(parent) = &parent {
-            self.children_of.remove(&(parent.clone(), id.to_owned()));
-        }
-        let numbered = name.strip_suffix(')').and_then(|s| s.rsplit_once(" ("));
-        let numbered = numbered.and_then(|(base, n)| Some((base.to_owned(), n.parse().ok()?)));
-        for (base, number) in numbered.into_iter().chain([(name, 1)]) {
-            if let Some(numbers) = self.numbers.get_mut(&(parent.clone(), base))
-                && number < numbers.next
-            {
-                numbers.freed.insert(number);
+        let (id, entry) = self.nodes.remove_entry(id)?;
+        self.taken
+            .remove(&(entry.parent.clone(), entry.name.clone()));
+        self.inside.remove(&(entry.parent.clone(), id.clone()));
+        self.touched.insert(id);
+        if !self.numbers.is_empty() {
+            let name = &*entry.name;
+            let numbered = name.strip_suffix(')').and_then(|s| s.rsplit_once(" ("));
+            let numbered = numbered.and_then(|(base, n)| Some((base, n.parse().ok()?)));
+            for (base, number) in numbered.into_iter().chain([(name, 1)]) {
+                if let Some(numbers) = self.numbers.get_mut(&(entry.parent.clone(), base.into()))
+                    && number < numbers.next
+                {
+                    numbers.freed.insert(number);
+                }
             }
         }
         Some(entry)
     }
 
     /// Add or replace a node. A replaced node keeps its place in the order.
-    fn put(&mut self, at: i64, id: &str, kind: Kind, requested: &str, parent: Option<String>) {
+    fn put(&mut self, at: i64, id: &str, kind: Kind, requested: &str, parent: Option<Arc<str>>) {
         let previous = self.remove(id);
-        let numbers = self.numbers.entry((parent.clone(), requested.to_owned()));
-        let numbers = numbers.or_default();
-        let mut slot = (parent, String::new());
-        loop {
-            // Another node can have asked for a name that ends in a number.
-            let number = numbers.freed.pop_first().unwrap_or_else(|| {
-                numbers.next = numbers.next.max(1) + 1;
-                numbers.next - 1
+        let requested: Arc<str> = requested.into();
+        let mut slot = (parent, requested.clone());
+        let label = slot.clone();
+        if self.taken.contains(&slot) || self.numbers.contains_key(&label) {
+            let numbers = self.numbers.entry(label).or_insert_with(|| Numbers {
+                next: 2,
+                freed: BTreeSet::new(),
             });
-            slot.1 = match number {
-                1 => requested.to_owned(),
-                n => format!("{requested} ({n})"),
-            };
-            if !self.taken.contains(&slot) {
-                break;
+            loop {
+                // Another node can have asked for a name that ends in a number.
+                let number = numbers.freed.pop_first().unwrap_or_else(|| {
+                    numbers.next += 1;
+                    numbers.next - 1
+                });
+                slot.1 = match number {
+                    1 => requested.clone(),
+                    n => format!("{requested} ({n})").into(),
+                };
+                if !self.taken.contains(&slot) {
+                    break;
+                }
             }
         }
-        let (parent_folder, name) = slot.clone();
+        let (parent, name) = slot.clone();
         self.taken.insert(slot);
-        if let Some(parent) = &parent_folder {
-            self.children_of.insert((parent.clone(), id.to_owned()));
-        }
-        let document_type = (kind == Kind::File)
-            .then(|| {
-                self.children
-                    .get(id)
-                    .map(|child| child.document_type.clone())
-            })
-            .flatten();
-        let node = Node {
-            id: id.into(),
-            name,
-            drive_id: self.drive.into(),
+        let id: Arc<str> = id.into();
+        self.inside.insert((parent.clone(), id.clone()));
+        self.touched.insert(id.clone());
+        let entry = Entry {
             kind,
-            parent_folder,
-            document_type,
-            created: previous.as_ref().map_or(at, |entry| entry.node.created),
+            name,
+            requested,
+            parent,
+            created: previous.as_ref().map_or(at, |entry| entry.created),
+            edges: previous.map_or(0, |entry| entry.edges),
         };
-        self.nodes.insert(
-            id.into(),
-            Entry {
-                node,
-                requested: requested.into(),
-                edges: previous.map(|entry| entry.edges).unwrap_or_default(),
-            },
-        );
+        self.nodes.insert(id, entry);
     }
 
     /// Change the requested name, the folder or both. The number is chosen
@@ -338,21 +484,22 @@ impl<'a> Fold<'a> {
         };
         let name = name.unwrap_or(&entry.requested).to_owned();
         let parent = match parent {
-            Some(parent) => owned(parent),
-            None => entry.node.parent_folder.clone(),
+            Some(parent) => parent.map(Into::into),
+            None => entry.parent.clone(),
         };
-        self.put(entry.node.created, id, entry.node.kind, &name, parent);
+        self.put(entry.created, id, entry.kind, &name, parent);
     }
 
     /// The node and everything below it.
-    fn subtree(&self, id: &str) -> BTreeSet<String> {
+    fn subtree(&self, id: &str) -> BTreeSet<Arc<str>> {
         let mut found = BTreeSet::new();
         let mut next: Vec<_> = self.nodes.get_key_value(id).into_iter().collect();
         while let Some((id, _)) = next.pop() {
             if found.insert(id.clone()) {
-                let below = self.children_of.range((id.clone(), String::new())..);
-                let below = below.take_while(|(parent, _)| parent == id);
-                next.extend(below.filter_map(|(_, child)| self.nodes.get_key_value(child)));
+                next.extend(
+                    self.inside(Some(id))
+                        .filter_map(|id| self.nodes.get_key_value(id)),
+                );
             }
         }
         found
@@ -362,22 +509,25 @@ impl<'a> Fold<'a> {
         let mut seen = BTreeSet::new();
         let mut next = self.nodes.get_key_value(id);
         while let Some((id, entry)) = next {
-            if id == ancestor {
+            if &**id == ancestor {
                 return true;
             }
             if !seen.insert(id) {
                 return false;
             }
-            let parent = entry.node.parent_folder.as_ref();
+            let parent = entry.parent.as_ref();
             next = parent.and_then(|parent| self.nodes.get_key_value(parent));
         }
         false
     }
 
-    fn file(&self, at: i64, id: &str) -> bool {
-        self.children
-            .get(id)
-            .is_some_and(|child| child.deleted.is_none_or(|deleted| at < deleted))
+    /// Whether a row can add this file.
+    fn file(&mut self, at: i64, id: &str) -> bool {
+        let Some(known) = self.children.get(id) else {
+            self.unknown.insert(id.into());
+            return false;
+        };
+        known.child.deleted.is_none_or(|deleted| at < deleted)
     }
 
     fn apply(&mut self, row: &Row) {
@@ -393,7 +543,7 @@ impl<'a> Fold<'a> {
                     },
                 };
                 let name = text(input, "name").unwrap_or_default();
-                self.put(at, id, Kind::Folder, name, owned(parent));
+                self.put(at, id, Kind::Folder, name, parent.map(Into::into));
             }
             "UPDATE_FOLDER" => {
                 if let Some(id) = filled(input, "folderId") {
@@ -412,26 +562,30 @@ impl<'a> Fold<'a> {
                 else {
                     return;
                 };
-                if !self.edges.contains(&edge) {
+                let Some(edge) = self.edges.iter().position(|known| *known == edge) else {
                     return;
+                };
+                let edge = 1 << edge;
+                let removed = kind == "REMOVE_RELATIONSHIP";
+                if let Some(known) = self.children.get_mut(id) {
+                    known.edges = known.edges & !edge | if removed { 0 } else { edge };
                 }
-                if kind == "REMOVE_RELATIONSHIP" {
+                if removed {
                     if let Some(entry) = self.nodes.get_mut(id) {
-                        entry.edges.remove(edge);
-                        if entry.edges.is_empty() {
+                        entry.edges &= !edge;
+                        if entry.edges == 0 {
                             self.remove(id);
                         }
                     }
                 } else if self.file(at, id) {
                     let metadata = &input["metadata"];
-                    let name = filled(metadata, "name")
-                        .or(self.names.get(id).copied())
-                        .unwrap_or_default()
-                        .to_owned();
-                    let parent = owned(text(metadata, "parentFolderId"));
+                    let known = self.children.get(id).map(|known| &*known.name);
+                    let name = filled(metadata, "name").or(known);
+                    let name = name.unwrap_or_default().to_owned();
+                    let parent = text(metadata, "parentFolderId").map(Into::into);
                     self.put(at, id, Kind::File, &name, parent);
                     if let Some(entry) = self.nodes.get_mut(id) {
-                        entry.edges.insert(edge.into());
+                        entry.edges |= edge;
                     }
                 }
             }
@@ -440,7 +594,7 @@ impl<'a> Fold<'a> {
                     && self.file(at, id)
                 {
                     let name = text(input, "name").unwrap_or_default();
-                    let parent = owned(text(input, "parentFolder"));
+                    let parent = text(input, "parentFolder").map(Into::into);
                     self.put(at, id, Kind::File, name, parent);
                 }
             }
@@ -458,7 +612,7 @@ impl<'a> Fold<'a> {
                     return;
                 };
                 let target = target.filter(|id| !id.is_empty());
-                let folder = |entry: &Entry| entry.node.kind == Kind::Folder;
+                let folder = |entry: &Entry| entry.kind == Kind::Folder;
                 if let Some(target) = target
                     && self.nodes.get(id).is_some_and(folder)
                     && self.contains(id, target)
@@ -475,11 +629,11 @@ impl<'a> Fold<'a> {
                 let Some(entry) = self.nodes.get(source) else {
                     return;
                 };
-                let kind = entry.node.kind;
+                let kind = entry.kind;
                 let name = filled(input, "targetName").unwrap_or(&entry.requested);
                 let (name, parent) = (name.to_owned(), filled(input, "targetParentFolder"));
                 if kind == Kind::Folder || self.file(at, id) {
-                    self.put(at, id, kind, &name, owned(parent));
+                    self.put(at, id, kind, &name, parent.map(Into::into));
                 }
             }
             "DELETE_NODE" => {
@@ -542,7 +696,8 @@ mod tests {
             }
         }
         fn listing(&self) -> Listing {
-            self.tree.listing("drive", &[crate::CHILD], &self.children)
+            self.tree
+                .listing("drive", &[crate::CHILD], self.children.clone())
         }
     }
 
@@ -579,6 +734,92 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Take steps by chance and compare the tree that continues with a new one.
+    #[test]
+    fn a_tree_that_continues_equals_a_new_one() {
+        let mut seed = 7u64;
+        let mut pick = |below: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let mut continued = 0;
+        for _ in 0..60 {
+            let mut drive = Drive::default();
+            let mut live = Tree::default().live("drive", &[crate::CHILD], BTreeMap::new());
+            let (mut hidden, mut read) = (BTreeSet::new(), 0);
+            for _ in 0..120 {
+                let (id, other) = (format!("f{}", pick(12)), format!("d{}", pick(4)));
+                let name = ["Docs", "Docs (2)", "Plan"][pick(3) as usize];
+                let parent = match pick(3) {
+                    0 => Value::Null,
+                    _ => json!(format!("d{}", pick(4))),
+                };
+                let exists = drive.children.contains_key(&id);
+                let step = match pick(9) {
+                    _ if !exists => json!({"file":id,"name":name,"parent":parent}),
+                    0 => json!({"rename":id,"name":name}),
+                    1 | 2 => json!({"move":id,"parent":parent}),
+                    3 => json!({"unlink":id}),
+                    4 if pick(4) == 0 => json!({"remove":id}),
+                    5 | 6 => json!({"type":"ADD_FOLDER",
+                        "input":{"folderId":other,"name":name,"parentFolderId":parent}}),
+                    7 => json!({"type":"REMOVE_FOLDER","input":{"folderId":other}}),
+                    8 => json!({"type":"DELETE_NODE","input":{"id":other}}),
+                    _ => json!({"type":"UPDATE_FOLDER","input":{"folderId":other,"name":name}}),
+                };
+                drive.step(&step);
+                match pick(40) {
+                    0 => drop(hidden.insert(id.clone())),
+                    1 => hidden.clear(),
+                    // A peer whose clock is late.
+                    2 => drive.now -= 3,
+                    _ => {}
+                }
+                if pick(3) == 0 {
+                    continue;
+                }
+                let all: Vec<_> = (0..12).map(|n| format!("f{n}")).collect();
+                let visible = |id: &str| drive.children.get(id).filter(|_| !hidden.contains(id));
+                let new = drive.tree.live("drive", &[crate::CHILD], {
+                    let shown = all
+                        .iter()
+                        .filter_map(|id| Some((id.clone(), visible(id)?.clone())));
+                    shown.collect()
+                });
+                let rows = &drive.tree.0[std::mem::replace(&mut read, drive.tree.0.len())..];
+                let before: BTreeMap<_, _> = live
+                    .ids()
+                    .map(|id| (id.to_owned(), format!("{:?}", live.node(id))))
+                    .collect();
+                let followed = live.follow(all.iter().map(String::as_str), rows, |id| {
+                    visible(id).cloned()
+                });
+                let Some(touched) = followed else {
+                    live = new;
+                    continue;
+                };
+                continued += 1;
+                let nodes = |live: &Live| -> BTreeMap<_, _> {
+                    live.ids()
+                        .map(|id| (id.to_owned(), format!("{:?}", live.node(id))))
+                        .collect()
+                };
+                let after = nodes(&live);
+                assert_eq!(after, nodes(&new), "{step}");
+                for (id, node) in before.iter().chain(&after) {
+                    let changed = before.get(id) != after.get(id);
+                    assert!(
+                        !changed || touched.contains(&**id),
+                        "{id} {node} after {step}"
+                    );
+                }
+            }
+        }
+        assert!(continued > 1000, "{continued}");
     }
 
     #[test]
@@ -628,7 +869,7 @@ mod tests {
             json!({"id":"a","name":"Docs","driveId":"d","kind":"folder","parentFolder":null});
         let tree: Tree = serde_json::from_value(json!({"a":node}))?;
         assert_eq!(
-            tree.listing("d", &[], &BTreeMap::new())
+            tree.listing("d", &[], BTreeMap::new())
                 .get("a")
                 .unwrap()
                 .name,
