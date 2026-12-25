@@ -8,7 +8,7 @@ on:
       only:
         description: Run only this check. Empty runs all of them.
         type: choice
-        options: ["", safari]
+        options: ["", desktop-numbers, safari]
 
 permissions:
   contents: read
@@ -162,6 +162,36 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: load
+          path: target/verification
+
+  # It fails when the desktop app needs more memory or a larger program than
+  # scripts/load/desktop.mjs permits. Those limits come from this architecture
+  # and this system. The times of a hosted runner say nothing.
+  desktop-numbers:
+    name: memory and size of the desktop app
+    if: ${{ !inputs.only || inputs.only == 'desktop-numbers' }}
+    runs-on: ubuntu-24.04-arm
+    # Two minutes, and up to 20 for the release build.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+      - name: Display
+        run: |
+          Xvfb :99 -screen 0 1600x1200x24 > /dev/null 2>&1 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          sleep 2
+          DISPLAY=:99 openbox > /dev/null 2>&1 &
+      - run: npm run measure:desktop -- --check --output target/verification/desktop.json
+      - name: Keep the numbers
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-numbers
           path: target/verification
 
   # A computer that has only what docs/install.md names. The commit must be in

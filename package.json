@@ -84,6 +84,7 @@
     "format": "prettier --write \"interop/*.{ts,mjs,js}\" \"interop/{live,versions}/*.mjs\" \"interop/look/*.jsx\" \"crates/**/{js,tests}/**/*.{mjs,mts,ts,tsx}\" \"crates/{ph-extensions,ph-model-js,ph-store-hypercore}/*.mjs\" \"crates/ph-api/assets/graphiql/vendor.mjs\" \"contracts/**/*.mjs\" \"scripts/**/*.mjs\" \"examples/field-notes/*.{mjs,ts,tsx,mts,css,json}\" \"examples/field-notes/ai/*.ts\" && cargo fmt --all",
     "verify": "node scripts/verify.mjs",
     "load": "node scripts/load.mjs",
+    "measure:desktop": "node scripts/desktop-measure.mjs",
     "verify:all": "node scripts/verify.mjs all",
     "test:live": "npm run build:wasm && cargo build --locked -p ph-switchboard --example contract_peer --target-dir target && node contracts/live.mjs",
     "test:interop": "node scripts/verify.mjs interop",

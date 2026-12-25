@@ -6,7 +6,7 @@ use ph_desktop::{
     Config, Desktop,
     start::{self, Report},
 };
-use std::{path::PathBuf, process::ExitCode};
+use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 #[derive(Parser)]
 #[command(version, about = "Powerhouse desktop • local-first document workspace")]
@@ -47,6 +47,13 @@ struct Options {
         conflicts_with_all = ["smoke_account", "smoke_sharing"]
     )]
     smoke_export: Option<PathBuf>,
+    /// Print what the window uses as JSON lines, with this number of seconds
+    /// without input, then close it. scripts/desktop-measure.mjs reads them.
+    #[arg(long, value_name = "SECONDS", conflicts_with = "smoke_test")]
+    measure: Option<u64>,
+    /// Store a drive with this number of documents and end, without a window.
+    #[arg(long, value_name = "DOCUMENTS", conflicts_with_all = ["smoke_test", "measure"])]
+    measure_data: Option<usize>,
     /// Runtime JSON, with paths resolved relative to the file.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -60,7 +67,11 @@ struct Options {
 fn main() -> ExitCode {
     start::console();
     let args = Options::parse();
-    let report = if args.smoke_test.is_some() || args.memory {
+    let report = if args.smoke_test.is_some()
+        || args.measure.is_some()
+        || args.measure_data.is_some()
+        || args.memory
+    {
         Report::Print
     } else {
         Report::Dialog
@@ -109,6 +120,12 @@ fn run(args: Options) -> Result<()> {
         .demo(args.demo)
         .open(args.files)
         .window_size(args.width.into(), args.height.into());
+    if let Some(documents) = args.measure_data {
+        return app.fill(documents);
+    }
+    if let Some(seconds) = args.measure {
+        app = app.measure(Duration::from_secs(seconds));
+    }
     #[cfg(feature = "embedded")]
     if args.embedded || services.is_some() {
         let config = services.unwrap_or_default();
