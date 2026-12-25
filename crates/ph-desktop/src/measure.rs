@@ -1,7 +1,7 @@
 //! What the window needs: `scripts/desktop-measure.mjs` starts the app with
 //! `--measure` and reads one JSON object from each line of its output.
 use crate::{Workspace, egui::*, workspace::Command};
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use futures::{StreamExt, TryStreamExt, stream};
 use ph_sdk::{Creation, Relationship};
 use serde_json::{Value, json};
@@ -163,6 +163,7 @@ struct Usage {
 }
 #[cfg(unix)]
 fn usage() -> Result<Usage> {
+    use anyhow::Context as _;
     // SAFETY: a zeroed value is valid, and the system fills the whole of it.
     let times = unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
