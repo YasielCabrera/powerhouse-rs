@@ -799,9 +799,9 @@ impl Engine {
         }
         self.put_source(flow, source, lease).await
     }
-    /// Runs of this workflow already fill its slots and more are queued.
     async fn saturated(&self, flow: &str) -> Result<bool> {
-        Ok(self.queued(flow).await? >= self.limits.max_queued_per_workflow)
+        let queued = self.whole_pool().await?.1.queued(flow);
+        Ok(queued >= self.limits.max_queued_per_workflow)
     }
     async fn poll(
         &self,

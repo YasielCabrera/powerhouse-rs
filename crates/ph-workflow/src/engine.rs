@@ -48,7 +48,8 @@ pub struct Limits {
     /// Runs executing at once, over all workflows of the store. Only one server
     /// can write to a store, so more servers do not add places.
     pub max_parallel: usize,
-    /// Runs queued or waiting, over all workflows.
+    /// Runs in the line, over all workflows. A run that waits for a person, a
+    /// delay or its next attempt is not in the line.
     pub max_queued: usize,
     /// More queued runs of one workflow are recorded as cancelled.
     pub max_queued_per_workflow: usize,

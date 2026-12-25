@@ -584,42 +584,282 @@ impl Scheduler {
 #[tokio::test]
 async fn a_full_queue_does_not_stop_a_cancellation() -> Result<()> {
     let store = memory();
-    let mut timed = flow(vec![step("a", "stop", json!({}))], vec![], json!({}));
-    timed.id = "timed".into();
-    timed.definition.trigger = Some(serde_json::from_value(
-        json!({"id":"t","triggerName":"schedule","pieceName":CORE,"pieceVersion":"1","config":{"mode":"interval","every":1,"unit":"minutes"}}),
-    )?);
+    let signal = Arc::new(tokio::sync::Notify::new());
+    let mut busy = flow(vec![step("hold", "work", json!({}))], vec![], json!({}));
+    busy.id = "busy".into();
+    let engine = Builder::new(store.clone())
+        .limits(Limits {
+            max_parallel: 1,
+            max_queued: 1,
+            ..Default::default()
+        })
+        .action(
+            "example",
+            "1",
+            "work",
+            Hold(signal.clone(), Effect::Idempotent),
+        )?
+        .workflow(approval("done", json!({})))?
+        .workflow(busy)?
+        .build()?;
+    let scheduler = Scheduler::start(&engine);
+    engine.fire("busy", "1", json!({})).await?;
+    signal.notified().await;
+    // This one cannot start, and there is no room for another.
+    let pending = engine.fire("flow", "1", json!({})).await?;
+    let refused = engine.fire("flow", "2", json!({})).await.unwrap_err();
+    assert_eq!(refused.to_string(), "workflow queue full");
+    engine.cancel(&pending.id).await?;
+    let run = ended(&engine, &pending.id).await?;
+    assert_eq!(run.status, Status::Cancelled);
+    engine.fire("flow", "2", json!({})).await?;
+    scheduler.0.cancel();
+    scheduler.1.abort();
+    Ok(())
+}
+
+async fn slots(store: &Arc<dyn Store>) -> Result<Value> {
+    let row = store.get("workflow.scheduler", "slots").await?;
+    row.value.context("slots")
+}
+/// Only runs that did not start yet are in the line.
+#[tokio::test]
+async fn runs_that_wait_do_not_stop_other_workflows() -> Result<()> {
+    let store = memory();
+    let mut other = flow(vec![step("a", "stop", json!({}))], vec![], json!({}));
+    other.id = "other".into();
     let engine = Builder::new(store.clone())
         .limits(Limits {
             max_queued: 1,
             ..Default::default()
         })
         .workflow(approval("done", json!({})))?
-        .workflow(timed)?
+        .workflow(other)?
         .build()?;
-    engine.tick().await?;
-    let waiting = engine.run("flow", "1", json!({})).await?;
-    assert_eq!(waiting.status, Status::Waiting);
-    // The schedule is due now, and there is no room for its run.
-    let slot = store.get("workflow.schedules", "timed").await?.value;
-    let mut slot = slot.context("schedule")?;
-    slot["next"] = json!(1);
-    let mut batch = ph_store::Commit::default();
-    batch.put("workflow.schedules", "timed", slot);
-    store.commit(batch).await?;
-    assert!(engine.tick().await.is_err());
+    let mut sizes = vec![];
+    let mut waiting = vec![];
+    for n in 0..9 {
+        let run = engine
+            .run("flow", &format!("ask {n}"), json!({}))
+            .await
+            .with_context(|| format!("run {n}"))?;
+        assert_eq!(run.status, Status::Waiting);
+        waiting.push(run);
+        sizes.push(slots(&store).await?.to_string().len());
+        let run = engine.run("other", &n.to_string(), json!({})).await?;
+        assert_eq!(run.status, Status::Succeeded);
+    }
+    assert!(sizes.iter().all(|size| *size == sizes[0]), "{sizes:?}");
+    assert_eq!(engine.counts().await?.suspended, 9);
+    for run in waiting {
+        let wait = run.waiting.context("wait")?.waitpoint_id;
+        let answer = json!({"approved":true});
+        engine.resume(&run.id, &wait, answer).await?;
+        assert_eq!(engine.drive(&run.id).await?.status, Status::Succeeded);
+    }
+    assert_eq!(engine.counts().await?, RunCounts::default());
+    Ok(())
+}
 
-    let scheduler = Scheduler::start(&engine);
-    engine.cancel(&waiting.id).await?;
-    let ended = async {
-        while engine.get(&waiting.id).await?.status != Status::Cancelled {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+/// Fails until the test lets it work.
+#[derive(Clone, Default)]
+struct Flaky {
+    calls: Arc<AtomicUsize>,
+    works: Arc<AtomicBool>,
+}
+#[async_trait]
+impl Action for Flaky {
+    async fn execute(&self, _: Call<'_>) -> std::result::Result<Outcome, Failure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match self.works.load(Ordering::SeqCst) {
+            true => Ok(Outcome::next(Value::Null)),
+            false => Err(Failure::new("Throttled", "HTTP 429")),
         }
-        anyhow::Ok(())
+    }
+}
+fn flaky(policy: Value, seconds: f64) -> Workflow {
+    let mut send = step("send", "external", json!({}));
+    send["retry"] = json!({"maxAttempts":5,"initialDelaySeconds":seconds});
+    flow(vec![send], vec![], policy)
+}
+#[tokio::test]
+async fn a_run_keeps_its_place_until_its_next_attempt() -> Result<()> {
+    for (concurrency, refused) in [("SINGLETON", true), ("QUEUE", false)] {
+        let store = memory();
+        let send = Flaky::default();
+        let create = || {
+            let mut other = flow(vec![step("a", "stop", json!({}))], vec![], json!({}));
+            other.id = "other".into();
+            Builder::new(store.clone())
+                .limits(Limits {
+                    max_parallel: 1,
+                    ..Default::default()
+                })
+                .action("example", "1", "external", send.clone())?
+                .workflow(flaky(json!({"concurrency":concurrency}), 0.6))?
+                .workflow(other)?
+                .build()
+        };
+        let engine = create()?;
+        let first = engine.run("flow", "1", json!({})).await?;
+        assert_eq!(first.status, Status::Waiting);
+        let second = engine.fire("flow", "2", json!({})).await?;
+        assert_eq!(second.status == Status::Cancelled, refused);
+        // Its worker is free for others.
+        let other = engine.run("other", "1", json!({})).await?;
+        assert_eq!(other.status, Status::Succeeded);
+
+        // Also for a server that starts between the attempts.
+        let engine = create()?;
+        let third = engine.fire("flow", "3", json!({})).await?;
+        assert_eq!(third.status == Status::Cancelled, refused);
+        let status = engine.drive(&second.id).await?.status;
+        assert!(matches!(status, Status::Cancelled | Status::Pending));
+        assert_eq!(send.calls.load(Ordering::SeqCst), 1);
+        send.works.store(true, Ordering::SeqCst);
+        let scheduler = Scheduler::start(&engine);
+        let first = ended(&engine, &first.id).await?;
+        assert_eq!(first.status, Status::Succeeded, "{:?}", first.error);
+        let mut before = first;
+        for run in [second, third] {
+            let run = ended(&engine, &run.id).await?;
+            if !refused {
+                assert_eq!(run.status, Status::Succeeded);
+                assert!(before.finished_at.unwrap() <= run.steps[0].started_at);
+                before = run;
+            }
+        }
+        assert_eq!(engine.counts().await?, RunCounts::default());
+        scheduler.stop().await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn a_cancelled_or_overdue_retry_gives_its_place_back() -> Result<()> {
+    for limit in [Value::Null, json!(3)] {
+        let policy = json!({"concurrency":"SINGLETON","runTimeoutSeconds":limit});
+        let send = Flaky::default();
+        let engine = Builder::new(memory())
+            .action("example", "1", "external", send.clone())?
+            .workflow(flaky(policy, 60.))?
+            .build()?;
+        let first = engine.run("flow", "1", json!({})).await?;
+        assert_eq!(first.status, Status::Waiting);
+        let scheduler = Scheduler::start(&engine);
+        if limit.is_null() {
+            engine.cancel(&first.id).await?;
+        }
+        let first = ended(&engine, &first.id).await?;
+        assert_eq!(first.status, Status::Cancelled);
+        send.works.store(true, Ordering::SeqCst);
+        let next = engine.fire("flow", "2", json!({})).await?;
+        assert_eq!(ended(&engine, &next.id).await?.status, Status::Succeeded);
+        assert_eq!(send.calls.load(Ordering::SeqCst), 2);
+        scheduler.stop().await?;
+    }
+    Ok(())
+}
+
+/// Leave the runs that wait where a version without rows for them had them.
+async fn as_before(store: &Arc<dyn Store>) -> Result<Value> {
+    let mut pool = slots(store).await?;
+    let mut batch = ph_store::Commit::default();
+    let mut waiting = json!({});
+    let mut after: Option<String> = None;
+    loop {
+        let rows = store.scan("workflow.scheduler.waiting", "", after.as_deref(), 256);
+        let rows = rows.await?;
+        after = rows.last().map(|row| row.key.clone());
+        for row in &rows {
+            waiting[&row.key] = row.value["due"].clone();
+            batch.delete("workflow.scheduler.waiting", &row.key);
+        }
+        if rows.len() < 256 {
+            break;
+        }
+    }
+    let mut after: Option<String> = None;
+    loop {
+        let rows = store.scan("workflow.scheduler.due", "", after.as_deref(), 256);
+        let rows = rows.await?;
+        after = rows.last().map(|row| row.key.clone());
+        for row in &rows {
+            batch.delete("workflow.scheduler.due", &row.key);
+        }
+        if rows.len() < 256 {
+            break;
+        }
+    }
+    let known = pool.as_object_mut().context("slots")?;
+    known.remove("suspended");
+    known.remove("kept");
+    if known.get("waiting").is_none() {
+        known.insert("waiting".into(), waiting);
+    }
+    batch.put("workflow.scheduler", "slots", pool.clone());
+    store.commit(batch).await?;
+    Ok(pool)
+}
+#[tokio::test]
+async fn the_waiting_runs_of_an_earlier_version_get_rows_of_their_own() -> Result<()> {
+    let store = Watched::new(memory());
+    let shared: Arc<dyn Store> = store.clone();
+    let send = Flaky::default();
+    let create = || {
+        let mut single = flaky(json!({"concurrency":"SINGLETON"}), 1.);
+        single.id = "single".into();
+        Builder::new(shared.clone())
+            .action("example", "1", "external", send.clone())?
+            .workflow(approval("done", json!({})))?
+            .workflow(single)?
+            .build()
     };
-    tokio::time::timeout(Duration::from_secs(20), ended).await??;
+    let engine = create()?;
+    let mut asks = vec![];
+    for n in 0..300 {
+        asks.push(engine.run("flow", &n.to_string(), json!({})).await?);
+    }
+    let retry = engine.run("single", "1", json!({})).await?;
+    let old = as_before(&shared).await?;
+    assert_eq!(old["waiting"].as_object().context("runs")?.len(), 301);
+
+    // The first server stops after one commit of the conversion.
+    store.commits.store(1, Ordering::SeqCst);
+    assert!(create()?.fire("single", "2", json!({})).await.is_err());
+    store.commits.store(usize::MAX, Ordering::SeqCst);
+    let half = slots(&shared).await?;
+    assert_ne!(half, old);
+    assert_eq!(create()?.counts().await?.suspended, 301);
+    // Two others go on with it at the same time.
+    let (one, two) = (create()?, create()?);
+    *store.rival.lock().unwrap() = Some(("workflow.scheduler".into(), "slots".into()));
+    let answer = json!({"approved":true});
+    let waits = |run: &Run| run.waiting.as_ref().unwrap().waitpoint_id.clone();
+    let (first, last) = (waits(&asks[0]), waits(&asks[299]));
+    let (a, b, c) = tokio::join!(
+        one.resume(&asks[0].id, &first, answer.clone()),
+        two.resume(&asks[299].id, &last, answer.clone()),
+        two.fire("single", "3", json!({})),
+    );
+    a?;
+    b?;
+    // The retry has its place back.
+    assert_eq!(c?.status, Status::Cancelled);
+    let counts = one.counts().await?;
+    assert_eq!((counts.waiting, counts.suspended), (2, 299));
+
+    send.works.store(true, Ordering::SeqCst);
+    let scheduler = Scheduler::start(&one);
+    for id in [&asks[0].id, &asks[299].id, &retry.id] {
+        assert_eq!(ended(&one, id).await?.status, Status::Succeeded);
+    }
+    one.cancel(&asks[1].id).await?;
+    let run = ended(&one, &asks[1].id).await?;
+    assert_eq!(run.status, Status::Cancelled);
+    assert_eq!(one.counts().await?.suspended, 297);
     scheduler.stop().await
 }
+
 #[tokio::test]
 async fn a_damaged_schedule_or_callback_does_not_hold_up_the_others() -> Result<()> {
     let store = memory();
@@ -1198,6 +1438,7 @@ async fn a_paused_run_of_an_earlier_version_loses_its_old_deadline() -> Result<(
     let engine = open(&store, &[&flow])?;
     let run = engine.run("flow", "a", json!({})).await?;
     assert_eq!(run.status, Status::Waiting, "{:?}", run.error);
+    as_before(&store).await?;
     let mut batch = ph_store::Commit::default();
     for (space, key, path, value) in [
         ("workflow.runs", run.id.as_str(), "/run/deadline", json!(1)),

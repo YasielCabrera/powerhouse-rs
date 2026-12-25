@@ -111,6 +111,13 @@ impl Policy {
     pub(crate) fn retry(&self) -> Option<&Retry> {
         self.default_retry.as_ref().filter(|r| r.max_attempts > 1)
     }
+    /// How many runs of the workflow can be at work at once.
+    pub(crate) fn places(&self) -> usize {
+        match self.concurrency {
+            Concurrency::Parallel => self.max_parallel_runs.unwrap_or(usize::MAX),
+            Concurrency::Singleton | Concurrency::Queue => 1,
+        }
+    }
     /// When a run that starts or resumes at `now` has to be over.
     pub(crate) fn deadline(&self, now: u64) -> Option<u64> {
         self.run_timeout_seconds

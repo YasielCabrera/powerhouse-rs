@@ -611,6 +611,44 @@ async fn a_document_trigger_starts_with_what_happens_later() -> Result<()> {
     s.stop().await
 }
 
+/// All documents share the feed, so one workflow must not stop it.
+#[tokio::test]
+async fn the_document_triggers_go_on_while_many_runs_wait() -> Result<()> {
+    let w = World::new().await?;
+    let ask = json!({"id":"ask","key":"ask","actionName":"approval","pieceName":CORE,
+        "pieceVersion":"1","config":{}});
+    let s = w
+        .serve(vec![flow("asks", Value::Null, vec![ask])?], true)
+        .await?;
+    let me = &w.editor;
+    let sprint = s.create(me, "lab/sprint", "Sprint").await?;
+    let connection = local(&s, me).await?;
+    let mut on = trigger(REACTOR, "document-event", json!({"actionType":"SET_GOAL"}));
+    on.input["reactorConnectionId"] = json!(connection.document_id);
+    let key = s.create(me, WORKFLOW, "Follows").await?;
+    s.edit(me, &key, vec![on, publish(), status("ENABLED")])
+        .await?;
+    // The feed starts here.
+    s.feed().await?;
+    let mut last = String::new();
+    for n in 0..1024 {
+        last = s.engine.run("asks", &n.to_string(), json!({})).await?.id;
+    }
+    until("the approvals", async || {
+        Ok((s.engine.counts().await?.suspended == 1024).then_some(()))
+    })
+    .await?;
+    let goal = Edit::new("SET_GOAL", json!({"goal":"after"}));
+    s.edit(me, &sprint, vec![goal]).await?;
+    s.feed().await?;
+    let id = &key.document_id;
+    let runs = s.engine.list(Some(&last), 10).await?;
+    let run = runs.iter().find(|run| run.workflow_id == *id);
+    let run = &run.context("the event started no run")?.id;
+    assert_eq!(ended(&s.engine, run).await?.status, Status::Succeeded);
+    s.stop().await
+}
+
 #[tokio::test]
 async fn who_reads_a_workflow_starts_it_and_who_edits_it_decides() -> Result<()> {
     let w = World::new().await?;
