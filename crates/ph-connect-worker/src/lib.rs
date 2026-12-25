@@ -30,6 +30,7 @@ pub struct Service {
     analytics: ph_analytics::Analytics,
     ports: Mutex<BTreeMap<String, ph_sync::LocalChannel>>,
     pages: Mutex<BTreeMap<String, Page>>,
+    exchanges: sync::Exchanges,
 }
 struct Page {
     method: String,
@@ -100,6 +101,7 @@ impl Service {
             analytics,
             ports: Default::default(),
             pages: Default::default(),
+            exchanges: Default::default(),
         }
     }
     pub fn models(&self) -> Value {

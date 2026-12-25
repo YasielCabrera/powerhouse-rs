@@ -10,6 +10,7 @@ import { walletPolicy, accountId, profileNamespace } from "./session.mjs";
 import { Network } from "./network.mjs";
 import { eventLimit, Listings, Subscription } from "./listings.mjs";
 import { isPresence, whenGone } from "./presence.mjs";
+import * as waiting from "./waiting.mjs";
 import { binary } from "./binary.mjs";
 import { attachmentLimits } from "./transfer.mjs";
 import { ProcessorOwner } from "./processors.mjs";
@@ -315,6 +316,7 @@ export class ReactorHost {
     return this.retired;
   }
   async clearStorage() {
+    if (this.wallet?.partitioned) await waiting.clear(this.namespace);
     if (!this.retirement)
       return this.retire("storage cleared", crypto.randomUUID(), {
         erase: true,

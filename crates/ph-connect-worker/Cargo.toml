@@ -23,6 +23,7 @@ ph-inspector = { path = "../ph-inspector" }
 ph-sync = { path = "../ph-sync" }
 ph-sync-graphql = { path = "../ph-sync-graphql" }
 uuid.workspace = true
+tokio = { version = "1", features = ["sync", "macros"] }
 
 [features]
 # The document models of workflows, for a site with the workflow screens.
@@ -46,7 +47,6 @@ gloo-timers = { version = "0.3", features = ["futures"] }
 p256.workspace=true
 sha2.workspace=true
 hex.workspace=true
-tokio = {version="1",features=["sync","macros"]}
 
 [dev-dependencies]
 ph-store = { path = "../ph-store" }

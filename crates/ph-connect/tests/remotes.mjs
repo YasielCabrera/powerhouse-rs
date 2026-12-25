@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import {
   mkdirSync,
   mkdtempSync,
@@ -14,6 +15,8 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as wait } from "node:timers/promises";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { until } from "../../../interop/mesh-peer.mjs";
 import { launch, browserName } from "../../ph-connect-worker/tests/launch.mjs";
 import { stopServer } from "./stop.mjs";
@@ -29,6 +32,7 @@ for (const key of Object.keys(env))
     delete env[key];
 
 const servers = new Set();
+const proxies = new Set();
 async function serve(store, { port = 0, args = [], variables = {} } = {}) {
   const child = spawn(
     "target/debug/ph-switchboard",
@@ -62,6 +66,49 @@ const site = (connect, port) =>
     args: ["--connect", archive],
     variables: { PH_CONNECT_CONFIG_JSON: JSON.stringify({ connect }) },
   });
+// Another way to a server, which keeps its first page of operations back.
+async function slow(server, delay) {
+  const proxy = createServer(async (req, res) => {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    const body = Buffer.concat(parts);
+    if (body.includes("pollSyncEnvelopes") && !proxy.waited) {
+      proxy.waited = Date.now();
+      await wait(delay);
+      proxy.answered = true;
+    }
+    const {
+      host: _,
+      connection,
+      "content-length": __,
+      ...headers
+    } = req.headers;
+    let answer, data;
+    try {
+      answer = await fetch(server.url + req.url, {
+        method: req.method,
+        headers,
+        ...(body.length ? { body } : {}),
+      });
+      data = Buffer.from(await answer.arrayBuffer());
+    } catch {
+      // The server restarts.
+      return res.destroy();
+    }
+    const kept = [...answer.headers].filter(
+      ([name]) =>
+        !/^(content-(length|encoding)|transfer-encoding|connection)$/.test(
+          name,
+        ),
+    );
+    res.writeHead(answer.status, Object.fromEntries(kept));
+    res.end(data);
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  proxy.origin = "http://127.0.0.1:" + proxy.address().port;
+  return proxy;
+}
 async function graphql(server, query) {
   const response = await fetch(server.url + "/graphql", {
     method: "POST",
@@ -101,6 +148,21 @@ async function addDrive(page, url) {
   await page.getByRole("button", { name: "Add new drive" }).click();
 }
 
+// As an application adds a drive, without a look at its address first.
+const addRemote = (page, name, id, origin) =>
+  page.evaluate(
+    ([name, id, url]) => {
+      const { syncModule } = window.ph.reactorClientModule.reactorModule;
+      const driveId = { driveId: id, branch: "main", key: "drive.main." + id };
+      const config = { type: "gql", parameters: { url } };
+      return syncModule.syncManager.add(name, driveId, config).then(
+        () => "added",
+        (error) => error.message,
+      );
+    },
+    [name, id, origin + "/graphql/r"],
+  );
+
 async function drop(page, file) {
   const transfer = await page.evaluateHandle(
     ([name, data]) => {
@@ -123,13 +185,12 @@ for (const name of ["models.mjs", "app.tsx"])
     `export * from ${JSON.stringify(join(example, name))};`,
   );
 const settings = join(temp, "powerhouse.config.json");
-const build = (drives) => {
+const build = (drives, renown, rustRenown) => {
   const instance = { namespace: "remotes-test", reactorWorker: true };
   const app = { cookieBanner: false };
-  writeFileSync(
-    settings,
-    JSON.stringify({ connect: { app, instance, drives } }),
-  );
+  const connect = { app, instance, drives, renown };
+  writeFileSync(settings, JSON.stringify({ connect, rustRenown }));
+  rmSync(archive, { force: true });
   const args = ["connect", "build", project, "--no-build"];
   execFileSync(
     "target/debug/ph-rs",
@@ -182,8 +243,10 @@ try {
   console.log("PASS a refused server is named together with the setting");
 
   // One deployment permits the server. The archive is the same.
+  const detour = await slow(hub, 20_000);
+  proxies.add(detour);
   host = await site(
-    { drives: { allowedOrigins: [new URL(hub.url).origin] } },
+    { drives: { allowedOrigins: [new URL(hub.url).origin, detour.origin] } },
     host.port,
   );
   page = await open(host.url);
@@ -193,18 +256,37 @@ try {
   await page.getByText("Harbor north").first().waitFor();
   console.log("PASS a permitted second server sent its drive and a change");
 
+  const far = await create(hub, "Lighthouse");
+  assert.equal(await addRemote(page, "far", far, detour.origin), "added");
+  await until(() => assert(detour.waited), "the request that has to wait");
+  await rename(hub, drive, "Harbor west");
+  await page.getByText("Harbor west").first().waitFor();
+  assert(!detour.answered, "the other server had to wait too");
+  // The page shows its first drive now, and knows the others too.
+  await page.waitForFunction(
+    () => window.ph.drives?.some(({ header }) => header.name === "Lighthouse"),
+    undefined,
+    { timeout: 60000 },
+  );
+  assert(detour.answered);
+  await rename(hub, drive, "Harbor north");
+  await page.getByText("Harbor north").first().waitFor();
+  console.log(
+    "PASS an answer after 20 seconds completes a first download, and other servers do not wait for it",
+  );
+
+  const closed = {
+    AUTH_ENABLED: "true",
+    DOCUMENT_PERMISSIONS_ENABLED: "true",
+    DEFAULT_PROTECTION: "true",
+  };
   // The hub starts to protect the drive while it is open.
   await page.getByText("Harbor north").first().click();
   await page.waitForURL("**/d/**");
   await hub.stop();
   hub = await serve("hub", {
     port: hub.port,
-    variables: {
-      ...access,
-      AUTH_ENABLED: "true",
-      DOCUMENT_PERMISSIONS_ENABLED: "true",
-      DEFAULT_PROTECTION: "true",
-    },
+    variables: { ...access, ...closed },
   });
   const login = () =>
     page.getByRole("heading", { name: "Log in to access this drive" });
@@ -213,28 +295,106 @@ try {
   page = await open(host.url);
   await home(page).waitFor();
   // Discovery hides a protected drive, so an application adds it directly.
-  const refusal = await page.evaluate(
-    ([id, url]) => {
-      const { syncModule } = window.ph.reactorClientModule.reactorModule;
-      const driveId = { driveId: id, branch: "main", key: "drive.main." + id };
-      const config = { type: "gql", parameters: { url } };
-      return syncModule.syncManager.add("private", driveId, config).then(
-        () => "added",
-        (error) => error.message,
-      );
-    },
-    [drive, hub.url + "/graphql/r"],
-  );
+  const refusal = await addRemote(page, "private", drive, hub.url);
   assert.match(refusal, /^RemoteAccessError: .*Forbidden/);
   await login().waitFor();
   await close();
-  await hub.stop();
   console.log(
     "PASS a drive without access shows the sign-in page, for an open drive and for a new one",
   );
 
-  const large = await create(host, "Harbor log");
+  // A site with accounts, whose own server protects its drives.
+  await hub.stop();
   const port = host.port;
+  await host.stop();
+  const wallet = privateKeyToAccount(generatePrivateKey());
+  const accounts = { chainId: 1, accounts: [wallet.address] };
+  const directory = join(temp, "directory.json");
+  writeFileSync(
+    directory,
+    JSON.stringify({ node: { renownDirectory: accounts } }),
+  );
+  build(
+    {},
+    { url: "${origin}", switchboardUrl: "${origin}/graphql/renown" },
+    { offlineSeconds: 0 },
+  );
+  host = await serve("private", { port });
+  const pier = await create(host, "Pier");
+  const quay = await create(host, "Quay");
+  await host.stop();
+  host = await serve("private", {
+    port,
+    args: ["--connect", archive, "--config", directory],
+    variables: { ...closed, ADMINS: wallet.address },
+  });
+  page = await open(host.url);
+  await home(page).waitFor();
+  for (const [name, id] of [
+    ["private", pier],
+    ["other", quay],
+  ])
+    assert.match(
+      await addRemote(page, name, id, host.url),
+      /^RemoteAccessError: .*Forbidden/,
+    );
+  // The worker stops with its only tab, and starts again.
+  const remotes = () =>
+    page.evaluate(() => {
+      const { syncModule } = window.ph.reactorClientModule.reactorModule;
+      return syncModule.syncManager
+        .list()
+        .map(({ meta }) => meta.name)
+        .sort();
+    });
+  const restart = async () => {
+    await page.goto("about:blank");
+    await page.goto(host.url);
+    await home(page).waitFor();
+  };
+  await restart();
+  await until(
+    async () => assert.deepEqual(await remotes(), ["other", "private"]),
+    "both refused drives after a reload",
+  );
+  await page.evaluate(() => {
+    const { syncModule } = window.ph.reactorClientModule.reactorModule;
+    return syncModule.syncManager.remove("other");
+  });
+  await restart();
+  await until(
+    async () => assert.deepEqual(await remotes(), ["private"]),
+    "the refused drive that is left",
+  );
+  assert.equal(await page.getByText("Pier").count(), 0);
+  await page.exposeFunction("approveDelegation", (data) =>
+    wallet.signTypedData(data),
+  );
+  await Promise.all([
+    page.waitForEvent("domcontentloaded"),
+    page.evaluate(
+      (address) =>
+        window.ph.renown.signIn({
+          address,
+          chainId: 1,
+          signTypedData: window.approveDelegation,
+        }),
+      wallet.address,
+    ),
+  ]);
+  await page.getByText("Pier").first().click();
+  await page.waitForURL("**/d/pier-**");
+  assert.deepEqual(await remotes(), ["private"]);
+  await close();
+  // The rest of the test has no accounts.
+  await host.stop();
+  build({ allowedOrigins: ["https://hub.example"] });
+  host = await site({}, port);
+  console.log(
+    "PASS a refused drive stays until it is removed, and opens after the sign-in",
+  );
+
+  const large = await create(host, "Harbor log");
   await host.stop();
   const all = { url: "${origin}/d/" + large };
   host = await site({ drives: { defaultDrives: [all] } }, port);
@@ -416,6 +576,10 @@ try {
 } finally {
   await close();
   for (const server of [...servers]) await server.stop();
+  for (const proxy of proxies) {
+    proxy.close();
+    proxy.closeAllConnections();
+  }
   rmSync(temp, { recursive: true, force: true });
   rmSync(project, { recursive: true, force: true });
 }

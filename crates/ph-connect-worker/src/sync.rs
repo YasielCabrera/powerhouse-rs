@@ -1,10 +1,74 @@
 use super::*;
-use ph_sync::{Remote, Role, Transport};
+use async_trait::async_trait;
+use ph_sync::{Envelope, Page, Poll, Remote, Role, Touch, Touched, Transport};
 use ph_sync_graphql::Graphql;
-use std::time::Duration;
+use std::{collections::BTreeMap, future::Future, sync::Mutex, time::Duration};
+use tokio::sync::watch;
 
 /// The longest time for one exchange, unless one request can take longer.
 const EXCHANGE: Duration = Duration::from_secs(20);
+/// The longest time for one request, as in TypeScript. A slow connection needs
+/// it for a page of a large drive.
+const REQUEST: Duration = Duration::from_secs(60);
+
+/// The exchanges that wait for a server, and how to end them.
+#[derive(Default)]
+pub(crate) struct Exchanges(Mutex<BTreeMap<String, watch::Sender<bool>>>);
+impl Exchanges {
+    fn start<T: Transport>(&self, id: &str, inner: T) -> Result<Stoppable<T>> {
+        let (stop, stopped) = watch::channel(false);
+        self.open()?.insert(id.to_owned(), stop);
+        Ok(Stoppable { inner, stopped })
+    }
+    fn stop(&self, id: &str) -> Result<()> {
+        if let Some(stop) = self.open()?.remove(id) {
+            stop.send_replace(true);
+        }
+        Ok(())
+    }
+    fn open(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, watch::Sender<bool>>>> {
+        let open = self.0.lock();
+        open.map_err(|_| anyhow::anyhow!("exchange registry unavailable"))
+    }
+}
+/// Gives up a request that nobody needs any more. For the exchange that is the
+/// same as a lost connection, so it never stops in the middle of a commit.
+struct Stoppable<T> {
+    inner: T,
+    stopped: watch::Receiver<bool>,
+}
+impl<T> Stoppable<T> {
+    async fn unless_stopped<R>(&self, request: impl Future<Output = Result<R>>) -> Result<R> {
+        let mut stopped = self.stopped.clone();
+        let stop = async move {
+            if stopped.wait_for(|stop| *stop).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = stop => anyhow::bail!("ExchangeStopped"),
+            answer = request => answer,
+        }
+    }
+}
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl<T: Transport> Transport for Stoppable<T> {
+    fn source(&self) -> Option<String> {
+        self.inner.source()
+    }
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        self.unless_stopped(self.inner.touch(input)).await
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        self.unless_stopped(self.inner.poll(input)).await
+    }
+    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+        self.unless_stopped(self.inner.push(envelopes, revision))
+            .await
+    }
+}
 
 /// `options.sinceTimestampUtcMs`: a number of milliseconds as text, as
 /// TypeScript describes it, or the form that operations have.
@@ -128,28 +192,30 @@ impl Service {
                 let target = remote(config)?;
                 let url = text(&config["url"])?;
                 let wait = config["parameters"]["requestTimeoutMs"].as_u64();
-                let wait = wait.map(Duration::from_millis);
-                let mut peer = match wait {
-                    Some(wait) => Graphql::with_timeout(url, wait)?,
-                    None => Graphql::new(url)?,
-                };
+                let wait = wait.map_or(REQUEST, Duration::from_millis);
+                let mut peer = Graphql::with_timeout(url, wait)?;
                 if let Some(auth) = args[1].as_str() {
                     let auth = auth.to_owned();
                     peer = peer.authenticated(move || Ok(auth.clone()));
                 }
                 if name == "register" {
-                    json!(self.sync.register(&target, peer.source()).await?.info())
-                } else if name == "greet" {
+                    let channel = self.sync.register(&target, peer.source()).await?;
+                    return Ok(json!(channel.info()));
+                }
+                let peer = self.exchanges.start(&target.id, peer)?;
+                let limit = EXCHANGE.max(wait);
+                if name == "greet" {
                     self.sync.greet(&target, &peer).await?;
                     Value::Null
+                } else if args[2] == true {
+                    json!(self.sync.sync_after_restore(&target, &peer, limit).await?)
                 } else {
-                    let limit = EXCHANGE.max(wait.unwrap_or_default());
-                    if args[2] == true {
-                        json!(self.sync.sync_after_restore(&target, &peer, limit).await?)
-                    } else {
-                        json!(self.sync.sync(&target, &peer, limit).await?)
-                    }
+                    json!(self.sync.sync(&target, &peer, limit).await?)
                 }
+            }
+            "abort" => {
+                self.exchanges.stop(text(config)?)?;
+                Value::Null
             }
             "remove" => {
                 self.sync.remove(Role::Request, text(config)?).await?;
