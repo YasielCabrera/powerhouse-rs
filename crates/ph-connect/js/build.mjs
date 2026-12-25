@@ -15,6 +15,7 @@ import { packWorker } from "../../ph-connect-worker/js/package.mjs";
 import { offline } from "./offline.mjs";
 import { brand } from "./brand.mjs";
 import { save } from "../../ph-connect-worker/js/licenses.mjs";
+import { MISSING_SERVICE } from "../../ph-connect-worker/js/renown.mjs";
 import {
   buildRuntimeConfig,
   connectRuntimeConfigSchema,
@@ -63,6 +64,18 @@ if (!/^[A-Za-z0-9._-]{1,128}$/.test(namespace ?? ""))
 const instance = config.connect.instance;
 const base = normalizeBasePath(config.connect.app?.basePath ?? "/");
 const storeless = instance.reactorClient === "remote";
+// Without flags the worker enforces permissions. In an object with flags, as in
+// TypeScript, a missing one is off.
+const flags = config.connect.reactor?.featureFlags;
+const enforces = !storeless && (flags ? flags.authEnforcement === true : true);
+const renown = config.connect.renown;
+if (
+  enforces &&
+  !rawConfig.rustDesktop &&
+  renown?.url === "" &&
+  !renown.switchboardUrl
+)
+  throw Error(MISSING_SERVICE);
 // Only explicitly selected public fields go into a wallet-enabled owner.
 const identity = rawConfig.rustRenown;
 const desktop = rawConfig.rustDesktop;
@@ -265,7 +278,7 @@ try {
     import * as models from "./project.mjs";
     import {processors} from "./processors.mjs";
     ${desktop ? `import {desktopProfile} from ${quote(resolve("crates/ph-connect-worker/js/desktop.mjs"))};` : ""}
-    ${wallet ? `import {renownWallet} from ${quote(resolve("crates/ph-connect-worker/js/renown.mjs"))};` : ""}
+    ${wallet || enforces ? `import {renownWallet,signerCredentials} from ${quote(resolve("crates/ph-connect-worker/js/renown.mjs"))};` : ""}
     ${existsSync(worker) ? `import configure from ${quote(worker)};` : "const configure=()=>({});"}
     export default async function project(context) {
       const options=await configure(context);
@@ -277,6 +290,7 @@ try {
       options.wallet=renownWallet({...${quote(wallet)},...(switchboardUrl?{authority:switchboardUrl}:{})});`
           : ""
       }
+      ${enforces ? "options.signerCredentials??=signerCredentials(context.settings.connect?.renown);" : ""}
       return {...options,processors:[...(options.processors??[]),...processors],protocol:${quote(config.connect.reactor)},documentDrive:true,localDrives:${quote(localDrives)},storage:${instance.storage === "memory" ? ' {...options.storage,directory:"memory://"}' : "options.storage"},localAttachments:${localAttachments},typescriptStore:${typescriptStore},catalog:models.documentModels.length?{...options.catalog,project:{load:async()=>models}}:options.catalog,packages:[...new Set([...(models.documentModels.length?["project"]:[]),...(options.packages??[])])]};
     }
   `,

@@ -50,7 +50,8 @@ pub use http::RenownClient;
 pub use key::AppKey;
 pub use proof::{verify_credential, verify_issued_credential};
 pub use renown::{
-    RenownSource, switchboard_credentials_query, verify_issued_response, verify_renown_response,
+    RenownSource, issued_credential, switchboard_credentials_query, verify_issued_response,
+    verify_renown_response,
 };
 use thiserror::Error;
 

@@ -164,6 +164,8 @@ try {
     "connect.pwa.manifest": {
       pwa: { manifest: { icons: [{ src: "no.png" }] } },
     },
+    // Permissions are on by default.
+    "connect.renown.url": { renown: { url: "" } },
   })) {
     const output = join(temp, "refused.zip");
     const connect = { ...config.connect, ...change };

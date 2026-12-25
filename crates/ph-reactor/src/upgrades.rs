@@ -2,7 +2,8 @@
 //! used the revisions of an upgrade for the order of the permissions. Now, as
 //! in TypeScript, they only select the reducer of each operation.
 use crate::{
-    DocumentKey, HEAD, Reactor, State, conflict, event_row, execution::Head, protocol::SETTINGS,
+    DocumentKey, HEAD, Reactor, State, SubjectBindings, conflict, event_row, execution::Head,
+    protocol::SETTINGS,
 };
 use anyhow::Result;
 use futures::future::BoxFuture;
@@ -172,6 +173,10 @@ impl Reactor {
     }
     /// A named type, because a replay also asks for the version of the store.
     fn decide_task(self, key: DocumentKey) -> BoxFuture<'static, Result<()>> {
-        Box::pin(async move { self.rederive(&key, false).await.map(drop) })
+        Box::pin(async move {
+            self.rederive(&key, false, &SubjectBindings::new())
+                .await
+                .map(drop)
+        })
     }
 }

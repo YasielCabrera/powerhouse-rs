@@ -503,6 +503,12 @@ if (profiles.has("browser")) {
       { PH_BROWSER: browser },
     );
     add(
+      browser + " signers of other people",
+      node,
+      ["crates/ph-connect-worker/tests/signers.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
       browser + " Connect",
       node,
       ["crates/ph-connect-worker/tests/connect/journey.mjs"],

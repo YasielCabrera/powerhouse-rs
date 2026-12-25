@@ -1,6 +1,6 @@
 use crate::{
     Change, Document, DocumentKey, Event, HEAD, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor,
-    State, VIEW,
+    State, SubjectBindings, VIEW,
     admission::check_signature,
     check::{SavedRows, rebuilt_through},
     conflict,
@@ -224,13 +224,20 @@ impl Reactor {
     /// and a transactionally checked set of group changes. No domain effects
     /// are reissued. A dirty group marker survives interrupted rebuilding.
     pub async fn rebuild(&self, key: &DocumentKey) -> Result<Document> {
-        self.rederive(key, true).await
+        self.rederive(key, true, &SubjectBindings::new()).await
     }
-    pub(crate) async fn rederive(&self, key: &DocumentKey, verify: bool) -> Result<Document> {
+    /// `found` has the accounts of stored operations that had none.
+    pub(crate) async fn rederive(
+        &self,
+        key: &DocumentKey,
+        verify: bool,
+        found: &SubjectBindings,
+    ) -> Result<Document> {
         for _ in 0..MAX_TRIES {
             let (rev, old) = self.head(key).await?;
             let old = old.context(Fault::DOCUMENT_NOT_FOUND)?;
-            let log = self.log(key, Some(&old)).await?;
+            let mut log = self.log(key, Some(&old)).await?;
+            log.accounts.extend(found.clone());
             if verify {
                 for op in log.history.streams.values().flatten() {
                     check_signature(key, &op.action, None)?;
@@ -239,9 +246,13 @@ impl Reactor {
             let mut batch = Commit::default();
             let saved = SavedRows::read(&log);
             let (p, mut head) = self.derive(key, log, &mut batch).await?;
-            self.move_accounts(&old, &mut batch).await?;
+            self.move_accounts(&old, found, &mut batch).await?;
             self.aliases(&mut batch, key, Some(&old), &head).await?;
-            if self.2 == State::Converting || !self.keyframe_issues(key).await?.is_empty() {
+            // The keyframes have the decisions without these accounts.
+            if self.2 == State::Converting
+                || !found.is_empty()
+                || !self.keyframe_issues(key).await?.is_empty()
+            {
                 self.purge_keyframes(key, &mut batch).await?;
             }
             head.index_references(&mut batch, false);

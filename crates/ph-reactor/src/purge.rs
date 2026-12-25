@@ -7,6 +7,7 @@ use crate::{
     index::Index,
     links::is_child,
     over_limit,
+    unnamed::UNNAMED,
 };
 use anyhow::{Context, Result, ensure};
 use ph_store::Commit;
@@ -373,6 +374,7 @@ impl Reactor {
                 .guard(HEAD, &entry.key, entry.revision)
                 .delete(HEAD, &entry.key)
                 .delete(ACCOUNTS, &entry.key)
+                .delete(UNNAMED, &entry.key)
                 .delete(VIEW, &entry.key);
             let slug = DocumentKey::new(&doc.header.slug, &doc.header.branch).storage_key();
             let (rev, bound) = self.record::<String>(SLUG, &slug).await?;

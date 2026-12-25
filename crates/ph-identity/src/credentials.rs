@@ -332,7 +332,9 @@ impl Claims {
         Ok(claims)
     }
 
-    pub(crate) fn ordinary(action: &Value) -> Result<Self> {
+    /// The account and the key that an action without a delegation claims. Its
+    /// signature must be verified, and the account still needs a proof.
+    pub fn ordinary(action: &Value) -> Result<Self> {
         let key = crate::delegation::ordinary_key(action)?;
         let claims = Self::from_action(action)?;
         (claims.app_key == key)

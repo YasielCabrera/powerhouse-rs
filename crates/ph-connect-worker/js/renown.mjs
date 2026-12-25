@@ -1,7 +1,7 @@
 // The authority comes from the public settings of the site and the peers are
 // sealed into the worker build. RPC can select an account but cannot choose
 // who issues or receives its tokens.
-import { SwitchboardClient } from "@renown/sdk";
+import { resolveSwitchboardEndpoint, SwitchboardClient } from "@renown/sdk";
 
 function endpoint(url) {
   const target = new URL(
@@ -17,6 +17,63 @@ function endpoint(url) {
   )
     throw Error("Invalid Renown URL");
   return target.href;
+}
+
+// The default of `connect.renown.url`.
+const RENOWN = "https://www.renown.id";
+// How long a service without a Switchboard counts as one.
+const DISCOVERY_MS = 10 * 60000;
+export const MISSING_SERVICE =
+  "connect.renown.url: set this or connect.renown.switchboardUrl. The site enforces permissions (connect.reactor.featureFlags.authEnforcement), and needs a Renown service to verify who signed an edit";
+
+async function answer(url, options) {
+  const res = await fetch(url, {
+    ...options,
+    // The edits of a page wait for each answer.
+    signal: AbortSignal.timeout(5000),
+    credentials: "omit",
+    cache: "no-store",
+  });
+  // The REST service has no other answer for a key without a credential.
+  if (!options && res.status === 404) return { credential: null };
+  if (!res.ok) throw Error(`The Renown service answered ${res.status}`);
+  return res.json();
+}
+
+// Answers which credentials an account issued to a key. Those that are expired
+// or revoked count too: what the key signed before stays signed. Only a
+// Switchboard knows them.
+export function signerCredentials({ url, switchboardUrl } = {}) {
+  const local = (address) =>
+    address?.replace(/^\$\{origin\}(?=\/|$)/, self.location.origin);
+  const baseUrl = local(url ?? RENOWN);
+  let endpoint = local(switchboardUrl);
+  let looked = -Infinity;
+  if (!baseUrl && !endpoint) console.error(MISSING_SERVICE);
+  return async ({ address, chainId, appKey, query }) => {
+    if (!baseUrl && !endpoint) throw Error(MISSING_SERVICE);
+    if (!endpoint && performance.now() - looked > DISCOVERY_MS) {
+      endpoint = await resolveSwitchboardEndpoint({ baseUrl });
+      if (!endpoint) looked = performance.now();
+    }
+    if (endpoint)
+      return {
+        source: "switchboard",
+        body: await answer(endpoint, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(query),
+        }),
+      };
+    const target = new URL("/api/auth/credential", baseUrl);
+    target.search = new URLSearchParams({
+      address,
+      chainId,
+      connectId: appKey,
+      appId: appKey,
+    });
+    return { source: "rest", body: await answer(target) };
+  };
 }
 
 export function renownWallet({ authority, peers, offlineSeconds = 0 }) {

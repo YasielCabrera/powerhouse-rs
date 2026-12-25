@@ -52,7 +52,8 @@ The log is the only record that cannot be lost. This table tells what the store 
 | Record | Contents | Computed again from the log |
 | --- | --- | --- |
 | Event | The signed operation and the account that its signer was verified for | No |
-| `reactor.accounts` | Verified accounts of operations that an earlier version wrote. New events have their own | No |
+| `reactor.accounts` | Verified accounts of operations that an earlier version wrote, or whose proof came after the operation. The other events have their own | No |
+| `reactor.unnamed` | In a browser: a mark for a document with permissions where a signer has no verified account yet. The worker asks again for these signers | No |
 | `reactor.head` | Current state without the relationships and folders, the next undo and redo target of each scope, replay checkpoint with the revision of each group that it used, referenced groups | Yes, by `rebuild` |
 | `reactor.view` | The state that readers get, also without the relationships and folders | Yes, by `rebuild` |
 | `reactor.link` | One record for each relationship or folder of the document | Yes, by `rebuild` |
