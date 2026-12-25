@@ -3,8 +3,8 @@
 //! typed, applied reference on the selected document and its visible scopes.
 use crate::{Workspace, editor_bridge};
 use anyhow::{Context, Result, bail, ensure};
-use ph_attachments::{Streams, parse_ref};
-use ph_sdk::Document;
+use ph_attachments::{Service, Streams, parse_ref};
+use ph_sdk::{Document, DocumentKey};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -14,7 +14,7 @@ pub(crate) struct Transfers {
     pending: BTreeMap<String, i64>,
 }
 
-fn file_name(name: &str) -> &str {
+pub(crate) fn file_name(name: &str) -> &str {
     if name.is_empty()
         || name.starts_with('.')
         || name.len() > 255
@@ -26,7 +26,40 @@ fn file_name(name: &str) -> &str {
         name
     }
 }
+/// Whether the active editor of this model can use attachments.
+pub(crate) fn allowed(
+    packages: &ph_runtime::Packages,
+    editors: &BTreeMap<String, String>,
+    model: &str,
+) -> bool {
+    let editor = editor_bridge::active(packages, editors, model);
+    editor.is_some_and(|editor| editor.options["attachments"] == true)
+}
+/// The hash and the header of an attachment that the document names.
+pub(crate) async fn reference(
+    service: &Service,
+    doc: &Document,
+    input: &Value,
+) -> Result<(String, Value)> {
+    let reference = input["ref"].as_str();
+    let hash = parse_ref(reference.context("Missing attachment reference")?)?;
+    let header = service.read_reference(doc, &hash, "stat", input).await?;
+    Ok((hash, header))
+}
 impl Workspace {
+    /// Whether the editor of this document may use files now.
+    pub(crate) fn check_editor(&self, key: &DocumentKey, epoch: u64, input: &Value) -> Result<()> {
+        ensure!(
+            self.prefs.selected.as_ref() == Some(key) && self.prefs.editor_epoch == epoch,
+            "Editor selection changed"
+        );
+        ensure!(
+            input.is_object()
+                && (input["documentId"].is_null() || input["documentId"] == key.document_id),
+            "Attachment document mismatch"
+        );
+        Ok(())
+    }
     pub(crate) async fn clear_transfers(&mut self) {
         let Transfers { streams, pending } = std::mem::take(&mut self.transfers);
         drop(streams);
@@ -42,44 +75,23 @@ impl Workspace {
         mut input: Value,
     ) -> Result<Value> {
         let key = doc.key();
+        self.check_editor(&key, self.prefs.editor_epoch, &input)?;
         ensure!(
-            self.prefs.selected.as_ref() == Some(&key)
-                && editor_bridge::active(&self.runtime, &self.prefs, &doc.header.document_type)
-                    .is_some_and(|e| e.options["attachments"] == true),
+            allowed(
+                &self.runtime.packages,
+                &self.prefs.editors,
+                &doc.header.document_type
+            ),
             "Attachment service unavailable"
         );
-        ensure!(
-            input.is_object()
-                && (input["documentId"].is_null() || input["documentId"] == key.document_id),
-            "Attachment document mismatch"
-        );
         let service = &self.attachments;
-        if matches!(op, "stat" | "download" | "save") {
+        if matches!(op, "stat" | "download") {
             let hash = parse_ref(
                 input["ref"]
                     .as_str()
                     .context("Missing attachment reference")?,
             )?;
-            if op != "save" {
-                return service.read_reference(doc, &hash, op, &input).await;
-            }
-            let header = service.read_reference(doc, &hash, "stat", &input).await?;
-            let name = input["fileName"]
-                .as_str()
-                .or_else(|| header["fileName"].as_str())
-                .unwrap_or("attachment");
-            let dest = rfd::AsyncFileDialog::new()
-                .set_title("Save attachment")
-                .set_file_name(file_name(name))
-                .save_file()
-                .await
-                .context("Save cancelled")?;
-            let fresh = self.runtime.client.read().require(&key).await?;
-            service
-                .read_reference(&fresh, &hash, "stat", &input)
-                .await?;
-            self.save_file(&hash, dest.path()).await?;
-            return Ok(Value::Null);
+            return service.read_reference(doc, &hash, op, &input).await;
         }
         self.runtime.reactor().check_author()?;
         let owner = self.runtime.reactor().subject();
@@ -139,7 +151,7 @@ impl Workspace {
 mod tests {
     use super::*;
     use crate::{Command, Config, runtime::Runtime};
-    use ph_sdk::{Action, DocumentKey};
+    use ph_sdk::Action;
 
     async fn open(allow: bool) -> Result<(Workspace, DocumentKey)> {
         let dir = tempfile::tempdir()?;

@@ -188,7 +188,11 @@ impl Client {
     /// Store the document of an archive. An action that its reducer or an access
     /// rule refused is a normal part of a history, so it is no failure here.
     pub async fn import_bytes(&self, bytes: &[u8]) -> Result<Imported> {
-        let handle = self.import(Archive::decode(bytes)?).await?;
+        self.import_archive(Archive::decode(bytes)?).await
+    }
+    /// As `import_bytes`, for a file that is already read.
+    pub async fn import_archive(&self, archive: Archive) -> Result<Imported> {
+        let handle = self.import(archive).await?;
         let job = handle.readable().await?;
         job.ensure_success()?;
         let outcomes = job

@@ -5,7 +5,7 @@ use crate::{
     egui::*,
     icons as icon,
     measure::Measure,
-    session::{Session, Update},
+    session::{Job, Session, Update},
     smoke::{Smoke, Still},
     theme::*,
     workspace::{ARCHIVES, Command, Item, Snapshot, archive_name, is_archive, is_drive},
@@ -13,11 +13,14 @@ use crate::{
 use ph_sdk::{Document, DocumentKey};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// A command that ends before this gets no message.
+const SHOW_JOB: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Tab {
@@ -43,7 +46,10 @@ pub(crate) struct Shell {
     saved: Option<Instant>,
     pub(crate) errors: Option<String>,
     sync: BTreeMap<String, std::result::Result<String, String>>,
-    syncing: bool,
+    /// The servers with an exchange that the window shows.
+    syncing: BTreeSet<String>,
+    /// The slow commands, and since when each of them runs.
+    jobs: Vec<(Job, Instant)>,
     smoke: Option<Smoke>,
     measure: Option<Measure>,
     still: Option<Still>,
@@ -75,7 +81,8 @@ impl Shell {
             saved: None,
             errors: None,
             sync: Default::default(),
-            syncing: false,
+            syncing: Default::default(),
+            jobs: vec![],
             smoke,
             measure,
             still,
@@ -92,7 +99,7 @@ impl Shell {
                     self.editors.clear();
                     self.actions = Default::default();
                     self.sync.clear();
-                    self.syncing = false;
+                    self.syncing.clear();
                 }
                 Update::Closed => {
                     self.errors = Some(
@@ -114,13 +121,25 @@ impl Shell {
                     }
                     self.editors
                         .retain(|k, _| data.documents.iter().any(|d| &d.key == k));
-                    self.sync
-                        .retain(|id, _| data.prefs.peers.iter().any(|p| &p.id == id));
+                    let peer = |id: &String| data.prefs.peers.iter().any(|p| &p.id == id);
+                    self.sync.retain(|id, _| peer(id));
+                    self.syncing.retain(|id| peer(id) && !data.prefs.offline);
                     self.data = data;
                 }
-                Update::Syncing => self.syncing = true,
+                Update::Jobs(jobs) => {
+                    let since = |job: &Job| self.jobs.iter().find(|(old, _)| old == job);
+                    let jobs = jobs.into_iter().map(|job| {
+                        let since = since(&job).map_or_else(Instant::now, |(_, since)| *since);
+                        (job, since)
+                    });
+                    self.jobs = jobs.collect();
+                }
+                Update::Syncing => {
+                    let peers = self.data.prefs.peers.iter();
+                    self.syncing = peers.map(|peer| peer.id.clone()).collect();
+                }
                 Update::Synced { channel, report } => {
-                    self.syncing = false;
+                    self.syncing.remove(&channel);
                     self.sync.insert(
                         channel,
                         Ok(format!(
@@ -134,7 +153,7 @@ impl Shell {
                     );
                 }
                 Update::SyncError { channel, error } => {
-                    self.syncing = false;
+                    self.syncing.remove(&channel);
                     self.sync.insert(channel, Err(error));
                 }
             }
@@ -167,7 +186,7 @@ impl Shell {
         if self.data.holds > 0 {
             return (icon::ERROR, "Sync needs attention", t.destructive);
         }
-        if self.syncing || self.sync.len() < self.data.prefs.peers.len() {
+        if !self.syncing.is_empty() || self.sync.len() < self.data.prefs.peers.len() {
             return (icon::SYNCING, "Syncing", t.muted_foreground);
         }
         (icon::SYNCED, "In sync", t.success)
@@ -595,6 +614,7 @@ impl Shell {
         {
             self.send(Command::Upgrade(doc.key(), model.version));
         }
+        let noticed = self.errors.is_some() || self.slow_jobs().next().is_some();
         ui.push_id(doc.key(), |ui| match self.tab {
             Tab::Editor => {
                 if self
@@ -605,8 +625,8 @@ impl Shell {
                     let mut rect = ui.clip_rect();
                     rect.min = ui.cursor().min.max(rect.min);
                     rect.max.x = rect.max.x.min(ui.max_rect().max.x);
-                    if self.errors.is_some() {
-                        match above_toast(ui.ctx(), Id::unique("error")) {
+                    if noticed {
+                        match above_toast(ui.ctx(), Id::unique("notices")) {
                             Some(y) => rect.max.y = rect.max.y.min(y).max(rect.min.y + 20.),
                             None => ui.ctx().request_repaint(),
                         }
@@ -663,6 +683,42 @@ impl Shell {
                 "{} is not a Powerhouse document. Drop a .phd file.",
                 name.to_string_lossy()
             ));
+        }
+    }
+    /// The commands that run long enough to show them. The first ones are the
+    /// oldest.
+    fn slow_jobs(&self) -> impl Iterator<Item = &Job> {
+        let slow = |(_, since): &&(Job, Instant)| since.elapsed() >= SHOW_JOB;
+        self.jobs.iter().filter(slow).map(|(job, _)| job).take(3)
+    }
+    fn notices(&mut self, ctx: &Context) {
+        if self
+            .jobs
+            .iter()
+            .any(|(_, since)| since.elapsed() < SHOW_JOB)
+        {
+            ctx.request_repaint_after(SHOW_JOB);
+        }
+        if self.errors.is_none() && self.slow_jobs().next().is_none() {
+            return;
+        }
+        let (closed, cancelled) = corner(ctx, Id::unique("notices"), |ui| {
+            let mut cancelled = None;
+            for job in self.slow_jobs() {
+                let cancel = ui.push_id(job.id, |ui| toast_body(ui, Notice::Working, &job.name));
+                if cancel.inner {
+                    cancelled = Some(job.id);
+                }
+            }
+            let error = self.errors.as_ref();
+            let closed = error.is_some_and(|error| toast_body(ui, Notice::Warning, error));
+            (closed, cancelled)
+        });
+        if closed {
+            self.errors = None;
+        }
+        if let Some(job) = cancelled {
+            self.send(Command::Cancel(job));
         }
     }
     fn shortcuts(&mut self, ctx: &Context) {
@@ -872,11 +928,7 @@ impl eframe::App for Shell {
                         }
                     });
             });
-        if let Some(error) = &self.errors
-            && toast(&ctx, Id::unique("error"), Notice::Warning, error)
-        {
-            self.errors = None;
-        }
+        self.notices(&ctx);
         if let Some(dialog) = &mut self.dialog
             && dialog.show(
                 &ctx,

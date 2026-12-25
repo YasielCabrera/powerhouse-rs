@@ -1,0 +1,461 @@
+//! The window without its picture, with servers that are slow or silent.
+use super::*;
+use crate::{Config, account::Change, editor_bridge::EditorQuery};
+use anyhow::{Context, bail};
+use ph_api::{Api, Host, serve};
+use ph_runtime::{Peer, Runtime};
+use ph_sdk::{Action, Client, DocumentKey, Reactor};
+use serde_json::json;
+use std::{
+    net::TcpListener,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const SOON: Duration = Duration::from_secs(20);
+
+struct Window {
+    runtime: tokio::runtime::Runtime,
+    session: Session,
+    end: JoinHandle<Result<()>>,
+}
+impl Window {
+    fn open(
+        config: Config,
+        prepare: impl AsyncFnOnce(&mut Workspace) -> Result<()>,
+    ) -> Result<Self> {
+        Self::with(ph_runtime::Builder::new(config), prepare)
+    }
+    fn with(
+        builder: ph_runtime::Builder,
+        prepare: impl AsyncFnOnce(&mut Workspace) -> Result<()>,
+    ) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()?;
+        let (ws, start) = runtime.block_on(async {
+            let mut ws = Workspace::open(builder.open().await?).await?;
+            prepare(&mut ws).await?;
+            let start = Start::read(&ws).await?;
+            anyhow::Ok((ws, start))
+        })?;
+        let (session, end) = launch(&runtime, ws, start, egui::Context::default());
+        Ok(Self {
+            runtime,
+            session,
+            end,
+        })
+    }
+    fn send(&self, command: Command) {
+        assert!(self.session.commands.send(command));
+    }
+    /// Read updates until one of them gives a value.
+    fn until<T>(&self, what: &str, mut find: impl FnMut(Update) -> Option<T>) -> Result<T> {
+        let end = Instant::now() + SOON;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let update = self.session.updates.recv_timeout(left);
+            if let Some(found) = find(update.with_context(|| what.to_owned())?) {
+                return Ok(found);
+            }
+        }
+    }
+    fn snapshot(&self, what: &str, is: impl Fn(&Snapshot) -> bool) -> Result<Arc<Snapshot>> {
+        self.until(what, |update| match update {
+            Update::Snapshot(data) if is(&data) => Some(data),
+            _ => None,
+        })
+    }
+    fn jobs(&self, what: &str, count: usize) -> Result<Vec<Job>> {
+        self.until(what, |update| match update {
+            Update::Jobs(jobs) if jobs.len() == count => Some(jobs),
+            _ => None,
+        })
+    }
+    fn error(&self) -> Result<String> {
+        self.until("an error", |update| match update {
+            Update::Error(error) => Some(error),
+            _ => None,
+        })
+    }
+    /// As `Desktop::run_window` does it.
+    fn close(self) -> Result<Duration> {
+        let start = Instant::now();
+        self.send(Command::Close);
+        self.runtime.block_on(self.end)??;
+        self.runtime.shutdown_timeout(Duration::from_millis(200));
+        Ok(start.elapsed())
+    }
+}
+/// It accepts a connection and never answers.
+fn silent() -> Result<(TcpListener, String)> {
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", server.local_addr()?);
+    Ok((server, url))
+}
+fn link(url: &str) -> Peer {
+    Peer::new("silent", &format!("{url}/d/drive"), "")
+}
+fn sprint(name: &str) -> Command {
+    Command::New {
+        model: ph_examples::SPRINT.into(),
+        name: name.into(),
+    }
+}
+fn goal(key: &DocumentKey, goal: &str) -> Command {
+    let action = Action::new("SET_GOAL", json!({"goal": goal}));
+    Command::Execute(key.clone(), vec![action])
+}
+fn has_goal(data: &Snapshot, goal: &str) -> bool {
+    let selected = data.selected.as_ref();
+    selected.is_some_and(|doc| doc.state["global"]["goal"] == goal)
+}
+
+#[test]
+fn an_edit_and_the_end_of_the_window_do_not_wait_for_a_silent_server() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::at(dir.path());
+    let (_server, url) = silent()?;
+    let window = Window::open(config.clone(), async |ws| ws.apply(sprint("Plan")).await)?;
+    let key = window.session.initial.prefs.selected.clone().unwrap();
+    window.send(Command::Connect(link(&url)));
+    let jobs = window.jobs("the connection starts", 1)?;
+    assert_eq!(jobs[0].name, "Connecting to 127.0.0.1");
+    let start = Instant::now();
+    window.send(goal(&key, "Ready"));
+    window.snapshot("the edit", |data| has_goal(data, "Ready"))?;
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    let end = window.close()?;
+    assert!(end < Duration::from_secs(2), "{end:?}");
+    let window = Window::open(config, async |_| Ok(()))?;
+    assert!(has_goal(&window.session.initial, "Ready"));
+    assert!(window.session.initial.prefs.peers.is_empty());
+    window.close().map(drop)
+}
+
+#[test]
+fn a_cancelled_connection_leaves_no_peer() -> Result<()> {
+    let (_server, url) = silent()?;
+    let window = Window::open(Config::in_memory(), async |_| Ok(()))?;
+    window.send(Command::Connect(link(&url)));
+    let id = window.jobs("the connection starts", 1)?[0].id;
+    window.send(Command::Cancel(id));
+    window.jobs("the connection ends", 0)?;
+    // Offline mode ends it too.
+    window.send(Command::Connect(link(&url)));
+    window.jobs("the connection starts again", 1)?;
+    window.send(Command::Offline(true));
+    window.jobs("the connection ends again", 0)?;
+    let data = window.snapshot("offline mode", |data| data.prefs.offline)?;
+    assert!(data.prefs.peers.is_empty());
+    window.close().map(drop)
+}
+
+#[test]
+fn another_account_drops_what_the_earlier_one_started() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_server, url) = silent()?;
+    let window = Window::open(Config::at(dir.path()), async |_| Ok(()))?;
+    window.send(Command::Connect(link(&url)));
+    window.jobs("the connection starts", 1)?;
+    window.send(Command::Account(Change::Logout));
+    window.until("the account", |update| {
+        matches!(update, Update::Account(_)).then_some(())
+    })?;
+    window.jobs("the connection ends", 0)?;
+    let data = window.snapshot("the new state", |data| data.prefs.offline)?;
+    assert!(data.prefs.peers.is_empty());
+    window.close().map(drop)
+}
+
+#[test]
+fn a_silent_server_does_not_delay_another_one() -> Result<()> {
+    let (_silent, url) = silent()?;
+    let host = tokio::runtime::Runtime::new()?;
+    let (client, drive, plan, server) = host.block_on(async {
+        let reactor = Reactor::memory(ph_examples::registry()?)?;
+        let client = Client::new(reactor.clone());
+        let drive = client.create_named(ph_examples::DRIVE, "Live").await?;
+        let space = client.drive(&drive.key());
+        let plan = space.create(ph_examples::SPRINT, "Plan", None).await?;
+        let server = serve(Api::new(Host::open(reactor))?, "127.0.0.1:0".parse()?).await?;
+        anyhow::Ok((client, drive.key(), plan.key(), server))
+    })?;
+    let interval = Duration::from_millis(1000);
+    let peer = |id: &str, url: &str| Peer {
+        interval_ms: interval.as_millis() as u64,
+        ..Peer::new(id, url, &drive.document_id)
+    };
+    let silent = peer("a-silent", &format!("{url}/graphql/r"));
+    let live = peer("live", &format!("http://{}/graphql/r", server.address));
+    let window = Window::open(Config::in_memory(), async |ws| {
+        // A server that worked before, and now does not answer.
+        ws.prefs.peers = vec![silent, live];
+        Ok(())
+    })?;
+    window.snapshot("the first documents", |data| {
+        data.documents.iter().any(|item| item.key == plan)
+    })?;
+    window.send(Command::Select(plan.clone()));
+    window.snapshot("the document", |data| data.selected.is_some())?;
+    let mut slowest = Duration::ZERO;
+    for turn in 0..4 {
+        let text = format!("Turn {turn}");
+        let start = Instant::now();
+        let action = Action::new("SET_GOAL", json!({"goal": text}));
+        host.block_on(client.apply(&plan, action))?;
+        window.snapshot("the edit of the server", |data| has_goal(data, &text))?;
+        slowest = slowest.max(start.elapsed());
+    }
+    assert!(slowest < 2 * interval, "{slowest:?}");
+    assert!(window.close()? < Duration::from_secs(2));
+    host.block_on(server.stop())
+}
+
+fn editor_package(dir: &Path) -> Result<std::path::PathBuf> {
+    let path = dir.join("powerhouse.json");
+    std::fs::write(dir.join("editor.js"), "void 0")?;
+    let manifest = json!({
+        "formatVersion": 1, "hostApi": 1, "name": "example/editor",
+        "artifacts": [{"path": "editor.js", "sha256": ph_packages::sha256(b"void 0")}],
+        "extensions": [{"kind": "editor", "path": "editor.js", "export": "Test",
+            "options": {"documentTypes": ["lab/files"], "attachments": true}}],
+    });
+    std::fs::write(&path, manifest.to_string())?;
+    Ok(path)
+}
+
+#[test]
+fn an_edit_does_not_wait_for_the_dialog_of_an_editor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut config = Config::in_memory();
+    config.packages.push(editor_package(dir.path())?);
+    let source = dir.path().join("notes.txt");
+    std::fs::write(&source, "Powerhouse")?;
+    let target = dir.path().join("saved.txt");
+    // The person closes the dialog when the test does.
+    let (choose, chosen) = tokio::sync::watch::channel(false);
+    let path = target.clone();
+    let mut plan = None;
+    let window = Window::open(config, async |ws| {
+        ws.save_dialog = Arc::new(move |name| {
+            let (mut chosen, path) = (chosen.clone(), path.clone());
+            Box::pin(async move {
+                assert_eq!(name, "notes.txt");
+                chosen.wait_for(|chosen| *chosen).await.ok()?;
+                Some(path)
+            })
+        });
+        ws.apply(sprint("Plan")).await?;
+        plan = ws.prefs.selected.clone();
+        let model = ph_examples::files::ID.into();
+        let name = "Files".into();
+        ws.apply(Command::New { model, name }).await?;
+        let files = ws.prefs.selected.clone().context("no document")?;
+        ws.apply(Command::Attach(files, source)).await
+    })?;
+    let data = window.session.initial.clone();
+    let files = data.selected.as_ref().context("no document")?;
+    let reference = &files.state["global"]["entries"][0]["attachment"];
+    let save = || {
+        let (sender, answer) = mpsc::channel();
+        let operation = "save".into();
+        let input = json!({"ref": reference});
+        window.send(Command::EditorRead(
+            files.key(),
+            data.prefs.editor_epoch,
+            EditorQuery::Attachment { operation, input },
+            sender,
+        ));
+        answer
+    };
+    let answer = save();
+    // An edit of another document, while the dialog is open.
+    let start = Instant::now();
+    let plan = plan.context("no document")?;
+    window.send(goal(&plan, "Ready"));
+    window.until("the edit", |update| {
+        matches!(update, Update::Saved).then_some(())
+    })?;
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    let read = window.session.client.read();
+    let doc = window.runtime.block_on(read.require(&plan))?;
+    assert_eq!(doc.state["global"]["goal"], "Ready");
+    assert!(answer.try_recv().is_err(), "the dialog is still open");
+    choose.send(true)?;
+    assert_eq!(answer.recv_timeout(SOON)?, json!({"result": null}));
+    assert_eq!(std::fs::read_to_string(&target)?, "Powerhouse");
+    // The window lists it too, and the person can cancel it there.
+    choose.send(false)?;
+    let answer = save();
+    let jobs = window.jobs("the dialog", 1)?;
+    assert_eq!(jobs[0].name, "Saving a file");
+    window.send(Command::Cancel(jobs[0].id));
+    assert_eq!(answer.recv_timeout(SOON)?["error"], "Save cancelled");
+    // The end of the window ends the dialog, and the editor has its answer.
+    let answer = save();
+    assert!(window.close()? < Duration::from_secs(2));
+    assert_eq!(answer.recv_timeout(SOON)?["error"], "Save cancelled");
+    Ok(())
+}
+
+#[test]
+fn a_command_that_fails_in_its_task_reports_its_error() -> Result<()> {
+    let window = Window::open(Config::in_memory(), async |_| Ok(()))?;
+    let missing = std::env::temp_dir().join("powerhouse-does-not-exist.phd");
+    window.send(Command::Import(missing));
+    let error = window.error()?;
+    assert!(!error.is_empty());
+    window.close().map(drop)
+}
+
+/// The work of a slow command, and its result.
+async fn later(ws: &mut Workspace, command: Command) -> Result<Finished> {
+    match ws.begin(command)? {
+        Step::Later(work) => work.task.await,
+        Step::Now(command) => bail!("{command:?} is quick"),
+    }
+}
+
+#[tokio::test]
+async fn a_result_goes_only_to_the_place_that_it_belongs_to() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut ws = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+    ws.demo().await?;
+    let drive = ws.prefs.drive.clone().unwrap();
+    // A document that this workspace does not have.
+    let mut other = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+    other.apply(sprint("Plan")).await?;
+    let doc = other.prefs.selected.clone().unwrap();
+    let file = dir.path().join("plan.phd");
+    other.apply(Command::Export(doc, file.clone())).await?;
+    other.close().await?;
+
+    // The person goes to the list of the drive while the import runs. The
+    // document appears there, and nothing opens it.
+    let imported = later(&mut ws, Command::Import(file.clone())).await?;
+    ws.apply(Command::Location {
+        drive: Some(drive.clone()),
+        folder: None,
+    })
+    .await?;
+    let before = ws.snapshot().await?.visible.len();
+    ws.finish(imported).await?;
+    assert_eq!(ws.snapshot().await?.visible.len(), before + 1);
+    assert_eq!(ws.prefs.selected, None);
+    // Without a step of the person it opens.
+    ws.apply(Command::Import(file.clone())).await?;
+    assert!(ws.prefs.selected.is_some());
+
+    // The document is gone when its file is there.
+    ws.apply(Command::New {
+        model: ph_examples::files::ID.into(),
+        name: "Files".into(),
+    })
+    .await?;
+    let files = ws.prefs.selected.clone().unwrap();
+    let uploaded = later(&mut ws, Command::Attach(files.clone(), file.clone())).await?;
+    ws.apply(Command::Delete(files)).await?;
+    let error = ws.finish(uploaded).await.unwrap_err().to_string();
+    assert_eq!(error, "The document was deleted, so plan.phd was not added");
+
+    // The drive is gone when the document is there.
+    let imported = later(&mut ws, Command::Import(file)).await?;
+    ws.apply(Command::Delete(drive)).await?;
+    let error = ws.finish(imported).await.unwrap_err().to_string();
+    assert!(error.starts_with("The drive was deleted"), "{error}");
+    ws.close().await
+}
+
+/// Another person can delete the drive that is open here.
+#[test]
+fn an_import_works_after_the_open_drive_is_gone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("plan.phd");
+    let mut drive = None;
+    let window = Window::open(Config::in_memory(), async |ws| {
+        ws.demo().await?;
+        drive = ws.prefs.drive.clone();
+        ws.apply(sprint("Plan")).await?;
+        let plan = ws.prefs.selected.take().context("no document")?;
+        ws.apply(Command::Export(plan, file.clone())).await
+    })?;
+    let client = window.session.client.clone();
+    let drive = drive.context("no drive")?;
+    window
+        .runtime
+        .block_on(client.delete(&drive, ph_sdk::Propagation::Orphan))?;
+    window.snapshot("the start screen", |data| data.prefs.drive.is_none())?;
+    window.send(Command::Import(file));
+    let data = window.snapshot("the document", |data| data.selected.is_some())?;
+    assert_eq!(data.selected.as_ref().unwrap().header.name, "Plan");
+    window.close().map(drop)
+}
+
+/// A reducer can need minutes for a large import. The store has it, so that the
+/// window does not wait for it.
+#[test]
+fn the_window_closes_during_a_long_import() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("intake.phd");
+    let slow = Arc::new(AtomicBool::new(false));
+    let builder = |profile: &str| {
+        let (intake, slow) = (ph_examples::intake()?, slow.clone());
+        let definition = intake.definition().clone();
+        let model = ph_model::Model::new(definition, 1, move |state, action, context| {
+            if slow.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            intake.reduce(state, action, context)
+        })?;
+        let mut config = Config::in_memory();
+        config.memory = false;
+        config.data_dir = dir.path().join(profile);
+        ph_runtime::Builder::new(config).model(model)
+    };
+    let mut key = None;
+    let first = Window::with(builder("first")?, async |ws| {
+        let client = ws.runtime.client.clone();
+        let doc = client.create_named(ph_examples::INTAKE, "Intake").await?;
+        for n in 0..8 {
+            let mark = Action::new("MARK", json!({"label": "a", "n": n}));
+            client.apply(&doc.key(), mark).await?;
+        }
+        key = Some(doc.key());
+        ws.apply(Command::Export(doc.key(), file.clone())).await
+    })?;
+    first.close()?;
+
+    let second = Window::with(builder("second")?, async |_| Ok(()))?;
+    let mut events = second.session.client.reactor().subscribe();
+    slow.store(true, Ordering::Relaxed);
+    second.send(Command::Import(file));
+    // The store has the job now.
+    let job = async { tokio::time::timeout(SOON, events.recv()).await };
+    second.runtime.block_on(job)??;
+    std::thread::sleep(Duration::from_millis(600));
+    let time = second.close()?;
+    assert!(time < Duration::from_secs(2), "{time:?}");
+
+    slow.store(false, Ordering::Relaxed);
+    let key = key.context("no document")?;
+    let again = Window::with(builder("second")?, async |ws| {
+        let end = Instant::now() + SOON;
+        while ws.runtime.client.read().get(&key).await?.is_none() {
+            anyhow::ensure!(Instant::now() < end, "the import did not continue");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    })?;
+    again.close().map(drop)
+}

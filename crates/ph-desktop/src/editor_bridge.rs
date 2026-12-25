@@ -7,7 +7,7 @@ use ph_runtime::Runtime;
 use ph_sdk::{Action, ActionCandidate, Client, Document, DocumentKey, OperationFilter};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn id(package: &str, editor: &ph_packages::Extension) -> String {
     let name = editor.options["editorId"]
@@ -33,12 +33,12 @@ pub(crate) fn available<'a>(
 }
 
 pub(crate) fn active<'a>(
-    rt: &'a Runtime,
-    prefs: &Preferences,
+    packages: &'a ph_runtime::Packages,
+    editors: &BTreeMap<String, String>,
     ty: &'a str,
 ) -> Option<&'a ph_packages::Extension> {
-    available(&rt.packages, ty)
-        .find(|(id, _)| prefs.editors.get(ty).is_none_or(|selected| selected == id))
+    available(packages, ty)
+        .find(|(id, _)| editors.get(ty).is_none_or(|selected| selected == id))
         .map(|(_, editor)| editor)
 }
 
@@ -51,7 +51,7 @@ pub(crate) async fn snapshot(
 ) -> Result<Option<Value>> {
     let Some(doc) = selected else { return Ok(None) };
     let ty = &doc.header.document_type;
-    let Some(editor) = active(rt, prefs, ty) else {
+    let Some(editor) = active(&rt.packages, &prefs.editors, ty) else {
         return Ok(None);
     };
     let mut packet = json!({"document": doc.as_ph_document()});
