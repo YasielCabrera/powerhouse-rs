@@ -769,3 +769,17 @@ test("the peers of an account limit only a signed-in user", async (t) => {
     /RemoteDenied: this site does not send your account .*rustRenown/,
   );
 });
+test("a failed change names the number of its operations", async () => {
+  const letter = { jobId: "job", error: "refused", operationCount: 3 };
+  const network = new Network({
+    options: {},
+    call: async () => ({ deadLetters: [letter] }),
+  });
+  network.entries.set("hub", {
+    name: "hub",
+    collectionId: "drive.main.id",
+    state: {},
+  });
+  const { results } = await network.op("deadLetters.list", ["hub"]);
+  assert.equal(results[0].operations.length, 3);
+});

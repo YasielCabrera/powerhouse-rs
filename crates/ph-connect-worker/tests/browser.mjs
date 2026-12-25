@@ -287,13 +287,35 @@ try {
       "Research",
     );
     await folder.readable;
+    // `addFile` only takes a new document.
+    const refused = await client.write.drives
+      .addFile(drive.header.id, await client.read.get(id), folder.nodeId)
+      .catch((error) => error.name);
     await (
-      await client.write.drives.addFile(
-        drive.header.id,
-        await client.read.get(id),
-        folder.nodeId,
-      )
+      await client.write.addRelationship(drive.header.id, id, "drive/child", {
+        kind: "file",
+        parentFolderId: folder.nodeId,
+        documentType: "lab/sprint",
+      })
     ).readable;
+    const draft = await client.read.newDocument("lab/sprint", {
+      name: "Top",
+    });
+    await (
+      await client.write.drives.addFile(drive.header.id, draft)
+    ).readable;
+    const names = async (...folder) => {
+      const list = await client.read.drives.listNodes(
+        drive.header.id,
+        ...folder,
+      );
+      return list.results.map((node) => node.id);
+    };
+    const places = {
+      all: (await names()).toSorted(),
+      root: (await names(null)).toSorted(),
+      expected: [folder.nodeId, draft.header.id].toSorted(),
+    };
     const list = await client.read.drives.listNodes(
       drive.header.id,
       folder.nodeId,
@@ -303,6 +325,8 @@ try {
       "drive/child",
     );
     return {
+      refused,
+      places,
       list: list.results,
       parents: parents.results,
       id: drive.header.id,
@@ -310,7 +334,16 @@ try {
       jobId: folder.jobId,
     };
   }, id);
-  assert.equal(folder.list[0].id, id);
+  assert.equal(folder.refused, "DocumentAlreadyExistsError");
+  assert.deepEqual(
+    folder.list.map((node) => node.id),
+    [id],
+  );
+  assert.deepEqual(folder.places.root, folder.places.expected);
+  assert.deepEqual(
+    folder.places.all,
+    [id, ...folder.places.expected].toSorted(),
+  );
   assert.equal(folder.parents.length, 1);
   assert.ok(folder.jobId);
   assert.equal(

@@ -56,10 +56,12 @@ fn key(identifier: &Value, branch: &Value) -> Result<DocumentKey> {
 fn scopes(view: &Value) -> Result<Option<Vec<String>>> {
     Ok(serde_json::from_value(view["scopes"].clone())?)
 }
+/// As in TypeScript there is no maximum: the document cache of a page asks for
+/// all documents that it shows in one page.
 fn page_size(paging: &Value) -> Result<usize> {
-    let limit = paging["limit"].as_u64().unwrap_or(100) as usize;
-    ensure!((1..=10_000).contains(&limit), "invalid page size");
-    Ok(limit)
+    let limit = paging["limit"].as_u64().unwrap_or(100);
+    ensure!(limit > 0, "invalid page size");
+    Ok(limit.min(i32::MAX as u64) as usize)
 }
 /// The part of a list that the page asks for.
 fn range(paging: &Value) -> Result<Range<usize>> {
