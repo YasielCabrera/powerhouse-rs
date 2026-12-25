@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::{
     sync::{Notify, mpsc},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 
 /// The time between two exchanges with a peer that names none.
@@ -233,6 +233,42 @@ impl Servers {
                 changed,
             };
         }
+    }
+}
+/// Finds the servers of the drive links in the configuration, after the window
+/// opened. It asks again until each of them answered.
+#[derive(Default)]
+pub(crate) struct Links {
+    search: JoinSet<Result<Vec<Peer>>>,
+    failures: u32,
+}
+impl Links {
+    /// Start a search if one is necessary, or end the one that is not.
+    pub fn follow(&mut self, ws: &Workspace) {
+        if !ws.unlinked() {
+            *self = Self::default();
+        } else if self.search.is_empty() {
+            let (found, failures) = (ws.runtime.declared_peers(), self.failures);
+            self.search.spawn(async move {
+                if failures > 0 {
+                    tokio::select! {
+                        () = tokio::time::sleep(pause(INTERVAL, failures)) => (),
+                        () = moved(route()) => (),
+                    }
+                }
+                found.await
+            });
+        }
+    }
+    /// The servers, or an error, and whether the window has to know it. It
+    /// waits forever without a search.
+    pub async fn next(&mut self) -> (Result<Vec<Peer>>, bool) {
+        let Some(end) = self.search.join_next().await else {
+            std::future::pending().await
+        };
+        let end = end.unwrap_or_else(|error| Err(error.into()));
+        self.failures += 1;
+        (end, self.failures == 1)
     }
 }
 struct Results {

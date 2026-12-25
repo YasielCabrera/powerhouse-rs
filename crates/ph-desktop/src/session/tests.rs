@@ -142,6 +142,47 @@ fn an_edit_and_the_end_of_the_window_do_not_wait_for_a_silent_server() -> Result
     window.close().map(drop)
 }
 
+/// A drive link of the configuration needs its server once, for the address and
+/// the ID of the drive.
+#[test]
+fn the_window_opens_before_the_server_of_a_drive_link_answers() -> Result<()> {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir()?;
+    let mut config = Config::at(dir.path());
+    let (server, url) = silent()?;
+    let mut drive = ph_sdk::seed::DriveDeclaration::new("team");
+    drive.remote = Some(ph_sdk::seed::RemoteDrive {
+        url: format!("{url}/d/team"),
+        allow_insecure_http: false,
+    });
+    config.drives.push(drive);
+    let start = Instant::now();
+    let window = Window::open(config.clone(), async |ws| ws.apply(sprint("Plan")).await)?;
+    let key = window.session.initial.prefs.selected.clone().unwrap();
+    window.send(goal(&key, "Ready"));
+    let data = window.snapshot("the edit", |data| has_goal(data, "Ready"))?;
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(data.prefs.peers.is_empty());
+    let (mut request, _) = server.accept()?;
+    let _ = request.read(&mut [0; 4096])?;
+    let info =
+        json!({"id": "drive-1", "name": "Team", "graphqlEndpoint": format!("{url}/graphql/r")});
+    let info = info.to_string();
+    let length = info.len();
+    write!(
+        request,
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {length}\r\n\r\n{info}"
+    )?;
+    let found = window.snapshot("the server", |data| !data.prefs.peers.is_empty())?;
+    assert_eq!(found.prefs.peers[0].drive, "drive-1");
+    window.close()?;
+    // The app remembers the answer, so the next start has it at once.
+    drop((server, request));
+    let window = Window::open(config, async |_| Ok(()))?;
+    assert_eq!(window.session.initial.prefs.peers[0].drive, "drive-1");
+    window.close().map(drop)
+}
+
 #[test]
 fn a_cancelled_connection_leaves_no_peer() -> Result<()> {
     let (_server, url) = silent()?;

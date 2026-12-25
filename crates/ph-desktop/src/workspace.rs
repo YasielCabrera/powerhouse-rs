@@ -263,10 +263,10 @@ impl Workspace {
             .transpose()?
             .unwrap_or_default();
         // Project peers are provisioned from the active host configuration.
-        // Do not keep following declarations removed by a later release.
-        if !prefs.offline {
-            prefs.attach(runtime.declared_peers().await?)?;
-        }
+        // Do not keep following declarations removed by a later release. A link
+        // without its server yet waits for `link`, because that needs the
+        // network.
+        prefs.attach(runtime.known_peers().await?)?;
         Ok(Self {
             #[cfg(feature = "embedded")]
             host: Default::default(),
@@ -475,6 +475,18 @@ impl Workspace {
             token.as_deref(),
         )))
     }
+    /// Whether a drive link of the configuration still needs its server.
+    pub(crate) fn unlinked(&self) -> bool {
+        let drives = self.runtime.config.drives.iter();
+        let links = drives.filter(|drive| drive.remote.is_some()).count();
+        !self.prefs.offline && self.prefs.configured_peers.len() < links
+    }
+    /// Use the servers of these drive links.
+    pub(crate) async fn attach(&mut self, declared: Vec<Peer>) -> Result<()> {
+        let mut prefs = self.prefs.clone();
+        prefs.attach(declared)?;
+        self.keep(prefs).await
+    }
     pub async fn exchange(&self) -> Result<BTreeMap<String, SyncReport>> {
         ensure!(!self.prefs.offline, "offline mode");
         let mut result = BTreeMap::new();
@@ -653,7 +665,13 @@ impl Workspace {
                 self.sync.remove(ph_sync::Role::Request, &id).await?;
                 prefs.peers.retain(|p| p.id != id);
             }
+            // Only without a window, which finds the servers itself.
             Command::Sync => {
+                if self.unlinked() {
+                    prefs.attach(self.runtime.declared_peers().await?)?;
+                    self.keep(prefs.clone()).await?;
+                    prefs = self.prefs.clone();
+                }
                 self.exchange().await?;
             }
             Command::Offline(offline) => prefs.offline = offline,
