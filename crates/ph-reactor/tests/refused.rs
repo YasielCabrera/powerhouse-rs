@@ -3,11 +3,11 @@
 use anyhow::{Context, Result};
 use ph_model::{Model, ModelBuilder, ModelType, Registry, Value};
 use ph_reactor::{
-    Action, Admission, Creation, DocumentKey, Job, JobStatus, MemoryStore, Plan, PurgeOptions,
-    Reactor, Store, Subject,
+    Action, Admission, Creation, DocumentKey, Job, JobStatus, MemoryStore, Operation, Plan,
+    PurgeOptions, Reactor, Row, Store, Subject,
 };
 use ph_store::{Commit, MAX_JSON_DEPTH};
-use ph_wire::{AUTH, DOCUMENT, GLOBAL};
+use ph_wire::{AUTH, Coordinates, DOCUMENT, GLOBAL};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -175,6 +175,11 @@ async fn a_new_write_that_cannot_be_stored_is_refused_at_once() -> Result<()> {
     let cases = [
         (grant("a\0b"), "input.grant.principal.group"),
         (grant(&"g".repeat(513)), "input.grant.principal.group"),
+        (goal("a\0b"), "input.goal"),
+        (
+            Action::new("SET_GOAL", json!({"goal":"a","list":[1,{"x\0y":2}]})),
+            r#"input.list[1]["x\u0000y"]"#,
+        ),
         (link(&key, nested(114)), "input"),
         (link(&key, nested(400)), "input"),
         (
@@ -309,5 +314,31 @@ async fn a_job_that_cannot_run_does_not_stop_the_start() -> Result<()> {
     let reactor = open(&store)?;
     assert_eq!(reactor.recover().await?, 2);
     assert_eq!(goal_of(&reactor, &broken).await?, "waits");
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_history_with_a_nul_stays_readable() -> Result<()> {
+    let store = memory();
+    let reactor = open(&store)?;
+    let key = create(&reactor, ph_examples::SPRINT).await?;
+    let action = sign(&reactor, &key, goal("a\0b"))?;
+    let row = Row {
+        context: Coordinates {
+            document_id: key.document_id.clone(),
+            document_type: ph_examples::SPRINT.into(),
+            branch: key.branch.clone(),
+            scope: GLOBAL.into(),
+            ordinal: 1,
+        },
+        operation: Operation::new(&key, action),
+    };
+    reactor.ingest("peer", &[row]).await?.ensure_applied()?;
+    let reactor = open(&store)?;
+    reactor.recover().await?;
+    reactor.rebuild(&key).await?;
+    assert_eq!(goal_of(&reactor, &key).await?, "a\0b");
+    reactor.execute(&key, vec![goal("ab")]).await?;
+    assert!(reactor.check().await?.problems.is_empty());
     Ok(())
 }

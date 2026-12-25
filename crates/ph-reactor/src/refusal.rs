@@ -9,6 +9,9 @@ use serde_json::Value;
 /// The job, its result, the list of operations, the operation and the action
 /// are around the input of an action when its job is done.
 const AROUND: u8 = 5;
+/// The longest path of a field in an error.
+const LONGEST: usize = 200;
+
 /// Whether the store failed in a way that can go away. Every other error comes
 /// again in the same way, so nothing may wait for it.
 pub fn is_outage(error: &anyhow::Error) -> bool {
@@ -34,8 +37,8 @@ pub(crate) fn failure(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Refuse a new write that no job could store. Accepted history does not come
-/// here and stays readable.
+/// Refuse a new write that no job could store, or that no TypeScript peer
+/// could. Accepted history does not come here and stays readable.
 pub(crate) fn check_new(action: &Action) -> Result<()> {
     let kind = &action.kind;
     let refuse = |field: &str, problem: &str| -> Result<()> {
@@ -68,6 +71,13 @@ pub(crate) fn check_new(action: &Action) -> Result<()> {
             let problem = format!("has more than {most} levels of lists and objects");
             return refuse(name, &problem);
         }
+        if let Some(path) = nul(value) {
+            let mut field: String = name.chars().chain(path.chars()).take(LONGEST).collect();
+            if field.len() < name.len() + path.len() {
+                field.push('…');
+            }
+            return refuse(&field, "contains the character U+0000");
+        }
     }
     for (field, group) in groups(action) {
         if validate_name(group).is_err() {
@@ -75,6 +85,31 @@ pub(crate) fn check_new(action: &Action) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Where a text or a key has the character. The caller checked the levels.
+fn nul(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => text.contains('\0').then(String::new),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(n, item)| Some(format!("[{n}]{}", nul(item)?))),
+        Value::Object(fields) => fields.iter().find_map(|(key, value)| {
+            let inner = if key.contains('\0') {
+                String::new()
+            } else {
+                nul(value)?
+            };
+            let plain = |c: char| c.is_alphanumeric() || c == '_';
+            Some(if key.chars().all(plain) {
+                format!(".{key}{inner}")
+            } else {
+                format!("[{}]{inner}", Value::from(key.as_str()))
+            })
+        }),
+        _ => None,
+    }
 }
 
 /// The groups that a replay of this action reads, and their fields. The policy

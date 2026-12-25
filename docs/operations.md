@@ -1291,7 +1291,7 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 
 **A write that can never be stored fails, and nothing waits for it.** The store does not take a record with more than 120 lists and objects in each other, or a key that is too long or has the character U+0000.
 
-- **A new write is checked before it is accepted.** The request fails with `BAD_USER_INPUT` and the path of the field, such as `input.grant.principal.group`. The input and the context can have up to 115 levels, because the finished job needs five more. The check refuses a group in a grant that is no possible document ID, and a relationship without a source, a target or a type.
+- **A new write is checked before it is accepted.** The request fails with `BAD_USER_INPUT` and the path of the field, such as `input.items[2].name`. The input and the context can have up to 115 levels, because the finished job needs five more. The check refuses the character U+0000, a group in a grant that is no possible document ID, and a relationship without a source, a target or a type.
 - **A job can still fail later**, for example when a model nests its state deeper with each edit. The job ends as `FAILED` with the name `WriteRefusedError`, and later writes of the document continue. The error names the limit and not the data. The log has one error with the document and the job.
 - **An operation from a peer** that cannot be stored waits as a [dead letter](#repair-one-document-of-a-channel) of its document. The other documents of the channel go on.
 - **An outage is different.** After a lost connection, a conflict, a lost lease or with a store of a newer version, accepted writes wait and run later.
