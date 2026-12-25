@@ -1,9 +1,9 @@
 //! Draw one screen and store it as a PNG file. `interop/look.mjs`
 //! puts the same screen of Connect next to it.
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use clap::Parser;
 use ph_desktop::{
-    Config, Desktop, Picture, Step, Still, eframe,
+    Config, Desktop, Picture, Pretend, Step, Still, eframe,
     egui::*,
     icons,
     theme::{self, Field, Look, Notice, Size, Tokens, Tone},
@@ -24,9 +24,22 @@ struct Options {
     /// The page of the window: settings, or a drive with the folders below it.
     #[arg(long)]
     page: Option<String>,
-    /// A folder `Drive/Folder/`, or a document `Drive/Name|lab/sprint`.
+    /// A folder `Drive/Folder/`, a document `Drive/Name|lab/sprint`, or a file
+    /// to import `Drive/Name|FILE.phd`.
     #[arg(long)]
     entry: Vec<String>,
+    /// The installed version of a document type, such as `lab/sprint=2`,
+    /// or `lab/sprint=none`.
+    #[arg(long)]
+    model: Vec<String>,
+    #[arg(long)]
+    without_editors: bool,
+    #[arg(long)]
+    developer: bool,
+    #[arg(long)]
+    broken: Option<String>,
+    #[arg(long)]
+    lost: bool,
     /// What the person does, for example `move 200 120`, `down` and `up`.
     #[arg(long)]
     step: Vec<Step>,
@@ -50,6 +63,24 @@ fn main() -> Result<()> {
                 page: options.page,
                 entries: options.entry,
                 steps: options.step,
+                pretend: Pretend {
+                    models: options
+                        .model
+                        .iter()
+                        .map(|model| {
+                            let (id, version) = model.split_once('=').context("ID=VERSION")?;
+                            let version = match version {
+                                "none" => None,
+                                version => Some(version.parse()?),
+                            };
+                            Ok((id.to_owned(), version))
+                        })
+                        .collect::<Result<_>>()?,
+                    without_editors: options.without_editors,
+                    developer: options.developer,
+                    broken: options.broken,
+                    lost: options.lost,
+                },
             })
             .run();
     }

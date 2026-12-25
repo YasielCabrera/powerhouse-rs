@@ -82,9 +82,33 @@ const entries = {
 };
 /** Files for a drop. The first one is in the drive already. */
 const files = ["Release plan.sprint.phd", "Weather report.phd", "Broken.phd"];
+/** Documents with operations. The native window imports what Connect made. */
+const documents = {
+  "Launch plan": "Launch plan.sprint.phd",
+  "Long history": "Long history.sprint.phd",
+};
+const text = "Ship the first offline workspace to the pilot team";
+const goals = (count) =>
+  Array.from({ length: count }, (_, i) => ["SET_GOAL", { goal: `Goal ${i}` }]);
+const edits = {
+  "Launch plan": [
+    ["SET_GOAL", { goal: text }],
+    ["ADD_TASK", { id: "map", title: "Draw the map of the workspace" }],
+    ["ADD_TASK", { id: "invite", title: "Invite the pilot team" }],
+    ["COMPLETE_TASK", { id: "map" }],
+    // This one has an error.
+    ["COMPLETE_TASK", { id: "none" }],
+  ],
+  "Long history": goals(230),
+};
 /** The steps for a click at this place. */
 const click = (x, y) => [`move ${x} ${y}`, "down", "up"];
 const studio = { drives: 3, page: "Product studio" };
+const plan = { drives: 3, document: "Launch plan", page: "Research" };
+/** `face` is a part of the design system that Connect shows only in a certain
+ * state. `interop/look/connect.jsx` draws it over the page of the document. */
+const developer = { ...plan, face: "state", pretend: ["--developer"] };
+const history = [...click(955, 48), "wait 700"];
 /** Each screen has the size of its window. The ones of the whole window also
  * have the number of drives, and can have the page and what the person does
  * there. The workspace of Connect gets its drives one after the other, so
@@ -170,6 +194,102 @@ const screens = {
     page: "Drive 5",
     steps: [`drop ${files[0]}`, "wait 1500", ...click(1110, 721)],
   },
+  "document-toolbar": {
+    size: wide,
+    ...developer,
+    native: [...click(911, 119), "move 1199 779"],
+  },
+  "document-toolbar-narrow": {
+    size: [600, 700],
+    ...developer,
+    native: [...click(480, 119), "move 599 699"],
+  },
+  "document-old-version": {
+    size: wide,
+    ...developer,
+    face: "old",
+    pretend: ["--developer", "--model", "lab/sprint=2"],
+    native: [...click(911, 119), "move 1199 779"],
+  },
+  "document-update": {
+    size: wide,
+    ...developer,
+    face: "update",
+    pretend: ["--developer", "--model", "lab/sprint=2"],
+    native: [...click(911, 119), ...click(879, 48), "move 1199 779"],
+  },
+  "document-no-editor": {
+    size: wide,
+    ...plan,
+    face: "no-editor",
+    pretend: ["--without-editors"],
+  },
+  "document-no-model": {
+    size: wide,
+    ...plan,
+    face: "no-model",
+    pretend: ["--model", "lab/sprint=none"],
+  },
+  "document-no-version": {
+    size: wide,
+    ...plan,
+    face: "no-version",
+    pretend: ["--model", "lab/sprint=0"],
+  },
+  "document-missing-models": {
+    size: wide,
+    ...plan,
+    face: "missing",
+    pretend: ["--model", "lab/sprint=none"],
+    native: [...click(1140, 23), "move 1199 779"],
+  },
+  "document-lost-store": {
+    size: wide,
+    ...plan,
+    face: "lost",
+    pretend: ["--lost", "--without-editors"],
+  },
+  "document-stopped-editor": {
+    size: wide,
+    ...plan,
+    face: "stopped",
+    pretend: ["--broken", "Cannot read properties of undefined"],
+  },
+  "document-history": { size: wide, ...plan, native: history, history: true },
+  "document-history-narrow": {
+    size: narrow,
+    ...plan,
+    native: [...click(358, 48), "wait 700"],
+    history: true,
+  },
+  "document-history-scopes": {
+    size: wide,
+    ...plan,
+    native: history,
+    history: true,
+    steps: click(1110, 41),
+  },
+  "document-history-details": {
+    size: wide,
+    ...plan,
+    native: history,
+    history: true,
+    steps: ["move 215 201"],
+  },
+  "document-history-signature": {
+    size: wide,
+    ...plan,
+    native: history,
+    history: true,
+    steps: ["move 975 201"],
+  },
+  "document-history-pages": {
+    size: wide,
+    ...plan,
+    document: "Long history",
+    native: history,
+    history: true,
+  },
   "start-many-drives": { size: wide, drives: drives.length },
   "start-many-drives-narrow": { size: narrow, drives: drives.length },
 };
@@ -244,6 +364,37 @@ async function bundle() {
   return outputFiles.find((file) => file.path.endsWith(".js")).text;
 }
 let script;
+async function serve(page, origin) {
+  script ??= await bundle();
+  await page.unroute(origin + "/look.js*");
+  await page.route(origin + "/look.js*", (route) =>
+    route.fulfill({ contentType: "text/javascript", body: script }),
+  );
+}
+/** Draw a part of the design system in the place of the editor. */
+async function draw(page, origin, face) {
+  await serve(page, origin);
+  await page.evaluate(async (face) => {
+    const { read } = window.ph.reactorClient;
+    const id = window.ph.selectedNodeId;
+    const { results: rows } = await read.getOperations(id);
+    const operations = rows.filter(({ action }) => action.scope === "global");
+    window.LOOK = { face, document: await read.get(id), operations };
+    const over = document.createElement("div");
+    over.id = "gallery";
+    over.className = "bg-background";
+    const { left, bottom } = document
+      .querySelector("#document-editor-container")
+      .getBoundingClientRect();
+    over.style.cssText = `position:fixed;left:${left}px;right:0;top:0;bottom:${innerHeight - bottom}px;overflow:auto`;
+    document.body.append(over);
+    const script = document.createElement("script");
+    script.type = "module";
+    script.src = "/look.js?" + face;
+    document.head.append(script);
+  }, face);
+  await page.waitForSelector("#ready", { state: "attached", timeout: 10000 });
+}
 async function gallery(page, origin, _screen, name) {
   script ??= await bundle();
   const html = await (await fetch(origin)).text();
@@ -255,9 +406,7 @@ async function gallery(page, origin, _screen, name) {
 <div id="gallery"></div><script type="module" src="/look.js"></script>`,
     }),
   );
-  await page.route(origin + "/look.js", (route) =>
-    route.fulfill({ contentType: "text/javascript", body: script }),
-  );
+  await serve(page, origin);
   await page.goto(`${origin}/look#${name}`);
   await page.waitForSelector("#ready", { state: "attached", timeout: 10000 });
 }
@@ -266,20 +415,46 @@ const filled = new Set();
 async function makeFiles(page, origin) {
   await page.goto(origin);
   await page.waitForFunction(() => window.ph?.reactorClient);
-  for (const file of files) {
-    const doc = await page.evaluate(async (name) => {
-      const { read, write } = window.ph.reactorClient;
-      const draft = await read.newDocument("lab/sprint");
-      draft.header.name = name;
-      await (
-        await write.create(draft)
-      ).readable;
-      const { results } = await read.find({ type: "lab/sprint" });
-      const doc = results.find(({ header }) => header.name === name);
-      const { results: rows } = await read.getOperations(doc.header.id);
-      const operations = Object.groupBy(rows, ({ action }) => action.scope);
-      return JSON.parse(JSON.stringify({ ...doc, operations }));
-    }, file.split(".")[0]);
+  for (const file of [...files, ...Object.values(documents)]) {
+    const name = file.split(".")[0];
+    const doc = await page.evaluate(
+      async ([name, edits]) => {
+        const { read, write } = window.ph.reactorClient;
+        const draft = await read.newDocument("lab/sprint");
+        draft.header.name = name;
+        await (
+          await write.create(draft)
+        ).readable;
+        const { results } = await read.find({ type: "lab/sprint" });
+        const { id } = results.find(
+          ({ header }) => header.name === name,
+        ).header;
+        const actions = edits.map(([type, input], i) => ({
+          id: crypto.randomUUID(),
+          type,
+          input,
+          scope: "global",
+          timestampUtcMs: new Date(Date.now() + i).toISOString(),
+        }));
+        // An operation with an error makes the handle fail, not the write.
+        const job =
+          actions.length && (await write.execute(id, "main", actions));
+        await job?.readable?.catch(() => undefined);
+        const doc = await read.get(id);
+        const rows = [];
+        for (let cursor = ""; cursor !== undefined;) {
+          const page = await read.getOperations(id, undefined, undefined, {
+            cursor,
+            limit: 100,
+          });
+          rows.push(...page.results);
+          cursor = page.nextCursor || undefined;
+        }
+        const operations = Object.groupBy(rows, ({ action }) => action.scope);
+        return JSON.parse(JSON.stringify({ ...doc, operations }));
+      },
+      [name, edits[name] ?? []],
+    );
     const parts = {
       "header.json": doc.header,
       "state.json": doc.initialState,
@@ -353,7 +528,8 @@ async function act(page, step) {
   await page.waitForTimeout(200);
 }
 /** The whole window, in the same browser profile as the screens before it. */
-async function start(page, origin, { drives: count, page: place }) {
+async function start(page, origin, screen) {
+  const { drives: count, page: place, document: doc } = screen;
   await page.goto(origin);
   const tile = (name) => page.getByRole("heading", { name, exact: true });
   await tile("Create New Drive").waitFor();
@@ -374,6 +550,24 @@ async function start(page, origin, { drives: count, page: place }) {
     await tile(drive).click();
     for (const folder of folders)
       await page.getByText(folder, { exact: true }).first().click();
+  }
+  if (doc) {
+    const tile = page.getByText(doc, { exact: true }).first();
+    if (!filled.has(doc)) {
+      filled.add(doc);
+      await act(page, `drop ${documents[doc]}`);
+      await tile.waitFor();
+      await page.getByText("Upload successful").waitFor();
+      await page.getByLabel("Close", { exact: true }).first().click();
+    }
+    await tile.click();
+    await page.locator("#document-editor-container").waitFor();
+    if (screen.face) await draw(page, origin, screen.face);
+    if (screen.history) {
+      await page.goto(page.url().split("?")[0] + "?history");
+      await page.getByText("Revision ").first().waitFor();
+      await page.waitForTimeout(500);
+    }
   }
   await page.evaluate(() => document.activeElement?.blur());
   const { width, height } = page.viewportSize();
@@ -404,8 +598,12 @@ try {
   const [line] = await once(lines, "line", { signal });
   const origin = JSON.parse(line).url.replace(/\/$/, "");
   browser = await launch("chromium", undefined, { loopbackOnly: true });
-  if (chosen.some((name) => screens[name].page?.match(/^Drive [45]$/))) {
-    const context = await browser.newContext({ serviceWorkers: "block" });
+  const needs = ({ page, document }) => document || page?.match(/^Drive [45]$/);
+  if (chosen.some((name) => needs(screens[name]))) {
+    const context = await browser.newContext({
+      serviceWorkers: "block",
+      timezoneId: "UTC",
+    });
     await makeFiles(await context.newPage(), origin);
     await context.close();
   }
@@ -423,8 +621,14 @@ try {
         for (const entry of entries[drive] ?? [])
           app.push("--entry", `${drive}/${entry}`);
       }
-      if (screen.page) app.push("--page", screen.page);
-      for (const step of screen.steps ?? []) {
+      const { page: place, document: doc, pretend = [] } = screen;
+      if (doc) {
+        const path = `${place}/${doc}`;
+        app.push("--entry", `${path}|${join(temp, documents[doc])}`);
+        app.push("--page", path);
+      } else if (place) app.push("--page", place);
+      app.push(...pretend);
+      for (const step of [...(screen.native ?? []), ...(screen.steps ?? [])]) {
         const [, does, held] = step.match(/^(hold|drop) (.+)$/) ?? [];
         const paths = held?.split("|").map((file) => join(temp, file));
         app.push("--step", does ? `${does} ${paths.join("|")}` : step);
@@ -441,6 +645,9 @@ try {
           deviceScaleFactor: picture.readUInt32BE(16) / width,
           colorScheme: theme,
           serviceWorkers: "block",
+          // The native window has the times of UTC. Connect writes "UTC" next
+          // to the times of the computer.
+          timezoneId: "UTC",
         });
         await context.addInitScript(
           (theme) => localStorage.setItem("ph:theme", theme),

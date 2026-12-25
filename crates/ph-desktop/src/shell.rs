@@ -6,7 +6,6 @@ use crate::{
     dialogs::{Dialog, DialogState},
     editor::{Actions, Editor, EditorContext},
     egui::*,
-    history::History,
     icons as icon,
     measure::Measure,
     session::{Job, Session, Update},
@@ -31,10 +30,16 @@ mod document;
 mod documents;
 mod drive;
 mod home;
+mod missing;
 mod pictures;
 mod rail;
+mod revisions;
 mod settings;
+mod states;
 mod status;
+mod timeline;
+mod toolbar;
+mod upgrade;
 mod uploads;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use assets::icon;
@@ -63,12 +68,16 @@ pub(crate) enum Tab {
     Editor,
     Actions,
     State,
+}
+/// What the person wants to see of a document that opens now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Wanted {
     History,
+    Sharing,
 }
 pub(crate) struct Shell {
     session: Session,
     data: Arc<Snapshot>,
-    history: History,
     explorer: drive::Explorer,
     statuses: status::Statuses,
     gradient: home::Gradient,
@@ -76,8 +85,23 @@ pub(crate) struct Shell {
     pictures: pictures::Pictures,
     /// The open entry of the settings. The session does not remember it.
     settings: Option<Settings>,
+    /// The entry of the settings that opened the document. The person gets
+    /// back to it.
+    opened_from: Option<Settings>,
+    /// The page of a document closes now.
+    leaves: bool,
     tab: Tab,
-    activity: bool,
+    wanted: Option<(DocumentKey, Wanted)>,
+    naming: Option<toolbar::Naming>,
+    history: Option<revisions::Revisions>,
+    timeline: timeline::Timeline,
+    states: states::States,
+    upgrade: Option<upgrade::Upgrade>,
+    /// The documents whose message about a newer version is closed.
+    current: BTreeSet<DocumentKey>,
+    missing: missing::Missing,
+    /// Another program has the store now.
+    lost: bool,
     search: String,
     dialog: Option<DialogState>,
     actions: Actions,
@@ -88,6 +112,8 @@ pub(crate) struct Shell {
     pub(crate) errors: Option<String>,
     /// Messages that close themselves.
     told: Vec<(Notice, String, Instant)>,
+    /// When an editor of a package last opened a window outside of the app.
+    outside: Option<Instant>,
     sync: BTreeMap<String, std::result::Result<String, String>>,
     /// The servers with an exchange that the window shows.
     syncing: BTreeSet<String>,
@@ -109,10 +135,7 @@ impl Shell {
         still: Option<Still>,
     ) -> Self {
         let data = session.initial.clone();
-        let mut history = History::default();
-        history.follow(&data);
-        Self {
-            history,
+        let mut shell = Self {
             session,
             data,
             explorer: Default::default(),
@@ -121,8 +144,18 @@ impl Shell {
             assets: Default::default(),
             pictures: Default::default(),
             settings: None,
+            opened_from: None,
+            leaves: false,
             tab: Tab::Editor,
-            activity: true,
+            wanted: None,
+            naming: None,
+            history: None,
+            timeline: Default::default(),
+            states: Default::default(),
+            upgrade: None,
+            current: Default::default(),
+            missing: Default::default(),
+            lost: false,
             search: String::new(),
             dialog: None,
             actions: Default::default(),
@@ -132,6 +165,7 @@ impl Shell {
             saved: None,
             errors: None,
             told: vec![],
+            outside: None,
             sync: Default::default(),
             syncing: Default::default(),
             jobs: vec![],
@@ -140,7 +174,15 @@ impl Shell {
             smoke,
             measure,
             still,
+        };
+        shell.find_missing();
+        // A long history is measured with its page.
+        if shell.measure.is_some()
+            && let Some(doc) = &shell.data.clone().selected
+        {
+            shell.open_history(doc);
         }
+        shell
     }
     fn send(&self, c: Command) {
         self.session.commands.send(c);
@@ -152,16 +194,14 @@ impl Shell {
                     self.session.client = client;
                     self.editors.clear();
                     self.actions = Default::default();
+                    self.history = None;
+                    self.timeline = Default::default();
+                    self.states = Default::default();
                     self.sync.clear();
                     self.syncing.clear();
                     self.statuses = Default::default();
                 }
-                Update::Closed => {
-                    self.errors = Some(
-                        "Storage ownership was lost. Reopen the workspace to resume editing."
-                            .into(),
-                    );
-                }
+                Update::Closed => self.lost = true,
                 Update::Saved => {
                     // An error stays until the person closes it.
                     self.saved = Some(Instant::now());
@@ -178,6 +218,13 @@ impl Shell {
                     if data.prefs.selected != self.data.prefs.selected {
                         self.tab = Tab::Editor;
                         self.actions.error = None;
+                        self.naming = None;
+                        self.history = None;
+                        self.timeline = Default::default();
+                        self.states = Default::default();
+                    }
+                    if data.prefs.selected.is_none() && !self.leaves {
+                        self.opened_from = None;
                     }
                     self.editors
                         .retain(|k, _| data.documents.iter().any(|d| &d.key == k));
@@ -192,17 +239,21 @@ impl Shell {
                     };
                     let next = place(&data);
                     let moved = next != place(&self.data);
-                    if moved && next != (None, None) {
+                    if moved && std::mem::take(&mut self.leaves) {
+                        self.settings = self.opened_from.take();
+                    } else if moved && next != (None, None) {
                         self.settings = None;
                     }
                     let folder = data.prefs.folder != self.data.prefs.folder;
                     self.explorer.settle(moved || folder);
-                    self.history.follow(&data);
                     self.statuses.change();
                     if data.prefs.offline {
                         self.pictures.stop();
                     }
                     self.data = data;
+                    self.web.follow(&self.data);
+                    self.find_missing();
+                    self.arrive();
                 }
                 Update::Jobs(jobs) => {
                     let since = |job: &Job| self.jobs.iter().find(|(old, _)| old == job);
@@ -239,6 +290,46 @@ impl Shell {
             }
         }
     }
+    pub(crate) fn pretend(&mut self, it: crate::Pretend) {
+        for (id, version) in it.models {
+            match (version, self.session.models.get_mut(&id)) {
+                (Some(version), Some(model)) => model.version = version,
+                _ => drop(self.session.models.remove(&id)),
+            }
+        }
+        if it.without_editors {
+            self.factories.clear();
+        }
+        if let Some(message) = it.broken {
+            self.web.fail(&self.data, message);
+        }
+        self.lost = it.lost;
+        self.missing = Default::default();
+        self.find_missing();
+    }
+    /// Whether a dialog is in front of the page.
+    fn blocked(&self) -> bool {
+        self.dialog.is_some() || self.upgrade.is_some() || self.missing.open
+    }
+    /// Open a document with its history or its access.
+    fn visit(&mut self, item: &Item, wanted: Wanted) {
+        self.wanted = Some((item.key.clone(), wanted));
+        self.select(item);
+        // It can be the document below the settings.
+        self.arrive();
+    }
+    /// Show what the person wanted to see of the document that is open now.
+    fn arrive(&mut self) {
+        let data = self.data.clone();
+        let Some(doc) = &data.selected else { return };
+        let Some((key, wanted)) = self.wanted.take_if(|(key, _)| *key == doc.key()) else {
+            return;
+        };
+        match wanted {
+            Wanted::History => self.open_history(doc),
+            Wanted::Sharing => self.open(Dialog::Sharing(key)),
+        }
+    }
     fn open(&mut self, dialog: Dialog) {
         self.dialog = Some(DialogState::new(dialog));
     }
@@ -261,10 +352,11 @@ impl Shell {
     }
     fn select(&mut self, item: &Item) {
         self.search.clear();
-        self.settings = None;
+        let from = self.settings.take();
         if is_drive(&item.model) {
             self.go(Some(item.key.clone()), None);
         } else {
+            self.opened_from = from;
             self.send(Command::Select(item.key.clone()));
         }
     }
@@ -322,9 +414,15 @@ impl Shell {
         if let Some((.., since)) = self.told.first() {
             ctx.request_repaint_after(TOLD.saturating_sub(since.elapsed()));
         }
-        if self.errors.is_none() && self.told.is_empty() && self.slow_jobs().next().is_none() {
+        let outdated = self.outdated();
+        if self.errors.is_none()
+            && self.told.is_empty()
+            && outdated.is_none()
+            && self.slow_jobs().next().is_none()
+        {
             return;
         }
+        let mut update = None;
         let (closed, cancelled) = corner(ctx, Id::unique("notices"), |ui| {
             let mut cancelled = None;
             let others = self.slow_jobs().count().saturating_sub(SHOWN_JOBS);
@@ -344,6 +442,12 @@ impl Shell {
                 let body = |ui: &mut Ui| toast_body(ui, *notice, message);
                 !ui.push_id(("told", index), body).inner
             });
+            if outdated.is_some() {
+                let words = "A newer version of this document type is installed.";
+                let add =
+                    |ui: &mut Ui| message(ui, Notice::Warning, words, Some("Update document"));
+                update = ui.push_id("outdated", add).inner;
+            }
             let error = self.errors.as_ref();
             let closed = error.is_some_and(|error| toast_body(ui, Notice::Warning, error));
             (closed, cancelled)
@@ -354,9 +458,14 @@ impl Shell {
         if let Some(job) = cancelled {
             self.send(Command::Cancel(job));
         }
+        match (update, &self.data.clone().selected) {
+            (Some(true), Some(doc)) => self.start_upgrade(ctx, doc),
+            (Some(false), _) => self.current.extend(outdated),
+            _ => (),
+        }
     }
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.dialog.is_some() || ctx.text_edit_focused() {
+        if self.blocked() || ctx.text_edit_focused() {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
@@ -398,10 +507,11 @@ fn rows(ui: &mut Ui, count: usize, height: f32, line: f32, mut add: impl FnMut(&
 }
 impl Shell {
     fn window(&mut self, ui: &mut Ui) {
+        self.missing_banner(ui);
         self.rail(ui);
         match (self.page(), self.settings) {
             (Page::Settings, Some(tab)) => self.plain(ui, |shell, ui| shell.settings(ui, tab)),
-            (Page::Document, _) => self.content(ui),
+            (Page::Document, _) => self.plain(ui, |shell, ui| shell.document(ui)),
             (Page::Drive, _) => self.plain(ui, |shell, ui| shell.drive(ui)),
             _ => self.plain(ui, |shell, ui| shell.home(ui)),
         }
@@ -410,6 +520,8 @@ impl Shell {
     fn above(&mut self, ctx: &Context) {
         self.uploads(ctx);
         self.notices(ctx);
+        self.upgrade_dialog(ctx);
+        self.missing_dialog(ctx);
         if let Some(dialog) = &mut self.dialog
             && dialog.show(
                 ctx,
@@ -428,47 +540,6 @@ impl Shell {
         CentralPanel::default()
             .frame(frame)
             .show(ui, |ui| add(self, ui));
-    }
-    /// A document below its header, with the history at the side.
-    fn content(&mut self, ui: &mut Ui) {
-        let t = Tokens::of(ui);
-        let frame = |x, y| {
-            Frame::new()
-                .fill(t.background)
-                .inner_margin(Margin::symmetric(x, y))
-        };
-        Panel::top("header")
-            .exact_size(66.)
-            .resizable(false)
-            .frame(frame(20, 15))
-            .show(ui, |ui| self.header(ui));
-        let room = ui.available_width();
-        let wide = self.activity && room >= 818. && self.data.selected.is_some();
-        if wide {
-            if self.tab == Tab::History {
-                self.tab = Tab::Editor;
-            }
-            Panel::right("activity")
-                .exact_size(263.)
-                .resizable(false)
-                .frame(frame(21, 27))
-                .show(ui, |ui| self.history.show(ui, &self.session, &self.data));
-        }
-        let data = self.data.clone();
-        CentralPanel::default()
-            .frame(frame(if room < 724. { 18 } else { 36 }, 26))
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt(("editor", &data.prefs.selected))
-                    .stick_to_bottom(self.smoke.is_some())
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if let Some(doc) = &data.selected {
-                            self.document(ui, doc, wide);
-                        }
-                    });
-            });
     }
 }
 impl eframe::App for Shell {
@@ -489,19 +560,21 @@ impl eframe::App for Shell {
             &ctx,
             &self.data,
             &self.session.commands,
-            self.dialog.is_some() || Popup::is_any_open(&ctx),
+            self.blocked() || Popup::is_any_open(&ctx),
         ) {
-            self.errors = Some(error.to_string());
-            self.tab = Tab::Actions;
+            self.web.fail(&self.data, format!("{error:#}"));
+            ctx.request_repaint();
         }
+        self.answer(&ctx);
         if let Some(smoke) = &mut self.smoke {
-            smoke.step(
-                &ctx,
-                &self.data,
-                &self.session.commands,
-                self.errors.as_deref(),
-                &self.web,
-            );
+            let error = self.errors.as_deref().or(self.web.failure());
+            smoke.step(&ctx, &self.data, &self.session.commands, error, &self.web);
+            if smoke.wants_sharing()
+                && let Some(doc) = &self.data.selected
+            {
+                let key = doc.key();
+                self.open(Dialog::Sharing(key));
+            }
         }
         if self
             .saved
@@ -510,7 +583,8 @@ impl eframe::App for Shell {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         if let Some(measure) = &mut self.measure {
-            measure.step(&ctx, frame);
+            let history = self.history.as_ref();
+            measure.step(&ctx, frame, history.and_then(|history| history.took));
         }
         if let Some(still) = &mut self.still {
             still.step(&ctx);

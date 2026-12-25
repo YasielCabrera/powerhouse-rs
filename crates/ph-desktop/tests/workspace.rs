@@ -291,3 +291,35 @@ fn only_document_files_are_imported_from_a_drop() {
         assert!(!is_archive(name.as_ref()), "{name}");
     }
 }
+
+/// The toolbar of a package editor renames the document itself. Its drive
+/// follows. A rename in the window changes both.
+#[tokio::test]
+async fn a_document_and_its_drive_keep_the_same_name() -> Result<()> {
+    let mut ws = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+    ws.demo().await?;
+    let key = ws.snapshot().await?.selected.as_ref().unwrap().key();
+    ws.apply(Command::Rename(key.clone(), "First".into()))
+        .await?;
+    let name = Action::new("SET_NAME", json!({"name": "Second"}));
+    let names = async |ws: &Workspace| -> Result<(String, String)> {
+        let drive = ws.prefs.drive.clone().unwrap();
+        let client = &ws.runtime.client;
+        let listing = client.drive(&drive).listing().await?;
+        let node = listing.get(&key.document_id).unwrap();
+        Ok((
+            client.read().require(&key).await?.header.name,
+            node.name.clone(),
+        ))
+    };
+    assert_eq!(names(&ws).await?, ("First".into(), "First".into()));
+    ws.runtime
+        .client
+        .execute(&key, vec![name])
+        .await?
+        .readable()
+        .await?;
+    ws.apply(Command::FollowName(key.clone())).await?;
+    assert_eq!(names(&ws).await?, ("Second".into(), "Second".into()));
+    ws.close().await
+}

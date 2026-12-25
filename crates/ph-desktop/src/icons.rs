@@ -107,20 +107,22 @@ pub const XMARK: &str = "\u{f0066}";
 pub const XMARK_LIGHT: &str = "\u{f0067}";
 pub const YOUTUBE: &str = "\u{f0068}";
 pub const CHEVRON_RIGHT: &str = "\u{f0069}";
-pub const UNDO_ARROW: &str = "\u{f006a}";
-pub const CHECKBOX: &str = "\u{f006b}";
-pub const LUCIDE_BOT: &str = "\u{f006c}";
-pub const LUCIDE_BOX: &str = "\u{f006d}";
-pub const LUCIDE_LOADER_CIRCLE: &str = "\u{f006e}";
-pub const LUCIDE_MAIL: &str = "\u{f006f}";
-pub const LUCIDE_MONITOR: &str = "\u{f0070}";
-pub const LUCIDE_MOON: &str = "\u{f0071}";
-pub const LUCIDE_SETTINGS: &str = "\u{f0072}";
-pub const LUCIDE_SMARTPHONE: &str = "\u{f0073}";
-pub const LUCIDE_SUN: &str = "\u{f0074}";
-pub const LUCIDE_WALLET: &str = "\u{f0075}";
+pub const CHEVRON_LEFT: &str = "\u{f006a}";
+pub const UNDO_ARROW: &str = "\u{f006b}";
+pub const ARROW_CLOCKWISE: &str = "\u{f006c}";
+pub const CHECKBOX: &str = "\u{f006d}";
+pub const LUCIDE_BOT: &str = "\u{f006e}";
+pub const LUCIDE_BOX: &str = "\u{f006f}";
+pub const LUCIDE_LOADER_CIRCLE: &str = "\u{f0070}";
+pub const LUCIDE_MAIL: &str = "\u{f0071}";
+pub const LUCIDE_MONITOR: &str = "\u{f0072}";
+pub const LUCIDE_MOON: &str = "\u{f0073}";
+pub const LUCIDE_SETTINGS: &str = "\u{f0074}";
+pub const LUCIDE_SMARTPHONE: &str = "\u{f0075}";
+pub const LUCIDE_SUN: &str = "\u{f0076}";
+pub const LUCIDE_WALLET: &str = "\u{f0077}";
 /// Each name with its icon.
-pub const ALL: [(&str, &str); 118] = [
+pub const ALL: [(&str, &str); 120] = [
     ("ARROW_COUTERCLOCKWISE", ARROW_COUTERCLOCKWISE),
     ("ARROW_FILLED_RIGHT", ARROW_FILLED_RIGHT),
     ("ARROW_LEFT", ARROW_LEFT),
@@ -227,7 +229,9 @@ pub const ALL: [(&str, &str); 118] = [
     ("XMARK_LIGHT", XMARK_LIGHT),
     ("YOUTUBE", YOUTUBE),
     ("CHEVRON_RIGHT", CHEVRON_RIGHT),
+    ("CHEVRON_LEFT", CHEVRON_LEFT),
     ("UNDO_ARROW", UNDO_ARROW),
+    ("ARROW_CLOCKWISE", ARROW_CLOCKWISE),
     ("CHECKBOX", CHECKBOX),
     ("LUCIDE_BOT", LUCIDE_BOT),
     ("LUCIDE_BOX", LUCIDE_BOX),
@@ -244,50 +248,48 @@ pub const ALL: [(&str, &str); 118] = [
 /// without a color takes the one of the text around it.
 pub type Layers = [(Option<[u8; 3]>, &'static str)];
 pub const ANALYTICS_PROCESSOR_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f0076}"),
-    (Some([50, 146, 237]), "\u{f0077}"),
+    (Some([243, 245, 247]), "\u{f0078}"),
+    (Some([50, 146, 237]), "\u{f0079}"),
 ];
 pub const APP_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f0078}"),
-    (Some([255, 137, 29]), "\u{f0079}"),
+    (Some([243, 245, 247]), "\u{f007a}"),
+    (Some([255, 137, 29]), "\u{f007b}"),
 ];
 pub const CODEGEN_PROCESSOR_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f007a}"),
-    (Some([50, 146, 237]), "\u{f007b}"),
-];
-pub const DOCUMENT_ICONS: &Layers = &[
     (Some([243, 245, 247]), "\u{f007c}"),
     (Some([50, 146, 237]), "\u{f007d}"),
-    (Some([243, 245, 247]), "\u{f007e}"),
-    (Some([255, 137, 29]), "\u{f007f}"),
-    (Some([243, 245, 247]), "\u{f0080}"),
-    (Some([255, 106, 85]), "\u{f0081}"),
 ];
-pub const DOCUMENT_MODEL_MODULE: &Layers = &[
+pub const DOCUMENT_ICONS: &Layers = &[
+    (Some([243, 245, 247]), "\u{f007e}"),
+    (Some([50, 146, 237]), "\u{f007f}"),
+    (Some([243, 245, 247]), "\u{f0080}"),
+    (Some([255, 137, 29]), "\u{f0081}"),
     (Some([243, 245, 247]), "\u{f0082}"),
     (Some([255, 106, 85]), "\u{f0083}"),
 ];
-pub const EDITOR_MODULE: &Layers = &[
+pub const DOCUMENT_MODEL_MODULE: &Layers = &[
     (Some([243, 245, 247]), "\u{f0084}"),
-    (Some([255, 137, 29]), "\u{f0085}"),
+    (Some([255, 106, 85]), "\u{f0085}"),
+];
+pub const EDITOR_MODULE: &Layers = &[
+    (Some([243, 245, 247]), "\u{f0086}"),
+    (Some([255, 137, 29]), "\u{f0087}"),
 ];
 pub const PACKAGE_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f0086}"),
-    (Some([255, 106, 85]), "\u{f0087}"),
+    (Some([243, 245, 247]), "\u{f0088}"),
+    (Some([255, 106, 85]), "\u{f0089}"),
 ];
 pub const POWERHOUSE_DOCUMENT_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f0088}"),
-    (Some([52, 56, 57]), "\u{f0089}"),
-    (Some([50, 55, 59]), "\u{f008a}"),
+    (Some([243, 245, 247]), "\u{f008a}"),
+    (Some([52, 56, 57]), "\u{f008b}"),
+    (Some([50, 55, 59]), "\u{f008c}"),
 ];
 pub const RELATIONAL_PROCESSOR_MODULE: &Layers = &[
-    (Some([243, 245, 247]), "\u{f008b}"),
-    (Some([50, 146, 237]), "\u{f008c}"),
-];
-pub const SUBGRAPH_MODULE: &Layers = &[
     (Some([243, 245, 247]), "\u{f008d}"),
     (Some([50, 146, 237]), "\u{f008e}"),
-    (Some([255, 255, 255]), "\u{f008f}"),
+];
+pub const SUBGRAPH_MODULE: &Layers = &[
+    (Some([243, 245, 247]), "\u{f008f}"),
     (Some([50, 146, 237]), "\u{f0090}"),
     (Some([255, 255, 255]), "\u{f0091}"),
     (Some([50, 146, 237]), "\u{f0092}"),
@@ -299,5 +301,7 @@ pub const SUBGRAPH_MODULE: &Layers = &[
     (Some([50, 146, 237]), "\u{f0098}"),
     (Some([255, 255, 255]), "\u{f0099}"),
     (Some([50, 146, 237]), "\u{f009a}"),
+    (Some([255, 255, 255]), "\u{f009b}"),
+    (Some([50, 146, 237]), "\u{f009c}"),
 ];
-pub const DEFAULT_FILE: &Layers = &[(None, "\u{f009b}"), (Some([255, 106, 85]), "\u{f009c}")];
+pub const DEFAULT_FILE: &Layers = &[(None, "\u{f009d}"), (Some([255, 106, 85]), "\u{f009e}")];

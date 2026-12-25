@@ -60,11 +60,14 @@ export async function bundleEditor(
               return { path: here("./attachments.mjs") };
             },
           );
-          b.onResolve({ filter: /^@powerhousedao\/reactor-browser$/ }, () => ({
-            path: fileURLToPath(
-              import.meta.resolve("@powerhousedao/reactor-browser"),
-            ),
-          }));
+          b.onResolve(
+            { filter: /^@powerhousedao\/reactor-browser$/ },
+            (args) => {
+              if (args.importer.startsWith(here("./")))
+                return { path: fileURLToPath(import.meta.resolve(args.path)) };
+              return { path: here("./browser.mjs") };
+            },
+          );
         },
       },
     ],

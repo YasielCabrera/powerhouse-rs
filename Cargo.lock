@@ -5733,6 +5733,7 @@ dependencies = [
  "ph-policy",
  "ph-runtime",
  "ph-sdk",
+ "ph-signing",
  "ph-store",
  "ph-switchboard",
  "ph-sync",

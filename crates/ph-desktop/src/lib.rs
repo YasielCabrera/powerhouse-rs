@@ -12,16 +12,18 @@ mod downloads;
 mod editor;
 mod editor_bridge;
 mod editor_files;
+mod external;
 pub mod uploads;
 #[doc(hidden)]
 pub use editor_bridge::EditorQuery;
-mod history;
 pub mod icons;
 mod launch;
 mod measure;
 mod network;
 mod save;
 pub use launch::{launch, resource_directory};
+#[doc(hidden)]
+pub use measure::Fill;
 #[cfg(feature = "embedded")]
 mod services;
 mod session;
@@ -33,6 +35,7 @@ pub mod sharing;
 mod shell;
 mod smoke;
 pub mod start;
+mod switchboard_link;
 pub mod theme;
 #[cfg(test)]
 #[path = "../../ph-store/tests/common/watched.rs"]
@@ -57,13 +60,30 @@ pub struct Picture {
     /// The names of the drives in a new workspace.
     pub drives: Vec<String>,
     /// The folders and documents in them. `Drive/Folder/` is a folder, and
-    /// `Drive/Folder/Name|lab/sprint` is a document of this model.
+    /// `Drive/Folder/Name|lab/sprint` is a document of this model. A file
+    /// `*.phd` in the place of the model is imported.
     pub entries: Vec<String>,
     /// The place to show: `settings`, or the name of a drive with the folders
-    /// below it, such as `Drive/Folder`. The start screen without it.
+    /// and the document below it, such as `Drive/Folder`. The start screen
+    /// without it.
     pub page: Option<String>,
     /// What the person does before the picture.
     pub steps: Vec<Step>,
+    pub pretend: Pretend,
+}
+/// States of a window that need a certain package, server or other program.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct Pretend {
+    /// The installed version of a document type, or no model for it.
+    pub models: Vec<(String, Option<u32>)>,
+    pub without_editors: bool,
+    /// The tabs for developers are on.
+    pub developer: bool,
+    /// The message of an editor that stopped.
+    pub broken: Option<String>,
+    /// Another program has the store.
+    pub lost: bool,
 }
 
 type EditorFactory = Box<dyn Fn() -> Box<dyn Editor>>;
@@ -182,17 +202,19 @@ impl Desktop {
         self.picture = Some(picture);
         self
     }
-    /// Store a drive with this number of documents, without a window. The
-    /// profile must be new.
+    /// Store this without a window. The profile must be new.
     #[doc(hidden)]
-    pub fn fill(mut self, documents: usize) -> Result<()> {
+    pub fn fill(mut self, fill: Fill) -> Result<()> {
         // A file waits for the disk after each document, and memory does not.
         let quick = std::sync::Arc::new(ph_store::MemoryStore::default());
         self.runtime = self.runtime.store(quick.clone());
         let config = self.runtime.config.clone();
         tokio::runtime::Runtime::new()?.block_on(async {
             let mut ws = Workspace::open(self.runtime.open().await?).await?;
-            let filled = measure::fill(&mut ws, documents).await;
+            let filled = match fill {
+                Fill::Drive(documents) => measure::fill(&mut ws, documents).await,
+                Fill::History(operations) => measure::fill_history(&mut ws, operations).await,
+            };
             filled.and(ws.close().await)?;
             let snapshot = ph_store::Store::export(&*quick).await?;
             Ok(config.database().await?.restore(snapshot).await?)
@@ -216,19 +238,24 @@ impl Desktop {
             .as_ref()
             .map(|picture| smoke::Still::new(picture.file.clone()).steps(picture.steps.clone()));
         let page = picture.as_ref().and_then(|picture| picture.page.clone());
+        let pretend = picture.as_ref().map(|picture| picture.pretend.clone());
         let settings = page.as_deref() == Some("settings");
         self.min_size = [360., 480.];
         self.run_window(
             async |ws| {
+                // The page of the history reads what it shows.
+                ws.include_history(false);
                 let Some(picture) = picture else {
                     return Ok(());
                 };
                 ws.prefs.look = picture.look;
+                ws.prefs.developer = picture.pretend.developer;
                 let folders = fill(ws, &picture).await?;
                 let place = picture.page.and_then(|page| folders.get(&page).cloned());
-                if let Some((drive, folder)) = place {
-                    ws.prefs.drive = Some(drive);
-                    ws.prefs.folder = folder;
+                if let Some(place) = place {
+                    ws.prefs.drive = Some(place.drive);
+                    ws.prefs.folder = place.folder;
+                    ws.prefs.selected = place.document;
                 }
                 Ok(())
             },
@@ -244,6 +271,9 @@ impl Desktop {
                 );
                 if settings {
                     shell.open_settings();
+                }
+                if let Some(pretend) = pretend {
+                    shell.pretend(pretend);
                 }
                 Ok(Box::new(shell))
             },
@@ -272,6 +302,7 @@ impl Desktop {
         create: impl FnOnce(&eframe::CreationContext<'_>, Session) -> Result<Box<dyn eframe::App>>,
     ) -> Result<()> {
         let config = &self.runtime.config;
+        let opened = self.files.clone();
         let mut instance = if config.memory {
             Instance::alone(self.files)
         } else {
@@ -355,25 +386,45 @@ impl Desktop {
         );
         closed.cancel();
         instance.close();
-        if let Some((task, commands)) = actor {
-            commands.send(Command::Close);
-            rt.block_on(task)??;
-        }
+        let ended = match actor {
+            Some((task, commands)) => {
+                commands.send(Command::Close);
+                rt.block_on(task).map_err(Into::into).flatten()
+            }
+            None => Ok(()),
+        };
         // A thread that waits for a name server or a file cannot be stopped.
         rt.shutdown_timeout(Duration::from_millis(200));
+        drop(instance);
+        // The person asked for a new start, also after a store that was lost.
+        if start::reload(&opened)? {
+            return Ok(());
+        }
+        ended?;
         result.map_err(|e| anyhow::anyhow!("desktop event loop: {e}"))
     }
 }
 
-/// The drive and the folder at each path.
-type Places = std::collections::BTreeMap<String, (ph_sdk::DocumentKey, Option<String>)>;
+#[derive(Clone)]
+struct Place {
+    drive: ph_sdk::DocumentKey,
+    folder: Option<String>,
+    document: Option<ph_sdk::DocumentKey>,
+}
+/// What is at each path of a picture.
+type Places = std::collections::BTreeMap<String, Place>;
 /// Create what a picture shows.
 async fn fill(ws: &Workspace, picture: &Picture) -> Result<Places> {
     let client = &ws.runtime.client;
     let mut places = Places::new();
     for name in &picture.drives {
         let drive = client.create_named(ph_drive::DRIVE, name).await?;
-        places.insert(name.clone(), (drive.key(), None));
+        let place = Place {
+            drive: drive.key(),
+            folder: None,
+            document: None,
+        };
+        places.insert(name.clone(), place);
     }
     for entry in &picture.entries {
         let (path, model) = match entry.split_once('|') {
@@ -382,14 +433,22 @@ async fn fill(ws: &Workspace, picture: &Picture) -> Result<Places> {
         };
         let (above, name) = path.rsplit_once('/').context("an entry needs a drive")?;
         let place = places.get(above);
-        let (drive, folder) = place.with_context(|| format!("no {above}"))?.clone();
-        let space = client.drive(&drive);
-        if let Some(model) = model {
-            space.create(model, name, folder.as_deref()).await?;
-        } else {
-            let folder = space.mkdir(name, folder.as_deref()).await?;
-            places.insert(path.into(), (drive, Some(folder.id)));
+        let mut place = place.with_context(|| format!("no {above}"))?.clone();
+        let space = client.drive(&place.drive);
+        let folder = place.folder.as_deref();
+        match model {
+            Some(file) if file.ends_with(".phd") => {
+                let doc = client.import_bytes(&std::fs::read(file)?).await?.document;
+                space.put(&doc, folder).await?;
+                place.document = Some(doc.key());
+            }
+            Some(model) => {
+                let doc = space.create(model, name, folder).await?;
+                place.document = Some(doc.key());
+            }
+            None => place.folder = Some(space.mkdir(name, folder).await?.id),
         }
+        places.insert(path.into(), place);
     }
     Ok(places)
 }

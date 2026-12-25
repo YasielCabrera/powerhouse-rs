@@ -217,7 +217,9 @@ for (const file of readdirSync(folder).toSorted()) {
     icons.push([name, moved]);
   };
   turned("CHEVRON_RIGHT", "CHEVRON_DOWN", (a, b) => [-b, a]);
+  turned("CHEVRON_LEFT", "CHEVRON_DOWN", (a, b) => [b, -a]);
   turned("UNDO_ARROW", "REDO_ARROW", (a, b) => [-a, b]);
+  turned("ARROW_CLOCKWISE", "ARROW_COUTERCLOCKWISE", (a, b) => [-a, b]);
 }
 // The mark of a checked box is not one of the icons.
 {

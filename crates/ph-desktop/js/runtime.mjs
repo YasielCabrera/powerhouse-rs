@@ -8,6 +8,7 @@ import {
   PHStoreProvider,
 } from "@powerhousedao/reactor-browser";
 import { snapshotStore } from "./client.mjs";
+import { hostOf } from "./host.mjs";
 import { files } from "./attachments.mjs";
 
 // The page receives values, never a filesystem, key, shell or network API.
@@ -74,6 +75,7 @@ export function mount(source, selected, { editorId, documentTypes } = {}) {
   const root = createRoot(document.getElementById("root"), {
     onUncaughtError: fail,
   });
+  const host = hostOf();
   let current, store;
   const dispatch = createDispatch(() => current?.document);
   const driveDispatch = createDispatch(() => current?.drive);
@@ -91,16 +93,17 @@ export function mount(source, selected, { editorId, documentTypes } = {}) {
         dispatch,
         documentId: document.header.id,
         context: { readMode: false },
-        displayToolbar: false,
       };
       const previous = store;
       store = snapshotStore(
         packet,
         editor,
         send,
+        host,
         packet.attachments ? attachments : undefined,
       );
       bindPHStoreToWindow(store);
+      host.follow(store);
       current = packet;
       const child = h(
         EditorDocumentProvider,

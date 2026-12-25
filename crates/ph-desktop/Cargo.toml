@@ -23,6 +23,7 @@ ph-switchboard = {path="../ph-switchboard",default-features=false,optional=true}
 ph-sdk = { path = "../ph-sdk" }
 ph-store = { path = "../ph-store" }
 ph-policy = { path = "../ph-policy" }
+ph-signing = { path = "../ph-signing" }
 ph-wire = { path = "../ph-wire" }
 ph-model = { path = "../ph-model" }
 ph-sync = { path = "../ph-sync" }

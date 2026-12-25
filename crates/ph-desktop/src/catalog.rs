@@ -850,4 +850,49 @@ mod tests {
         }
         runtime.close().await
     }
+
+    /// Each edit makes a snapshot, so its cost must depend neither on the size
+    /// of the workspace nor on the length of the history.
+    #[tokio::test]
+    async fn a_snapshot_after_an_edit_reads_the_same_in_a_large_workspace() -> Result<()> {
+        let goals = |count: usize| {
+            let goal = |i| Action::new("SET_GOAL", json!({"goal": format!("Goal {i}")}));
+            (0..count).map(goal).collect::<Vec<_>>()
+        };
+        let mut costs = vec![];
+        for (documents, operations) in [(100, 120), (400, 120), (100, 2_000)] {
+            let store = Watched::new(std::sync::Arc::new(ph_store::MemoryStore::default()));
+            let builder = ph_runtime::Builder::new(Config::in_memory()).store(store.clone());
+            let mut ws = Workspace::open(builder.open().await?).await?;
+            ws.demo().await?;
+            let key = ws.prefs.selected.clone().unwrap();
+            let mut left = operations;
+            while left > 0 {
+                let next = left.min(100);
+                ws.apply(Command::Execute(key.clone(), goals(next))).await?;
+                left -= next;
+            }
+            let client = ws.runtime.client.clone();
+            let have = client.read().find(&Default::default()).await?.len();
+            for i in have..documents {
+                let name = format!("Document {i}");
+                client.create_named(ph_examples::LEDGER, &name).await?;
+            }
+            let mut events = ws.runtime.reactor().subscribe();
+            let mut catalog = ws.catalog().await?;
+            ws.apply(Command::Execute(key.clone(), goals(1))).await?;
+            catalog.receive(&mut events);
+            store.take();
+            catalog.refresh(&client.read()).await?;
+            let data = ws.show(&mut catalog).await?;
+            assert_eq!(data.documents.len(), documents);
+            assert_eq!(data.operations.len(), crate::workspace::PAGE);
+            assert_eq!(data.operations[0].action.input["goal"], "Goal 0");
+            costs.push(store.take().read);
+            ws.close().await?;
+        }
+        assert_eq!(costs, [costs[0]; 3]);
+        assert!(costs[0] < 200, "{costs:?}");
+        Ok(())
+    }
 }

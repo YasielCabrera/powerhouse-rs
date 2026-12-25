@@ -204,7 +204,12 @@ async fn actor(
                 let Some(command) = command else { break };
                 let edited = !matches!(
                     command,
-                    Command::Refresh | Command::Location { .. } | Command::Select(_) | Command::Look(_)
+                    Command::Refresh
+                        | Command::Location { .. }
+                        | Command::Select(_)
+                        | Command::Look(_)
+                        | Command::Developer(_)
+                        | Command::Switchboard(_)
                 );
                 let answered = matches!(command, Command::EditorRead(..));
                 let removed = match &command {
