@@ -258,7 +258,9 @@ try {
         ? /user name or a password/
         : url.startsWith("not") || url.includes("\u0001")
           ? /not valid/
-          : /only https pages/,
+          : url.startsWith("http:")
+            ? /only https pages/
+            : /only web pages/,
       url,
     );
   assert.equal(list(links.events, "message").length, 9);
