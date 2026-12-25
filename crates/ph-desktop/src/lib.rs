@@ -15,6 +15,7 @@ mod editor_files;
 pub use editor_bridge::EditorQuery;
 pub mod icons;
 mod launch;
+mod measure;
 mod save;
 pub use launch::{launch, resource_directory};
 #[cfg(feature = "embedded")]
@@ -63,6 +64,7 @@ pub struct Desktop {
     smoke: Option<PathBuf>,
     smoke_sharing: bool,
     smoke_export: Option<PathBuf>,
+    measure: Option<Duration>,
     picture: Option<Picture>,
     initial_size: [f32; 2],
     files: Vec<PathBuf>,
@@ -85,6 +87,7 @@ impl Desktop {
             smoke: None,
             smoke_sharing: false,
             smoke_export: None,
+            measure: None,
             picture: None,
             initial_size: [1200., 780.],
             files: vec![],
@@ -148,11 +151,34 @@ impl Desktop {
         self.smoke_export = Some(folder);
         self
     }
+    /// Print the memory, the use of the processor and the times of the frames,
+    /// with this time without input. Then close the window.
+    #[doc(hidden)]
+    pub fn measure(mut self, idle: Duration) -> Self {
+        self.measure = Some(idle);
+        self
+    }
     /// Draw the start screen, store it as a PNG file and close the window.
     #[doc(hidden)]
     pub fn picture(mut self, picture: Picture) -> Self {
         self.picture = Some(picture);
         self
+    }
+    /// Store a drive with this number of documents, without a window. The
+    /// profile must be new.
+    #[doc(hidden)]
+    pub fn fill(mut self, documents: usize) -> Result<()> {
+        // A file waits for the disk after each document, and memory does not.
+        let quick = std::sync::Arc::new(ph_store::MemoryStore::default());
+        self.runtime = self.runtime.store(quick.clone());
+        let config = self.runtime.config.clone();
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let mut ws = Workspace::open(self.runtime.open().await?).await?;
+            let filled = measure::fill(&mut ws, documents).await;
+            filled.and(ws.close().await)?;
+            let snapshot = ph_store::Store::export(&*quick).await?;
+            Ok(config.database().await?.restore(snapshot).await?)
+        })
     }
     pub fn run(mut self) -> Result<()> {
         let editors = std::mem::take(&mut self.editors);
@@ -162,6 +188,7 @@ impl Desktop {
         let account = testing && !self.runtime.config.memory;
         let sharing = self.smoke_sharing;
         let export = self.smoke_export.take();
+        let measure = self.measure.map(measure::Measure::new);
         let (tx, rx) = mpsc::channel();
         let config = &self.runtime.config;
         let temporary = config.memory.then(tempfile::tempdir).transpose()?;
@@ -190,6 +217,7 @@ impl Desktop {
                     editors,
                     web,
                     smoke.map(|p| smoke::Smoke::new(p, tx, account, sharing).export(export)),
+                    measure,
                     file.map(smoke::Still::new),
                 )))
             },

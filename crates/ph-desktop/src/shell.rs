@@ -4,6 +4,7 @@ use crate::{
     editor::{Actions, Editor, EditorContext},
     egui::*,
     icons as icon,
+    measure::Measure,
     session::{Session, Update},
     smoke::{Smoke, Still},
     theme::*,
@@ -44,6 +45,7 @@ pub(crate) struct Shell {
     sync: BTreeMap<String, std::result::Result<String, String>>,
     syncing: bool,
     smoke: Option<Smoke>,
+    measure: Option<Measure>,
     still: Option<Still>,
 }
 impl Shell {
@@ -53,6 +55,7 @@ impl Shell {
         factories: BTreeMap<String, EditorFactory>,
         web: crate::web::Editors,
         smoke: Option<Smoke>,
+        measure: Option<Measure>,
         still: Option<Still>,
     ) -> Self {
         let data = session.initial.clone();
@@ -74,6 +77,7 @@ impl Shell {
             sync: Default::default(),
             syncing: false,
             smoke,
+            measure,
             still,
         }
     }
@@ -909,6 +913,9 @@ impl eframe::App for Shell {
         {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        if let Some(measure) = &mut self.measure {
+            measure.step(&ctx, frame);
+        }
         if let Some(still) = &mut self.still {
             still.step(&ctx);
         }
@@ -916,6 +923,9 @@ impl eframe::App for Shell {
     fn raw_input_hook(&mut self, _ctx: &Context, raw: &mut RawInput) {
         if let Some(test) = &mut self.smoke {
             test.inject(raw);
+        }
+        if let Some(measure) = &mut self.measure {
+            measure.inject(raw);
         }
         if let Some(still) = &self.still {
             still.inject(raw);

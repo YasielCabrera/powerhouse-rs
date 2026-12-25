@@ -1,0 +1,96 @@
+// The numbers of scripts/desktop-measure.mjs, how they are printed and their
+// limits.
+
+const MB = 2 ** 20;
+const mb = (bytes) => `${(bytes / MB).toFixed(1)} MB`;
+const ms = (value) => `${value.toFixed(value < 100 ? 1 : 0)} ms`;
+
+export const rows = [
+  { key: "size", name: "Size of the program", show: mb },
+  { key: "start", name: "Start until the first frame", show: ms },
+  { key: "memory", name: "Memory after the start", show: mb },
+  {
+    key: "processor",
+    name: "Processor without input",
+    show: (value) => `${value.toFixed(2)} % of a core`,
+  },
+  { key: "frames", name: "Frames without input", show: String },
+  { key: "largeStart", name: "Start with a large drive", show: ms },
+  { key: "largeMemory", name: "Memory with a large drive", show: mb },
+  { key: "scrolledMemory", name: "Memory after a scroll", show: mb },
+  { key: "frame", name: "Frame during a scroll", show: ms },
+  { key: "slowFrame", name: "Slowest 5% of these frames", show: ms },
+];
+
+const middle = (values) => {
+  const sorted = values.toSorted((a, b) => a - b);
+  const half = sorted.length >> 1;
+  return sorted.length % 2
+    ? sorted[half]
+    : (sorted[half - 1] + sorted[half]) / 2;
+};
+
+/** The middle, the lowest and the highest value of each number. */
+export function summary(runs) {
+  const entries = rows.map(({ key }) => {
+    const values = runs.map((run) => run[key]);
+    return [
+      key,
+      {
+        value: middle(values),
+        low: Math.min(...values),
+        high: Math.max(...values),
+      },
+    ];
+  });
+  return Object.fromEntries(entries);
+}
+
+export function format({ name, show }, { value, low, high }) {
+  const spread = low === high ? "" : `  (${show(low)} to ${show(high)})`;
+  return `${name.padEnd(28)} ${show(value)}${spread}`;
+}
+
+// Middle values of three runs, in MB. Linux: Ubuntu 24.04 on arm64 with the
+// software renderer of Mesa. macOS: arm64 with a display of two pixels per point.
+const measured = {
+  linux: {
+    size: 31.2,
+    memory: 54.7,
+    largeMemory: 168.4,
+    scrolledMemory: 168.4,
+  },
+  darwin: {
+    size: 29.6,
+    memory: 134.2,
+    largeMemory: 242,
+    scrolledMemory: 440.8,
+  },
+};
+
+/** Memory may grow by 25 % and the program by 10 %. A few frames without
+ * input can come from the system. */
+export const limits = Object.fromEntries(
+  Object.entries(measured).map(([system, { size, ...memory }]) => [
+    system,
+    {
+      size: size * MB * 1.1,
+      frames: 10,
+      ...Object.fromEntries(
+        Object.entries(memory).map(([key, value]) => [key, value * MB * 1.25]),
+      ),
+    },
+  ]),
+);
+
+/** The numbers above the limits of this system. */
+export function exceeded(result, system) {
+  const own = limits[system];
+  if (!own) return [`there are no limits for ${system}`];
+  return rows
+    .filter(({ key }) => own[key] !== undefined && result[key].value > own[key])
+    .map(
+      ({ key, name, show }) =>
+        `${name}: ${show(result[key].value)} is above ${show(own[key])}`,
+    );
+}
