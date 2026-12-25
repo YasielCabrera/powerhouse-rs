@@ -68,6 +68,10 @@ impl Drive {
     pub async fn has_folder(&self, id: &str) -> Result<bool> {
         Ok(self.records().await?.folders().get(id).is_some())
     }
+    /// Whether the drive has this document now.
+    pub async fn has_file(&self, id: &str) -> Result<bool> {
+        Ok(self.records().await?.files().contains(id))
+    }
     /// Check a parent folder without the documents of the drive.
     async fn parent(&self, layout: &DriveLayout, folder: Option<&str>) -> Result<()> {
         if let Some(folder) = folder
@@ -298,6 +302,16 @@ impl Drive {
             result.related.push(self.commit(changes).await?);
         }
         Ok(result)
+    }
+    /// Give the entry of a document the name that the document has already.
+    pub async fn follow_name(&self, id: &str, name: &str) -> Result<()> {
+        let layout = self.records().await?;
+        let node = self.alone(&layout, id).await?;
+        let changes: Vec<_> = layout.rename(&node, name).into_iter().collect();
+        if !changes.is_empty() {
+            self.commit(changes).await?;
+        }
+        Ok(())
     }
     /// Move a file or a folder. No parent is the top of the drive.
     pub async fn move_node(&self, id: &str, parent: Option<&str>) -> Result<Node> {
