@@ -66,10 +66,11 @@ async fn standard_factory_delivers_per_drive_filters_snapshots_and_recovers() ->
     let (runner, node) = open(&reactor, &output).await?;
     runner.catch_up().await?;
     let log = events(&output);
-    assert_eq!(goals(&log, "exact"), ["first", "last"]);
-    assert_eq!(goals(&log, "latest"), ["last", "last"]);
-    assert_eq!(goals(&log, "collapse"), ["last"]);
-    assert_eq!(goals(&log, "operations"), [Value::Null, Value::Null]);
+    // A document outside the drive arrives as well.
+    assert_eq!(goals(&log, "exact"), ["unrelated", "first", "last"]);
+    assert_eq!(goals(&log, "latest"), ["unrelated", "last", "last"]);
+    assert_eq!(goals(&log, "collapse"), ["unrelated", "last"]);
+    assert_eq!(goals(&log, "operations"), vec![Value::Null; 3]);
     assert!(goals(&log, "current").is_empty());
     assert_eq!(log.iter().filter(|v| v["event"] == "open").count(), 1);
     client.apply(&file.key(), set("mirror")).await?;
@@ -94,13 +95,11 @@ async fn standard_factory_delivers_per_drive_filters_snapshots_and_recovers() ->
     let (runner, node) = open(&reactor, &output).await?;
     runner.catch_up().await?;
     assert_eq!(goals(&events(&output), "current"), ["mirror", "offline"]);
-    // Existing file histories are delivered when the file is linked later.
+    // A link delivers nothing of the document again.
+    let before = goals(&events(&output), "exact");
     client.drive(&drive.key()).add(&other, None).await?;
     runner.catch_up().await?;
-    assert_eq!(
-        goals(&events(&output), "exact").last().unwrap(),
-        "unrelated"
-    );
+    assert_eq!(goals(&events(&output), "exact"), before);
     assert_eq!(goals(&events(&output), "current"), ["mirror", "offline"]);
     let head = runner.checkpoint().await?.ordinal;
     runner.reset().await?;

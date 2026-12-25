@@ -2,19 +2,19 @@
 //! feed for all drives. A record that throws is parked with its own position,
 //! so the other records and drives go on.
 use crate::{
-    DriveFactory, FactoryHost, HandlerFailed, Result, Runner, Value, json,
-    members::{Branch, Change, Members},
-    processor::{ACKS, Checkpoint},
+    DriveFactory, FactoryHost, HandlerFailed, Result, Runner, Value,
+    earlier::{self, is_link},
+    json,
+    processor::{Checkpoint, LAYOUT},
     records::{
-        Cursor, DRIVES, Descriptor, Drive, Drives, Failure, Positions, Record, advance, applied,
-        erased_header, load, marker_row, prefix,
+        Descriptor, Drive, Drives, Failure, Record, applied, erased_header, marker_row, prefix,
+        put_drive,
     },
     timing::{Measurement, now},
 };
 use anyhow::Context;
-use ph_drive::CHILD;
 use ph_sdk::{
-    Document, DocumentKey, Filter, OperationFilter,
+    DocumentKey, Filter,
     reactor::{PurgeRecord, Row, event_row},
 };
 use ph_store::{Commit, Event, Lease};
@@ -33,15 +33,38 @@ const BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_TIME: Duration = Duration::from_secs(300);
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// A document that can be older than the upgrade from a version that delivered
+/// only the documents of a drive. Known until the pass ends.
+struct Old {
+    /// Its first operation.
+    first: u64,
+    /// How far each processor has it since the upgrade.
+    done: Option<BTreeMap<String, u64>>,
+    changed: bool,
+    /// Its deletion, if it has one.
+    deleted: Option<Option<u64>>,
+}
+/// The most of them that stay in memory.
+const OLD: usize = 4096;
+
+/// The processors that this process made for one drive.
+struct Opened {
+    records: Vec<Descriptor>,
+    /// The drive as the factory got it. A guest that starts again needs it.
+    header: Value,
+}
+
 /// The processors that this process made, by drive. None is a drive whose
 /// factory threw or whose processors are closed. Only a retry opens it again.
 #[derive(Default)]
 pub(crate) struct Sessions {
     started: bool,
-    drives: BTreeMap<String, Option<Arc<Vec<Descriptor>>>>,
+    drives: BTreeMap<String, Option<Arc<Opened>>>,
     /// More is waiting than the feed after the checkpoint.
     pub waiting: bool,
-    /// What the last pass knew, so that an event reads only its own drives.
+    /// A drive could not be read yet, so look again after a moment.
+    unread: bool,
+    /// What the last pass knew, so that an event reads no other drive.
     kept: Option<Kept>,
 }
 /// Everything here is stored too. It is read again when another writer moved
@@ -50,12 +73,28 @@ struct Kept {
     revision: u64,
     drives: Drives,
     active: BTreeSet<String>,
-    members: Members,
+    earlier: BTreeMap<String, earlier::Drive>,
 }
 impl Sessions {
+    fn opened(&self, drive: &str) -> Option<Arc<Opened>> {
+        self.drives.get(drive)?.clone()
+    }
     pub fn descriptor(&self, drive: &str, slot: &str) -> Option<Descriptor> {
-        let records = self.drives.get(drive)?.as_ref()?;
-        records.iter().find(|d| d.slot == slot).cloned()
+        self.drives.get(drive)?.as_ref()?.find(slot).cloned()
+    }
+    /// Whether this process should look at a store without new events: a drive
+    /// waits, or another process moved the checkpoint.
+    pub fn outdated(&self, revision: u64) -> bool {
+        self.unread
+            || self
+                .kept
+                .as_ref()
+                .is_none_or(|kept| kept.revision != revision)
+    }
+}
+impl Opened {
+    fn find(&self, slot: &str) -> Option<&Descriptor> {
+        self.records.iter().find(|d| d.slot == slot)
     }
 }
 fn lock(sessions: &Mutex<Sessions>) -> MutexGuard<'_, Sessions> {
@@ -64,8 +103,6 @@ fn lock(sessions: &Mutex<Sessions>) -> MutexGuard<'_, Sessions> {
 
 #[derive(Clone)]
 struct Item {
-    /// The feed position that produced this row. A late link also delivers
-    /// the older operations of the linked document.
     feed: u64,
     row: Arc<Row>,
     replay: bool,
@@ -78,14 +115,29 @@ pub(crate) struct Pass<'a> {
     measurement: &'a mut Measurement,
     revision: u64,
     cp: Checkpoint,
-    saved: u64,
+    saved: (u64, Option<u64>),
     saved_at: Instant,
     drives: Drives,
     dirty: BTreeSet<String>,
-    acks: Vec<(String, u64)>,
+    /// Drives with a record that is ahead of the checkpoint until the page
+    /// ends. Only a write in between has to know it.
+    ahead: BTreeSet<String>,
+    /// Drives that were written before the page ended.
+    early: BTreeSet<String>,
     /// The drives that can need work without a new event.
     active: BTreeSet<String>,
-    members: Members,
+    /// Whether every existing drive has been looked up.
+    listed: bool,
+    /// Rows of earlier versions that a record had to look at.
+    earlier: BTreeMap<String, earlier::Drive>,
+    /// Rows of earlier versions that nobody needs any more.
+    ended: BTreeSet<String>,
+    /// Purged documents that such rows can still name.
+    erased: Vec<String>,
+    /// By `progress_key`.
+    old: BTreeMap<String, Old>,
+    /// When the lease was last known to be fresh.
+    renewed: Instant,
     pub count: usize,
 }
 impl<'a> Pass<'a> {
@@ -95,25 +147,41 @@ impl<'a> Pass<'a> {
         lease: &'a mut Lease,
         measurement: &'a mut Measurement,
     ) -> Result<Self> {
-        let (revision, cp, installed) = runner.load().await?;
+        let (mut revision, mut cp, installed) = runner.load().await?;
+        // The installation boundary belongs to the first run, even if there
+        // is nothing to deliver or the first handler fails.
+        if !installed {
+            cp.purges_through = Some(runner.reactor.store().head().await?);
+            runner
+                .persist(lease, &mut revision, &cp, Commit::default())
+                .await?;
+        }
         let kept = lock(&runner.sessions).kept.take();
-        let kept = match kept.filter(|kept| kept.revision == revision) {
+        let kept = kept.filter(|kept| kept.revision == revision && cp.layout >= LAYOUT);
+        let listed = kept.is_some();
+        let kept = match kept {
             Some(kept) => kept,
             None => {
-                let drives = load(runner.reactor.store().as_ref(), runner.name()).await?;
+                let drives = runner.converted_drives(lease, &mut revision, &mut cp);
+                let drives = Box::pin(drives).await?;
+                if !drives.values().any(|drive| drive.earlier) {
+                    let ended = runner.forget_progress(lease, &mut revision, &cp);
+                    Box::pin(ended).await?;
+                }
                 Kept {
                     revision,
                     active: drives.keys().cloned().collect(),
                     drives,
-                    members: Members::default(),
+                    earlier: BTreeMap::new(),
                 }
             }
         };
-        let mut pass = Self {
+        Ok(Self {
             drives: kept.drives,
             active: kept.active,
-            members: kept.members,
-            saved: cp.ordinal,
+            earlier: kept.earlier,
+            listed,
+            saved: (cp.ordinal, cp.purges_through),
             saved_at: Instant::now(),
             runner,
             host,
@@ -122,18 +190,14 @@ impl<'a> Pass<'a> {
             revision,
             cp,
             dirty: BTreeSet::new(),
-            acks: Vec::new(),
+            ahead: BTreeSet::new(),
+            early: BTreeSet::new(),
+            ended: BTreeSet::new(),
+            erased: Vec::new(),
+            old: BTreeMap::new(),
+            renewed: Instant::now(),
             count: 0,
-        };
-        // The installation boundary belongs to the first run, even if there
-        // is nothing to deliver or the first handler fails.
-        if !installed {
-            pass.write().await?;
-        }
-        if pass.cp.state.get("positions").is_some() {
-            pass.migrate().await?;
-        }
-        Ok(pass)
+        })
     }
     fn factory(&self) -> &'a DriveFactory {
         self.host.factory()
@@ -162,7 +226,7 @@ impl<'a> Pass<'a> {
             revision: self.revision,
             drives: std::mem::take(&mut self.drives),
             active,
-            members: std::mem::take(&mut self.members),
+            earlier: std::mem::take(&mut self.earlier),
         };
         self.sessions().kept = Some(kept);
         Ok(())
@@ -193,31 +257,48 @@ impl<'a> Pass<'a> {
             Some(last) if page.len() == self.runner.page_size as usize => last.ordinal,
             last => high.max(last.map_or(0, |e| e.ordinal)),
         };
-        let markers = self.unacknowledged().await?;
+        let purges = self
+            .runner
+            .new_purges(&self.cp, &page, end, "purge-operation")
+            .await?;
+        let through = purges.through.or(self.cp.purges_through);
         let requested = self.runner.replay_requested.load(Ordering::Acquire);
-        let told = std::mem::take(&mut self.sessions().waiting);
+        let told = {
+            let mut sessions = self.sessions();
+            sessions.unread = false;
+            std::mem::take(&mut sessions.waiting)
+        };
         let idle = self.sessions().started && !requested && !told && !self.waiting();
-        if page.is_empty() && markers.is_empty() && idle {
+        if page.is_empty() && purges.markers.is_empty() && idle && self.unopened().is_empty() {
             self.cp.ordinal = self.cp.ordinal.max(end);
+            self.cp.purges_through = through;
             return Ok(());
         }
-        // The feed is ahead of the documents until they are projected, and
-        // the documents say which drive a row belongs to.
+        // The feed is ahead of the documents until they are projected.
         if self.runner.reactor.projections_enabled() {
             self.runner.reactor.project_pending().await?;
         }
-        let rows = self.rows(page).await?;
-        self.read_drives(&rows, !markers.is_empty()).await?;
-        self.owe(&markers);
+        let items = self.items(page, false).await?;
+        self.find_drives(&items, through.unwrap_or_default())
+            .await?;
+        self.owe(&purges.markers);
+        self.cp.purges_through = through;
         self.bind().await?;
         self.settle().await?;
-        self.deliver_page(&rows, end).await?;
+        self.deliver_page(&items, end).await?;
         self.remove_drives().await?;
         // A live page does not wait for the records that are behind.
         if self.measurement.replay {
             self.catch_up().await?;
         }
         Ok(())
+    }
+    fn unopened(&self) -> Vec<String> {
+        let sessions = self.sessions();
+        let all = self.active.iter();
+        all.filter(|key| !sessions.drives.contains_key(*key))
+            .cloned()
+            .collect()
     }
 
     /// Whether a record can receive something apart from the feed.
@@ -237,70 +318,10 @@ impl<'a> Pass<'a> {
         })
     }
 
-    /// Versions before this layout kept one state for all drives. Their
-    /// records continue where that state stopped, with the same positions.
-    async fn migrate(&mut self) -> Result<()> {
-        let at = self.cp.ordinal;
-        let old: BTreeMap<String, Positions> =
-            serde_json::from_value(self.cp.state["positions"].clone())?;
-        let mut drives = Drives::new();
-        for (storage_key, positions) in old {
-            let key = DocumentKey::from_storage_key(&storage_key)?;
-            let cursor = Cursor {
-                ordinal: at,
-                positions,
-            };
-            let mut drive = Drive::new(&key, "", cursor);
-            // The old version skipped a deletion that no filter selected.
-            if self.host.get(&key).await?.is_none() {
-                drive.removal = self.deleted_at(&key).await?.filter(|n| *n <= at);
-            }
-            drives.insert(storage_key, drive);
-        }
-        for marker in self.runner.reactor.markers().await? {
-            if self.factory().types.contains(marker.document_type()) {
-                let key = DocumentKey::main(marker.document_id());
-                let cursor = Cursor {
-                    ordinal: at,
-                    ..Default::default()
-                };
-                drives
-                    .entry(key.storage_key())
-                    .or_insert_with(|| Drive::new(&key, marker.document_type(), cursor));
-            }
-        }
-        self.dirty.extend(drives.keys().cloned());
-        self.active.extend(drives.keys().cloned());
-        self.drives.extend(drives);
-        self.cp.state = json!({"installedAt":self.cp.state["installedAt"]});
-        Ok(())
-    }
-
-    async fn deleted_at(&self, key: &DocumentKey) -> Result<Option<u64>> {
-        let store = self.runner.reactor.store();
-        let mut after = 0;
-        let mut found = None;
-        loop {
-            let page = store
-                .document(&key.document_id, &key.branch, after, 1024)
-                .await?;
-            let Some(last) = page.last() else {
-                return Ok(found);
-            };
-            after = last.ordinal;
-            for event in &page {
-                let row = event_row(event)?;
-                if row.operation.action.kind == "DELETE_DOCUMENT" && applied(&row.operation) {
-                    found = Some(event.ordinal);
-                }
-            }
-        }
-    }
-
     /// Parse a page once for all drives, without the purged documents.
-    async fn rows(&self, page: Vec<Event>) -> Result<Vec<Arc<Row>>> {
+    async fn items(&self, page: Vec<Event>, replay: bool) -> Result<Vec<Item>> {
         let mut purged = BTreeMap::new();
-        let mut rows = Vec::with_capacity(page.len());
+        let mut items = Vec::with_capacity(page.len());
         for event in &page {
             let id = &event.stream.document_id;
             if !purged.contains_key(id) {
@@ -310,113 +331,97 @@ impl<'a> Pass<'a> {
             if purged[id] {
                 continue;
             }
-            rows.push(Arc::new(event_row(event)?));
+            items.push(Item {
+                feed: event.ordinal,
+                row: Arc::new(event_row(event)?),
+                // Only what was already there when this process started is
+                // rebuilt with the replay mode of the record.
+                replay: replay || event.ordinal <= self.factory().opened,
+            });
         }
-        Ok(rows)
+        Ok(items)
     }
 
-    /// Learn what changed since the last pass, from the rows after it.
-    async fn read_drives(&mut self, rows: &[Arc<Row>], purged: bool) -> Result<()> {
-        let mut branches = BTreeSet::from(["main".to_owned()]);
-        branches.extend(rows.iter().map(|row| row.context.branch.clone()));
-        let reactor = &self.runner.reactor;
-        let rebuilds = reactor.rebuilds().await?;
-        // A process without projections can read a document of before a row.
-        if purged || rebuilds != self.members.rebuilds || !reactor.projections_enabled() {
-            self.members = Members {
-                rebuilds,
-                ..Default::default()
-            };
-        }
-        if self.members.branches.is_empty() {
-            branches.extend(self.drives.values().map(|drive| drive.branch.clone()));
-        }
+    /// Learn about new drives, from their creation. A process that starts looks
+    /// at all of them once. `through` is the last purge that the drives get
+    /// from their history. Later ones come with the feed.
+    async fn find_drives(&mut self, items: &[Item], through: u64) -> Result<()> {
+        let types = &self.host.factory().types;
+        // The processors of a server belong to the server itself, so no
+        // permission hides a drive from them.
+        let view = self.runner.reactor.local().unrestricted();
         let mut found = Vec::new();
-        for branch in branches {
-            if self.members.branches.contains_key(&branch) {
-                continue;
-            }
-            let mut drives = Vec::new();
-            for kind in &self.factory().types {
+        if !self.listed {
+            for kind in types {
                 let filter = Filter {
                     document_type: Some(kind.clone()),
-                    branch: Some(branch.clone()),
-                    include_deleted: true,
                     ..Default::default()
                 };
-                drives.extend(self.host.find(&filter).await?);
-            }
-            found.extend(drives.iter().map(Document::without_links));
-            self.members.branches.insert(branch, Branch::new(drives));
-        }
-        let types = &self.host.factory().types;
-        let changed = rows
-            .iter()
-            .filter(|row| types.contains(&row.context.document_type));
-        let mut changes = BTreeMap::<DocumentKey, Change>::new();
-        for row in changed {
-            let context = &row.context;
-            let key = DocumentKey::new(&context.document_id, &context.branch);
-            changes.entry(key).or_default().add(row);
-        }
-        for (key, change) in changes {
-            found.extend(self.members.refresh(reactor, &key, change).await?);
-        }
-        for doc in found {
-            let key = doc.key();
-            let name = key.storage_key();
-            let kind = &doc.header.document_type;
-            if let Some(drive) = self.drives.get_mut(&name) {
-                drive.document_type.clone_from(kind);
-            } else if !doc.deleted() {
-                let cursor = Cursor {
-                    ordinal: self.cp.ordinal,
-                    ..Default::default()
-                };
-                self.dirty.insert(name.clone());
-                self.active.insert(name.clone());
-                self.drives.insert(name, Drive::new(&key, kind, cursor));
+                let add = |doc: ph_sdk::Document| found.push((doc.key(), kind.clone()));
+                view.each(&filter, add).await?;
             }
         }
+        for item in items {
+            let context = &item.row.context;
+            if item.row.operation.action.kind != "CREATE_DOCUMENT"
+                || !types.contains(&context.document_type)
+                || self.drives.contains_key(&context.document_id)
+            {
+                continue;
+            }
+            // A document that a paused projection does not have yet counts.
+            let doc = view.bare(&context.key(), true).await?;
+            if doc.is_none_or(|doc| !doc.deleted()) {
+                found.push((context.key(), context.document_type.clone()));
+            }
+        }
+        let mut markers = None;
+        for (key, kind) in found {
+            if self.drives.contains_key(&key.document_id) {
+                continue;
+            }
+            let store = self.runner.reactor.store();
+            let first = store.document(&key.document_id, &key.branch, 0, 1).await?;
+            let created = first.first().map_or(0, |event| event.ordinal);
+            let mut drive = Drive::new(&key, &kind, created);
+            if markers.is_none() {
+                markers = Some(self.runner.reactor.markers().await?);
+            }
+            for marker in markers.iter().flatten().filter(|m| m.ordinal <= through) {
+                drive.owe(marker);
+            }
+            self.touch(&key.document_id);
+            self.drives.insert(key.document_id, drive);
+        }
+        self.listed = true;
         Ok(())
     }
-
-    /// Purges that this version has not recorded for its records yet.
-    async fn unacknowledged(&self) -> Result<Vec<(PurgeRecord, String, u64)>> {
-        let mut result = Vec::new();
-        for id in self.runner.removed().await? {
-            // Its own key, because older versions acknowledged a purge
-            // without the operation that a TypeScript processor expects.
-            let key = self.runner.effect_key(&id, "purge-operation");
-            let prior = self.runner.reactor.store().get(ACKS, &key).await?;
-            if prior.value.is_none()
-                && let Some(marker) = self.runner.reactor.marker(&id).await?
-            {
-                result.push((marker, key, prior.revision));
-            }
-        }
-        result.sort_by_key(|(marker, ..)| marker.ordinal);
-        Ok(result)
+    /// Store this drive, and look at it again in the next pass.
+    fn touch(&mut self, key: &str) {
+        self.dirty.insert(key.to_owned());
+        self.active.insert(key.to_owned());
     }
+
     /// Record a purge for every record before the first delivery, so that no
     /// failure or restart can lose it.
-    fn owe(&mut self, markers: &[(PurgeRecord, String, u64)]) {
-        for (marker, key, revision) in markers {
+    fn owe(&mut self, markers: &[PurgeRecord]) {
+        for marker in markers {
             let id = marker.document_id();
             for (key, drive) in &mut self.drives {
-                drive.forget(id);
                 if drive.id == id {
                     drive.remove_at(marker.ordinal);
-                } else if drive.records.is_empty() {
-                    drive.owed.insert(marker.ordinal, id.to_owned());
-                } else {
-                    for record in drive.records.values_mut() {
-                        record.owed.insert(marker.ordinal, id.to_owned());
+                    let header = erased_header(drive);
+                    let mut sessions = lock(&self.runner.sessions);
+                    if let Some(Some(opened)) = sessions.drives.get_mut(key) {
+                        let records = opened.records.clone();
+                        *opened = Arc::new(Opened { records, header });
                     }
+                } else {
+                    drive.owe(marker);
                 }
                 self.dirty.insert(key.clone());
             }
-            self.acks.push((key.clone(), *revision));
+            self.erased.push(id.to_owned());
             self.cp.purged += 1;
         }
         if !markers.is_empty() {
@@ -440,7 +445,7 @@ impl<'a> Pass<'a> {
                 }
             }
             match open {
-                Some(Some(records)) => self.adopt(&key, &records),
+                Some(Some(opened)) => self.adopt(&key, &opened.records),
                 Some(None) => {}
                 None => self.open_drive(&key).await?,
             }
@@ -449,14 +454,17 @@ impl<'a> Pass<'a> {
     }
     async fn open_drive(&mut self, key: &str) -> Result<()> {
         let drive = &self.drives[key];
-        let doc = self.members.document(&drive.key());
-        let header = match doc {
+        let view = self.runner.reactor.local().unrestricted();
+        let header = match view.bare(&drive.key(), true).await? {
             Some(doc) => doc.as_ph_document()["header"].clone(),
             None if drive.removal.is_some() => erased_header(drive),
-            None => return Ok(()),
+            None => {
+                self.sessions().unread = true;
+                return Ok(());
+            }
         };
         let request = json!({"method":"openDrive","app":self.factory().app,
-            "host":self.host.describe()?,"drive":header});
+            "host":self.host.describe()?,"drive":&header});
         let (answer, error) = self.call(request, 1).await?;
         let made = match error {
             Some(message) => Err(message),
@@ -472,12 +480,12 @@ impl<'a> Pass<'a> {
                     message,
                     at_ms: now(),
                 });
-                self.dirty.insert(key.to_owned());
+                self.touch(key);
                 None
             }
             Ok(records) => {
                 self.adopt(key, &records);
-                Some(Arc::new(records))
+                Some(Arc::new(Opened { records, header }))
             }
         };
         self.sessions().drives.insert(key.to_owned(), records);
@@ -488,285 +496,315 @@ impl<'a> Pass<'a> {
         let installed = self.cp.state["installedAt"].as_u64().unwrap_or_default();
         let at = self.cp.ordinal;
         let drive = self.drives.get_mut(key).expect("opened drive");
-        if drive.failure.take().is_some() || drive.joined.is_some() {
-            self.dirty.insert(key.to_owned());
-        }
+        let mut changed = drive.failure.take().is_some() || drive.joined.is_some();
         if drive.removal.is_none() && !made.is_empty() {
-            let count = drive.records.len();
-            drive
-                .records
-                .retain(|slot, _| made.iter().any(|d| d.slot == *slot));
-            if drive.records.len() != count {
-                self.dirty.insert(key.to_owned());
+            let old = std::mem::take(&mut drive.records);
+            for (slot, record) in old {
+                if made.iter().any(|d| d.slot == slot) {
+                    drive.records.insert(slot, record);
+                } else {
+                    changed = true;
+                }
             }
         }
         // A drive that is going gets no new records, except when the version
         // that knew it stored none.
         let add = drive.removal.is_none() || drive.joined.is_some();
         let joined = drive.joined.take().unwrap_or_default();
+        let before = drive.before.take();
         let owed = std::mem::take(&mut drive.owed);
-        if !owed.is_empty() {
-            self.dirty.insert(key.to_owned());
-        }
+        changed |= !owed.is_empty();
         for record in made {
             if !drive.records.contains_key(&record.slot) {
                 if !add {
                     continue;
                 }
-                let floor = if record.current { installed } else { 0 };
-                let mut cursor = joined.clone();
-                cursor.ordinal = cursor.ordinal.max(floor.min(at));
+                // "current" begins with the creation of the drive, or with the
+                // installation if the drive is older.
+                let floor = if record.current {
+                    installed.max(drive.created.saturating_sub(1))
+                } else {
+                    0
+                };
+                let start = joined.max(floor.min(at));
                 drive.records.insert(
                     record.slot.clone(),
                     Record {
                         floor,
-                        run_from: cursor.ordinal,
-                        cursor: (cursor.ordinal != at).then_some(cursor),
+                        run_from: start,
+                        cursor: (start != at).then_some(start),
                         owed: owed.clone(),
+                        before,
                         ..Default::default()
                     },
                 );
-                self.dirty.insert(key.to_owned());
+                changed = true;
             }
             let stored = drive.records.get_mut(&record.slot).expect("adopted");
             if stored.index != record.index || stored.name != record.name {
                 stored.index = record.index;
                 stored.name.clone_from(&record.name);
-                self.dirty.insert(key.to_owned());
+                changed = true;
             }
+        }
+        if changed {
+            self.touch(key);
         }
     }
 
-    /// The rows of a page that belong to one drive. Stops at the deletion of
-    /// the drive itself, which is delivered last and to every record.
-    async fn collect(
-        &self,
-        key: &DocumentKey,
-        rows: &[Arc<Row>],
-        positions: &mut Positions,
-        replay: bool,
-    ) -> Result<(Vec<Item>, Option<u64>)> {
-        let mut items = Vec::new();
-        let Some(members) = self
-            .members
-            .branches
-            .get(&key.branch)
-            .and_then(|branch| branch.members.get(&key.document_id))
-        else {
-            return Ok((items, None));
-        };
-        for row in rows {
-            let context = &row.context;
-            let action = &row.operation.action;
-            let deletion = action.kind == "DELETE_DOCUMENT";
-            // A delete may have removed the link before its command reaches
-            // the feed. A document that was delivered still owes its end.
-            if context.branch != key.branch
-                || !(members.contains(&context.document_id)
-                    || deletion && positions.contains_key(&context.document_id))
-            {
-                continue;
-            }
-            let at = context.ordinal;
-            if deletion_of(key, row).is_some() {
-                return Ok((items, Some(at)));
-            }
-            if action.kind == "ADD_RELATIONSHIP"
-                && matches!(
-                    action.input["relationshipType"].as_str(),
-                    Some("child" | CHILD)
-                )
-                && applied(&row.operation)
-                && let Some(id) = action.input["targetId"].as_str()
-            {
-                let child = DocumentKey::new(id, &key.branch);
-                let after = positions.get(id).copied().unwrap_or_default();
-                if self.host.get(&child).await?.is_some() {
-                    let mut history = self
-                        .host
-                        .operations(&child, &OperationFilter::default())
-                        .await?;
-                    history.sort_by_key(|row| row.context.ordinal);
-                    for old in history
-                        .into_iter()
-                        .filter(|r| r.context.ordinal > after && r.context.ordinal < at)
-                    {
-                        advance(positions, &old);
-                        items.push(Item {
-                            feed: at,
-                            row: Arc::new(old),
-                            replay: true,
-                        });
-                    }
-                }
-            }
-            advance(positions, row);
-            items.push(Item {
-                feed: at,
-                row: row.clone(),
-                // Only what was already there when this process started is
-                // rebuilt with the replay mode of the record.
-                replay: replay || at <= self.factory().opened,
-            });
-        }
-        Ok((items, None))
-    }
-
-    /// The drives that contain a document of these rows, and the ones that can
-    /// need work without a new event.
-    fn receivers(&self, rows: &[Arc<Row>]) -> BTreeSet<String> {
-        let mut keys = self.active.clone();
-        for row in rows {
-            let context = &row.context;
-            let owners = self
-                .members
-                .branches
-                .get(&context.branch)
-                .and_then(|branch| branch.owners.get(&context.document_id));
-            for id in owners.into_iter().flatten() {
-                keys.insert(DocumentKey::new(id, &context.branch).storage_key());
-            }
-            if row.operation.action.kind == "DELETE_DOCUMENT" {
-                let had = self.drives.iter().filter(|(_, drive)| {
-                    drive.branch == context.branch
-                        && (drive.id == context.document_id
-                            || drive.positions.contains_key(&context.document_id))
-                });
-                keys.extend(had.map(|(key, _)| key.clone()));
-            }
-        }
-        keys.retain(|key| self.drives.contains_key(key));
-        keys
-    }
-
-    /// One page for every record that follows the checkpoint.
-    async fn deliver_page(&mut self, rows: &[Arc<Row>], end: u64) -> Result<()> {
+    /// One page for every record that follows the checkpoint. Each drive has its
+    /// own processors, and each of them gets all operations that its filter
+    /// selects, also of other drives and of documents in no drive.
+    async fn deliver_page(&mut self, items: &[Item], end: u64) -> Result<()> {
         let start = self.cp.ordinal;
-        let mut finished = Vec::new();
-        for key in self.receivers(rows) {
-            self.active.insert(key.clone());
+        let mut removals = Vec::new();
+        let all: Vec<_> = if items.is_empty() {
+            Vec::new()
+        } else {
+            self.drives.keys().cloned().collect()
+        };
+        for key in all {
             let drive = &self.drives[&key];
             if drive.removal.is_some() {
                 continue;
             }
-            if drive.records.is_empty() {
+            // The deletion of the drive itself is delivered last.
+            let deletion = items.iter().position(|item| deletes(drive, &item.row));
+            if let Some(n) = deletion {
                 // Its factory can still fail, but the deletion is owed.
-                if let Some(at) = rows.iter().find_map(|row| deletion_of(&drive.key(), row)) {
-                    finished.push((key.clone(), drive.positions.clone(), Some(at)));
-                }
-                continue;
+                removals.push((key.clone(), items[n].feed));
             }
-            let base = drive.positions.clone();
-            let mut positions = base.clone();
-            let (items, removal) = self
-                .collect(&drive.key(), rows, &mut positions, false)
-                .await?;
+            let items = &items[..deletion.unwrap_or(items.len())];
+            let opened = self.sessions().opened(&key);
             for slot in self.slots(&key) {
-                let bound = self.sessions().descriptor(&key, &slot);
-                let record = self.record(&key, &slot);
-                let from = record.cursor.as_ref().map(|c| c.ordinal);
+                let record = &self.drives[&key].records[&slot];
+                let from = record.cursor;
                 if record.error.is_some() || from.is_some_and(|n| n < start) {
                     continue;
                 }
-                let Some(bound) = bound else {
+                let Some(bound) = opened.as_ref().and_then(|opened| opened.find(&slot)) else {
                     // Nobody can receive this page. Keep the place.
                     if from.is_none() {
-                        record.cursor = Some(Cursor {
-                            ordinal: start,
-                            positions: base.clone(),
-                        });
-                        self.dirty.insert(key.clone());
+                        self.record(&key, &slot).cursor = Some(start);
+                        self.touch(&key);
                     }
                     continue;
                 };
-                let ahead = from.is_some();
-                let from = from.unwrap_or(start);
-                if self
-                    .deliver(&key, &bound, &items, from, &base)
-                    .await?
-                    .is_some_and(|sent| sent > 0 || ahead)
-                {
+                let first = from.unwrap_or(start);
+                let sent = self.deliver(&key, bound, items, first).await?;
+                if sent.is_some_and(|sent| sent > 0 || from.is_some()) {
                     // Ahead of the checkpoint until the whole page is done.
-                    self.record(&key, &slot).cursor = Some(Cursor {
-                        ordinal: end.max(from),
-                        positions: positions.clone(),
-                    });
-                    self.dirty.insert(key.clone());
+                    self.record(&key, &slot).cursor = Some(end.max(first));
+                    self.ahead.insert(key.clone());
+                    if from.is_some() {
+                        self.touch(&key);
+                    }
                     self.save_if_due().await?;
                 }
             }
-            if positions != base || removal.is_some() {
-                finished.push((key, positions, removal));
-            }
         }
         self.cp.ordinal = end;
-        for (key, positions, removal) in finished {
+        for (key, ordinal) in removals {
             let drive = self.drives.get_mut(&key).expect("delivered drive");
-            drive.positions = positions;
-            if let Some(ordinal) = removal {
-                drive.remove_at(ordinal);
-            }
-            self.dirty.insert(key);
+            drive.remove_at(ordinal);
+            self.touch(&key);
         }
-        for key in &self.active {
+        for key in self.active.union(&self.ahead) {
             let records = self.drives.get_mut(key).map(|drive| &mut drive.records);
             for record in records.into_iter().flat_map(BTreeMap::values_mut) {
-                if record.error.is_none()
-                    && record.cursor.as_ref().is_some_and(|c| c.ordinal == end)
-                {
+                if record.error.is_none() && record.cursor.is_some_and(|at| at == end) {
                     record.cursor = None;
+                    // A stored place would be behind after the next page.
+                    if self.early.contains(key) || !self.ahead.contains(key) {
+                        self.dirty.insert(key.clone());
+                    }
                 }
             }
         }
+        self.ahead.clear();
+        self.early.clear();
         Ok(())
     }
 
     /// One page for each record that is behind the checkpoint.
     async fn catch_up(&mut self) -> Result<()> {
         let end = self.cp.ordinal;
+        // The records of new drives begin together, so they can share a page.
+        let mut last: Option<(u64, u64, Vec<Item>)> = None;
         for key in self.active.clone() {
             if self.drives[&key].removal.is_some() {
                 continue;
             }
+            let Some(opened) = self.sessions().opened(&key) else {
+                continue;
+            };
             for slot in self.slots(&key) {
-                let Some(bound) = self.sessions().descriptor(&key, &slot) else {
+                let Some(bound) = opened.find(&slot) else {
                     continue;
                 };
-                let record = self.record(&key, &slot);
-                let Some(cursor) = record.cursor.clone().filter(|c| c.ordinal < end) else {
+                let record = &self.drives[&key].records[&slot];
+                let Some(from) = record.cursor.filter(|at| *at < end) else {
                     continue;
                 };
                 if record.error.is_some() {
                     continue;
                 }
-                let size = self.runner.page_size;
-                let store = self.runner.reactor.store();
-                let mut page = store.feed(cursor.ordinal, size).await?;
-                let full = page.len() == size as usize;
-                page.retain(|event| event.ordinal <= end);
-                let to = match page.last() {
-                    Some(last) if full => last.ordinal,
-                    _ => end,
-                };
-                let rows = self.rows(page).await?;
-                let mut positions = cursor.positions.clone();
-                let drive = self.drives[&key].key();
-                let (items, _) = self.collect(&drive, &rows, &mut positions, true).await?;
-                if self
-                    .deliver(&key, &bound, &items, cursor.ordinal, &cursor.positions)
-                    .await?
-                    .is_some()
-                {
-                    self.record(&key, &slot).cursor = (to < end).then_some(Cursor {
-                        ordinal: to,
-                        positions,
-                    });
+                if last.as_ref().is_none_or(|(at, ..)| *at != from) {
+                    let size = self.runner.page_size;
+                    let store = self.runner.reactor.store();
+                    let mut page = store.feed(from, size).await?;
+                    let full = page.len() == size as usize;
+                    page.retain(|event| event.ordinal <= end);
+                    let to = match page.last() {
+                        Some(last) if full => last.ordinal,
+                        _ => end,
+                    };
+                    last = Some((from, to, self.items(page, true).await?));
                 }
-                self.dirty.insert(key.clone());
+                let (_, to, items) = last.as_ref().expect("this page");
+                let to = *to;
+                if self.deliver(&key, bound, items, from).await?.is_some() {
+                    self.record(&key, &slot).cursor = (to < end).then_some(to);
+                }
+                self.touch(&key);
                 self.save_if_due().await?;
             }
         }
         Ok(())
+    }
+
+    /// A record of an earlier version got only the documents of its drive.
+    /// Before the first new operation or link of another document it gets what
+    /// that version left out, so that no document begins in the middle. Returns
+    /// the number of operations, or None if a handler threw.
+    async fn complete(
+        &mut self,
+        key: &str,
+        bound: &Descriptor,
+        items: &[Item],
+        from: u64,
+    ) -> Result<Option<usize>> {
+        let Some(before) = self.drives[key].records[&bound.slot].before else {
+            return Ok(Some(0));
+        };
+        let mut seen = BTreeSet::new();
+        let mut sent = 0;
+        for item in items {
+            let context = &item.row.context;
+            let own = bound.filter.matches(context).then(|| context.key());
+            let linked = is_link(&item.row).map(|id| DocumentKey::new(id, &context.branch));
+            for doc in own.into_iter().chain(linked) {
+                if !seen.insert(doc.storage_key()) {
+                    continue;
+                }
+                match self.complete_document(key, bound, &doc, before).await? {
+                    Ok(count) => sent += count,
+                    Err(message) => {
+                        self.park(key, &bound.slot, message, from);
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(sent))
+    }
+    /// The history can be long, so it goes page by page, and each page that was
+    /// delivered counts.
+    async fn complete_document(
+        &mut self,
+        key: &str,
+        bound: &Descriptor,
+        doc: &DocumentKey,
+        before: u64,
+    ) -> Result<std::result::Result<usize, String>> {
+        let store = self.runner.reactor.store().clone();
+        let (id, branch, name) = (&doc.document_id, &doc.branch, earlier::progress_key(doc));
+        if !self.old.contains_key(&name) {
+            if self.old.len() >= OLD {
+                self.save().await?;
+                self.old.clear();
+            }
+            let first = store.document(id, branch, 0, 1).await?;
+            let old = Old {
+                first: first.first().map_or(u64::MAX, |event| event.ordinal),
+                done: None,
+                changed: false,
+                deleted: None,
+            };
+            self.old.insert(name.clone(), old);
+        }
+        let old = self.old.get_mut(&name).expect("known document");
+        // Most documents are newer than the upgrade.
+        if old.first > before {
+            return Ok(Ok(0));
+        }
+        if old.done.is_none() {
+            let place = format!("{}{name}", prefix(self.runner.name()));
+            let saved = store.get(earlier::PROGRESS, &place).await?.value;
+            old.done = Some(saved.map_or_else(|| Ok(BTreeMap::new()), serde_json::from_value)?);
+        }
+        let place = earlier::processor_key(key, &bound.slot);
+        let mut after = match old.done.as_ref().and_then(|done| done.get(&place)) {
+            Some(at) => *at,
+            None => {
+                let row = self.earlier_row(key).await?;
+                row.map_or(0, |row| row.delivered(&bound.slot, doc))
+            }
+        };
+        let mut sent = 0;
+        while after < before {
+            let deleted = self.old[&name].deleted;
+            let deleted = match deleted {
+                Some(known) => known,
+                None => self.runner.deleted_at(doc).await?,
+            };
+            let events = store.document(id, branch, after, BATCH_ROWS as u32).await?;
+            let next = match events.last() {
+                Some(last) if events.len() == BATCH_ROWS => last.ordinal.min(before),
+                _ => before,
+            };
+            let mut items = Vec::new();
+            // The earlier version forgot a document with its deletion.
+            let gone = deleted.is_some_and(|at| at <= before);
+            for event in events.iter().filter(|e| !gone && e.ordinal <= before) {
+                items.push(Item {
+                    feed: event.ordinal,
+                    row: Arc::new(event_row(event)?),
+                    replay: true,
+                });
+            }
+            let (count, failed) = self.send(key, bound, &items).await?;
+            sent += count;
+            after = match &failed {
+                Some((0, _)) => after,
+                Some((n, _)) => items[n - 1].feed,
+                None if gone => before,
+                None => next,
+            };
+            let old = self.old.get_mut(&name).expect("known document");
+            old.deleted = Some(deleted);
+            old.changed = true;
+            old.done
+                .get_or_insert_default()
+                .insert(place.clone(), after);
+            if let Some((_, message)) = failed {
+                return Ok(Err(message));
+            }
+            self.save_if_due().await?;
+        }
+        Ok(Ok(sent))
+    }
+    async fn earlier_row(&mut self, key: &str) -> Result<Option<&mut earlier::Drive>> {
+        if !self.earlier.contains_key(key) {
+            let name = self.drives[key].earlier_key();
+            let name = format!("{}{name}", prefix(self.runner.name()));
+            let store = self.runner.reactor.store();
+            if let Some(value) = store.get(earlier::DRIVES, &name).await?.value {
+                self.earlier
+                    .insert(key.to_owned(), serde_json::from_value(value)?);
+            }
+        }
+        Ok(self.earlier.get_mut(key))
     }
 
     /// Deliver the items after `from` that the record selects. Returns their
@@ -778,16 +816,33 @@ impl<'a> Pass<'a> {
         bound: &Descriptor,
         items: &[Item],
         from: u64,
-        base: &Positions,
     ) -> Result<Option<usize>> {
+        let items = &items[items.partition_point(|item| item.feed <= from)..];
+        let Some(late) = Box::pin(self.complete(key, bound, items, from)).await? else {
+            return Ok(None);
+        };
+        let (sent, failed) = self.send(key, bound, items).await?;
+        if let Some((first, message)) = failed {
+            self.park(key, &bound.slot, message, items[first].feed - 1);
+            return Ok(None);
+        }
+        Ok(Some(late + sent))
+    }
+    /// Hand over the items that the record selects, in batches. Returns their
+    /// number. If the handler threw, also the first item of that batch and why.
+    async fn send(
+        &mut self,
+        key: &str,
+        bound: &Descriptor,
+        items: &[Item],
+    ) -> Result<(usize, Option<(usize, String)>)> {
         let floor = self.record(key, &bound.slot).floor;
         let mut wanted = items
             .iter()
             .enumerate()
             .filter(|(_, item)| {
                 let context = &item.row.context;
-                item.feed > from
-                    && context.ordinal > floor
+                context.ordinal > floor
                     && bound.filter.matches(context)
                     && self
                         .runner
@@ -816,20 +871,11 @@ impl<'a> Pass<'a> {
             let count = rows.len();
             let request = self.delivery(key, &bound.slot, rows)?;
             if let Some(message) = self.hand_over(key, &bound.slot, request, count).await? {
-                let mut positions = base.clone();
-                for item in &items[..first] {
-                    advance(&mut positions, &item.row);
-                }
-                let cursor = Cursor {
-                    ordinal: items[first].feed - 1,
-                    positions,
-                };
-                self.park(key, &bound.slot, message, cursor);
-                return Ok(None);
+                return Ok((sent, Some((first, message))));
             }
             sent += count;
         }
-        Ok(Some(sent))
+        Ok((sent, None))
     }
 
     /// Deliver the purges that records owe.
@@ -867,11 +913,7 @@ impl<'a> Pass<'a> {
                     let mut request = self.delivery(key, slot, rows)?;
                     request["purged"] = json!(id);
                     if let Some(message) = self.hand_over(key, slot, request, 1).await? {
-                        let drive = &self.drives[key];
-                        let cursor = drive.records[slot].cursor.clone().unwrap_or(Cursor {
-                            ordinal: self.cp.ordinal,
-                            positions: drive.positions.clone(),
-                        });
+                        let cursor = self.drives[key].records[slot].ordinal(self.cp.ordinal);
                         self.park(key, slot, message, cursor);
                         return Ok(false);
                     }
@@ -891,14 +933,15 @@ impl<'a> Pass<'a> {
             let Some(ordinal) = drive.removal else {
                 continue;
             };
-            let bound = self.sessions().drives.get(&key).cloned().flatten();
-            let Some(bound) = bound else { continue };
+            let Some(opened) = self.sessions().opened(&key) else {
+                continue;
+            };
             let row = self.removal_row(drive, ordinal).await?;
             for slot in self.slots(&key) {
                 if self.record(&key, &slot).error.is_some() {
                     continue;
                 }
-                if !bound.iter().any(|d| d.slot == slot) {
+                if opened.find(&slot).is_none() {
                     tracing::warn!(
                         factory = self.runner.name(),
                         drive = self.drives[&key].id,
@@ -913,11 +956,7 @@ impl<'a> Pass<'a> {
                 let request = self.delivery(&key, &slot, vec![payload(&row, false)?])?;
                 match self.hand_over(&key, &slot, request, 1).await? {
                     Some(message) => {
-                        let cursor = Cursor {
-                            ordinal: ordinal - 1,
-                            ..Default::default()
-                        };
-                        self.park(&key, &slot, message, cursor);
+                        self.park(&key, &slot, message, ordinal - 1);
                     }
                     None => {
                         let drive = self.drives.get_mut(&key).expect("deleted drive");
@@ -932,7 +971,10 @@ impl<'a> Pass<'a> {
             }
             // A row without records is kept in case the factory failed.
             if self.drives[&key].records.is_empty() {
-                self.drives.remove(&key);
+                let drive = self.drives.remove(&key).expect("deleted drive");
+                if drive.earlier {
+                    self.ended.insert(drive.earlier_key());
+                }
                 self.active.remove(&key);
                 self.dirty.insert(key.clone());
                 self.sessions().drives.remove(&key);
@@ -960,20 +1002,19 @@ impl<'a> Pass<'a> {
         let drive = self.drives.get_mut(key).expect("loaded drive");
         drive.records.get_mut(slot).expect("listed record")
     }
-    fn park(&mut self, key: &str, slot: &str, message: String, cursor: Cursor) {
+    fn park(&mut self, key: &str, slot: &str, message: String, cursor: u64) {
         tracing::error!(
             processor = self.drives[key].processor_id(self.runner.name(), slot),
             error = %message,
             "a processor failed and is parked until it is retried"
         );
         self.record(key, slot).park(message, now(), cursor);
-        self.dirty.insert(key.to_owned());
+        self.touch(key);
     }
     fn header(&self, key: &str) -> Value {
-        let drive = &self.drives[key];
-        self.members.document(&drive.key()).map_or_else(
-            || erased_header(drive),
-            |doc| doc.as_ph_document()["header"].clone(),
+        self.sessions().opened(key).map_or_else(
+            || erased_header(&self.drives[key]),
+            |opened| opened.header.clone(),
         )
     }
     fn delivery(&self, key: &str, slot: &str, rows: Vec<Value>) -> Result<Value> {
@@ -1026,6 +1067,12 @@ impl<'a> Pass<'a> {
             .min(self.host.timeout())
             .saturating_mul(count.max(1) as u32)
             .min(MAX_BATCH_TIME.max(self.runner.timeout));
+        // Many short calls can also take longer than the lease.
+        let store = self.runner.reactor.store();
+        if self.renewed.elapsed() >= Duration::from_millis(self.runner.ttl() / 3) {
+            *self.lease = store.renew_lease(self.lease, self.runner.ttl()).await?;
+            self.renewed = Instant::now();
+        }
         let host = self.host;
         host.ready().await?;
         let answer = crate::deadline(limit, host.request(request, limit));
@@ -1035,8 +1082,8 @@ impl<'a> Pass<'a> {
                 biased;
                 answer=&mut answer=>break answer,
                 _=crate::pause(Duration::from_millis(self.runner.ttl() / 3))=>{
-                    let store = self.runner.reactor.store();
                     *self.lease = store.renew_lease(self.lease, self.runner.ttl()).await?;
+                    self.renewed = Instant::now();
                 }
             }
         };
@@ -1063,7 +1110,12 @@ impl<'a> Pass<'a> {
         Ok(())
     }
     async fn save(&mut self) -> Result<()> {
-        if self.dirty.is_empty() && self.acks.is_empty() && self.cp.ordinal == self.saved {
+        if self.dirty.is_empty()
+            && self.ahead.is_empty()
+            && self.erased.is_empty()
+            && !self.old.values().any(|old| old.changed)
+            && self.saved == (self.cp.ordinal, self.cp.purges_through)
+        {
             return Ok(());
         }
         self.write().await
@@ -1071,37 +1123,64 @@ impl<'a> Pass<'a> {
     async fn write(&mut self) -> Result<()> {
         let mut batch = Commit::default();
         let prefix = prefix(self.runner.name());
-        for key in &self.dirty {
-            let stored = format!("{prefix}{key}");
-            match self.drives.get(key) {
-                Some(drive) => batch.put(DRIVES, stored, json!(drive)),
-                None => batch.delete(DRIVES, stored),
-            };
+        for id in std::mem::take(&mut self.erased) {
+            let old = self.drives.iter().filter(|(_, drive)| drive.earlier);
+            let old: Vec<_> = old.map(|(key, _)| key.clone()).collect();
+            if !old.is_empty() {
+                // On every branch of the document.
+                let name = earlier::progress_prefix(&id);
+                self.old.retain(|key, _| !key.starts_with(&name));
+                for key in self.runner.progress(&name).await? {
+                    batch.delete(earlier::PROGRESS, key);
+                }
+            }
+            for key in old {
+                let name = self.drives[&key].earlier_key();
+                if let Some(row) = self.earlier_row(&key).await?
+                    && row.forget(&id)
+                {
+                    batch.put(earlier::DRIVES, format!("{prefix}{name}"), json!(row));
+                }
+            }
         }
-        for (key, revision) in &self.acks {
-            batch
-                .guard(ACKS, key, *revision)
-                .put(ACKS, key, json!(true));
+        for (name, old) in self.old.iter_mut().filter(|(_, old)| old.changed) {
+            batch.put(
+                earlier::PROGRESS,
+                format!("{prefix}{name}"),
+                json!(old.done),
+            );
+            old.changed = false;
+        }
+        // From now on a stored place is ahead, so its end has to be stored too.
+        self.dirty.append(&mut self.ahead);
+        for key in &self.dirty {
+            match self.drives.get_mut(key) {
+                Some(drive) => put_drive(&mut batch, &prefix, key, drive),
+                None => {
+                    batch.delete(crate::records::DRIVES, format!("{prefix}{key}"));
+                }
+            }
+        }
+        for name in std::mem::take(&mut self.ended) {
+            batch.delete(earlier::DRIVES, format!("{prefix}{name}"));
         }
         self.runner
             .persist(self.lease, &mut self.revision, &self.cp, batch)
             .await?;
-        self.dirty.clear();
-        self.acks.clear();
-        self.saved = self.cp.ordinal;
+        self.early.append(&mut self.dirty);
+        self.saved = (self.cp.ordinal, self.cp.purges_through);
         self.saved_at = Instant::now();
         Ok(())
     }
 }
 
-/// The position of the operation that deletes this drive.
-fn deletion_of(drive: &DocumentKey, row: &Row) -> Option<u64> {
+/// Whether this operation deletes the drive.
+fn deletes(drive: &Drive, row: &Row) -> bool {
     let context = &row.context;
-    (row.operation.action.kind == "DELETE_DOCUMENT"
-        && context.document_id == drive.document_id
+    row.operation.action.kind == "DELETE_DOCUMENT"
+        && context.document_id == drive.id
         && context.branch == drive.branch
-        && applied(&row.operation))
-    .then_some(context.ordinal)
+        && applied(&row.operation)
 }
 fn payload(row: &Row, replay: bool) -> Result<Value> {
     let mut value = json!(row);
@@ -1147,7 +1226,7 @@ impl Runner {
     /// processor that is not a factory, has one entry under its own name.
     pub async fn records(&self) -> Result<Vec<RecordStatus>> {
         let checkpoint = self.checkpoint().await?;
-        let drives = load(self.reactor.store().as_ref(), self.name()).await?;
+        let drives = self.drives(&checkpoint).await?.drives;
         let sessions = lock(&self.sessions);
         let mut result = Vec::new();
         for (key, drive) in &drives {
@@ -1173,10 +1252,7 @@ impl Runner {
                     name: self.name().to_owned(),
                     drive_id: drive.id.clone(),
                     index: 0,
-                    ordinal: drive
-                        .joined
-                        .as_ref()
-                        .map_or(checkpoint.ordinal, |c| c.ordinal),
+                    ordinal: drive.joined.unwrap_or(checkpoint.ordinal),
                     error: Some(failure.message.clone()),
                     error_at_ms: Some(failure.at_ms),
                     floor: 0,
@@ -1248,13 +1324,13 @@ impl Runner {
     /// A clear of the whole factory must reach everything it derived.
     pub(crate) fn ensure_clearable(&self) -> Result<()> {
         for (key, records) in &lock(&self.sessions).drives {
-            let all = records.iter().flat_map(|r| r.iter()).all(|r| r.clearable);
+            let mut all = records.iter().flat_map(|opened| &opened.records);
             anyhow::ensure!(
-                records.is_some() && all,
+                records.is_some() && all.all(|record| record.clearable),
                 Fault::BAD_USER_INPUT.because(format!(
                     "cannot clear {}: a processor of drive {} has no clear() or is not running",
                     self.name(),
-                    DocumentKey::from_storage_key(key)?.document_id
+                    key
                 ))
             );
         }
@@ -1266,12 +1342,15 @@ impl Runner {
     ) -> Result<()> {
         let mut lease = self.acquire().await?;
         let result = async {
-            let (mut revision, cp, _) = self.load().await?;
-            let mut drives = load(self.reactor.store().as_ref(), self.name()).await?;
+            let (mut revision, mut cp, _) = self.load().await?;
+            let mut drives = self
+                .converted_drives(&mut lease, &mut revision, &mut cp)
+                .await?;
             let mut batch = Commit::default();
             let prefix = prefix(self.name());
             for key in change(&mut drives, &cp)? {
-                batch.put(DRIVES, format!("{prefix}{key}"), json!(drives[&key]));
+                let drive = drives.get_mut(&key).context("unknown drive")?;
+                put_drive(&mut batch, &prefix, &key, drive);
             }
             self.persist(&mut lease, &mut revision, &cp, batch).await
         }
@@ -1310,7 +1389,7 @@ impl Runner {
                 let failed = drive.failure.is_some();
                 for (slot, record) in &mut drive.records {
                     if names.contains(slot) && record.error.take().is_some() {
-                        record.run_from = record.cursor.as_ref().map_or(cp.ordinal, |c| c.ordinal);
+                        record.run_from = record.ordinal(cp.ordinal);
                         changed.insert(key.clone());
                     }
                 }
@@ -1332,7 +1411,6 @@ impl Runner {
         self.edit(|drives, cp| {
             let (key, slot) = find(drives, self.name(), processor_id)?;
             let drive = drives.get_mut(&key).context("ProcessorNotFoundError")?;
-            let base = drive.positions.clone();
             let owing = drive.removal.is_some() || drive.failure.is_some();
             let record = drive
                 .records
@@ -1346,7 +1424,7 @@ impl Runner {
                     record.floor
                 ))
             );
-            record.rewind(from, base, &markers);
+            record.rewind(from, &known(&markers, cp));
             if owing {
                 self.reopen(&key);
             }
@@ -1363,7 +1441,7 @@ impl Runner {
             .processor
             .factory()?
             .context("ProcessorNotFoundError")?;
-        let drives = load(self.reactor.store().as_ref(), self.name()).await?;
+        let drives = self.drives(&self.checkpoint().await?).await?.drives;
         let (key, slot) = find(&drives, self.name(), processor_id)?;
         let bound = lock(&self.sessions)
             .descriptor(&key, &slot)
@@ -1386,10 +1464,9 @@ impl Runner {
         }
         self.edit(|drives, _| {
             let drive = drives.get_mut(&key).context("ProcessorNotFoundError")?;
-            let base = drive.positions.clone();
             for slot in &bound.shares {
                 if let Some(record) = drive.records.get_mut(slot) {
-                    record.rewind(record.floor, base.clone(), &[]);
+                    record.rewind(record.floor, &[]);
                 }
             }
             Ok(BTreeSet::from([key]))
@@ -1431,10 +1508,17 @@ impl Runner {
     ) -> Result<()> {
         let mut measurement = Measurement::new(true, 0.);
         let mut pass = Pass::open(self, host, lease, &mut measurement).await?;
-        pass.read_drives(&[], false).await?;
+        let through = pass.cp.purges_through.unwrap_or_default();
+        pass.find_drives(&[], through).await?;
         pass.bind().await?;
         pass.save().await
     }
+}
+/// The purges that the processors already know. A later one comes with the feed.
+pub(crate) fn known(markers: &[PurgeRecord], cp: &Checkpoint) -> Vec<PurgeRecord> {
+    let through = cp.purges_through.unwrap_or(u64::MAX);
+    let markers = markers.iter().filter(|m| m.ordinal <= through);
+    markers.cloned().collect()
 }
 fn find(drives: &Drives, factory: &str, processor_id: &str) -> Result<(String, String)> {
     drives

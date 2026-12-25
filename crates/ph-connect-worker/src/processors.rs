@@ -86,8 +86,7 @@ impl Processors {
 mod guest {
     use super::*;
     use ph_processors::{Commit, Delivery, DriveFactory, FactoryHost, Processor, async_trait};
-    use ph_reactor::Row;
-    use ph_sdk::{Document, OperationFilter, Reactor};
+    use ph_sdk::Reactor;
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]
@@ -103,12 +102,6 @@ mod guest {
         reactor: Reactor,
         factory: DriveFactory,
     }
-    impl Package {
-        /// The project installed this code, so it sees the whole store.
-        fn view(&self) -> ph_reactor::View {
-            self.reactor.local().unrestricted()
-        }
-    }
     #[async_trait(?Send)]
     impl FactoryHost for &Package {
         fn factory(&self) -> &DriveFactory {
@@ -117,19 +110,6 @@ mod guest {
         fn describe(&self) -> Result<Value> {
             // The owner built the module, and it has no server policy.
             Ok(Value::Null)
-        }
-        async fn find(&self, filter: &Filter) -> Result<Vec<Document>> {
-            self.view().find(filter).await
-        }
-        async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
-            self.view().get(key).await
-        }
-        async fn operations(
-            &self,
-            key: &DocumentKey,
-            filter: &OperationFilter,
-        ) -> Result<Vec<Row>> {
-            self.view().operations(key, filter).await
         }
         async fn request(&self, payload: Value, _: Duration) -> Result<Value> {
             self.reactor.check_author()?;

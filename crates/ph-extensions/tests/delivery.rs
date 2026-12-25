@@ -8,7 +8,10 @@ use ph_extensions::{
 use ph_identity::{Authorization, AuthorizationPolicy, Credentials};
 use ph_processors::{CancellationToken, Priority, stored_processors};
 use ph_sdk::{Action, Client, Document, Propagation, Reactor, system_models};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 struct Bench {
     tmp: tempfile::TempDir,
@@ -19,6 +22,7 @@ impl Bench {
     fn new() -> Result<Self> {
         let mut registry = ph_examples::registry()?;
         system_models::register(&mut registry)?;
+        registry.register(system_models::document_drive::model()?)?;
         let reactor = Reactor::memory(registry)?;
         Ok(Self {
             tmp: tempfile::tempdir()?,
@@ -31,7 +35,12 @@ impl Bench {
     }
     /// Make the processor throw, until `heal`.
     fn fail(&self, switch: &str) {
-        std::fs::write(self.output().with_extension(format!("jsonl.{switch}")), "").unwrap();
+        self.fail_in(switch, "");
+    }
+    /// The same for the processors of one drive.
+    fn fail_in(&self, switch: &str, drive: &str) {
+        let file = self.output().with_extension(format!("jsonl.{switch}"));
+        std::fs::write(file, drive).unwrap();
     }
     fn heal(&self, switch: &str) {
         std::fs::remove_file(self.output().with_extension(format!("jsonl.{switch}"))).unwrap();
@@ -55,13 +64,18 @@ impl Bench {
             ..Default::default()
         };
         let mut settings = json!({"name":"delivery","allowDispatch":extra["allowDispatch"],
-            "config":{"output":self.output(),"single":extra["single"]}});
+            "config":{"output":(extra["empty"] != true).then(|| self.output()),"single":extra["single"]}});
         settings["config"]
             .as_object_mut()
             .unwrap()
             .retain(|_, v| !v.is_null());
+        let empty = extra["empty"] == true;
         let entry = PackageEntry::trusted(
-            "./interop/delivery.ts",
+            if empty {
+                "./interop/everything.ts"
+            } else {
+                "./interop/delivery.ts"
+            },
             "processorFactory",
             "processor",
             settings,
@@ -139,12 +153,14 @@ async fn downgrade(b: &Bench, members: &[&Document]) -> Result<()> {
         .collect();
     checkpoint["state"] = json!({"installedAt":0,"last":at,"deliveries":9,
         "positions":{members[0].key().storage_key():positions}});
+    let fields = checkpoint.as_object_mut().unwrap();
+    fields.retain(|name, _| !matches!(name.as_str(), "layout" | "purgesThrough"));
     let mut batch = Commit::default();
     batch
         .guard("processor.checkpoint", "delivery", saved.revision)
         .put("processor.checkpoint", "delivery", checkpoint);
-    for row in store.scan("processor.drive", "", None, 100).await? {
-        batch.delete("processor.drive", row.key);
+    for row in store.scan("processor.drives", "", None, 100).await? {
+        batch.delete("processor.drives", row.key);
     }
     store.commit(batch).await?;
     Ok(())
@@ -157,13 +173,13 @@ async fn a_failing_record_does_not_stop_another_drive() -> Result<()> {
     let (two, good) = b.drive("Two").await?;
     let (runner, node) = b.open().await?;
     runner.catch_up().await?;
-    b.fail("poison");
+    b.fail_in("poison", "One");
     b.goal(&bad, "poison").await?;
     let _ = runner.step().await;
     b.goal(&bad, "after").await?;
     b.goal(&good, "steady").await?;
     let _ = runner.step().await;
-    assert_eq!(b.goals(&two, "all"), ["steady"]);
+    assert_eq!(b.goals(&two, "all"), ["poison", "after", "steady"]);
     assert!(b.goals(&one, "all").is_empty());
     node.close().await
 }
@@ -252,8 +268,8 @@ async fn a_document_without_its_model_does_not_hold_back_the_others() -> Result<
     reactor.recover().await?;
     let (runner, node) = b.open_on(&reactor).await?;
     tokio::time::timeout(std::time::Duration::from_secs(20), runner.catch_up()).await??;
-    assert_eq!(b.goals(&one, "all"), ["first"]);
-    assert_eq!(b.goals(&two, "all"), ["second"]);
+    assert_eq!(b.goals(&one, "all"), ["first", "second"]);
+    assert_eq!(b.goals(&two, "all"), ["first", "second"]);
     let events = b.events();
     let row = events
         .iter()
@@ -320,7 +336,7 @@ async fn a_factory_that_throws_stops_only_its_own_drive() -> Result<()> {
     b.goal(&first, "missed").await?;
     b.goal(&second, "steady").await?;
     runner.catch_up().await?;
-    assert_eq!(b.goals(&two, "all"), ["steady"]);
+    assert_eq!(b.goals(&two, "all"), ["missed", "steady"]);
     let status = b
         .status(&runner, &format!("delivery:{}:0", one.header.id))
         .await?;
@@ -328,8 +344,8 @@ async fn a_factory_that_throws_stops_only_its_own_drive() -> Result<()> {
     b.heal("refuse");
     runner.retry("delivery").await?;
     runner.catch_up().await?;
-    assert_eq!(b.goals(&one, "all"), ["missed"]);
-    assert_eq!(b.goals(&two, "all"), ["steady"]);
+    assert_eq!(b.goals(&one, "all"), ["missed", "steady"]);
+    assert_eq!(b.goals(&two, "all"), ["missed", "steady"]);
     node.close().await
 }
 
@@ -628,8 +644,8 @@ async fn a_misused_service_call_does_not_stop_another_drive() -> Result<()> {
     b.goal(&bad, "unawaited").await?;
     b.goal(&good, "first").await?;
     runner.catch_up().await?;
-    assert_eq!(b.goals(&one, "all"), ["unawaited"]);
-    assert_eq!(b.goals(&two, "all"), ["first"]);
+    assert_eq!(b.goals(&one, "all"), ["unawaited", "first"]);
+    assert_eq!(b.goals(&two, "all"), ["unawaited", "first"]);
 
     // Two operations that do not fit in one answer of the host.
     for part in ["a", "b"] {
@@ -638,7 +654,8 @@ async fn a_misused_service_call_does_not_stop_another_drive() -> Result<()> {
     }
     b.goal(&good, "second").await?;
     runner.catch_up().await?;
-    assert_eq!(b.goals(&two, "all"), ["first", "second"]);
+    assert_eq!(b.goals(&two, "all").len(), 5);
+    assert_eq!(b.goals(&two, "all").last().unwrap(), "second");
     let id = format!("delivery:{}:1", one.header.id);
     let status = b.status(&runner, &id).await?;
     let error = status["lastError"].as_str().unwrap_or_default();
@@ -770,4 +787,62 @@ async fn new_edits_do_not_wait_for_a_paused_replay() -> Result<()> {
     waited??;
     assert!(!b.goals(&one, "all").contains(&"live".into()));
     node.close().await
+}
+
+/// Each new document changes the drive, and the processor gets the whole drive
+/// with that operation. So the work must not grow with the drive's history.
+/// The first `before` of the 1,000 documents are there when the package starts.
+async fn stay_close_while_a_drive_grows(kind: &str, before: usize) -> Result<()> {
+    let b = Bench::new()?;
+    let drive = b.client.create_named(kind, "Growing").await?;
+    let layout = ph_sdk::DriveLayout::read(&drive)?;
+    let mut links = vec![];
+    for n in 0..before {
+        let name = format!("File {n}");
+        let file = b.client.create_named(ph_examples::SPRINT, &name).await?;
+        links.extend(layout.attach(&file.header.id, &name, ph_examples::SPRINT, None)?);
+    }
+    for job in links.chunks(500) {
+        let written = b.client.execute(&drive.key(), job.to_vec()).await?;
+        written.document().await?;
+    }
+    let extra = json!({"empty":true});
+    let (runner, node) = b.open_with(Host::open(b.reactor.clone()), extra).await?;
+    runner.catch_up().await?;
+    let stop = CancellationToken::new();
+    let task = tokio::spawn({
+        let (runner, stop) = (runner.clone(), stop.clone());
+        async move { runner.run(stop).await }
+    });
+    let files = b.client.drive(&drive.key());
+    for n in before..1000 {
+        let name = format!("File {n}");
+        files.create(ph_examples::SPRINT, &name, None).await?;
+    }
+    let head = b.reactor.store().head().await?;
+    let start = Instant::now();
+    let limit = Duration::from_secs(60);
+    tokio::time::timeout(limit, async {
+        while runner.checkpoint().await?.ordinal < head && !task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let behind = start.elapsed();
+    stop.cancel();
+    task.await??;
+    assert_eq!(runner.checkpoint().await?.ordinal, head);
+    node.close().await?;
+    assert!(behind < Duration::from_secs(2), "{behind:?} behind");
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_processor_keeps_up_with_a_growing_reactor_drive() -> Result<()> {
+    stay_close_while_a_drive_grows(system_models::DRIVE, 0).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_processor_keeps_up_with_a_growing_document_drive() -> Result<()> {
+    // A debug build needs a minute for a thousand single writes in this model.
+    stay_close_while_a_drive_grows(system_models::document_drive::ID, 970).await
 }

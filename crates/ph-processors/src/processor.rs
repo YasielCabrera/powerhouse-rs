@@ -1,18 +1,18 @@
 use crate::{
     CancellationToken, FactoryHost, Priority, Value, async_trait,
-    drives::{Pass, Sessions},
+    drives::{Pass, Sessions, known},
     json,
-    records::{DRIVES, load, prefix},
+    records::{Drive, prefix, put_drive},
     timing::{Measurement, Timing},
 };
 use anyhow::{Context, Result, ensure};
-use ph_sdk::{DocumentKey, Reactor};
+use ph_sdk::{DocumentKey, Reactor, reactor::PurgeRecord};
 use ph_store::{Commit, Event, Lease};
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -22,7 +22,12 @@ use std::{
 use web_time::Instant;
 
 pub(crate) const CHECKPOINTS: &str = "processor.checkpoint";
-pub(crate) const ACKS: &str = "processor.purge-acks";
+/// Versions without `Checkpoint::purges_through` noted each purge here.
+const ACKS: &str = "processor.purge-acks";
+/// How often a processor without events looks for work.
+const IDLE: Duration = Duration::from_secs(2);
+/// The form of the rows that belong to a checkpoint.
+pub(crate) const LAYOUT: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +48,18 @@ pub struct Checkpoint {
     pub state: Value,
     pub processed: u64,
     pub purged: u64,
+    /// The processor received every purge up to here, or owes it to a record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purges_through: Option<u64>,
+    /// Zero for the rows of an earlier version, see `earlier`.
+    pub layout: u32,
+}
+/// What `Runner::new_purges` found.
+#[derive(Default)]
+pub(crate) struct Purges {
+    /// The purges are complete up to here. None if nothing had to be read.
+    pub through: Option<u64>,
+    pub markers: Vec<PurgeRecord>,
 }
 /// A processor is host code. Keep effects idempotent under the supplied
 /// delivery key. A failed effect does not move the checkpoint. State changes
@@ -159,25 +176,21 @@ impl Runner {
                 from <= cursor.ordinal,
                 Fault::BAD_USER_INPUT.because("rewind cannot advance a checkpoint")
             );
-            cursor.ordinal = from;
-            // Positions that an older version left are not migrated yet.
-            if let Some(Value::Object(drives)) = cursor.state.get_mut("positions") {
-                for positions in drives.values_mut().filter_map(Value::as_object_mut) {
-                    positions.values_mut().for_each(|at| *at = json!(0));
-                }
-            }
             let mut batch = Commit::default();
+            let (mut drives, mut markers) = Default::default();
             if self.processor.factory()?.is_some() {
-                let markers = self.reactor.markers().await?;
-                let prefix = prefix(self.name());
-                let store = self.reactor.store();
-                for (key, mut drive) in load(store.as_ref(), self.name()).await? {
-                    drive.rewind(from, &markers);
-                    if drive.removal.is_some() || drive.failure.is_some() {
-                        self.reopen(&key);
-                    }
-                    batch.put(DRIVES, format!("{prefix}{key}"), json!(drive));
+                drives = self
+                    .converted_drives(&mut lease, &mut revision, &mut cursor)
+                    .await?;
+                markers = known(&self.reactor.markers().await?, &cursor);
+            }
+            cursor.ordinal = from;
+            for (key, drive) in &mut drives {
+                drive.rewind(from, &markers);
+                if drive.removal.is_some() || drive.failure.is_some() {
+                    self.reopen(key);
                 }
+                put_drive(&mut batch, &prefix(self.name()), key, drive);
             }
             self.persist(&mut lease, &mut revision, &cursor, batch)
                 .await
@@ -220,6 +233,7 @@ impl Runner {
             Checkpoint {
                 revision: self.processor.revision().into(),
                 state: self.processor.initial(),
+                layout: LAYOUT,
                 ..Default::default()
             }
         };
@@ -248,19 +262,18 @@ impl Runner {
             if let Some(host) = self.processor.factory()? {
                 self.open_drives(host.as_ref(), &mut lease).await?;
                 self.ensure_clearable()?;
-                let prefix = prefix(self.name());
-                let store = self.reactor.store();
-                for (key, drive) in load(store.as_ref(), self.name()).await? {
+                let cp = self.checkpoint().await?;
+                let markers = known(&self.reactor.markers().await?, &cp);
+                for (key, mut drive) in self.drives(&cp).await?.drives {
                     self.reopen(&key);
                     // A deletion that is still owed survives the rebuild.
-                    if drive.removal.is_some() {
-                        continue;
+                    if drive.removal.is_none() {
+                        let earlier = drive.earlier;
+                        drive = Drive::new(&drive.key(), &drive.document_type, drive.created);
+                        drive.earlier = earlier;
+                        markers.iter().for_each(|marker| drive.owe(marker));
                     }
-                    let key = format!("{prefix}{key}");
-                    match drive.rebuilt() {
-                        Some(owing) => batch.put(DRIVES, key, json!(owing)),
-                        None => batch.delete(DRIVES, key),
-                    };
+                    put_drive(&mut batch, &prefix(self.name()), &key, &mut drive);
                 }
             } else {
                 self.prepare().await?;
@@ -269,9 +282,27 @@ impl Runner {
             crate::deadline(self.timeout, self.processor.clear(&mut batch))
                 .await
                 .context("processor clear deadline exceeded")??;
+            // The purges stay known, because a purge has no second delivery.
+            if let Some(value) = saved.value {
+                let old: Checkpoint = serde_json::from_value(value)?;
+                let mut state = self.processor.initial();
+                // The factory was installed once, not at each start.
+                if self.processor.factory()?.is_some()
+                    && let Some(at) = old.state.get("installedAt")
+                {
+                    state["installedAt"] = at.clone();
+                }
+                let fresh = Checkpoint {
+                    revision: self.processor.revision().into(),
+                    state,
+                    purges_through: old.purges_through,
+                    layout: LAYOUT,
+                    ..Default::default()
+                };
+                batch.put(CHECKPOINTS, self.name(), json!(fresh));
+            }
             batch
                 .guard(CHECKPOINTS, self.name(), saved.revision)
-                .delete(CHECKPOINTS, self.name())
                 .fence(&lease);
             self.reactor.store().commit(batch).await?;
             Ok::<_, anyhow::Error>(())
@@ -304,6 +335,19 @@ impl Runner {
             .waiting;
         Ok(waiting || self.checkpoint().await?.ordinal < head)
     }
+    /// The same after some time without an event. Another process can have
+    /// moved the checkpoint, and then its work can be left for this one.
+    async fn due(&self) -> Result<bool> {
+        if self.backlog().await? {
+            return Ok(true);
+        }
+        if self.processor.factory()?.is_none() {
+            return Ok(false);
+        }
+        let (revision, ..) = self.load().await?;
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(sessions.outdated(revision))
+    }
     async fn follows_live(&self) -> Result<bool> {
         let head = self.reactor.store().head().await?;
         Ok(!self.replay_requested.load(Ordering::Acquire)
@@ -328,24 +372,49 @@ impl Runner {
             json!([self.name(), self.processor.revision(), id, part]).to_string(),
         ))
     }
-    pub(crate) async fn removed(&self) -> Result<BTreeSet<String>> {
-        let mut ids = BTreeSet::new();
-        let mut after = None;
-        loop {
-            let entries = self
-                .reactor
-                .store()
-                .scan(ph_sdk::reactor::PURGED, "", after.as_deref(), 256)
-                .await?;
-            let done = entries.len() < 256;
-            for entry in entries {
-                after = Some(entry.key.clone());
-                ids.insert(entry.key);
-            }
-            if done {
-                return Ok(ids);
+    /// Purges that this processor has not received yet, in their order. A purge
+    /// takes a position in the log but adds no event. So only a gap in a page
+    /// of the feed can hide one, and only then this looks at the purges.
+    pub(crate) async fn new_purges(
+        &self,
+        cp: &Checkpoint,
+        page: &[Event],
+        end: u64,
+        part: impl Serialize,
+    ) -> Result<Purges> {
+        if let Some(known) = cp.purges_through {
+            let mut last = known.max(cp.ordinal);
+            let places = page.iter().map(|event| event.ordinal).chain([end + 1]);
+            let gap = places.filter(|at| *at > known.max(cp.ordinal)).any(|at| {
+                let gap = at > last + 1;
+                last = at;
+                gap
+            });
+            if !gap {
+                return Ok(Purges::default());
             }
         }
+        let through = self.reactor.store().head().await?;
+        let mut markers = self.reactor.markers().await?;
+        // A purge from this moment on comes with the next step.
+        markers.retain(|marker| marker.ordinal <= through);
+        markers.sort_by_key(|marker| marker.ordinal);
+        if let Some(known) = cp.purges_through {
+            markers.retain(|marker| marker.ordinal > known);
+        } else {
+            let mut new = Vec::new();
+            for marker in markers {
+                let key = self.effect_key(marker.document_id(), &part);
+                if self.reactor.store().get(ACKS, &key).await?.value.is_none() {
+                    new.push(marker);
+                }
+            }
+            markers = new;
+        }
+        Ok(Purges {
+            through: Some(through),
+            markers,
+        })
     }
     pub(crate) async fn persist(
         &self,
@@ -419,32 +488,39 @@ impl Runner {
         measurement.to = cp.ordinal;
         let store = self.reactor.store();
         let mut count = 0;
-        for id in self.removed().await? {
-            let key = self.effect_key(&id, 0);
-            let prior = store.get(ACKS, &key).await?;
-            if prior.value.is_some() {
-                continue;
-            }
+        let high = store.head().await?;
+        let read = Instant::now();
+        let page = store.feed(cp.ordinal, self.page_size).await?;
+        measurement.read(read, page.len());
+        let done = page.len() < self.page_size as usize;
+        let end = match page.last() {
+            Some(last) if !done => last.ordinal,
+            last => high.max(last.map_or(0, |event| event.ordinal)),
+        };
+        let purges = self.new_purges(&cp, &page, end, 0).await?;
+        for marker in purges.markers {
+            let id = marker.document_id();
+            let key = self.effect_key(id, 0);
             let d = Delivery {
-                key: DocumentKey::main(&id),
+                key: DocumentKey::main(id),
                 idempotency_key: key.clone(),
                 event: None,
                 correction: true,
             };
             let mut batch = self.dispatch(&d, &mut cp, measurement).await?;
             cp.purged += 1;
-            batch
-                .guard(ACKS, &key, prior.revision)
-                .put(ACKS, &key, json!(true));
+            if cp.purges_through.is_some() {
+                cp.purges_through = Some(marker.ordinal);
+            } else {
+                // The purges that an earlier version noted are not all before
+                // this one, so note it in the same way until all are done.
+                batch.put(ACKS, &key, json!(true));
+            }
             self.persist(lease, &mut revision, &cp, batch).await?;
             count += 1;
         }
-        let high = store.head().await?;
-        let mut advanced = false;
-        let read = Instant::now();
-        let page = store.feed(cp.ordinal, self.page_size).await?;
-        measurement.read(read, page.len());
-        let done = page.len() < self.page_size as usize;
+        let mut advanced = purges.through.is_some();
+        cp.purges_through = purges.through.or(cp.purges_through);
         for event in page {
             let stream = &event.stream;
             cp.ordinal = event.ordinal;
@@ -474,8 +550,8 @@ impl Runner {
             advanced = false;
             count += 1;
         }
-        if done && cp.ordinal < high {
-            cp.ordinal = high;
+        if cp.ordinal < end {
+            cp.ordinal = end;
             advanced = true;
         }
         if advanced {
@@ -590,7 +666,7 @@ impl Runner {
             if backfill {
                 continue;
             }
-            let tick = crate::pause(Duration::from_secs(2));
+            let tick = crate::pause(IDLE);
             tokio::pin!(tick);
             loop {
                 tokio::select! {
@@ -604,7 +680,13 @@ impl Runner {
                         }
                     },
                     _=self.wake.notified()=>{backfill=self.backlog().await?;break;},
-                    _=&mut tick=>break,
+                    // An idle processor writes nothing, not even its lease.
+                    _=&mut tick=>{
+                        if self.due().await? {
+                            break;
+                        }
+                        tick.set(crate::pause(IDLE));
+                    },
                     _=cancel.cancelled()=>return Ok(()),
                 }
             }

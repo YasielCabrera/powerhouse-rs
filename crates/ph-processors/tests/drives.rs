@@ -1,107 +1,106 @@
-//! A factory keeps what it knows about the drives between two events. It must
-//! deliver the same as one that reads every drive again for each event.
-use ph_processors::{
-    Commit, Delivery, DriveFactory, FactoryHost, Processor, Result, Runner, Value, async_trait,
-    json,
-};
+//! A factory has one processor for each drive, and each of them gets the
+//! operations of the whole server that its filter selects.
+use ph_processors::{Result, json};
 use ph_sdk::{
-    Action, Client, DOCUMENT, Document, DocumentKey, Filter, OperationFilter, Reactor,
-    Relationship,
-    reactor::{MemoryStore, Row},
-    system_models::DRIVE,
+    Action, DocumentKey,
+    reactor::MemoryStore,
+    system_models::{DRIVE, document_drive},
 };
 use ph_store::Store;
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
+#[path = "common/every.rs"]
+mod every;
 #[path = "../../ph-store/tests/common/watched.rs"]
 mod watched;
+use every::{FILE, Log, client, delete, goal, link, received, runner, runner_with};
 use watched::Watched;
 
-const FILE: &str = ph_examples::SPRINT;
+#[tokio::test]
+async fn every_drive_gets_what_its_filter_selects_on_the_whole_server() -> Result<()> {
+    let client = client(Arc::new(MemoryStore::default()))?;
+    let reactor = client.reactor().clone();
+    let one = client.create_named(DRIVE, "One").await?.key();
+    let two = client.create_named(DRIVE, "Two").await?.key();
+    let file = client.create_named(FILE, "In a drive").await?.key();
+    client.apply(&one, link("ADD", &one, &file)).await?;
+    let (all, some) = (Log::default(), Log::default());
+    let filter = json!({"filter":{"documentType":[FILE],"scope":["global"]}});
+    let every = runner("every", &reactor, &all)?;
+    let goals = runner_with("goals", &reactor, &some, filter)?;
+    every.catch_up().await?;
+    let outside = client.create_named(FILE, "In no drive").await?.key();
+    client.apply(&outside, goal("alone")).await?;
+    client.apply(&file, goal("together")).await?;
+    every.catch_up().await?;
+    goals.catch_up().await?;
+    let got = received(&all, &one);
+    assert_eq!(got.len() as u64, reactor.store().head().await?);
+    assert_eq!(got, received(&all, &two));
+    let expected = [&outside, &file].map(|key| json!([key.document_id, "SET_GOAL", 0]));
+    assert_eq!(received(&some, &one), expected);
+    assert_eq!(received(&some, &two), expected);
 
-/// One processor per drive. It writes down what it gets.
-struct Every {
-    name: &'static str,
-    reactor: Reactor,
-    driver: DriveFactory,
-    log: Arc<Mutex<Vec<Value>>>,
+    // A new drive gets the history of the server, and a deleted one ends with
+    // its deletion, whatever its filter selects.
+    let three = client.create_named(DRIVE, "Three").await?.key();
+    goals.catch_up().await?;
+    assert_eq!(received(&some, &three), expected);
+    delete(&client, &one).await?;
+    client.apply(&file, goal("after the drive")).await?;
+    goals.catch_up().await?;
+    let last = json!([one.document_id, "DELETE_DOCUMENT", 3]);
+    assert_eq!(received(&some, &one).last(), Some(&last));
+    assert_eq!(received(&some, &one).len(), 3);
+    assert_eq!(received(&some, &two).len(), 3);
+    let calls = some.lock().unwrap();
+    let mut own = calls.iter().filter(|call| call["drive"] == one.document_id);
+    assert_eq!(own.next_back().unwrap()["method"], "closeDrive");
+    Ok(())
 }
-#[async_trait]
-impl Processor for Every {
-    fn name(&self) -> &str {
-        self.name
-    }
-    fn initial(&self) -> Value {
-        self.driver.initial()
-    }
-    async fn process(&self, _: &Delivery, _: &mut Value, _: &mut Commit) -> Result<()> {
-        unreachable!("a factory delivers per drive")
-    }
-    fn factory(&self) -> Result<Option<Box<dyn FactoryHost + '_>>> {
-        Ok(Some(Box::new(Guest(self))))
-    }
+
+#[tokio::test]
+async fn a_processor_that_starts_now_begins_with_its_drive() -> Result<()> {
+    let client = client(Arc::new(MemoryStore::default()))?;
+    let file = client.create_named(FILE, "File").await?.key();
+    let one = client.create_named(DRIVE, "One").await?.key();
+    let log = Log::default();
+    let runner = runner_with("now", client.reactor(), &log, json!({"current":true}))?;
+    runner.catch_up().await?;
+    client.apply(&file, goal("before")).await?;
+    runner.catch_up().await?;
+    let old = received(&log, &one).len();
+    let two = client.create_named(DRIVE, "Two").await?.key();
+    client.apply(&file, goal("after")).await?;
+    runner.catch_up().await?;
+    let got = received(&log, &two);
+    assert_eq!(got.first().unwrap()[0], two.document_id);
+    assert_eq!(got.last(), Some(&json!([file.document_id, "SET_GOAL", 1])));
+    assert_eq!(received(&log, &one)[old..], got);
+    Ok(())
 }
-struct Guest<'a>(&'a Every);
-#[async_trait]
-impl FactoryHost for Guest<'_> {
-    fn factory(&self) -> &DriveFactory {
-        &self.0.driver
-    }
-    fn describe(&self) -> Result<Value> {
-        Ok(json!({}))
-    }
-    async fn find(&self, filter: &Filter) -> Result<Vec<Document>> {
-        self.0.reactor.local().unrestricted().find(filter).await
-    }
-    async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
-        self.0.reactor.local().unrestricted().get(key).await
-    }
-    async fn operations(&self, key: &DocumentKey, filter: &OperationFilter) -> Result<Vec<Row>> {
-        let view = self.0.reactor.local().unrestricted();
-        view.operations(key, filter).await
-    }
-    async fn request(&self, payload: Value, _: Duration) -> Result<Value> {
-        if payload["method"] == "openDrive" {
-            return Ok(json!({"records":[{"slot":"0","index":0,"clearable":true}]}));
-        }
-        let rows = payload["rows"].as_array().into_iter().flatten();
-        let rows: Vec<_> = rows
-            .map(|row| {
-                json!([
-                    row["context"]["documentId"],
-                    row["operation"]["action"]["id"]
-                ])
-            })
-            .collect();
-        let drive = &payload["drive"];
-        self.0.log.lock().unwrap().push(json!({
-            "method":payload["method"],"drive":drive["id"],"name":drive["name"],
-            "revision":drive["revision"],"purged":payload["purged"],"rows":rows,
-        }));
-        Ok(json!({}))
-    }
-}
-type Log = Arc<Mutex<Vec<Value>>>;
-fn runner(name: &'static str, reactor: &Reactor, log: &Log) -> Result<Runner> {
-    let every = Every {
-        name,
-        reactor: reactor.clone(),
-        driver: DriveFactory::new(&Value::Null)?,
-        log: log.clone(),
-    };
-    Runner::new(reactor.clone(), every)
-}
-fn client(store: Arc<Watched>) -> Result<Client> {
-    let mut registry = ph_examples::registry()?;
-    ph_sdk::system_models::register(&mut registry)?;
-    let reactor = Reactor::builder(registry).store(store).build()?;
-    Ok(Client::new(reactor))
-}
-fn link(kind: &str, from: &DocumentKey, to: &DocumentKey) -> Action {
-    let edge = Relationship::new(from, &to.document_id, ph_drive::CHILD);
-    edge.action(&format!("{kind}_RELATIONSHIP"))
+
+/// A factory keeps what it knows about the drives between two events. It must
+/// deliver the same as one that reads every drive again for each event.
+/// The floor is the installation, and not the last start of the server.
+#[tokio::test]
+async fn a_clear_after_a_restart_delivers_the_same_again() -> Result<()> {
+    let client = client(Arc::new(MemoryStore::default()))?;
+    let old = client.create_named(DRIVE, "Old").await?.key();
+    let log = Log::default();
+    let open = || runner_with("now", client.reactor(), &log, json!({"current":true}));
+    open()?.catch_up().await?;
+    let new = client.create_named(DRIVE, "New").await?.key();
+    let file = client.create_named(FILE, "File").await?.key();
+    client.apply(&file, goal("one")).await?;
+    open()?.catch_up().await?;
+    let first = [&old, &new].map(|drive| received(&log, drive));
+    assert!(!first[0].is_empty() && !first[1].is_empty());
+    log.lock().unwrap().clear();
+    let runner = open()?;
+    runner.reset().await?;
+    runner.catch_up().await?;
+    assert_eq!([&old, &new].map(|drive| received(&log, drive)), first);
+    Ok(())
 }
 
 #[tokio::test]
@@ -123,37 +122,32 @@ async fn known_drives_deliver_the_same_as_drives_read_again() -> Result<()> {
     let keeping = runner("kept", &reactor, &kept)?;
     keeping.catch_up().await?;
     runner("fresh", &reactor, &fresh)?.catch_up().await?;
-    let goal = |goal: &str| Action::new("SET_GOAL", json!({"goal":goal}));
-    let name = |name: &str| Action::new("SET_NAME", json!({"name":name}));
-    let delete = |key: &DocumentKey| {
-        let input = json!({"documentId":key.document_id});
-        Action::scoped(DOCUMENT, "DELETE_DOCUMENT", input)
-    };
     let steps = [
-        (&inner, link("ADD", &inner, &a)),
-        (&outer, link("ADD", &outer, &inner)),
-        (&a, goal("through two drives")),
-        (&other, link("ADD", &other, &a)),
-        (&a, goal("and a third")),
-        (&inner, link("ADD", &inner, &b)),
-        (&b, goal("a new file of a nested drive")),
-        // The outer drive also reaches this file directly.
-        (&outer, link("ADD", &outer, &b)),
-        (&inner, link("REMOVE", &inner, &b)),
-        (&b, goal("one way is left")),
-        (&outer, link("REMOVE", &outer, &inner)),
-        (&a, goal("not in the outer drive")),
-        (&outer, name("Renamed")),
-        (&outer, link("ADD", &outer, &inner)),
-        (&a, goal("again in the outer drive")),
-        (&inner, delete(&inner)),
-        (&a, goal("only in the other drive")),
-        (&a, delete(&a)),
-        (&other, delete(&other)),
-        (&b, goal("the end")),
+        (&inner, Some(link("ADD", &inner, &a))),
+        (&outer, Some(link("ADD", &outer, &inner))),
+        (&a, Some(goal("through two drives"))),
+        (&b, Some(goal("in no drive"))),
+        (&inner, Some(link("ADD", &inner, &b))),
+        (&inner, Some(link("REMOVE", &inner, &b))),
+        (&inner, Some(link("ADD", &inner, &b))),
+        (
+            &outer,
+            Some(Action::new("SET_NAME", json!({"name":"Renamed"}))),
+        ),
+        (&inner, None),
+        (&a, None),
+        (&other, None),
+        (&b, Some(goal("the end"))),
     ];
+    let mut expected = received(&kept, &outer).len();
     for (n, (key, action)) in steps.into_iter().enumerate() {
-        reactor.execute(key, vec![action]).await?.ensure_applied()?;
+        match action {
+            Some(action) => {
+                let job = reactor.execute(key, vec![action]).await?;
+                job.ensure_applied()?;
+            }
+            None => delete(&client, key).await?,
+        }
         if n % 5 == 4 {
             // Not a new event, and the documents are the same.
             reactor.rebuild(&outer).await?;
@@ -162,6 +156,9 @@ async fn known_drives_deliver_the_same_as_drives_read_again() -> Result<()> {
         // Another process, which knows nothing yet.
         runner("fresh", &reactor, &fresh)?.catch_up().await?;
         assert_eq!(*kept.lock().unwrap(), *fresh.lock().unwrap(), "step {n}");
+        // Links decide nothing, and no operation comes a second time.
+        expected += 1;
+        assert_eq!(received(&kept, &outer).len(), expected, "step {n}");
     }
     for gone in [&a, &other] {
         reactor.purge(&gone.document_id).await?;
@@ -170,47 +167,89 @@ async fn known_drives_deliver_the_same_as_drives_read_again() -> Result<()> {
     keeping.catch_up().await?;
     runner("fresh", &reactor, &fresh)?.catch_up().await?;
     assert_eq!(*kept.lock().unwrap(), *fresh.lock().unwrap());
-    let kept = kept.lock().unwrap();
-    assert!(kept.iter().any(|entry| entry["method"] == "closeDrive"));
-    assert!(kept.iter().any(|entry| entry["name"] == "Renamed"));
     Ok(())
 }
 
+/// The work for one edit depends on neither the documents nor the drives.
 #[tokio::test]
-async fn an_event_reads_only_its_own_drives() -> Result<()> {
+async fn an_edit_changes_one_small_record() -> Result<()> {
     let mut work = vec![];
-    for count in [3, 40] {
+    for count in [10, 2_000] {
         let store = Watched::new(Arc::new(MemoryStore::default()));
         let client = client(store.clone())?;
+        let drive = client.create_named(DRIVE, "Drive").await?.key();
         let mut file = None;
+        let mut links = vec![];
         for n in 0..count {
-            let drive = client.create_named(DRIVE, &format!("Drive {n}")).await?;
-            let doc = client.create_named(FILE, "File").await?;
-            let edge = link("ADD", &drive.key(), &doc.key());
-            client.apply(&drive.key(), edge).await?;
-            file.get_or_insert((drive.key(), doc.key()));
+            let key = client.create_named(FILE, &format!("{n}")).await?.key();
+            links.push(link("ADD", &drive, &key));
+            file = Some(key);
         }
-        let (drive, file) = file.unwrap();
+        let reactor = client.reactor();
+        reactor.execute(&drive, links).await?.ensure_applied()?;
+        for n in 0..count / 100 {
+            client.create_named(DRIVE, &format!("Drive {n}")).await?;
+        }
+        let file = file.unwrap();
         let log = Log::default();
-        let runner = runner("every", client.reactor(), &log)?;
+        let filter = json!({"filter":{"documentId":[file.document_id]}});
+        let runner = runner_with("every", client.reactor(), &log, filter)?;
         runner.catch_up().await?;
-        let edits = [
-            (&file, Action::new("SET_GOAL", json!({"goal":"Ship"}))),
-            (&drive, Action::new("SET_NAME", json!({"name":"Named"}))),
-            (&drive, link("REMOVE", &drive, &file)),
-            (&drive, link("ADD", &drive, &file)),
-        ];
         let mut steps = vec![];
-        for (key, edit) in edits {
-            client.apply(key, edit).await?;
+        for edit in [goal("one"), goal("two")] {
+            client.apply(&file, edit).await?;
             store.take();
             assert!(runner.step().await? > 0);
             let spent = store.take();
-            steps.push((spent.read, spent.written));
+            steps.push(spent);
         }
-        work.push(steps);
+        assert_eq!(steps[0], steps[1]);
+        work.push(steps[0]);
     }
-    assert_eq!(work[0], work[1]);
+    let [small, large] = work.try_into().unwrap();
+    assert_eq!((small.read, small.written), (large.read, large.written));
+    // A position has more digits in the large store.
+    assert!(large.bytes < small.bytes + 16, "{small:?} {large:?}");
+    assert!(large.bytes < 400, "{large:?}");
+    Ok(())
+}
+
+/// A file in a large drive costs the same reads as in a small one, for both
+/// types of a drive.
+#[tokio::test]
+async fn a_new_file_costs_the_same_in_a_large_drive() -> Result<()> {
+    for kind in [DRIVE, document_drive::ID] {
+        let mut work = vec![];
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let client = client(store.clone())?;
+        let drive = client.create_named(kind, "Drive").await?.key();
+        let log = Log::default();
+        let runner = runner("every", client.reactor(), &log)?;
+        runner.catch_up().await?;
+        let view = client.reactor().local().unrestricted();
+        for count in [20, 200] {
+            loop {
+                let files = client.drive(&drive);
+                files.create(FILE, "File", None).await?;
+                let from = runner.checkpoint().await?.ordinal;
+                let head = store.head().await?;
+                store.take();
+                runner.step().await?;
+                // The guest asks for the state of each operation.
+                for event in store.feed(from, 64).await? {
+                    let stream = &event.stream;
+                    let key = DocumentKey::new(&stream.document_id, &stream.branch);
+                    let state = view.processor_state(&key, Some(event.ordinal)).await?;
+                    assert!(state.is_some());
+                }
+                if head >= count * 3 {
+                    work.push(store.take().read);
+                    break;
+                }
+            }
+        }
+        assert_eq!(work[0], work[1], "{kind}");
+    }
     Ok(())
 }
 
@@ -237,8 +276,7 @@ async fn a_running_processor_takes_its_lease_once_for_a_write() -> Result<()> {
     let before = fence().await?;
     const WRITES: u64 = 20;
     for n in 0..WRITES {
-        let edit = Action::new("SET_GOAL", json!({"goal":n.to_string()}));
-        client.apply(&file, edit).await?;
+        client.apply(&file, goal(n)).await?;
         let head = store.head().await?;
         assert!(runner.wait_through(head, Duration::from_secs(20)).await?);
         tokio::time::sleep(Duration::from_millis(20)).await;

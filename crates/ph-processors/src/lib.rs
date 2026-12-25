@@ -1,11 +1,11 @@
 //! Durable processor execution for native and browser Reactors. The host
 //! provides a processor and controls which services it is allowed to call.
 mod drives;
+mod earlier;
 pub use drives::RecordStatus;
 mod factory;
 pub use factory::{DriveFactory, FactoryHost, HandlerFailed};
 mod inspection;
-mod members;
 pub use inspection::inspect_processors;
 mod priority;
 mod processor;
