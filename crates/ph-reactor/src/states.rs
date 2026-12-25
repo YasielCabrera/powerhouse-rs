@@ -3,7 +3,7 @@
 //! the state of one operation after the other. Both stay here for a moment, up
 //! to a size. Nothing is kept until a processor asks for the first time.
 use crate::{Document, DocumentKey, Targets, execution::Head};
-use ph_history::Checkpoint;
+use ph_history::{Checkpoint, SubjectBindings};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -19,6 +19,9 @@ pub(crate) struct Kept {
     pub checkpoint: Option<Checkpoint>,
     /// Without a checkpoint nobody knows whether a group changed since.
     pub names_groups: bool,
+    /// The accounts that an earlier version stored apart from the operations.
+    /// No operation adds one, so they stay the same after the first read.
+    pub earlier_accounts: Option<Arc<SubjectBindings>>,
 }
 impl Kept {
     /// The head as the store has it, so without its links.
@@ -28,6 +31,7 @@ impl Kept {
             targets: head.targets,
             checkpoint: head.checkpoint,
             names_groups: !head.groups.is_empty(),
+            earlier_accounts: None,
         }
     }
     fn bytes(&self) -> usize {

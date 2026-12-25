@@ -16,11 +16,42 @@ export function processorReadModel(name, read) {
   });
 }
 
+/** The states after the last operations as text. Each drive has its own
+ * processors, and they all get the same operation one after the other. */
+export function recentStates({ limit = 8 << 20, time = 5000 } = {}) {
+  const states = new Map();
+  let length = 0;
+  let timer;
+  return async (key, load) => {
+    if (states.has(key)) return states.get(key);
+    const document = await load();
+    if (!document) return undefined;
+    const text = document.state;
+    // An erased document must not stay here for longer than a moment.
+    timer ??= setTimeout(() => {
+      states.clear();
+      length = 0;
+      timer = undefined;
+    }, time);
+    timer.unref?.();
+    if (states.has(key) || text.length > limit) return text;
+    states.set(key, text);
+    length += text.length;
+    for (const [oldest, { length: size }] of states) {
+      if (length <= limit) break;
+      states.delete(oldest);
+      length -= size;
+    }
+    return text;
+  };
+}
+
 // Shared by the Node adapter and the Connect owner. A session never
 // outlives its trusted package or its authenticated Reactor.
 export function processorSession({ create, call }) {
   let processorFactory;
   const driveRecords = new Map();
+  const recent = recentStates();
   async function prepare(request) {
     const factory = await create(request);
     if (typeof factory !== "function")
@@ -109,27 +140,31 @@ export function processorSession({ create, call }) {
   // A state that cannot be read now rejects the request, and the host tries
   // it again. Only an error of the handler itself is an answer.
   async function materialize(record, rows) {
-    const states = new Map();
-    const stateOf = (key, input) => {
-      if (!states.has(key)) states.set(key, call("processorState", input));
-      return states.get(key);
-    };
+    const current = new Map();
     const operations = [];
     for (const { operation, context, replay } of rows) {
       const { documentId: id, ordinal, branch, scope } = context;
       const mode = replay ? (record.replayState ?? "latest") : "exact";
       const entry = { operation, context: { ...context } };
       if (mode !== "operations" && operation.action.type !== "PURGE_DOCUMENT") {
-        const document = await (mode === "exact"
-          ? stateOf(ordinal, { id, branch, ordinal })
-          : stateOf(JSON.stringify([id, branch]), { id, branch }));
-        if (
-          mode === "collapse" &&
-          document?.indexes?.[scope] > operation.index + 1
-        )
-          continue;
-        if (document)
-          entry.context.resultingState = JSON.stringify(document.state);
+        let state;
+        if (mode === "exact") {
+          state = await recent(JSON.stringify([id, branch, ordinal]), () =>
+            call("processorState", { id, branch, ordinal }),
+          );
+        } else {
+          const key = JSON.stringify([id, branch]);
+          if (!current.has(key))
+            current.set(key, call("processorState", { id, branch }));
+          const document = await current.get(key);
+          if (
+            mode === "collapse" &&
+            document?.indexes?.[scope] > operation.index + 1
+          )
+            continue;
+          state = document?.state;
+        }
+        if (state) entry.context.resultingState = state;
       }
       operations.push(entry);
     }

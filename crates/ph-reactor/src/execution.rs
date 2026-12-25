@@ -862,7 +862,7 @@ impl Reactor {
                 self.replace_links(previous.as_ref(), &mut head, links, batch)
                     .await?;
             }
-            self.write_keyframes(&head, touched.keys(), anchor, batch)
+            self.write_keyframes(previous.as_ref(), &head, touched.keys(), anchor, batch)
                 .await?;
             self.aliases(batch, key, previous.as_ref(), &head).await?;
             if previous

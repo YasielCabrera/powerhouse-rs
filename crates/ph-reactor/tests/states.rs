@@ -44,8 +44,7 @@ async fn same_as_replay(r: &Reactor, key: &DocumentKey, ordinal: u64) -> Result<
 async fn the_nearest_keyframe_costs_the_same_in_a_long_history() -> Result<()> {
     let (store, r) = open(0)?;
     let key = sprint(&r).await?;
-    // The jobs of ten operations then end where a keyframe belongs.
-    r.execute(&key, vec![goal(0)]).await?.ensure_applied()?;
+    // No job of ten operations ends at a multiple of ten, but each passes one.
     let mut costs = Vec::new();
     let mut done = 0;
     for count in [100, 2_000] {

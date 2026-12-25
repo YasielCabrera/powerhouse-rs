@@ -216,8 +216,13 @@ impl Document {
     pub fn as_ph_document(&self) -> Value {
         self.snapshot(&self.state)
     }
-    fn snapshot(&self, initial: &Value) -> Value {
+    /// Only the header of this snapshot, for a document with a large state.
+    pub fn header_snapshot(&self) -> Value {
         let mut header = json!(&self.header);
+        header["revision"] = json!(self.scope_revisions());
+        header
+    }
+    fn snapshot(&self, initial: &Value) -> Value {
         let mut operations = serde_json::Map::new();
         for scope in self
             .state
@@ -230,8 +235,7 @@ impl Document {
         for scope in self.revisions.keys() {
             operations.entry(scope).or_insert_with(|| json!([]));
         }
-        header["revision"] = json!(self.scope_revisions());
-        json!({"header":header,"state":self.state,"initialState":initial,"operations":operations,"clipboard":[]})
+        json!({"header":self.header_snapshot(),"state":self.state,"initialState":initial,"operations":operations,"clipboard":[]})
     }
     pub(crate) fn genesis(key: &DocumentKey, op: &Operation, models: &Registry) -> Result<Self> {
         check_genesis(key, &op.action)?;
