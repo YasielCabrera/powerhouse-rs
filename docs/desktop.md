@@ -194,7 +194,7 @@ The keyboard does the same as the mouse. Connect has none of these keys:
 
 #### Drop files on a drive
 
-While a drive is open, drop `.phd`, `.phdm` or `.zip` files on the window. They go to the open folder, one after the other, so that only one of them is in memory. A list in the corner shows the progress of each file, and stays until you close it.
+While a drive is open, drop `.phd`, `.phdm`, `.zip` or `.phdoc` files on the window. They go to the open folder, one after the other, so that only one of them is in memory. A list in the corner shows the progress of each file, and stays until you close it.
 
 - **A document that is there already:** the folder has the same document, or one with the same name and type. The file waits. Select **Find resolution** and then **Create Copy**.
 - **An ID that is in use:** if the document is in another place, or was deleted here, the file becomes a new document with another ID. This one and each copy have the content that the operations of the file give, without its history. In Connect such a document also gets the history.
@@ -284,7 +284,7 @@ Create a private document or use the sharing panel to manage scope permissions a
 
 An export suggests the name that Connect uses: `Name.<extension of the model>.phd`, for example `Rainfall log.sprint.phd`. Connect can import the file. A character that a file system refuses becomes `_`. When you select an existing file, the new one takes its place at once, and a failed save leaves the earlier file as it was. The same is true for a saved attachment.
 
-The import dialog shows `.phd`, `.phdm` and `.zip` files, and the `.phdoc` files of earlier versions of this workspace. You can also [drop these files on a drive](#drop-files-on-a-drive).
+The import dialog takes one document from a `.phd`, `.phdm` or `.zip` file, or from a `.phdoc` file of an earlier version of this workspace. A file that you drop on the window without an open drive, and a file that the system opens with the app, work the same way. Another ending is refused with a message that names these four. To import an archive with folders, [drop it on an open drive](#drop-files-on-a-drive).
 
 ## Load an existing TypeScript package
 

@@ -193,7 +193,11 @@ async fn import(
     crate::start::open::fits(&path)?;
     let bytes = tokio::fs::read(&path).await?;
     let read = move || ph_sdk::Archive::decode(&bytes);
-    let archive = tokio::task::spawn_blocking(read).await??;
+    let archive = tokio::task::spawn_blocking(read).await?;
+    let archive = archive.with_context(|| {
+        let name = file_name(&path);
+        format!("{name} is not one document. Drop an archive with folders on an open drive")
+    })?;
     if let Some(drive) = &place.drive {
         let found = client.read().get(drive).await?;
         found.context("The drive was deleted, so the import stopped")?;

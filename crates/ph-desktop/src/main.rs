@@ -64,7 +64,7 @@ struct Options {
     width: u16,
     #[arg(long, default_value_t = 780)]
     height: u16,
-    /// Import these .phd or .phdm files.
+    /// Import these .phd, .phdm, .zip or .phdoc files.
     files: Vec<PathBuf>,
 }
 fn main() -> ExitCode {

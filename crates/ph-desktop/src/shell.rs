@@ -10,6 +10,7 @@ use crate::{
     measure::Measure,
     session::{Job, Session, Update},
     smoke::{Smoke, Still},
+    start::open,
     theme::*,
     uploads::Upload,
     workspace::{
@@ -389,11 +390,9 @@ impl Shell {
         for path in archives {
             self.send(Command::Import(path));
         }
-        if let Some(name) = others.first().and_then(|p| p.file_name()) {
-            self.errors = Some(format!(
-                "{} is not a Powerhouse document. Drop a .phd file.",
-                name.to_string_lossy()
-            ));
+        if let Some(path) = others.first() {
+            let refused = open::known(path, &ARCHIVES);
+            self.errors = refused.err().map(|error| error.to_string());
         }
     }
     /// The commands that run long enough to show them. The first ones are the
