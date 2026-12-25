@@ -132,6 +132,22 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
                 }
               }
             }
+            if (goal === "mirror") {
+              // The document is the only one, in the only folder.
+              const names = async (folder?: string | null) => {
+                const { drives } = host.read;
+                const { results } = await drives.listNodes(drive.id, folder);
+                return results.map((node) => node.id).toSorted();
+              };
+              const [folder, ...others] = await names(null);
+              const nodes = [folder, context.documentId].toSorted();
+              if (
+                others.length ||
+                String(await names()) !== String(nodes) ||
+                String(await names(folder)) !== context.documentId
+              )
+                throw Error("Wrong nodes in the drive");
+            }
             if (source === "writer" && goal === "mirror") {
               await analytics.clearSeriesBySource(location);
               let notified = false;

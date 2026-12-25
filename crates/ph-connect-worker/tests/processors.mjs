@@ -126,7 +126,13 @@ try {
   assert.deepEqual(await rows(), []);
   await page.evaluate(
     async ({ id, drive }) => {
-      await client.write.drives.addFile(drive, await client.read.get(id));
+      const folder = await client.write.drives.addFolder(drive, "Folder");
+      await folder.readable;
+      await client.write.addRelationship(drive, id, "drive/child", {
+        kind: "file",
+        parentFolderId: folder.nodeId,
+        documentType: "lab/sprint",
+      });
       await change("mirror");
     },
     { id, drive },

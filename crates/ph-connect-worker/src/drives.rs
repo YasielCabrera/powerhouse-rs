@@ -2,6 +2,7 @@ use super::*;
 use crate::jobs::group;
 use ph_drive::DRIVE;
 use ph_sdk::{Action, Page, Place};
+use ph_wire::Fault;
 
 impl Service {
     pub(crate) async fn drive_call(&self, call: &Call<'_>, name: &str) -> Result<Value> {
@@ -38,10 +39,10 @@ impl Service {
         match name {
             "getNode" => return Ok(json!(drive.node(text(&a[1])?).await?)),
             "listNodes" => {
-                let parent = if a[1].is_null() {
-                    None
-                } else {
-                    Some(a[1].as_str())
+                // Nothing is every node, and the page names the root level.
+                let parent = match a[1].as_str() {
+                    None => (a[1]["root"] == true).then_some(None),
+                    folder => Some(folder),
                 };
                 let page = Page {
                     folder: parent,
@@ -60,14 +61,10 @@ impl Service {
 
         let (set, node_id, value) = match name {
             "addFile" => {
-                let target = DocumentKey::main(text(&a[1]["header"]["id"])?);
-                if let Some(existing) = c.read().get(&target).await? {
-                    let (_, set) = drive.add_with_receipt(&existing, a[2].as_str()).await?;
-                    (set, None, Some(existing.as_ph_document()))
-                } else {
-                    let set = drive.add_draft(&a[1], a[2].as_str()).await?;
-                    (set, None, None)
-                }
+                let taken = c.is_document_id_taken(text(&a[1]["header"]["id"])?);
+                ensure!(!taken.await?, Fault::DOCUMENT_ALREADY_EXISTS);
+                let set = drive.add_draft(&a[1], a[2].as_str()).await?;
+                (set, None, None)
             }
             "addFolder" => {
                 let (node, set) = drive

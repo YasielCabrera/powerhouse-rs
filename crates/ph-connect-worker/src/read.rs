@@ -129,8 +129,23 @@ impl Service {
                     .into_iter()
                     .filter(|d| selected(&a[0], d))
                     .map(|d| d.as_ph_document())
-                    .collect();
-                self.page(call, docs, 2)?
+                    .collect::<Vec<_>>();
+                // A list of names without a page size gets all its documents.
+                let mut args = a.clone();
+                if listed && a[2]["limit"].is_null() {
+                    args.as_array_mut()
+                        .context("invalid RPC arguments")?
+                        .resize(a.as_array().map_or(3, |a| a.len().max(3)), Value::Null);
+                    args[2]["limit"] = json!(docs.len().max(1));
+                }
+                self.page(
+                    &Call {
+                        args: &args,
+                        ..*call
+                    },
+                    docs,
+                    2,
+                )?
             }
             "getOperations" => {
                 let mut filter = if a[2].is_null() {

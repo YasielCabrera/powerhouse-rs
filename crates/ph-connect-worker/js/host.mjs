@@ -217,6 +217,9 @@ export class ReactorHost {
       throw new Error("WorkerUnavailableError");
     if (id !== "network" || /^sync\.(exchange|greet)$/.test(method))
       this.authorize();
+    // JSON has no `undefined`. Here it is every node, and `null` is the root.
+    if (method === "read.drives.listNodes" && args[1] === null)
+      args = [args[0], { root: true }, ...args.slice(2)];
     const job = this.instance.call(
       id,
       method,

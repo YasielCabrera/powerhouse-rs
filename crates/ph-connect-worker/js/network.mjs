@@ -597,7 +597,8 @@ export class Network {
             errorMessage: d.error,
             errorSource: "inbox",
             jobDependencies: [],
-            operations: [],
+            // The inspector shows their number.
+            operations: Array.from({ length: d.operationCount }, () => ({})),
           }));
         return {
           remoteName: entry.name,
