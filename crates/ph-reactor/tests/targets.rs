@@ -142,6 +142,32 @@ async fn invalid_signature_missing_parent_and_cross_stream_load_cannot_leave_a_c
     Ok(())
 }
 
+#[tokio::test]
+async fn a_page_of_the_queue_has_its_size_and_the_totals_of_all_jobs() -> Result<()> {
+    let r = Reactor::memory(ph_examples::registry()?)?;
+    let parent = r.create(ph_examples::DRIVE, Creation::default()).await?;
+    let parent = parent.document().await?.key();
+    r.pause_queue();
+    for _ in 0..3 {
+        let (key, actions) = create(&r, &parent)?;
+        let client = Admission::Client(r.subject());
+        r.accept(&key, actions, client).await?;
+    }
+    let page = r.queue_page(2).await?;
+    assert!(page.is_paused);
+    assert_eq!((page.total_pending, page.pending_jobs.len()), (3, 2));
+    for job in &page.pending_jobs {
+        assert_eq!(job.kind, "execute");
+        assert!(job.action_count > 0 && !job.scope.is_empty());
+        assert!(!job.created_at.is_empty());
+    }
+    let all = r.queue_state().await?;
+    assert_eq!((all.total_pending, all.pending_jobs.len()), (3, 3));
+    r.resume_queue().await?;
+    assert!(!r.queue_page(0).await?.is_paused);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn simultaneous_creations_do_not_skip_a_queue_position() -> Result<()> {
     let r = Reactor::memory(ph_examples::registry()?)?;

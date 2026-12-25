@@ -40,7 +40,7 @@ pub async fn managed_only_by(store: &dyn Store, key: &str, address: &str) -> Res
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueEntry {
     pub id: String,
@@ -49,6 +49,7 @@ pub struct QueueEntry {
     pub branch: String,
     pub scope: String,
     pub status: JobStatus,
+    pub created_at: String,
     pub action_count: usize,
     pub operation_count: usize,
     pub retry_count: usize,
@@ -94,47 +95,79 @@ impl Reactor {
         self.recover().await
     }
     pub async fn queue_state(&self) -> Result<QueueState> {
+        self.queue_page(usize::MAX).await
+    }
+    /// The totals and at most `limit` jobs, the running ones first. The size
+    /// of the answer does not grow with the queue. It reads only the jobs that
+    /// it shows and the first one of each queue, because no other one can run.
+    pub async fn queue_page(&self, limit: usize) -> Result<QueueState> {
         let mut state = QueueState {
             is_paused: self.queue_paused(),
             ..Default::default()
         };
         let mut seen = std::collections::BTreeSet::new();
         for item in self.entries(QUEUE).await? {
-            for id in serde_json::from_value::<Queue>(item.value)?.jobs {
+            let jobs = serde_json::from_value::<Queue>(item.value)?.jobs;
+            for (i, id) in jobs.into_iter().enumerate() {
                 if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if i > 0 && state.pending_jobs.len() >= limit {
+                    state.total_pending += 1;
                     continue;
                 }
                 let Some(job) = self.record::<crate::Job>(crate::JOB, &id).await?.1 else {
                     continue;
                 };
-                if job.status.finished() {
-                    continue;
-                }
-                let Some(input) = self.record::<Input>(INPUT, &id).await?.1 else {
-                    continue;
+                let (total, jobs) = match job.status {
+                    status if status.finished() => continue,
+                    JobStatus::Running => (&mut state.total_executing, &mut state.executing_jobs),
+                    _ => (&mut state.total_pending, &mut state.pending_jobs),
                 };
-                let actions = &input.actions;
-                let source = input.source_peer.is_some();
-                let entry = QueueEntry {
-                    id,
-                    kind: if source { "load" } else { "execute" },
-                    document_id: job.document_id,
-                    branch: job.branch,
-                    scope: actions.first().map(|a| a.scope.clone()).unwrap_or_default(),
-                    status: job.status,
-                    action_count: if source { 0 } else { actions.len() },
-                    operation_count: if source { actions.len() } else { 0 },
-                    retry_count: job.failed_attempts.len(),
-                };
-                if job.status == JobStatus::Running {
-                    state.executing_jobs.push(entry)
-                } else {
-                    state.pending_jobs.push(entry)
+                *total += 1;
+                if jobs.len() < limit {
+                    jobs.push(QueueEntry {
+                        id,
+                        document_id: job.document_id,
+                        branch: job.branch,
+                        status: job.status,
+                        created_at: job.created_at,
+                        retry_count: job.failed_attempts.len(),
+                        ..Default::default()
+                    });
                 }
             }
         }
-        state.total_pending = state.pending_jobs.len();
-        state.total_executing = state.executing_jobs.len();
+        state.executing_jobs.truncate(limit);
+        state
+            .pending_jobs
+            .truncate(limit - state.executing_jobs.len());
+        let running = (&mut state.total_executing, &mut state.executing_jobs);
+        let waiting = (&mut state.total_pending, &mut state.pending_jobs);
+        for (total, jobs) in [running, waiting] {
+            let mut known = vec![];
+            for mut entry in std::mem::take(jobs) {
+                // The input of a job can be large. A job that ended since
+                // then has none.
+                let input = self.record::<Input>(INPUT, &entry.id).await?.1;
+                let Some(input) = input else {
+                    *total -= 1;
+                    continue;
+                };
+                let count = input.actions.len();
+                if input.source_peer.is_some() {
+                    entry.kind = "load";
+                    entry.operation_count = count;
+                } else {
+                    entry.kind = "execute";
+                    entry.action_count = count;
+                }
+                let scope = input.actions.into_iter().next().map(|a| a.scope);
+                entry.scope = scope.unwrap_or_default();
+                known.push(entry);
+            }
+            *jobs = known;
+        }
         Ok(state)
     }
 

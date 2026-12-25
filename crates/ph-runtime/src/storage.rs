@@ -145,6 +145,11 @@ impl Config {
     fn sqlite(&self) -> PathBuf {
         self.documents().join("reactor.sqlite3")
     }
+    /// The database file of this profile. None if it has another store.
+    pub fn sqlite_file(&self) -> Option<PathBuf> {
+        let other = self.memory || self.hypercore.is_some() || self.postgres_env.is_some();
+        (!other).then(|| self.sqlite())
+    }
     pub(crate) fn attachments(&self) -> PathBuf {
         self.documents().join("attachments")
     }

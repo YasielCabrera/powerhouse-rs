@@ -9,6 +9,8 @@ use sqlx::{
 };
 use std::{path::Path, time::Duration};
 
+pub mod explore;
+
 #[derive(Clone, Debug)]
 pub struct SqliteStore {
     monitor: std::sync::Arc<sql::PoolMonitor>,

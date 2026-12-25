@@ -53,13 +53,16 @@ struct Options {
     /// The profile is in a new folder and not in memory.
     #[arg(long)]
     stored: bool,
+    /// The profile knows a server with two dead letters.
+    #[arg(long, requires = "stored")]
+    remote: bool,
     /// A document that the system opens with the app.
     #[arg(long)]
     open: Vec<PathBuf>,
-    /// What the person does, for example `move 200 120`, `down` and `up`.
     /// `NAME=ADDRESS` of a person who signed in.
     #[arg(long)]
     person: Option<String>,
+    /// What the person does, for example `move 200 120`, `down` and `up`.
     #[arg(long)]
     step: Vec<Step>,
     #[arg(long)]
@@ -81,6 +84,9 @@ fn main() -> Result<()> {
         ..Approved::local(manifest)
     });
     config.catalog = offers.collect();
+    if options.remote {
+        tokio::runtime::Runtime::new()?.block_on(letters(config.clone()))?;
+    }
     let desktop = Desktop::new(config)
         .window_size(options.size[0], options.size[1])
         .open(options.open);
@@ -133,6 +139,38 @@ fn main() -> Result<()> {
             Ok(Box::new(Screen { still, draw }))
         },
     )
+}
+/// Receive two documents before their model is there.
+async fn letters(mut config: Config) -> Result<()> {
+    use ph_desktop::runtime::Runtime;
+    use ph_sdk::{Action, Client, Reactor};
+    use ph_sync::{Envelope, Remote, Role, SyncManager};
+    // The app does not have this model, so the letters stay.
+    let mut models = ph_sdk::Registry::new();
+    models.register(ph_examples::intake()?)?;
+    let host: Client = Reactor::memory(models)?.into();
+    let name = "team server";
+    config.packages.clear();
+    let runtime = Runtime::open(config).await?;
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(ph_examples::drive()?)?;
+    let store = runtime.client.reactor().store().clone();
+    let sync = SyncManager::new(Reactor::builder(registry).store(store).build()?);
+    let mut docs = vec![];
+    for name in ["First plan", "Second plan"] {
+        docs.push(host.create_named(ph_examples::INTAKE, name).await?.key());
+    }
+    let ids = docs.iter().map(|key| key.document_id.clone()).collect();
+    sync.register(&Remote::drive(name, "hub").only(ids), None)
+        .await?;
+    for key in docs {
+        let mark = serde_json::json!({"label":"a","n":1});
+        host.apply(&key, Action::new("MARK", mark)).await?;
+        let rows = host.read().operations(&key, &Default::default()).await?;
+        let page = [Envelope::operations(name, key.document_id, vec![], rows)];
+        sync.receive(Role::Request, name, &page).await?;
+    }
+    runtime.close().await
 }
 struct Screen {
     still: Still,

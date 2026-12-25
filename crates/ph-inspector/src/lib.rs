@@ -197,16 +197,21 @@ pub fn remote(ch: &Channel, health: Option<&Health>, now: i64) -> Value {
         "meta":{"id":ch.id,"name":ch.name,"role":ch.role,"collectionId":ch.collection_id,"filter":ch.filter,
             "peerManifest":ch.peer, "held":info.held}})
 }
-/// The fields of TypeScript, and the reason of the last failure.
-fn snapshot(ch: &Channel, health: Option<&Health>) -> Value {
-    let state = match (ch.role, health) {
-        (Role::Serve, _) if ch.last_exchange_at.is_some() => "connected",
+/// The state of the connection in the words of TypeScript. `exchanged` is
+/// whether the channel ever had an exchange.
+pub fn connection(role: Role, exchanged: bool, health: Option<&Health>) -> &'static str {
+    match (role, health) {
+        (Role::Serve, _) if exchanged => "connected",
         (Role::Serve, _) => "connecting",
         (Role::Request, None) => "disconnected",
         (Role::Request, Some(h)) if h.failures > 0 => "error",
         (Role::Request, Some(h)) if h.last_success_at.is_some() => "connected",
         (Role::Request, Some(_)) => "connecting",
-    };
+    }
+}
+/// The fields of TypeScript, and the reason of the last failure.
+fn snapshot(ch: &Channel, health: Option<&Health>) -> Value {
+    let state = connection(ch.role, ch.last_exchange_at.is_some(), health);
     let health = health.filter(|_| ch.role == Role::Request);
     let health = health.cloned().unwrap_or_default();
     json!({"state":state,"failureCount":health.failures,

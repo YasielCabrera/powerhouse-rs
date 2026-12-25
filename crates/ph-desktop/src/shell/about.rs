@@ -204,6 +204,16 @@ impl Shell {
         if !any {
             settings::sentence(ui, "No connected remote drives.");
         }
+        ui.add_space(16. + 12.);
+        settings::heading(ui, "Inspector");
+        let words = "Explore the local database and sync state for debugging.";
+        settings::sentence(ui, words);
+        ui.add_space(12.);
+        let name = format!("Open Inspector  {}", icon::CIRCLE_INFO);
+        if edge_button(ui, &name, t.foreground).clicked() {
+            self.settings = None;
+            self.open(Dialog::Inspector);
+        }
     }
 }
 /// `shortGitSha`.

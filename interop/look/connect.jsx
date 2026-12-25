@@ -16,6 +16,7 @@ import {
   Tabs,
   ThemeSwitch,
   Toggle,
+  InspectorModal,
 } from "@powerhousedao/design-system/connect";
 import {
   ToastContainer,
@@ -499,7 +500,137 @@ function Packages({ status }) {
     </div>
   );
 }
+/** The inspector with the pages that the native window has, and with the same
+ * kind of data. Its own data in Connect is in tables with other names. */
+const Inspected = (tab) => {
+  const columns = Object.entries({
+    ordinal: "INTEGER",
+    document_id: "TEXT",
+    branch: "TEXT",
+    scope: "TEXT",
+    stream_index: "INTEGER",
+    operation_id: "TEXT",
+    payload: "TEXT",
+    source_peer: "TEXT",
+  }).map(([name, dataType]) => ({ name, dataType, isNullable: false }));
+  const total = 48;
+  const table = {
+    columns: columns.map(({ name }) => name),
+    rows: Array.from({ length: 25 }, (_, i) => ({
+      ordinal: total - i,
+      document_id: "kT3m0Yb7vQ2nXc9LrJ5wAeZsHg1uDfPo8iKl4NtMqRx",
+      branch: "main",
+      scope: i % 3 ? "global" : "document",
+      stream_index: 12 - (i % 12),
+      operation_id: "0f8fad5b-d9cb-469f-a165-70867728950e",
+      payload:
+        '{"index":0,"skip":0,"hash":"","timestampUtcMs":"1767225600000"}',
+      source_peer: null,
+    })),
+    total,
+  };
+  const remote = {
+    meta: {
+      id: "5d1c2b7e-88a4-4f0e",
+      name: "team server",
+      collectionId: { key: "drive.main.hub" },
+      filter: { branch: "main", documentId: ["a", "b"], scope: [] },
+    },
+    channel: {
+      inbox: mailbox([], 6),
+      outbox: mailbox([], 0),
+      deadLetter: mailbox(
+        ["ModelUnavailable: lab/sprint", "The operation 4 is missing"].map(
+          (message, i) => ({
+            id: `letter ${i}`,
+            documentId: "hC3uCIek0n4BvQ2nXc9LrJ5wAeZsHg1uDfPo8iKl4Nt",
+            branch: "main",
+            scopes: ["document", "global"],
+            operations: [],
+            error: { error: { message } },
+          }),
+        ),
+        0,
+      ),
+    },
+  };
+  const versions = (list) => ({ "base-reducer": list, signature: [2] });
+  const agreement = {
+    local: () => ({ protocols: versions([3]), features: {} }),
+    peer: () => ({ protocols: versions([1, 2]), features: {} }),
+    limitedBy: (_, protocol) =>
+      protocol === "signature" ? [] : ["team server"],
+  };
+  const summary = {
+    state: "disconnected",
+    failureCount: 0,
+    lastSuccessUtcMs: 0,
+    lastFailureUtcMs: 0,
+    pushBlocked: false,
+    pushFailureCount: 0,
+  };
+  const names = [
+    "ph_store_clock",
+    "ph_store_events",
+    "ph_store_kv",
+    "ph_store_migrations",
+    "ph_store_purges",
+  ];
+  return () => (
+    <InspectorModal
+      open
+      onOpenChange={nothing}
+      defaultTab={tab}
+      dbExplorerProps={{
+        schema: "reactor",
+        pageSize: 25,
+        getTables: async () => names.map((name) => ({ name, columns })),
+        getTableRows: async () => table,
+        getDefaultSort: () => ({ column: "ordinal", direction: "desc" }),
+      }}
+      remotesInspectorProps={{
+        getRemotes: async () => [remote],
+        removeRemote: nothing,
+        triggerPull: nothing,
+        connectionStates: new Map([["team server", summary]]),
+        getAgreement: () => agreement,
+        getHolds: async () => [],
+      }}
+      queueInspectorProps={{
+        getQueueState: async () => ({
+          isPaused: false,
+          pendingJobs: [],
+          executingJobs: [],
+          totalPending: 0,
+          totalExecuting: 0,
+        }),
+        onPause: nothing,
+        onResume: nothing,
+      }}
+      integrityInspectorProps={{
+        onValidate: async (documentId) => ({
+          documentId,
+          isConsistent: true,
+          keyframeIssues: [],
+          snapshotIssues: [],
+        }),
+        onRebuildKeyframes: nothing,
+        onRebuildSnapshots: nothing,
+      }}
+    />
+  );
+};
+const mailbox = (items, latestOrdinal) => ({
+  items,
+  ackOrdinal: latestOrdinal,
+  latestOrdinal,
+  isPaused: () => false,
+});
 const Screen = {
+  inspector: Inspected("Database"),
+  "inspector-remotes": Inspected("Remotes"),
+  "inspector-queue": Inspected("Queue"),
+  "inspector-integrity": Inspected("Integrity"),
   packages: () => <Packages status="local-install" />,
   available: () => <Packages status="available" />,
   dialog: Dialog,

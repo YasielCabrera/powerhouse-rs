@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 mod confirm;
 mod drive;
 mod files;
+mod inspector;
 mod parts;
 use parts::Confirmation;
 
@@ -49,6 +50,7 @@ pub(crate) enum Dialog {
     ClearStorage,
     /// Install this package, or replace it by the approved files.
     Install(Box<crate::packages::Entry>),
+    Inspector,
 }
 /// What the window has for a dialog.
 pub(crate) struct Around<'a> {
@@ -93,6 +95,7 @@ fn card(kind: &Dialog) -> Option<Box<dyn Card>> {
         Dialog::Files(paths) => Box::new(files::OpenFiles::new(paths.clone())),
         Dialog::Newer(version) => Box::new(confirm::Newer(version.clone())),
         Dialog::Install(entry) => Box::new(confirm::Install::new(entry)),
+        Dialog::Inspector => Box::new(inspector::Inspector::default()),
         Dialog::ClearStorage => Box::new(confirm::ClearStorage::default()),
         _ => return None,
     })

@@ -9,6 +9,7 @@ pub use local::{LocalChannel, LocalMessage};
 mod outbox;
 mod purge;
 mod quarantine;
+pub use quarantine::Remedy;
 mod received;
 mod repair;
 pub use repair::Repair;

@@ -1,7 +1,7 @@
 //! One document that a peer cannot accept never stops the other documents.
 use anyhow::Result;
 use ph_sdk::{Action, Client, Document, DocumentKey, GLOBAL, Reactor, Subject};
-use ph_sync::{Access, LocalPeer, Remote, Repair, Role, SyncManager};
+use ph_sync::{Access, LocalPeer, Remedy, Remote, Repair, Role, SyncManager};
 use serde_json::json;
 use std::{
     sync::{
@@ -333,7 +333,9 @@ async fn a_forbidden_document_does_not_hold_back_the_others() -> Result<()> {
     );
 
     // Nothing is lost. The whole document follows once the peer accepts it.
-    let letter = sync.load(Role::Request, NAME).await?.dead_letters.remove(0);
+    let channel = sync.load(Role::Request, NAME).await?;
+    let letter = channel.dead_letters[0].clone();
+    assert_eq!(channel.remedy(&letter), Remedy::Send);
     access.open.store(true, Ordering::Relaxed);
     let retry = Repair::Retry(&letter.job_id);
     sync.repair(Role::Request, NAME, retry).await?;
@@ -472,8 +474,12 @@ async fn a_report_about_another_problem_never_drops_waiting_rows() -> Result<()>
     closed.register(&remote, None).await?;
     let page = ph_sync::Envelope::operations(NAME, "a".into(), vec![], rows);
     closed.receive(Role::Request, NAME, &[page]).await?;
-    let letters = closed.load(Role::Request, NAME).await?.dead_letters;
+    let channel = closed.load(Role::Request, NAME).await?;
+    let letters = &channel.dead_letters;
     let other = letters.iter().find(|d| d.error_type == "OUTSIDE_FILTER");
+    assert_eq!(channel.remedy(other.unwrap()), Remedy::Report);
+    let waits = letters.iter().find(|d| d.error_type == "MODEL_UNAVAILABLE");
+    assert_eq!(channel.remedy(waits.unwrap()), Remedy::Apply);
     let clear = Repair::ClearDiagnostic(&other.unwrap().job_id);
     closed.repair(Role::Request, NAME, clear).await?;
     assert_eq!(errors(&closed, Role::Request).await?, ["MODEL_UNAVAILABLE"]);

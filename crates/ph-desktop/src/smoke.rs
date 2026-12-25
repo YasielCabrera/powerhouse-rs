@@ -342,6 +342,8 @@ pub enum Step {
     Move(Pos2),
     /// Press the button of the mouse, or let it go.
     Button(bool),
+    /// Turn the wheel of the mouse down by this distance.
+    Wheel(f32),
     Key(Key),
     Type(String),
     /// Let the window work for this time.
@@ -374,6 +376,7 @@ impl std::str::FromStr for Step {
             "wait" => Self::Wait(Duration::from_millis(rest.parse()?)),
             "down" => Self::Button(true),
             "up" => Self::Button(false),
+            "wheel" => Self::Wheel(rest.parse()?),
             "key" => Self::Key(Key::from_name(rest).context("unknown key")?),
             "type" => Self::Type(rest.into()),
             "hold" => Self::Hold(files()),
@@ -421,6 +424,13 @@ impl Still {
                 pos: self.pointer,
                 button: PointerButton::Primary,
                 pressed,
+                modifiers: Modifiers::NONE,
+            }),
+            Some(Step::Wheel(down)) => events.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -down),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Wheel,
                 modifiers: Modifiers::NONE,
             }),
             Some(Step::Key(key)) => {
