@@ -11,6 +11,7 @@ import {
   DocumentToolbar,
   FormInput,
   ModalButton,
+  PackageManager,
   TabContent,
   Tabs,
   ThemeSwitch,
@@ -236,7 +237,7 @@ function Ready() {
 }
 
 /** The document that `interop/look.mjs` opened, with its operations. */
-const { face, document: doc, operations } = window.LOOK ?? {};
+const { face, document: doc, operations, packages } = window.LOOK ?? {};
 const type = doc?.header.documentType;
 const title = "text-sm text-foreground";
 /** The page of a generated editor. */
@@ -458,7 +459,31 @@ const Stopped = () => (
     </h3>
   </div>
 );
+/** The tab of the packages, which gets them from a registry. */
+function Packages({ status }) {
+  const all = Object.entries(packages).map(
+    ([name, [version, description, category]]) => {
+      const publisher = { name: "Example", url: "https://example.com" };
+      const manifest = { name, description, category, publisher };
+      return { name, path: name, documentTypes: [], version, manifest, status };
+    },
+  );
+  const installed = status !== "available";
+  return (
+    <div className="flex min-h-0 w-full max-w-3xl flex-1 flex-col">
+      <PackageManager
+        mutable
+        installedPackages={installed ? all : []}
+        availablePackages={installed ? [] : all}
+        onInstall={nothing}
+        onUninstall={nothing}
+      />
+    </div>
+  );
+}
 const Screen = {
+  packages: () => <Packages status="local-install" />,
+  available: () => <Packages status="available" />,
   dialog: Dialog,
   icons: Icons,
   controls: Controls,

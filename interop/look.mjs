@@ -109,6 +109,23 @@ const plan = { drives: 3, document: "Launch plan", page: "Research" };
  * state. `interop/look/connect.jsx` draws it over the page of the document. */
 const developer = { ...plan, face: "state", pretend: ["--developer"] };
 const history = [...click(955, 48), "wait 700"];
+/** Connect opens `modal` by its type. `pretend` does it in the native window
+ * where no click leads to it. */
+const three = { size: wide, drives: 3 };
+const settings = { ...three, page: "settings" };
+const silent = "http://127.0.0.1:9/d/team";
+const address = (text) => [
+  ...[...click(29, 224), ...click(689, 164), ...click(598, 232)],
+  ...(text ? [`type ${text}`] : []),
+  "wait 3000",
+];
+const installs = (flag) =>
+  Object.keys(packages).flatMap((name) => [flag, manifest(name)]);
+const packages = {
+  "example/board": ["2.1.0", "A board for each sprint", "Planning"],
+  "example/reports": ["1.4.0", "Reports with charts for a team", "Reports"],
+};
+const manifest = (name) => join(temp, name.split("/")[1], "powerhouse.json");
 /** Each screen has the size of its window. The ones of the whole window also
  * have the number of drives, and can have the page and what the person does
  * there. The workspace of Connect gets its drives one after the other, so
@@ -290,6 +307,66 @@ const screens = {
     native: history,
     history: true,
   },
+  "dialog-add-drive": { ...three, steps: click(29, 224) },
+  "dialog-add-drive-address": { ...three, steps: address("") },
+  "dialog-add-drive-wrong-address": { ...three, steps: address("team drive") },
+  "dialog-add-drive-no-answer": { ...three, steps: address(silent) },
+  "dialog-drive-settings": {
+    ...three,
+    page: "Product studio",
+    modal: "driveSettings",
+    pretend: ["--dialog", "drive-settings"],
+  },
+  "dialog-delete-drive": {
+    ...three,
+    page: "Product studio",
+    modal: "deleteDrive",
+    pretend: ["--dialog", "delete-drive"],
+  },
+  "dialog-no-access": {
+    ...three,
+    modal: "driveAuthRequired",
+    pretend: ["--dialog", "no-access"],
+  },
+  "dialog-newer-version": {
+    ...three,
+    modal: "documentVersionUnsupported",
+    pretend: ["--dialog", "newer"],
+  },
+  "dialog-open-file": {
+    ...three,
+    opens: files.slice(0, 1),
+    steps: ["wait 700"],
+  },
+  "dialog-open-files": { ...three, opens: files, steps: ["wait 700"] },
+  "dialog-clear-storage": {
+    ...settings,
+    pretend: ["--stored"],
+    steps: [...click(180, 183), ...click(379, 409)],
+  },
+  "settings-packages": {
+    ...settings,
+    face: "packages",
+    pretend: installs("--package"),
+  },
+  "settings-packages-available": {
+    ...settings,
+    face: "available",
+    pretend: installs("--offer"),
+    steps: click(868, 161),
+  },
+  // It is the first page of a site that packages cannot change.
+  "settings-editors": {
+    ...settings,
+    pretend: installs("--package"),
+    native: click(180, 143),
+  },
+  "settings-danger": {
+    ...settings,
+    pretend: ["--stored"],
+    steps: click(180, 183),
+  },
+  "settings-about": { ...settings, steps: click(180, 223) },
   "start-many-drives": { size: wide, drives: drives.length },
   "start-many-drives-narrow": { size: narrow, drives: drives.length },
 };
@@ -372,27 +449,44 @@ async function serve(page, origin) {
   );
 }
 /** Draw a part of the design system in the place of the editor. */
-async function draw(page, origin, face) {
+async function draw(page, origin, face, packages) {
   await serve(page, origin);
-  await page.evaluate(async (face) => {
-    const { read } = window.ph.reactorClient;
-    const id = window.ph.selectedNodeId;
-    const { results: rows } = await read.getOperations(id);
-    const operations = rows.filter(({ action }) => action.scope === "global");
-    window.LOOK = { face, document: await read.get(id), operations };
-    const over = document.createElement("div");
-    over.id = "gallery";
-    over.className = "bg-background";
-    const { left, bottom } = document
-      .querySelector("#document-editor-container")
-      .getBoundingClientRect();
-    over.style.cssText = `position:fixed;left:${left}px;right:0;top:0;bottom:${innerHeight - bottom}px;overflow:auto`;
-    document.body.append(over);
-    const script = document.createElement("script");
-    script.type = "module";
-    script.src = "/look.js?" + face;
-    document.head.append(script);
-  }, face);
+  await page.evaluate(
+    async ([face, packages]) => {
+      const { read } = window.ph.reactorClient;
+      const id = window.ph.selectedNodeId;
+      window.LOOK = { face, packages };
+      if (id && !packages) {
+        const { results: rows } = await read.getOperations(id);
+        const operations = rows.filter(
+          ({ action }) => action.scope === "global",
+        );
+        window.LOOK = { face, document: await read.get(id), operations };
+      }
+      const over = document.createElement("div");
+      over.id = "gallery";
+      over.className = "bg-background";
+      const frame = document
+        .querySelector(
+          packages
+            ? "nav[aria-label=Settings] + main"
+            : "#document-editor-container",
+        )
+        .getBoundingClientRect();
+      const { left, bottom } = frame;
+      // The page of a document goes to the edges, and a tab has a frame.
+      const [top, right, inset] = packages
+        ? [frame.top, innerWidth - frame.right, 1]
+        : [0, 0, 0];
+      over.style.cssText = `position:fixed;display:${packages ? "flex" : "block"};left:${left + inset}px;right:${right + inset}px;top:${top + inset}px;bottom:${innerHeight - bottom + inset}px;overflow:auto`;
+      document.body.append(over);
+      const script = document.createElement("script");
+      script.type = "module";
+      script.src = "/look.js?" + face;
+      document.head.append(script);
+    },
+    [face, packages],
+  );
   await page.waitForSelector("#ready", { state: "attached", timeout: 10000 });
 }
 async function gallery(page, origin, _screen, name) {
@@ -502,6 +596,27 @@ async function fill(page, drive) {
     [drive, entries[drive]],
   );
 }
+const read = (file) => [file, [...readFileSync(join(temp, file))]];
+/** Open a modal of Connect by its type, for the drive that is open. */
+async function show(page, type, drive) {
+  await page.evaluate(
+    async ([type, name]) => {
+      const { results } = await window.ph.reactorClient.read.find({
+        type: "powerhouse/document-drive",
+      });
+      const drive = results.find(({ header }) => header.name === name);
+      const modal = {
+        type,
+        driveId: drive?.header.id,
+        documentType: "lab/sprint",
+        requiredVersion: 2,
+        availableVersions: [1],
+      };
+      dispatchEvent(new CustomEvent("ph:setModal", { detail: { modal } }));
+    },
+    [type, drive],
+  );
+}
 async function act(page, step) {
   const [name, ...rest] = step.split(" ");
   const value = rest.join(" ");
@@ -512,7 +627,6 @@ async function act(page, step) {
   if (name === "type") await page.keyboard.type(value);
   if (name === "wait") await page.waitForTimeout(Number(value));
   if (name === "hold" || name === "drop") {
-    const read = (file) => [file, [...readFileSync(join(temp, file))]];
     await page.evaluate(
       ([type, files]) => {
         const dataTransfer = new DataTransfer();
@@ -543,9 +657,10 @@ async function start(page, origin, screen) {
     await page.goto(origin);
     await tile(name).waitFor();
   }
-  if (place === "settings")
+  if (place === "settings") {
     await page.getByRole("link", { name: "Settings" }).click();
-  else if (place) {
+    await page.locator("nav[aria-label=Settings] + main").waitFor();
+  } else if (place) {
     const [drive, ...folders] = place.split("/");
     await tile(drive).click();
     for (const folder of folders)
@@ -569,18 +684,65 @@ async function start(page, origin, screen) {
       await page.waitForTimeout(500);
     }
   }
+  if (place === "settings" && screen.face)
+    await draw(page, origin, screen.face, packages);
   await page.evaluate(() => document.activeElement?.blur());
+  if (screen.modal) await show(page, screen.modal, place);
+  if (screen.opens)
+    await page.evaluate(
+      (files) =>
+        window.LAUNCH({
+          files: files.map(([name, bytes]) => ({
+            kind: "file",
+            name,
+            getFile: () => new File([new Uint8Array(bytes)], name),
+          })),
+        }),
+      screen.opens.map(read),
+    );
   const { width, height } = page.viewportSize();
   await page.mouse.move(width - 1, height - 1);
 }
 
-let server, browser;
+/** The packages of the native window. Connect gets the same facts. */
+function makePackages() {
+  for (const [name, [version, description, category]] of Object.entries(
+    packages,
+  )) {
+    const folder = join(manifest(name), "..");
+    mkdirSync(folder);
+    const about = {
+      ...{ name, version, description, category },
+      publisher: { name: "Example", url: "https://example.com" },
+    };
+    const files = {
+      "package.json": JSON.stringify(about),
+      "editor.js": `void "${name}"`,
+    };
+    const artifacts = Object.entries(files).map(([path, text]) => {
+      writeFileSync(join(folder, path), text);
+      const sha256 = createHash("sha256").update(text).digest("hex");
+      return { path, sha256 };
+    });
+    const editor = {
+      ...{ kind: "editor", path: "editor.js", export: "Board" },
+      options: { documentTypes: ["lab/sprint"], editorId: about.category },
+    };
+    const facts = { formatVersion: 1, hostApi: 1, name, artifacts };
+    writeFileSync(
+      manifest(name),
+      JSON.stringify({ ...facts, extensions: [editor] }),
+    );
+  }
+}
+let service, browser;
 try {
+  makePackages();
   const archive = readFileSync(options.site);
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !key.startsWith("PH_")),
   );
-  server = spawn(
+  service = spawn(
     exe("target/debug/ph-switchboard"),
     [
       ...["--host", "127.0.0.1", "--port", "0"],
@@ -593,12 +755,13 @@ try {
       stdio: ["ignore", "pipe", "inherit"],
     },
   );
-  const lines = createInterface({ input: server.stdout });
+  const lines = createInterface({ input: service.stdout });
   const signal = AbortSignal.timeout(30000);
   const [line] = await once(lines, "line", { signal });
   const origin = JSON.parse(line).url.replace(/\/$/, "");
   browser = await launch("chromium", undefined, { loopbackOnly: true });
-  const needs = ({ page, document }) => document || page?.match(/^Drive [45]$/);
+  const needs = ({ page, document, opens }) =>
+    document || opens || page?.match(/^Drive [45]$/);
   if (chosen.some((name) => needs(screens[name]))) {
     const context = await browser.newContext({
       serviceWorkers: "block",
@@ -628,6 +791,8 @@ try {
         app.push("--page", path);
       } else if (place) app.push("--page", place);
       app.push(...pretend);
+      for (const file of screen.opens ?? [])
+        app.push("--open", join(temp, file));
       for (const step of [...(screen.native ?? []), ...(screen.steps ?? [])]) {
         const [, does, held] = step.match(/^(hold|drop) (.+)$/) ?? [];
         const paths = held?.split("|").map((file) => join(temp, file));
@@ -653,6 +818,13 @@ try {
           (theme) => localStorage.setItem("ph:theme", theme),
           theme,
         );
+        // The browser gives files only to an installed app.
+        await context.addInitScript(() => {
+          const setConsumer = (consumer) => (window.LAUNCH = consumer);
+          Object.defineProperty(window, "launchQueue", {
+            value: { setConsumer },
+          });
+        });
         page = await context.newPage();
         page.on("pageerror", (error) => console.error(error));
       }
@@ -675,7 +847,7 @@ try {
   }
 } finally {
   await browser?.close();
-  if (server) await stopServer(server);
+  if (service) await stopServer(service);
   rmSync(temp, { recursive: true, force: true });
 }
 
