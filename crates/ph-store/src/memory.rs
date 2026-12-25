@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::value::{RawValue, to_raw_value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Excluded, Unbounded},
@@ -6,25 +7,95 @@ use std::{
 };
 use web_time::{SystemTime, UNIX_EPOCH};
 
-type EventLog = BTreeMap<u64, Arc<Event>>;
+type EventLog = BTreeMap<u64, Arc<Row>>;
+
+/// A record with its value as JSON text. As trees of values, the records and
+/// the history need more than three times the memory.
+pub(crate) struct Cell {
+    pub revision: u64,
+    pub value: Option<Box<RawValue>>,
+}
+impl Cell {
+    fn new(revision: u64, value: Option<Value>) -> Result<Self> {
+        let value = value.map(|value| to_raw_value(&value)).transpose();
+        Ok(Self {
+            revision,
+            value: value.map_err(text)?,
+        })
+    }
+    fn value(&self) -> Result<Option<Value>> {
+        let value = self.value.as_ref();
+        let value = value.map(|value| serde_json::from_str(value.get()));
+        value.transpose().map_err(text)
+    }
+}
+/// Read the live records without the lock of the store.
+fn entries(cells: Vec<(String, Arc<Cell>)>) -> Result<Vec<Entry>> {
+    let mut entries = Vec::with_capacity(cells.len());
+    for (key, cell) in cells {
+        let revision = cell.revision;
+        entries.extend(cell.value()?.map(|value| Entry {
+            key,
+            revision,
+            value,
+        }));
+    }
+    Ok(entries)
+}
+/// An event with its payload as JSON text, see `Cell`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Row {
+    pub ordinal: u64,
+    pub stream: Stream,
+    index: u64,
+    operation_id: String,
+    payload: Box<RawValue>,
+    source_peer: Option<String>,
+}
+impl Row {
+    fn new(event: Event) -> Result<Self> {
+        Ok(Self {
+            ordinal: event.ordinal,
+            stream: event.stream,
+            index: event.index,
+            operation_id: event.operation_id,
+            payload: to_raw_value(&event.payload).map_err(text)?,
+            source_peer: event.source_peer,
+        })
+    }
+    fn event(&self) -> Result<Event> {
+        Ok(Event {
+            ordinal: self.ordinal,
+            stream: self.stream.clone(),
+            index: self.index,
+            operation_id: self.operation_id.clone(),
+            payload: serde_json::from_str(self.payload.get()).map_err(text)?,
+            source_peer: self.source_peer.clone(),
+        })
+    }
+}
+fn text(error: serde_json::Error) -> StoreError {
+    StoreError::Backend(format!("invalid stored JSON: {error}"))
+}
 
 #[derive(Clone, Default)]
 struct Data {
     head: u64,
-    records: BTreeMap<String, BTreeMap<String, Arc<Record>>>,
+    records: BTreeMap<String, BTreeMap<String, Arc<Cell>>>,
     events: EventLog,
     operations: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
-    streams: BTreeMap<Stream, Vec<Arc<Event>>>,
+    streams: BTreeMap<Stream, Vec<Arc<Row>>>,
     documents: BTreeMap<String, BTreeMap<String, EventLog>>,
     purged: BTreeSet<String>,
 }
 
 impl Data {
-    fn record(&self, ns: &str, k: &str) -> Option<&Record> {
-        self.records.get(ns)?.get(k).map(Arc::as_ref)
+    fn record(&self, ns: &str, k: &str) -> Option<&Arc<Cell>> {
+        self.records.get(ns)?.get(k)
     }
 
-    fn append(&mut self, row: Arc<Event>) {
+    fn append(&mut self, row: Arc<Row>) {
         self.operations
             .entry(row.stream.document_id.clone())
             .or_default()
@@ -86,39 +157,41 @@ fn now() -> Result<u64> {
         .map_err(|_| StoreError::Backend("clock overflow".into()))
 }
 
-fn page(events: &EventLog, after: u64, limit: u32) -> Vec<Event> {
+fn page(events: &EventLog, after: u64, limit: u32) -> Vec<Arc<Row>> {
     events
         .range((Excluded(after), Unbounded))
         .take(limit as usize)
-        .map(|(_, e)| (**e).clone())
+        .map(|(_, row)| row.clone())
         .collect()
+}
+/// Read the rows without the lock of the store.
+fn events(rows: Vec<Arc<Row>>) -> Result<Vec<Event>> {
+    rows.iter().map(|row| row.event()).collect()
 }
 
 #[async_trait]
 impl Store for MemoryStore {
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
         validation::key(namespace, key)?;
-        Ok(self
-            .read()?
-            .record(namespace, key)
-            .cloned()
-            .unwrap_or_default())
+        let cell = self.read()?.record(namespace, key).cloned();
+        let Some(cell) = cell else {
+            return Ok(Record::default());
+        };
+        Ok(Record {
+            revision: cell.revision,
+            value: cell.value()?,
+        })
     }
 
     async fn lookup(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         let selected = validation::live_keys(ns, keys)?;
         let data = self.read()?;
-        Ok(selected
+        let found = selected
             .into_iter()
-            .filter_map(|key| {
-                let record = data.record(ns, key)?;
-                Some(Entry {
-                    key: key.to_owned(),
-                    revision: record.revision,
-                    value: record.value.clone()?,
-                })
-            })
-            .collect())
+            .filter_map(|key| Some((key.to_owned(), data.record(ns, key)?.clone())))
+            .collect();
+        drop(data);
+        entries(found)
     }
     async fn scan(
         &self,
@@ -133,19 +206,15 @@ impl Store for MemoryStore {
             return Ok(Vec::new());
         };
         let lower = std::cmp::max(prefix, after.unwrap_or(""));
-        Ok(keys
+        let found = keys
             .range(lower.to_owned()..)
             .take_while(|(key, _)| key.starts_with(prefix))
-            .filter(|(key, _)| Some(key.as_str()) != after)
-            .filter_map(|(key, record)| {
-                Some(Entry {
-                    key: key.clone(),
-                    revision: record.revision,
-                    value: record.value.clone()?,
-                })
-            })
+            .filter(|(key, cell)| cell.value.is_some() && Some(key.as_str()) != after)
             .take(limit as usize)
-            .collect())
+            .map(|(key, cell)| (key.clone(), cell.clone()))
+            .collect();
+        drop(data);
+        entries(found)
     }
 
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
@@ -165,7 +234,7 @@ impl Store for MemoryStore {
             }
         }
         for (index, key, record) in found {
-            if let Some(value) = record.value.clone() {
+            if let Some(value) = record.value()? {
                 let revision = record.revision;
                 each(
                     index,
@@ -183,17 +252,18 @@ impl Store for MemoryStore {
     async fn stream(&self, stream: &Stream, from_index: u64, limit: u32) -> Result<Vec<Event>> {
         validation::page(from_index, limit)?;
         stream.validate()?;
-        let data = self.read()?;
         let start = usize::try_from(from_index).unwrap_or(usize::MAX);
-        Ok(data
+        let rows = self
+            .read()?
             .streams
             .get(stream)
-            .and_then(|events| events.get(start..))
+            .and_then(|rows| rows.get(start..))
             .unwrap_or_default()
             .iter()
             .take(limit as usize)
-            .map(|e| (**e).clone())
-            .collect())
+            .cloned()
+            .collect();
+        events(rows)
     }
 
     async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {
@@ -216,18 +286,20 @@ impl Store for MemoryStore {
         validation::document(document_id)?;
         validation::branch(branch)?;
         validation::page(after_ordinal, limit)?;
-        Ok(self
+        let rows = self
             .read()?
             .documents
             .get(document_id)
             .and_then(|branches| branches.get(branch))
             .map(|m| page(m, after_ordinal, limit))
-            .unwrap_or_default())
+            .unwrap_or_default();
+        events(rows)
     }
 
     async fn feed(&self, after_ordinal: u64, limit: u32) -> Result<Vec<Event>> {
         validation::page(after_ordinal, limit)?;
-        Ok(page(&self.read()?.events, after_ordinal, limit))
+        let rows = page(&self.read()?.events, after_ordinal, limit);
+        events(rows)
     }
 
     async fn collection(
@@ -247,15 +319,17 @@ impl Store for MemoryStore {
         // For a short tail, checking membership beats opening one iterator
         // per document. For a sparse subscription merge the document indexes.
         if through - after <= ids.len() as u64 {
-            return Ok(data
+            let rows = data
                 .events
                 .range(range)
                 .filter(|(_, e)| {
                     e.stream.branch == branch && ids.contains(e.stream.document_id.as_str())
                 })
                 .take(limit as usize)
-                .map(|(_, e)| e.as_ref().clone())
-                .collect());
+                .map(|(_, row)| row.clone())
+                .collect();
+            drop(data);
+            return events(rows);
         }
         let mut heads = BTreeMap::new();
         for id in ids {
@@ -267,25 +341,27 @@ impl Store for MemoryStore {
                 heads.insert(key, (row, tail));
             }
         }
-        let mut events = Vec::new();
+        let mut rows = Vec::new();
         while let Some((_, (item, mut tail))) = heads.pop_first() {
-            events.push(item.as_ref().clone());
-            if events.len() == limit as usize {
+            rows.push(item.clone());
+            if rows.len() == limit as usize {
                 break;
             }
             if let Some((key, row)) = tail.next() {
                 heads.insert(key, (row, tail));
             }
         }
-        Ok(events)
+        drop(heads);
+        drop(data);
+        events(rows)
     }
     async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
         let keys = validation::positions(ordinals)?;
         let data = self.read()?;
-        Ok(keys
-            .iter()
-            .filter_map(|key| data.events.get(key).map(|row| row.as_ref().clone()))
-            .collect())
+        let rows = keys.iter().filter_map(|key| data.events.get(key).cloned());
+        let rows = rows.collect();
+        drop(data);
+        events(rows)
     }
 
     async fn head(&self) -> Result<u64> {
@@ -312,15 +388,21 @@ impl Store for MemoryStore {
                 .records
                 .iter()
                 .flat_map(|(ns, keys)| {
-                    keys.iter().map(move |(key, r)| StoredRecord {
-                        namespace: ns.clone(),
-                        key: key.clone(),
-                        revision: r.revision,
-                        value: r.value.clone(),
+                    keys.iter().map(move |(key, cell)| {
+                        Ok(StoredRecord {
+                            namespace: ns.clone(),
+                            key: key.clone(),
+                            revision: cell.revision,
+                            value: cell.value()?,
+                        })
                     })
                 })
-                .collect(),
-            events: data.events.values().map(|e| (**e).clone()).collect(),
+                .collect::<Result<_>>()?,
+            events: data
+                .events
+                .values()
+                .map(|row| row.event())
+                .collect::<Result<_>>()?,
             purged: data.purged.iter().cloned().collect(),
         })
     }
@@ -346,16 +428,12 @@ impl MemoryStore {
             ..Default::default()
         };
         for r in snapshot.records {
-            restored.records.entry(r.namespace).or_default().insert(
-                r.key,
-                Arc::new(Record {
-                    revision: r.revision,
-                    value: r.value,
-                }),
-            );
+            let cell = Arc::new(Cell::new(r.revision, r.value)?);
+            let keys = restored.records.entry(r.namespace).or_default();
+            keys.insert(r.key, cell);
         }
         for event in snapshot.events {
-            restored.append(Arc::new(event));
+            restored.append(Arc::new(Row::new(event)?));
         }
         let mut data = self.write()?;
         if data.head != 0 || !data.records.is_empty() || !data.purged.is_empty() {
@@ -374,7 +452,7 @@ fn decide(data: &Data, batch: &Commit) -> Result<Receipt> {
         if let Some(current) = data.record(ns, key) {
             record.revision = current.revision;
             if ns == lease::NAMESPACE {
-                record.value.clone_from(&current.value);
+                record.value = current.value()?;
             }
         }
     }
@@ -410,8 +488,8 @@ fn apply(data: &mut Data, change: &Change) {
 /// What one commit does. Two stores that apply it share its rows.
 pub(crate) struct Change {
     pub head: u64,
-    pub records: Vec<(String, String, Arc<Record>)>,
-    pub events: Vec<Arc<Event>>,
+    pub records: Vec<(String, String, Arc<Cell>)>,
+    pub events: Vec<Arc<Row>>,
     pub purged: Vec<String>,
     /// Deadline of the earliest lease used by the decision. A durable
     /// journal checks this deadline again inside its own transaction.
@@ -419,7 +497,7 @@ pub(crate) struct Change {
     pub valid_until: Option<u64>,
 }
 impl Change {
-    fn new(batch: Commit, receipt: &Receipt) -> Self {
+    fn new(batch: Commit, receipt: &Receipt) -> Result<Self> {
         let valid_until = batch
             .fences
             .iter()
@@ -434,19 +512,19 @@ impl Change {
             .min();
         let records = batch.changes.into_iter().zip(&receipt.revisions);
         let events = batch.appends.into_iter().zip(&receipt.ordinals);
-        Self {
+        Ok(Self {
             head: receipt.head,
             records: records
                 .map(|((ns, key, value), &revision)| {
-                    (ns, key, Arc::new(Record { revision, value }))
+                    Ok((ns, key, Arc::new(Cell::new(revision, value)?)))
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             events: events
-                .map(|(row, &ordinal)| Arc::new(row.at(ordinal)))
-                .collect(),
+                .map(|(row, &ordinal)| Ok(Arc::new(Row::new(row.at(ordinal))?)))
+                .collect::<Result<_>>()?,
             purged: batch.purges,
             valid_until,
-        }
+        })
     }
 }
 
@@ -455,7 +533,7 @@ impl MemoryStore {
     pub(crate) fn decide(&self, batch: Commit) -> Result<(Receipt, Change)> {
         let mut data = self.write()?;
         let receipt = decide(&data, &batch)?;
-        let change = Change::new(batch, &receipt);
+        let change = Change::new(batch, &receipt)?;
         apply(&mut data, &change);
         Ok((receipt, change))
     }
