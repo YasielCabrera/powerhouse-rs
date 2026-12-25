@@ -59,11 +59,11 @@ impl Window {
                     .inner_margin(Margin::symmetric(pad, 22)),
             )
             .show(ui, |ui| {
-                if let Some(err) = self.notice.as_ref().or(self.sync_error.as_ref()).cloned() {
+                if let Some(err) = self.notice.as_ref().or(self.channels.message()).cloned() {
                     ui.horizontal_wrapped(|ui| {
                         if tool(ui, icon::XMARK_LIGHT, "Dismiss").clicked() {
                             self.notice = None;
-                            self.sync_error = None;
+                            self.channels.dismissed = true;
                         }
                         ui.label(text(err, 14., t.destructive));
                     });
@@ -160,7 +160,7 @@ impl Window {
                 let prefs = &self.data.prefs;
                 let (glyph, word, color) = if prefs.offline {
                     (icon::CLOUD_SLASH, "Offline", t.muted_foreground)
-                } else if self.sync_error.is_some() || self.data.holds > 0 {
+                } else if !self.channels.failed.is_empty() || self.data.holds > 0 {
                     (icon::ERROR, "Needs attention", t.destructive)
                 } else if prefs.peers.is_empty() {
                     (icon::CHECK_CIRCLE, "On this device", t.foreground)

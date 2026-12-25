@@ -6,6 +6,7 @@ pub use smoke::Still;
 pub use smoke::capture as save_frame;
 pub use smoke::drive_test_input;
 pub mod account;
+mod catalog;
 mod dialogs;
 mod editor;
 mod editor_bridge;
@@ -243,7 +244,7 @@ impl Desktop {
                     ws.demo().await?;
                 }
                 prepare(&mut ws).await?;
-                ws.snapshot().await
+                session::Start::read(&ws).await
             }
             .await;
             match start {
@@ -281,7 +282,7 @@ impl Desktop {
             native,
             Box::new(|cc| {
                 theme::configure(&cc.egui_ctx);
-                initial.prefs.look.apply(&cc.egui_ctx);
+                initial.look().apply(&cc.egui_ctx);
                 rt.spawn(close_on_request(cc.egui_ctx.clone(), closed.clone()));
                 let (session, task) = session::launch(&rt, workspace, initial, cc.egui_ctx.clone());
                 actor = Some((task, session.commands.clone()));

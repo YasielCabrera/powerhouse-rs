@@ -2,6 +2,7 @@
 //! UI code only sends commands. All reads, files and networking run off the UI thread.
 use crate::{
     ModelInfo,
+    catalog::Catalog,
     save::{self, Access},
     theme::Look,
 };
@@ -12,7 +13,8 @@ use ph_drive::{Kind, Node};
 use ph_runtime::SyncReport;
 use ph_runtime::{Peer, Runtime};
 use ph_sdk::{
-    Action, Document, DocumentKey, Filter, GLOBAL, OperationFilter, Propagation, reactor::Operation,
+    Action, Document, DocumentKey, DriveLayout, Filter, GLOBAL, OperationFilter, Propagation,
+    reactor::Operation,
 };
 use ph_store::Commit;
 use ph_sync::SyncManager;
@@ -284,23 +286,35 @@ impl Workspace {
             .drive(self.prefs.drive.as_ref().context("select a drive")?))
     }
     pub async fn snapshot(&self) -> Result<Snapshot> {
+        Box::pin(self.show(&self.catalog().await?)).await
+    }
+    pub(crate) async fn catalog(&self) -> Result<Catalog> {
+        Catalog::read(&self.runtime.client.read()).await
+    }
+    pub(crate) async fn show(&self, catalog: &Catalog) -> Result<Snapshot> {
         let view = self.runtime.client.read();
         let mut prefs = self.prefs.clone();
-        let accessible = view.find(&Filter::default()).await?;
-        let mut docs: Vec<Item> = accessible.iter().map(Item::from).collect();
-        docs.sort_by_key(|d| d.title.to_lowercase());
-        if prefs
-            .drive
-            .as_ref()
-            .is_some_and(|drive| !docs.iter().any(|doc| doc.key == *drive))
-        {
-            prefs.drive = None;
-            prefs.folder = None;
+        let live = catalog.documents.values().filter(|doc| !doc.deleted());
+        let mut docs: Vec<_> = live
+            .map(|doc| (doc.header.name.to_lowercase(), doc))
+            .collect();
+        docs.sort_by(|(a, left), (b, right)| {
+            let created = |doc: &&Document| doc.header.created_at_utc_iso.clone();
+            a.cmp(b).then_with(|| created(left).cmp(&created(right)))
+        });
+        let docs: Vec<Item> = docs.into_iter().map(|(_, doc)| Item::from(doc)).collect();
+        let mut drive = None;
+        if let Some(key) = &prefs.drive {
+            drive = view.get(key).await?.filter(|doc| doc.key() == *key);
+            if drive.is_none() {
+                prefs.drive = None;
+                prefs.folder = None;
+            }
         }
         let mut folders = vec![];
         let mut nodes = vec![];
-        let visible: Vec<Item> = if let Some(drive) = &prefs.drive {
-            let listing = ph_sdk::listing(&view, drive).await?;
+        let visible: Vec<Item> = if let Some(drive) = &drive {
+            let listing = DriveLayout::read(drive)?.listing(&catalog.documents)?;
             nodes = listing.list(None, None).into_iter().cloned().collect();
             folders = listing
                 .list(None, Some(Kind::Folder))
@@ -320,7 +334,7 @@ impl Workspace {
                 .map(|d| &d.id)
                 .collect::<BTreeSet<_>>();
             docs.iter()
-                .filter(|d| d.key.branch == drive.branch && ids.contains(&d.key.document_id))
+                .filter(|d| ids.contains(&d.key.document_id))
                 .cloned()
                 .collect()
         } else {
@@ -331,10 +345,7 @@ impl Workspace {
         } else {
             None
         };
-        let target = selected
-            .as_ref()
-            .or_else(|| accessible.iter().find(|d| Some(d.key()) == prefs.drive));
-        let sharing = if let Some(doc) = target {
+        let sharing = if let Some(doc) = selected.as_ref().or(drive.as_ref()) {
             Some(crate::sharing::Access::read(&self.runtime.client, doc).await?)
         } else {
             None
@@ -343,9 +354,10 @@ impl Workspace {
             &self.runtime,
             &prefs,
             selected.as_ref(),
-            &accessible,
+            drive.as_ref(),
             &nodes,
-        );
+        )
+        .await?;
         let mut operations = vec![];
         let mut undo = false;
         let mut redo = false;
@@ -407,6 +419,11 @@ impl Workspace {
         Ok(result)
     }
     pub async fn apply(&mut self, cmd: Command) -> Result<()> {
+        // The future has the state of all commands. In a box it does not use
+        // the stack of each caller.
+        Box::pin(self.change(cmd)).await
+    }
+    async fn change(&mut self, cmd: Command) -> Result<()> {
         let c = &self.runtime.client;
         let mut prefs = self.prefs.clone();
         let protected = matches!(cmd, Command::NewProtected { .. });

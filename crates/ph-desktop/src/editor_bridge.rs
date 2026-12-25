@@ -42,44 +42,44 @@ pub(crate) fn active<'a>(
         .map(|(_, editor)| editor)
 }
 
-pub(crate) fn snapshot(
+pub(crate) async fn snapshot(
     rt: &Runtime,
     prefs: &Preferences,
     selected: Option<&Document>,
-    accessible: &[Document],
+    drive: Option<&Document>,
     nodes: &[Node],
-) -> Option<Value> {
-    let doc = selected?;
+) -> Result<Option<Value>> {
+    let Some(doc) = selected else { return Ok(None) };
     let ty = &doc.header.document_type;
-    let editor = active(rt, prefs, ty)?;
+    let Some(editor) = active(rt, prefs, ty) else {
+        return Ok(None);
+    };
     let mut packet = json!({"document": doc.as_ph_document()});
     if editor.options["attachments"] == true {
         packet["attachments"] = json!(true);
     }
-    let mut types = BTreeSet::from([doc.header.document_type.as_str()]);
+    let mut types = BTreeSet::from([doc.header.document_type.clone()]);
+    let file = |node: &&Node| node.kind == Kind::File;
     if editor.options["readDrive"] == true
-        && let Some(key) = &prefs.drive
-        && key.branch == doc.header.branch
-        && nodes
-            .iter()
-            .any(|n| n.kind == Kind::File && n.id == doc.header.id)
-        && let Some(drive) = accessible.iter().find(|d| d.key() == *key)
+        && let Some(drive) = drive
+        && drive.header.branch == doc.header.branch
+        && nodes.iter().filter(file).any(|n| n.id == doc.header.id)
     {
-        let files = nodes
-            .iter()
-            .filter(|n| n.kind == Kind::File)
-            .map(|n| &n.id)
-            .collect::<BTreeSet<_>>();
-        let siblings = accessible
-            .iter()
-            .filter(|d| d.header.branch == key.branch && files.contains(&d.header.id))
-            .collect::<Vec<_>>();
-        let allowed = siblings
-            .iter()
-            .map(|d| &d.header.id)
-            .collect::<BTreeSet<_>>();
-        types.insert(&drive.header.document_type);
-        types.extend(siblings.iter().map(|d| d.header.document_type.as_str()));
+        let view = rt.client.read();
+        let mut allowed = BTreeSet::new();
+        let mut siblings = vec![];
+        types.insert(drive.header.document_type.clone());
+        for node in nodes.iter().filter(file) {
+            let key = DocumentKey::new(&node.id, &drive.header.branch);
+            let Some(found) = view.get(&key).await? else {
+                continue;
+            };
+            types.insert(found.header.document_type.clone());
+            allowed.insert(&node.id);
+            if found.header.id != doc.header.id {
+                siblings.push(found.as_ph_document());
+            }
+        }
         packet["drive"] = drive.as_ph_document();
         packet["folderId"] = json!(prefs.folder);
         packet["nodes"] = json!(
@@ -88,13 +88,7 @@ pub(crate) fn snapshot(
                 .filter(|n| n.kind == Kind::Folder || allowed.contains(&n.id))
                 .collect::<Vec<_>>()
         );
-        packet["driveDocuments"] = json!(
-            siblings
-                .iter()
-                .filter(|d| d.header.id != doc.header.id)
-                .map(|d| d.as_ph_document())
-                .collect::<Vec<_>>()
-        );
+        packet["driveDocuments"] = json!(siblings);
     }
     packet["models"] = json!(
         rt.reactor()
@@ -107,7 +101,7 @@ pub(crate) fn snapshot(
     if rt.account.expires_at.is_some() {
         packet["user"] = json!({"address":rt.account.address, "chainId":rt.account.chain_id, "networkId":rt.account.network_id});
     }
-    Some(packet)
+    Ok(Some(packet))
 }
 
 /// Read operations for the current document. The caller cannot supply a

@@ -100,6 +100,7 @@ An app that used an earlier version of the SDK needs these changes:
 | `ph_desktop::icons` with the names of Phosphor | The names of Connect, such as `icons::TRASH`. `icons::ALL` lists them |
 | `egui_extras` image loaders | Install them in your own window. The SDK has no SVG images anymore |
 | `FontDefinitions::default()` with the fonts of egui | It is empty. Use `Context::add_font` to add a font to the ones of the theme |
+| `Update::Synced` and `SyncError` after each exchange | They come only when something changed. Keep the last one of each channel |
 | A window that is always light | It follows the system. Call `Look::Light.apply(ctx)` in the window factory to keep it light |
 
 The colors, the font and the icons are generated from the TypeScript source, and the `source` profile fails when they no longer agree with it:

@@ -150,8 +150,8 @@ impl DriveLayout {
         &self.folders
     }
 
-    /// The documents that `listing` needs. The caller passes the ones that
-    /// the reader may see, deleted documents included.
+    /// The documents that `listing` uses. The caller passes the ones that
+    /// the reader may see, deleted documents included, and can pass more.
     pub fn files(&self) -> BTreeSet<&str> {
         if self.structured() {
             self.links.keys().map(String::as_str).collect()
@@ -162,8 +162,10 @@ impl DriveLayout {
     pub fn listing(&self, documents: &BTreeMap<String, Document>) -> Result<Listing> {
         let drive = &self.key.document_id;
         if !self.structured() {
-            let children = documents
-                .iter()
+            let children = self
+                .files()
+                .into_iter()
+                .filter_map(|id| documents.get_key_value(id))
                 .map(|(id, doc)| Ok((id.clone(), doc.child(self.links.contains_key(id))?)))
                 .collect::<Result<_>>()?;
             return Ok(self.tree.listing(drive, edges(&self.model), &children));

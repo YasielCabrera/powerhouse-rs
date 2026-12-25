@@ -530,6 +530,20 @@ impl View {
         Ok(Some(doc))
     }
     pub async fn find(&self, filter: &Filter) -> Result<Vec<Document>> {
+        let mut result = Vec::new();
+        self.each(filter, |doc| result.push(doc)).await?;
+        result.sort_by(|a, b| {
+            a.header
+                .created_at_utc_iso
+                .cmp(&b.header.created_at_utc_iso)
+                .then_with(|| a.header.id.cmp(&b.header.id))
+        });
+        Ok(result)
+    }
+    /// Give the documents of `find` to `each` one after the other, in no
+    /// special order. For a caller that keeps only a part of each document,
+    /// because all documents together can need much memory.
+    pub async fn each(&self, filter: &Filter, mut each: impl FnMut(Document)) -> Result<()> {
         let branch = filter.branch.as_deref().unwrap_or("main");
         let mut result = Vec::new();
         let store = self.reactor.store();
@@ -537,7 +551,7 @@ impl View {
         // parent uses its exact edges and never scans unrelated branches.
         if let Some(parent) = &filter.parent_id {
             let Some(doc) = self.get(&DocumentKey::new(parent, branch)).await? else {
-                return Ok(vec![]);
+                return Ok(());
             };
             let keys = doc
                 .relationships
@@ -550,6 +564,7 @@ impl View {
                 let refs = chunk.iter().map(String::as_str).collect::<Vec<_>>();
                 self.project_page(store.lookup(VIEW, &refs).await?, filter, &mut result)
                     .await?;
+                result.drain(..).for_each(&mut each);
                 pause().await;
             }
         } else {
@@ -561,19 +576,14 @@ impl View {
                 let refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
                 self.project_page(store.lookup(VIEW, &refs).await?, filter, &mut result)
                     .await?;
+                result.drain(..).for_each(&mut each);
                 if done {
                     break;
                 }
                 pause().await;
             }
         }
-        result.sort_by(|a, b| {
-            a.header
-                .created_at_utc_iso
-                .cmp(&b.header.created_at_utc_iso)
-                .then_with(|| a.header.id.cmp(&b.header.id))
-        });
-        Ok(result)
+        Ok(())
     }
     async fn project_page(
         &self,
