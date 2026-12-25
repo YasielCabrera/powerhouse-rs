@@ -1,7 +1,12 @@
 //! Durable processor execution for native and browser Reactors. The host
 //! provides a processor and controls which services it is allowed to call.
 mod drives;
+#[cfg(test)]
+extern crate self as ph_processors;
 mod earlier;
+#[cfg(test)]
+#[path = "../tests/common/every.rs"]
+mod every;
 pub use drives::RecordStatus;
 mod factory;
 pub use factory::{DriveFactory, FactoryHost, HandlerFailed};

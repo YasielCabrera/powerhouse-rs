@@ -158,6 +158,23 @@ impl Runner {
         let mut timings = self.timings.lock().unwrap_or_else(|e| e.into_inner());
         timings.entry(id.to_owned()).or_default().clone()
     }
+    /// The same for a reader, who adds nothing.
+    pub(crate) fn known_timing(&self, id: &str) -> Timing {
+        let timings = self.timings.lock().unwrap_or_else(|e| e.into_inner());
+        timings.get(id).cloned().unwrap_or_default()
+    }
+    fn sweep_timings(&self) {
+        let timings = self.timings.lock().unwrap_or_else(|e| e.into_inner());
+        timings
+            .values()
+            .chain([&self.timing])
+            .for_each(Timing::sweep);
+    }
+    /// A processor ended, so nobody asks for its timing any more.
+    pub(crate) fn forget_timing(&self, id: &str) {
+        let mut timings = self.timings.lock().unwrap_or_else(|e| e.into_inner());
+        timings.remove(id);
+    }
     /// What the last failed step reported. A parked processor has its own.
     pub fn last_error(&self) -> Option<String> {
         self.timing.failure().map(|f| f.message)
@@ -623,7 +640,13 @@ impl Runner {
     pub async fn run(&self, cancel: CancellationToken) -> Result<()> {
         let mut events = self.reactor.subscribe();
         let mut backfill = self.backlog().await?;
+        let mut swept = Instant::now();
         loop {
+            // A factory can be busy while some of its processors are not.
+            if swept.elapsed() >= IDLE {
+                self.sweep_timings();
+                swept = Instant::now();
+            }
             backfill |= self.replay_requested.load(Ordering::Acquire);
             if cancel.is_cancelled() {
                 return Ok(());
@@ -682,6 +705,7 @@ impl Runner {
                     _=self.wake.notified()=>{backfill=self.backlog().await?;break;},
                     // An idle processor writes nothing, not even its lease.
                     _=&mut tick=>{
+                        self.sweep_timings();
                         if self.due().await? {
                             break;
                         }
@@ -701,5 +725,38 @@ impl crate::Task for Runner {
     }
     async fn run(&self, stop: CancellationToken) -> Result<()> {
         Runner::run(self, stop).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::every::{Log, client, delete, goal, runner};
+    use ph_sdk::{reactor::MemoryStore, system_models::DRIVE};
+
+    #[tokio::test]
+    async fn the_timing_of_a_processor_ends_with_its_drive() -> Result<()> {
+        let client = client(Arc::new(MemoryStore::default()))?;
+        let one = client.create_named(DRIVE, "One").await?.key();
+        client.create_named(DRIVE, "Two").await?;
+        let runner = runner("every", client.reactor(), &Log::default())?;
+        runner.catch_up().await?;
+        let timed = || runner.timings.lock().unwrap().len();
+        assert_eq!(timed(), 2);
+        delete(&client, &one).await?;
+        runner.catch_up().await?;
+        assert_eq!(timed(), 1);
+        let runners = [runner.clone()];
+        let seen = crate::inspect_processors("processorTiming", "host", 9, &runners, |_| false);
+        assert_eq!(seen.await?["processors"].as_array().unwrap().len(), 1);
+        // A processor that did nothing yet gets no entry from a reader.
+        runner.timings.lock().unwrap().clear();
+        crate::inspect_processors("processorTiming", "host", 9, &runners, |_| false).await?;
+        assert_eq!(timed(), 0);
+        let file = client.create_named(ph_examples::SPRINT, "File").await?;
+        client.apply(&file.key(), goal("one")).await?;
+        runner.catch_up().await?;
+        assert_eq!(timed(), 1);
+        Ok(())
     }
 }

@@ -8,6 +8,10 @@ use std::{
 };
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// The window has 12 buckets of 5 seconds, as in TypeScript.
+const BUCKET_MS: u64 = 5_000;
+const BUCKETS: u64 = 12;
+
 pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -121,6 +125,17 @@ struct State {
     last_error: Option<Failure>,
     run_from: u64,
 }
+impl State {
+    /// Drop what left the window.
+    fn sweep(&mut self, at: u64) {
+        let now = at / BUCKET_MS;
+        let old = |(place, _): &mut (u64, Horizon)| now.saturating_sub(*place) >= BUCKETS;
+        while self.recent.pop_front_if(old).is_some() {}
+        if self.recent.is_empty() {
+            self.recent = VecDeque::new();
+        }
+    }
+}
 #[derive(Default, Clone)]
 pub(crate) struct Timing(Arc<Mutex<State>>);
 impl Timing {
@@ -183,27 +198,32 @@ impl Timing {
             h.live = m.c
         }
         s.total.add(&h);
-        let sec = at / 1000;
+        let place = at / BUCKET_MS;
+        s.sweep(at);
         if let Some((last, bucket)) = s.recent.back_mut()
-            && *last == sec
+            && *last == place
         {
             bucket.add(&h)
         } else {
-            s.recent.push_back((sec, h))
-        }
-        while s.recent.len() > 60 {
-            s.recent.pop_front();
+            s.recent.push_back((place, h))
         }
     }
+    /// A processor without work must not keep the buckets of its last minute.
+    pub fn sweep(&self) {
+        self.state().sweep(now());
+    }
+    #[cfg(test)]
+    fn sweep_at(&self, at: u64) -> usize {
+        let mut state = self.state();
+        state.sweep(at);
+        state.recent.len()
+    }
     pub fn snapshot(&self, name: &str, ordinal: u64, head: u64) -> Value {
-        let state = self.state();
+        let mut state = self.state();
         let at = now();
+        state.sweep(at);
         let mut w = Horizon::default();
-        for (_, bucket) in state
-            .recent
-            .iter()
-            .filter(|(sec, _)| (at / 1000).saturating_sub(*sec) < 60)
-        {
+        for (_, bucket) in &state.recent {
             w.add(bucket);
         }
         let secs = (at.saturating_sub(state.since) as f64 / 1000.0).clamp(1.0, 60.0);
@@ -222,5 +242,30 @@ impl Timing {
             "sinceUtcMs":(state.since>0).then_some(state.since),"total":state.total,"window":w,"windowMs":60000,
             "lastBatch":state.last_batch,"byDocumentType":types,"runFrom":state.run_from,
             "lastErrorTimestampUtcMs":state.last_error.as_ref().map(|e| e.at_ms)})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quiet_processor_keeps_no_buckets() {
+        let timing = Timing::default();
+        let start = now();
+        for _ in 0..100 {
+            let mut work = Measurement::new(false, 0.);
+            work.processed(&["lab/sprint"], work.start, true);
+            timing.record(work, true);
+        }
+        let end = now();
+        assert!((1..=2 + (end - start) / BUCKET_MS).contains(&(timing.sweep_at(end) as u64)));
+        let seen = timing.snapshot("p", 1, 1);
+        assert_eq!(seen["window"]["live"]["opsDelivered"], 100);
+        assert_eq!(timing.sweep_at(end + 60_000), 0);
+        // The totals stay.
+        let seen = timing.snapshot("p", 1, 1);
+        assert_eq!(seen["window"]["live"]["opsDelivered"], 0);
+        assert_eq!(seen["total"]["live"]["opsDelivered"], 100);
     }
 }
