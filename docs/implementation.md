@@ -66,6 +66,11 @@ The log is the only record that cannot be lost. This table tells what the store 
 
 An edit in the `global` or `local` scope continues from the checkpoint in the head, also after a model upgrade, in a group and in a document that names a group. A late action, an undo and a change in another scope need a replay of the complete log.
 
+**A replay of an upgraded document has two steps.** The first one goes through the operations in the order of time and decides which ones are refused. The second one sorts them around the accepted upgrades and [selects the model version](../crates/ph-history/src/upgrades.rs) for each one. Without an upgrade both are one step. An upgraded document has no checkpoint, so each edit replays its history, in these cases:
+
+- A condition in its permissions reads the content of the document.
+- An upgrade names operations that did not arrive yet, or a later upgrade names a lower version.
+
 **The members of a group come from two places.** [Members](../crates/ph-reactor/src/members.rs) describes the records.
 
 - An access check, and an edit that is newer than every change of the group, use the present members in the head of the group. They never read the earlier changes.

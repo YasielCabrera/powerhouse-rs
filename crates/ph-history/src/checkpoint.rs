@@ -3,7 +3,7 @@
 //! belongs to the prefix, so an operation that sorts before it needs a replay.
 use crate::{
     Delta, Document, Evidence, GroupMark, History, Projection, Replay, ReplayOptions, Targets,
-    replay::is_migration,
+    upgrades::is_migration,
 };
 use anyhow::{Context, Result};
 use ph_wire::{
@@ -116,15 +116,24 @@ impl Checkpoint {
     ) -> Result<Option<Self>> {
         // An upgrade can name more operations than this log has, for example
         // while a peer still sends them. The next ones then sort before it.
-        let incomplete = |op: &Operation| {
+        // The same happens to every edit after an upgrade to a higher version
+        // than the present one.
+        let unsettled = |op: &Operation| {
+            let input = &op.action.input;
             is_migration(&op.action)
-                && [GLOBAL, LOCAL].iter().any(|scope| {
-                    op.action.input["revision"][scope]
-                        .as_u64()
-                        .is_some_and(|n| n > p.document.revision(scope).into())
-                })
+                && op.denied_reason.is_none()
+                && (input["toVersion"].as_u64() > Some(p.document.version().into())
+                    || [GLOBAL, LOCAL].iter().any(|scope| {
+                        input["revision"][scope]
+                            .as_u64()
+                            .is_some_and(|n| n > p.document.revision(scope).into())
+                    }))
         };
-        if !p.document.ready() || p.document.deleted() || p.rows.iter().any(incomplete) {
+        if !p.document.ready()
+            || p.document.deleted()
+            || !p.continues
+            || p.rows.iter().any(unsettled)
+        {
             return Ok(None);
         }
         let mut checkpoint = Self {
@@ -273,6 +282,7 @@ impl Replay<'_> {
             revisions,
             targets.clone(),
             evidence,
+            None,
         )?;
         next.checksum = next.seal(&projection.document, &projection.targets)?;
         Ok(Some(Suffix {

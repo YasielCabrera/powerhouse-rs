@@ -143,8 +143,13 @@ impl Registry {
                 .ok_or_else(|| ModelError::Unavailable(format!("{id} v{version}")))
         };
         let source = model(from)?;
-        for scope in ["global", "local"] {
-            source.validate_replayed(scope, &document["state"][scope])?;
+        // Two peers can both upgrade a document from the same version. The
+        // second migration then gets the state of a later version.
+        let present = document["state"]["document"]["version"].as_u64();
+        if present.is_none_or(|version| version == u64::from(from)) {
+            for scope in ["global", "local"] {
+                source.validate_replayed(scope, &document["state"][scope])?;
+            }
         }
         while target != from {
             let next = model(target)?;

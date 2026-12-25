@@ -29,7 +29,13 @@ fn reads_state(node: &Value, scope: &str) -> bool {
 
 /// Whether a grant of these rules depends on the content of the document.
 pub fn reads_on_state(auth: &Value) -> bool {
-    reads(&auth["grants"], |_| true)
+    reads_document(&auth["grants"])
+}
+
+/// Whether a condition in this value, such as the input of an action, reads
+/// the content of the document.
+pub fn reads_document(value: &Value) -> bool {
+    reads(value, |_| true)
 }
 
 fn reads(node: &Value, wanted: impl Fn(&str) -> bool) -> bool {
