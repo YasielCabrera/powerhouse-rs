@@ -22,6 +22,7 @@ use ph_desktop::{
 };
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, mpsc},
 };
@@ -175,7 +176,7 @@ pub fn run(opts: Options) -> Result<()> {
                 priority: None,
                 dialog: None,
                 notice: None,
-                sync_error: None,
+                channels: Channels::default(),
                 syncing: false,
                 journey: capture.map(|file| journey::Test::new(file, exercise, tx)),
                 targets: Default::default(),
@@ -196,10 +197,26 @@ struct Window {
     priority: Option<Priority>,
     dialog: Option<Dialog>,
     notice: Option<String>,
-    sync_error: Option<String>,
+    channels: Channels,
     syncing: bool,
     journey: Option<journey::Test>,
     targets: journey::Targets,
+}
+/// The channels that do not work. The session tells each error only once.
+#[derive(Default)]
+struct Channels {
+    failed: BTreeMap<String, String>,
+    /// The person closed the message. The status still shows the problem.
+    dismissed: bool,
+}
+impl Channels {
+    fn fail(&mut self, channel: String, error: String) {
+        self.failed.insert(channel, error);
+        self.dismissed = false;
+    }
+    fn message(&self) -> Option<&String> {
+        self.failed.values().next().filter(|_| !self.dismissed)
+    }
 }
 impl Window {
     fn send(&self, command: Command) {
@@ -225,18 +242,26 @@ impl Window {
     fn poll(&mut self) {
         for update in self.session.updates.try_iter() {
             match update {
-                Update::Snapshot(data) => self.data = data,
-                Update::Account(client) => self.session.client = client,
+                Update::Snapshot(data) => {
+                    let peers = &data.prefs.peers;
+                    let failed = &mut self.channels.failed;
+                    failed.retain(|id, _| peers.iter().any(|peer| peer.id == *id));
+                    self.data = data;
+                }
+                Update::Account(client) => {
+                    self.session.client = client;
+                    self.channels = Channels::default();
+                }
                 Update::Saved => self.notice = None,
                 Update::Error(err) => self.notice = Some(err),
                 Update::Syncing => self.syncing = true,
-                Update::Synced { .. } => {
+                Update::Synced { channel, .. } => {
                     self.syncing = false;
-                    self.sync_error = None
+                    self.channels.failed.remove(&channel);
                 }
-                Update::SyncError { error, .. } => {
+                Update::SyncError { channel, error } => {
                     self.syncing = false;
-                    self.sync_error = Some(error)
+                    self.channels.fail(channel, error);
                 }
                 Update::Closed => {
                     self.notice = Some("This workspace is now owned by another process.".into())
@@ -261,5 +286,23 @@ impl eframe::App for Window {
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.send(Command::Close);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Channels;
+
+    #[test]
+    fn a_channel_that_works_does_not_hide_another_one_that_fails() {
+        let mut channels = Channels::default();
+        channels.fail("a".into(), "no connection".into());
+        channels.failed.remove("b");
+        assert!(channels.message().is_some());
+        channels.dismissed = true;
+        assert!(channels.message().is_none());
+        assert!(!channels.failed.is_empty());
+        channels.fail("b".into(), "refused".into());
+        assert!(channels.message().is_some());
     }
 }

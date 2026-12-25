@@ -22,6 +22,7 @@ ph-host = { path="../ph-host",optional=true }
 ph-switchboard = {path="../ph-switchboard",default-features=false,optional=true}
 ph-sdk = { path = "../ph-sdk" }
 ph-store = { path = "../ph-store" }
+ph-policy = { path = "../ph-policy" }
 ph-wire = { path = "../ph-wire" }
 ph-model = { path = "../ph-model" }
 ph-sync = { path = "../ph-sync" }

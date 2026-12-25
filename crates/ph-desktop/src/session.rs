@@ -1,3 +1,4 @@
+use crate::catalog::Catalog;
 use crate::egui;
 use crate::workspace::{Command, Snapshot, Workspace};
 use anyhow::{Context, Result};
@@ -10,7 +11,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::mpsc as channel,
+    sync::{broadcast, mpsc as channel},
     task::{JoinHandle, JoinSet},
 };
 #[derive(Clone)]
@@ -84,10 +85,32 @@ pub(crate) fn models(w: &Workspace) -> BTreeMap<String, ModelInfo> {
         })
         .collect()
 }
+/// What a window starts with.
+pub(crate) struct Start {
+    /// Received since before the read of the catalog.
+    events: broadcast::Receiver<Event>,
+    catalog: Catalog,
+    initial: Snapshot,
+}
+impl Start {
+    pub fn look(&self) -> crate::theme::Look {
+        self.initial.prefs.look
+    }
+    pub async fn read(ws: &Workspace) -> Result<Self> {
+        let events = ws.runtime.reactor().subscribe();
+        let catalog = ws.catalog().await?;
+        let initial = ws.show(&catalog).await?;
+        Ok(Self {
+            events,
+            catalog,
+            initial,
+        })
+    }
+}
 pub(crate) fn launch(
     rt: &tokio::runtime::Runtime,
     ws: Workspace,
-    initial: Snapshot,
+    start: Start,
     context: egui::Context,
 ) -> (Session, JoinHandle<Result<()>>) {
     let (sender, receive) = channel::unbounded_channel();
@@ -102,19 +125,75 @@ pub(crate) fn launch(
         updates,
         models: models(&ws),
         did: ws.runtime.key.did().into(),
-        initial: Arc::new(initial),
+        initial: Arc::new(start.initial),
     };
-    let job = rt.spawn(actor(ws, receive, ReturnPath { context, target }));
+    let job = rt.spawn(actor(
+        ws,
+        start.catalog,
+        start.events,
+        receive,
+        ReturnPath { context, target },
+    ));
     (session, job)
 }
 
 type Network = JoinSet<(String, Result<SyncReport>)>;
-fn replicate(ws: &Workspace, tasks: &mut Network, ui: &ReturnPath) {
-    if ws.prefs.offline || ws.prefs.peers.is_empty() || !tasks.is_empty() {
+/// What the window knows about each channel. A window without input draws no
+/// frame, so an exchange that brings nothing new must not send an update.
+#[derive(Default)]
+struct Known {
+    channels: BTreeMap<String, Result<[usize; 5], String>>,
+    announced: bool,
+}
+impl Known {
+    fn held(&self, channel: &str) -> usize {
+        let last = self.channels.get(channel);
+        last.and_then(|result| result.as_ref().ok())
+            .map_or(0, |shown| shown[0])
+    }
+    fn learn(&mut self, channel: &str, result: Result<SyncReport, String>) -> Option<Update> {
+        let shown = result.as_ref().map_err(String::clone).map(|report| {
+            let files = &report.attachments;
+            [
+                report.held,
+                report.received,
+                report.pushed,
+                files.pending,
+                files.failed,
+            ]
+        });
+        let old = self.channels.insert(channel.into(), shown.clone());
+        if !self.announced && old == Some(shown) {
+            return None;
+        }
+        let channel = channel.to_owned();
+        Some(match result {
+            Ok(report) => Update::Synced { channel, report },
+            Err(error) => Update::SyncError { channel, error },
+        })
+    }
+}
+fn replicate(ws: &Workspace, tasks: &mut Network, known: &mut Known, ui: &ReturnPath, asked: bool) {
+    if ws.prefs.offline || ws.prefs.peers.is_empty() {
         return;
     }
-    ui.send(Update::Syncing);
-    for peer in &ws.prefs.peers {
+    if !tasks.is_empty() {
+        // The person wants to see the exchange that already runs.
+        if asked && !known.announced {
+            known.announced = true;
+            ui.send(Update::Syncing);
+        }
+        return;
+    }
+    let peers = &ws.prefs.peers;
+    known
+        .channels
+        .retain(|id, _| peers.iter().any(|peer| peer.id == *id));
+    known.announced = asked || known.channels.len() < peers.len();
+    if known.announced {
+        ui.send(Update::Syncing);
+    }
+    for peer in peers {
         let session = peer.session(&ws.runtime, &ws.sync, Some(&ws.attachments));
         let id = peer.id.clone();
         tasks.spawn(async move {
@@ -125,12 +204,14 @@ fn replicate(ws: &Workspace, tasks: &mut Network, ui: &ReturnPath) {
 }
 async fn actor(
     mut ws: Workspace,
+    mut catalog: Catalog,
+    mut events: broadcast::Receiver<Event>,
     mut commands: channel::UnboundedReceiver<Command>,
     ui: ReturnPath,
 ) -> Result<()> {
     let lost: CancellationToken = ws.runtime.lost();
-    let mut events = ws.runtime.reactor().subscribe();
     let mut network = Network::default();
+    let mut known = Known::default();
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -140,36 +221,44 @@ async fn actor(
             cmd=commands.recv()=>{
                 let Some(cmd)=cmd else{break};
                 if matches!(cmd,Command::Close){break}
-                if matches!(cmd,Command::Sync){replicate(&ws,&mut network,&ui);continue}
+                if matches!(cmd,Command::Sync){replicate(&ws,&mut network,&mut known,&ui,true);continue}
                 if matches!(cmd,Command::EditorRead(..)){ws.apply(cmd).await?;continue}
                 let account=matches!(cmd,Command::Account(_));
                 let reconnect=account||matches!(cmd,Command::Connect(_)|Command::Disconnect(_)|Command::Offline(_));
                 let edited=!matches!(cmd,Command::Refresh|Command::Location{..}|Command::Select(_)|Command::Look(_));
-                if reconnect{network.shutdown().await;}
+                if reconnect{network.shutdown().await;known=Known::default();}
+                if account||matches!(cmd,Command::Refresh){catalog.forget();}
                 let result=ws.apply(cmd).await;
                 if account{ui.send(Update::Account(ws.runtime.client.clone()));}
                 match result {
                     Ok(())=>{
                         if edited{ui.send(Update::Saved);}
-                        if reconnect{replicate(&ws,&mut network,&ui);}
+                        if reconnect{replicate(&ws,&mut network,&mut known,&ui,true);}
                     },
                     Err(error)=>ui.send(Update::Error(format!("{error:#}")))
                 }
             },
-            _=interval.tick()=>{replicate(&ws,&mut network,&ui);continue;},
+            _=interval.tick()=>{replicate(&ws,&mut network,&mut known,&ui,false);continue;},
             event=events.recv()=>{
                 if matches!(event,Ok(Event::Job{..})){continue}
+                catalog.note(event.ok());
             },
-            Some(event)=network.join_next(),if !network.is_empty()=>match event.context("network worker")?{
-                (channel,Ok(report))=>{changed=report.applied>0||report.held>0||report.attachments.downloaded>0;ui.send(Update::Synced{channel,report})},
-                (channel,Err(e))=>{ui.send(Update::SyncError{channel,error:e.to_string()});changed=false;}
+            Some(event)=network.join_next(),if !network.is_empty()=>{
+                let (channel,result)=event.context("network worker")?;
+                let held=known.held(&channel);
+                changed=result.as_ref().is_ok_and(|r|r.applied>0||r.held!=held||r.attachments.downloaded>0);
+                if let Some(update)=known.learn(&channel,result.map_err(|e|e.to_string())){ui.send(update);}
             }
         }
         if changed {
             // Coalesce multiple job and projection notifications. The view,
             // never a broadcast payload, is the source of the next frame.
-            while events.try_recv().is_ok() {}
-            match ws.snapshot().await {
+            catalog.receive(&mut events);
+            let snapshot = async {
+                catalog.refresh(&ws.runtime.client.read()).await?;
+                ws.show(&catalog).await
+            };
+            match snapshot.await {
                 Ok(snapshot) => ui.send(Update::Snapshot(Arc::new(snapshot))),
                 Err(error) => ui.send(Update::Error(error.to_string())),
             }
@@ -177,4 +266,37 @@ async fn actor(
     }
     network.shutdown().await;
     ws.close().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(pushed: usize, polls: usize) -> Result<SyncReport, String> {
+        let operations = serde_json::json!({
+            "polls": polls, "renegotiations": 0, "received": 0, "applied": 0,
+            "rejected": 0, "duplicates": 0, "pushed": pushed, "processed": 0,
+            "acknowledged": 0, "pending": 0, "held": 0, "deadLetters": 0,
+        });
+        Ok(SyncReport {
+            operations: serde_json::from_value(operations).unwrap(),
+            attachments: Default::default(),
+        })
+    }
+
+    /// Each update makes the window draw a frame.
+    #[test]
+    fn an_exchange_that_brings_nothing_new_sends_no_update() {
+        let mut known = Known::default();
+        let failed = || Err("no connection".to_owned());
+        assert!(known.learn("a", report(0, 1)).is_some());
+        assert!(known.learn("a", report(0, 2)).is_none());
+        assert!(known.learn("b", report(0, 1)).is_some());
+        assert!(known.learn("a", report(1, 1)).is_some());
+        assert!(known.learn("a", failed()).is_some());
+        assert!(known.learn("a", failed()).is_none());
+        // The window already shows that an exchange runs, so it needs its end.
+        known.announced = true;
+        assert!(known.learn("a", failed()).is_some());
+    }
 }
