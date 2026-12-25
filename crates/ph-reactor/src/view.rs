@@ -553,7 +553,7 @@ impl View {
         let allowed = self.access(key).await?;
         Ok(Self::filtered(view, &allowed, scopes))
     }
-    fn filtered(
+    pub(crate) fn filtered(
         view: Published,
         allowed: &BTreeSet<String>,
         scopes: Option<&[String]>,
