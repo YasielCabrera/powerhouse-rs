@@ -63,6 +63,8 @@ type Session = {
   address: string;
   token: (url: string) => Promise<string | undefined>;
   trusted: { address: string; key: string };
+  /** Accept the account that each signature names. */
+  trustEveryone?: boolean;
   modelGraphs?: boolean;
   indexDrives?: boolean;
 };
@@ -115,6 +117,7 @@ async function build(
       .withTrustPolicy({
         async authorizeSigner(signer, key) {
           const { app, user } = actionSignerIdentity(signer);
+          if (session.trustEveryone) return app.key === key;
           return (
             app.key === key &&
             session.trusted.key === key &&
