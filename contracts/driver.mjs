@@ -41,14 +41,19 @@ export function expand({ repeat, ...send }) {
   return { ...send, actions };
 }
 
+// A driver loads its whole runtime before its first answer. On a busy computer
+// that takes longer than any later step.
+const START_MS = 120000;
+const STEP_MS = 30000;
 function bounded(promise, label) {
+  const starts = label === "start" || label === "resume";
   let timer;
   return Promise.race([
     promise,
     new Promise((_, reject) => {
       timer = setTimeout(
         () => reject(Error("driver timeout during " + label)),
-        30000,
+        starts ? START_MS : STEP_MS,
       );
     }),
   ]).finally(() => clearTimeout(timer));
