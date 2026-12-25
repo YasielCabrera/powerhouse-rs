@@ -3,9 +3,8 @@
 //! cursor or count gives it away.
 use crate::{FieldRequest, RequestContext, Result, Subgraph, Value, async_trait, json};
 use anyhow::{Context, bail, ensure};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ph_drive::{Kind, Listing, Node};
-use ph_sdk::DocumentKey;
+use ph_drive::{Kind, Node};
+use ph_sdk::{DocumentKey, DrivePages, Page, Place};
 use ph_wire::Fault;
 
 /// The types of TypeScript drives, which a `drive-id` header can name.
@@ -17,15 +16,6 @@ pub struct DriveGraph;
 
 const MAX_PAGE: i64 = 10_000;
 
-fn encode(node: &Node) -> String {
-    URL_SAFE_NO_PAD.encode(json!([node.created, node.id]).to_string())
-}
-fn decode(cursor: &str) -> Result<(i64, String)> {
-    let bytes = URL_SAFE_NO_PAD.decode(cursor).ok();
-    bytes
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .context(Fault::BAD_USER_INPUT.because("invalid paging cursor"))
-}
 fn adapt(node: &Node) -> Value {
     let mut value = json!(node);
     value["__typename"] = json!(match node.kind {
@@ -35,18 +25,20 @@ fn adapt(node: &Node) -> Value {
     value
 }
 /// None unless the caller may read the drive, for whatever reason.
-async fn listing(ctx: &RequestContext, drive: &str) -> Result<Option<Listing>> {
+async fn pages<'a>(ctx: &'a RequestContext, drive: &str) -> Result<Option<DrivePages<'a>>> {
     let key = DocumentKey::main(drive);
     if ctx.get_bare(&key).await?.is_none() || !ctx.is_served(&key, None).await? {
         return Ok(None);
     }
-    Ok(Some(ctx.drive_listing(&key).await?))
+    ctx.drive_pages(&key).await
 }
-async fn page(
-    ctx: &RequestContext,
-    drive: &str,
-    folder: Option<&str>,
+/// One page of a drive, for the fields of both graphs. The cursor is the place
+/// of the last node, so a change before it moves no node into another page.
+pub(crate) async fn page(
+    drive: Option<&DrivePages<'_>>,
+    folder: Option<Option<&str>>,
     args: &Value,
+    adapt: fn(&Node) -> Value,
 ) -> Result<Value> {
     let paging = &args["paging"];
     let limit = paging["limit"].as_i64().unwrap_or(100);
@@ -54,26 +46,23 @@ async fn page(
         (1..=MAX_PAGE).contains(&limit),
         Fault::BAD_USER_INPUT.because(format!("a page holds 1 to {MAX_PAGE} nodes"))
     );
-    let after = match paging["cursor"].as_str() {
-        None | Some("") => None,
-        Some(cursor) => Some(decode(cursor)?),
+    let page = Page {
+        folder,
+        kind: match args["kind"].as_str() {
+            Some("FILE") => Some(Kind::File),
+            Some("FOLDER") => Some(Kind::Folder),
+            _ => None,
+        },
+        after: Place::parse(paging["cursor"].as_str().unwrap_or_default())?,
+        limit: limit as usize,
     };
-    let kind = match args["kind"].as_str() {
-        Some("FILE") => Some(Kind::File),
-        Some("FOLDER") => Some(Kind::Folder),
-        _ => None,
+    let (nodes, next) = match drive {
+        Some(drive) => drive.page(&page).await?,
+        None => Default::default(),
     };
-    let listing = listing(ctx, drive).await?.unwrap_or_default();
-    let mut nodes = listing.list(Some(folder), kind).into_iter().filter(|node| {
-        after
-            .as_ref()
-            .is_none_or(|(created, id)| (node.created, &node.id) > (*created, id))
-    });
-    let results: Vec<_> = nodes.by_ref().take(limit as usize).collect();
-    let more = nodes.next().is_some();
-    let next = results.last().filter(|_| more).map(|node| encode(node));
-    let results: Vec<_> = results.into_iter().map(adapt).collect();
-    Ok(json!({"results":results,"nextCursor":next,"hasMore":more}))
+    let next = next.map(|place| place.cursor());
+    let results: Vec<_> = nodes.iter().map(adapt).collect();
+    Ok(json!({"results":results,"hasMore":next.is_some(),"nextCursor":next}))
 }
 
 #[async_trait]
@@ -119,21 +108,28 @@ impl Subgraph for DriveGraph {
                     "sharingType":local["sharingType"],"availableOffline":local["availableOffline"]}),
                 )
             }
-            "rootNodes" => page(ctx, &text(parent, "id")?, None, args).await,
+            "rootNodes" => {
+                let drive = pages(ctx, &text(parent, "id")?).await?;
+                page(drive.as_ref(), Some(None), args, adapt).await
+            }
             "children" => {
-                let folder = text(parent, "id")?;
-                page(ctx, &text(parent, "driveId")?, Some(&folder), args).await
+                let (drive, folder) = (text(parent, "driveId")?, text(parent, "id")?);
+                let drive = pages(ctx, &drive).await?;
+                page(drive.as_ref(), Some(Some(&folder)), args, adapt).await
             }
             "reactorDriveNode" => {
-                let listing = listing(ctx, &text(args, "driveId")?).await?;
-                let node = listing.as_ref().and_then(|l| l.get(args["id"].as_str()?));
-                Ok(node.map(adapt).unwrap_or_default())
+                let Some(drive) = pages(ctx, &text(args, "driveId")?).await? else {
+                    return Ok(Value::Null);
+                };
+                let node = drive.node(&text(args, "id")?).await?;
+                Ok(node.as_ref().map(adapt).unwrap_or_default())
             }
             "reactorDriveDescendants" => {
-                let listing = listing(ctx, &text(args, "driveId")?).await?;
-                let root = text(args, "root")?;
-                let nodes = listing.iter().flat_map(|l| l.descendants(&root));
-                Ok(nodes.map(adapt).collect())
+                let Some(drive) = pages(ctx, &text(args, "driveId")?).await? else {
+                    return Ok(json!([]));
+                };
+                let nodes = drive.descendants(&text(args, "root")?).await?;
+                Ok(nodes.iter().map(adapt).collect())
             }
             other => bail!("unknown field {other}"),
         }

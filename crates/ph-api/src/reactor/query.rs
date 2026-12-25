@@ -4,6 +4,7 @@ use ph_drive::Kind;
 use ph_reactor::{Job, OperationFilter};
 use ph_sync::{Poll, Role};
 use ph_wire::Fault;
+use std::collections::BTreeSet;
 
 pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> Result<Value> {
     if !args["consistency"].is_null() {
@@ -26,41 +27,39 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
                 models.push(json!({"id":kind,"name":name,"namespace":name.as_str().and_then(|n|n.split('/').next()),
                     "version":null,"specification":model.api_specification()}));
             }
-            discovery_page(models, paging, true)
+            let paging = Paging::of_models(paging)?;
+            let more = paging.range.end < models.len();
+            let page = models.into_iter().skip(paging.range.start);
+            let page = page.take(paging.range.len()).collect();
+            Ok(paging.answer(page, more))
         }
         "document" => {
             let key = key(args, &["idOrSlug", "identifier"])?;
             let options = search(args)?;
             let doc = ctx.read_document(&key, options.scopes.as_deref()).await?;
-            let children = ctx.view.related(&doc.key(), false, Some("child")).await?;
-            let readable = ctx.reader();
+            let key = doc.key();
+            let children = ctx.edge_page(&key, false, Some("child"), true, 0..usize::MAX);
+            let mut seen = BTreeSet::new();
             let child_ids: Vec<_> = children
+                .await?
+                .0
                 .into_iter()
-                .map(|child| child.header.id)
-                .filter(|id| readable(id))
+                .map(|edge| edge.target_id)
+                .filter(|id| seen.insert(id.clone()))
                 .collect();
             Ok(json!({"document":gql_document(&doc),"childIds":child_ids}))
         }
         "findDocuments" => {
-            let filter = search(args)?;
+            let mut filter = search(args)?;
+            filter.parent_id = filter.parent_id.filter(|id| !id.is_empty());
+            filter.document_type = filter.document_type.filter(|kind| !kind.is_empty());
             ensure!(
-                filter.parent_id.as_deref().is_some_and(|id| !id.is_empty())
-                    || filter
-                        .document_type
-                        .as_deref()
-                        .is_some_and(|ty| !ty.is_empty()),
+                filter.parent_id.is_some() || filter.document_type.is_some(),
                 Fault::INTERNAL.because("Failed to find documents: No search criteria provided")
             );
-            let mut docs = ctx.find(&filter).await?;
-            if filter.parent_id.is_none() && filter.document_type.is_some() {
-                docs.sort_by(|a, b| {
-                    b.header
-                        .last_modified_at_utc_iso
-                        .cmp(&a.header.last_modified_at_utc_iso)
-                        .then(a.header.id.cmp(&b.header.id))
-                });
-            }
-            discovery_page(docs.iter().map(gql_document).collect(), paging, false)
+            let paging = Paging::of(paging)?;
+            let (docs, more) = ctx.find_page(&filter, paging.range.clone()).await?;
+            Ok(paging.answer(docs.iter().map(gql_document).collect(), more))
         }
         "documentOutgoingRelationships"
         | "documentIncomingRelationships"
@@ -74,35 +73,18 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             };
             let doc = ctx.require_bare(&key).await?;
             let kind = args["relationshipType"].as_str();
-            let edges = ctx.view.edges(&doc.key(), incoming, kind).await?;
             let scopes = search(args)?.scopes;
-            let readable = ctx.reader();
-            let mut result = vec![];
-            for edge in edges {
-                let target = if incoming {
-                    &edge.source_id
-                } else {
-                    &edge.target_id
-                };
-                if !readable(target) {
-                    continue;
-                }
-                if field.ends_with("Edges") {
-                    result.push(json!(edge));
-                } else if let Some(doc) = ctx
-                    .view
-                    .get_scopes(
-                        &DocumentKey::new(target, &key.branch),
-                        scopes.as_deref(),
-                        false,
-                    )
-                    .await?
-                {
-                    result.push(gql_document(&doc));
-                }
+            let paging = Paging::of(paging)?;
+            let (key, range) = (doc.key(), paging.range.clone());
+            if field.ends_with("Edges") {
+                let page = ctx.edge_page(&key, incoming, kind, false, range);
+                let (edges, more) = page.await?;
+                let edges = edges.iter().map(|edge| json!(edge)).collect();
+                return Ok(paging.answer(edges, more));
             }
-            ctx.valid()?;
-            discovery_page(result, paging, false)
+            let page = ctx.related_page(&key, incoming, kind, scopes.as_deref(), range);
+            let (docs, more) = page.await?;
+            Ok(paging.answer(docs.iter().map(gql_document).collect(), more))
         }
         "jobStatus" => {
             let id = id(args, &["jobId"])?;
@@ -251,53 +233,37 @@ pub(super) async fn operations(
     )
 }
 
+fn adapt(node: &ph_drive::Node) -> Value {
+    let mut value = json!(node);
+    value["__typename"] = json!(match node.kind {
+        Kind::File => "DriveFileNode",
+        Kind::Folder => "DriveFolderNode",
+    });
+    value
+}
 async fn drive(ctx: &RequestContext, field: &str, args: &Value) -> Result<Value> {
     let key = DocumentKey::main(id(args, &["driveId"])?);
-    if ctx.get_bare(&key).await?.is_none() {
+    let Some(drive) = ctx.drive_pages(&key).await? else {
         return Ok(match field {
             "driveNode" => Value::Null,
             "driveDescendants" => json!([]),
             _ => json!({"results":[],"nextCursor":null,"hasMore":false}),
         });
-    }
-    let listing = ctx.drive_listing(&key).await?;
-    let adapt = |n: &ph_drive::Node| {
-        let mut value = json!(n);
-        value["__typename"] = if n.kind == Kind::File {
-            "DriveFileNode"
-        } else {
-            "DriveFolderNode"
-        }
-        .into();
-        value
     };
-    match field {
-        "driveNode" => Ok(listing
-            .get(id(args, &["id"])?)
-            .map(adapt)
-            .unwrap_or_default()),
-        "driveDescendants" => Ok(json!(
-            listing
-                .descendants(id(args, &["root"])?)
-                .into_iter()
-                .map(adapt)
-                .collect::<Vec<_>>()
-        )),
-        _ => {
-            let kind = match args["kind"].as_str() {
-                Some("FILE") => Some(Kind::File),
-                Some("FOLDER") => Some(Kind::Folder),
-                _ => None,
-            };
-            let nodes: Vec<_> = listing
-                .list(args.get("parentFolder").map(Value::as_str), kind)
-                .into_iter()
-                .map(adapt)
-                .collect();
-            let (start, end) = window(nodes.len(), &args["paging"])?;
-            Ok(
-                json!({"results":nodes[start..end],"hasMore":end<nodes.len(),"nextCursor":(end<nodes.len()).then(||end.to_string())}),
-            )
+    let answer = match field {
+        "driveNode" => {
+            let node = drive.node(id(args, &["id"])?).await?;
+            node.as_ref().map(adapt).unwrap_or_default()
         }
-    }
+        "driveDescendants" => {
+            let nodes = drive.descendants(id(args, &["root"])?).await?;
+            nodes.iter().map(adapt).collect()
+        }
+        _ => {
+            let folder = args.get("parentFolder").map(Value::as_str);
+            crate::drives::page(Some(&drive), folder, args, adapt).await?
+        }
+    };
+    ctx.valid()?;
+    Ok(answer)
 }

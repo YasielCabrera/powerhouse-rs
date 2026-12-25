@@ -1,7 +1,14 @@
 use super::*;
 use crate::jobs::job;
-use ph_sdk::{OperationFilter, Subject, View};
+use ph_sdk::{OperationFilter, Subject, View, Window};
 use ph_wire::Fault;
+fn window(range: &Range<usize>) -> Window<'static> {
+    Window {
+        offset: range.start,
+        limit: range.len(),
+        visible: &|_| true,
+    }
+}
 impl Service {
     /// Only the owning worker can present a reactor notification. Resolve
     /// it under the current tab's authority before anything crosses its port.
@@ -107,9 +114,17 @@ impl Service {
             }
             "find" => {
                 self.consistent(&a[4]).await?;
-                let docs = self
-                    .view(&a[1])?
-                    .find(&search(&a[0], &a[1])?)
+                let (view, filter) = (self.view(&a[1])?, search(&a[0], &a[1])?);
+                let listed = a[0]["ids"].is_array() || a[0]["slugs"].is_array();
+                if !listed && (filter.document_type.is_some() || filter.parent_id.is_some()) {
+                    let range = range(&a[2])?;
+                    let (docs, more) = view.find_page(&filter, &window(&range)).await?;
+                    let docs = docs.iter().map(|d| d.as_ph_document()).collect();
+                    let next = more.then(|| range.end.to_string());
+                    return Ok(Some(self.result_page(call, 2, docs, next)?));
+                }
+                let docs = view
+                    .find(&filter)
                     .await?
                     .into_iter()
                     .filter(|d| selected(&a[0], d))
@@ -150,26 +165,25 @@ impl Service {
                 let view = self.view(&a[2])?;
                 let target = key(&a[0], &a[2])?;
                 let kind = a[1].as_str();
-                let items = if name.ends_with("Edges") {
-                    view.edges(&target, incoming, kind)
-                        .await?
-                        .iter()
-                        .map(|e| json!(e))
-                        .collect()
+                let only_edges = name.ends_with("Edges");
+                let range = range(&a[3])?;
+                let window = window(&range);
+                let page = view.edge_page(&target, incoming, kind, !only_edges, &window);
+                let (edges, more) = page.await?;
+                let items = if only_edges {
+                    edges.iter().map(|edge| json!(edge)).collect()
                 } else {
-                    let mut out = vec![];
+                    let ids = edges.into_iter().map(|edge| match incoming {
+                        true => edge.source_id,
+                        false => edge.target_id,
+                    });
+                    let ids: Vec<_> = ids.collect();
                     let requested = scopes(&a[2])?;
-                    for d in view.related(&target, incoming, kind).await? {
-                        if let Some(doc) = view
-                            .get_scopes(&d.key(), requested.as_deref(), false)
-                            .await?
-                        {
-                            out.push(doc.as_ph_document());
-                        }
-                    }
-                    out
+                    let docs = view.documents(&ids, &target.branch, requested.as_deref());
+                    let docs = docs.await?;
+                    docs.iter().map(|doc| doc.as_ph_document()).collect()
                 };
-                self.page(call, items, 3)?
+                self.result_page(call, 3, items, more.then(|| range.end.to_string()))?
             }
             "getJobStatus" | "waitForJob" => {
                 let id = a[0]

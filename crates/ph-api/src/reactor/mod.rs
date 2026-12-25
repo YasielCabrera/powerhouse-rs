@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use ph_reactor::{Document, DocumentKey, Filter};
 use ph_wire::Fault;
 use serde_json::{Value, json};
+use std::ops::Range;
 
 pub struct ReactorGraph;
 #[async_trait]
@@ -39,58 +40,57 @@ impl Subgraph for ReactorGraph {
     }
 }
 
-// The Reactor resolvers distinguish "no paging supplied" (the TS
-// client's options have cursor "0") from a first explicit page (cursor "").
-// The SDL's offset is not forwarded by those resolvers. Operation and drive
-// paging use different adapters and are handled separately.
-fn discovery_page(items: Vec<Value>, paging: &Value, models: bool) -> Result<Value> {
-    let cursor = paging["cursor"].as_str().unwrap_or_default();
-    let requested = paging["limit"].as_i64().unwrap_or_default();
-    let default = cursor.is_empty() && requested == 0;
-    let limit = if default {
-        if models { items.len() } else { 100 }
-    } else if requested == 0 {
-        10
-    } else {
-        ensure!(
-            (1..=10_000).contains(&requested),
-            Fault::BAD_USER_INPUT.because("invalid page limit")
-        );
-        requested as usize
-    };
-    let start = if cursor.is_empty() {
-        0
-    } else if models {
-        cursor.parse().unwrap_or(0)
-    } else {
-        cursor
-            .parse::<usize>()
-            .context(Fault::INTERNAL.because("invalid cursor"))?
-    }
-    .min(items.len());
-    let end = start.saturating_add(limit).min(items.len());
-    Ok(
-        json!({"items":items[start..end],"hasNextPage":end<items.len(),"hasPreviousPage":default||!cursor.is_empty(),
-        "cursor":(end<items.len()).then(||end.to_string())}),
-    )
+/// Which part of a list a client asks for.
+///
+/// The Reactor resolvers distinguish "no paging supplied" (the TS
+/// client's options have cursor "0") from a first explicit page (cursor "").
+/// The SDL's offset is not forwarded by those resolvers. Operation and drive
+/// paging use different adapters and are handled separately.
+struct Paging {
+    range: Range<usize>,
+    previous: bool,
 }
-
-fn window(len: usize, paging: &Value) -> Result<(usize, usize)> {
-    let offset = paging["offset"].as_i64().unwrap_or(0);
-    let limit = paging["limit"].as_i64().unwrap_or(100);
-    ensure!(
-        offset >= 0 && (1..=10_000).contains(&limit),
-        Fault::BAD_USER_INPUT.because("invalid page bounds")
-    );
-    let cursor = paging["cursor"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::parse::<usize>)
-        .transpose()
-        .context(Fault::BAD_USER_INPUT.because("invalid page cursor"))?
-        .unwrap_or_default();
-    let start = cursor.saturating_add(offset as usize).min(len);
-    Ok((start, start.saturating_add(limit as usize).min(len)))
+impl Paging {
+    fn of(paging: &Value) -> Result<Self> {
+        let cursor = paging["cursor"].as_str().unwrap_or_default();
+        let start = match cursor {
+            "" => 0,
+            _ => cursor
+                .parse()
+                .context(Fault::INTERNAL.because("invalid cursor"))?,
+        };
+        Self::new(paging, start, 100)
+    }
+    /// The models have no limit of their own, and a cursor that is not a
+    /// number starts at the first one.
+    fn of_models(paging: &Value) -> Result<Self> {
+        let cursor = paging["cursor"].as_str().unwrap_or_default();
+        Self::new(paging, cursor.parse().unwrap_or(0), usize::MAX)
+    }
+    fn new(paging: &Value, start: usize, all: usize) -> Result<Self> {
+        let first = paging["cursor"].as_str().unwrap_or_default().is_empty();
+        let requested = paging["limit"].as_i64().unwrap_or_default();
+        let default = first && requested == 0;
+        let limit = if default {
+            all
+        } else if requested == 0 {
+            10
+        } else {
+            ensure!(
+                (1..=10_000).contains(&requested),
+                Fault::BAD_USER_INPUT.because("invalid page limit")
+            );
+            requested as usize
+        };
+        Ok(Self {
+            range: start..start.saturating_add(limit),
+            previous: default || !first,
+        })
+    }
+    fn answer(&self, items: Vec<Value>, more: bool) -> Value {
+        json!({"items":items,"hasNextPage":more,"hasPreviousPage":self.previous,
+            "cursor":more.then(||self.range.end.to_string())})
+    }
 }
 
 pub(crate) fn gql_document(doc: &Document) -> Value {

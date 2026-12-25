@@ -49,5 +49,6 @@ hex.workspace=true
 tokio = {version="1",features=["sync","macros"]}
 
 [dev-dependencies]
+ph-store = { path = "../ph-store" }
 ph-examples={path="../ph-examples"}
 tokio.workspace=true

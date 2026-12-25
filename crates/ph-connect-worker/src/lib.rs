@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use ph_sdk::{Client, DocumentKey, Filter};
 use ph_sync::SyncManager;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{collections::BTreeMap, ops::Range, sync::Mutex};
 use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u32 = 4;
@@ -55,6 +55,19 @@ fn key(identifier: &Value, branch: &Value) -> Result<DocumentKey> {
 }
 fn scopes(view: &Value) -> Result<Option<Vec<String>>> {
     Ok(serde_json::from_value(view["scopes"].clone())?)
+}
+fn page_size(paging: &Value) -> Result<usize> {
+    let limit = paging["limit"].as_u64().unwrap_or(100) as usize;
+    ensure!((1..=10_000).contains(&limit), "invalid page size");
+    Ok(limit)
+}
+/// The part of a list that the page asks for.
+fn range(paging: &Value) -> Result<Range<usize>> {
+    let start = match paging["cursor"].as_str().unwrap_or_default() {
+        "" => 0,
+        cursor => cursor.parse::<usize>().context("InvalidCursor")?,
+    };
+    Ok(start..start.saturating_add(page_size(paging)?))
 }
 fn search(args: &Value, view: &Value) -> Result<Filter> {
     Ok(Filter {
@@ -112,27 +125,10 @@ impl Service {
         }
     }
     fn page(&self, call: &Call<'_>, entries: Vec<Value>, slot: usize) -> Result<Value> {
-        let paging = &call.args[slot];
-        let cursor = paging["cursor"].as_str().unwrap_or_default();
-        let offset = if cursor.is_empty() {
-            0
-        } else {
-            cursor.parse::<usize>().context("InvalidCursor")?
-        };
-        let limit = paging["limit"].as_u64().unwrap_or(100) as usize;
-        ensure!((1..=10_000).contains(&limit), "invalid page size");
-        let more = offset.saturating_add(limit) < entries.len();
-        let results = entries
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .collect::<Vec<_>>();
-        self.result_page(
-            call,
-            slot,
-            results,
-            more.then(|| (offset + limit).to_string()),
-        )
+        let range = range(&call.args[slot])?;
+        let next = (range.end < entries.len()).then(|| range.end.to_string());
+        let results = entries.into_iter().skip(range.start).take(range.len());
+        self.result_page(call, slot, results.collect(), next)
     }
     fn result_page(
         &self,

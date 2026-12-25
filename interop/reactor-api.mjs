@@ -308,6 +308,48 @@ try {
       controls[name] = a.errors.map((e) => [e.extensions?.code, e.message]);
     await compare(name, canonical(a), canonical(b));
   }
+  // Follow the cursor of each server through three pages.
+  for (let n = 0; n < 4; n++) await ts.create("lab/sprint");
+  await rs.sync("suite", ts, drive);
+  for (const [name, field] of Object.entries({
+    pagesByType: 'findDocuments(search:{type:"lab/sprint"}',
+    pagesByParent: "findDocuments(search:{parentId:$drive}",
+    pagesOutgoing:
+      'documentOutgoingRelationships(sourceIdOrSlug:$drive,relationshipType:"child"',
+    pagesOutEdges: "documentOutgoingRelationshipEdges(sourceIdOrSlug:$drive",
+  })) {
+    const items = name === "pagesOutEdges" ? "targetId" : "id";
+    const [a, b] = await Promise.all(
+      [ts, rs].map(async (peer) => {
+        const pages = [];
+        for (let cursor = ""; cursor !== null && pages.length < 4;) {
+          const reply = await send(
+            peer,
+            "query Pages(" +
+              (field.includes("$drive") ? "$drive:String!," : "") +
+              "$cursor:String){page:" +
+              field +
+              ",paging:{limit:2,cursor:$cursor}){items{" +
+              items +
+              "} " +
+              page +
+              "}}",
+            field.includes("$drive") ? { drive, cursor } : { cursor },
+          );
+          pages.push(canonical(reply));
+          cursor = reply.data?.page?.cursor ?? null;
+        }
+        return pages;
+      }),
+    );
+    assert.equal(b.length, 3, name + " " + preview(b));
+    assert.ok(b.every(({ data }) => data.page.items.length === 2));
+    if (name === "pagesByParent") {
+      // TypeScript drops the cursor of this search, so its other pages are lost.
+      assert.equal(a.length, 1, name + " " + preview(a));
+      await compare(name, a[0].data.page.items, b[0].data.page.items);
+    } else await compare(name, a, b);
+  }
   // Per-model API uses a distinct projection and typed operations.
   const typed = (q, v) =>
     Promise.all(
