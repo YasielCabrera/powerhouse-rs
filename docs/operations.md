@@ -792,7 +792,7 @@ The command converts the old records, deletes expired receipts and gives the fre
 
 The first start also converts the rows of analytics sources, if analytics is on. The server moves them before it accepts requests. It writes "preparing the stored analytics rows for this version" to the log. Connect does it in the browser before the first use.
 
-**The first start also writes the indexes for the pages of drives and searches.** They need about 1.6 KB for each file in a drive. The server does this before it accepts requests, and Connect before it opens the store. The log says `preparing the pages of the stored drives`. It reads each document once and writes small commits. After a stop, the next start goes on. No operation, name or permission changes.
+**The first start also writes the indexes for the pages of drives and searches.** They need about 1.6 KB for each file in a drive, and about 0.3 KB more for each document since the index has its ID, slug, type, revision and times. A store that already has these indexes gets the new part at its first start. The server does this before it accepts requests, and Connect before it opens the store. The log says `preparing the pages of the stored drives`. It reads each document once and writes small commits. After a stop, the next start goes on. No operation, name or permission changes.
 
 **The permissions of each document have a record of their own now.** The first start of this version divides the one record of the earlier version, and the log says so. It keeps every permission and takes less than a second for some thousand documents. The start works for a server with document permissions and for all others.
 
@@ -803,7 +803,7 @@ The first start also converts the rows of analytics sources, if analytics is on.
 - A package that counted on seeing one drive only must [select the documents itself](packages.md#write-a-processor).
 - Processors exist once for each drive, and not for each branch of a drive. The positions of other branches are dropped, and the log names them.
 
-**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` ``, `this version cannot read the stored records, version 4` or an unsupported schema version. This holds from the first step of the conversion on. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
+**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` ``, `this version cannot read the stored records, version 5` or an unsupported schema version. This holds from the first step of the conversion on. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
 
 ### Tested load
 

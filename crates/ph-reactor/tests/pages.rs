@@ -4,10 +4,10 @@ use anyhow::{Context, Result};
 use ph_drive::{Kind, Listing, Node};
 use ph_reactor::{
     Action, Creation, DocumentKey, DriveLayout, DrivePages, Filter, MemoryStore, Page, Place,
-    Reactor, Store, View, Window,
+    Reactor, Store, Subject, View, Window,
 };
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, Relationship, millis_iso, parse_millis, timestamp};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering::SeqCst},
@@ -732,5 +732,154 @@ async fn a_large_drive_of_an_earlier_version_is_prepared_in_steps() -> Result<()
     }
     // The version, three steps of the drive, its file, and the end.
     assert!(stops >= 6, "{stops}");
+    Ok(())
+}
+
+/// A change moves a document to the front of the rows that the list reads.
+#[tokio::test]
+async fn a_change_during_a_list_of_all_documents_loses_none() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open(store.clone())?;
+    // The first document is not in the first 512 rows.
+    let first = create(&r, FILE, "Notes").await?;
+    for n in 0..515 {
+        create(&r, FILE, &format!("Notes {n}")).await?;
+    }
+    let (view, filter) = (r.local(), Filter::default());
+    let window = Window {
+        offset: 0,
+        limit: 3,
+        visible: &|_| true,
+    };
+    let expected = view.find_ids(&filter, &window).await?;
+    assert_eq!(expected.0[0], first.document_id);
+    let pause = Pause {
+        namespace: "reactor.recent",
+        read: Arc::default(),
+        resume: Arc::default(),
+    };
+    *store.pause.lock().unwrap() = Some(pause.clone());
+    let edit = async {
+        pause.read.notified().await;
+        let goal = Action::new("SET_GOAL", json!({"goal":"Plan"}));
+        send(&r, &first, vec![goal]).await?;
+        pause.resume.notify_one();
+        Ok(())
+    };
+    let (found, ()) = tokio::try_join!(view.find_ids(&filter, &window), edit)?;
+    assert_eq!(found, expected);
+    Ok(())
+}
+
+async fn summaries(view: &View) -> Result<BTreeMap<String, Value>> {
+    let (mut all, mut after) = (BTreeMap::new(), None);
+    loop {
+        for summary in view.summaries("main", &mut after).await? {
+            all.insert(summary.id.clone(), serde_json::to_value(summary)?);
+        }
+        if after.is_none() {
+            return Ok(all);
+        }
+    }
+}
+/// The summaries say of each document what the document itself says.
+async fn compare_summaries(view: &View) -> Result<usize> {
+    let mut expected = BTreeMap::new();
+    for document in view.find(&Filter::default()).await? {
+        let header = document.as_ph_document()["header"].clone();
+        let pick = |name: &str| header[name].clone();
+        // The document also names a scope that has no operations.
+        let revision = pick("revision");
+        let used = revision.as_object().context("no revision")?.iter();
+        let used: BTreeMap<_, _> = used.filter(|(_, count)| **count != json!(0)).collect();
+        let summary = json!({
+            "id":pick("id"), "slug":pick("slug"), "branch":pick("branch"),
+            "documentType":pick("documentType"), "revision":used,
+            "createdAtUtcIso":pick("createdAtUtcIso"),
+            "lastModifiedAtUtcIso":pick("lastModifiedAtUtcIso"),
+        });
+        expected.insert(document.header.id, summary);
+    }
+    assert_eq!(summaries(view).await?, expected);
+    let ids: Vec<_> = expected.keys().cloned().collect();
+    let some = view.summaries_of("main", &ids).await?;
+    assert_eq!(some.len(), expected.len());
+    for summary in some {
+        assert_eq!(serde_json::to_value(&summary)?, expected[&summary.id]);
+    }
+    Ok(expected.len())
+}
+
+#[tokio::test]
+async fn a_summary_tells_only_what_its_reader_may_see() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let me = r.identity().user().address.clone();
+    let grant = |id: &str, scope: &str, principal: Value| {
+        json!({"id":id,"effect":"allow","description":"","principal":principal,
+            "capability":{"can":"read","scope":scope}})
+    };
+    let own = |scope: &str| grant(scope, scope, json!({"address":me}));
+    let part = grant("everyone", GLOBAL, json!({"anyone":true}));
+    let mut files = vec![];
+    for n in 0..4 {
+        let file = create(&r, FILE, &format!("Notes {n}")).await?;
+        let rename = Action::new("SET_GOAL", json!({"goal":"Plan"}));
+        send(&r, &file, vec![rename]).await?;
+        files.push(file);
+    }
+    let all = vec![own(DOCUMENT), own(AUTH), own(GLOBAL)];
+    for (file, grants) in [
+        (&files[1], all.clone()),
+        (&files[2], [all, vec![part]].concat()),
+    ] {
+        let rules = json!({"version":1,"grants":grants});
+        send(
+            &r,
+            file,
+            vec![Action::scoped(AUTH, "INITIALIZE_AUTH", rules)],
+        )
+        .await?;
+    }
+    let delete = json!({"documentId":files[3].document_id});
+    let delete = Action::scoped(DOCUMENT, "DELETE_DOCUMENT", delete);
+    send(&r, &files[3], vec![delete]).await?;
+    assert_eq!(compare_summaries(&r.local()).await?, 3);
+    assert_eq!(compare_summaries(&r.view(Subject::default())).await?, 2);
+    Ok(())
+}
+
+/// The version before the summaries kept only the order of the documents.
+#[tokio::test]
+async fn a_store_without_summaries_gets_them_once() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open(store.clone())?;
+    for n in 0..5 {
+        create(&r, FILE, &format!("Notes {n}")).await?;
+    }
+    let expected = summaries(&r.local()).await?;
+    let mut image = store.export().await?;
+    let mut rows = 0;
+    for record in &mut image.records {
+        if record.namespace == "reactor.recent" {
+            record.value = Some(json!(true));
+            rows += 1;
+        }
+    }
+    assert_eq!(rows, 5);
+    // The next start prepares the rows.
+    let mut older = image.clone();
+    let mut version = older.records.iter_mut();
+    let version = version.find(|r| r.namespace == "reactor.settings" && r.key == "records");
+    version.context("no version")?.value = Some(json!(4));
+    let older = Watched::new(Arc::new(MemoryStore::resume(older)?));
+    assert_eq!(summaries(&open(older.clone())?.local()).await?, expected);
+    older.take();
+    let again = open(older.clone())?;
+    assert_eq!(summaries(&again.local()).await?, expected);
+    assert_eq!(older.take().written, 0);
+    again.check().await?.passed()?;
+    // An earlier version that still runs can write such a row later.
+    let mixed = open(Arc::new(MemoryStore::resume(image)?))?;
+    assert_eq!(summaries(&mixed.local()).await?, expected);
     Ok(())
 }

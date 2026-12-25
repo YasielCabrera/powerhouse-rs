@@ -73,3 +73,98 @@ async fn a_page_reads_the_same_in_a_small_and_in_a_large_drive() -> Result<()> {
     assert_eq!(small, large);
     Ok(())
 }
+
+async fn shelf(documents: usize) -> Result<(Service, Arc<Watched>, Vec<String>)> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let s = Service::new(Client::new(reactor.build()?));
+    let mut ids = vec![];
+    for n in 0..documents {
+        let made = s
+            .client
+            .create_named(ph_examples::SPRINT, &format!("{n}"))
+            .await?;
+        ids.push(made.header.id);
+    }
+    store.take();
+    store.take_documents();
+    Ok((s, store, ids))
+}
+fn listed(page: &Value) -> Vec<String> {
+    let rows = page["results"].as_array().into_iter().flatten();
+    let ids = rows.filter_map(|row| row["header"]["id"].as_str());
+    ids.map(str::to_owned).collect()
+}
+
+#[tokio::test]
+async fn a_search_for_one_document_reads_only_that_one() -> Result<()> {
+    let mut work = vec![];
+    for documents in [10, 1000] {
+        let (s, store, ids) = shelf(documents).await?;
+        let wanted = &ids[documents / 2];
+        let key = ph_sdk::DocumentKey::new(wanted, "main").storage_key();
+        for search in [json!({"ids":[wanted]}), json!({"slugs":[wanted]})] {
+            let found = s.call("tab", "read.find", json!([search])).await?;
+            assert_eq!(listed(&found), std::slice::from_ref(wanted), "{search}");
+            assert_eq!(store.take_documents(), std::slice::from_ref(&key));
+            work.push(store.take().read);
+        }
+        // As in TypeScript, an empty list of slugs asks for nothing more.
+        let both = json!([{"ids":[wanted], "slugs":[]}]);
+        let found = s.call("tab", "read.find", both).await?;
+        assert_eq!(listed(&found), std::slice::from_ref(wanted));
+        let both = json!([{"ids":[wanted], "slugs":[wanted]}]);
+        let refused = s.call("tab", "read.find", both).await;
+        let refused = refused.err().context("both were taken")?.to_string();
+        let expected = "Cannot use both ids and slugs in the same search";
+        assert!(refused.contains(expected), "{refused}");
+        // The answer for the list of a tab has no content of a document.
+        let args = json!([{}, {"ids":[wanted, "missing"]}]);
+        let found = s.call("tab", "internal.summaries", args).await?;
+        let rows = found["results"].as_array().context("no results")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], json!(wanted));
+        assert!(rows[0].get("state").is_none(), "{}", rows[0]);
+        store.take();
+        store.take_documents();
+    }
+    assert_eq!(work[..2], work[2..]);
+    assert!(work.iter().all(|reads| *reads <= 8), "{work:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_pages_of_all_documents_load_each_one_once() -> Result<()> {
+    let (s, store, mut ids) = shelf(5000).await?;
+    let (mut found, mut cursor) = (vec![], json!(""));
+    while !cursor.is_null() {
+        let args = json!([{}, null, {"limit":1000,"cursor":cursor}]);
+        let page = s.call("tab", "read.find", args).await?;
+        assert!(listed(&page).len() <= 1000);
+        found.extend(listed(&page));
+        cursor = page["nextCursor"].clone();
+    }
+    found.sort();
+    ids.sort();
+    assert_eq!(found, ids);
+    let mut loaded = store.take_documents();
+    assert_eq!(loaded.len(), 5000);
+    loaded.sort();
+    loaded.dedup();
+    assert_eq!(loaded.len(), 5000);
+
+    // The list of a tab loads none of them.
+    let (mut count, mut after) = (0, Value::Null);
+    loop {
+        let args = json!([{}, {"after":after}]);
+        let page = s.call("tab", "internal.summaries", args).await?;
+        count += page["results"].as_array().map_or(0, Vec::len);
+        after = page["after"].clone();
+        if after.is_null() {
+            break;
+        }
+    }
+    assert_eq!(count, 5000);
+    assert_eq!(store.take_documents(), Vec::<String>::new());
+    Ok(())
+}

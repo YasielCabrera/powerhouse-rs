@@ -8,6 +8,7 @@ import { bindCredentials } from "./credentials.mjs";
 import { appKey } from "./identity.mjs";
 import { walletPolicy, accountId, profileNamespace } from "./session.mjs";
 import { Network } from "./network.mjs";
+import { eventLimit, Listings, Subscription } from "./listings.mjs";
 import { binary } from "./binary.mjs";
 import { attachmentLimits } from "./transfer.mjs";
 import { ProcessorOwner } from "./processors.mjs";
@@ -84,13 +85,6 @@ function warnModels(info) {
 function abortError() {
   return new DOMException("Operation aborted", "AbortError");
 }
-// A connection that waits for more events than this gets the current state of
-// its subscriptions instead of them. The same limit holds for the messages that
-// a tab gets after its last sign of life.
-const eventLimit = 1024;
-// Moves with every operation of a document.
-const stamp = ({ header }) =>
-  JSON.stringify([header.revision, header.lastModifiedAtUtcIso]);
 const writing = (method) =>
   method.startsWith("write.") ||
   /^(?:drives\.)?(create|execute|upgrade|undo$|redo$|rename|set|add|update|remove|move|delete|load|copy)/.test(
@@ -133,6 +127,7 @@ export class ReactorHost {
     this.fileLimits = attachmentLimits(options);
     this.network = new Network(this);
     this.typescript = new TypescriptStore(this);
+    this.listings = new Listings(this);
   }
   serial(fn) {
     const job = this.tasks.then(fn);
@@ -150,7 +145,6 @@ export class ReactorHost {
     return {
       port: port1,
       id: connection.session,
-      update: (event) => connection.update(event),
       close: () => connection.close(false),
     };
   }
@@ -511,8 +505,7 @@ export class ReactorHost {
     instance.listen((raw) => {
       if (this.closed || this.updating || instance !== this.instance) return;
       const event = JSON.parse(raw);
-      this.processors.update(event);
-      for (const client of this.clients) client.update(event);
+      this.listings.update(event);
       if (event.type === "CREATED") this.arrived(event.key);
       if (event.type !== "JOB")
         this.network.edited(event.key?.documentId ?? event.id);
@@ -536,8 +529,7 @@ export class ReactorHost {
     try {
       const parents = await this.call("network", "internal.parents", [keys]);
       for (const key of parents)
-        for (const client of this.clients)
-          client.update({ type: "UPDATED", key });
+        this.listings.update({ type: "UPDATED", key, placed: true });
     } catch (error) {
       if (!this.closed && !this.updating && instance === this.instance)
         console.error("The drives of new documents are not known", error);
@@ -713,21 +705,32 @@ export class Connection {
     if (!this.closed) this.port.postMessage(msg);
   }
   resetSubscriptions() {
-    this.subs.clear();
+    for (const id of [...this.subs.keys()]) this.drop(id);
+    this.waiting = [];
     for (const dispose of this.live.values()) dispose();
     this.live.clear();
     this.held.clear();
     for (const controller of this.pending.values()) controller.abort();
     this.host.instance?.forget(this.session);
   }
+  drop(id) {
+    const sub = this.subs.get(id);
+    this.subs.delete(id);
+    sub?.close();
+  }
   // A tab sends a ping every two seconds. Without one its port only collects
   // messages, because the tab stands still.
   takes() {
     if (this.pings && this.unread >= eventLimit && !this.behind) {
       this.behind = true;
-      this.waiting = [];
+      this.fold();
     }
     return !this.behind;
+  }
+  // Keeps only which documents changed. The tab gets the current ones later.
+  fold() {
+    for (const [sub, event, known] of this.waiting) sub.miss(event, known);
+    this.waiting = [];
   }
   notify(msg) {
     this.unread++;
@@ -738,7 +741,7 @@ export class Connection {
     if (!this.behind) return;
     this.behind = false;
     for (const [id, results] of this.held) this.show(id, results);
-    this.refresh();
+    this.deliver();
   }
   // Each result of a live query replaces the one before.
   show(id, results) {
@@ -757,141 +760,44 @@ export class Connection {
     if (notify && !this.host.clients.size)
       this.host.options.onIdle?.(this.host);
   }
-  update(event) {
-    if (!this.ready || this.closed || !this.takes()) return;
-    if (event.type === "RESYNC") {
-      this.refresh();
-      return;
-    }
-    if (event.type === "JOB" || event.type === "SIGNATURE_REFUSED") return;
-    const targets = [...this.subs.values()];
-    if (!targets.length) return;
-    if (this.waiting.length >= eventLimit) {
-      this.refresh();
-      return;
-    }
-    this.waiting.push(async (current) => {
-      for (const sub of targets) {
-        const { id, search = {}, view = {} } = sub;
-        if (this.subs.get(id) !== sub) continue;
-        try {
-          if (event.key && (view?.branch ?? "main") !== event.key.branch)
-            continue;
-          const change = await this.host.call(this.session, "internal.change", [
-            event,
-            search,
-            view,
-          ]);
-          if (!this.takes() || !current() || this.subs.get(id) !== sub)
-            continue;
-          if (!change) {
-            // Evict a stale visible row after loss of access. Never expose
-            // a newly hidden identifier or an unauthorized relationship.
-            if (
-              ["UPDATED", "DELETED"].includes(event.type) &&
-              sub.seen.delete(event.key.documentId)
-            )
-              this.gone(id, event.key.documentId);
-            continue;
-          }
-          if (change.type === "deleted") {
-            const seen = sub.seen.delete(change.context.childId);
-            if (!seen && change.context.purged) continue;
-          }
-          for (const doc of change.documents)
-            sub.seen.set(doc.header.id, stamp(doc));
-          this.notify({ k: "event", id, change });
-        } catch (error) {
-          this.fail(id, error);
-        }
-      }
-    });
+  // A document of this subscription changed. Without a limit, a slow tab would
+  // collect the changes.
+  notice(sub, event, known) {
+    if (!this.ready || this.closed) return;
+    if (this.waiting.length >= eventLimit) this.fold();
+    if (!this.takes() || sub.holds(event)) sub.miss(event, known);
+    else this.waiting.push([sub, event, known]);
     this.deliver();
   }
-  // One event after the other. `current` is false when a refresh replaces the
-  // events.
+  next() {
+    for (const sub of this.subs.values()) {
+      const missed = sub.next();
+      if (missed) return missed;
+    }
+    return this.waiting.shift();
+  }
+  // One change after the other.
   async deliver() {
     if (this.delivering) return;
     this.delivering = true;
-    while (!this.closed && (this.stale || this.waiting.length)) {
-      if (this.stale) {
-        this.stale = false;
-        this.waiting = [];
-        await this.resend();
-        continue;
+    while (!this.closed && this.takes()) {
+      const late = [...this.subs.values()].find((sub) => sub.recounts);
+      const change = late ? [late] : this.next();
+      if (!change) break;
+      const [sub, event, known] = change;
+      if (!sub.active) continue;
+      try {
+        if (late) await sub.compare();
+        else if (!(await sub.project(event, known))) sub.miss(event, known);
+      } catch (error) {
+        sub.fail(error);
       }
-      const { waiting } = this;
-      await waiting.shift()(() => !this.closed && waiting === this.waiting);
     }
     this.delivering = false;
   }
   fail(id, error) {
-    this.subs.delete(id);
+    this.drop(id);
     this.post({ k: "sub-err", id, error: errorInfo(error) });
-  }
-  gone(id, childId) {
-    const change = { type: "deleted", documents: [], context: { childId } };
-    this.notify({ k: "event", id, change });
-  }
-  // Events were lost, or too many of them wait. The worker still has the
-  // current state, so the page needs no reload, which would lose open forms.
-  refresh() {
-    this.stale = true;
-    this.waiting = [];
-    this.deliver();
-  }
-  // Sends each document that changed once.
-  async resend() {
-    for (const sub of [...this.subs.values()]) {
-      const { id, search, view, seen, opening } = sub;
-      const active = () =>
-        !this.closed && this.subs.get(id) === sub && this.takes();
-      const missing = new Set(seen.keys());
-      const compare = async (search) => {
-        for await (const doc of this.found(search, view)) {
-          if (!active()) return;
-          const known = seen.get(doc.header.id);
-          missing.delete(doc.header.id);
-          const next = stamp(doc);
-          if (known === next) continue;
-          seen.set(doc.header.id, next);
-          const type = known || opening ? "updated" : "created";
-          if (type === "created")
-            this.host.arrived({
-              documentId: doc.header.id,
-              branch: view?.branch ?? "main",
-            });
-          this.notify({ k: "event", id, change: { type, documents: [doc] } });
-        }
-      };
-      try {
-        await compare(search);
-        // A change during the search can move a document to a page that was
-        // read before.
-        if (active() && missing.size)
-          await compare({ ...search, ids: [...missing] });
-        for (const childId of missing) {
-          if (!active()) break;
-          seen.delete(childId);
-          this.gone(id, childId);
-        }
-      } catch (error) {
-        if (active()) this.fail(id, error);
-      }
-    }
-  }
-  async *found(search, view) {
-    const call = (method, args) => this.host.call(this.session, method, args);
-    let page = await call("read.find", [
-      search,
-      view,
-      { cursor: "", limit: 1000 },
-    ]);
-    while (true) {
-      yield* page.results;
-      if (!page.nextToken) return;
-      page = await call("page", page.nextToken);
-    }
   }
   message(msg) {
     if (!msg || this.closed) return;
@@ -937,7 +843,7 @@ export class Connection {
       return;
     }
     if (k === "unsub") {
-      this.subs.delete(id);
+      this.drop(id);
       this.pending.get(id)?.abort();
       return;
     }
@@ -1124,19 +1030,13 @@ export class Connection {
       return this.host.network.op(method, args);
     }
     if (k === "sub") {
-      const { search, view } = msg;
-      const sub = { id, search, view, seen: new Map(), opening: true };
+      this.drop(id);
+      const sub = new Subscription(this, msg);
       this.subs.set(id, sub);
       try {
-        for await (const doc of this.found(search, view)) {
-          if (signal.aborted) break;
-          // An event that came first is newer than this row.
-          if (!sub.seen.has(doc.header.id))
-            sub.seen.set(doc.header.id, stamp(doc));
-        }
-        sub.opening = false;
+        await sub.open();
       } catch (error) {
-        this.subs.delete(id);
+        this.drop(id);
         throw error;
       }
       return;

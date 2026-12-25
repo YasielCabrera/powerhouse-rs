@@ -97,7 +97,6 @@ function adapter(owner, spec, channel, db, analyticsStore, report) {
         running--;
       }
     },
-    update: (event) => connection.update(event),
     async close() {
       try {
         if (!running) await session.lifecycle("onDisconnect");
@@ -154,9 +153,6 @@ export class ProcessorOwner {
       await db.close().catch(() => {});
       throw error;
     }
-  }
-  update(event) {
-    for (const item of this.active.values()) item.update(event);
   }
   async run(instance, name, signal) {
     let delay = 100;

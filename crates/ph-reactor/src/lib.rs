@@ -23,6 +23,7 @@ mod drives;
 mod execution;
 mod index;
 pub use drives::{DrivePages, Page, Place};
+pub use index::Summary;
 mod inspection;
 mod jobs;
 mod scheduler;

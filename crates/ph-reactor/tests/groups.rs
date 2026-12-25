@@ -863,7 +863,7 @@ async fn an_earlier_store_is_converted_once() -> Result<()> {
         let image = old.store.export().await?;
         let version = old.store.get("reactor.settings", "records").await?;
         // From the first commit on, the version before this one refuses it.
-        assert_eq!(version.value, Some(json!(if stops == 0 { 1 } else { 4 })));
+        assert_eq!(version.value, Some(json!(if stops == 0 { 1 } else { 5 })));
         let new = Lab::on(MemoryStore::resume(image)?, lab.owner.clone())?;
         let check = new.r.check().await?;
         check.passed()?;

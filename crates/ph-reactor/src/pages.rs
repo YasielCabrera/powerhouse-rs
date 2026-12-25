@@ -1,9 +1,10 @@
 //! One page of a search or of the relationships of a document. The entries of
 //! the indexes say which documents belong to the page, and only these are read.
 use crate::{
-    Document, DocumentKey, Edge, Filter, View,
-    index::{CARD, Card, RECENT, placed, recent_prefix},
-    links::Linked,
+    Document, DocumentKey, Edge, Filter, SLUG, VIEW, View,
+    index::{CARD, Card, RECENT, Summary, recent_id, recent_prefix},
+    links::{Linked, Published},
+    view::pause,
 };
 use anyhow::{Context, Result};
 use ph_history::EdgeChange;
@@ -57,27 +58,116 @@ enum Walk {
 
 impl View {
     /// The documents of a type, the last changed one first, or the documents
-    /// below a parent, in the order of their relationships. They come without
-    /// their own relationships. The result also says whether more follow.
+    /// below a parent, in the order of their relationships. Without both, all
+    /// documents in the order of their creation. They come without their own
+    /// relationships. The result also says whether more follow.
     pub async fn find_page(
         &self,
         filter: &Filter,
         window: &Window<'_>,
     ) -> Result<(Vec<Document>, bool)> {
         let branch = filter.branch.as_deref().unwrap_or("main");
+        let (ids, more) = self.find_ids(filter, window).await?;
+        let documents = self.documents(&ids, branch, filter.scopes.as_deref());
+        Ok((documents.await?, more))
+    }
+    /// The IDs of the documents of `find_page`. It reads no document except the
+    /// parent.
+    pub async fn find_ids(
+        &self,
+        filter: &Filter,
+        window: &Window<'_>,
+    ) -> Result<(Vec<String>, bool)> {
+        let branch = filter.branch.as_deref().unwrap_or("main");
         let kind = filter.document_type.as_deref();
-        let (ids, more) = if let Some(parent) = &filter.parent_id {
+        Ok(if let Some(parent) = &filter.parent_id {
             let key = DocumentKey::new(parent, branch);
             let edges = self.walk(&key, Wanted::Children(kind), window).await?;
             let (edges, more) = window.cut(edges);
             let ids = edges.into_iter().map(|edge| edge.target_id);
             (ids.collect(), more)
-        } else {
-            let kind = kind.context("a page needs a type or a parent")?;
+        } else if let Some(kind) = kind {
             window.cut(self.latest(branch, kind, window).await?)
-        };
-        let documents = self.documents(&ids, branch, filter.scopes.as_deref());
-        Ok((documents.await?, more))
+        } else {
+            window.cut(self.oldest(branch, window).await?)
+        })
+    }
+
+    /// The next documents of a branch without their content, at most 512, in
+    /// no special order. `after` is `None` at the start and again at the end.
+    /// A document that changes meanwhile can be missing.
+    pub async fn summaries(
+        &self,
+        branch: &str,
+        after: &mut Option<String>,
+    ) -> Result<Vec<Summary>> {
+        self.reactor.verify_profile().await?;
+        let prefix = recent_prefix(branch, None);
+        let store = self.reactor.store();
+        let rows = store.scan(RECENT, &prefix, after.as_deref(), 512).await?;
+        *after = (rows.len() == 512)
+            .then(|| rows.last().map(|row| row.key.clone()))
+            .flatten();
+        let (mut found, mut unknown) = (vec![], vec![]);
+        for row in rows {
+            // An earlier version can still write a row without a summary.
+            match serde_json::from_value(row.value) {
+                Ok(summary) => found.push(summary),
+                Err(_) => unknown.extend(recent_id(&row.key).map(str::to_owned)),
+            }
+        }
+        let mut found = self.permit(branch, found).await?;
+        if !unknown.is_empty() {
+            found.extend(self.summaries_of(branch, &unknown).await?);
+        }
+        Ok(found)
+    }
+    /// The summaries of the documents with these IDs.
+    pub async fn summaries_of(&self, branch: &str, ids: &[String]) -> Result<Vec<Summary>> {
+        let keys = ids.iter().map(|id| DocumentKey::new(id, branch));
+        let keys: BTreeSet<_> = keys.map(|key| key.storage_key()).collect();
+        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+        self.reactor.verify_profile().await?;
+        let mut found = vec![];
+        for keys in keys.chunks(64) {
+            for row in self.reactor.store().lookup(VIEW, keys).await? {
+                let document = Published::parse(row.value)?.document;
+                if document.ready() && !document.deleted() {
+                    found.push(Summary::of(&document));
+                }
+            }
+            pause().await;
+        }
+        self.permit(branch, found).await
+    }
+    /// Leave out what the reader may not see.
+    async fn permit(&self, branch: &str, summaries: Vec<Summary>) -> Result<Vec<Summary>> {
+        let keys = summaries.iter().map(|s| DocumentKey::new(&s.id, branch));
+        let readable = self.scopes_of(&keys.collect::<Vec<_>>()).await?;
+        let readable = readable
+            .into_iter()
+            .map(|(key, scopes)| (key.document_id, scopes));
+        let readable: BTreeMap<_, _> = readable.collect();
+        let summaries = summaries.into_iter().filter_map(|mut summary| {
+            let scopes = readable.get(&summary.id)?;
+            summary.revision.retain(|scope, _| scopes.contains(scope));
+            Some(summary)
+        });
+        Ok(summaries.collect())
+    }
+
+    /// The IDs of the documents with these slugs, in the same order. Slugs that
+    /// no document has are left out.
+    pub async fn ids_of_slugs(&self, branch: &str, slugs: &[String]) -> Result<Vec<String>> {
+        let keys: Vec<_> = slugs
+            .iter()
+            .map(|slug| DocumentKey::new(slug, branch).storage_key())
+            .collect();
+        let names: Vec<_> = keys.iter().map(String::as_str).collect();
+        self.reactor.verify_profile().await?;
+        let mut found = self.reactor.found::<String>(SLUG, &names).await?;
+        let ids = keys.iter().filter_map(|key| Some(found.remove(key)?.1));
+        Ok(ids.collect())
     }
 
     /// The relationships of a document whose other documents the reader may
@@ -117,6 +207,41 @@ impl View {
         Ok(found)
     }
 
+    async fn oldest(&self, branch: &str, window: &Window<'_>) -> Result<Vec<String>> {
+        let (mut all, mut seen, mut after) = (vec![], BTreeSet::new(), None);
+        loop {
+            let summaries = self.summaries(branch, &mut after).await?;
+            // A change during the read can also show a document twice.
+            all.extend(summaries.into_iter().filter(|s| seen.insert(s.id.clone())));
+            if after.is_none() {
+                break;
+            }
+            pause().await;
+        }
+        // One that changed during the read moved in front of it. The entries of
+        // the types never move.
+        let mut missing = vec![];
+        loop {
+            let keys = self.reactor.documents(branch, None, &mut after).await?;
+            for key in keys {
+                let id = DocumentKey::from_storage_key(&key)?.document_id;
+                missing.extend((!seen.contains(&id)).then_some(id));
+            }
+            if after.is_none() {
+                break;
+            }
+        }
+        all.extend(self.summaries_of(branch, &missing).await?);
+        let shown = all.into_iter().filter(|s| (window.visible)(&s.id));
+        let mut shown: Vec<_> = shown.map(|s| (s.created_at_utc_iso, s.id)).collect();
+        shown.sort();
+        Ok(shown
+            .into_iter()
+            .take(window.end())
+            .map(|(_, id)| id)
+            .collect())
+    }
+
     async fn latest(
         &self,
         branch: &str,
@@ -124,7 +249,7 @@ impl View {
         window: &Window<'_>,
     ) -> Result<Vec<String>> {
         self.reactor.verify_profile().await?;
-        let prefix = recent_prefix(branch, document_type);
+        let prefix = recent_prefix(branch, Some(document_type));
         let (mut found, mut after) = (vec![], None);
         while found.len() < window.end() {
             let count = window.next(found.len());
@@ -133,8 +258,8 @@ impl View {
             let rows = rows.await?;
             let done = rows.len() < count;
             after = rows.last().map(|row| row.key.clone());
-            let ids = rows.iter().map(|row| placed(&row.key[prefix.len()..]));
-            let ids = ids.map(|place| Ok(place.context("invalid order of a type")?.1));
+            let ids = rows.iter().map(|row| recent_id(&row.key));
+            let ids = ids.map(|id| id.context("invalid order of a type"));
             let ids = ids.collect::<Result<Vec<_>>>()?;
             let ids = ids.into_iter().filter(|id| (window.visible)(id));
             let keys: Vec<_> = ids.map(|id| DocumentKey::new(id, branch)).collect();

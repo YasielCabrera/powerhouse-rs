@@ -23,7 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const ACCESS: &str = "reactor.access";
 /// `<document>`, what a listing shows of it, from the read view.
 pub(crate) const CARD: &str = "reactor.card";
-/// `<branch>:<hash of the type>:<time>:<id>`, the newest change first.
+/// `<branch>:<hash of the type>:<time>:<id>`, the newest change first. Its value
+/// is the summary of the document.
 pub(crate) const RECENT: &str = "reactor.recent";
 /// `<drive>`, how far the entries of its nodes are.
 pub(crate) const DRIVE: &str = "reactor.drive";
@@ -74,6 +75,34 @@ impl Access {
             state[AUTH] = self.auth.clone();
         }
         state
+    }
+}
+
+/// A document without its content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Summary {
+    pub id: String,
+    pub slug: String,
+    pub document_type: String,
+    pub branch: String,
+    /// The length of each stream.
+    pub revision: BTreeMap<String, u32>,
+    pub created_at_utc_iso: String,
+    pub last_modified_at_utc_iso: String,
+}
+impl Summary {
+    pub(crate) fn of(document: &Document) -> Self {
+        let header = &document.header;
+        Self {
+            id: header.id.clone(),
+            slug: header.slug.clone(),
+            document_type: header.document_type.clone(),
+            branch: header.branch.clone(),
+            revision: document.revisions.clone(),
+            created_at_utc_iso: header.created_at_utc_iso.clone(),
+            last_modified_at_utc_iso: header.last_modified_at_utc_iso.clone(),
+        }
     }
 }
 
@@ -253,19 +282,29 @@ pub(crate) fn placed(place: &str) -> Option<(i64, &str)> {
     let created = u64::from_str_radix(created, 16).ok()?;
     Some(((created ^ (1 << 63)) as i64, id))
 }
-pub(crate) fn recent_prefix(branch: &str, document_type: &str) -> String {
+/// All documents of a branch, or only those of one type.
+pub(crate) fn recent_prefix(branch: &str, document_type: Option<&str>) -> String {
     let branch = URL_SAFE_NO_PAD.encode(branch);
-    format!("{branch}:{}:", short(&json!(document_type)))
+    match document_type {
+        Some(kind) => format!("{branch}:{}:", short(&json!(kind))),
+        None => format!("{branch}:"),
+    }
+}
+/// The ID of the document in a key.
+pub(crate) fn recent_id(key: &str) -> Option<&str> {
+    let place = key.splitn(3, ':').nth(2)?;
+    placed(place).map(|(_, id)| id)
 }
 /// `None` for a document that a search never finds.
-fn recent(document: &Document) -> Option<String> {
+fn recent(document: &Document) -> Option<(String, Value)> {
     if !document.ready() || document.deleted() {
         return None;
     }
     let header = &document.header;
-    let prefix = recent_prefix(&header.branch, &header.document_type);
+    let prefix = recent_prefix(&header.branch, Some(&header.document_type));
     let changed = parse_millis(&header.last_modified_at_utc_iso).unwrap_or_default();
-    Some(format!("{prefix}{}", place(!changed, &header.id)))
+    let key = format!("{prefix}{}", place(!changed, &header.id));
+    Some((key, json!(Summary::of(document))))
 }
 /// Whether nodes of this model have entries.
 fn is_drive(model: &str) -> bool {
@@ -339,21 +378,20 @@ impl<'a> Index<'a> {
         batch: &mut Commit,
     ) -> Result<()> {
         let (old, new) = (previous.and_then(recent), recent(document));
-        if let Some(old) = old.as_ref().filter(|old| Some(*old) != new.as_ref()) {
+        if let Some((old, _)) = &old
+            && new.as_ref().is_none_or(|(new, _)| new != old)
+        {
             batch.delete(RECENT, old);
         }
-        if let Some(new) = new
-            && (old.as_ref() != Some(&new)
-                || (repair.is_some()
-                    && self
-                        .reactor
-                        .store()
-                        .get(RECENT, &new)
-                        .await?
-                        .value
-                        .is_none()))
-        {
-            batch.put(RECENT, new, json!(true));
+        if let Some((key, summary)) = new {
+            let mut known = old.is_some_and(|old| old.0 == key && old.1 == summary);
+            if known && repair.is_some() {
+                let stored = self.reactor.store().get(RECENT, &key).await?;
+                known = stored.value.as_ref() == Some(&summary);
+            }
+            if !known {
+                batch.put(RECENT, key, summary);
+            }
         }
         self.card(document).await?;
         self.place(previous, document, links, repair, u32::MAX)
@@ -627,7 +665,7 @@ impl<'a> Index<'a> {
         let name = key.storage_key();
         batch.delete(ACCESS, &name);
         if let (_, Some(view)) = self.reactor.published(&name).await?
-            && let Some(recent) = recent(&view.document)
+            && let Some((recent, _)) = recent(&view.document)
         {
             batch.delete(RECENT, recent);
         }
@@ -849,9 +887,9 @@ impl Reactor {
             };
             let Published { document, links } = Published::parse(value)?;
             batch.guard(VIEW, &name, view.revision);
-            batch
-                .changes
-                .extend(recent(&document).map(|key| (RECENT.to_owned(), key, Some(json!(true)))));
+            if let Some((key, summary)) = recent(&document) {
+                batch.put(RECENT, key, summary);
+            }
             let mut index = Index::new(self);
             index.card(&document).await?;
             let complete = index.place(None, &document, links, None, CHUNK).await?;
@@ -912,7 +950,8 @@ impl Reactor {
                 continue;
             };
             let recent = recent(&view.document);
-            let missing = recent.is_some_and(|key| latest.remove(&key).is_none());
+            let missing =
+                recent.is_some_and(|(key, summary)| latest.remove(&key).as_ref() != Some(&summary));
             if unread.contains(&row.key) {
                 continue;
             }
@@ -941,8 +980,7 @@ impl Reactor {
             }
         }
         for key in latest.keys() {
-            let place = key.splitn(3, ':').nth(2).and_then(placed);
-            let id = place.map_or(key.as_str(), |(_, id)| id);
+            let id = recent_id(key).unwrap_or(key);
             let branch = key.split(':').next().unwrap_or_default();
             let branch = URL_SAFE_NO_PAD.decode(branch).unwrap_or_default();
             let key = DocumentKey::new(id, String::from_utf8_lossy(&branch));
