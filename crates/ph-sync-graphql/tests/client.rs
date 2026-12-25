@@ -1,7 +1,9 @@
 //! The client against a real server, and against answers that no client may
 //! accept.
 use anyhow::Result;
+use futures::{SinkExt, StreamExt};
 use ph_api::{ApiBuilder, Host};
+use ph_identity::{AppKey, Claims};
 use ph_sdk::{Action, Client, Reactor, Registry, system_models};
 use ph_sync::{Remote, SyncManager};
 use ph_sync_graphql::{DriveLinkError, Graphql, Refused};
@@ -11,11 +13,16 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+};
+use tokio_tungstenite::tungstenite::{
+    Message,
+    handshake::server::{ErrorResponse, Request, Response},
+    protocol::{CloseFrame, frame::coding::CloseCode},
 };
 
 fn models() -> Result<Registry> {
@@ -257,4 +264,105 @@ async fn an_operation_with_too_many_levels_does_not_hold_up_its_page() -> Result
         .map(|refused| refused.status);
     assert_eq!(status, Some(400), "{error}");
     server.stop().await
+}
+
+const CHANGES: &str = "subscription{documentChanges{type}}";
+
+#[tokio::test]
+async fn a_subscriber_learns_that_its_token_ended() -> Result<()> {
+    let host = Host::open(Reactor::memory(models()?)?);
+    let key = AppKey::generate();
+    let address = "0x00000000000000000000000000000000000000a1";
+    let claims = Claims {
+        address: address.into(),
+        app_key: key.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    host.credentials.grant(&claims, None)?;
+    let server = ph_api::serve(ApiBuilder::new(host).build()?, "127.0.0.1:0".parse()?).await?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let token = key.bearer(address, "eip155", 1, now, 3, None)?;
+    let peer = Graphql::new(&format!("http://{}/graphql/r", server.address))?
+        .authenticated(move || Ok(token.clone()));
+
+    let mut changes = peer
+        .subscribe(CHANGES, json!({}), "documentChanges")
+        .await?;
+    let end = tokio::time::timeout(Duration::from_secs(20), changes.next()).await?;
+    let error = end.expect("an end without a reason").unwrap_err();
+    let refused = error.downcast_ref::<Refused>().expect("no code");
+    assert_eq!(refused.code.as_deref(), Some("credential-revoked"));
+    // The same token opens nothing now.
+    let again = peer.subscribe(CHANGES, json!({}), "documentChanges").await;
+    let error = again.err().expect("the token still counts");
+    let refused = error.downcast_ref::<Refused>().expect("no code");
+    assert_eq!(
+        (refused.status, refused.code.as_deref()),
+        (401, Some("UNAUTHENTICATED"))
+    );
+    server.stop().await
+}
+
+/// What a subscriber gets from a server that sends this after the request.
+#[allow(clippy::result_large_err)]
+async fn subscribe(answer: Message) -> Result<anyhow::Error> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/graphql/r", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let protocol = |_: &Request, mut response: Response| {
+            let name = "graphql-transport-ws".parse().unwrap();
+            let headers = response.headers_mut();
+            headers.insert("sec-websocket-protocol", name);
+            Ok::<_, ErrorResponse>(response)
+        };
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_hdr_async(stream, protocol).await?;
+        socket.next().await;
+        let ready = json!({"type":"connection_ack"}).to_string();
+        socket.send(Message::text(ready)).await?;
+        socket.next().await;
+        socket.send(answer).await?;
+        while socket.next().await.is_some_and(|message| message.is_ok()) {}
+        anyhow::Ok(())
+    });
+    let peer = Graphql::new(&url)?;
+    let mut changes = peer
+        .subscribe(CHANGES, json!({}), "documentChanges")
+        .await?;
+    let end = tokio::time::timeout(Duration::from_secs(20), changes.next()).await?;
+    let error = end.expect("an end without a reason").unwrap_err();
+    drop(changes);
+    server.await??;
+    Ok(error)
+}
+
+#[tokio::test]
+async fn a_failed_subscription_tells_the_code_of_the_server() -> Result<()> {
+    let errors = json!([{"message":"too slow","extensions":{"code":"SUBSCRIPTION_LAGGED"}}]);
+    for answer in [
+        json!({"id":"1","type":"next","payload":{"data":null,"errors":errors}}),
+        json!({"id":"1","type":"error","payload":errors}),
+    ] {
+        let error = subscribe(Message::text(answer.to_string())).await?;
+        let refused = error.downcast_ref::<Refused>().expect("no code");
+        assert_eq!(refused.code.as_deref(), Some("SUBSCRIPTION_LAGGED"));
+        assert_eq!(refused.to_string(), "SUBSCRIPTION_LAGGED: too slow");
+    }
+    let close = |reason: &'static str| {
+        Message::Close(Some(CloseFrame {
+            code: CloseCode::Library(4403),
+            reason: reason.into(),
+        }))
+    };
+    let error = subscribe(close("bearer-rejected")).await?;
+    let refused = error.downcast_ref::<Refused>().expect("no code");
+    assert_eq!(refused.code.as_deref(), Some("bearer-rejected"));
+    let error = subscribe(close("")).await?;
+    assert_eq!(error.downcast_ref::<Refused>().expect("no code").code, None);
+    // A lost connection is no answer of the server.
+    let error = subscribe(Message::Close(None)).await?;
+    assert!(error.downcast_ref::<Refused>().is_none());
+    Ok(())
 }

@@ -29,7 +29,7 @@ pub(super) async fn subscribe(ctx: RequestContext, req: FieldRequest) -> Result<
                 let next = match rx.recv().await {
                     Ok(event) => event,
                     Err(RecvError::Closed) => break,
-                    Err(RecvError::Lagged(_)) => Err(anyhow::anyhow!("SUBSCRIPTION_LAGGED: refresh and resubscribe"))?,
+                    Err(RecvError::Lagged(_)) => Err(Fault::lagged())?,
                 };
                 ctx.valid()?;
                 let Event::Job { id, key, status } = next else { continue };

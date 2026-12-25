@@ -3,6 +3,7 @@
 use crate::{Change, Client, Document, DocumentKey, Event, View};
 use anyhow::Result;
 use futures::Stream;
+use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::pin::Pin;
@@ -245,7 +246,7 @@ pub fn document_changes(view: View, search: ChangeSearch) -> ChangeFeed {
             let event = match rx.recv().await {
                 Ok(event) => event,
                 Err(RecvError::Closed) => break,
-                Err(RecvError::Lagged(_)) => Err(anyhow::anyhow!("SUBSCRIPTION_LAGGED: refresh and resubscribe"))?,
+                Err(RecvError::Lagged(_)) => Err(Fault::lagged())?,
             };
             if let Some(change) = project_change(&view, &search, event).await? {
                 yield change;

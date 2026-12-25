@@ -6472,6 +6472,7 @@ dependencies = [
  "js-sys",
  "ph-api",
  "ph-examples",
+ "ph-identity",
  "ph-sdk",
  "ph-store-sqlite",
  "ph-sync",
