@@ -15,8 +15,8 @@ use std::{
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-const STATE: &str = "runtime.packages";
-const KEY: &str = "catalog-v1";
+pub(crate) const STATE: &str = "runtime.packages";
+pub(crate) const KEY: &str = "catalog-v1";
 fn local_registry() -> String {
     "ph+local://approved".into()
 }
@@ -372,6 +372,10 @@ impl PackageManager {
     fn source(&self, name: &str) -> Option<Source> {
         let allowed = self.allowed.read().unwrap_or_else(|e| e.into_inner());
         allowed.get(name).cloned()
+    }
+    /// The files that the operator approved under this name.
+    pub fn approved(&self, name: &str) -> Option<Arc<VerifiedPackage>> {
+        Some(self.source(name)?.package)
     }
     /// Whether the package can change while the server runs. The others are
     /// a part of its start.
