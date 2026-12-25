@@ -524,20 +524,20 @@ npm run measure:desktop -- --repeat 3     # three runs, with the lowest and the 
 npm run measure:desktop -- --check        # fail above the limits
 ```
 
-These are the middle values of three runs on one MacBook Pro (Apple M4 Max, macOS 26) on 2026-12-24, with the lowest and the highest value. Other programs ran at the same time, so the times vary more than the rest. "Before" is the app of the same day without the look of Connect and without the changes below.
+These are the middle values of three runs on one MacBook Pro (Apple M4 Max, macOS 26) on 2026-12-24 and 2026-12-25, with the lowest and the highest value. Other programs ran at the same time, so the times vary more than the rest. "Before" is the app of the same day without the look of Connect and without the changes below.
 
 | Number | Before | Now |
 | --- | --- | --- |
-| Size of the program | 30.4 MB | 30.3 MB |
-| Start until the first frame, with an existing profile | 395 ms (227 to 644) | 187 ms (177 to 187) |
-| Memory after the start | 155.0 MB (154.7 to 155.3) | 122.2 MB (122.1 to 122.3) |
+| Size of the program | 30.4 MB | 31.6 MB |
+| Start until the first frame, with an existing profile | 395 ms (227 to 644) | 174 ms (172 to 188) |
+| Memory after the start | 155.0 MB (154.7 to 155.3) | 121.8 MB (121.8 to 122.2) |
 | Processor during a minute without input | 0.05 % of a core | 0.04 % of a core |
 | Frames during that minute | 0 | 0 |
-| Start with a drive of 10,000 documents | 4.2 s (3.6 to 6.1) | 2.4 s (2.0 to 3.8) |
-| Memory with this drive | 334 MB (328 to 334) | 231 MB (229 to 245) |
-| Memory at the end of a scroll through it | 530 MB (476 to 535) | 445 MB (442 to 447) |
+| Start with a drive of 10,000 documents | 4.2 s (3.6 to 6.1) | 2.2 s (2.1 to 3.0) |
+| Memory with this drive | 334 MB (328 to 334) | 183 MB (176 to 183) |
+| Memory at the end of a scroll through it | 530 MB (476 to 535) | 396 MB (396 to 401) |
 | Frame during this scroll | 51.8 ms | 0.2 ms |
-| Slowest 5% of these frames | 55.8 ms | 0.4 ms |
+| Slowest 5% of these frames | 55.8 ms | 0.3 ms |
 
 - **Memory** is what the process alone uses, and on macOS the number of the Activity Monitor. About 72 MB of it are the buffers of the window on a display with two pixels per point. The additional memory of a scroll belongs to the graphics driver, and macOS takes it back when the window is quiet.
 - **Frame** is the work of the app for one frame, without the wait for the display.
@@ -546,7 +546,7 @@ The same computer ran the Connect site of `examples/field-notes` in [`ph-window`
 
 | Number | `ph-desktop` | Connect in `ph-window` |
 | --- | --- | --- |
-| Size of the program | 30.3 MB | 60.8 MB, and 19.6 MB for the site |
+| Size of the program | 31.6 MB | 60.8 MB, and 19.6 MB for the site |
 | Second start until it is ready | 0.2 s | 4.3 s (4.1 to 6.3) |
 | Memory after the start | 122 MB | 1,036 MB (1,012 to 1,040) in four processes: 424 MB for the program and 612 MB for WebKit |
 | Processor during a minute without input | 0.04 % of a core | 1.1 % of a core (0.9 to 3.1) |
@@ -554,7 +554,7 @@ The same computer ran the Connect site of `examples/field-notes` in [`ph-window`
 The app stays small for these reasons. Keep them in mind when you write an editor or a window:
 
 - **It draws only when something changed.** An exchange with a server that brings nothing new does not wake the window. Do not call `request_repaint` in each frame.
-- **It lists only what a person sees,** and an edit reads only the changed document again.
+- **It draws only what a person sees,** and an edit reads only the changed document again. The tree of the open drive stays in memory, so a new folder or a move in a drive of 10,000 documents reads as much as in a small one. A drive of the type `powerhouse/document-drive` keeps its tree in its state, so each change of such a drive reads all of it again.
 - **The Node process of a JavaScript package** starts only when a profile has such a package. It ends after a minute without a call, and the next call starts it again, which takes a part of a second. The new process accepts only the files that the app started with, so restart the app after an update of a package. To keep the process, set `idle` to `None` in the `runtime.loader.node` of your `Desktop`.
 - **The web view of a React editor** exists only while its document is open. An app without such an editor never starts a web engine.
 - **The fonts of the computer** are read only for a writing system that Inter does not have.
