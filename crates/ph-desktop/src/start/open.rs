@@ -18,17 +18,27 @@ fn name(path: &Path) -> std::borrow::Cow<'_, str> {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
 }
+/// Refuse a file without one of these endings. The message names them.
 pub(crate) fn known(path: &Path, extensions: &[&str]) -> Result<()> {
-    let name = name(path);
     let known = path
         .extension()
         .and_then(|kind| kind.to_str())
         .is_some_and(|kind| extensions.iter().any(|e| e.eq_ignore_ascii_case(kind)));
     ensure!(
         known,
-        "{name} is not a Powerhouse document. Open a .phd or .phdm file"
+        "{} is not a Powerhouse document. Open a {} file",
+        name(path),
+        endings(extensions)
     );
     Ok(())
+}
+/// For example ".phd, .phdm or .zip".
+fn endings(extensions: &[&str]) -> String {
+    let all: Vec<_> = extensions.iter().map(|e| format!(".{e}")).collect();
+    match all.split_last() {
+        Some((last, others)) if !others.is_empty() => format!("{} or {last}", others.join(", ")),
+        _ => all.concat(),
+    }
 }
 pub(crate) fn fits(path: &Path) -> Result<()> {
     let name = name(path);

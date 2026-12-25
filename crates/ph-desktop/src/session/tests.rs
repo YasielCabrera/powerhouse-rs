@@ -553,6 +553,29 @@ async fn studio(ws: &mut Workspace) -> Result<ph_sdk::Drive> {
     Ok(client.drive(&key))
 }
 
+/// The other ways in send `Command::Import`, see `tests/workspace.rs`.
+#[test]
+fn a_file_with_each_ending_can_be_dropped_on_a_drive() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let endings = ["phd", "phdm", "zip", "phdoc"];
+    let file = |ending: &str| dir.path().join(format!("Plan {ending}.{ending}"));
+    let window = Window::open(Config::in_memory(), async |ws| {
+        studio(ws).await?;
+        let client = &ws.runtime.client;
+        for ending in endings {
+            let doc = client.create_named(ph_examples::SPRINT, ending).await?;
+            std::fs::write(file(ending), client.export(&doc.key()).await?.encode()?)?;
+        }
+        Ok(())
+    })?;
+    let paths = endings.iter().map(|ending| file(ending)).collect();
+    window.send(Command::Upload(Change::Add(paths)));
+    let files = window.uploads("the end", |files| files.len() == 4 && ended(files))?;
+    let done = |file: &Arc<Upload>| matches!(file.stage, Stage::Done(_));
+    assert!(files.iter().all(done), "{files:?}");
+    window.close().map(drop)
+}
+
 #[test]
 fn dropped_files_go_to_the_open_folder_and_ask_about_a_double_one() -> Result<()> {
     let dir = tempfile::tempdir()?;

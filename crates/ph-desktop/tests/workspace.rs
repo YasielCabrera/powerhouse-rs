@@ -264,7 +264,9 @@ async fn an_export_uses_the_name_of_connect_and_replaces_a_file() -> Result<()> 
     let renamed = dir.path().join("Release.txt");
     std::fs::copy(&path, &renamed)?;
     let refused = next.apply(Command::Import(renamed.clone())).await;
-    assert!(refused.unwrap_err().to_string().contains(".phd or .phdm"));
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("Release.txt"), "{refused}");
+    assert!(refused.contains(".phd, .phdm, .zip or .phdoc"), "{refused}");
     std::fs::remove_file(renamed)?;
     next.close().await?;
 
@@ -279,6 +281,44 @@ async fn an_export_uses_the_name_of_connect_and_replaces_a_file() -> Result<()> 
     );
     assert_eq!(std::fs::read(&path)?, before);
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+    ws.close().await
+}
+
+/// The dialog, a drop without a drive and a file that the system opens send the
+/// same command. A drop on a drive has its own list.
+#[tokio::test]
+async fn one_export_is_imported_under_each_ending() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut ws = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+    ws.apply(Command::New {
+        model: "lab/sprint".into(),
+        name: "Release".into(),
+    })
+    .await?;
+    let doc = ws.snapshot().await?.selected.unwrap();
+    let export = dir.path().join("Release.phd");
+    ws.apply(Command::Export(doc.key(), export.clone())).await?;
+    ws.close().await?;
+    for ending in ["phd", "phdm", "zip", "phdoc"] {
+        let path = dir.path().join(format!("Copy.{ending}"));
+        std::fs::copy(&export, &path)?;
+        let mut ws = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+        ws.apply(Command::Import(path)).await?;
+        let copy = ws.snapshot().await?.selected.unwrap();
+        assert_eq!(copy.header.id, doc.header.id, "{ending}");
+        ws.close().await?;
+    }
+    let folders = dir.path().join("Drive.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&folders)?);
+    zip.start_file(
+        "Reports/Release.phd",
+        zip::write::SimpleFileOptions::default(),
+    )?;
+    std::io::copy(&mut std::fs::File::open(&export)?, &mut zip)?;
+    zip.finish()?;
+    let mut ws = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+    let refused = ws.apply(Command::Import(folders)).await.unwrap_err();
+    assert!(refused.to_string().contains("on an open drive"));
     ws.close().await
 }
 
