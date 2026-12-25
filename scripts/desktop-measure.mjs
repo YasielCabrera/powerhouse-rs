@@ -28,6 +28,7 @@ const { values: options } = parseArgs({
   options: {
     program: { type: "string" },
     documents: { type: "string", default: "10000" },
+    operations: { type: "string", default: "20000" },
     // The seconds without input. A minute shows also what runs rarely.
     idle: { type: "string", default: "60" },
     repeat: { type: "string", default: "1" },
@@ -41,7 +42,12 @@ const whole = (name) => {
     throw Error(`--${name} needs a whole number above 0`);
   return value;
 };
-const [documents, idle, repeat] = ["documents", "idle", "repeat"].map(whole);
+const [documents, operations, idle, repeat] = [
+  "documents",
+  "operations",
+  "idle",
+  "repeat",
+].map(whole);
 
 const suffix = platform() === "win32" ? ".exe" : "";
 const program = resolve(
@@ -103,11 +109,15 @@ async function measure(run) {
   // The app reports only its own time and memory. So the documents can be
   // written during the minute without input.
   const empty = await app(profile, ["--measure", String(idle)], () => {
-    filled ??= app("large", ["--measure-data", String(documents)]);
+    filled ??= Promise.all([
+      app("large", ["--measure-data", String(documents)]),
+      app("history", ["--measure-history", String(operations)]),
+    ]);
     filled.catch(() => undefined);
   });
   await filled;
   const large = await app("large", ["--measure", "5"]);
+  const history = await app("history", ["--measure", "5"]);
   return {
     size: statSync(program).size,
     start: empty.usable.at - empty.start,
@@ -119,12 +129,15 @@ async function measure(run) {
     scrolledMemory: large.scroll.memory,
     frame: large.scroll.median,
     slowFrame: large.scroll.p95,
+    historyStart: history.usable.at - history.start,
+    historyMemory: history.started.memory,
+    historyPage: history.history.ms,
   };
 }
 
 try {
   console.info(
-    `${platform()} ${release()} ${arch()}, ${cpus()[0]?.model ?? "unknown processor"}, ${documents} documents`,
+    `${platform()} ${release()} ${arch()}, ${cpus()[0]?.model ?? "unknown processor"}, ${documents} documents, ${operations} operations`,
   );
   const runs = [];
   while (runs.length < repeat) runs.push(await measure(runs.length + 1));
@@ -134,7 +147,10 @@ try {
     const file = resolve(options.output);
     mkdirSync(dirname(file), { recursive: true });
     const system = { platform: platform(), release: release(), arch: arch() };
-    writeFileSync(file, JSON.stringify({ system, documents, runs }, null, 2));
+    writeFileSync(
+      file,
+      JSON.stringify({ system, documents, operations, runs }, null, 2),
+    );
   }
   const problems = options.check ? exceeded(result, platform()) : [];
   for (const problem of problems) console.error("FAIL  " + problem);

@@ -582,7 +582,7 @@ sudo apt-get install build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev
 
 ## What the native app needs
 
-One command builds the release program and measures it. It makes its own data in a temporary folder, uses no network, opens its window by itself and ends after about two minutes. It needs a display.
+One command builds the release program and measures it. It makes its own data in a temporary folder, uses no network, opens its window by itself and ends after about three minutes. It needs a display.
 
 ```sh
 npm run measure:desktop                   # one run
@@ -594,16 +594,19 @@ These are the middle values of three runs on one MacBook Pro (Apple M4 Max, macO
 
 | Number                                                | Before                    | Now                       |
 | ----------------------------------------------------- | ------------------------- | ------------------------- |
-| Size of the program                                   | 30.4 MB                   | 31.6 MB                   |
-| Start until the first frame, with an existing profile | 395 ms (227 to 644)       | 174 ms (172 to 188)       |
-| Memory after the start                                | 155.0 MB (154.7 to 155.3) | 121.8 MB (121.8 to 122.2) |
+| Size of the program                                   | 30.4 MB                   | 32.1 MB                   |
+| Start until the first frame, with an existing profile | 395 ms (227 to 644)       | 188 ms (168 to 297)       |
+| Memory after the start                                | 155.0 MB (154.7 to 155.3) | 122.1 MB (122.1 to 122.4) |
 | Processor during a minute without input               | 0.05 % of a core          | 0.04 % of a core          |
 | Frames during that minute                             | 0                         | 0                         |
-| Start with a drive of 10,000 documents                | 4.2 s (3.6 to 6.1)        | 2.2 s (2.1 to 3.0)        |
-| Memory with this drive                                | 334 MB (328 to 334)       | 183 MB (176 to 183)       |
-| Memory at the end of a scroll through it              | 530 MB (476 to 535)       | 396 MB (396 to 401)       |
+| Start with a drive of 10,000 documents                | 4.2 s (3.6 to 6.1)        | 2.1 s (1.9 to 6.1)        |
+| Memory with this drive                                | 334 MB (328 to 334)       | 182 MB (182 to 189)       |
+| Memory at the end of a scroll through it              | 530 MB (476 to 535)       | 396 MB (396 to 397)       |
 | Frame during this scroll                              | 51.8 ms                   | 0.2 ms                    |
 | Slowest 5% of these frames                            | 55.8 ms                   | 0.3 ms                    |
+| Start with a document of 20,000 operations            | not measured              | 199 ms (196 to 849)       |
+| First page of its revision history                    | not measured              | 31 ms (30 to 64)          |
+| Memory with this page open                            | not measured              | 139 MB (139 to 149)       |
 
 - **Memory** is what the process alone uses, and on macOS the number of the Activity Monitor. About 72 MB of it are the buffers of the window on a display with two pixels per point. The additional memory of a scroll belongs to the graphics driver, and macOS takes it back when the window is quiet.
 - **Frame** is the work of the app for one frame, without the wait for the display.
@@ -612,7 +615,7 @@ The same computer ran the Connect site of `examples/field-notes` in [`ph-window`
 
 | Number                                  | `ph-desktop`     | Connect in `ph-window`                                                                    |
 | --------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------- |
-| Size of the program                     | 31.6 MB          | 60.8 MB, and 19.6 MB for the site                                                         |
+| Size of the program                     | 32.1 MB          | 60.8 MB, and 19.6 MB for the site                                                         |
 | Second start until it is ready          | 0.2 s            | 4.3 s (4.1 to 6.3)                                                                        |
 | Memory after the start                  | 122 MB           | 1,036 MB (1,012 to 1,040) in four processes: 424 MB for the program and 612 MB for WebKit |
 | Processor during a minute without input | 0.04 % of a core | 1.1 % of a core (0.9 to 3.1)                                                              |
