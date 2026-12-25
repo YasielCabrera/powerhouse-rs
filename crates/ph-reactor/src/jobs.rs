@@ -1,7 +1,7 @@
 use crate::{
     Action, BATCH, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
     Operation, PROJECT, QUEUE, Reactor, Subject, admission::Input, conflict, is_outage, over_limit,
-    refusal, wait,
+    receipts::Logged, refusal, wait,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_model::ModelError;
@@ -74,6 +74,9 @@ pub struct ResultSet {
     pub outcomes: BTreeMap<String, Outcome>,
     pub appended: usize,
     pub duplicates: usize,
+    /// Where the log has the operations that a stored receipt leaves out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) logged: Vec<Logged>,
     /// The document is read only, so these are its stored rows. Nothing was
     /// computed again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -353,10 +356,14 @@ impl Reactor {
     pub async fn job(&self, id: &str) -> Result<Option<Job>> {
         self.receipt(id, None).await
     }
+    /// The receipt with the operations of the job. None if it does not exist.
     pub(crate) async fn receipt(&self, id: &str, known: Option<&BatchMeta>) -> Result<Option<Job>> {
         let Some(mut job) = self.record::<Job>(JOB, id).await?.1 else {
             return Ok(None);
         };
+        if !self.complete(&mut job).await? {
+            return Ok(None);
+        }
         if job.meta.batch_job_ids.is_empty() {
             if let Some(meta) = known.filter(|m| m.batch_id == job.meta.batch_id) {
                 job.meta.batch_job_ids = meta.batch_job_ids.clone();
@@ -730,10 +737,11 @@ impl Reactor {
             key,
             queues,
         } = finished;
+        let receipt = job.receipt(&batch)?;
         batch
             .guard(JOB, *id, *revision)
             .delete(INPUT, *id)
-            .put(JOB, *id, json!(job));
+            .put(JOB, *id, receipt);
         let raced = || raced(id);
         let mut wake = BTreeSet::new();
         // A new append during reduction changes the queue revision,

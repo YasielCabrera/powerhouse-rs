@@ -767,6 +767,8 @@ The operation log keeps every signed operation. The records beside it stay small
 - A repeated action is still recognized after its receipt is gone, because its ID is in the operation log.
 - `waitForJob` fails at once for a deleted receipt. `jobStatus` gives the status `FAILED` with "Job not found", the same answer as for a job that never existed.
 - A small marker without contents stays in the database for each deleted receipt.
+- A receipt names the operations that its job added to the log, and does not store them again. Receipts of an earlier version keep their copies until they expire. If you return to an earlier version, it shows no operations for the receipts of this one. The operations themselves are in the log.
+- Only the `Runtime`, the server and Connect delete receipts by themselves. An app that uses a `Reactor` without a `Runtime` calls `prune_receipts` itself. Otherwise it keeps all of them.
 
 **After an upgrade from a version without this section, clean up once.** Such a version stored the address of every signer again in each saved state, and it kept every receipt. The store opens as it is and gives the same results. It becomes smaller when you stop the server and run:
 
