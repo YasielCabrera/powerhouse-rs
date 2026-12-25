@@ -310,6 +310,8 @@ impl Desktop {
         // macOS keeps it in memory with 8 MB.
         #[cfg(target_os = "macos")]
         let viewport = viewport.with_icon(egui::IconData::default());
+        #[cfg(not(target_os = "macos"))]
+        let viewport = viewport.with_icon(shell::icon());
         let native = eframe::NativeOptions {
             viewport,
             ..Default::default()
