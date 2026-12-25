@@ -88,6 +88,11 @@ impl Known {
     }
     /// Whether the window has to know this result.
     fn learn(&mut self, server: &str, result: Result<&SyncReport, String>) -> bool {
+        // The status of a document can change with each operation, also when
+        // the last exchange had the same number of them.
+        let moved = result
+            .as_ref()
+            .is_ok_and(|report| report.received > 0 || report.pushed > 0);
         let shown = result.map(|report| {
             let files = &report.attachments;
             [
@@ -100,7 +105,7 @@ impl Known {
         });
         let announced = self.announced.remove(server);
         let old = self.servers.insert(server.into(), shown.clone());
-        announced || old != Some(shown)
+        announced || moved || old != Some(shown)
     }
 }
 /// The end of an exchange.
@@ -291,6 +296,8 @@ mod tests {
         assert!(known.learn("a", Ok(&report(0, 1))));
         assert!(!known.learn("a", Ok(&report(0, 2))));
         assert!(known.learn("b", Ok(&report(0, 1))));
+        // Each edit sends one operation, and its document is in sync then.
+        assert!(known.learn("a", Ok(&report(1, 1))));
         assert!(known.learn("a", Ok(&report(1, 1))));
         assert!(known.learn("a", failed()));
         assert!(!known.learn("a", failed()));

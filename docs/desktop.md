@@ -173,7 +173,9 @@ The page of a drive has the parts of the drive explorer of Connect: the path wit
 - **Delete:** a question comes first. For a folder it says how many documents the folder and the folders below it have. Like Connect, the page of a drive has no undo.
 - **Download:** a document becomes a `.phd` file, and a folder a `.zip` file with the same folders. A document that cannot be read is left out, and the message counts it.
 
-The keyboard does the same. Connect has none of these keys:
+In a drive that also is on a server, each document has the small icon of Connect: a check when all servers have each edit, two arrows while an edit is on its way in one direction, or the sign of an error. A document that the connection leaves out has none. The window asks for this only for the tiles that it draws.
+
+The keyboard does the same as the mouse. Connect has none of these keys:
 
 | Key on a selected tile | What it does |
 | --- | --- |

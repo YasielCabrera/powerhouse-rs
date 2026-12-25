@@ -2,6 +2,7 @@
 use SyncStatus::{Error, Outgoing, Synced};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use ph_reactor::MemoryStore;
 use ph_sdk::{Action, Client, DocumentKey, Reactor, Subject};
 use ph_sync::{
     Access, Envelope, LocalPeer, Page, Poll, Remote, Role, SyncManager, SyncStatus, Touch, Touched,
@@ -15,6 +16,10 @@ use std::{
     },
     time::Duration,
 };
+
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+use watched::Watched;
 
 const TIME: Duration = Duration::from_secs(10);
 const NAME: &str = "laptop";
@@ -136,5 +141,43 @@ async fn a_refused_edit_is_an_error_until_the_peer_accepts_it() -> Result<()> {
     sync.repair(Role::Request, NAME, retry).await?;
     sync.sync(&remote, &peer, TIME).await?;
     assert_eq!(status(&sync, &sprint).await?, Some(Synced));
+    Ok(())
+}
+
+/// A window shows some documents of a large drive, and asks again after each
+/// edit.
+#[tokio::test]
+async fn the_status_of_some_documents_reads_the_same_in_a_large_drive() -> Result<()> {
+    let mut work = vec![];
+    for size in [10, 60] {
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let builder = Reactor::builder(ph_examples::registry()?);
+        let reactor = builder.store(store.clone()).build()?;
+        let (client, sync) = (Client::new(reactor.clone()), SyncManager::new(reactor));
+        let (_host, server) = app()?;
+        let (drive, sprint) = drive(&client).await?;
+        let space = client.drive(&drive);
+        for n in 0..size {
+            let name = format!("Sprint {n}");
+            space.create(ph_examples::SPRINT, &name, None).await?;
+        }
+        let remote = Remote::drive(NAME, &drive.document_id);
+        sync.sync(&remote, &server.peer(Subject::default()), TIME)
+            .await?;
+        // Both change the drive after the last exchange.
+        goal(&client, &sprint, "Next").await?;
+        let new = space.create(ph_examples::SPRINT, "New", None).await?.key();
+        let gone = "missing".to_owned();
+        let documents = [&sprint.document_id, &new.document_id, &gone];
+        store.take();
+        let ids = documents.map(Clone::clone).into();
+        let found = sync.statuses_of(&[NAME.into()], &ids).await?;
+        work.push(store.take().read);
+        let status = documents.map(|id| found.get(id).copied());
+        assert_eq!(status, [Some(Outgoing), Some(Outgoing), None]);
+        let all = sync.statuses(&[NAME.into()]).await?;
+        assert!(found.iter().all(|(id, status)| all[id] == *status));
+    }
+    assert_eq!(work[0], work[1]);
     Ok(())
 }

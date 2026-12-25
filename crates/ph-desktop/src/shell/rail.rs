@@ -16,10 +16,16 @@ const LOGIN: f32 = 42.;
 pub(super) fn narrow(ctx: &Context) -> bool {
     ctx.content_rect().width() < NARROW
 }
-/// Whether a server has this drive too.
+/// The connections of this drive.
+pub(super) fn peers<'a>(
+    data: &'a Snapshot,
+    drive: &DocumentKey,
+) -> impl Iterator<Item = &'a ph_runtime::Peer> {
+    let peers = data.prefs.peers.iter();
+    peers.filter(|peer| peer.drive == drive.document_id && peer.branch == drive.branch)
+}
 pub(super) fn drive_icon(data: &Snapshot, drive: &DocumentKey) -> &'static str {
-    let mut peers = data.prefs.peers.iter();
-    if peers.any(|peer| peer.drive == drive.document_id && peer.branch == drive.branch) {
+    if peers(data, drive).next().is_some() {
         icon::SERVER
     } else {
         icon::HDD

@@ -8,13 +8,14 @@ use crate::workspace::{Command, Snapshot, Workspace};
 use anyhow::Result;
 use ph_runtime::SyncReport;
 use ph_sdk::{CancellationToken, Event};
+use ph_sync::SyncManager;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     sync::{Arc, mpsc},
 };
 use tokio::{
-    sync::{broadcast, mpsc as channel},
+    sync::{broadcast, mpsc as channel, watch},
     task::JoinHandle,
 };
 #[derive(Clone)]
@@ -67,6 +68,8 @@ pub enum Update {
 struct ReturnPath {
     context: egui::Context,
     target: mpsc::Sender<Update>,
+    /// For the account that is signed in now.
+    sync: watch::Sender<SyncManager>,
 }
 impl ReturnPath {
     fn send(&self, msg: Update) {
@@ -80,6 +83,8 @@ pub struct Session {
     #[cfg(feature = "embedded")]
     pub graphql: crate::GraphClient,
     pub client: ph_sdk::Client,
+    /// The one that has the exchanges, because it remembers their channels.
+    pub(crate) sync: watch::Receiver<SyncManager>,
     pub executor: tokio::runtime::Handle,
     pub packages: ph_runtime::Packages,
     pub commands: Commands,
@@ -140,10 +145,12 @@ pub(crate) fn launch(
     ws.stay(&start.initial);
     let (sender, receive) = channel::unbounded_channel();
     let (target, updates) = mpsc::channel();
+    let (sync, current) = watch::channel(ws.sync.clone());
     let session = Session {
         #[cfg(feature = "embedded")]
         graphql: ws.graphql(),
         client: ws.runtime.client.clone(),
+        sync: current,
         executor: rt.handle().clone(),
         packages: ws.runtime.manager.packages(),
         commands: Commands(sender),
@@ -157,7 +164,11 @@ pub(crate) fn launch(
         start.catalog,
         start.events,
         receive,
-        ReturnPath { context, target },
+        ReturnPath {
+            context,
+            target,
+            sync,
+        },
     ));
     (session, job)
 }
@@ -271,6 +282,7 @@ async fn actor(
                     Err(error) => Err(error),
                 };
                 if account {
+                    ui.sync.send_replace(ws.sync.clone());
                     ui.send(Update::Account(ws.runtime.client.clone()));
                 }
                 ui.send(Update::Jobs(jobs.list()));
