@@ -127,6 +127,7 @@ async function measure(run) {
     largeStart: large.usable.at - large.start,
     largeMemory: large.started.memory,
     scrolledMemory: large.scroll.memory,
+    restedMemory: large.rested.memory,
     frame: large.scroll.median,
     slowFrame: large.scroll.p95,
     historyStart: history.usable.at - history.start,

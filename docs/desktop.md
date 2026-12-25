@@ -707,31 +707,32 @@ These are the middle values of three runs on one MacBook Pro (Apple M4 Max, macO
 
 | Number                                                | Before                    | Now                       |
 | ----------------------------------------------------- | ------------------------- | ------------------------- |
-| Size of the program                                   | 30.4 MB                   | 33.1 MB                   |
-| Start until the first frame, with an existing profile | 395 ms (227 to 644)       | 188 ms (168 to 297)       |
-| Memory after the start                                | 155.0 MB (154.7 to 155.3) | 122.1 MB (122.1 to 122.4) |
-| Processor during a minute without input               | 0.05 % of a core          | 0.04 % of a core          |
+| Size of the program                                   | 30.4 MB                   | 30.1 MB                   |
+| Start until the first frame, with an existing profile | 395 ms (227 to 644)       | 264 ms (234 to 348)       |
+| Memory after the start                                | 155.0 MB (154.7 to 155.3) | 122.4 MB (122.2 to 122.5) |
+| Processor during a minute without input               | 0.05 % of a core          | 0.03 % of a core          |
 | Frames during that minute                             | 0                         | 0                         |
-| Start with a drive of 10,000 documents                | 4.2 s (3.6 to 6.1)        | 2.1 s (1.9 to 6.1)        |
-| Memory with this drive                                | 334 MB (328 to 334)       | 182 MB (182 to 189)       |
-| Memory at the end of a scroll through it              | 530 MB (476 to 535)       | 396 MB (396 to 397)       |
+| Start with a drive of 10,000 documents                | 4.2 s (3.6 to 6.1)        | 2.0 s (1.9 to 3.6)        |
+| Memory with this drive                                | 334 MB (328 to 334)       | 183 MB (165 to 185)       |
+| Memory at the end of a scroll through it              | 530 MB (476 to 535)       | 397 MB (396 to 397)       |
+| Memory 10 seconds later                               | not measured              | 196 MB (195 to 198)       |
 | Frame during this scroll                              | 51.8 ms                   | 0.2 ms                    |
 | Slowest 5% of these frames                            | 55.8 ms                   | 0.3 ms                    |
-| Start with a document of 20,000 operations            | not measured              | 199 ms (196 to 849)       |
-| First page of its revision history                    | not measured              | 31 ms (30 to 64)          |
-| Memory with this page open                            | not measured              | 139 MB (139 to 149)       |
+| Start with a document of 20,000 operations            | not measured              | 374 ms (248 to 409)       |
+| First page of its revision history                    | not measured              | 56 ms (49 to 107)         |
+| Memory with this page open                            | not measured              | 140 MB (128 to 154)       |
 
-- **Memory** is what the process alone uses, and on macOS the number of the Activity Monitor. About 72 MB of it are the buffers of the window on a display with two pixels per point. The additional memory of a scroll belongs to the graphics driver, and macOS takes it back when the window is quiet.
+- **Memory** is what the process alone uses, and on macOS the number of the Activity Monitor. About 72 MB of it are the buffers of the window on a display with two pixels per point. The additional memory of a scroll belongs to the graphics driver of macOS: about 24 buffers of 8 MB for the frames that it still draws. A scroll that is four times as long needs no more of them, and macOS takes them back within ten seconds. On Linux a scroll needs no additional memory.
 - **Frame** is the work of the app for one frame, without the wait for the display.
 
 The same computer ran the Connect site of `examples/field-notes` in [`ph-window`](#open-connect-in-a-desktop-window), with an empty profile:
 
 | Number                                  | `ph-desktop`     | Connect in `ph-window`                                                                    |
 | --------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------- |
-| Size of the program                     | 33.1 MB          | 60.8 MB, and 19.6 MB for the site                                                         |
-| Second start until it is ready          | 0.2 s            | 4.3 s (4.1 to 6.3)                                                                        |
+| Size of the program                     | 30.1 MB          | 60.8 MB, and 19.6 MB for the site                                                         |
+| Second start until it is ready          | 0.3 s            | 4.3 s (4.1 to 6.3)                                                                        |
 | Memory after the start                  | 122 MB           | 1,036 MB (1,012 to 1,040) in four processes: 424 MB for the program and 612 MB for WebKit |
-| Processor during a minute without input | 0.04 % of a core | 1.1 % of a core (0.9 to 3.1)                                                              |
+| Processor during a minute without input | 0.03 % of a core | 1.1 % of a core (0.9 to 3.1)                                                              |
 
 The app stays small for these reasons. Keep them in mind when you write an editor or a window:
 
@@ -740,10 +741,11 @@ The app stays small for these reasons. Keep them in mind when you write an edito
 - **The Node process of a JavaScript package** starts only when a profile has such a package. It ends after a minute without a call, and the next call starts it again, which takes a part of a second. The new process accepts only the files that the app started with, so restart the app after an update of a package. To keep the process, set `idle` to `None` in the `runtime.loader.node` of your `Desktop`.
 - **The web view of a React editor** exists only while its document is open. An app without such an editor never starts a web engine.
 - **The fonts of the computer** are read only for a writing system that Inter does not have.
+- **The program exports no functions.** The linker of macOS otherwise keeps the names of all of them, which are 4 MB here. An app of your own gets this with the same [build script](../crates/ph-desktop/build.rs).
 
-Before the window got the start screen of Connect, the same command on Ubuntu 24.04 (arm64, three runs in a container on this computer, without a graphics card and with a display of one pixel per point) gave 31 MB for the program, 55 MB of memory after the start, 168 MB with the large drive and 1.0 ms for a frame of the scroll. The command is written for Windows too, but nobody has run it there yet.
+On Ubuntu 24.04 (arm64, one run on a hosted computer, without a graphics card and with a display of one pixel per point) the same command gave 34.5 MB for the program, 54 MB of memory after the start, 110 MB with the large drive and also after the scroll, and 1.6 ms for a frame of the scroll. That was before the sign-in with Renown and the inspector. The command is written for Windows too, but nobody has run it there yet.
 
-The nightly checks fail when the memory, the size or the number of frames is above its limit on Linux arm64. A limit is the value that was measured first and 25 % more for the memory, or 10 % more for the size. Ten frames in the minute without input are permitted, because the system can ask for some. The times are printed and never fail, because hosted computers are slow in different ways. [The limits](../scripts/load/desktop.mjs) also have values for macOS arm64. Change a limit only together with the reason for the growth.
+The nightly checks fail when the memory, the size or the number of frames is above its limit on Linux arm64. A limit is the measured value in [the file of the limits](../scripts/load/desktop.mjs) and 25 % more for the memory, or 10 % more for the size. Ten frames in the minute without input are permitted, because the system can ask for some. The times are printed and never fail, because hosted computers are slow in different ways. It also has values for macOS arm64. Change a limit only together with the reason for the growth.
 
 ## Package an application
 
