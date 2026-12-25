@@ -170,11 +170,33 @@ async fn a_new_write_that_cannot_be_stored_is_refused_at_once() -> Result<()> {
     let reactor = open(&memory())?;
     let key = create(&reactor, ph_examples::SPRINT).await?;
     let before = reactor.local().require(&key).await?;
+    let relationship = |input: Value| Action::scoped(DOCUMENT, "ADD_RELATIONSHIP", input);
+    let source = &key.document_id;
     let cases = [
         (grant("a\0b"), "input.grant.principal.group"),
         (grant(&"g".repeat(513)), "input.grant.principal.group"),
         (link(&key, nested(114)), "input"),
         (link(&key, nested(400)), "input"),
+        (
+            relationship(json!({"sourceId":source,"relationshipType":"child"})),
+            "input.targetId",
+        ),
+        (
+            relationship(json!({"sourceId":source,"targetId":"other"})),
+            "input.relationshipType",
+        ),
+        (
+            relationship(json!({"targetId":"other","relationshipType":"child"})),
+            "input.sourceId",
+        ),
+        (
+            relationship(json!({"sourceId":source,"targetId":"","relationshipType":"child"})),
+            "input.targetId",
+        ),
+        (
+            relationship(json!({"sourceId":source,"targetId":"other","relationshipType":5})),
+            "input.relationshipType",
+        ),
     ];
     for (action, field) in cases {
         let signed = action.clone();
