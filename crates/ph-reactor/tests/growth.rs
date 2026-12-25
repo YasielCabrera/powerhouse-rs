@@ -404,6 +404,9 @@ async fn compare(
     let full = open(copy)?.with_author(r.identity().clone(), || Ok(()));
     let expected = write(&full).await?;
     let result = write(r).await?;
+    // A changed group also decides again about the documents that name it.
+    full.refresh_groups().await?;
+    r.refresh_groups().await?;
     assert_eq!(
         json!(result.result.unwrap().outcomes),
         json!(expected.result.unwrap().outcomes)

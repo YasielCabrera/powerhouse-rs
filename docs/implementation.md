@@ -60,6 +60,7 @@ The log is the only record that cannot be lost. This table tells what the store 
 | `reactor.group-members` | The revision of the members of a group. A change of the name does not raise it | Yes, by `rebuild` |
 | `reactor.group-change` | One record for each change of the members: its time and who came or left | Yes, by `rebuild` |
 | `reactor.auth-references`, `reactor.auth-references-apart` | Indexes: the documents that name a group. The second one has the documents on other branches, and groups | Yes, by `rebuild` |
+| `reactor.group-dirty` | A group whose other documents still wait for a check, and the time of its earliest new change | No. The check deletes it |
 | `reactor.keyframe` | State, undo targets and checkpoint at one position. A read ignores a damaged one | Yes. The next writes add new ones |
 | `reactor.job`, `reactor.batch` | Receipts. Nothing reads them to decide a write, except that a waiting job reads the ones it depends on | No. [Deleted after a time](operations.md#storage-growth-and-cleanup) |
 
@@ -71,6 +72,8 @@ An edit in the `global` or `local` scope continues from the checkpoint in the he
 - A replay needs the members at the time of each operation, so it reads the records of the changes.
 
 A checkpoint remembers the revision of each group that it used. It is still good after a change of the group that is later than its last operation. The commit of an edit fails and starts again if a group changed in between. After a change that sorts before a stored change of the group, the next edit of each document that names the group replays the document once.
+
+**The author of a group edit does not wait for the documents that name the group.** The commit of the edit also writes `reactor.group-dirty`. The events of the edit go out, and then a background task checks the documents. It reads the log only of a document with an operation that is not older than the change. After a failure it tries again, with pauses of up to one minute, and the next start of the process also goes on with it. `refresh_groups()` does this work and waits for it, and `ph-rs` calls it at the end of each command except `doctor`. [Change a group](operations.md#change-a-group) tells what users see until it is done.
 
 **The records beside the log must not grow with the children of a drive.** A new child adds one `reactor.link` record and its index entries, in the commit that changes the head. The head tells how many entries belong to it, and a read adds them to the document. `get_bare` in the view skips them. Use it when the relationships are not needed, and `edges` or `sources` for those of one document. The first start after an upgrade [converts an older store](operations.md#storage-growth-and-cleanup). A [benchmark](qualification.md#growth-with-the-size-of-a-server) measures this kind of growth.
 

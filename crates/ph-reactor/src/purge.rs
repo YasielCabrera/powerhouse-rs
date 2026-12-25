@@ -248,12 +248,12 @@ impl Reactor {
                 Err(err) => return Err(err),
                 Ok((record, applied_deletion)) => {
                     self.erased_held(id).await?;
-                    self.refresh_groups().await?;
                     self.emit(Event::Purged {
                         id: id.to_owned(),
                         document_type: record.document_type().to_owned(),
                         applied_deletion,
                     });
+                    self.refresh_later().await;
                     return Ok(record);
                 }
             }

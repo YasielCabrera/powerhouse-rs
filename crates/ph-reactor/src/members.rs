@@ -4,10 +4,11 @@
 //! each, and only a replay reads them. All of this changes in the commit that
 //! also changes the head of the group, whose revision guards it.
 use crate::{
-    Action, DocumentKey, GROUP, GROUP_DIRTY, HEAD, MAX_TRIES, Reactor, conflict,
+    Action, DocumentKey, GROUP, GROUP_DIRTY, HEAD, MAX_TRIES, Reactor, State, conflict,
     execution::{Head, reference_key},
     over_limit,
     protocol::SETTINGS,
+    wait,
 };
 use anyhow::{Result, ensure};
 use ph_history::{Checkpoint, GroupMark, MemberChange, Membership};
@@ -16,7 +17,11 @@ use ph_store::{Commit, Keys, StoreError};
 use ph_wire::{AUTH, GLOBAL, Operation, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, atomic::Ordering::SeqCst},
+    time::Duration,
+};
 
 /// `<group>`, how many changes belong to it. It does not move when a group gets
 /// another name.
@@ -30,6 +35,13 @@ pub(crate) const OTHER_REFERENCES: &str = "reactor.auth-references-apart";
 const CONVERTING: &str = "groups";
 /// The changes that one commit of the conversion stores.
 const CHUNK: usize = 256;
+/// The longest pause before the documents of a group are tried again.
+const MAX_PAUSE: Duration = Duration::from_secs(60);
+
+#[cfg(not(target_arch = "wasm32"))]
+type Task = futures::future::BoxFuture<'static, ()>;
+#[cfg(target_arch = "wasm32")]
+type Task = futures::future::LocalBoxFuture<'static, ()>;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 struct Roster {
@@ -297,6 +309,27 @@ impl Reactor {
         Ok(())
     }
 
+    /// Whether a changed group can decide otherwise about a stored document.
+    /// `since` is the time of the earliest change.
+    async fn outdated(&self, head: &Head, since: Option<i64>) -> Result<bool> {
+        if !self.config().replay.auth_groups {
+            return Ok(false);
+        }
+        let newest = match &head.checkpoint {
+            Some(checkpoint) => Some(checkpoint.through()),
+            None => head.newest,
+        };
+        if newest
+            .zip(since)
+            .is_some_and(|(newest, since)| newest < since)
+        {
+            return Ok(false);
+        }
+        match &head.checkpoint {
+            Some(checkpoint) => Ok(!self.knows_groups(checkpoint).await?),
+            None => Ok(true),
+        }
+    }
     /// Whether the decisions before this checkpoint are the ones that its
     /// groups give now.
     pub(crate) async fn knows_groups(&self, checkpoint: &Checkpoint) -> Result<bool> {
@@ -309,6 +342,157 @@ impl Reactor {
         }
         Ok(true)
     }
+    /// Whether this document still waits for one of its groups.
+    pub(crate) async fn waits_for_group(&self, head: &Head) -> Result<bool> {
+        for group in &head.groups {
+            let waiting = self.store().get(GROUP_DIRTY, group).await?;
+            if let Some(value) = waiting.value
+                && self.outdated(head, since(&value)).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Decide again about the documents that name a changed group, in the
+    /// background. The work is in the store, so `recover` goes on with it after
+    /// a restart.
+    pub(crate) async fn refresh_later(&self) {
+        let waiting = self.store().scan(GROUP_DIRTY, "", None, 1).await;
+        if waiting.is_ok_and(|rows| rows.is_empty()) {
+            return;
+        }
+        // One that still waits for its turn also sees this change.
+        if self.0.refresh_waits.swap(true, SeqCst) {
+            return;
+        }
+        let task = self.durable().refresh_task();
+        #[cfg(not(target_arch = "wasm32"))]
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn(task)),
+            Err(_) => self.0.refresh_waits.store(false, SeqCst),
+        }
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(task);
+    }
+    /// A named type, because a rebuild in this task can start the next one.
+    fn refresh_task(self) -> Task {
+        // The retry must not keep a closed Reactor alive.
+        let (reactor, author) = (Arc::downgrade(&self.0), self.1.clone());
+        Box::pin(async move {
+            let mut pause = self.config().retry_delay;
+            let mut this = self;
+            loop {
+                let stopped = || this.queue_paused() || !this.projections_enabled();
+                let done = {
+                    let _turn = this.0.refreshing.lock().await;
+                    this.0.refresh_waits.store(false, SeqCst);
+                    // Boxed, because a replay needs much space.
+                    Box::pin(this.refresh(&stopped)).await
+                };
+                match done {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!("a changed group waits for its documents: {error:#}");
+                    }
+                }
+                // One task is enough to try again.
+                if stopped() || this.0.refresh_retries.swap(true, SeqCst) {
+                    return;
+                }
+                drop(this);
+                pause = pause.min(MAX_PAUSE);
+                wait(u32::try_from(pause.as_millis()).unwrap_or(u32::MAX)).await;
+                pause = pause.saturating_mul(4).max(Duration::from_millis(100));
+                let Some(inner) = reactor.upgrade() else {
+                    return;
+                };
+                this = Self(inner, author.clone(), State::Durable);
+                this.0.refresh_retries.store(false, SeqCst);
+                // A newer change did not start yet, and sees the same work.
+                if this.0.refresh_waits.swap(true, SeqCst) {
+                    return;
+                }
+            }
+        })
+    }
+    /// Check now every document that waits for a changed group. Writes and
+    /// access checks do not need this. They ask the group itself. A document
+    /// that cannot be replayed goes on waiting.
+    pub async fn refresh_groups(&self) -> Result<()> {
+        let _turn = self.0.refreshing.lock().await;
+        Box::pin(self.durable().refresh(&|| false)).await.map(drop)
+    }
+    /// True if nothing waits any more.
+    async fn refresh(&self, stopped: &(dyn Fn() -> bool + Send + Sync)) -> Result<bool> {
+        let mut all = true;
+        // The change can still wait for its write.
+        self.ahead().settle().await?;
+        for group in self.entries(GROUP_DIRTY).await? {
+            let since = since(&group.value);
+            let mut complete = true;
+            for namespace in [crate::REFERENCES, OTHER_REFERENCES] {
+                let prefix = prefix(&group.key);
+                let mut after: Option<String> = None;
+                loop {
+                    let page = self
+                        .store()
+                        .scan(namespace, &prefix, after.as_deref(), 64)
+                        .await?;
+                    let Some(last) = page.last() else { break };
+                    after = Some(last.key.clone());
+                    let names = page.iter().filter_map(|row| row.value.as_str());
+                    let names: Vec<_> = names
+                        .map(|name| match namespace {
+                            crate::REFERENCES => DocumentKey::main(name).storage_key(),
+                            _ => name.to_owned(),
+                        })
+                        .collect();
+                    let names: Vec<_> = names.iter().map(String::as_str).collect();
+                    for row in self.store().lookup(HEAD, &names).await? {
+                        if stopped() {
+                            return Ok(false);
+                        }
+                        match self.refresh_document(row.value, since).await {
+                            Ok(()) => {}
+                            Err(e) if e.is::<StoreError>() => return Err(e),
+                            // Read access follows the current members without
+                            // this. Repeat it when the document can be replayed.
+                            Err(e) => {
+                                tracing::warn!(document = %row.key, "a changed group is not applied to the stored result: {e:#}");
+                                complete = false;
+                            }
+                        }
+                    }
+                }
+            }
+            if !complete {
+                all = false;
+                continue;
+            }
+            let mut done = Commit::default();
+            done.guard(GROUP_DIRTY, &group.key, group.revision)
+                .delete(GROUP_DIRTY, &group.key);
+            match self.store().commit(done).await {
+                // It changed again, and that write starts another turn.
+                Err(e) if e.is_conflict() => (),
+                Err(e) => return Err(e.into()),
+                Ok(_) => (),
+            }
+        }
+        Ok(all)
+    }
+    async fn refresh_document(&self, head: Value, since: Option<i64>) -> Result<()> {
+        let head: Head = serde_json::from_value(head)?;
+        if self.outdated(&head, since).await? {
+            // The signatures were checked before the operations were stored.
+            Box::pin(self.rederive(&head.document.key(), false)).await?;
+        }
+        Ok(())
+    }
+
     /// Mark the store for the conversion of its groups. The version that goes
     /// with it keeps an earlier release out from the first commit on.
     pub(crate) fn begin_groups(&self, batch: &mut Commit) {

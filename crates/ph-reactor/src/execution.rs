@@ -34,6 +34,10 @@ pub(crate) struct Head {
     #[serde(default)]
     pub snapshot_scopes: Option<BTreeSet<String>>,
     pub last_auth: Option<i64>,
+    /// The time of the newest operation, if the document names a group and has
+    /// no checkpoint that tells it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<ph_history::Checkpoint>,
 }
@@ -286,8 +290,15 @@ impl Reactor {
             })
             .await?;
         let checkpoint = ph_history::Checkpoint::from_projection(&projection, options, marks)?;
+        let mut newest = None;
+        if checkpoint.is_none() && !referenced.is_empty() {
+            for row in &projection.rows {
+                newest = newest.max(Some(parse_millis(&row.timestamp_utc_ms)?));
+            }
+        }
         let head = Head {
             checkpoint,
+            newest,
             document: projection.document.without_links(),
             links: Linked::default(),
             targets: projection.targets.clone(),

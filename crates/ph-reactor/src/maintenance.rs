@@ -1,6 +1,6 @@
 use crate::{
-    Change, Document, DocumentKey, Event, GROUP_DIRTY, HEAD, JOB, Job, JobStatus, MAX_TRIES,
-    PROJECT, Reactor, VIEW,
+    Change, Document, DocumentKey, Event, HEAD, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor,
+    VIEW,
     admission::check_signature,
     check::{SavedRows, rebuilt_through},
     conflict,
@@ -22,12 +22,13 @@ use std::collections::BTreeSet;
 
 impl Reactor {
     /// Bring the documents up to date with the operations already written.
+    /// `refresh_groups` does the same for a changed group.
     pub async fn project_pending(&self) -> Result<()> {
         // Job ids sort by admission, so changes are published in that order.
         for entry in self.entries(PROJECT).await? {
             self.project(&entry.key).await?;
         }
-        self.refresh_groups().await
+        Ok(())
     }
     /// The highest ordinal up to which every operation is in the documents
     /// that readers get. It is the head of the store if nothing waits.
@@ -106,13 +107,10 @@ impl Reactor {
             .put(JOB, id, json!(job))
             .delete(PROJECT, id);
         self.store().commit(batch).await?;
-        if changes
-            .iter()
-            .any(|(_, doc, _)| doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE)
-        {
-            self.refresh_groups().await?;
-        }
         let duration = started.elapsed();
+        let group = changes
+            .iter()
+            .any(|(_, doc, _)| doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE);
         for (previous, document, edges) in changes {
             self.changes(previous.as_ref(), &document, edges);
         }
@@ -123,6 +121,10 @@ impl Reactor {
             operations: job.result.as_ref().map_or(0, |r| r.appended),
         });
         job.notify(self);
+        // Nobody waits for the documents that name the group.
+        if group {
+            self.refresh_later().await;
+        }
         Ok(())
     }
     /// Both documents come without their links. `changed` says which ones
@@ -182,44 +184,6 @@ impl Reactor {
         }
     }
 
-    pub(crate) async fn refresh_groups(&self) -> Result<()> {
-        let dirty = self.entries(GROUP_DIRTY).await?;
-        if dirty.is_empty() {
-            return Ok(());
-        }
-        let ids: BTreeSet<_> = dirty.iter().map(|e| e.key.as_str()).collect();
-        let mut waiting = BTreeSet::new();
-        for entry in self.entries(HEAD).await? {
-            let head: Head = serde_json::from_value(entry.value)?;
-            if head.groups.iter().any(|id| ids.contains(id.as_str())) {
-                match self.rebuild(&head.document.key()).await {
-                    Ok(_) => {}
-                    Err(e) if e.is::<StoreError>() => return Err(e),
-                    // Read access follows the current members without this
-                    // rebuild. Repeat it when the document can be replayed.
-                    Err(e) => {
-                        let document = &head.document.header.id;
-                        tracing::warn!(%document, "a changed group is not applied to the stored result: {e:#}");
-                        waiting.extend(head.groups);
-                    }
-                }
-            }
-        }
-        for group in dirty {
-            if waiting.contains(&group.key) {
-                continue;
-            }
-            let mut done = Commit::default();
-            done.guard(GROUP_DIRTY, &group.key, group.revision)
-                .delete(GROUP_DIRTY, &group.key);
-            match self.store().commit(done).await {
-                Err(e) if e.is_conflict() => (),
-                Err(e) => return Err(e.into()),
-                Ok(_) => (),
-            }
-        }
-        Ok(())
-    }
     /// This number moves when a stored document changed without a new operation.
     /// A caller that remembers what it read from documents then reads again.
     pub async fn rebuilds(&self) -> Result<u64> {
@@ -229,12 +193,17 @@ impl Reactor {
     /// and a transactionally checked set of group changes. No domain effects
     /// are reissued. A dirty group marker survives interrupted rebuilding.
     pub async fn rebuild(&self, key: &DocumentKey) -> Result<Document> {
+        self.rederive(key, true).await
+    }
+    pub(crate) async fn rederive(&self, key: &DocumentKey, verify: bool) -> Result<Document> {
         for _ in 0..MAX_TRIES {
             let (rev, old) = self.head(key).await?;
             let old = old.context(Fault::DOCUMENT_NOT_FOUND)?;
             let log = self.log(key, Some(&old)).await?;
-            for op in log.history.streams.values().flatten() {
-                check_signature(key, &op.action, None)?;
+            if verify {
+                for op in log.history.streams.values().flatten() {
+                    check_signature(key, &op.action, None)?;
+                }
             }
             let mut batch = Commit::default();
             let saved = SavedRows::read(&log);
@@ -276,17 +245,19 @@ impl Reactor {
                 .put(HEAD, &slot, json!(head))
                 .put(VIEW, &slot, Published::value(&head.document, head.links)?)
                 .put(SETTINGS, REBUILDS, json!(through));
-            if head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+            let regrouped = head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
                 && key.branch == "main"
-            {
-                self.write_members(&key.document_id, &p.membership, false, &mut batch)
+                && self
+                    .write_members(&key.document_id, &p.membership, false, &mut batch)
                     .await?;
-            }
             match self.commit_heads(batch).await {
                 Err(e) if e.is_conflict() => continue,
                 Err(e) => return Err(e.into()),
                 Ok(_) => {
                     self.changes(previous.as_ref().map(|(old, _)| old), &head.document, edges);
+                    if regrouped {
+                        self.refresh_later().await;
+                    }
                     return Ok(p.document);
                 }
             }

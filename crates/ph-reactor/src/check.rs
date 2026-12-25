@@ -52,6 +52,9 @@ pub struct Check {
     pub hashes: Vec<Problem>,
     /// Hashes that differ, but that an earlier version could have written.
     pub uncertain: Vec<Problem>,
+    /// Documents that a server would still check after a change of a group.
+    /// Their stored results are not compared.
+    pub waiting: Vec<Problem>,
 }
 impl Check {
     /// Fail with every problem, including the wrong hashes.
@@ -229,6 +232,8 @@ impl Reactor {
     /// protected documents. The report has no content of a document.
     pub async fn check(&self) -> Result<Check> {
         self.verify_profile().await?;
+        // A changed group must not change its documents during the check.
+        let _turn = self.0.refreshing.lock().await;
         let mut check = Check::default();
         let views = self.entries(VIEW).await?.into_iter().map(|e| e.key);
         let mut views: BTreeSet<_> = views.collect();
@@ -389,6 +394,16 @@ impl Reactor {
             }
         };
         if document != replayed.document {
+            if self.readable(self.waits_for_group(&head).await).await?? {
+                check.waiting.push(Problem {
+                    document: key.clone(),
+                    position: None,
+                    reason: "a group of its permissions changed, and the document waits for the \
+                             check that follows"
+                        .into(),
+                });
+                return Ok(None);
+            }
             check.add(key, "the head differs from the replay");
         }
         if document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE && key.branch == "main" {
@@ -565,7 +580,8 @@ impl Reactor {
     pub async fn verify_projections(&self) -> Result<usize> {
         let check = self.check().await?;
         none(&check.problems)?;
-        for problem in check.hashes.iter().chain(&check.uncertain) {
+        let open = check.hashes.iter().chain(&check.uncertain);
+        for problem in open.chain(&check.waiting) {
             tracing::warn!("{problem}");
         }
         Ok(check.documents)

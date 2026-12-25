@@ -2038,6 +2038,16 @@ ph-switchboard --config recovery.json --check
 
 Logical snapshots currently serialize the complete store in memory. Budget for the snapshot and the temporary replay. Attachments are streamed independently. Keep database-native recovery procedures for large installations and rehearse them with the same identity and object inventory.
 
+### Change a group
+
+A document can give a right to all members of a group. A new member has the right at once, and a removed member loses it at once: each read and each new edit uses the present members.
+
+A change of a group can also decide again about earlier edits. For example, a peer sends the removal of a member late, and the member edited a document after that time. These edits then no longer count. The server checks the documents that name the group in the background, after the edit of the group is done and its events are out:
+
+- Until the check of a document is done, its state still has the edits that no longer count. This includes a grant that the removed member gave to somebody in such an edit. A new edit of the document does not wait for the check. It decides everything again itself.
+- The work survives a restart. After a failure the server tries again until it succeeds, with pauses of up to one minute. A command of `ph-rs` that opens the store itself does this work before it ends.
+- The check reads the history only of documents with an operation that is not older than the change. A new name of a group causes no work in other documents.
+
 ### Check a store
 
 Stop the server and run `ph-rs doctor` with its settings. The command reads every operation, replays every document and compares the result with the stored records. It repairs nothing, and it does not create a store that is missing. A sound store gives a JSON report and exit code 0.
@@ -2066,6 +2076,8 @@ Error: found 2 problems:
 * **The saved hash of an operation is wrong.** The replay does not use this hash, so the document is correct. The same line appears for one more cause: the reducer of an application changed without a new version of its model. A restore and an import accept such a store and only log the hash.
 
 The command compares the operations that count now. It does not compare the hash of a row that a later reorder replaced. A late operation in another scope can change the state behind rows that are stored already. These rows keep the hash of the time when they were written, and the command takes that into account. A later change of a group can decide again about earlier operations of a document. The command does not compare the hashes after such an operation.
+
+A line that starts with `Note:` is not a failure either. It names a document that still waits for a check after [a change of a group](#change-a-group). The next start does this check.
 
 A line that starts with `Warning:` is not a failure. The saved hash differs, but an earlier version of the reducer could have written it, for example before a `rebuild`, or in a document-drive of an early build.
 

@@ -140,6 +140,13 @@ impl Reactor {
     /// projection invalidates the observation and must not be called corruption.
     pub async fn validate_document(&self, key: &DocumentKey) -> Result<Validation> {
         let key = self.resolve(key).await?;
+        // A document that still waits for a changed group is not damaged.
+        if let (_, Some(head)) = self.head(&key).await?
+            && self.store().writable()
+            && self.waits_for_group(&head).await?
+        {
+            self.refresh_groups().await?;
+        }
         for _ in 0..4 {
             let (revision, head) = self.linked_head(&key).await?;
             let head = head.context(Fault::DOCUMENT_NOT_FOUND)?;

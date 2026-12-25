@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_policy::GROUP_DOCUMENT_TYPE;
 use ph_reactor::{
-    Action, Config, Creation, DocumentKey, Job, MemoryStore, Reactor, Store, Subject,
+    Action, Config, Creation, DocumentKey, Event, Job, JobStatus, MemoryStore, Reactor, Store,
+    Subject,
 };
 use ph_signing::{Identity, User};
 use ph_store::{
@@ -62,6 +63,8 @@ struct Call {
 struct Counted {
     inner: MemoryStore,
     calls: Mutex<Vec<Call>>,
+    /// How many of the next searches for the documents of a group fail.
+    failures: AtomicUsize,
     /// How many commits still succeed.
     commits: AtomicUsize,
 }
@@ -70,6 +73,7 @@ impl Counted {
         Arc::new(Self {
             inner,
             calls: Mutex::default(),
+            failures: AtomicUsize::new(0),
             commits: AtomicUsize::new(usize::MAX),
         })
     }
@@ -105,6 +109,12 @@ impl Store for Counted {
         after: Option<&str>,
         limit: u32,
     ) -> Read<Vec<Entry>> {
+        let left = |left: usize| left.checked_sub(1);
+        if namespace == "reactor.auth-references"
+            && self.failures.try_update(SeqCst, SeqCst, left).is_ok()
+        {
+            return Err(StoreError::Backend("the connection broke".into()));
+        }
         let rows = self.inner.scan(namespace, prefix, after, limit).await?;
         for row in &rows {
             self.note("scan", format!("{namespace} {}", row.key), size(row));
@@ -303,6 +313,10 @@ fn log_reads(calls: &[Call], key: &DocumentKey) -> usize {
     }
     reads
 }
+fn head_reads(calls: &[Call], key: &DocumentKey) -> usize {
+    let place = format!("reactor.head {}", key.storage_key());
+    calls.iter().filter(|call| call.place == place).count()
+}
 async fn stored_bytes(store: &dyn Store, namespaces: &[&str]) -> Result<usize> {
     let image = store.export().await?;
     let rows = image.records.iter();
@@ -327,7 +341,7 @@ async fn an_access_check_reads_only_the_present_members() -> Result<()> {
             ];
             lab.send(&group, pair).await?;
         }
-        lab.r.project_pending().await?;
+        lab.r.refresh_groups().await?;
         lab.store.take();
         assert!(lab.r.local().access(&key).await?.contains(GLOBAL));
         let calls = lab.store.take();
@@ -387,7 +401,7 @@ async fn an_edit_with_a_group_reads_no_history() -> Result<()> {
             if change {
                 let join = lab.member("ADD_MEMBER", &format!("0xnew{more}"))?;
                 lab.send(&group, vec![join]).await?;
-                lab.r.project_pending().await?;
+                lab.r.refresh_groups().await?;
             }
             let edit = lab.fold(1)?;
             let before = lab.calls.load(SeqCst);
@@ -417,6 +431,64 @@ async fn an_edit_with_a_group_reads_no_history() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_present_change_of_a_group_reads_no_other_document() -> Result<()> {
+    let mut lab = Lab::new()?;
+    let owner = lab.owner.user().address.clone();
+    let group = lab.create(GROUP_DOCUMENT_TYPE, "main").await?;
+    let join = lab.member("ADD_MEMBER", &owner)?;
+    lab.send(&group, vec![join]).await?;
+    let other = lab.create(KIND, "main").await?;
+    let named = lab.guarded(&group, "main").await?;
+    let deleted = lab.guarded(&group, "main").await?;
+    lab.edits(&named, 5).await?;
+    let id = json!({"documentId":deleted.document_id});
+    let delete = lab.stamp(Action::scoped(DOCUMENT, "DELETE_DOCUMENT", id))?;
+    lab.send(&deleted, vec![delete]).await?;
+    lab.r.refresh_groups().await?;
+
+    lab.store.take();
+    let join = lab.member("ADD_MEMBER", "0xguest")?;
+    lab.send(&group, vec![join]).await?;
+    lab.r.refresh_groups().await?;
+    let calls = lab.store.take();
+    assert_eq!(head_reads(&calls, &other), 0);
+    assert!(head_reads(&calls, &named) > 0);
+    assert_eq!(log_reads(&calls, &named), 0);
+    assert_eq!(log_reads(&calls, &deleted), 0);
+
+    // Neither does a change that arrives after a later one.
+    let late = lab.member("ADD_MEMBER", "0xlate")?;
+    let join = lab.member("ADD_MEMBER", "0xother")?;
+    for change in [join, late] {
+        lab.send(&group, vec![change]).await?;
+        lab.r.refresh_groups().await?;
+    }
+    let calls = lab.store.take();
+    assert!(head_reads(&calls, &named) > 0);
+    assert_eq!(log_reads(&calls, &named), 0);
+    assert_eq!(log_reads(&calls, &deleted), 0);
+    assert!(lab.r.validate_document(&named).await?.is_consistent);
+    lab.store.take();
+
+    // Another name changes nobody's rights.
+    let name = lab.stamp(Action::new("SET_GROUP_NAME", json!({"name":"Team"})))?;
+    lab.send(&group, vec![name]).await?;
+    lab.r.refresh_groups().await?;
+    let calls = lab.store.take();
+    for key in [&other, &named, &deleted] {
+        assert_eq!((head_reads(&calls, key), log_reads(&calls, key)), (0, 0));
+    }
+    assert!(!calls.iter().any(|c| c.place.contains("auth-references")));
+    assert!(
+        lab.store
+            .scan("reactor.group-dirty", "", None, 1)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
 /// A guest edits and then leaves with a time before the edits.
 async fn left_early(lab: &mut Lab, branch: &str) -> Result<(DocumentKey, DocumentKey, Action)> {
     let owner = lab.owner.user().address.clone();
@@ -437,6 +509,92 @@ async fn left_early(lab: &mut Lab, branch: &str) -> Result<(DocumentKey, Documen
     Ok((group, key, leave))
 }
 
+#[tokio::test]
+async fn a_late_removal_decides_again_and_ends_access_at_once() -> Result<()> {
+    for branch in ["main", "draft"] {
+        let mut lab = Lab::new()?;
+        let (group, key, leave) = left_early(&mut lab, branch).await?;
+        let guest = person("0xguest");
+        assert!(!lab.r.view(subject(&guest)).access(&key).await?.is_empty());
+        // The background work cannot start, and nobody waits for it.
+        lab.store.failures.store(usize::MAX, SeqCst);
+        lab.send(&group, vec![leave]).await?;
+        assert!(lab.r.view(subject(&guest)).access(&key).await?.is_empty());
+        let edit = lab.fold(9)?;
+        let refused = as_author(&lab.r, &guest).execute(&key, vec![edit]).await?;
+        assert!(refused.ensure_applied().is_err());
+        // That write replayed the document, so its decisions are new already.
+        assert_eq!(lab.denied(&key).await?, 4);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_check_of_the_documents_survives_a_restart() -> Result<()> {
+    for branch in ["main", "draft"] {
+        let mut lab = Lab::new()?;
+        let (group, key, leave) = left_early(&mut lab, branch).await?;
+        lab.store.failures.store(usize::MAX, SeqCst);
+        lab.send(&group, vec![leave]).await?;
+        assert!(lab.r.refresh_groups().await.is_err());
+        let image = lab.store.export().await?;
+
+        // A check of the stopped store finds a document that waits, no damage.
+        let lab = Lab::on(MemoryStore::resume(image)?, lab.owner)?;
+        let check = lab.r.check().await?;
+        check.passed()?;
+        assert_eq!(check.waiting.len(), 1);
+        assert_eq!(check.waiting[0].document, key);
+        lab.r.recover().await?;
+        lab.r.refresh_groups().await?;
+        assert_eq!(lab.denied(&key).await?, 3);
+        let check = lab.r.check().await?;
+        check.passed()?;
+        assert!(check.waiting.is_empty());
+        assert!(
+            lab.store
+                .scan("reactor.group-dirty", "", None, 1)
+                .await?
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_check_of_the_documents_keeps_the_events() -> Result<()> {
+    let mut lab = Lab::new()?;
+    let (group, key, leave) = left_early(&mut lab, "main").await?;
+    let mut events = lab.r.subscribe();
+    // More often than a job is tried.
+    let failures = lab.r.config().max_retries + 1;
+    lab.store.failures.store(failures, SeqCst);
+    let job = lab.r.submit(&group, vec![leave]).await?;
+    job.readable().await?;
+    let (mut document, mut ready) = (false, false);
+    while !(document && ready) {
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv());
+        match event.await?? {
+            Event::Document { key, .. } => document |= key == group,
+            Event::Job { id, status, .. } => {
+                ready |= id == job.id && status == JobStatus::ReadReady;
+            }
+            _ => {}
+        }
+    }
+    // Nobody asks for the documents again. The background goes on trying.
+    for _ in 0..6000 {
+        let waiting = lab.store.scan("reactor.group-dirty", "", None, 1).await?;
+        if waiting.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(lab.store.failures.load(SeqCst), 0);
+    assert_eq!(lab.denied(&key).await?, 3);
+    Ok(())
+}
+
 /// Submit to `r`, and to a copy without checkpoints, which replays all.
 async fn both(lab: &Lab, author: &Identity, keys: [&DocumentKey; 2], action: Action) -> Result<()> {
     let copy = MemoryStore::resume(lab.store.export().await?)?;
@@ -455,13 +613,14 @@ async fn both(lab: &Lab, author: &Identity, keys: [&DocumentKey; 2], action: Act
     };
     let copied = as_author(&full, author);
     let expected = outcome(copied.execute(keys[0], vec![action.clone()]).await);
+    // The document can still wait for its group. A write decides right anyway.
     let result = outcome(
         as_author(&lab.r, author)
             .execute(keys[0], vec![action])
             .await,
     );
     assert_eq!(result, expected);
-    lab.r.project_pending().await?;
+    lab.r.refresh_groups().await?;
     for key in keys {
         let replay = lab.r.replay(key).await?;
         let wanted = full.rebuild(key).await?;
@@ -666,7 +825,7 @@ async fn an_unreadable_member_list_is_not_an_empty_group() -> Result<()> {
     lab.r.rebuild(&group).await?;
     lab.send(&key, vec![edit]).await?;
     assert_eq!(lab.denied(&key).await?, 0);
-    lab.r.project_pending().await?;
+    lab.r.refresh_groups().await?;
     lab.r.check().await?.passed()
 }
 
@@ -704,7 +863,7 @@ async fn an_earlier_store_is_converted_once() -> Result<()> {
         let new = Lab::on(MemoryStore::resume(image)?, lab.owner.clone())?;
         let check = new.r.check().await?;
         check.passed()?;
-        assert!(check.uncertain.is_empty());
+        assert!(check.waiting.is_empty() && check.uncertain.is_empty());
         assert_eq!(new.r.replay(&key).await?.rows, expected.rows);
         assert_eq!(new.r.replay(&group).await?.membership, changes);
         assert!(
@@ -730,7 +889,7 @@ async fn an_earlier_store_is_converted_once() -> Result<()> {
                     .is_empty()
             );
             new.send(&group, vec![leave]).await?;
-            new.r.project_pending().await?;
+            new.r.refresh_groups().await?;
             assert_eq!(new.denied(&key).await?, 3);
             assert_eq!(new.denied(&draft).await?, 0);
             new.r.check().await?.passed()?;
