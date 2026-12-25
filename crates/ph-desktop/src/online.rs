@@ -143,9 +143,15 @@ async fn about(peer: Peer) -> Result<About, String> {
     ask.await
         .map_err(|error: anyhow::Error| format!("{error:#}"))
 }
-/// The versions of the servers that a page shows. It asks each one once.
+struct Asked {
+    answer: Pending<Result<About, String>>,
+    /// The last frame that showed it.
+    frame: u64,
+}
+/// The versions of the servers that a page or a dialog shows. It asks each
+/// one once. After an error it asks again when a person opens the page again.
 #[derive(Default)]
-pub(crate) struct Servers(BTreeMap<String, Pending<Result<About, String>>>);
+pub(crate) struct Servers(BTreeMap<String, Asked>);
 impl Servers {
     pub fn about(
         &mut self,
@@ -153,8 +159,18 @@ impl Servers {
         ctx: &egui::Context,
         peer: &Peer,
     ) -> Option<&Result<About, String>> {
-        let ask = || Pending::new(executor, ctx, about(peer.clone()));
-        self.0.entry(peer.url.clone()).or_insert_with(ask).get()
+        let frame = ctx.cumulative_frame_nr();
+        let ask = || Asked {
+            answer: Pending::new(executor, ctx, about(peer.clone())),
+            frame,
+        };
+        let asked = self.0.entry(peer.url.clone()).or_insert_with(ask);
+        let opened = frame > asked.frame + 1;
+        if opened && matches!(asked.answer.get(), Some(Err(_))) {
+            *asked = ask();
+        }
+        asked.frame = frame;
+        asked.answer.get()
     }
 }
 
