@@ -150,7 +150,7 @@ pub(crate) struct Shell {
 }
 impl Shell {
     pub(crate) fn new(
-        session: Session,
+        mut session: Session,
         factories: BTreeMap<String, EditorFactory>,
         web: crate::web::Editors,
         smoke: Option<Smoke>,
@@ -158,6 +158,7 @@ impl Shell {
         still: Option<Still>,
     ) -> Self {
         let data = session.initial.clone();
+        session.commands.guard();
         let mut shell = Self {
             session,
             data,
@@ -223,6 +224,9 @@ impl Shell {
             match update {
                 Update::Account(client) => {
                     self.session.client = client;
+                    self.session.commands.follow();
+                    // It asked about the documents of the other account.
+                    self.dialog = None;
                     self.editors.clear();
                     self.actions = Default::default();
                     self.history = None;
@@ -674,7 +678,8 @@ impl Shell {
             }
             Next::Packages => self.settings = Some(Settings::Packages),
             Next::Clear => {
-                crate::start::clear_after_close(&self.data.prefs);
+                let shown = self.session.commands.shown();
+                crate::start::clear_after_close(&self.data.prefs, shown);
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }

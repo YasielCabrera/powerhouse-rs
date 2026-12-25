@@ -247,13 +247,13 @@ fn a_sign_in_without_an_answer_ends_and_can_start_again() -> Result<()> {
         }
         Ok(())
     });
-    person.portal.limit = Duration::from_secs(2);
+    person.portal.limit = Duration::from_secs(4);
     let window = person.app()?;
     window.send(sprint("Of the guest"));
     for expected in [
         "there is no browser",
         "the system browser did not open the page of Renown",
-        "nobody finished the sign-in page within 2 seconds",
+        "nobody finished the sign-in page within 4 seconds",
     ] {
         window.send(SIGN_IN);
         let error = window.error()?;

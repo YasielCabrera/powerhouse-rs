@@ -43,6 +43,7 @@ fn a_store_that_does_not_answer_can_be_cleared() -> Result<()> {
 
 #[test]
 fn another_program_with_the_documents_has_a_message() -> Result<()> {
+    let _alone = crate::start::ALONE.blocking_lock();
     let store = Arc::new(MemoryStore::default());
     let mut config = Config::in_memory();
     config.lease_ms = 1000;

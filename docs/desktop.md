@@ -372,9 +372,10 @@ The account then has your picture. Its popover shows the name of your Renown pro
 | --- | --- |
 | You go on in the app before you finish in the browser | You can work as before. A message in the corner says that the app waits, and its cross cancels the wait |
 | You close the page in the browser, or never finish | The wait ends after five minutes with a message. Nothing changed, and you can select **Connect** again at once |
-| The system opens no browser | A message says so. Use a wallet or a credential file |
+| The system opens no browser | A message says so, and you can use a wallet or a credential file. Windows does not always report it, and then the wait ends after five minutes |
 | You select **Connect** again while the app waits | A new page opens, and only this one counts. An approval on an earlier page does nothing |
 | You sign out while the app waits for the browser | The wait ends |
+| You sign out, and the documents of the workspace without an account do not open, for example because another program uses them | A message gives the reason, and you stay signed in. Close the other program and try again. `ph-rs logout` with the same data folder signs out without the documents |
 | You sign out while the app exchanges documents | The exchange ends. The changes that a server does not have yet stay in the workspace of the account, and go to the server after you sign in again |
 | Your sign-in ends, because its date is over | You can read your documents. An edit and the servers ask you to sign in again, and the popover has **Sign in again** for that |
 
@@ -386,7 +387,7 @@ The app asks no other service for your account. Connect also looks for a name an
 
 #### Documents of each account
 
-Each account has its own documents, connections to servers and open drive, as in the packaged site of Connect. What you make before you sign in stays in the workspace without an account. The app does not copy it to the account, and it is there again after you sign out. To take a document with you, export it and import it again, or put its drive on a server first. The theme, your choice of editors, the offline mode and the installed packages are the same for all accounts.
+Each account has its own documents, connections to servers and open drive, as in the packaged site of Connect. What you make before you sign in stays in the workspace without an account. The app does not copy it to the account, and it is there again after you sign out. To take a document with you, export it and import it again, or put its drive on a server first. The theme, your choice of editors, the offline mode and the installed packages are the same for all accounts. An account keeps a package that you uninstalled in another one, because its documents can need it. A dialog that is open during the change closes.
 
 The workspace of the first person is directly in the folder of the profile. The others are in `accounts/` there, and `accounts.json` tells whose documents the first ones are. A profile of an earlier version had one workspace for everybody. It stays with the account that is signed in when you start the new version, or without an account if nobody is. Another program that uses the same folder, such as `ph-rs`, opens only the first workspace, also for a [backup](operations.md#backup-and-recovery-drill). To back up the workspaces of all accounts, close the app and copy the whole folder.
 

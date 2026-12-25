@@ -232,6 +232,37 @@ fn titles(data: &Snapshot) -> Vec<&str> {
     documents.map(|item| item.title.as_str()).collect()
 }
 
+/// A window can send a command before it shows that the account is another one.
+#[test]
+fn a_command_for_the_documents_of_another_account_does_nothing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::at(dir.path().join("profile"));
+    let ada = dir.path().join("ada");
+    credential(&config, &ada)?;
+    let mut window = Window::open(config, async |ws| {
+        ws.accounts = true;
+        ws.apply(sprint("Of the guest")).await
+    })?;
+    window.session.commands.guard();
+    let guest = window.session.commands.shown();
+    window.send(Command::Account(account::Change::Import(ada)));
+    window.snapshot("the account", |data| data.account.expires_at.is_some())?;
+    window.send(sprint("For the guest"));
+    let error = window.error()?;
+    assert!(error.starts_with("The account changed"), "{error}");
+    assert!(!window.session.commands.is_now(guest));
+    // This one belongs to the window.
+    window.send(Command::Look(crate::theme::Look::Dark));
+    window.snapshot("the theme", |data| {
+        assert!(titles(data).is_empty(), "{:?}", titles(data));
+        data.prefs.look == crate::theme::Look::Dark
+    })?;
+    window.session.commands.follow();
+    window.send(sprint("Of Ada"));
+    window.snapshot("her document", |data| titles(data) == ["Of Ada"])?;
+    window.close().map(drop)
+}
+
 #[test]
 fn each_account_has_its_own_documents() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -945,14 +976,7 @@ fn an_error_after_the_dialog_closed_is_not_lost() -> Result<()> {
             sender,
             left: Some(left),
         });
-        assert!(
-            window
-                .session
-                .commands
-                .0
-                .send(Request { cmd, answer })
-                .is_ok()
-        );
+        assert!(window.session.commands.put(cmd, answer));
     };
     // This one ended together with its dialog, which is no error.
     gone(Command::Import("no such file.phd".into()));

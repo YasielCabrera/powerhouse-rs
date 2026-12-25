@@ -13,7 +13,11 @@ use ph_sdk::{CancellationToken, Event};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+        mpsc,
+    },
 };
 use tokio::{
     sync::{broadcast, mpsc as channel, oneshot, watch},
@@ -32,10 +36,36 @@ pub struct ModelInfo {
     pub specification: Value,
 }
 #[derive(Clone)]
-pub struct Commands(channel::UnboundedSender<Request>);
+pub struct Commands {
+    sender: channel::UnboundedSender<Request>,
+    /// How often the account changed, or tried to.
+    changes: Arc<AtomicU64>,
+    /// The changes that the window shows, if it wants no command for documents
+    /// of another account.
+    shown: Option<u64>,
+}
 impl Commands {
     pub fn send(&self, cmd: Command) -> bool {
-        self.0.send(Request { cmd, answer: None }).is_ok()
+        self.put(cmd, None)
+    }
+    fn put(&self, cmd: Command, answer: Option<Answer>) -> bool {
+        let shown = self.shown;
+        self.sender.send(Request { cmd, answer, shown }).is_ok()
+    }
+    /// From now on, refuse the commands from before a change of the account.
+    pub(crate) fn guard(&mut self) {
+        self.shown = Some(0);
+    }
+    /// The window shows the next account.
+    pub(crate) fn follow(&mut self) {
+        self.shown = self.shown.map(|shown| shown + 1);
+    }
+    /// The account that the window shows, for [`Self::is_now`].
+    pub(crate) fn shown(&self) -> Option<u64> {
+        self.shown
+    }
+    pub(crate) fn is_now(&self, shown: Option<u64>) -> bool {
+        shown.is_none_or(|shown| shown == self.changes.load(SeqCst))
     }
     /// Send a command and get its end. The window also shows an error of it, as
     /// for `send`.
@@ -52,13 +82,14 @@ impl Commands {
         let left = quiet.then(CancellationToken::new);
         let _left = left.clone().map(CancellationToken::drop_guard);
         let answer = Some(Answer { sender, left });
-        let _ = self.0.send(Request { cmd, answer });
+        self.put(cmd, answer);
         Ticket { receiver, _left }
     }
 }
 struct Request {
     cmd: Command,
     answer: Option<Answer>,
+    shown: Option<u64>,
 }
 /// Who waits for the end of a command.
 pub(crate) struct Answer {
@@ -147,6 +178,8 @@ struct ReturnPath {
     target: mpsc::Sender<Update>,
     /// For the account that is signed in now.
     online: watch::Sender<Online>,
+    /// As in `Commands`.
+    changes: Arc<AtomicU64>,
     /// The window asked for the end.
     closing: bool,
 }
@@ -263,6 +296,7 @@ pub(crate) fn launch(
     let (sender, receive) = channel::unbounded_channel();
     let (target, updates) = mpsc::channel();
     let (online, current) = watch::channel(Online::new(&ws));
+    let changes = Arc::<AtomicU64>::default();
     let session = Session {
         #[cfg(feature = "embedded")]
         graphql: ws.graphql(),
@@ -270,7 +304,11 @@ pub(crate) fn launch(
         online: current,
         executor: executor.clone(),
         packages: ws.runtime.manager.packages(),
-        commands: Commands(sender),
+        commands: Commands {
+            sender,
+            changes: changes.clone(),
+            shown: None,
+        },
         updates,
         offers: mpsc::channel().1,
         clearable: ws.runtime.config.clearable().map_err(|e| e.to_string()),
@@ -282,6 +320,7 @@ pub(crate) fn launch(
         context,
         target,
         online,
+        changes,
         closing: false,
     };
     let actor = actor(ws, start.catalog, start.events, receive, back);
@@ -330,7 +369,14 @@ async fn actor(
                 }
             }
             request = commands.recv() => {
-                let Some(Request { cmd: command, answer: asked }) = request else { break };
+                let Some(Request { cmd: command, answer: asked, shown }) = request else { break };
+                let same = shown.is_none_or(|shown| shown == ui.changes.load(SeqCst));
+                if !same && !command.is_of_window() {
+                    let error = anyhow::anyhow!("The account changed before this was done. Do it again if you still want it.");
+                    ui.fail(asked.as_ref(), &error);
+                    ui.answer(asked, Err(Arc::new(error)));
+                    continue;
+                }
                 let edited = !matches!(
                     command,
                     Command::Refresh
@@ -455,6 +501,7 @@ async fn actor(
                 if account {
                     // The account can have a store of its own.
                     writer = ws.runtime.writer();
+                    ui.changes.fetch_add(1, SeqCst);
                     events = ws.runtime.reactor().subscribe();
                     ui.send(Update::Packages {
                         packages: ws.runtime.manager.packages(),
@@ -462,6 +509,8 @@ async fn actor(
                     });
                     ui.online.send_replace(Online::new(&ws));
                     ui.send(Update::Account(ws.runtime.client.clone()));
+                    let state = *writer.borrow_and_update();
+                    ui.send(Update::Writer(state));
                 }
                 ui.send(Update::Jobs(jobs.list()));
                 match &result {
