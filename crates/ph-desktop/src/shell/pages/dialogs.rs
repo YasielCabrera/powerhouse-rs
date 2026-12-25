@@ -10,7 +10,7 @@ use std::{
 const LOGIN: &str = "This drive requires you to sign in with Renown to view or edit it.";
 
 /// Answer each request with a status and a body, or never without them.
-fn stub(answer: fn(&str, &str) -> Option<(u16, String)>) -> Result<String> {
+pub(super) fn stub(answer: fn(&str, &str) -> Option<(u16, String)>) -> Result<String> {
     let server = TcpListener::bind("127.0.0.1:0")?;
     let address = format!("http://{}", server.local_addr()?);
     let url = address.clone();

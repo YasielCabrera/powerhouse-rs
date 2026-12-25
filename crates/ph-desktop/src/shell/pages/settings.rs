@@ -1,7 +1,10 @@
 //! The pages of the settings.
 use super::*;
 use ph_runtime::Approved;
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+};
 
 fn package(dir: &Path, name: &str, version: &str) -> Result<PathBuf> {
     let folder = dir.join(name.replace('/', "-"));
@@ -59,6 +62,52 @@ fn the_settings_have_the_pages_of_connect_first() -> Result<()> {
     assert!(page.contains("No connected remote drives."), "{page}");
     window.choose(&version)?;
     assert!(words(&mut window).contains("ph-desktop:"));
+    window.close()
+}
+
+/// The server is away at first. The page asks again, but not in each frame.
+#[test]
+fn the_version_of_a_server_loads_when_the_page_opens_again() -> Result<()> {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let url = dialogs::stub(|request, _| {
+        if !request.starts_with("POST /graphql/system") {
+            return Some((500, "{}".into()));
+        }
+        let system = json!({"data": {"system": {"version": "7.8.9", "gitHash": "0123456789"}}});
+        match ASKED.fetch_add(1, SeqCst) {
+            0 => Some((503, "{}".into())),
+            _ => Some((200, system.to_string())),
+        }
+    })?;
+    let mut window = Window::open(WIDE, async |ws| {
+        two_drives(ws).await?;
+        let drives = ws.runtime.client.read().find(&Default::default()).await?;
+        let drive = drives.iter().find(|doc| doc.header.name == "Studio");
+        ws.prefs.peers = vec![ph_runtime::Peer {
+            interval_ms: 3_600_000,
+            ..ph_runtime::Peer::new(
+                "away",
+                &format!("{url}/graphql/r"),
+                &drive.unwrap().key().document_id,
+            )
+        }];
+        Ok(())
+    })?;
+    window.choose("Settings")?;
+    window.choose("About")?;
+    wait_for(&mut window, "Could not load system info")?;
+    for _ in 0..20 {
+        assert!(words(&mut window).contains("Could not load system info"));
+    }
+    assert_eq!(ASKED.load(SeqCst), 1);
+    window.choose("Sync")?;
+    window.choose("About")?;
+    wait_for(&mut window, "7.8.9")?;
+    // An answer stays.
+    window.choose("Sync")?;
+    window.choose("About")?;
+    assert!(words(&mut window).contains("7.8.9"));
+    assert_eq!(ASKED.load(SeqCst), 2);
     window.close()
 }
 
