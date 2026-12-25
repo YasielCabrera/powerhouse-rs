@@ -494,6 +494,9 @@ export async function guided({ waiting }, simulator) {
       });
       await this.loaded(before);
     }
+    get opened() {
+      return !!this.#seen;
+    }
     async loaded(before) {
       for (const end = Date.now() + limit; this.#seen?.load === before;) {
         if (Date.now() > end) throw Error("The page did not open");
@@ -548,7 +551,19 @@ export async function guided({ waiting }, simulator) {
     tab: async (url) => {
       const page = new Page();
       waiting.push(page);
-      show(url);
+      // A slow simulator can report a timeout, also when it opens the page
+      // some time later. A second tab with the page gets no commands.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          show(url);
+          break;
+        } catch (error) {
+          if (!simulator || attempt === 4) throw error;
+          await wait(5000);
+          if (page.opened) break;
+          console.log("The simulator did not open the page. Attempt", attempt);
+        }
+      }
       await page.loaded(undefined);
       return page;
     },
