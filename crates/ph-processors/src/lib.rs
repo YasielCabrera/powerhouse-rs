@@ -59,8 +59,10 @@ pub fn resulting_state(document: Result<Option<ph_sdk::Document>>) -> Result<Val
             return Ok(Value::Null);
         }
     };
-    let head = document.as_ph_document();
-    let mut data = document.state;
-    data["header"] = head["header"].clone();
-    Ok(json!({"state":data,"indexes":document.revisions}))
+    let header = document.header_snapshot();
+    let mut state = document.state;
+    state["header"] = header;
+    // A processor gets text. So the way there does not take a large state apart
+    // and build it again.
+    Ok(json!({"state":state.to_string(),"indexes":document.revisions}))
 }

@@ -149,8 +149,11 @@ fn forget(batch: &mut Commit, key: &str) {
 }
 
 impl Reactor {
+    /// One for each scope that reached a multiple of the interval since
+    /// `previous`. A job with many operations can pass it.
     pub(crate) async fn write_keyframes<'a>(
         &self,
+        previous: Option<&Head>,
         head: &Head,
         scopes: impl Iterator<Item = &'a String>,
         anchor: &Operation,
@@ -168,7 +171,9 @@ impl Reactor {
             let Some(revision) = doc.revision(scope).checked_sub(1) else {
                 continue;
             };
-            if revision == 0 || !revision.is_multiple_of(rule.interval) {
+            let before = previous.map_or(0, |old| old.document.revision(scope));
+            let passed = revision / rule.interval > before.saturating_sub(1) / rule.interval;
+            if revision == 0 || !(passed || revision.is_multiple_of(rule.interval)) {
                 continue;
             }
             let name = slot(&key, scope, revision)?;
@@ -368,6 +373,7 @@ impl Reactor {
             targets: saved.targets,
             checkpoint: Some(cp),
             names_groups: false,
+            earlier_accounts: None,
         };
         Ok(Some((at, kept, saved.links)))
     }
@@ -495,9 +501,21 @@ impl Reactor {
         if suffix.is_empty() {
             return Ok(Some(from.clone()));
         }
+        let mut earlier = from.earlier_accounts.clone();
         if accounts.len() < suffix.len() {
-            let current = self.head(&key).await?.1;
-            accounts.extend(self.earlier_accounts(&key, current.as_ref()).await?);
+            let known = match earlier {
+                Some(known) => known,
+                None => {
+                    let current = self.head(&key).await?.1;
+                    Arc::new(self.earlier_accounts(&key, current.as_ref()).await?)
+                }
+            };
+            accounts.extend(
+                known
+                    .iter()
+                    .map(|(id, address)| (id.clone(), address.clone())),
+            );
+            earlier = Some(known);
         }
         let actions: Vec<_> = suffix.iter().map(|o| o.action.clone()).collect();
         let registry = self.registry();
@@ -516,7 +534,7 @@ impl Reactor {
             groups,
         };
         let Ok(Some(result)) =
-            replay.append_new(cp, &from.document, &from.targets, &actions, &evidence)
+            replay.append_in_memory(cp, &from.document, &from.targets, &actions, &evidence)
         else {
             return Ok(None);
         };
@@ -528,6 +546,7 @@ impl Reactor {
             targets: result.projection.targets,
             checkpoint: Some(result.next),
             names_groups: from.names_groups,
+            earlier_accounts: earlier,
         }))
     }
 }

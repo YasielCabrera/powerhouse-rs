@@ -414,10 +414,14 @@ async fn an_edit_with_a_group_reads_no_history() -> Result<()> {
     assert_eq!(reads, [reads[0]; 4]);
     assert_eq!(lab.denied(&key).await?, 0);
 
-    // The keyframes come at the interval, and a past state continues from one.
+    // Each interval has at most one keyframe, also if a job passed its end, and
+    // a past state continues from one.
     let frames = lab.r.keyframes(&key).await?;
     assert!(frames.iter().any(|f| f.scope == GLOBAL));
-    assert!(frames.iter().all(|f| f.revision.is_multiple_of(INTERVAL)));
+    let intervals = frames.iter().map(|f| (&f.scope, f.revision / INTERVAL));
+    let intervals: std::collections::BTreeSet<_> = intervals.collect();
+    assert_eq!(intervals.len(), frames.len());
+    assert!(intervals.iter().all(|(_, n)| *n > 0));
     for _ in 0..INTERVAL {
         let edit = lab.fold(2)?;
         lab.send(&key, vec![edit]).await?;

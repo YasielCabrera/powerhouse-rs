@@ -29,6 +29,10 @@ pub struct Checkpoint {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     groups: BTreeMap<String, GroupMark>,
     checksum: String,
+    /// Made in this process for a state that nobody stores, so without a
+    /// checksum. It must not reach a store, and is not valid after it.
+    #[serde(skip)]
+    unsealed: bool,
 }
 impl Checkpoint {
     pub fn matches(&self, options: ReplayOptions) -> bool {
@@ -143,6 +147,7 @@ impl Checkpoint {
             forward: BTreeMap::new(),
             groups,
             checksum: String::new(),
+            unsealed: false,
         };
         for op in &p.rows {
             checkpoint.cover(&op.action)?;
@@ -166,6 +171,9 @@ impl Checkpoint {
         Ok(Some(checkpoint))
     }
     pub fn valid(&self, doc: &Document, targets: &BTreeMap<String, Targets>) -> bool {
+        if self.unsealed {
+            return true;
+        }
         let agrees = |sum: Result<String>| sum.is_ok_and(|v| v == self.checksum);
         // Earlier versions also covered the links that the document had then.
         agrees(self.seal(doc, targets)) || (doc.has_links() && agrees(self.sum(doc, targets)))
@@ -252,6 +260,28 @@ impl Replay<'_> {
         actions: &[Action],
         evidence: &Evidence,
     ) -> Result<Option<Suffix>> {
+        let Some(mut suffix) =
+            self.append_in_memory(checkpoint, doc, targets, actions, evidence)?
+        else {
+            return Ok(None);
+        };
+        let Projection {
+            document, targets, ..
+        } = &suffix.projection;
+        suffix.next.checksum = suffix.next.seal(document, targets)?;
+        suffix.next.unsealed = false;
+        Ok(Some(suffix))
+    }
+    /// The same for a state that stays in memory. Its checkpoint has no
+    /// checksum, because that costs more than the operation in a large document.
+    pub fn append_in_memory(
+        &self,
+        checkpoint: &Checkpoint,
+        doc: &Document,
+        targets: &BTreeMap<String, Targets>,
+        actions: &[Action],
+        evidence: &Evidence,
+    ) -> Result<Option<Suffix>> {
         self.options.check()?;
         if !checkpoint.can_append(self.options, actions)
             || !checkpoint.valid(doc, targets)
@@ -284,7 +314,8 @@ impl Replay<'_> {
             evidence,
             None,
         )?;
-        next.checksum = next.seal(&projection.document, &projection.targets)?;
+        next.checksum.clear();
+        next.unsealed = true;
         Ok(Some(Suffix {
             delta,
             projection,

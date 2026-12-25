@@ -376,7 +376,9 @@ impl Connection {
     /// Answer a service call. An answer that does not fit becomes the error
     /// of that call. Returns whether it did fit.
     async fn answer(&self, id: u64, call: u64, value: Value) -> Result<bool> {
-        let packet = json!({"id":id,"call":call,"value":value});
+        let mut packet = json!({"id":id,"call":call});
+        // `json!` would copy the value, which can be a large document.
+        packet["value"] = value;
         let mut frame = serde_json::to_vec(&packet)?;
         let fits = frame.len() < self.limit;
         if !fits {
