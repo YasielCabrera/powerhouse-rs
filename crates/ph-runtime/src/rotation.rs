@@ -55,9 +55,10 @@ impl Config {
         self.check_storage().await?;
         self.existing_store()?;
         let (store, name) = (self.database().await?, self.store_name());
-        let owner = owner::Owner::acquire(store, name.clone(), self.lease_ms, Default::default())
-            .await
-            .context("stop the server first")?;
+        let owner =
+            owner::Owner::acquire(store, name.clone(), self.lease_ms, 0, Default::default())
+                .await
+                .context("stop the server first")?;
         Ok(StoppedStore { owner, name })
     }
     pub(super) fn key_path(&self) -> PathBuf {

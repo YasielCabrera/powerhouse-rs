@@ -22,6 +22,13 @@ use ph_store::{Commit, StoreError, Stream};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// A read view that a commit replaces. Both documents come without links.
+pub(crate) struct Publication {
+    previous: Option<Document>,
+    document: Document,
+    edges: ChangedEdges,
+}
+
 impl Reactor {
     /// Bring the documents up to date with the operations already written.
     /// `refresh_groups` does the same for a changed group.
@@ -129,7 +136,11 @@ impl Reactor {
             index
                 .publish(old, &document, links, None, &mut batch)
                 .await?;
-            changes.push((previous.map(|view| view.document), document, edges));
+            changes.push(Publication {
+                previous: previous.map(|view| view.document),
+                document,
+                edges,
+            });
         }
         index.finish(&mut batch).await?;
         job.status = JobStatus::ReadReady;
@@ -138,25 +149,75 @@ impl Reactor {
             .put(JOB, id, json!(job))
             .delete(PROJECT, id);
         self.store().commit(batch).await?;
-        let duration = started.elapsed();
         let group = changes
             .iter()
-            .any(|(_, doc, _)| doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE);
-        for (previous, document, edges) in changes {
-            self.changes(previous.as_ref(), &document, edges);
-        }
-        self.observe(crate::Observation::Published {
-            id,
-            duration,
-            emit: started.elapsed() - duration,
-            operations: job.result.as_ref().map_or(0, |r| r.appended),
-        });
-        job.notify(self);
+            .any(|change| change.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE);
+        self.announce(&job, started.elapsed(), changes);
         // Nobody waits for the documents that name the group.
         if group {
             self.refresh_later().await;
         }
         Ok(())
+    }
+    /// The publication for the commit of a job, if the job changes one document
+    /// and none of its links. Every other job needs a second commit.
+    pub(crate) async fn publication(
+        &self,
+        made: &[(usize, Head)],
+    ) -> Result<Option<(Publication, Commit)>> {
+        let [(_, head)] = made else {
+            return Ok(None);
+        };
+        let document = &head.document;
+        if !self.projections_enabled()
+            || self.config().projection_worker
+            || document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+        {
+            return Ok(None);
+        }
+        let slot = document.key().storage_key();
+        let (revision, previous) = self.published(&slot).await?;
+        let before = previous.as_ref().map(|view| view.links);
+        if before.unwrap_or_default() != head.links {
+            return Ok(None);
+        }
+        let mut batch = Commit::default();
+        batch.guard(VIEW, &slot, revision).put(
+            VIEW,
+            &slot,
+            Published::value(document, head.links)?,
+        );
+        let previous = previous.map(|view| view.document);
+        let mut index = Index::new(self);
+        index
+            .publish(previous.as_ref(), document, head.links, None, &mut batch)
+            .await?;
+        index.finish(&mut batch).await?;
+        let change = Publication {
+            previous,
+            document: document.clone(),
+            edges: ChangedEdges::new(),
+        };
+        Ok(Some((change, batch)))
+    }
+    /// Tell the subscribers what a commit of this job published.
+    pub(crate) fn announce(
+        &self,
+        job: &Job,
+        duration: std::time::Duration,
+        changes: Vec<Publication>,
+    ) {
+        let started = web_time::Instant::now();
+        for change in changes {
+            self.changes(change.previous.as_ref(), &change.document, change.edges);
+        }
+        self.observe(crate::Observation::Published {
+            id: &job.id,
+            duration,
+            emit: started.elapsed(),
+            operations: job.result.as_ref().map_or(0, |r| r.appended),
+        });
+        job.notify(self);
     }
     /// Both documents come without their links. `changed` says which ones
     /// started and which ones ended.

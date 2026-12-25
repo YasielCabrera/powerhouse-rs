@@ -12,6 +12,10 @@ use tokio::{
     process::Command,
     time::{Instant, sleep, timeout},
 };
+#[path = "../../ph-runtime/tests/common/outage.rs"]
+mod outage;
+#[path = "../../ph-runtime/tests/common/records.rs"]
+mod records;
 #[allow(dead_code, reason = "the other tests use the rest")]
 #[path = "../../ph-store-pg/tests/support/mod.rs"]
 mod support;
@@ -387,5 +391,22 @@ async fn a_revoked_grant_ends_on_a_server_that_lost_its_store() -> Result<()> {
     println!("{answers} answers, stopped after {:?}", returned.elapsed());
     assert!(!status.success());
     other.kill().await?;
+    Ok(())
+}
+
+/// Two writers use one database one after the other. The first one keeps
+/// records in memory and does not know yet that it lost the lease.
+#[tokio::test]
+#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
+async fn a_replaced_server_never_shows_an_old_record() -> Result<()> {
+    let cluster = Cluster::start();
+    let store = ph_store_pg::PgStore::connect(&cluster.url()).await?;
+    let store = outage::Outage::over(store);
+    let mut config = ph_runtime::Config::in_memory();
+    config.lease_ms = 3000;
+    let node = ph_runtime::Builder::new(config).store(store.clone());
+    let node = node.open().await?;
+    records::never_older_than(&store, &node).await?;
+    assert!(node.close().await.is_err());
     Ok(())
 }

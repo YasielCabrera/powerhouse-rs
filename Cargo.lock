@@ -6415,6 +6415,7 @@ dependencies = [
  "ph-signing",
  "ph-sprint-example",
  "ph-store",
+ "ph-store-pg",
  "ph-store-sqlite",
  "ph-sync",
  "ph-sync-graphql",

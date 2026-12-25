@@ -160,8 +160,18 @@ impl Reactor {
                 start.elapsed() < self.config().read_timeout,
                 Fault::CONSISTENCY_TIMEOUT.because(self.late("the write is not readable yet"))
             );
-            crate::wake_on(&mut events,|event|matches!(event,crate::Event::Job{key,status:crate::JobStatus::ReadReady,..}
-                if token.coordinates.iter().any(|c|c.document_id==key.document_id&&c.branch==key.branch))).await;
+            let mut keys = token
+                .coordinates
+                .iter()
+                .map(|c| DocumentKey::new(&c.document_id, &c.branch));
+            let here = keys.all(|key| self.0.scheduler.follows(&key));
+            crate::wake_on(&mut events, here, |event| {
+                matches!(event, crate::Event::Job { key, status: crate::JobStatus::ReadReady, .. }
+                if token.coordinates.iter().any(|c| {
+                    c.document_id == key.document_id && c.branch == key.branch
+                }))
+            })
+            .await;
         }
         Ok(())
     }

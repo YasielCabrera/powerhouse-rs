@@ -192,7 +192,7 @@ impl Config {
         let old = self.open_sqlite().await?;
         let store: Arc<dyn Store> = Arc::new(old.clone());
         let wait = crate::owner::Wait::default();
-        let owner = crate::owner::Owner::acquire(store, self.store_name(), self.lease_ms, wait);
+        let owner = crate::owner::Owner::acquire(store, self.store_name(), self.lease_ms, 0, wait);
         let owner = owner.await?;
         let mut batch = ph_store::Commit::default();
         let packages = old.get(STATE, KEY).await?.value;

@@ -30,6 +30,9 @@ pub(crate) struct Scheduler {
     pending: Mutex<BTreeMap<DocumentKey, bool>>,
     /// The numbers of the executors that work now.
     busy: Mutex<BTreeSet<usize>>,
+    /// The jobs that run now. The store has them as pending, because a job
+    /// that did not end starts again after a crash in both cases.
+    running: Mutex<BTreeSet<String>>,
     queues: [Gate<()>; STRIPES],
     jobs: [Gate<()>; STRIPES],
     merged: AtomicUsize,
@@ -72,6 +75,7 @@ impl Scheduler {
             reductions: Arc::new(Semaphore::new(limit)),
             pending: Mutex::default(),
             busy: Mutex::default(),
+            running: Mutex::default(),
             projection: Arc::new(Semaphore::new(1)),
             queues: std::array::from_fn(|_| Gate::new(())),
             jobs: std::array::from_fn(|_| Gate::new(())),
@@ -85,6 +89,22 @@ impl Scheduler {
         let number = (0..).find(|n| !busy.contains(n)).unwrap_or_default();
         busy.insert(number);
         Worker(number, self)
+    }
+    /// The job runs until the result is dropped.
+    pub fn run(&self, id: &str) -> Running<'_> {
+        self.jobs_now().insert(id.to_owned());
+        Running(id.to_owned(), self)
+    }
+    pub fn runs(&self, id: &str) -> bool {
+        self.jobs_now().contains(id)
+    }
+    fn jobs_now(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Whether a worker of this process looks after this document now.
+    pub fn follows(&self, key: &DocumentKey) -> bool {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.contains_key(key)
     }
     pub fn conflict(&self) {
         self.conflicts.fetch_add(1, Relaxed);
@@ -125,6 +145,13 @@ impl Drop for Worker<'_> {
     fn drop(&mut self) {
         let mut busy = self.1.busy.lock().unwrap_or_else(|e| e.into_inner());
         busy.remove(&self.0);
+    }
+}
+
+pub(crate) struct Running<'a>(String, &'a Scheduler);
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.1.jobs_now().remove(&self.0);
     }
 }
 

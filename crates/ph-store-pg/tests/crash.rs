@@ -5,9 +5,14 @@
 mod standby;
 mod support;
 use anyhow::{Context, Result, bail, ensure};
-use ph_reactor::{Action, Admission, Creation, DocumentKey, Job, JobStatus, Reactor, Store};
+use ph_reactor::{
+    Action, Admission, Config, Creation, DocumentKey, Job, JobStatus, Reactor, Store,
+};
 use ph_signing::Identity;
-use ph_store::sql::{Backend, Dialect};
+use ph_store::{
+    Commit,
+    sql::{Backend, Dialect},
+};
 use ph_store_pg::PgStore;
 use ph_store_sqlite::SqliteStore;
 use serde::{Deserialize, Serialize};
@@ -27,6 +32,8 @@ use support::Cluster;
 #[derive(Serialize, Deserialize)]
 struct Case {
     target: String,
+    /// Another worker publishes, so the operations and the view are apart.
+    apart: bool,
     point: usize,
     signal: PathBuf,
     key: DocumentKey,
@@ -76,11 +83,17 @@ async fn crash_writer() -> Result<()> {
         })
     };
     let r = Reactor::builder(ph_examples::registry()?)
+        .config(Config {
+            projection_worker: case.apart,
+            ..Config::default()
+        })
         .store(store)
         .build()?;
-    r.accept(&case.key, case.actions.clone(), Admission::Local)
+    let job = r
+        .accept(&case.key, case.actions.clone(), Admission::Local)
         .await?;
     r.run(&case.key).await?;
+    job.readable().await?;
     bail!("missed the requested crash point")
 }
 
@@ -135,18 +148,25 @@ async fn exercise(cluster: Option<&Cluster>) -> Result<()> {
         .map(Cluster::url)
         .unwrap_or_else(|| tmp.path().join("sprint.sqlite").display().to_string());
     let mut head = 0;
-    for point in 0..8 {
+    // Each commit has a point before it and one after it. The last value is a
+    // store of an earlier version, which also stored that a job runs.
+    let together = (0..4).map(|point| (false, point, false));
+    let apart = (0..6).map(|point| (true, point, false));
+    let earlier = [(false, 2, true), (true, 2, true)];
+    for (apart, point, runs) in together.chain(apart).chain(earlier) {
+        let slug = format!("sprint-{apart}-{point}-{runs}");
         let input = Creation {
-            slug: format!("sprint-{point}"),
+            slug: slug.clone(),
             ..Default::default()
         }
         .prepare(&ph_examples::sprint()?, &Identity::ephemeral())?;
         let case = Case {
+            apart,
             point,
             key: input.key,
             actions: input.actions,
             target: target.clone(),
-            signal: tmp.path().join(format!("stop-{point}")),
+            signal: tmp.path().join(format!("stop-{slug}")),
         };
         interrupt(&case).await?;
         if let Some(cluster) = cluster {
@@ -159,20 +179,27 @@ async fn exercise(cluster: Option<&Cluster>) -> Result<()> {
             .map(|entry| serde_json::from_value::<Job>(entry.value))
             .collect::<Result<Vec<_>, _>>()?;
         let job = jobs.into_iter().find(|job| job.key() == case.key);
-        let expected = match point {
-            0 => None,
-            1 | 2 => Some(JobStatus::Pending),
-            3 | 4 => Some(JobStatus::Running),
-            5 | 6 => Some(JobStatus::WriteReady),
+        let expected = match (point, apart) {
+            (0, _) => None,
+            (1 | 2, _) => Some(JobStatus::Pending),
+            (3 | 4, true) => Some(JobStatus::WriteReady),
             _ => Some(JobStatus::ReadReady),
         };
         assert_eq!(job.as_ref().map(|j| j.status), expected);
         let rows = case.actions.len() as u64;
         assert_eq!(
             r.store().head().await?,
-            head + if point >= 5 { rows } else { 0 }
+            head + if point >= 3 { rows } else { 0 }
         );
-        assert_eq!(r.local().get(&case.key).await?.is_some(), point == 7);
+        let readable = expected == Some(JobStatus::ReadReady);
+        assert_eq!(r.local().get(&case.key).await?.is_some(), readable);
+        if runs {
+            let mut job = job.clone().context("missing job")?;
+            job.status = JobStatus::Running;
+            let mut commit = Commit::default();
+            commit.put("reactor.job", &job.id, serde_json::to_value(&job)?);
+            r.store().commit(commit).await?;
+        }
         r.recover().await?;
         if let Some(job) = job {
             let done = r.job(&job.id).await?.context("lost job")?;
@@ -201,7 +228,7 @@ async fn exercise(cluster: Option<&Cluster>) -> Result<()> {
         );
         assert_eq!(
             r.local()
-                .require(&DocumentKey::main(format!("sprint-{point}")))
+                .require(&DocumentKey::main(slug.clone()))
                 .await?
                 .key(),
             case.key

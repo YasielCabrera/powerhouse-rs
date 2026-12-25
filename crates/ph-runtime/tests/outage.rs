@@ -1,6 +1,8 @@
 //! What a writer does after the connection to its store breaks.
 #[path = "common/outage.rs"]
 mod outage;
+#[path = "common/records.rs"]
+mod records;
 use anyhow::Result;
 use outage::{Outage, WRITER};
 use ph_runtime::{Builder, Config, Runtime, Writer};
@@ -205,4 +207,114 @@ async fn an_accepted_write_runs_after_an_outage_between_two_renewals() -> Result
     assert!(!node.lost().is_cancelled());
     node.close().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn records_in_memory_end_with_the_lease() -> Result<()> {
+    let store = Outage::new();
+    let node = open_for(&store, 3000).await?;
+    records::never_older_than(&store, &node).await?;
+    assert!(node.close().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_commit_without_an_answer_leaves_no_record_in_memory() -> Result<()> {
+    let store = Outage::new();
+    let node = open(&store).await?;
+    let read = async || -> Result<serde_json::Value> {
+        let record = node.store().get("test", "value").await?;
+        Ok(record.value.unwrap_or_default())
+    };
+    put(&node, "before").await?;
+    assert_eq!(read().await?, "before");
+    // This one reached the store, and nobody told the writer.
+    store.lose("test");
+    assert!(put(&node, "unknown").await.is_err());
+    assert_eq!(read().await?, "unknown");
+    // A caller can also give up while its commit is on the way.
+    store.delay.store(200, SeqCst);
+    let mut late = Commit::default();
+    late.put("slow", "value", json!(1))
+        .put("test", "value", json!("late"));
+    let sent = store.commits.load(SeqCst);
+    let commit = node.store().commit(late.clone());
+    assert!(timeout(Duration::from_millis(20), commit).await.is_err());
+    assert_eq!(store.commits.load(SeqCst), sent + 1);
+    assert_eq!(read().await?, "unknown");
+    store.inner.commit(late).await?;
+    assert_eq!(read().await?, "late");
+    node.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_commit_changes_no_record_in_memory() -> Result<()> {
+    let store = Outage::new();
+    let node = open(&store).await?;
+    put(&node, "first").await?;
+    let first = node.store().get("test", "value").await?;
+    let mut stale = Commit::default();
+    stale
+        .guard("test", "value", first.revision + 1)
+        .put("test", "value", json!("second"));
+    let refused = node.store().commit(stale).await;
+    assert!(matches!(refused, Err(StoreError::Conflict(_))));
+    assert_eq!(node.store().get("test", "value").await?, first);
+    node.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_reads_of_a_writer_do_not_ask_the_store() -> Result<()> {
+    let store = Outage::new();
+    let node = open_for(&store, 60_000).await?;
+    put(&node, "value").await?;
+    node.store().get("test", "value").await?;
+    let reads = store.reads.load(SeqCst);
+    for n in 0..20 {
+        put(&node, &n.to_string()).await?;
+        let record = node.store().get("test", "value").await?;
+        assert_eq!(record.value, Some(json!(n.to_string())));
+        assert_eq!(record.revision, stored_revision(&store).await);
+        node.store().lookup("test", &["value", "other"]).await?;
+    }
+    // Only the key that does not exist is asked again.
+    assert!(store.reads.load(SeqCst) - reads <= 20);
+    node.close().await?;
+    Ok(())
+}
+async fn stored_revision(store: &Outage) -> u64 {
+    store.inner.get("test", "value").await.unwrap().revision
+}
+
+/// One commit accepts the job, and one has its result.
+#[tokio::test]
+async fn an_edit_needs_two_commits_and_few_reads() -> Result<()> {
+    let store = Outage::new();
+    let node = open_for(&store, 60_000).await?;
+    let made = node
+        .client
+        .create_named(ph_examples::SPRINT, "Team")
+        .await?;
+    let key = made.key();
+    let edit = async |name: &str| {
+        let action = Action::new("SET_NAME", json!({"name":name}));
+        node.reactor()
+            .execute(&key, vec![action])
+            .await?
+            .ensure_success()
+    };
+    edit("Warm").await?;
+    // Work that the start left behind can still commit.
+    sleep(Duration::from_millis(500)).await;
+    let count = || (store.commits.load(SeqCst), store.reads.load(SeqCst));
+    let before = count();
+    for n in 0..10 {
+        edit(&format!("Name {n}")).await?;
+    }
+    let after = count();
+    assert_eq!(after.0 - before.0, 20);
+    assert!(after.1 - before.1 <= 40, "{}", after.1 - before.1);
+    node.close().await
 }
