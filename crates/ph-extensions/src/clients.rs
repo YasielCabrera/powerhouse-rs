@@ -222,7 +222,7 @@ pub(crate) async fn service(
         "processorState" => {
             let key = key(args)?;
             ph_processors::resulting_state(
-                ctx.processor_document(&key, args["ordinal"].as_u64()).await,
+                ctx.processor_state(&key, args["ordinal"].as_u64()).await,
             )
         }
         "draft" => draft(ctx, args),

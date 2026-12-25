@@ -670,6 +670,7 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
         ("MAX_SKIP_THRESHOLD", "1000"),
         ("PH_JOB_RETENTION_DAYS", "30"),
         ("PH_CHANNEL_CACHE_MINUTES", "2"),
+        ("PH_STATE_CACHE_MB", "8"),
         ("PH_RENOWN_CACHE_ENTRIES", "50"),
         (
             "PH_KEYFRAMES",
@@ -696,6 +697,7 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
     assert_eq!(cfg.node.max_rewind, Some(1000));
     assert_eq!(cfg.node.job_retention_days, 30);
     assert_eq!(cfg.node.channel_cache_minutes, 2);
+    assert_eq!(cfg.node.state_cache_mb, 8);
     let renown = cfg.node.renown.as_ref().context("Renown")?;
     assert_eq!(renown.cache_entries, 50);
     assert_eq!(cfg.node.keyframes.rule("lab/sprint").interval, 25);

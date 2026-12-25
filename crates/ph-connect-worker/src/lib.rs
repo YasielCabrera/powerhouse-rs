@@ -235,7 +235,7 @@ impl Service {
             let key = key(&request["id"], &request["branch"])?;
             let read = self.client.read().unrestricted();
             return ph_processors::resulting_state(
-                read.processor_document(&key, request["ordinal"].as_u64())
+                read.processor_state(&key, request["ordinal"].as_u64())
                     .await,
             );
         }

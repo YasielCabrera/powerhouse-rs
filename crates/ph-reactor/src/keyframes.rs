@@ -6,17 +6,23 @@ use crate::{
     Document, DocumentKey, HEAD, Operation, Reactor, Targets, event_row,
     execution::{Head, account},
     links::Linked,
+    states::Kept,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_history::{Checkpoint, Evidence, Replay};
 use ph_store::{Commit, Entry, Stream};
-use ph_wire::state_hash;
+use ph_wire::{Fault, state_hash};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 const DATA: &str = "reactor.keyframe";
 const INDEX: &str = "reactor.keyframe-index";
+/// The most events that a state in memory follows. A keyframe is nearer then.
+const FOLLOWED: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Rule {
@@ -250,57 +256,85 @@ impl Reactor {
         }
         Ok(self.replay_through(key, ordinal).await?.document)
     }
-
     async fn cached_document(&self, key: &DocumentKey, ordinal: u64) -> Result<Option<Document>> {
+        let Some((at, mut kept, links)) = self.keyframe_through(key, ordinal).await? else {
+            return Ok(None);
+        };
+        // A later replay can have replaced the links that it had.
+        if let Some(links) = links
+            && !self.link(&mut kept.document, links).await?
+        {
+            return Ok(None);
+        }
+        let kept = self.follow_log(&kept, at, ordinal, usize::MAX).await?;
+        Ok(kept.map(|kept| kept.document))
+    }
+
+    /// The state after an event, without the links of the document. Unlike
+    /// `document_through`, it continues from a state that is still in memory:
+    /// from the writer, or from the read before this one. So one more event
+    /// costs one reduction, however large the document and its history are.
+    pub(crate) async fn state_through(&self, key: &DocumentKey, ordinal: u64) -> Result<Arc<Kept>> {
+        let states = &self.0.states;
+        let generation = states.follow();
+        let near = states.nearest(key, ordinal);
+        let mut found = None;
+        if let Some((at, kept)) = near
+            && self.still_valid(&kept).await?
+        {
+            if at == ordinal {
+                return Ok(kept);
+            }
+            found = self.follow_log(&kept, at, ordinal, FOLLOWED).await?;
+        }
+        if found.is_none()
+            && let Some((at, kept, _)) = self.keyframe_through(key, ordinal).await?
+        {
+            found = self.follow_log(&kept, at, ordinal, usize::MAX).await?;
+        }
+        let kept = match found {
+            Some(kept) => kept,
+            None => {
+                let head = self.head(key).await?.1;
+                let head = head.context(Fault::DOCUMENT_NOT_FOUND)?;
+                let log = self.log_through(key, Some(&head), ordinal).await?;
+                let mut unused = Commit::default();
+                let (_, head) = Box::pin(self.derive(key, log, &mut unused)).await?;
+                Kept::new(head)
+            }
+        };
+        let kept = Arc::new(kept);
+        self.0.states.keep(generation, ordinal, &kept);
+        Ok(kept)
+    }
+    /// Whether no group changed in a way that decides about this state again.
+    async fn still_valid(&self, kept: &Kept) -> Result<bool> {
+        match &kept.checkpoint {
+            Some(checkpoint) => self.knows_groups(checkpoint).await,
+            None => Ok(!kept.names_groups),
+        }
+    }
+
+    /// The newest usable keyframe at or before this event, and its place.
+    async fn keyframe_through(
+        &self,
+        key: &DocumentKey,
+        ordinal: u64,
+    ) -> Result<Option<(u64, Kept, Option<Linked>)>> {
         let Some(current) = self.head(key).await?.1 else {
             return Ok(None);
         };
-        let mut best = 0;
-        let mut selected = None;
-        let mut after = None;
-        let mut last_scope = None;
-        loop {
-            let rows = self
-                .store()
-                .scan(INDEX, &prefix(key), after.as_deref(), 128)
-                .await?;
-            for row in &rows {
-                let Ok(meta) = serde_json::from_value::<Meta>(row.value.clone()) else {
-                    continue;
-                };
-                if meta.key != *key
-                    || meta.document_type != current.document.header.document_type
-                    || last_scope.as_ref() == Some(&meta.scope)
-                    || slot(key, &meta.scope, meta.revision)? != row.key
-                {
-                    continue;
-                }
-                let anchor = Stream::new(&key.document_id, &key.branch, &meta.anchor_scope);
-                let events = self
-                    .store()
-                    .stream(&anchor, meta.anchor_index.into(), 1)
-                    .await?;
-                let Some(event) = events.first() else {
-                    continue;
-                };
-                if event.ordinal > ordinal
-                    || event.index != u64::from(meta.anchor_index)
-                    || event.operation_id != meta.anchor_id
-                {
-                    continue;
-                }
-                last_scope = Some(meta.scope.clone());
-                if event.ordinal > best {
-                    best = event.ordinal;
-                    selected = Some((row.key.clone(), meta));
-                }
+        let mut best: Option<(u64, String, Meta)> = None;
+        for scope in current.document.revisions.keys() {
+            let kind = &current.document.header.document_type;
+            let found = self.nearest_frame(key, kind, scope, ordinal).await?;
+            if let Some(found) = found
+                && best.as_ref().is_none_or(|(at, ..)| found.0 > *at)
+            {
+                best = Some(found);
             }
-            if rows.len() < 128 {
-                break;
-            }
-            after = rows.last().map(|r| r.key.clone());
         }
-        let Some((name, meta)) = selected else {
+        let Some((at, name, meta)) = best else {
             return Ok(None);
         };
         let Some(body) = self.store().get(DATA, &name).await?.value else {
@@ -313,7 +347,7 @@ impl Reactor {
             return Ok(None);
         };
         let usable = saved.usable();
-        let mut doc = saved.document;
+        let doc = saved.document;
         if doc.key() != *key
             || doc.revision(&meta.scope).checked_sub(1) != Some(meta.revision)
             || !usable
@@ -323,29 +357,118 @@ impl Reactor {
         let Some(cp) = saved.checkpoint else {
             return Ok(None);
         };
-        if !cp.valid(&doc, &saved.targets) || !cp.matches(self.config().replay) {
-            return Ok(None);
-        }
-        // A later replay can have replaced the links that it had.
-        if let Some(links) = saved.links
-            && !self.link(&mut doc, links).await?
+        if !cp.valid(&doc, &saved.targets)
+            || !cp.matches(self.config().replay)
+            || !self.knows_groups(&cp).await?
         {
             return Ok(None);
         }
-        if !self.knows_groups(&cp).await? {
-            return Ok(None);
+        let kept = Kept {
+            document: doc,
+            targets: saved.targets,
+            checkpoint: Some(cp),
+            names_groups: false,
+        };
+        Ok(Some((at, kept, saved.links)))
+    }
+
+    /// The newest keyframe of one scope at or before this event. The keys sort
+    /// by revision, and the events of a scope have the same order, so a search
+    /// that halves the revisions finds it without a read of the others.
+    async fn nearest_frame(
+        &self,
+        key: &DocumentKey,
+        kind: &str,
+        scope: &str,
+        ordinal: u64,
+    ) -> Result<Option<(u64, String, Meta)>> {
+        let mut best = None;
+        // What can still be better lies from `low` to below `high`.
+        let (mut low, mut high) = (0, u32::MAX);
+        let mut at = u32::MAX;
+        loop {
+            match self.frame_before(key, kind, scope, at).await? {
+                Some((_, _, meta)) if meta.revision < low => low = at.saturating_add(1),
+                Some((position, _, meta)) if position > ordinal => high = meta.revision,
+                Some(found) => {
+                    best = Some(found);
+                    low = at.saturating_add(1);
+                }
+                None => low = at.saturating_add(1),
+            }
+            if low >= high {
+                return Ok(best);
+            }
+            at = low + (high - low) / 2;
         }
-        // Suffix replay is limited to strict forward appends. On a rewrite,
-        // ACL change, upgrade, undo or a suspect cache, replay the signed log.
+    }
+    /// The newest usable frame of a scope up to a revision, with the place of
+    /// its anchor in the log. It steps over damaged rows.
+    async fn frame_before(
+        &self,
+        key: &DocumentKey,
+        kind: &str,
+        scope: &str,
+        revision: u32,
+    ) -> Result<Option<(u64, String, Meta)>> {
+        let prefix = stream(key, scope)?;
+        let mut after = match revision.checked_add(1) {
+            Some(next) => Some(slot(key, scope, next)?),
+            None => None,
+        };
+        loop {
+            let rows = self.store().scan(INDEX, &prefix, after.as_deref(), 1);
+            let Some(row) = rows.await?.pop() else {
+                return Ok(None);
+            };
+            if let Ok(meta) = serde_json::from_value::<Meta>(row.value)
+                && meta.key == *key
+                && meta.document_type == kind
+                && meta.scope == scope
+                && slot(key, scope, meta.revision)? == row.key
+            {
+                let anchor = Stream::new(&key.document_id, &key.branch, &meta.anchor_scope);
+                let index = u64::from(meta.anchor_index);
+                let events = self.store().stream(&anchor, index, 1).await?;
+                if let Some(event) = events.first()
+                    && event.index == index
+                    && event.operation_id == meta.anchor_id
+                {
+                    return Ok(Some((event.ordinal, row.key, meta)));
+                }
+            }
+            after = Some(row.key);
+        }
+    }
+
+    /// Add the events after `at` to a state. This is limited to strict forward
+    /// appends. On a rewrite, ACL change, upgrade, undo or a suspect cache, and
+    /// after more than `most` events, the caller replays the signed log.
+    async fn follow_log(
+        &self,
+        from: &Kept,
+        at: u64,
+        ordinal: u64,
+        most: usize,
+    ) -> Result<Option<Kept>> {
+        if at == ordinal {
+            return Ok(Some(from.clone()));
+        }
+        let Some(cp) = &from.checkpoint else {
+            return Ok(None);
+        };
+        let key = from.document.key();
         let mut suffix = Vec::new();
         let mut accounts = BTreeMap::new();
-        let mut after = best;
+        let mut after = at;
+        // The next event is often the only one that is missing.
+        let mut limit = 1;
         while after < ordinal {
             let events = self
                 .store()
-                .document(&key.document_id, &key.branch, after, 256)
+                .document(&key.document_id, &key.branch, after, limit)
                 .await?;
-            let done = events.len() < 256;
+            let done = events.len() < limit as usize;
             for event in events {
                 if event.ordinal > ordinal {
                     after = ordinal;
@@ -357,6 +480,7 @@ impl Reactor {
                 }
                 let op = event_row(&event)?.operation;
                 if op.skip != 0
+                    || suffix.len() == most
                     || !cp.can_append(self.config().replay, std::slice::from_ref(&op.action))
                 {
                     return Ok(None);
@@ -366,12 +490,14 @@ impl Reactor {
             if done {
                 break;
             }
+            limit = (limit * 4).min(256);
         }
         if suffix.is_empty() {
-            return Ok(Some(doc));
+            return Ok(Some(from.clone()));
         }
         if accounts.len() < suffix.len() {
-            accounts.extend(self.earlier_accounts(key, Some(&current)).await?);
+            let current = self.head(&key).await?.1;
+            accounts.extend(self.earlier_accounts(&key, current.as_ref()).await?);
         }
         let actions: Vec<_> = suffix.iter().map(|o| o.action.clone()).collect();
         let registry = self.registry();
@@ -380,7 +506,7 @@ impl Reactor {
             options: self.config().replay,
         };
         let Some(groups) = self
-            .memberships_after(&cp, &doc.state, &actions, &mut Commit::default())
+            .memberships_after(cp, &from.document.state, &actions, &mut Commit::default())
             .await?
         else {
             return Ok(None);
@@ -389,14 +515,20 @@ impl Reactor {
             bindings: accounts,
             groups,
         };
-        let Ok(Some(result)) = replay.append_new(&cp, &doc, &saved.targets, &actions, &evidence)
+        let Ok(Some(result)) =
+            replay.append_new(cp, &from.document, &from.targets, &actions, &evidence)
         else {
             return Ok(None);
         };
         if result.projection.rows != suffix {
             return Ok(None);
         }
-        Ok(Some(result.projection.document))
+        Ok(Some(Kept {
+            document: result.projection.document,
+            targets: result.projection.targets,
+            checkpoint: Some(result.next),
+            names_groups: from.names_groups,
+        }))
     }
 }
 

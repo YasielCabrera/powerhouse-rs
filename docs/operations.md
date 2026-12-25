@@ -873,6 +873,7 @@ These parts of the server stay in memory between two requests. All have a limit 
 | Pages of SQLite | 2 MB for each of 4 connections | None. PostgreSQL has its own |
 | Changes for subscribers | The last 1,024 changes, once for all subscribers. [A subscriber that is further behind](applications.md#follow-changes-without-a-gap) must subscribe again | None |
 | The documents of each client that synchronizes | Forgotten 10 to 20 minutes after the last exchange. The next exchange reads the drive again | `node.channelCacheMinutes` or `PH_CHANNEL_CACHE_MINUTES` |
+| Document states for the processors of packages | 32 MB. Nothing until a processor asks for a state. The server builds a state again that is not there | `node.stateCacheMb` or `PH_STATE_CACHE_MB` |
 | Answers of Renown | 10,000 | `node.renown.cacheEntries` or `PH_RENOWN_CACHE_ENTRIES` |
 | Answers of the licence gate | 10,000 | `authorization.access.cacheEntries` or `PH_GATE_CACHE_ENTRIES` |
 | Traces of running jobs, only with telemetry | 16,384 | None |

@@ -1,7 +1,7 @@
 use crate::{
     Action, BATCH, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
     Operation, PROJECT, QUEUE, Reactor, Subject, admission::Input, conflict, is_outage, over_limit,
-    receipts::Logged, refusal, wait,
+    receipts::Logged, refusal, states::Kept, wait,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_model::ModelError;
@@ -648,7 +648,10 @@ impl Reactor {
         let started = Instant::now();
         let worker = self.0.scheduler.worker();
         let mut batch = Commit::default();
-        match self.execute_input(&input, &mut job, &mut batch).await {
+        let mut made = Vec::new();
+        let followed = self.0.states.followed();
+        let decided = self.execute_input(&input, &mut job, &mut batch, &mut made);
+        match decided.await {
             Ok(()) => {
                 batch.put(PROJECT, &id, json!(input.key));
             }
@@ -657,6 +660,7 @@ impl Reactor {
                 // No partial operations, aliases or derived state survive an
                 // unsuccessful decision. Only the job and FIFO move forward.
                 batch = Commit::default();
+                made.clear();
                 let err = match err.downcast::<SignatureError>() {
                     Ok(refused) => {
                         let mut actions = input.actions.iter();
@@ -682,15 +686,22 @@ impl Reactor {
             key,
             queues: &queues,
         };
-        let mut wake = match self.store_finished(&finished, &job, batch).await {
+        let (mut wake, ordinals) = match self.store_finished(&finished, &job, batch).await {
             // The result does not fit in the store. The failure always does.
             Err(err) if refusal::is_refused(&err) && job.status != JobStatus::Failed => {
                 self.fail_job(&mut job, err);
+                made.clear();
                 self.store_finished(&finished, &job, Commit::default())
                     .await?
             }
             stored => stored?,
         };
+        if let Some(generation) = followed {
+            for (last, head) in made {
+                let kept = Arc::new(Kept::new(head));
+                self.0.states.keep(generation, ordinals[last], &kept);
+            }
+        }
         wake.extend(input.successors.iter().filter(|next| *next != key).cloned());
         for target in wake {
             self.start(target);
@@ -724,13 +735,14 @@ impl Reactor {
     }
 
     /// Store a job that ended, and take it out of its queues. The result has
-    /// the other queues whose next job can run now.
+    /// the other queues whose next job can run now, and the places of the
+    /// operations in the log.
     async fn store_finished(
         &self,
         finished: &Finished<'_>,
         job: &Job,
         mut batch: Commit,
-    ) -> Result<BTreeSet<DocumentKey>> {
+    ) -> Result<(BTreeSet<DocumentKey>, Vec<u64>)> {
         let Finished {
             id,
             revision,
@@ -767,8 +779,8 @@ impl Reactor {
                 }
             }
         }
-        self.commit_heads(batch).await?;
-        Ok(wake)
+        let receipt = self.commit_heads(batch).await?;
+        Ok((wake, receipt.ordinals))
     }
 
     /// Store the count of the attempts, so that it survives a restart. The job
