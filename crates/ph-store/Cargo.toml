@@ -14,7 +14,7 @@ test-hooks = ["sql"]
 futures={workspace=true,optional=true}
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 thiserror = "2"
 web-time = "1"
 

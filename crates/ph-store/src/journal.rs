@@ -32,10 +32,9 @@ pub struct Delta {
 fn backend(e: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(e.to_string())
 }
-fn event_row(event: &Event) -> Result<(String, String, String)> {
-    let body = serde_json::to_string(event).map_err(backend)?;
-    let id = event.stream.document_id.clone();
-    Ok((event.ordinal.to_string(), id, body))
+fn event_row(row: &impl Serialize, ordinal: u64, at: &Stream) -> Result<(String, String, String)> {
+    let body = serde_json::to_string(row).map_err(backend)?;
+    Ok((ordinal.to_string(), at.document_id.clone(), body))
 }
 impl Delta {
     pub fn from_snapshot(snapshot: Snapshot) -> Result<Self> {
@@ -44,7 +43,8 @@ impl Delta {
             let body = serde_json::to_string(&r).map_err(backend)?;
             Ok((r.namespace, r.key, body))
         });
-        let events = snapshot.events.iter().map(event_row);
+        let events = snapshot.events.iter();
+        let events = events.map(|row| event_row(row, row.ordinal, &row.stream));
         Ok(Self {
             head: snapshot.head.to_string(),
             records: records.collect::<Result<_>>()?,
@@ -69,14 +69,15 @@ impl Delta {
                         namespace: ns,
                         key,
                         revision: record.revision,
-                        value: record.value.as_ref(),
+                        value: record.value.as_deref(),
                     });
                     let row = (ns.clone(), key.clone(), body.map_err(backend)?);
                     delta.records.push(row);
                 }
             }
-            for event in &change.events {
-                delta.events.push(event_row(event)?);
+            for row in &change.events {
+                let event = event_row(row.as_ref(), row.ordinal, &row.stream)?;
+                delta.events.push(event);
             }
             delta.purged.extend(change.purged.iter().cloned());
             delta.head = change.head.to_string();
@@ -145,7 +146,7 @@ struct StoredRow<'a> {
     key: &'a str,
     revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    value: Option<&'a serde_json::Value>,
+    value: Option<&'a serde_json::value::RawValue>,
 }
 
 #[derive(Default)]
