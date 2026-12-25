@@ -297,6 +297,11 @@ impl Catalog {
         let place = self.place.insert(place);
         Ok(Some((document, place)))
     }
+    /// Whether the open drive has a folder with this ID.
+    pub fn has_folder(&self, id: &str) -> bool {
+        let mut folders = self.place.iter().flat_map(|place| place.folders.iter());
+        folders.any(|folder| folder.id == id)
+    }
     /// All nodes of the open drive in their order.
     pub fn nodes(&self) -> Vec<Node> {
         let nodes: Listing = match self.place.as_ref().map(|place| &place.tree) {

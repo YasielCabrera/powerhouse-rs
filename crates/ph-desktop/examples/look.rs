@@ -3,7 +3,7 @@
 use anyhow::{Result, bail};
 use clap::Parser;
 use ph_desktop::{
-    Config, Desktop, Picture, Still, eframe,
+    Config, Desktop, Picture, Step, Still, eframe,
     egui::*,
     icons,
     theme::{self, Field, Look, Notice, Size, Tokens, Tone},
@@ -21,11 +21,15 @@ struct Options {
     /// A drive of the workspace.
     #[arg(long)]
     drive: Vec<String>,
-    /// The page of the window: settings, or the name of a drive.
+    /// The page of the window: settings, or a drive with the folders below it.
     #[arg(long)]
     page: Option<String>,
-    #[arg(long, num_args = 2)]
-    pointer: Vec<f32>,
+    /// A folder `Drive/Folder/`, or a document `Drive/Name|lab/sprint`.
+    #[arg(long)]
+    entry: Vec<String>,
+    /// What the person does, for example `move 200 120`, `down` and `up`.
+    #[arg(long)]
+    step: Vec<Step>,
     #[arg(long)]
     output: PathBuf,
 }
@@ -44,7 +48,8 @@ fn main() -> Result<()> {
                 look,
                 drives: options.drive,
                 page: options.page,
-                pointer: options.pointer.first_chunk::<2>().map(|at| (*at).into()),
+                entries: options.entry,
+                steps: options.step,
             })
             .run();
     }

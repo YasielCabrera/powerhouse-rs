@@ -2,7 +2,7 @@
 //! in its own task, so that edits never wait for it. Only its result comes
 //! back to the task that applies edits.
 use crate::{
-    Command, EditorQuery, Workspace, editor_files,
+    Command, EditorQuery, Workspace, downloads, editor_files,
     save::{self, Access},
     session::Job,
     workspace::is_drive,
@@ -42,6 +42,8 @@ pub(crate) struct Work {
 /// What is left for the task that applies edits.
 pub(crate) enum Finished {
     Nothing,
+    /// It is ready, with a message for the person.
+    Told(String),
     Connected {
         declared: Vec<Peer>,
         peer: Box<Peer>,
@@ -71,7 +73,7 @@ pub(crate) type SaveDialog =
 pub(crate) fn save_dialog() -> SaveDialog {
     Arc::new(|name| {
         Box::pin(async move {
-            let dialog = rfd::AsyncFileDialog::new().set_title("Save attachment");
+            let dialog = rfd::AsyncFileDialog::new().set_title("Save as");
             let file = dialog.set_file_name(name).save_file().await?;
             Some(file.path().to_owned())
         })
@@ -175,6 +177,14 @@ async fn import(client: Client, path: PathBuf, place: Place) -> Result<Finished>
 }
 
 impl Workspace {
+    fn extensions(&self) -> downloads::Extensions {
+        let mut extensions = downloads::Extensions::new();
+        for model in self.runtime.reactor().registry().iter() {
+            let name = model.definition()["model"]["extension"].as_str();
+            extensions.insert(model.id().into(), name.unwrap_or_default().into());
+        }
+        extensions
+    }
     /// Check a command, and separate the part of it that can take long.
     pub(crate) fn begin(&mut self, command: Command) -> Result<Step> {
         let client = self.runtime.client.clone();
@@ -235,6 +245,21 @@ impl Workspace {
                     Ok(Finished::Nothing)
                 };
                 (name, Box::pin(task))
+            }
+            Command::Download(key) => {
+                let task =
+                    downloads::document(client, self.save_dialog.clone(), key, self.extensions());
+                let task = async move { task.await.map(|()| Finished::Nothing) };
+                ("Downloading a document".into(), Box::pin(task))
+            }
+            Command::DownloadFolder { id, name } => {
+                let (drive, ask) = (self.drive()?, self.save_dialog.clone());
+                let task = downloads::folder(client, drive, ask, id, self.extensions());
+                let task = async move {
+                    let message = task.await?;
+                    Ok(message.map_or(Finished::Nothing, Finished::Told))
+                };
+                (format!("Downloading \"{name}\"…"), Box::pin(task))
             }
             Command::Import(path) => {
                 let name = format!("Importing {}", file_name(&path));
@@ -314,7 +339,7 @@ impl Workspace {
     pub(crate) async fn finish(&mut self, finished: Finished) -> Result<()> {
         let mut prefs = self.prefs.clone();
         match finished {
-            Finished::Nothing => return Ok(()),
+            Finished::Nothing | Finished::Told(_) => return Ok(()),
             Finished::Account(proof) => return self.change_account(proof).await,
             Finished::Online(declared) => {
                 prefs.attach(declared)?;

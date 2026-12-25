@@ -85,7 +85,7 @@ fn show(ui: &mut Ui, name: &mut String) -> bool {
 
 - **Tokens:** the fields of `Tokens` have the names that Connect uses in its CSS, such as `background`, `muted_foreground` and `destructive`.
 - **Controls:** the module `theme` has the buttons, fields, select, menus, tooltip, switch, checkbox, tabs, dialog and message of Connect.
-- **Icons:** `icons` has each icon of Connect that has one color. An icon is a character of a font, so it can be a part of a text. egui draws only the sizes that a window shows, and keeps them in the picture that it has for letters anyway.
+- **Icons:** `icons` has each icon of Connect that has one color. An icon is a character of a font, so it can be a part of a text. An icon with more colors, such as `icons::DEFAULT_FILE`, is a list of such characters, each with its color. egui draws only the sizes that a window shows, and keeps them in the picture that it has for letters anyway.
 - **Font:** the app contains Inter with all weights, for the same writing systems as Connect. For other writing systems it reads a font of the computer when a text needs it. `theme::weighted` sets the weight, for example 600. `RichText::strong` changes only the color.
 
 An app that used an earlier version of the SDK needs these changes:
@@ -122,7 +122,10 @@ PH_TS_SOURCE=../powerhouse-reference node interop/look.mjs --site target/field-s
 
 Known differences from Connect:
 
-- The page of a drive, the page of a document, the content of the dialogs and the content of the settings still have the earlier layout of this app.
+- The page of a document, the content of most dialogs and the content of the settings still have the earlier layout of this app.
+- The page of a drive is always the general one. An app of a package for a drive is a web page, and the window does not open it.
+- A name in the path of a drive gets shorter when the window is too narrow for all of them. In Connect the path covers the page below it.
+- A dialog makes the strip at the left darker too, and its first field has the focus.
 - A drive always has the icon that Connect shows for a drive without a picture, also if its state has the address of a picture. The window does not load such pictures yet.
 - The account button opens the account panel at once. Connect first shows a small window with one button.
 - In a narrow window the list of the settings is above their content. Connect keeps both side by side, and the content does not fit.
@@ -141,15 +144,39 @@ Some functions of this app have no place in Connect, or have it on a page that t
 | Function | Where it is |
 | --- | --- |
 | All documents, also the ones outside of a drive, and the search in them | **Settings**, **All documents** |
-| A new document outside of a drive | **Home**, then **Settings**, **All documents**, **New document**. While a drive is open, the new document goes into this drive |
-| Import a document archive | The arrow above a drive or document, or **Settings**, **All documents**. You can also drop the file on the window |
-| The state of the exchange with the servers, and **Sync now** | **Settings**, **Sync**. With a server also the icon above a drive or document |
+| A new document outside of a drive, and a new one with restricted access | **Home**, then **Settings**, **All documents**, **New document**. While a drive is open, the new document goes into this drive |
+| Import a document archive | The arrow above a document, or **Settings**, **All documents**. You can also drop the file on the window |
+| The state of the exchange with the servers, and **Sync now** | **Settings**, **Sync**. With a server also the icon above a document |
 | Offline mode | **Settings**, **Sync**, **Sync settings** |
-| Connect to a drive of a server | **Connect a drive** on the page of a drive, or **Settings**, **Sync**, **Sync settings** |
+| Connect to a drive of a server | **Settings**, **Sync**, **Sync settings** |
+| Who can read and change a drive | **Manage access** in the menu of its icon in the strip |
+| Move a document without a drag, or copy its ID | The menu of its row in **Settings**, **All documents** |
 | Theme | **Settings**, below the list |
 | Rename or delete a document or drive, or duplicate a document | The menu of its row or of its icon in the strip, with a right click or the button with three dots |
 
 Every icon, tile and row can be reached with Tab and used with Enter or Space, and has a name for a screen reader. Escape closes the settings.
+
+### Work in a drive
+
+The page of a drive has the parts of the drive explorer of Connect: the path with **Add new** for a folder, the folders, then the documents with **Create New Document**. A click opens a tile, and its three dots or a right click open its menu.
+
+- **Create:** a new folder gets its name in the path and opens. **Create New Document** asks for a name and a type.
+- **Rename:** the name becomes a field in its place. Enter or a click somewhere else keeps the new name, and Escape leaves the old one.
+- **Move:** drag a tile to a folder, or to a name of the path. Near the upper or lower side of the page the drag also scrolls.
+- **Duplicate:** the copy is in the open folder, with a name such as `Plan (copy) 1`. The copy of a folder has all of its content.
+- **Delete:** a question comes first. For a folder it says how many documents the folder and the folders below it have. Like Connect, the page of a drive has no undo.
+- **Download:** a document becomes a `.phd` file, and a folder a `.zip` file with the same folders. A document that cannot be read is left out, and the message counts it.
+
+The keyboard does the same. Connect has none of these keys:
+
+| Key on a selected tile | What it does |
+| --- | --- |
+| Enter | Open it |
+| F2 | Rename it |
+| Delete, or Command and Backspace | Delete it, after the question |
+| Copy or cut, then paste | Duplicate it in the open folder, or move it there |
+
+Two things are not as in Connect at the pinned version. A folder cannot go into a folder that it contains, which makes both unreachable in Connect. The question before a deletion also has the number of documents.
 
 ## Share documents and files
 

@@ -18,13 +18,14 @@ pub(crate) enum Access {
     Usual,
 }
 
-struct Replacement {
+/// A new file that is not in its place yet.
+pub(crate) struct Replacement {
     temp: TempPath,
     target: PathBuf,
     access: Access,
 }
 impl Replacement {
-    fn new(path: &Path, access: Access) -> Result<Self> {
+    pub fn new(path: &Path, access: Access) -> Result<Self> {
         // Follow a link, so that the file that it names is replaced.
         let target = dunce::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         ensure!(!target.is_dir(), "{} is a folder", target.display());
@@ -52,7 +53,11 @@ impl Replacement {
             access,
         })
     }
-    fn finish(self) -> Result<()> {
+    pub fn file(&self) -> Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new().write(true).open(&self.temp)?;
+        Ok(file)
+    }
+    pub fn finish(self) -> Result<()> {
         #[cfg(unix)]
         if self.access == Access::Usual
             && let Ok(earlier) = std::fs::metadata(&self.target)

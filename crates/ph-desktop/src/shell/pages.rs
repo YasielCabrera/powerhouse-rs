@@ -19,6 +19,12 @@ struct Widget {
     rect: accesskit::Rect,
     focused: bool,
 }
+impl Widget {
+    fn center(&self) -> Pos2 {
+        let accesskit::Rect { x0, y0, x1, y1 } = self.rect;
+        pos2((x0 + x1) as f32 / 2., (y0 + y1) as f32 / 2.)
+    }
+}
 impl Window {
     fn open(size: Vec2, prepare: impl AsyncFnOnce(&mut Workspace) -> Result<()>) -> Result<Self> {
         let runtime = tokio::runtime::Runtime::new()?;
@@ -54,10 +60,16 @@ impl Window {
         let mut output = self.ctx.run_ui(input, |ui| {
             shell.updates();
             shell.window(ui);
+            shell.above(ui.ctx());
         });
         output.textures_delta.clear();
         let update = output.platform_output.accesskit_update.unwrap();
-        let control = |kind| matches!(kind, Kind::Button | Kind::RadioButton | Kind::TextInput);
+        let control = |kind| {
+            matches!(
+                kind,
+                Kind::Button | Kind::RadioButton | Kind::TextInput | Kind::MenuItem
+            )
+        };
         let nodes: BTreeMap<_, _> = update.nodes.iter().map(|(id, node)| (*id, node)).collect();
         let mut widgets = vec![];
         let mut rest: Vec<_> = update.tree.iter().map(|tree| tree.root).collect();
@@ -95,6 +107,35 @@ impl Window {
             }
         }
         anyhow::bail!("no way to {name} with the keyboard")
+    }
+    /// Click the control with this name.
+    fn click(&mut self, name: &str) -> Result<()> {
+        let widgets = self.frame(vec![]);
+        let found = widgets.iter().rev().find(|w| w.name == name);
+        let at = found.with_context(|| format!("no {name}: {:?}", names(&widgets)))?;
+        self.point(at.center(), Some(true));
+        self.point(at.center(), Some(false));
+        self.frame(vec![]);
+        Ok(())
+    }
+    /// Move the pointer, and press or let go its button.
+    fn point(&mut self, pos: Pos2, pressed: Option<bool>) -> Vec<Widget> {
+        let button = pressed.map(|pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        let events = [Some(Event::PointerMoved(pos)), button];
+        self.frame(events.into_iter().flatten().collect())
+    }
+    fn place(&mut self, name: &str) -> Pos2 {
+        let widgets = self.frame(vec![]);
+        // The strip can have the same name before the page.
+        widgets.iter().rfind(|w| w.name == name).unwrap().center()
+    }
+    fn write(&mut self, text: &str) {
+        self.frame(vec![Event::Text(text.into())]);
     }
     fn until(&mut self, what: &str, is: impl Fn(&Shell) -> bool) -> Result<Vec<Widget>> {
         let end = Instant::now() + Duration::from_secs(20);
@@ -211,5 +252,280 @@ fn the_start_screen_asks_for_no_frame() -> Result<()> {
         .next()
         .context("no window")?;
     assert_eq!(viewport.repaint_delay, Duration::MAX);
+    window.close()
+}
+
+async fn a_drive(ws: &mut Workspace) -> Result<()> {
+    let client = ws.runtime.client.clone();
+    let drive = client.create_named(ph_drive::DRIVE, "Studio").await?;
+    let space = client.drive(&drive.key());
+    let reports = space.mkdir("Reports", None).await?;
+    space.mkdir("Archive", None).await?;
+    for (name, folder) in [("Plan", None), ("Budget", None), ("Old", Some(&reports.id))] {
+        let folder = folder.map(String::as_str);
+        space.create(ph_examples::SPRINT, name, folder).await?;
+    }
+    ws.prefs.drive = Some(drive.key());
+    Ok(())
+}
+/// The folders and the documents on the page.
+fn shown(shell: &Shell) -> (Vec<&str>, Vec<&str>) {
+    let data = &shell.data;
+    let folders = data.inside.iter().map(|folder| folder.name.as_str());
+    let files = data.visible.iter().map(|item| item.title.as_str());
+    (folders.collect(), files.collect())
+}
+
+#[test]
+fn a_drive_has_the_order_and_the_menus_of_connect() -> Result<()> {
+    let mut window = Window::open(WIDE, a_drive)?;
+    let widgets = window.frame(vec![]);
+    let page = &names(&widgets)[5..];
+    let path = ["Back to home", "Studio", "Add new"];
+    let folders = [
+        "Archive",
+        "Actions for Archive",
+        "Reports",
+        "Actions for Reports",
+    ];
+    let files = [
+        "Create New Document",
+        "Budget lab/sprint",
+        "Actions for Budget",
+        "Plan lab/sprint",
+        "Actions for Plan",
+    ];
+    assert_eq!(page, [&path[..], &folders, &files].concat());
+    // The places of Connect, from the browser.
+    let place = |name: &str| {
+        let accesskit::Rect { x0, y0, x1, y1 } =
+            widgets.iter().find(|w| w.name == name).unwrap().rect;
+        [x0, y0, x1, y1].map(|v| v.round())
+    };
+    assert_eq!(place("Back to home"), [82., 13., 104., 35.]);
+    assert_eq!(place("Archive"), [84., 98., 340., 146.]);
+    assert_eq!(place("Reports"), [348., 98., 604., 146.]);
+    assert_eq!(place("Create New Document"), [1006., 162., 1174., 194.]);
+    assert_eq!(place("Budget lab/sprint"), [84., 210., 340., 258.]);
+    for (name, download) in [("Reports", "Download as zip"), ("Plan", "Download")] {
+        window.click(&format!("Actions for {name}"))?;
+        window.frame(vec![]);
+        let widgets = window.frame(vec![]);
+        let menu = names(&widgets);
+        let first = menu.iter().position(|name| *name == download).unwrap();
+        assert_eq!(
+            menu[first..first + 4],
+            [download, "Duplicate", "Rename", "Delete"]
+        );
+        window.press(Key::Escape);
+    }
+    window.close()
+}
+
+#[test]
+fn the_keyboard_renames_copies_moves_and_deletes_in_a_drive() -> Result<()> {
+    let mut window = Window::open(WIDE, a_drive)?;
+    let reach = |window: &mut Window, name: &str| {
+        for _ in 0..50 {
+            if window
+                .press(Key::Tab)
+                .iter()
+                .any(|w| w.focused && w.name == name)
+            {
+                return;
+            }
+        }
+        panic!("no way to {name}");
+    };
+    // The field has the whole name selected, so that typing replaces it.
+    reach(&mut window, "Plan lab/sprint");
+    window.press(Key::F2);
+    window.write("Agenda");
+    window.press(Key::Enter);
+    let files = |shell: &Shell, all: &[&str]| shown(shell).1 == all;
+    window.until("the new name", |shell| files(shell, &["Agenda", "Budget"]))?;
+    // Escape leaves the name.
+    reach(&mut window, "Agenda lab/sprint");
+    window.press(Key::F2);
+    window.write("Other");
+    window.press(Key::Escape);
+    assert!(window.shell.explorer.is_idle());
+    // A copy goes to the open folder, and gets a name of its own.
+    reach(&mut window, "Agenda lab/sprint");
+    window.frame(vec![Event::Copy]);
+    window.frame(vec![Event::Paste("Agenda".into())]);
+    let copied = ["Agenda", "Agenda (copy) 1", "Budget"];
+    window.until("the copy", |shell| files(shell, &copied))?;
+    window.frame(vec![Event::Paste("Agenda".into())]);
+    let copied = ["Agenda", "Agenda (copy) 1", "Agenda (copy) 2", "Budget"];
+    window.until("another copy", |shell| files(shell, &copied))?;
+    reach(&mut window, "Budget lab/sprint");
+    window.frame(vec![Event::Cut]);
+    window.choose("Archive")?;
+    window.until("the folder", |shell| shell.data.prefs.folder.is_some())?;
+    assert!(window.shell.data.visible.is_empty());
+    window.frame(vec![Event::Paste("Budget".into())]);
+    window.until("the move", |shell| files(shell, &["Budget"]))?;
+    // The question for a document and for a folder.
+    reach(&mut window, "Budget lab/sprint");
+    window.press(Key::Delete);
+    assert!(window.shell.dialog.is_some());
+    window.click("Cancel")?;
+    assert!(window.shell.dialog.is_none());
+    window.choose("Studio")?;
+    window.until("the drive", |shell| shell.data.prefs.folder.is_none())?;
+    reach(&mut window, "Archive");
+    window.press(Key::Delete);
+    window.click("Delete")?;
+    window.until("the end of the folder", |shell| {
+        shown(shell).0 == ["Reports"] && !shell.told.is_empty()
+    })?;
+    let budget = |item: &Arc<Item>| item.title == "Budget";
+    assert!(!window.shell.data.documents.iter().any(budget));
+    assert_eq!(window.shell.told[0].1, "Folder deleted");
+    window.close()
+}
+
+#[test]
+fn a_name_stays_when_its_field_scrolls_out_of_the_window() -> Result<()> {
+    let mut window = Window::open(vec2(1200., 700.), async |ws| {
+        a_drive(ws).await?;
+        let drive = ws.runtime.client.drive(ws.prefs.drive.as_ref().unwrap());
+        for n in 0..60 {
+            drive.mkdir(&format!("Folder {n}"), None).await?;
+        }
+        Ok(())
+    })?;
+    for _ in 0..50 {
+        let widgets = window.press(Key::Tab);
+        if widgets.iter().any(|w| w.focused && w.name == "Archive") {
+            break;
+        }
+    }
+    window.press(Key::F2);
+    window.write("Old things");
+    window.point(pos2(600., 400.), None);
+    for _ in 0..60 {
+        window.frame(vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            source: MouseWheelSource::Unknown,
+            delta: vec2(0., -100_000.),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    window.until("the new name", |shell| {
+        shown(shell).0.contains(&"Old things") && shell.explorer.is_idle()
+    })?;
+    window.close()
+}
+
+#[test]
+fn a_drag_moves_a_tile_to_a_folder_and_to_the_path() -> Result<()> {
+    let mut window = Window::open(WIDE, a_drive)?;
+    let drag = |window: &mut Window, from: &str, to: &str| {
+        let (from, to) = (window.place(from), window.place(to));
+        window.point(from, Some(true));
+        window.point(from + vec2(20., 0.), None);
+        window.point(to, None);
+        window.point(to, Some(false));
+    };
+    drag(&mut window, "Plan lab/sprint", "Reports");
+    window.until("the move", |shell| shown(shell).1 == ["Budget"])?;
+    drag(&mut window, "Archive", "Reports");
+    window.until("the move of a folder", |shell| {
+        shown(shell).0 == ["Reports"]
+    })?;
+    // Nothing goes into itself or into a document.
+    drag(&mut window, "Reports", "Reports");
+    drag(&mut window, "Reports", "Budget lab/sprint");
+    window.choose("Reports")?;
+    window.until("the folder", |shell| shown(shell).1 == ["Old", "Plan"])?;
+    drag(&mut window, "Old lab/sprint", "Studio");
+    window.until("the move to the drive", |shell| shown(shell).1 == ["Plan"])?;
+    assert_eq!(shown(&window.shell).0, ["Archive"]);
+    window.close()
+}
+
+#[test]
+fn a_new_folder_opens_and_a_new_document_asks_for_its_type() -> Result<()> {
+    let mut window = Window::open(WIDE, a_drive)?;
+    window.click("Add new")?;
+    window.write("Drafts");
+    window.press(Key::Enter);
+    window.until("the folder", |shell| {
+        shell
+            .data
+            .path
+            .last()
+            .is_some_and(|folder| folder.name == "Drafts")
+    })?;
+    window.click("Create New Document")?;
+    let dialog = window.frame(vec![]);
+    let dialog = names(&dialog);
+    assert_eq!(dialog[dialog.len() - 2..], ["Cancel", "Create"]);
+    window.write("Notes");
+    window.press(Key::Enter);
+    assert!(window.shell.dialog.is_some(), "it has no type yet");
+    window.close()
+}
+
+/// A click on a tile that is not there would open the wrong document.
+#[test]
+fn a_page_with_10_000_items_adds_only_the_ones_in_the_window() -> Result<()> {
+    let mut window = Window::open(WIDE, a_drive)?;
+    let mut data = (*window.shell.data).clone();
+    let one = data.visible[0].clone();
+    let many = (0..10_000).map(|i| {
+        let mut item = (*one).clone();
+        item.key.document_id = format!("document-{i}");
+        item.title = format!("Document {i:05}");
+        Arc::new(item)
+    });
+    data.visible = Arc::new(many.collect());
+    let one = data.inside[0].clone();
+    let many = (0..10_000).map(|i| {
+        let mut folder = (*one).clone();
+        folder.node.id = format!("folder-{i}");
+        folder.node.name = format!("Folder {i:05}");
+        Arc::new(folder)
+    });
+    data.inside = Arc::new(many.collect());
+    window.shell.data = Arc::new(data);
+    let count = |widgets: &[Widget], kind: &str| {
+        let actions = format!("Actions for {kind}");
+        let all = names(widgets).into_iter();
+        all.filter(|name| name.starts_with(&actions)).count()
+    };
+    let start = Instant::now();
+    let top = window.frame(vec![]);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    // 4 folders are next to each other, and 13 rows are in the window.
+    assert!(
+        (40..=64).contains(&count(&top, "Folder")),
+        "{}",
+        count(&top, "Folder")
+    );
+    assert_eq!(count(&top, "Document"), 0);
+    window.point(pos2(600., 400.), None);
+    let wheel = |y: f32| Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        source: MouseWheelSource::Unknown,
+        delta: vec2(0., y),
+        phase: TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    let mut last = vec![];
+    for _ in 0..60 {
+        last = window.frame(vec![wheel(-1_000_000.)]);
+    }
+    assert_eq!(count(&last, "Folder"), 0);
+    // 2 documents are next to each other.
+    assert!(
+        (20..=34).contains(&count(&last, "Document")),
+        "{}",
+        count(&last, "Document")
+    );
+    assert!(names(&last).contains(&"Document 09999 lab/sprint"));
     window.close()
 }

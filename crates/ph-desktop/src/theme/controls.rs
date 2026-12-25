@@ -318,6 +318,23 @@ pub fn button(ui: &mut Ui, tone: Tone, size: Size, value: impl AsRef<str>) -> Re
     };
     press(ui, &shape, line, value.as_ref())
 }
+/// The blue button of a page with an icon, such as the one for a new document.
+pub(crate) fn action(ui: &mut Ui, glyph: &str, name: &str) -> Response {
+    let t = Tokens::of(ui);
+    let shape = Shape {
+        padding: vec2(8., 8.),
+        min: Vec2::ZERO,
+        radius: 6.,
+        fill: t.info,
+        border: None,
+        fades: false,
+    };
+    let line = Line {
+        icon: 14.,
+        ..Line::new(12., 500., t.info_foreground)
+    };
+    press(ui, &shape, line, &format!("{glyph} {name}"))
+}
 /// The buttons below a dialog. They share its width.
 pub fn modal_button(ui: &mut Ui, confirm: bool, value: impl AsRef<str>) -> Response {
     let t = Tokens::of(ui);
@@ -438,6 +455,20 @@ pub(crate) fn icon_at(ui: &Ui, center: Pos2, glyph: &str, size: f32, color: Colo
     let font = FontId::proportional(size);
     ui.painter()
         .text(center, Align2::CENTER_CENTER, glyph, font, color);
+}
+/// Draw an icon with more colors. `color` gets the own color of each part.
+pub(crate) fn layers(
+    painter: &Painter,
+    center: Pos2,
+    icon: &icon::Layers,
+    size: f32,
+    color: impl Fn(Option<Color32>) -> Color32,
+) {
+    for (own, glyph) in icon {
+        let own = own.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+        let font = FontId::proportional(size);
+        painter.text(center, Align2::CENTER_CENTER, glyph, font, color(own));
+    }
 }
 /// A small word or number about something, such as a count.
 pub fn pill(ui: &mut Ui, value: &str) {
@@ -571,6 +602,33 @@ impl<'a> Field<'a> {
     }
 }
 
+/// A field without a frame, for a name in its place on the page.
+pub(crate) fn name_field(
+    ui: &mut Ui,
+    id: Id,
+    place: Rect,
+    value: &mut String,
+    line: Line,
+) -> Response {
+    let mut layouter = |ui: &Ui, value: &dyn TextBuffer, _: f32| {
+        let mut format = line.format(line.size);
+        format.valign = Align::BOTTOM;
+        ui.painter()
+            .layout_job(LayoutJob::single_section(value.as_str().into(), format))
+    };
+    let edit = TextEdit::singleline(value)
+        .id(id)
+        .frame(Frame::NONE)
+        .margin(Margin::ZERO)
+        .font(FontId::proportional(line.size))
+        .align(Align2::LEFT_CENTER)
+        .desired_width(place.width())
+        .layouter(&mut layouter);
+    let mut room = ui.new_child(UiBuilder::new().max_rect(place));
+    room.spacing_mut().interact_size.y = place.height();
+    room.add(edit)
+}
+
 /// The search field above a list.
 pub fn search(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
     Field::new(value).icon(icon::SEARCH).hint(hint).small(ui)
@@ -582,6 +640,16 @@ pub fn select<T: PartialEq + Clone>(
     salt: impl std::hash::Hash + std::fmt::Debug,
     value: &mut T,
     items: &[(T, String)],
+) -> Response {
+    select_or(ui, salt, value, items, "Choose…")
+}
+/// The same list with a text for the time without a choice.
+pub(crate) fn select_or<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut T,
+    items: &[(T, String)],
+    nothing: &str,
 ) -> Response {
     let t = Tokens::of(ui);
     let id = ui.make_persistent_id(salt);
@@ -615,7 +683,7 @@ pub fn select<T: PartialEq + Clone>(
         response.on_hover_cursor(CursorIcon::PointingHand)
     };
     let top = Rect::from_min_size(inner.min, vec2(inner.width(), 48.));
-    let name = chosen.map_or("Choose…", |i| &items[i].1);
+    let name = chosen.map_or(nothing, |i| &items[i].1);
     let mut response = row(ui, top, usize::MAX, name);
     let arrow = pos2(top.right() - 24., top.center().y);
     let glyph = if open {
@@ -798,6 +866,14 @@ pub fn menu(response: &Response, add: impl FnOnce(&mut Ui)) {
     Popup::menu(response)
         .frame(Frame::NONE)
         .gap(4.)
+        .show(|ui| menu_body(ui, add));
+}
+/// The same menu directly below the middle of its control.
+pub(crate) fn menu_below(response: &Response, add: impl FnOnce(&mut Ui)) {
+    Popup::menu(response)
+        .frame(Frame::NONE)
+        .align(RectAlign::BOTTOM)
+        .gap(0.)
         .show(|ui| menu_body(ui, add));
 }
 /// Open a menu at the pointer after a click with the other mouse button.
