@@ -6,9 +6,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::merged_order;
-use ph_store::Stream;
+use ph_store::{Store, Stream};
 use ph_wire::Fault;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug)]
 pub struct OperationPage {
@@ -29,6 +29,14 @@ pub struct Recent {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Older(BTreeMap<String, u64>);
 
+/// Operations of one scope from the newest one back.
+#[derive(Clone, Debug, Default)]
+pub struct ScopePage {
+    pub items: Vec<Operation>,
+    /// Read the next page below this index. None after the oldest operation.
+    pub below: Option<u32>,
+}
+
 /// One scope while a page is read from its end.
 struct Backwards {
     stream: Stream,
@@ -37,6 +45,47 @@ struct Backwards {
     /// The rows from this index on are superseded by a later one.
     live: u64,
     found: VecDeque<Operation>,
+}
+impl Backwards {
+    fn new(key: &DocumentKey, scope: &str, end: u64) -> Self {
+        Self {
+            stream: Stream::new(&key.document_id, &key.branch, scope),
+            unread: end,
+            live: end,
+            found: VecDeque::new(),
+        }
+    }
+    /// Read until there is an operation, or none is left. `wanted` is how many
+    /// the caller still needs.
+    async fn fill(
+        &mut self,
+        store: &dyn Store,
+        visible: &BTreeSet<String>,
+        wanted: usize,
+    ) -> Result<()> {
+        while self.found.is_empty() && self.unread > 0 {
+            let size = self.unread.min(wanted.max(16) as u64);
+            let from = self.unread - size;
+            let rows = store.stream(&self.stream, from, size as u32).await?;
+            for event in rows.iter().rev() {
+                let op = event_row(event)?.operation;
+                if event.index >= self.live {
+                    continue;
+                }
+                self.live = event.index.saturating_sub(op.skip.into());
+                if may_send(visible, &op) {
+                    self.found.push_back(op);
+                }
+            }
+            self.unread = from.min(self.live);
+        }
+        Ok(())
+    }
+    /// The next page starts below this index.
+    fn end(&self) -> u64 {
+        let next = self.found.front().map(|op| u64::from(op.index) + 1);
+        next.unwrap_or(self.unread)
+    }
 }
 
 fn offset(value: &str) -> Result<u32> {
@@ -188,34 +237,15 @@ impl View {
                 None => u64::from(*length),
             };
             if visible.contains(scope) && end > 0 {
-                scopes.push(Backwards {
-                    stream: Stream::new(&key.document_id, &key.branch, scope),
-                    unread: end,
-                    live: end,
-                    found: VecDeque::new(),
-                });
+                scopes.push(Backwards::new(&key, scope, end));
             }
         }
         let mut items: Vec<Operation> = vec![];
         while items.len() < limit {
             for scope in &mut scopes {
-                while scope.found.is_empty() && scope.unread > 0 {
-                    let size = scope.unread.min((limit - items.len()).max(16) as u64);
-                    let from = scope.unread - size;
-                    let store = self.reactor.store();
-                    let rows = store.stream(&scope.stream, from, size as u32).await?;
-                    for event in rows.iter().rev() {
-                        let op = event_row(event)?.operation;
-                        if event.index >= scope.live {
-                            continue;
-                        }
-                        scope.live = event.index.saturating_sub(op.skip.into());
-                        if may_send(&visible, &op) {
-                            scope.found.push_back(op);
-                        }
-                    }
-                    scope.unread = from.min(scope.live);
-                }
+                let store = self.reactor.store();
+                let wanted = limit - items.len();
+                scope.fill(store.as_ref(), &visible, wanted).await?;
             }
             let newest = scopes
                 .iter_mut()
@@ -225,14 +255,49 @@ impl View {
             items.extend(scope.found.pop_front());
         }
         let places = scopes.into_iter().map(|scope| {
-            // The first operation that this page has read but not returned.
-            let next = scope.found.front().map(|op| u64::from(op.index) + 1);
-            (scope.stream.scope, next.unwrap_or(scope.unread))
+            let end = scope.end();
+            (scope.stream.scope, end)
         });
         let places: BTreeMap<_, _> = places.filter(|(_, end)| *end > 0).collect();
         Ok(Recent {
             items,
             older: (!places.is_empty()).then_some(Older(places)),
+        })
+    }
+    /// The effective operations of one scope below this index, or from its
+    /// newest one. A caller that knows where a page starts reads only that
+    /// page, also deep in a long history.
+    pub async fn scope_operations(
+        &self,
+        key: &DocumentKey,
+        scope: &str,
+        below: Option<u32>,
+        limit: usize,
+    ) -> Result<ScopePage> {
+        ensure!((1..=1000).contains(&limit), "invalid page size");
+        let key = self.reactor.resolve(key).await?;
+        let visible = self.access(&key).await?;
+        let Some(head) = self.reactor.head(&key).await?.1 else {
+            return Ok(ScopePage::default());
+        };
+        let length = head.document.revisions.get(scope).copied();
+        let length = length.filter(|_| visible.contains(scope));
+        let end = length.unwrap_or_default().min(below.unwrap_or(u32::MAX));
+        let mut rows = Backwards::new(&key, scope, end.into());
+        let mut items = vec![];
+        while items.len() < limit {
+            let store = self.reactor.store();
+            let wanted = limit - items.len();
+            rows.fill(store.as_ref(), &visible, wanted).await?;
+            let Some(op) = rows.found.pop_front() else {
+                break;
+            };
+            items.push(op);
+        }
+        let below = u32::try_from(rows.end())?;
+        Ok(ScopePage {
+            items,
+            below: (below > 0).then_some(below),
         })
     }
 }

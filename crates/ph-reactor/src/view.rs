@@ -530,6 +530,32 @@ impl View {
         }
         Ok(Some(doc))
     }
+    /// The document as it was after this operation of a scope. It has the
+    /// scopes that the caller may read now.
+    pub async fn document_after(
+        &self,
+        key: &DocumentKey,
+        scope: &str,
+        index: u32,
+    ) -> Result<Option<Document>> {
+        let key = self.reactor.resolve(key).await?;
+        if !self.access(&key).await?.contains(scope) {
+            return Ok(None);
+        }
+        let stream = ph_store::Stream::new(&key.document_id, &key.branch, scope);
+        let events = self
+            .reactor
+            .store()
+            .stream(&stream, index.into(), 1)
+            .await?;
+        match events
+            .first()
+            .filter(|event| event.index == u64::from(index))
+        {
+            Some(event) => self.processor_document(&key, Some(event.ordinal)).await,
+            None => Ok(None),
+        }
+    }
     pub async fn find(&self, filter: &Filter) -> Result<Vec<Document>> {
         let mut result = Vec::new();
         self.each(filter, |doc| result.push(doc)).await?;
