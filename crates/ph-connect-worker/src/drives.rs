@@ -1,7 +1,7 @@
 use super::*;
 use crate::jobs::group;
 use ph_drive::DRIVE;
-use ph_sdk::Action;
+use ph_sdk::{Action, Page, Place};
 
 impl Service {
     pub(crate) async fn drive_call(&self, call: &Call<'_>, name: &str) -> Result<Value> {
@@ -43,13 +43,17 @@ impl Service {
                 } else {
                     Some(a[1].as_str())
                 };
-                let listing = drive.listing().await?;
-                let nodes = listing
-                    .list(parent, None)
-                    .into_iter()
-                    .map(|item| json!(item))
-                    .collect();
-                return self.page(call, nodes, 2);
+                let page = Page {
+                    folder: parent,
+                    kind: None,
+                    after: Place::parse(a[2]["cursor"].as_str().unwrap_or_default())?,
+                    limit: page_size(&a[2])?,
+                };
+                let view = c.read();
+                let (nodes, next) = drive.pages(&view).await?.page(&page).await?;
+                let next = next.map(|place| place.cursor());
+                let nodes = nodes.iter().map(|node| json!(node)).collect();
+                return self.result_page(call, 2, nodes, next);
             }
             _ => ensure!(!call.method.starts_with("read."), "UnknownReadMethod"),
         };

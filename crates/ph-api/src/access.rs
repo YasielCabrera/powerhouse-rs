@@ -3,12 +3,15 @@ use futures::stream::BoxStream;
 use ph_identity::{
     Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel, TokenRules,
 };
-use ph_reactor::{Action, Admission, Document, DocumentKey, Reactor, Subject, View, WriteHandle};
+use ph_reactor::{
+    Action, Admission, Document, DocumentKey, Reactor, Subject, View, Window, WriteHandle,
+};
 use ph_store::{Commit, StoreError};
 use ph_sync::{Access, SyncManager};
 use ph_wire::Fault;
 use serde_json::json;
 use std::net::IpAddr;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{
     Arc, RwLock, RwLockWriteGuard,
@@ -679,6 +682,17 @@ pub struct RequestContext {
     acting: bool,
 }
 
+fn window<'a>(
+    visible: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    range: Range<usize>,
+) -> Window<'a> {
+    Window {
+        offset: range.start,
+        limit: range.len(),
+        visible,
+    }
+}
+
 impl RequestContext {
     /// What package code can read of the HTTP request, or of the one that
     /// opened the WebSocket. Empty for a call inside the application.
@@ -925,6 +939,71 @@ impl RequestContext {
             doc.relationships.retain(|edge| readable(&edge.target_id));
         }
         Ok(docs)
+    }
+    /// The part of a search that `range` names, and whether more follow. The
+    /// documents of a type start with the last changed one, and the ones below
+    /// a parent have the order of their relationships. They have no
+    /// relationships of their own.
+    pub async fn find_page(
+        &self,
+        filter: &ph_sdk::Filter,
+        range: Range<usize>,
+    ) -> Result<(Vec<Document>, bool)> {
+        self.valid()?;
+        if let Some(parent) = &filter.parent_id {
+            let branch = filter.branch.as_deref().unwrap_or("main");
+            self.require_bare(&DocumentKey::new(parent, branch)).await?;
+        }
+        let page = {
+            let readable = self.reader();
+            self.view
+                .find_page(filter, &window(&readable, range))
+                .await?
+        };
+        self.valid()?;
+        self.leased()?;
+        Ok(page)
+    }
+    /// The same for the relationships of a document. An incoming one can come
+    /// from a deleted document, unless `live` leaves these out.
+    pub async fn edge_page(
+        &self,
+        key: &DocumentKey,
+        incoming: bool,
+        kind: Option<&str>,
+        live: bool,
+        range: Range<usize>,
+    ) -> Result<(Vec<ph_reactor::Edge>, bool)> {
+        self.valid()?;
+        let page = {
+            let readable = self.reader();
+            let window = window(&readable, range);
+            self.view
+                .edge_page(key, incoming, kind, live, &window)
+                .await?
+        };
+        self.valid()?;
+        self.leased()?;
+        Ok(page)
+    }
+    /// The documents at the other end of these relationships.
+    pub async fn related_page(
+        &self,
+        key: &DocumentKey,
+        incoming: bool,
+        kind: Option<&str>,
+        scopes: Option<&[String]>,
+        range: Range<usize>,
+    ) -> Result<(Vec<Document>, bool)> {
+        let (edges, more) = self.edge_page(key, incoming, kind, true, range).await?;
+        let ids = edges.into_iter().map(|edge| match incoming {
+            true => edge.source_id,
+            false => edge.target_id,
+        });
+        let ids: Vec<_> = ids.collect();
+        let documents = self.view.documents(&ids, &key.branch, scopes).await?;
+        self.valid()?;
+        Ok((documents, more))
     }
     pub async fn create(&self, model: &str, options: ph_sdk::Creation) -> Result<Document> {
         let handle = self.create_handle(model, options).await?;

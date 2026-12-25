@@ -1,24 +1,11 @@
 //! Code-first drives use document operations for folders and relationships
 //! for files. Composite handles fence reads on both the child and the drive.
 use super::*;
-use ph_drive::{self as drive, DRIVE, Kind, Listing};
-use ph_sdk::{Creation, DriveLayout};
+use ph_drive::{DRIVE, Kind, Listing};
+use ph_sdk::{Creation, DrivePages, Page, Place};
 use ph_wire::Fault;
 use std::collections::BTreeMap;
 use uuid::Uuid;
-
-fn folder<'a>(list: &Listing, args: &'a Value) -> Result<Option<&'a str>> {
-    if let Some(id) = args["parent"].as_str() {
-        ensure!(
-            list.get(id).is_some_and(|node| node.kind == Kind::Folder),
-            "FolderNotFoundError"
-        );
-        Ok(Some(id))
-    } else {
-        ensure!(args["parent"].is_null(), "invalid folder");
-        Ok(None)
-    }
-}
 
 async fn create(ctx: &RequestContext, input: &Value) -> Result<Value> {
     check_versions(input)?;
@@ -63,12 +50,13 @@ async fn create(ctx: &RequestContext, input: &Value) -> Result<Value> {
 
 async fn copy(
     ctx: &RequestContext,
-    key: &DocumentKey,
-    layout: &DriveLayout,
-    list: &Listing,
+    drive: &DrivePages<'_>,
     node: &str,
     parent: Option<&str>,
 ) -> Result<Value> {
+    let layout = drive.layout(&[], parent).await?;
+    let list: Listing = drive.descendants(node).await?.into_iter().collect();
+    // A folder comes before its content.
     let items = list.descendants(node);
     ensure!(!items.is_empty(), "NodeNotFoundError");
     ensure!(
@@ -106,7 +94,7 @@ async fn copy(
         };
         ids.insert(entry.id.clone(), id);
     }
-    let (h, parts) = ctx.link_drafts(key, changes, &drafts).await?;
+    let (h, parts) = ctx.link_drafts(&drive.key(), changes, &drafts).await?;
     composite(ctx, h, parts, ids.remove(node)).await
 }
 
@@ -119,29 +107,50 @@ pub(super) async fn service(
     if method == "drive.create" && write {
         return create(ctx, &args["input"]).await;
     }
-    let drive = ctx.require(&key(args)?).await?;
+    let asked = key(args)?;
+    let drive = ctx.drive_pages(&asked).await?;
+    let drive = drive.with_context(|| Fault::not_found(&asked.document_id))?;
     let key = drive.key();
-    let layout = DriveLayout::read(&drive)?;
-    let list = ctx.drive_listing(&key).await?;
-    let node = || -> Result<&drive::Node> {
-        list.get(required(args, "node")?)
-            .context("NodeNotFoundError")
-    };
     match method {
-        "drive.get" => return Ok(json!(node()?)),
+        "drive.get" => {
+            let node = drive.node(required(args, "node")?).await?;
+            return Ok(json!(node.context("NodeNotFoundError")?));
+        }
         "drive.list" => {
-            let parent = args.get("parent").map(Value::as_str);
-            return page(
-                list.list(parent, None)
-                    .into_iter()
-                    .map(|n| json!(n))
-                    .collect(),
-                &args["paging"],
-            );
+            let paging = &args["paging"];
+            let page = Page {
+                folder: args.get("parent").map(Value::as_str),
+                kind: None,
+                after: Place::parse(paging["cursor"].as_str().unwrap_or_default())?,
+                limit: page_size(paging)?,
+            };
+            let (nodes, next) = drive.page(&page).await?;
+            let next = next.map(|place| place.cursor());
+            return answer(nodes.iter().map(|node| json!(node)).collect(), paging, next);
         }
         _ => ensure!(write, Fault::FORBIDDEN),
     }
-    let parent = folder(&list, args)?;
+    let parent = args["parent"].as_str();
+    ensure!(
+        parent.is_some() || args["parent"].is_null(),
+        "invalid folder"
+    );
+    if let Some(parent) = parent {
+        let folder = drive.node(parent).await?;
+        ensure!(
+            folder.is_some_and(|node| node.kind == Kind::Folder),
+            "FolderNotFoundError"
+        );
+    }
+    // The nodes of this command, without the others of the drive.
+    let ids = [&args["node"], &args["document"]["header"]["id"]];
+    let ids: Vec<_> = ids.into_iter().filter_map(Value::as_str).collect();
+    let layout = drive.layout(&ids, parent).await?;
+    let found = match args["node"].as_str() {
+        Some(id) => drive.node(id).await?,
+        None => None,
+    };
+    let node = || found.as_ref().context("NodeNotFoundError");
     let mut node_id = None;
     let mut others = vec![];
     let primary = match method {
@@ -208,7 +217,8 @@ pub(super) async fn service(
         }
         "drive.move" => {
             let n = node()?;
-            let edges = drive.relationships.iter().filter(|e| e.target_id == n.id);
+            let edges = ctx.sources(&DocumentKey::new(&n.id, &key.branch)).await?;
+            let edges = edges.iter().filter(|e| e.source_id == key.document_id);
             let edges = edges.map(|e| e.relationship_type.as_str());
             let changes = layout.relocate(n, parent, edges)?;
             ctx.submit(&key, changes).await?
@@ -219,7 +229,7 @@ pub(super) async fn service(
                 "copyNode cannot override protocolVersions"
             );
             check_versions(&args["options"])?;
-            return copy(ctx, &key, &layout, &list, &node()?.id, parent).await;
+            return copy(ctx, &drive, &node()?.id, parent).await;
         }
         _ => bail!("unknown drive service {method}"),
     };

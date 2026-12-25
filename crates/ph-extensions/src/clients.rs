@@ -3,7 +3,7 @@ use anyhow::{Context, bail, ensure};
 use ph_api::RequestContext;
 use ph_sdk::{Action, Document, DocumentKey, Filter, WriteHandle};
 use ph_wire::Fault;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 mod drives;
 mod writes;
 
@@ -29,21 +29,33 @@ fn select(mut doc: Document, view: &Value) -> Value {
     }
     doc.as_ph_document()
 }
-fn page(values: Vec<Value>, paging: &Value) -> Result<Value> {
-    let cursor = paging["cursor"].as_str().unwrap_or("");
-    let from = if cursor.is_empty() {
-        0
-    } else {
-        cursor.parse::<usize>().context("invalid cursor")?
-    };
+fn page_size(paging: &Value) -> Result<usize> {
     let limit = paging["limit"].as_u64().unwrap_or(100).min(1000) as usize;
     ensure!(limit != 0, "invalid page limit");
-    let end = from.saturating_add(limit);
-    let mut response = json!({"results":values.iter().skip(from).take(limit).collect::<Vec<_>>(),"options":{"cursor":cursor,"limit":limit}});
-    if end < values.len() {
-        response["nextCursor"] = json!(end.to_string())
+    Ok(limit)
+}
+/// The part of a list that a client asks for.
+fn range(paging: &Value) -> Result<Range<usize>> {
+    let from = match paging["cursor"].as_str().unwrap_or_default() {
+        "" => 0,
+        cursor => cursor.parse::<usize>().context("invalid cursor")?,
+    };
+    Ok(from..from.saturating_add(page_size(paging)?))
+}
+fn answer(values: Vec<Value>, paging: &Value, next: Option<String>) -> Result<Value> {
+    let cursor = paging["cursor"].as_str().unwrap_or_default();
+    let mut response =
+        json!({"results":values,"options":{"cursor":cursor,"limit":page_size(paging)?}});
+    if let Some(next) = next {
+        response["nextCursor"] = json!(next)
     }
     Ok(response)
+}
+fn page(values: Vec<Value>, paging: &Value) -> Result<Value> {
+    let range = range(paging)?;
+    let next = (range.end < values.len()).then(|| range.end.to_string());
+    let values = values.into_iter().skip(range.start).take(range.len());
+    answer(values.collect(), paging, next)
 }
 fn contains(list: &Value, id: &str) -> bool {
     list.as_array()
@@ -299,6 +311,14 @@ pub(crate) async fn service(
                 parent_id: search["parentId"].as_str().map(str::to_owned),
                 ..Default::default()
             };
+            let listed = search["ids"].is_array() || search["slugs"].is_array();
+            if !listed && (filter.document_type.is_some() || filter.parent_id.is_some()) {
+                let range = range(paging)?;
+                let next = range.end.to_string();
+                let (docs, more) = ctx.find_page(&filter, range).await?;
+                let docs = docs.into_iter().map(|doc| select(doc, view));
+                return answer(docs.collect(), paging, more.then_some(next));
+            }
             let values = ctx
                 .find(&filter)
                 .await?
@@ -343,43 +363,23 @@ pub(crate) async fn service(
             Ok(out)
         }
         "relationships" => {
-            let doc = ctx.require(&key(args)?).await?;
+            let doc = ctx.require_bare(&key(args)?).await?;
             let incoming = args["incoming"] == true;
-            let edges_only = args["edges"] == true;
-            let edges = if incoming {
-                ctx.sources(&doc.key()).await?
+            let range = range(paging)?;
+            let next = range.end.to_string();
+            let (key, kind) = (doc.key(), args["kind"].as_str());
+            let (values, more) = if args["edges"] == true {
+                // The source of an incoming one can be a deleted document.
+                let page = ctx.edge_page(&key, incoming, kind, false, range);
+                let (edges, more) = page.await?;
+                (edges.iter().map(|edge| json!(edge)).collect(), more)
             } else {
-                doc.relationships
+                let page = ctx.related_page(&key, incoming, kind, None, range);
+                let (docs, more) = page.await?;
+                let docs = docs.into_iter().map(|doc| select(doc, view));
+                (docs.collect(), more)
             };
-            let mut values = vec![];
-            for edge in edges {
-                if args["kind"]
-                    .as_str()
-                    .is_some_and(|k| k != edge.relationship_type)
-                {
-                    continue;
-                }
-                if edges_only && incoming {
-                    // The source can be a deleted document.
-                    values.push(json!(edge));
-                    continue;
-                }
-                let other = if incoming {
-                    &edge.source_id
-                } else {
-                    &edge.target_id
-                };
-                let other = DocumentKey::new(other, &doc.header.branch);
-                let Some(other) = ctx.get(&other).await? else {
-                    continue;
-                };
-                values.push(if edges_only {
-                    json!(edge)
-                } else {
-                    select(other, view)
-                });
-            }
-            page(values, paging)
+            answer(values, paging, more.then_some(next))
         }
         "definitions" => page(
             ctx.models()

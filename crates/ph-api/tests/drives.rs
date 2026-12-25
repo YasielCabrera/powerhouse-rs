@@ -1,13 +1,19 @@
-//! The optional subgraph that lists a drive one folder page at a time.
+//! The pages of a drive, in the Reactor graph and in the optional subgraph, and
+//! the pages of a search.
 use anyhow::{Context, Result, ensure};
 use async_graphql::Variables;
-use ph_api::{Api, ApiBuilder, DriveGraph, Host, Identity, Request, Value, json};
+use ph_api::{Api, ApiBuilder, DriveGraph, Host, Identity, ModelGraph, Request, Value, json};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::{Client, Creation, Reactor, system_models};
+use ph_reactor::{MemoryStore, Store};
+use ph_sdk::{Client, Creation, Document, Drive, Reactor, Relationship, system_models};
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+use watched::Watched;
 
 const OWNER: &str = "0x000000000000000000000000000000000000aaaa";
 const GUEST: &str = "0x000000000000000000000000000000000000bbbb";
@@ -30,35 +36,46 @@ fn login(host: &Host, address: &str) -> Result<Identity> {
         },
         None,
     )?;
-    host.authenticate(Some(&app.bearer(address, "eip155", 1, now, 120, None)?))
+    host.authenticate(Some(&app.bearer(address, "eip155", 1, now, 3_600, None)?))
 }
 async fn ask(api: &Api, who: &Identity, query: &str, vars: Value) -> Result<Value> {
+    ask_in("reactor-drive-nodes", api, who, query, vars).await
+}
+async fn ask_in(graph: &str, api: &Api, who: &Identity, query: &str, vars: Value) -> Result<Value> {
     let request = Request::new(query).variables(Variables::from_json(vars));
-    let response = api
-        .execute("reactor-drive-nodes", who.clone(), request)
-        .await?;
+    let response = api.execute(graph, who.clone(), request).await?;
     ensure!(response.errors.is_empty(), "{:?}", response.errors);
     Ok(response.data.into_json()?)
 }
-
-#[tokio::test]
-async fn pages_leave_out_hidden_files_and_never_name_them() -> Result<()> {
+fn build(store: Arc<dyn Store>) -> Result<Api> {
+    build_with(store, AuthorizationPolicy::DocumentPermissions)
+}
+fn build_with(store: Arc<dyn Store>, policy: AuthorizationPolicy) -> Result<Api> {
     let mut registry = ph_examples::registry()?;
     system_models::register(&mut registry)?;
+    let sprint = registry.latest(ph_examples::SPRINT).context("no model")?;
+    let sprint = ModelGraph::new(sprint)?;
     let host = Host::new(
-        Reactor::memory(registry)?,
-        Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true),
+        Reactor::builder(registry).store(store).build()?,
+        Authorization::new(policy, [], true),
         Credentials::default(),
     );
     let mut api = ApiBuilder::new(host);
     api.mount(Arc::new(DriveGraph))?;
-    let api = api.build()?;
-    let (owner, guest) = (login(&api.host, OWNER)?, login(&api.host, GUEST)?);
-    let ctx = api.host.request(owner.clone());
-    let named = |name: &str| Creation {
+    api.graph(sprint)?.build()
+}
+fn named(name: &str) -> Creation {
+    Creation {
         name: name.into(),
         ..Default::default()
-    };
+    }
+}
+
+#[tokio::test]
+async fn pages_leave_out_hidden_files_and_never_name_them() -> Result<()> {
+    let api = build(Arc::new(MemoryStore::default()))?;
+    let (owner, guest) = (login(&api.host, OWNER)?, login(&api.host, GUEST)?);
+    let ctx = api.host.request(owner.clone());
     let drive = ctx.create(system_models::DRIVE, named("Team")).await?;
     let id = &drive.header.id;
     let files = Client::new(api.host.reactor.clone()).drive(&drive.key());
@@ -125,5 +142,299 @@ async fn pages_leave_out_hidden_files_and_never_name_them() -> Result<()> {
                 .is_err()
         );
     }
+    Ok(())
+}
+
+const NODES: &str = "query($id:ID!,$paging:PagingInput,$kind:DriveNodeKind){
+    page:driveNodes(driveId:$id,paging:$paging,kind:$kind){hasMore nextCursor
+        results{... on DriveFileNode{id} ... on DriveFolderNode{id}}}}";
+const TREE: &str = "query($id:ID!,$paging:ReactorDrivePagingInput,$kind:ReactorDriveNodeKind){
+    reactorDrive(id:$id){page:rootNodes(paging:$paging,kind:$kind){hasMore nextCursor
+        results{... on ReactorDriveFileNode{id} ... on ReactorDriveFolderNode{id}}}}}";
+
+/// One page of two nodes, from one of the two graphs.
+async fn two(api: &Api, tree: bool, drive: &str, cursor: &Value) -> Result<(Vec<String>, Value)> {
+    let owner = login(&api.host, OWNER)?;
+    let vars = json!({"id":drive,"paging":{"limit":2,"cursor":cursor}});
+    let page = if tree {
+        let answer = ask(api, &owner, TREE, vars).await?;
+        answer["reactorDrive"]["page"].clone()
+    } else {
+        ask_in("r", api, &owner, NODES, vars).await?["page"].clone()
+    };
+    assert_eq!(page["hasMore"], !page["nextCursor"].is_null());
+    let ids = page["results"].as_array().context("nodes")?.iter();
+    let ids = ids.map(|node| node["id"].as_str().unwrap().to_owned());
+    Ok((ids.collect(), page["nextCursor"].clone()))
+}
+async fn rest(api: &Api, tree: bool, drive: &str, mut cursor: Value) -> Result<Vec<String>> {
+    let mut found = vec![];
+    while !cursor.is_null() {
+        let (ids, next) = two(api, tree, drive, &cursor).await?;
+        found.extend(ids);
+        cursor = next;
+    }
+    Ok(found)
+}
+
+#[tokio::test]
+async fn a_change_between_two_pages_loses_and_repeats_no_node() -> Result<()> {
+    for tree in [false, true] {
+        let api = build(Arc::new(MemoryStore::default()))?;
+        let ctx = api.host.request(login(&api.host, OWNER)?);
+        let drive = ctx.create(system_models::DRIVE, named("Team")).await?;
+        let id = &drive.header.id;
+        let files = Client::new(api.host.reactor.clone()).drive(&drive.key());
+        let mut nodes = vec![];
+        for n in 0..7 {
+            nodes.push(files.mkdir(&format!("Folder {n}"), None).await?.id);
+        }
+
+        // The deletion of a node of the first page moves no other node.
+        let (first, cursor) = two(&api, tree, id, &json!("")).await?;
+        assert_eq!(first, nodes[..2]);
+        files.remove(&nodes[0], true).await?;
+        assert_eq!(rest(&api, tree, id, cursor).await?, nodes[2..]);
+
+        // The node of the cursor itself can also be gone.
+        let (first, cursor) = two(&api, tree, id, &json!("")).await?;
+        assert_eq!(first, nodes[1..3]);
+        files.remove(&nodes[2], true).await?;
+        let added = files.mkdir("Added", None).await?.id;
+        files.move_node(&nodes[1], Some(&nodes[6])).await?;
+        files.move_node(&nodes[1], None).await?;
+        let mut expected = nodes[3..].to_vec();
+        expected.push(added);
+        assert_eq!(rest(&api, tree, id, cursor).await?, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_invalid_cursor_of_a_drive_is_a_mistake_of_the_client() -> Result<()> {
+    let api = build(Arc::new(MemoryStore::default()))?;
+    let owner = login(&api.host, OWNER)?;
+    let ctx = api.host.request(owner.clone());
+    let drive = ctx.create(system_models::DRIVE, named("Team")).await?;
+    let id = &drive.header.id;
+    let files = Client::new(api.host.reactor.clone()).drive(&drive.key());
+    files.mkdir("Folder", None).await?;
+    // A number was the cursor of an earlier version. The last one is a place
+    // with a NUL in the ID.
+    for cursor in ["1", "bad", "e30", "WzEsIlx1MDAwMCJd"] {
+        let vars = json!({"id":id,"paging":{"cursor":cursor}});
+        for (graph, query) in [("r", NODES), ("reactor-drive-nodes", TREE)] {
+            let request = Request::new(query).variables(Variables::from_json(vars.clone()));
+            let answer = api.execute(graph, owner.clone(), request).await?;
+            let answer = serde_json::to_value(answer)?;
+            let code = &answer["errors"][0]["extensions"]["code"];
+            assert_eq!(code, "BAD_USER_INPUT", "{cursor} {answer}");
+        }
+    }
+    Ok(())
+}
+
+/// Fill a drive up to this number of files. The first ones are in a folder.
+async fn fill(client: &Client, drive: &Drive, ids: &mut Vec<String>, files: usize) -> Result<()> {
+    while ids.len() < files {
+        let start = ids.len();
+        let new = (start..files.min(start + 250)).map(|n| {
+            let (client, name) = (client.clone(), format!("File {n:05}"));
+            tokio::spawn(async move { client.create_named(ph_examples::SPRINT, &name).await })
+        });
+        let new: Vec<_> = futures::future::try_join_all(new.collect::<Vec<_>>()).await?;
+        let new = new.into_iter().collect::<Result<Vec<Document>>>()?;
+        let links = new.iter().enumerate().map(|(i, file)| {
+            let folder = (start + i < 80).then_some("folder");
+            let link = Relationship::new(&drive.key, &file.header.id, ph_drive::CHILD);
+            let link = link.metadata(ph_drive::metadata(ph_examples::SPRINT, folder));
+            link.action("ADD_RELATIONSHIP")
+        });
+        let links = client.execute(&drive.key, links.collect()).await?;
+        links.readable().await?.ensure_applied()?;
+        ids.extend(new.into_iter().map(|file| file.header.id));
+    }
+    Ok(())
+}
+
+/// Count the reads of each query while one drive grows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_reads_the_same_in_a_small_and_in_a_large_drive() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let api = build_with(store.clone(), AuthorizationPolicy::Open)?;
+    let client = Client::new(api.host.reactor.clone());
+    let owner = login(&api.host, OWNER)?;
+    let key = client.create_named(system_models::DRIVE, "Drive").await?;
+    let drive = client.drive(&key.key());
+    drive.put_folder("folder", "Folder", None).await?;
+    let mut ids = vec![];
+    let mut expected = BTreeMap::new();
+    for files in [100, 1_000, 2_000, 5_000] {
+        fill(&client, &drive, &mut ids, files).await?;
+        let mut work = BTreeMap::new();
+        for (name, graph, query, pages, states) in [
+            (
+                "driveNode",
+                "r",
+                "query($drive:ID!,$file:ID!){found:driveNode(driveId:$drive,id:$file){
+                    ... on DriveFileNode{name documentType}}}",
+                1,
+                1,
+            ),
+            (
+                "driveNodes",
+                "r",
+                "query($drive:ID!,$cursor:String){found:driveNodes(driveId:$drive,
+                    paging:{limit:50,cursor:$cursor}){next:nextCursor
+                    items:results{... on DriveFileNode{id name}}}}",
+                2,
+                1,
+            ),
+            (
+                "the nodes of a folder",
+                "r",
+                "query($drive:ID!,$cursor:String){found:driveNodes(driveId:$drive,
+                    parentFolder:\"folder\",paging:{limit:50,cursor:$cursor}){next:nextCursor
+                    items:results{... on DriveFileNode{id name}}}}",
+                2,
+                1,
+            ),
+            (
+                "driveDescendants",
+                "r",
+                "query($drive:ID!){found:driveDescendants(driveId:$drive,root:\"folder\"){
+                    ... on DriveFileNode{name}}}",
+                1,
+                1,
+            ),
+            (
+                "rootNodes",
+                "reactor-drive-nodes",
+                "query($drive:ID!){found:reactorDrive(id:$drive){rootNodes(paging:{limit:10}){
+                    results{... on ReactorDriveFileNode{name}}}}}",
+                1,
+                4,
+            ),
+            (
+                "reactorDriveNode",
+                "reactor-drive-nodes",
+                "query($drive:ID!,$file:ID!){found:reactorDriveNode(driveId:$drive,id:$file){
+                    ... on ReactorDriveFileNode{name}}}",
+                1,
+                3,
+            ),
+            (
+                "findDocuments",
+                "r",
+                "query($cursor:String){found:findDocuments(search:{type:\"lab/sprint\"},
+                    paging:{limit:10,cursor:$cursor}){next:cursor items{id name}}}",
+                1,
+                10,
+            ),
+            (
+                "the documents of a parent",
+                "r",
+                "query($drive:String,$cursor:String){found:findDocuments(
+                    search:{parentId:$drive},paging:{limit:10,cursor:$cursor}){
+                    next:cursor items{id name}}}",
+                1,
+                14,
+            ),
+            (
+                "typed documents",
+                "",
+                "query($cursor:String){found:Sprint{documents(paging:{limit:10,
+                    cursor:$cursor}){next:cursor items{id}}}}",
+                1,
+                10,
+            ),
+            (
+                "documentOutgoingRelationships",
+                "r",
+                "query($drive:String!,$cursor:String){found:documentOutgoingRelationships(
+                    sourceIdOrSlug:$drive,relationshipType:\"drive/child\",
+                    paging:{limit:10,cursor:$cursor}){next:cursor items{id name}}}",
+                1,
+                14,
+            ),
+            (
+                "documentIncomingRelationships",
+                "r",
+                "query($file:String!){found:documentIncomingRelationships(
+                    targetIdOrSlug:$file,relationshipType:\"drive/child\"){
+                    items{id name}}}",
+                1,
+                4,
+            ),
+        ] {
+            let mut cursor = Value::Null;
+            for page in 0..pages {
+                let vars = json!({"drive":drive.key.document_id,"file":ids[files/2],
+                    "cursor":cursor});
+                store.take();
+                store.take_documents();
+                store.take_heads();
+                let answer = ask_in(graph, &api, &owner, query, vars).await?;
+                let (read, heads) = (store.take_documents(), store.take_heads());
+                if query.contains("rive(id:") || query.contains("driveId:") {
+                    let other = heads.iter().find(|name| **name != key.key().storage_key());
+                    assert_eq!(other, None, "{name}");
+                }
+                assert!(
+                    read.len() <= states,
+                    "{name}: {} states {answer}",
+                    read.len()
+                );
+                work.insert((name, page), store.take().read);
+                cursor = answer["found"]["next"].clone();
+                assert!(!answer["found"].is_null(), "{name} {answer}");
+            }
+        }
+        if expected.is_empty() {
+            expected = work;
+        } else {
+            assert_eq!(work, expected, "{files} files");
+        }
+    }
+    Ok(())
+}
+
+/// The permissions of the files come from their small records.
+#[tokio::test]
+async fn a_page_asks_for_permissions_without_the_documents() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let api = build(store.clone())?;
+    let (owner, guest) = (login(&api.host, OWNER)?, login(&api.host, GUEST)?);
+    let ctx = api.host.request(owner);
+    let drive = ctx.create(system_models::DRIVE, named("Team")).await?;
+    let id = &drive.header.id;
+    let level = ph_identity::PermissionLevel::Read;
+    ctx.grant(id, GUEST, level).await?;
+    let files = Client::new(api.host.reactor.clone()).drive(&drive.key());
+    let mut visible = vec![];
+    for n in 0..40 {
+        let doc = ctx.create(ph_examples::SPRINT, named("Same")).await?;
+        files.add(&doc, None).await?;
+        if n % 2 == 0 {
+            ctx.grant(&doc.header.id, GUEST, level).await?;
+            visible.push(doc.header.id);
+        }
+    }
+    let mut cursor = Value::Null;
+    for expected in visible.chunks(10) {
+        let vars = json!({"id":id,"paging":{"limit":10,"cursor":cursor}});
+        store.take_documents();
+        store.take_heads();
+        let answer = ask_in("r", &api, &guest, NODES, vars).await?;
+        let mut read = store.take_documents();
+        read.extend(store.take_heads());
+        read.retain(|name| *name != drive.key().storage_key());
+        assert!(read.is_empty(), "{read:?}");
+        let nodes = answer["page"]["results"].as_array().context("nodes")?;
+        let nodes: Vec<_> = nodes.iter().map(|node| &node["id"]).collect();
+        assert_eq!(json!(nodes), json!(expected));
+        cursor = answer["page"]["nextCursor"].clone();
+    }
+    assert!(cursor.is_null());
     Ok(())
 }
