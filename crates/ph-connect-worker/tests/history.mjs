@@ -72,8 +72,8 @@ try {
   );
   await edit(page, id, "First");
   assert(await opensInEarlierRelease(page, "history"));
-  // A megabyte of text for each edit, and its operation has it more than once.
-  const edits = 20;
+  // A megabyte of text for each edit. The store keeps each operation once.
+  const edits = 32;
   for (let n = 0; n < edits; n++) await edit(page, id, "Large", 256);
   await edit(page, id, "Last");
   let revision = edits + 2;
