@@ -104,6 +104,11 @@ An app that used an earlier version of the SDK needs these changes:
 | `Snapshot::operations` with the whole history | It has the newest 50 operations, with the results of the time when they were stored: a later change of a group is not in `denied_reason`. For the others call `session.client.read().recent_operations(&key, snapshot.older.as_ref(), 50)` in a task, and again with `older` of its result until that is `None` |
 | `Command::Connect`, `Account`, `Import`, `Export`, `Attach` and `SaveAttachment` one after the other with the edits | They run beside the edits. `Update::Jobs` has the ones that run, and `Command::Cancel` ends one. A `match` on `Update` needs an arm for `Jobs`. `Workspace::apply` still waits for the end |
 | A `match` on `Update` without `Uploads` and `Told` | `Uploads` has the files that go to a drive. Send `Command::Upload` to change them. `Told` has a short message for the person |
+| `Snapshot::documents` and `visible` with a list of `Item` | They have shared lists of shared items: `Arc<Vec<Arc<Item>>>` |
+| `Snapshot::folders` with nodes of a drive | Each `Folder` has its node and the number of its files, and reads like the node |
+| `Command::Folder` stays where it is | It also opens the new folder |
+| `Command::Location` with a folder that is gone gives an error | It opens the drive |
+| `Update::Saved` as the end of the last error | An error stays until the person closes it |
 | A window that is always light | It follows the system. Call `Look::Light.apply(ctx)` in the window factory to keep it light |
 
 The colors, the font and the icons are generated from the TypeScript source, and the `source` profile fails when they no longer agree with it:
@@ -182,7 +187,7 @@ The keyboard does the same. Connect has none of these keys:
 While a drive is open, drop `.phd`, `.phdm` or `.zip` files on the window. They go to the open folder, one after the other, so that only one of them is in memory. A list in the corner shows the progress of each file, and stays until you close it.
 
 - **A document that is there already:** the folder has the same document, or one with the same name and type. The file waits. Select **Find resolution** and then **Create Copy**.
-- **An ID that is in use:** if the document is in another place, or was deleted here, the file becomes a new document with another ID. This one and each copy have the content of the file, without its history. In Connect such a document also gets the history.
+- **An ID that is in use:** if the document is in another place, or was deleted here, the file becomes a new document with another ID. This one and each copy have the content that the operations of the file give, without its history. In Connect such a document also gets the history.
 - **An archive with folders,** such as the one from **Download as zip**: the app makes the folders again, and uses the ones that are there already. Such an archive can be larger than 64 MiB, but each document in it cannot, and it has at most 50,000 files.
 - **The name:** the document gets the name of its file up to the first dot, as in Connect.
 - **Cancel:** the cross of a file takes it off the list, and the cross of the list takes off all of them. A file that waits is not imported then. If the app is already storing the document, it ends this first. The document is then in the list of all documents, outside of the drive.

@@ -48,6 +48,8 @@ enum Page {
     Document,
     Settings,
 }
+/// The number of commands with a message. The last one counts the others.
+const SHOWN_JOBS: usize = 3;
 /// How long a message stays that closes itself.
 const TOLD: Duration = Duration::from_secs(5);
 /// A command that ends before this gets no message.
@@ -154,7 +156,7 @@ impl Shell {
                     );
                 }
                 Update::Saved => {
-                    self.errors = None;
+                    // An error stays until the person closes it.
                     self.saved = Some(Instant::now());
                 }
                 Update::Uploads(uploads) => self.uploads = uploads,
@@ -293,7 +295,7 @@ impl Shell {
     /// oldest.
     fn slow_jobs(&self) -> impl Iterator<Item = &Job> {
         let slow = |(_, since): &&(Job, Instant)| since.elapsed() >= SHOW_JOB;
-        self.jobs.iter().filter(slow).map(|(job, _)| job).take(3)
+        self.jobs.iter().filter(slow).map(|(job, _)| job)
     }
     fn notices(&mut self, ctx: &Context) {
         if self
@@ -312,8 +314,13 @@ impl Shell {
         }
         let (closed, cancelled) = corner(ctx, Id::unique("notices"), |ui| {
             let mut cancelled = None;
-            for job in self.slow_jobs() {
-                let cancel = ui.push_id(job.id, |ui| toast_body(ui, Notice::Working, &job.name));
+            let others = self.slow_jobs().count().saturating_sub(SHOWN_JOBS);
+            for (i, job) in self.slow_jobs().take(SHOWN_JOBS).enumerate() {
+                let name = match i + 1 {
+                    SHOWN_JOBS if others > 0 => format!("{} (and {others} more)", job.name),
+                    _ => job.name.clone(),
+                };
+                let cancel = ui.push_id(job.id, |ui| toast_body(ui, Notice::Working, &name));
                 if cancel.inner {
                     cancelled = Some(job.id);
                 }
