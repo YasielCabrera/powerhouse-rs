@@ -31,6 +31,7 @@ mod document;
 mod documents;
 mod drive;
 mod home;
+mod pictures;
 mod rail;
 mod settings;
 mod status;
@@ -72,6 +73,7 @@ pub(crate) struct Shell {
     statuses: status::Statuses,
     gradient: home::Gradient,
     assets: Assets,
+    pictures: pictures::Pictures,
     /// The open entry of the settings. The session does not remember it.
     settings: Option<Settings>,
     tab: Tab,
@@ -117,6 +119,7 @@ impl Shell {
             statuses: Default::default(),
             gradient: Default::default(),
             assets: Default::default(),
+            pictures: Default::default(),
             settings: None,
             tab: Tab::Editor,
             activity: true,
@@ -196,6 +199,9 @@ impl Shell {
                     self.explorer.settle(moved || folder);
                     self.history.follow(&data);
                     self.statuses.change();
+                    if data.prefs.offline {
+                        self.pictures.stop();
+                    }
                     self.data = data;
                 }
                 Update::Jobs(jobs) => {

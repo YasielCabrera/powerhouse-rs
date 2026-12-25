@@ -3705,6 +3705,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5737,6 +5739,7 @@ dependencies = [
  "ph-sync-graphql",
  "ph-wire",
  "png",
+ "reqwest",
  "rfd",
  "serde",
  "serde_json",

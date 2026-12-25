@@ -1,6 +1,6 @@
 //! The start screen: one tile for each drive above a soft gradient. The sizes
 //! are those of `home-screen/` in the design system of Connect.
-use super::*;
+use super::{pictures::Mark, *};
 
 const TILE: Vec2 = vec2(160., 96.);
 const GAP: f32 = 16.;
@@ -41,7 +41,6 @@ impl Shell {
             .id_salt("home")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let data = self.data.clone();
                 let drives = self.data.drives.clone();
                 let origin = pos2(page.left(), ui.cursor().top());
                 let mut end = 0.;
@@ -51,15 +50,16 @@ impl Shell {
                     end = place.y + TILE.y + MARGIN;
                     if i == last {
                         let name = "Create New Drive";
-                        if tile(ui, rect, i, icon::PLUS_SQUARE, name, None).clicked() {
+                        let plus = Mark::Glyph(icon::PLUS_SQUARE);
+                        if tile(ui, rect, i, &plus, name, None).clicked() {
                             self.open(Dialog::Drive);
                         }
                         break;
                     }
                     let drive = &drives[i];
-                    let glyph = rail::drive_icon(&data, &drive.key);
+                    let mark = self.mark(ui, drive, rect);
                     let about = Some("Drive Explorer App");
-                    let response = tile(ui, rect, i, glyph, &drive.title, about);
+                    let response = tile(ui, rect, i, &mark, &drive.title, about);
                     if response.clicked() {
                         self.select(drive);
                     }
@@ -73,7 +73,7 @@ fn tile(
     ui: &mut Ui,
     rect: Rect,
     index: usize,
-    glyph: &str,
+    mark: &Mark,
     title: &str,
     about: Option<&str>,
 ) -> Response {
@@ -90,7 +90,7 @@ fn tile(
         let top = rect.center().y - height / 2.;
         let middle = rect.center().x;
         let icon = pos2(middle, top + 16.);
-        icon_at(ui, icon, glyph, 32., color(t.foreground));
+        mark.draw(ui, icon, t.foreground, color);
         let title = (title, t.foreground, 128.);
         let about = about.map(|about| (about, t.muted_foreground, 144.));
         for (i, (value, ink, width)) in [Some(title), about].into_iter().flatten().enumerate() {
