@@ -28,10 +28,7 @@ const mime = {
   wasm: "application/wasm",
 };
 const mode = process.argv[2] ?? "reference";
-assert.ok(
-  ["reference", "owner", "remote", "router", "in-process"].includes(mode),
-);
-const local = mode === "in-process";
+assert.ok(["reference", "owner", "remote", "router"].includes(mode));
 const online = mode === "remote" || mode === "router";
 const namespace = "ph-" + mode + "-" + randomUUID();
 const worker = readFileSync(root + "reference.mjs");
@@ -53,7 +50,7 @@ try {
       : null;
   const approved = new Set(product?.files.map((item) => item.path));
   approved.add("worker-meta.json");
-  const nodeList = mode === "reference" || local;
+  const nodeList = mode === "reference";
   const drive = await hub.create(
     nodeList ? "powerhouse/document-drive" : "powerhouse/reactor-drive",
     "Trip planning",
@@ -88,8 +85,8 @@ try {
           composition,
           instance: {
             namespace,
-            reactorWorker: mode !== "remote" && !local,
-            reactorClient: online || local ? mode : "worker",
+            reactorWorker: mode !== "remote",
+            reactorClient: online ? mode : "worker",
             multiReactor: mode === "router",
             ...(online
               ? {
@@ -277,13 +274,11 @@ try {
     path: `target/connect-ui-${browserName}-${mode}.png`,
   });
   const route = page.url();
-  // In-process Connect has one PGlite writer per window. Use a single
-  // window there, and two independent subscribers in the other modes.
-  const second = local ? null : await browser.newPage();
-  await second?.goto(route);
+  const second = await browser.newPage();
+  await second.goto(route);
   const task = (p, title) =>
     p.getByText(title, { exact: true }).first().waitFor({ timeout: 24000 });
-  if (second) await task(second, "Get coffee");
+  await task(second, "Get coffee");
   native = await rust("--document-drive");
   const sync = () => native.sync("native", hub, drive);
   await sync();
@@ -296,7 +291,7 @@ try {
       async () => assert.equal((await hub.get(id)).state.tasks.length, 2),
       "direct Switchboard write",
     );
-  if (second) await task(second, "Meet the team");
+  await task(second, "Meet the team");
   assert.equal((await hub.get(id)).state.tasks.length, online ? 2 : 1);
   await browser.close();
   console.log(
@@ -350,7 +345,7 @@ try {
     "PASS Connect UI",
     browserName,
     mode,
-    second ? "two tabs ·" : "one tab ·",
+    "two tabs ·",
     online ? "remote write" : "offline edit",
     "· cold restart · native edit · converged",
     saved.operations.length,
