@@ -531,6 +531,40 @@ fn a_page_with_10_000_items_adds_only_the_ones_in_the_window() -> Result<()> {
 }
 
 #[test]
+fn an_error_stays_after_a_success_and_each_command_is_counted() -> Result<()> {
+    let mut window = Window::open(WIDE, a_drive)?;
+    let drive = window.shell.data.prefs.drive.clone();
+    window.shell.send(Command::Move {
+        id: "missing".into(),
+        folder: None,
+    });
+    window.until("the error", |shell| shell.errors.is_some())?;
+    window.shell.saved = None;
+    window
+        .shell
+        .send(Command::Rename(drive.unwrap(), "Office".into()));
+    window.until("the success", |shell| shell.saved.is_some())?;
+    assert!(window.shell.errors.is_some());
+    window.click("Close")?;
+    assert!(window.shell.errors.is_none());
+    let since = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    let job = |id| {
+        (
+            Job {
+                id,
+                name: format!("Work {id}"),
+            },
+            since,
+        )
+    };
+    window.shell.jobs = (0..5).map(job).collect();
+    let widgets = window.frame(vec![]);
+    let cancel = names(&widgets).into_iter().filter(|name| *name == "Cancel");
+    assert_eq!(cancel.count(), 3);
+    window.close()
+}
+
+#[test]
 fn the_list_of_uploads_asks_and_draws_only_what_it_shows() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("Plan.sprint.phd");
