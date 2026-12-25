@@ -87,8 +87,11 @@ const h = (type, { children, ...props } = {}, ...inner) => ({
   props: props ?? {},
   children: [children, ...inner].flat(9).filter(Boolean),
 });
-function component(file) {
-  const { code } = transformSync(readFileSync(file, "utf8"), {
+/** The picture of a component. `name` is one that its file keeps for itself. */
+function component(file, name) {
+  let text = readFileSync(file, "utf8");
+  if (name) text = "export default " + text.slice(text.indexOf(name));
+  const { code } = transformSync(text, {
     loader: "tsx",
     format: "cjs",
     jsxFactory: "h",
@@ -125,16 +128,21 @@ const numbers = (props) =>
   );
 // The second one is the only color of PeopleFill.
 const tints = ["currentcolor", "#343839"];
-/** The contours of an icon, or nothing if it has more than one color. */
-function icon({ props, children }) {
+/** The contours of an icon for each color, from the back to the front.
+ * Nothing if `takes` refuses a color or a filter. */
+function outline({ props, children }, takes) {
   const box = props.viewBox.split(" ").map(Number);
   const size = Math.max(box[2], box[3]);
   const close = size / EM;
   const result = [];
+  const paint = (color, contours) => {
+    if (result.at(-1)?.[0] !== color) result.push([color, []]);
+    result.at(-1)[1].push(...contours);
+  };
   const draw = (node, above) => {
     if (["defs", "mask", "clipPath", "title"].includes(node.type)) return true;
     const own = { ...above, ...node.props };
-    if (own.filter || own.transform || own.opacity) return false;
+    if (own.transform || own.opacity || !takes(own.filter)) return false;
     if (node.type === "g" || node.type === "svg")
       return node.children.every((child) => draw(child, own));
     const path = shapes[node.type]?.(numbers(node.props));
@@ -143,13 +151,15 @@ function icon({ props, children }) {
         .toLowerCase()
         .replace("transparent", "none"),
     );
-    if (!path || paints.some((p) => p !== "none" && !tints.includes(p)))
+    if (!path || !paints.every((p) => p === "none" || takes(undefined, p)))
       return false;
     const parts = parse(path, close);
-    if (paints[0] !== "none") result.push(...fill(parts, own.fillRule, close));
+    if (paints[0] !== "none")
+      paint(paints[0], fill(parts, own.fillRule, close));
     if (paints[1] !== "none")
-      result.push(
-        ...stroke(
+      paint(
+        paints[1],
+        stroke(
           parts,
           {
             width: Number(own.strokeWidth ?? 1),
@@ -168,14 +178,23 @@ function icon({ props, children }) {
   const [left, top] = [0, 1].map(
     (i) => (EM - box[2 + i] * scale) / 2 - box[i] * scale,
   );
-  return result.map((points) =>
-    points.map(([x, y, on]) => [
-      Math.round(left + x * scale),
-      Math.round(ABOVE - top - y * scale),
-      on,
-    ]),
-  );
+  return result.map(([color, contours]) => [
+    color,
+    contours.map((points) =>
+      points.map(([x, y, on]) => [
+        Math.round(left + x * scale),
+        Math.round(ABOVE - top - y * scale),
+        on,
+      ]),
+    ),
+  ]);
 }
+/** The contours of an icon, or nothing if it has more than one color. */
+const icon = (svg) =>
+  outline(
+    svg,
+    (filter, color) => !filter && (!color || tints.includes(color)),
+  )?.flatMap(([, contours]) => contours);
 
 const icons = [];
 const folder = join(design, "src/powerhouse/components/icon-components");
@@ -240,6 +259,28 @@ for (const name of [
   const svg = h("svg", line, ...nodes.map(([type, props]) => h(type, props)));
   icons.push(["LUCIDE_" + constant(name), icon(svg)]);
 }
+// The icons of documents have more colors. Each part with another color is a
+// glyph of its own.
+const layered = [
+  "AnalyticsProcessorModule",
+  "AppModule",
+  "CodegenProcessorModule",
+  "DocumentIcons",
+  "DocumentModelModule",
+  "EditorModule",
+  "PackageModule",
+  "PowerhouseDocumentModule",
+  "RelationalProcessorModule",
+  "SubgraphModule",
+].map((name) => [constant(name), component(join(folder, `${name}.tsx`))]);
+{
+  const file = join(design, "src/connect/components/file-item/file-item.tsx");
+  const { children } = component(file, "function DefaultFileIcon");
+  layered.push(["DEFAULT_FILE", children[0]]);
+}
+for (const entry of layered) entry[1] = outline(entry[1], () => true);
+// The second part of this one covers the first one.
+layered.at(-1)[1].shift();
 put("assets/icons/LICENSE-lucide", readFileSync(join(lucide, "LICENSE")));
 // The list of licenses in an installer takes these. The other icons have the
 // license of this repository.
@@ -256,11 +297,15 @@ const notices = Object.fromEntries([inter, lucide].map(notice));
 put("assets/licenses.json", JSON.stringify(notices, null, 2) + "\n");
 
 {
-  const glyphs = [Buffer.alloc(0), ...icons.map(([, shape]) => glyph(shape))];
-  const points = icons.map(([, shape]) => shape.flat().length);
-  const parts = icons.map(([, shape]) => shape.length);
+  const shapes = [
+    ...icons.map(([, shape]) => shape),
+    ...layered.flatMap(([, parts]) => parts.map(([, shape]) => shape)),
+  ];
+  const glyphs = [Buffer.alloc(0), ...shapes.map((shape) => glyph(shape))];
+  const points = shapes.map((shape) => shape.flat().length);
+  const parts = shapes.map((shape) => shape.length);
   const name = Buffer.from("Powerhouse icons", "utf16le").swap16();
-  const last = FIRST + icons.length - 1;
+  const last = FIRST + shapes.length - 1;
   const word = (value) => [2, value];
   const words = (count, value = 0) =>
     Array.from({ length: count }, () => word(value));
@@ -297,9 +342,7 @@ put("assets/licenses.json", JSON.stringify(notices, null, 2) + "\n");
     hmtx: pack(
       word(EM),
       word(0),
-      ...icons.map(([, shape]) =>
-        word(Math.min(...shape.flat().map(([x]) => x))),
-      ),
+      ...shapes.map((shape) => word(Math.min(...shape.flat().map(([x]) => x)))),
     ),
     cmap: pack(
       ...[0, 1, 3, 10].map(word),
@@ -318,15 +361,32 @@ put("assets/licenses.json", JSON.stringify(notices, null, 2) + "\n");
   };
   put("assets/icons/icons.ttf", write(font));
   const code = (at) => `"\\u{${(FIRST + at).toString(16)}}"`;
+  let next = icons.length;
+  const layer = ([color]) => {
+    const channels = color.replace("white", "#ffffff").match(/[0-9a-f]{2}/g);
+    const own = color.startsWith("current")
+      ? "None"
+      : `Some([${channels.map((value) => parseInt(value, 16))}])`;
+    return `(${own}, ${code(next++)})`;
+  };
   rust(
     "src/icons.rs",
-    `//! The icons of Connect that have one color, as text of the icon font. Each
-//! one is as wide and as high as the size of its text.
+    `//! The icons of Connect as text of the icon font. Each one is as wide and as
+//! high as the size of its text.
 ${icons.map(([name], at) => `pub const ${name}: &str = ${code(at)};`).join("\n")}
 /// Each name with its icon.
 pub const ALL: [(&str, &str); ${icons.length}] = [${icons
       .map(([name]) => `("${name}", ${name})`)
       .join(",")}];
+/// The parts of an icon with more colors, from the back to the front. A part
+/// without a color takes the one of the text around it.
+pub type Layers = [(Option<[u8; 3]>, &'static str)];
+${layered
+  .map(
+    ([name, parts]) =>
+      `pub const ${name}: &Layers = &[${parts.map(layer).join(",")}];`,
+  )
+  .join("\n")}
 `,
   );
 }
