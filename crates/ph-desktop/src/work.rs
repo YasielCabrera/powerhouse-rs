@@ -44,11 +44,7 @@ pub(crate) enum Finished {
     Nothing,
     /// It is ready, with a message for the person.
     Told(String),
-    Connected {
-        declared: Vec<Peer>,
-        peer: Box<Peer>,
-    },
-    Online(Vec<Peer>),
+    Connected(Box<Peer>),
     Uploaded {
         key: DocumentKey,
         name: String,
@@ -231,28 +227,9 @@ impl Workspace {
                 let name = url::Url::parse(&peer.url).ok();
                 let name = name.and_then(|url| url.host_str().map(str::to_owned));
                 let name = format!("Connecting to {}", name.unwrap_or("a server".into()));
-                let declared = self.runtime.declared_peers();
                 let peer = peer.resolve_link(&self.runtime);
-                let task = async move {
-                    Ok(Finished::Connected {
-                        declared: declared.await?,
-                        peer: Box::new(peer.await?),
-                    })
-                };
+                let task = async move { Ok(Finished::Connected(Box::new(peer.await?))) };
                 (name, Box::pin(task))
-            }
-            Command::Offline(false)
-                if self
-                    .runtime
-                    .config
-                    .drives
-                    .iter()
-                    .any(|d| d.remote.is_some()) =>
-            {
-                network = true;
-                let declared = self.runtime.declared_peers();
-                let task = async move { Ok(Finished::Online(declared.await?)) };
-                ("Connecting to the servers".into(), Box::pin(task))
             }
             Command::Account(change) => {
                 let task = change.prepare(&self.runtime)?;
@@ -377,12 +354,7 @@ impl Workspace {
         match finished {
             Finished::Nothing | Finished::Told(_) => return Ok(()),
             Finished::Account(proof) => return self.change_account(proof).await,
-            Finished::Online(declared) => {
-                prefs.attach(declared)?;
-                prefs.offline = false;
-            }
-            Finished::Connected { declared, peer } => {
-                prefs.attach(declared)?;
+            Finished::Connected(peer) => {
                 let peer = *peer;
                 ensure!(!prefs.configured(&peer.id), "host peer id already in use");
                 let transport = peer.transport(&self.runtime)?;

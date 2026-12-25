@@ -1,6 +1,6 @@
 use crate::catalog::Catalog;
 use crate::egui;
-use crate::network::Servers;
+use crate::network::{Links, Servers};
 use crate::theme::Notice;
 use crate::uploads::{Upload, Uploads};
 use crate::work::{Finished, Jobs, Step};
@@ -184,10 +184,12 @@ async fn actor(
     let mut servers = Servers::default();
     let mut jobs = Jobs::default();
     let mut uploads = Uploads::default();
+    let mut links = Links::default();
     if servers.follow(&ws).await {
         ui.send(Update::Syncing);
     }
     loop {
+        links.follow(&ws);
         if uploads.start(&ws.runtime.client, &ws.imports) {
             ui.send(Update::Uploads(uploads.list()));
         } else if uploads.idle() {
@@ -315,6 +317,27 @@ async fn actor(
                     continue;
                 }
                 catalog.note(event.ok());
+            }
+            (found, first) = links.next() => {
+                let found = match found {
+                    Ok(found) => Ok(found),
+                    Err(error) => {
+                        if first {
+                            ui.send(Update::Error(format!(
+                                "A drive of the configuration has no connection yet. The app tries again. {error:#}"
+                            )));
+                        }
+                        // The other servers can have answered.
+                        ws.runtime.known_peers().await
+                    }
+                };
+                let attached = match found {
+                    Ok(found) => ws.attach(found).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = attached {
+                    ui.send(Update::Error(format!("{error:#}")));
+                }
             }
             end = servers.next() => {
                 if end.news {

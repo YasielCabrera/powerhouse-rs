@@ -150,7 +150,18 @@ impl Runtime {
     /// later offline start reuses the same sync channel. A changed URL gets
     /// a new channel and cannot inherit another drive's cursor. The work does
     /// not borrow the runtime, so it can run in its own task.
+    ///
+    /// A server that does not answer does not stop the search for the others.
+    /// `known_peers` then has these.
     pub fn declared_peers(&self) -> impl Future<Output = Result<Vec<Peer>>> + Send + use<> {
+        self.links(true)
+    }
+    /// The declared links that `declared_peers` found before. This does not use
+    /// the network.
+    pub fn known_peers(&self) -> impl Future<Output = Result<Vec<Peer>>> + Send + use<> {
+        self.links(false)
+    }
+    fn links(&self, discover: bool) -> impl Future<Output = Result<Vec<Peer>>> + Send + use<> {
         const NS: &str = "runtime.drive-links";
         let store = self.store().clone();
         let mut declared = Vec::new();
@@ -174,6 +185,7 @@ impl Runtime {
         }
         async move {
             let mut peers = Vec::new();
+            let mut silent = None;
             for entry in declared {
                 let (key, id, remote, found) = entry?;
                 let stored = store.get(NS, &key).await?;
@@ -191,8 +203,15 @@ impl Runtime {
                             ..Peer::new(&id, target, document)
                         }
                     }
+                    None if !discover => continue,
                     None => {
-                        let peer = found.await?;
+                        let peer = match found.await {
+                            Ok(peer) => peer,
+                            Err(error) => {
+                                silent.get_or_insert(error);
+                                continue;
+                            }
+                        };
                         let mut batch = Commit::default();
                         batch.guard(NS, &key, stored.revision).put(
                             NS,
@@ -206,7 +225,7 @@ impl Runtime {
                 peer.channel()?;
                 peers.push(peer);
             }
-            Ok(peers)
+            silent.map_or(Ok(peers), Err)
         }
     }
 }
