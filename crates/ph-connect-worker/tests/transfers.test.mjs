@@ -21,7 +21,7 @@ function owner(options) {
     fileLimits: attachmentLimits(options),
     info: {},
     authorize: ReactorHost.prototype.authorize,
-    broadcast() {},
+    publish() {},
     journal: {
       async binary({ method, hash, header, content }) {
         if (method === "store") files.set(hash, { header, content });

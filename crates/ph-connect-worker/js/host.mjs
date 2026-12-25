@@ -182,6 +182,12 @@ export class ReactorHost {
     for (const client of this.clients)
       if (client.asked || message.workerGen) client.post(message);
   }
+  // Like `broadcast`, for a message that only the next one with this key makes
+  // out of date. A tab that stands still gets the last one when it wakes up.
+  publish(key, message) {
+    for (const client of this.clients)
+      if (client.asked) client.publish(key, message);
+  }
   authorize() {
     if (this.locked) throw Error("SessionRequiredError");
     if (this.info?.validUntil && Date.now() >= this.info.validUntil * 1000)
@@ -437,10 +443,8 @@ export class ReactorHost {
       this.watch(next);
       old?.free();
       if (old)
-        this.broadcast({
-          k: "bus-event",
-          eventType: 90002,
-          event: { remotes: this.locked ? [] : this.network.list() },
+        this.network.tell("remotes", 90002, {
+          remotes: this.locked ? [] : this.network.list(),
         });
     } catch (error) {
       if (next && next !== this.instance) next.free();
@@ -683,6 +687,7 @@ export class Connection {
     this.waiting = [];
     this.unread = 0;
     this.held = new Map();
+    this.unpublished = new Map();
     this.receive = (e) => {
       if (!this.ready && e.data?.k === "ph-profile") {
         const ok = Boolean(
@@ -710,6 +715,7 @@ export class Connection {
     for (const dispose of this.live.values()) dispose();
     this.live.clear();
     this.held.clear();
+    this.unpublished.clear();
     for (const controller of this.pending.values()) controller.abort();
     this.host.instance?.forget(this.session);
   }
@@ -740,8 +746,15 @@ export class Connection {
     this.unread = 0;
     if (!this.behind) return;
     this.behind = false;
+    const { unpublished } = this;
+    this.unpublished = new Map();
+    for (const [key, message] of unpublished) this.publish(key, message);
     for (const [id, results] of this.held) this.show(id, results);
     this.deliver();
+  }
+  publish(key, message) {
+    if (this.takes()) this.notify(message);
+    else this.unpublished.set(key, message);
   }
   // Each result of a live query replaces the one before.
   show(id, results) {
