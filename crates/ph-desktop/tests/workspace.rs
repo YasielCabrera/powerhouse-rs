@@ -1,6 +1,7 @@
 use anyhow::Result;
 use ph_desktop::{
     ModelInfo,
+    theme::Look,
     workspace::{Command, Workspace, archive_name, is_archive},
 };
 use ph_runtime::{Config, Runtime};
@@ -26,6 +27,8 @@ async fn document_and_desktop_selection_survive_a_cold_restart() -> Result<()> {
     ws.apply(Command::Redo(key.clone(), "global".into()))
         .await?;
     ws.apply(Command::Offline(true)).await?;
+    assert_eq!(ws.prefs.look, Look::System);
+    ws.apply(Command::Look(Look::Dark)).await?;
     ws.close().await?;
     let mut ws = Workspace::open(Runtime::open(config).await?).await?;
     let snapshot = ws.snapshot().await?;
@@ -33,6 +36,7 @@ async fn document_and_desktop_selection_survive_a_cold_restart() -> Result<()> {
     assert_eq!(doc.key(), key);
     assert_eq!(doc.state["global"]["goal"], "offline");
     assert!(snapshot.prefs.offline);
+    assert_eq!(snapshot.prefs.look, Look::Dark);
     let id = &snapshot.folders[0].id;
     ws.apply(Command::Move {
         id: key.document_id.clone(),

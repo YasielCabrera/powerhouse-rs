@@ -3,6 +3,7 @@
 use crate::{
     ModelInfo,
     save::{self, Access},
+    theme::Look,
 };
 use anyhow::{Context, Result, ensure};
 use futures::{TryStreamExt, stream};
@@ -89,6 +90,8 @@ pub enum Command {
     Disconnect(String),
     Sync,
     Offline(bool),
+    /// Remember the theme of the window.
+    Look(Look),
     Attach(DocumentKey, PathBuf),
     SaveAttachment(DocumentKey, String, PathBuf),
     Import(PathBuf),
@@ -109,6 +112,8 @@ pub struct Preferences {
     #[serde(skip)]
     configured_peers: BTreeSet<String>,
     pub offline: bool,
+    /// The theme of the window.
+    pub look: Look,
 }
 impl Preferences {
     async fn attach_configured(&mut self, runtime: &Runtime) -> Result<()> {
@@ -624,6 +629,7 @@ impl Workspace {
                 }
                 prefs.offline = offline;
             }
+            Command::Look(look) => prefs.look = look,
             Command::Attach(key, path) => self.attach(&key, &path).await?,
             Command::SaveAttachment(key, reference, path) => {
                 self.download(&key, &reference, &path).await?

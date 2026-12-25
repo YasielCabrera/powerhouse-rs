@@ -48,12 +48,18 @@ impl Dialog {
 }
 fn field(ui: &mut Ui, title: &str, value: &mut String, max: usize) -> Response {
     label(ui, title);
-    ui.add(
-        TextEdit::singleline(value)
-            .char_limit(max)
-            .desired_width(f32::INFINITY)
-            .margin(Margin::symmetric(9, 7)),
-    )
+    Field::new(value).limit(max).small(ui)
+}
+fn choice<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    title: &str,
+    value: &mut T,
+    items: [T; 3],
+    caption: fn(T) -> &'static str,
+) {
+    label(ui, title);
+    let items = items.map(|item| (item.clone(), caption(item).to_owned()));
+    select(ui, title, value, &items);
 }
 fn change(card: &Card, old: Option<&Card>) -> Vec<Action> {
     let Some(old) = old else {
@@ -82,90 +88,136 @@ impl Window {
             return;
         };
         let mut close = false;
-        let modal=Modal::new(Id::unique("editor")).frame(Frame::new().fill(WHITE).corner_radius(14).inner_margin(22).stroke(Stroke::new(1.,LINE))).show(ctx,|ui|{
-            ui.set_width(420.);
-            let (title,action)=match &dialog.mode{
-                Mode::Project(_,true)=>("New project","Create project"),
-                Mode::Project(_,false)=>("Rename project","Rename"),
-                Mode::Card{old:None,..}=>("New card","Add card"),
-                Mode::Card{..}=>("Edit card","Save changes"),
+        let modal = theme::modal(ctx, Id::unique("editor"), 464., |ui| {
+            let t = Tokens::of(ui);
+            let (title, action) = match &dialog.mode {
+                Mode::Project(_, true) => ("New project", "Create project"),
+                Mode::Project(_, false) => ("Rename project", "Rename"),
+                Mode::Card { old: None, .. } => ("New card", "Add card"),
+                Mode::Card { .. } => ("Edit card", "Save changes"),
             };
-            ui.horizontal(|ui|{
-                ui.label(text(title,21.,INK).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center),|ui|if tool(ui,icon::X,"Close").clicked(){close=true;});
-            });
-            ui.add_space(6.);
-            let mut stale=false;
-            let (focus,enabled)=match &mut dialog.mode{
-                Mode::Project(name,_)=>{
-                    let focus=field(ui,"Project name",name,120);
-                    (focus,!name.trim().is_empty())
-                }
-                Mode::Card{old,draft}=>{
-                    let focus=field(ui,"Title",&mut draft.title,120);
-                    ui.columns(2,|cols|{
-                        field(&mut cols[0],"Area",&mut draft.area,32);
-                        field(&mut cols[1],"Owner",&mut draft.owner,64);
-                    });
-                    ui.columns(2,|cols|{
-                        label(&mut cols[0],"Stage");
-                        ComboBox::from_id_salt("stage").selected_text(draft.stage.caption()).width(cols[0].available_width()).show_ui(&mut cols[0],|ui|{
-                            for v in STAGES{ui.selectable_value(&mut draft.stage,v,v.caption());}
-                        });
-                        label(&mut cols[1],"Priority");
-                        ComboBox::from_id_salt("priority").selected_text(draft.priority.caption()).width(cols[1].available_width()).show_ui(&mut cols[1],|ui|{
-                            for v in PRIORITIES{ui.selectable_value(&mut draft.priority,v,v.caption());}
-                        });
-                    });
-                    label(ui,"Notes");
-                    ui.add(TextEdit::multiline(&mut draft.notes).desired_rows(3).char_limit(4000).desired_width(f32::INFINITY).margin(8));
-                    if let Some(prev)=old{
-                        stale=self.board().as_ref().and_then(|b|b.cards.iter().find(|c|c.id==draft.id))!=Some(prev);
-                        if stale{ui.label(text("This card changed elsewhere. Reopen it to edit the latest version.",14.,WARN));}
+            ui.horizontal(|ui| {
+                modal_title(ui, title);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if tool(ui, icon::XMARK_LIGHT, "Close").clicked() {
+                        close = true;
                     }
-                    (focus,!stale&&!draft.title.trim().is_empty())
-                }
-            };
-            if dialog.focus{focus.request_focus();dialog.focus=false;}
-            self.targets.title=Some(focus.rect.center());
-            self.targets.focused=focus.has_focus();
-            let mut save=enabled&&focus.lost_focus()&&ui.input(|i|i.key_pressed(Key::Enter));
-            ui.add_space(7.);
-            ui.horizontal(|ui|{
-                if let Mode::Card{old:Some(old),..}=&dialog.mode&&!stale{
-                    let caption=if dialog.confirm{"Confirm removal"}else{"Remove"};
-                    if ui.add(Button::new(text(caption,14.,WARN)).frame(false)).clicked(){
-                        if dialog.confirm{
-                            self.actions(vec![Action::new("REMOVE_CARD",json!({"id":old.id}))]);
-                            close=true;
-                        }else{dialog.confirm=true;}
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                    ui.add_enabled_ui(enabled,|ui|{
-                        let response=primary(ui,action);
-                        if enabled{self.targets.save=Some(response.rect.center());}
-                        save|=response.clicked();
-                    });
-                    if secondary(ui,"Cancel").clicked(){close=true;}
                 });
             });
-            if save&&!close{
-                match &mut dialog.mode{
-                    Mode::Project(name,true)=>{
-                        self.reset_filters();
-                        self.send(Command::New{model:TYPE.into(),name:name.trim().into()});
+            ui.add_space(6.);
+            let mut stale = false;
+            let (focus, enabled) = match &mut dialog.mode {
+                Mode::Project(name, _) => {
+                    let focus = field(ui, "Project name", name, 120);
+                    (focus, !name.trim().is_empty())
+                }
+                Mode::Card { old, draft } => {
+                    let focus = field(ui, "Title", &mut draft.title, 120);
+                    ui.columns(2, |cols| {
+                        field(&mut cols[0], "Area", &mut draft.area, 32);
+                        field(&mut cols[1], "Owner", &mut draft.owner, 64);
+                    });
+                    ui.columns(2, |cols| {
+                        choice(
+                            &mut cols[0],
+                            "Stage",
+                            &mut draft.stage,
+                            STAGES,
+                            Stage::caption,
+                        );
+                        choice(
+                            &mut cols[1],
+                            "Priority",
+                            &mut draft.priority,
+                            PRIORITIES,
+                            Priority::caption,
+                        );
+                    });
+                    label(ui, "Notes");
+                    ui.add(
+                        TextEdit::multiline(&mut draft.notes)
+                            .desired_rows(3)
+                            .char_limit(4000)
+                            .desired_width(f32::INFINITY)
+                            .margin(8),
+                    );
+                    if let Some(prev) = old {
+                        stale = self
+                            .board()
+                            .as_ref()
+                            .and_then(|b| b.cards.iter().find(|c| c.id == draft.id))
+                            != Some(prev);
+                        if stale {
+                            ui.label(text("This card changed elsewhere. Reopen it to edit the latest version.",14.,t.destructive));
+                        }
                     }
-                    Mode::Project(name,false)=>if let Some(key)=self.key(){self.send(Command::Rename(key,name.trim().into()));},
-                    Mode::Card{old,draft}=>{
-                        draft.title=draft.title.trim().into();
-                        draft.area=draft.area.trim().into();
-                        draft.owner=draft.owner.trim().into();
-                        if old.is_none(){self.reset_filters();}
-                        self.actions(change(draft,old.as_ref()));
+                    (focus, !stale && !draft.title.trim().is_empty())
+                }
+            };
+            if dialog.focus {
+                focus.request_focus();
+                dialog.focus = false;
+            }
+            self.targets.title = Some(focus.rect.center());
+            self.targets.focused = focus.has_focus();
+            let mut save = enabled && focus.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.add_space(7.);
+            ui.horizontal(|ui| {
+                if let Mode::Card { old: Some(old), .. } = &dialog.mode
+                    && !stale
+                {
+                    let caption = if dialog.confirm {
+                        "Confirm removal"
+                    } else {
+                        "Remove"
+                    };
+                    if quiet(ui, caption, t.destructive).clicked() {
+                        if dialog.confirm {
+                            self.actions(vec![Action::new("REMOVE_CARD", json!({"id":old.id}))]);
+                            close = true;
+                        } else {
+                            dialog.confirm = true;
+                        }
                     }
                 }
-                close=true;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let response = primary(ui, action);
+                        if enabled {
+                            self.targets.save = Some(response.rect.center());
+                        }
+                        save |= response.clicked();
+                    });
+                    if secondary(ui, "Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if save && !close {
+                match &mut dialog.mode {
+                    Mode::Project(name, true) => {
+                        self.reset_filters();
+                        self.send(Command::New {
+                            model: TYPE.into(),
+                            name: name.trim().into(),
+                        });
+                    }
+                    Mode::Project(name, false) => {
+                        if let Some(key) = self.key() {
+                            self.send(Command::Rename(key, name.trim().into()));
+                        }
+                    }
+                    Mode::Card { old, draft } => {
+                        draft.title = draft.title.trim().into();
+                        draft.area = draft.area.trim().into();
+                        draft.owner = draft.owner.trim().into();
+                        if old.is_none() {
+                            self.reset_filters();
+                        }
+                        self.actions(change(draft, old.as_ref()));
+                    }
+                }
+                close = true;
             }
         });
         if !close && !modal.should_close() {

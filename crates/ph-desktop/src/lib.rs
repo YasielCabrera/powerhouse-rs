@@ -1,7 +1,8 @@
 //! Embedded Powerhouse desktop with a native editor API.
 pub use eframe::{self, egui};
-pub use egui_phosphor::regular as icons;
 pub use ph_sdk as sdk;
+#[doc(hidden)]
+pub use smoke::Still;
 pub use smoke::capture as save_frame;
 pub use smoke::drive_test_input;
 pub mod account;
@@ -11,6 +12,7 @@ mod editor_bridge;
 mod editor_files;
 #[doc(hidden)]
 pub use editor_bridge::EditorQuery;
+pub mod icons;
 mod launch;
 mod save;
 pub use launch::{launch, resource_directory};
@@ -37,6 +39,15 @@ use start::{Arrival, Instance};
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, time::Duration};
 pub use workspace::{Command, Workspace};
 
+/// What `interop/look.mjs` compares with Connect.
+#[doc(hidden)]
+pub struct Picture {
+    pub file: PathBuf,
+    pub look: theme::Look,
+    /// The names of the drives in a new workspace.
+    pub drives: Vec<String>,
+}
+
 type EditorFactory = Box<dyn Fn() -> Box<dyn Editor>>;
 
 /// Native application composition. Construction and registration are
@@ -51,6 +62,7 @@ pub struct Desktop {
     smoke: Option<PathBuf>,
     smoke_sharing: bool,
     smoke_export: Option<PathBuf>,
+    picture: Option<Picture>,
     initial_size: [f32; 2],
     files: Vec<PathBuf>,
 }
@@ -72,6 +84,7 @@ impl Desktop {
             smoke: None,
             smoke_sharing: false,
             smoke_export: None,
+            picture: None,
             initial_size: [1200., 780.],
             files: vec![],
         }
@@ -134,6 +147,12 @@ impl Desktop {
         self.smoke_export = Some(folder);
         self
     }
+    /// Draw the start screen, store it as a PNG file and close the window.
+    #[doc(hidden)]
+    pub fn picture(mut self, picture: Picture) -> Self {
+        self.picture = Some(picture);
+        self
+    }
     pub fn run(mut self) -> Result<()> {
         let editors = std::mem::take(&mut self.editors);
         let smoke = self.smoke.take();
@@ -147,8 +166,21 @@ impl Desktop {
         let temporary = config.memory.then(tempfile::tempdir).transpose()?;
         let folder = temporary.as_ref().map_or(&*config.data_dir, |t| t.path());
         let folder = std::path::absolute(folder)?.join("webview");
+        let (file, look, drives) = match self.picture.take() {
+            Some(picture) => (Some(picture.file), Some(picture.look), picture.drives),
+            None => Default::default(),
+        };
         self.run_window(
-            async |_| Ok(()),
+            async |ws| {
+                if let Some(look) = look {
+                    ws.prefs.look = look;
+                }
+                for name in drives {
+                    let client = &ws.runtime.client;
+                    client.create_named(ph_drive::DRIVE, &name).await?;
+                }
+                Ok(())
+            },
             move |_, session| {
                 let web = web::Editors::new(web::approved(&session.packages)?, folder);
                 Ok(Box::new(shell::Shell::new(
@@ -157,6 +189,7 @@ impl Desktop {
                     editors,
                     web,
                     smoke.map(|p| smoke::Smoke::new(p, tx, account, sharing).export(export)),
+                    file.map(smoke::Still::new),
                 )))
             },
         )?;
@@ -221,11 +254,16 @@ impl Desktop {
                 }
             }
         })?;
+        let viewport = egui::ViewportBuilder::default()
+            .with_inner_size(self.initial_size)
+            .with_min_inner_size([720., 520.])
+            .with_title(&self.title);
+        // The logo of egui would take the place of the icon in the bundle, and
+        // macOS keeps it in memory with 8 MB.
+        #[cfg(target_os = "macos")]
+        let viewport = viewport.with_icon(egui::IconData::default());
         let native = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size(self.initial_size)
-                .with_min_inner_size([720., 520.])
-                .with_title(&self.title),
+            viewport,
             ..Default::default()
         };
         #[cfg(all(feature = "webview", target_os = "linux"))]
@@ -243,6 +281,7 @@ impl Desktop {
             native,
             Box::new(|cc| {
                 theme::configure(&cc.egui_ctx);
+                initial.prefs.look.apply(&cc.egui_ctx);
                 rt.spawn(close_on_request(cc.egui_ctx.clone(), closed.clone()));
                 let (session, task) = session::launch(&rt, workspace, initial, cc.egui_ctx.clone());
                 actor = Some((task, session.commands.clone()));

@@ -1,4 +1,4 @@
-use crate::{Commands, ModelInfo, egui::*, theme::*, workspace::Command};
+use crate::{Commands, ModelInfo, egui::*, icons as icon, theme::*, workspace::Command};
 use ph_sdk::{Action, Document};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -42,21 +42,19 @@ impl Editor for SprintEditor {
         ph_examples::SPRINT
     }
     fn show(&mut self, ui: &mut Ui, ctx: &EditorContext<'_>) {
+        let t = Tokens::of(ui);
         let state = ctx.state();
         let goal = state["goal"].as_str().unwrap_or_default();
         ui.horizontal(|ui| {
             label(ui, "Sprint goal");
-            if self.goal.is_none() && tool(ui, icon::PENCIL_SIMPLE, "Edit goal").clicked() {
+            if self.goal.is_none() && tool(ui, icon::PENCIL, "Edit goal").clicked() {
                 self.goal = Some(goal.to_string());
             }
         });
         if let Some(draft) = self.goal.as_mut() {
-            let response = ui.add(
-                TextEdit::singleline(draft)
-                    .hint_text("What should this sprint achieve?")
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(12, 10)),
-            );
+            let response = Field::new(draft)
+                .hint("What should this sprint achieve?")
+                .small(ui);
             let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let mut submit = enter;
             let mut cancel = ui.input(|i| i.key_pressed(Key::Escape));
@@ -75,7 +73,7 @@ impl Editor for SprintEditor {
                 self.goal = Some(String::new());
             }
         } else {
-            ui.label(text(goal, 17., INK));
+            ui.label(text(goal, 17., t.foreground));
         }
         ui.add_space(18.);
         let tasks = state["tasks"]
@@ -84,16 +82,16 @@ impl Editor for SprintEditor {
             .unwrap_or_default();
         let done = tasks.iter().filter(|task| task["done"] == true).count();
         ui.horizontal(|ui| {
-            ui.label(text("Checklist", 19., INK).strong());
+            ui.label(weighted("Checklist", 18., 600., t.foreground));
             ui.add_space(3.);
             pill(ui, &format!("{done} of {} done", tasks.len()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if tool(
                     ui,
                     if self.hide_completed {
-                        icon::EYE_SLASH
+                        icon::RING
                     } else {
-                        icon::EYE
+                        icon::CHECK_CIRCLE
                     },
                     "Toggle completed tasks",
                 )
@@ -105,12 +103,12 @@ impl Editor for SprintEditor {
         });
         let ratio = done as f32 / tasks.len().max(1) as f32;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.), Sense::hover());
-        ui.painter().rect_filled(rect, 4, LINE);
+        ui.painter().rect_filled(rect, 4, t.border);
         if ratio > 0. {
             ui.painter().rect_filled(
                 Rect::from_min_size(rect.min, vec2(ratio * rect.width(), rect.height())),
                 4,
-                GREEN,
+                t.foreground,
             );
         }
         ui.add_space(10.);
@@ -124,21 +122,25 @@ impl Editor for SprintEditor {
                 ui.horizontal(|ui| {
                     ui.set_min_height(36.);
                     if completed {
-                        ui.add_sized([26., 28.], Label::new(text(icon::CHECK_CIRCLE, 23., GREEN)))
-                            .on_hover_text("Completed");
-                        ui.label(text(title, 15., MUTED).strikethrough());
+                        ui.add_sized(
+                            [26., 28.],
+                            Label::new(text(icon::CHECK_CIRCLE, 23., t.foreground)),
+                        )
+                        .on_hover_text("Completed");
+                        ui.label(text(title, 15., t.muted_foreground).strikethrough());
                     } else {
                         let done = ui
                             .add_sized(
                                 [26., 28.],
-                                Label::new(text(icon::CIRCLE, 23., MUTED)).sense(Sense::click()),
+                                Label::new(text(icon::RING, 23., t.muted_foreground))
+                                    .sense(Sense::click()),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(format!("Complete {title}"));
                         if done.clicked() {
                             ctx.dispatch_input("COMPLETE_TASK", json!({"id":task["id"]}));
                         }
-                        ui.label(text(title, 15., INK));
+                        ui.label(text(title, 15., t.foreground));
                     }
                 });
                 divider(ui);
@@ -147,13 +149,9 @@ impl Editor for SprintEditor {
         ui.add_space(6.);
         let mut add = false;
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 94.).max(56.);
-            let response = ui.add(
-                TextEdit::singleline(&mut self.task)
-                    .hint_text("Add a task")
-                    .desired_width((width - 20.).max(40.))
-                    .margin(Margin::symmetric(11, 9)),
-            );
+            let width = (ui.available_width() - 90.).max(56.);
+            let field = Field::new(&mut self.task).hint("Add a task");
+            let response = field.width(width).small(ui);
             ui.ctx()
                 .data_mut(|d| d.insert_temp(Id::unique("task-field"), response.rect.center()));
             add |= response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -186,15 +184,20 @@ impl Editor for LedgerEditor {
         ph_examples::LEDGER
     }
     fn show(&mut self, ui: &mut Ui, ctx: &EditorContext<'_>) {
+        let t = Tokens::of(ui);
         let s = ctx.state();
         label(ui, "Total points");
-        ui.label(text(s["total"].to_string(), 40., GREEN).strong());
+        ui.label(weighted(s["total"].to_string(), 32., 700., t.foreground));
         ui.add_space(14.);
         for item in s["entries"].as_array().into_iter().flatten() {
             ui.horizontal(|ui| {
-                ui.label(text(item["label"].as_str().unwrap_or_default(), 15., INK));
+                ui.label(text(
+                    item["label"].as_str().unwrap_or_default(),
+                    15.,
+                    t.foreground,
+                ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if tool(ui, icon::X, "Remove entry").clicked() {
+                    if tool(ui, icon::XMARK_LIGHT, "Remove entry").clicked() {
                         ctx.dispatch_input("REMOVE_ENTRY", json!({"id":item["id"]}))
                     }
                     pill(ui, &format!("{} pts", item["points"]));
@@ -204,11 +207,9 @@ impl Editor for LedgerEditor {
         }
         ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut self.title)
-                    .hint_text("Entry label")
-                    .desired_width((ui.available_width() - 200.).max(85.)),
-            );
+            let width = (ui.available_width() - 200.).max(85.);
+            let field = Field::new(&mut self.title).hint("Entry label");
+            field.width(width).small(ui);
             ui.add(
                 DragValue::new(&mut self.points)
                     .range(0..=1_000_000)
@@ -232,7 +233,8 @@ impl Editor for FileEditor {
         ph_examples::files::ID
     }
     fn show(&mut self, ui: &mut Ui, ctx: &EditorContext<'_>) {
-        if primary(ui, format!("{}  Attach file", icon::PAPERCLIP)).clicked()
+        let t = Tokens::of(ui);
+        if primary(ui, format!("{}  Attach file", icon::LINK)).clicked()
             && let Some(path) = rfd::FileDialog::new().pick_file()
         {
             ctx.commands.send(Command::Attach(ctx.document.key(), path));
@@ -244,10 +246,10 @@ impl Editor for FileEditor {
                 continue;
             };
             ui.horizontal(|ui| {
-                ui.label(text(icon::FILE, 20., GREEN));
-                ui.label(text(name, 15., INK));
+                ui.label(text(icon::FILE, 20., t.foreground));
+                ui.label(text(name, 15., t.foreground));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if tool(ui, icon::DOWNLOAD_SIMPLE, "Save a copy").clicked()
+                    if tool(ui, icon::DOWNLOAD_FILE, "Save a copy").clicked()
                         && let Some(path) = rfd::FileDialog::new()
                             .set_file_name(
                                 std::path::Path::new(name)
@@ -280,6 +282,7 @@ pub(crate) struct Actions {
 }
 impl Actions {
     pub(crate) fn show(&mut self, ui: &mut Ui, ctx: &EditorContext<'_>) {
+        let t = Tokens::of(ui);
         let spec = &ctx.model.specification;
         let ops = spec["modules"]
             .as_array()
@@ -295,15 +298,9 @@ impl Actions {
             .selection
             .entry(ctx.model.id.clone())
             .or_insert_with(|| ops[0]["actionType"].as_str().unwrap_or_default().into());
-        ComboBox::from_id_salt("operation")
-            .selected_text(selection.clone())
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                for op in &ops {
-                    let kind = op["actionType"].as_str().unwrap_or_default();
-                    ui.selectable_value(selection, kind.into(), kind);
-                }
-            });
+        let kinds = ops.iter().filter_map(|op| op["actionType"].as_str());
+        let kinds: Vec<_> = kinds.map(|kind| (kind.into(), kind.into())).collect();
+        select(ui, "operation", selection, &kinds);
         let Some(op) = ops.iter().find(|op| op["actionType"] == *selection) else {
             return;
         };
@@ -334,41 +331,29 @@ impl Actions {
                 .find(|t| t["name"] == name);
             let is_enum = descriptor.is_some_and(|e| e["kind"] == "enum");
             if name == "Boolean" || is_enum {
-                ComboBox::from_id_salt(key)
-                    .width(ui.available_width())
-                    .selected_text(if value.is_empty() {
-                        "Choose…"
-                    } else {
-                        value.as_str()
-                    })
-                    .show_ui(ui, |ui| {
-                        if !required {
-                            ui.selectable_value(value, String::new(), "Omit");
-                        }
-                        if name == "Boolean" {
-                            for b in ["true", "false"] {
-                                ui.selectable_value(value, b.into(), b);
-                            }
-                        } else if let Some(v) = descriptor {
-                            for opt in v["values"].as_array().into_iter().flatten() {
-                                let label = opt["name"].as_str().unwrap_or_default();
-                                ui.selectable_value(value, label.into(), label);
-                            }
-                        }
-                    });
+                let mut items = vec![];
+                if !required {
+                    items.push((String::new(), "Omit".to_owned()));
+                }
+                if name == "Boolean" {
+                    items.extend(["true", "false"].map(|b| (b.into(), b.into())));
+                } else if let Some(v) = descriptor {
+                    let values = v["values"].as_array().into_iter().flatten();
+                    let names = values.filter_map(|value| value["name"].as_str());
+                    items.extend(names.map(|name| (name.into(), name.into())));
+                }
+                select(ui, key, value, &items);
+            } else if is_text || matches!(name, "Int" | "Float") {
+                ui.push_id(key, |ui| Field::new(value).small(ui));
             } else {
-                let text = if is_text || matches!(name, "Int" | "Float") {
-                    TextEdit::singleline(value)
-                } else {
-                    TextEdit::multiline(value)
-                        .desired_rows(3)
-                        .code_editor()
-                        .hint_text("JSON")
-                };
+                let text = TextEdit::multiline(value)
+                    .desired_rows(3)
+                    .code_editor()
+                    .hint_text("JSON");
                 ui.add(
                     text.id_salt(key)
                         .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(10, 8)),
+                        .margin(Margin::symmetric(12, 8)),
                 );
             }
             if value.is_empty() && (!required || field.get("default").is_some()) {
@@ -384,7 +369,7 @@ impl Actions {
             }
         }
         ui.add_space(7.);
-        if primary(ui, format!("{}  Run action", icon::PLAY)).clicked() {
+        if primary(ui, "Run action").clicked() {
             if let Some(reason) = reason {
                 self.error = Some(reason)
             } else {
@@ -393,7 +378,7 @@ impl Actions {
             }
         }
         if let Some(reason) = &self.error {
-            ui.label(text(reason, 13., WARN));
+            ui.label(text(reason, 13., t.destructive));
         }
     }
 }

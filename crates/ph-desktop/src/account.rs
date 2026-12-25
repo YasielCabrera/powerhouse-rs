@@ -1,6 +1,6 @@
 //! Native wallet controls. Passwords stay in process, are redacted in
 //! diagnostics and are never copied into the persisted workspace state.
-use crate::{Commands, egui::*, theme::*, workspace::Command};
+use crate::{Commands, egui::*, icons as icon, theme::*, workspace::Command};
 use anyhow::{Result, ensure};
 use ph_runtime::{Runtime, Wallet, now, verify_credential};
 use std::path::PathBuf;
@@ -110,20 +110,15 @@ pub(crate) struct Panel {
 
 impl Panel {
     pub(crate) fn show(&mut self, ui: &mut Ui, data: &Account, commands: &Commands) -> bool {
+        let t = Tokens::of(ui);
         let mut close = false;
         ui.data_mut(|d| d.insert_temp(Id::unique("account-visible"), true));
-        ui.spacing_mut().item_spacing.y = 7.;
-        group().fill(TINT).inner_margin(13).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.;
+        group(ui).fill(t.muted).inner_margin(13).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(
-                    text(
-                        format!("{}   {}", icon::USER_CIRCLE, data.label()),
-                        15.,
-                        INK,
-                    )
-                    .strong(),
-                );
+                let title = format!("{}  {}", icon::PERSON, data.label());
+                ui.label(weighted(title, 14., 600., t.foreground));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     muted(ui, format!("Chain {}", data.chain_id))
                 });
@@ -134,15 +129,9 @@ impl Panel {
                     .zip([("Address", &data.address), ("App DID", &data.did)])
                 {
                     column.horizontal(|ui| {
-                        ui.label(text(title, 12., MUTED));
-                        let copy = ui.add(
-                            Button::new(text(
-                                format!("{}  {}", terse(value), icon::COPY),
-                                13.,
-                                GREEN,
-                            ))
-                            .frame_when_inactive(false),
-                        );
+                        ui.label(text(title, 12., t.muted_foreground));
+                        let copy = format!("{} {}", terse(value), icon::COPY);
+                        let copy = quiet(ui, copy, t.foreground);
                         if copy.on_hover_text(value).clicked() {
                             ui.ctx().copy_text(value.clone());
                         }
@@ -196,23 +185,17 @@ impl Panel {
         }
         let create = self.path.is_none() && !default.exists();
         ui.horizontal(|ui| {
-            ui.label(
-                text(
-                    if create {
-                        "New local wallet"
-                    } else {
-                        "Unlock wallet"
-                    },
-                    15.,
-                    INK,
-                )
-                .strong(),
-            );
+            let title = if create {
+                "New local wallet"
+            } else {
+                "Unlock wallet"
+            };
+            ui.label(weighted(title, 14., 600., t.foreground));
             let chosen = self.path.as_ref().unwrap_or(default);
             let filename = chosen.file_name().unwrap_or_default().to_string_lossy();
             ui.add_sized(
                 [138., 20.],
-                Label::new(text(filename, 12., MUTED)).truncate(),
+                Label::new(text(filename, 12., t.muted_foreground)).truncate(),
             )
             .on_hover_text(chosen.display().to_string());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -236,12 +219,7 @@ impl Panel {
         }
         let field = |ui: &mut Ui, value: &mut String, name: &str| {
             label(ui, name);
-            ui.add(
-                TextEdit::singleline(value)
-                    .password(true)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(9, 8)),
-            );
+            Field::new(value).password().small(ui);
         };
         if create {
             ui.columns(2, |cols| {

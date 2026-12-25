@@ -11,11 +11,11 @@ impl Stage {
             Self::Done => "Done",
         }
     }
-    fn mark(self) -> (&'static str, Color32) {
+    fn mark(self, t: &Tokens) -> (&'static str, Color32) {
         match self {
-            Self::Planned => (icon::CIRCLE_DASHED, MUTED),
-            Self::Active => (icon::CIRCLE_HALF, Color32::from_rgb(173, 106, 19)),
-            Self::Done => (icon::CHECK_CIRCLE, GREEN),
+            Self::Planned => (icon::RING, t.muted_foreground),
+            Self::Active => (icon::CLOCK, Color32::from_rgb(173, 106, 19)),
+            Self::Done => (icon::CHECK_CIRCLE, t.foreground),
         }
     }
 }
@@ -39,6 +39,7 @@ fn short(s: &str, len: usize) -> String {
 
 impl Window {
     pub(super) fn render(&mut self, ui: &mut Ui) {
+        let t = Tokens::of(ui);
         self.targets = Default::default();
         let width = ui.available_width();
         let pad = if width < 900. { 16 } else { 32 };
@@ -47,24 +48,24 @@ impl Window {
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(WHITE)
+                    .fill(t.background)
                     .inner_margin(Margin::symmetric(pad, 14)),
             )
             .show(ui, |ui| self.header(ui));
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(WHITE)
+                    .fill(t.background)
                     .inner_margin(Margin::symmetric(pad, 22)),
             )
             .show(ui, |ui| {
                 if let Some(err) = self.notice.as_ref().or(self.sync_error.as_ref()).cloned() {
                     ui.horizontal_wrapped(|ui| {
-                        if tool(ui, icon::X, "Dismiss").clicked() {
+                        if tool(ui, icon::XMARK_LIGHT, "Dismiss").clicked() {
                             self.notice = None;
                             self.sync_error = None;
                         }
-                        ui.label(text(err, 14., WARN));
+                        ui.label(text(err, 14., t.destructive));
                     });
                 }
                 let Some(board) = self.board() else {
@@ -102,21 +103,22 @@ impl Window {
                         .ctx()
                         .layer_painter(LayerId::new(Order::Tooltip, Id::unique("drag-card")));
                     let rect = Rect::from_min_size(pos + vec2(12., 10.), vec2(208., 38.));
-                    draw.rect_filled(rect, 8, GREEN);
+                    draw.rect_filled(rect, 8, t.foreground);
                     draw.with_clip_rect(rect.shrink(4.)).text(
                         rect.left_center() + vec2(10., 0.),
                         Align2::LEFT_CENTER,
                         short(&card.title, 24),
                         FontId::proportional(14.),
-                        WHITE,
+                        t.background,
                     );
                 }
             });
     }
     fn header(&mut self, ui: &mut Ui) {
+        let t = Tokens::of(ui);
         ui.horizontal_centered(|ui| {
             let (logo, _) = ui.allocate_exact_size(vec2(30., 30.), Sense::hover());
-            ui.painter().rect_filled(logo, 8, GREEN);
+            ui.painter().rect_filled(logo, 8, t.foreground);
             for (i, h) in [12., 19., 9.].into_iter().enumerate() {
                 ui.painter().rect_filled(
                     Rect::from_min_size(
@@ -124,14 +126,18 @@ impl Window {
                         vec2(4., h),
                     ),
                     2,
-                    WHITE,
+                    t.background,
                 );
             }
-            ui.label(text("Project tracker", 16., INK).strong());
+            ui.label(weighted("Project tracker", 16., 600., t.foreground));
             ui.add_space(4.);
-            ui.label(text("/", 17., FAINT));
+            ui.label(text("/", 17., t.muted_foreground));
             ui.menu_button(
-                text(format!("Projects  {}", icon::CARET_DOWN), 14., MUTED),
+                text(
+                    format!("Projects  {}", icon::CHEVRON_DOWN),
+                    14.,
+                    t.muted_foreground,
+                ),
                 |ui| {
                     ui.set_min_width(222.);
                     for item in self.data.visible.iter().filter(|i| i.model == TYPE) {
@@ -153,18 +159,22 @@ impl Window {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let prefs = &self.data.prefs;
                 let (glyph, word, color) = if prefs.offline {
-                    (icon::CLOUD_SLASH, "Offline", MUTED)
+                    (icon::CLOUD_SLASH, "Offline", t.muted_foreground)
                 } else if self.sync_error.is_some() || self.data.holds > 0 {
-                    (icon::CLOUD_WARNING, "Needs attention", WARN)
+                    (icon::ERROR, "Needs attention", t.destructive)
                 } else if prefs.peers.is_empty() {
-                    (icon::CHECK_CIRCLE, "On this device", GREEN)
+                    (icon::CHECK_CIRCLE, "On this device", t.foreground)
                 } else if self.syncing {
-                    (icon::CLOUD_ARROW_UP, "Syncing", MUTED)
+                    (icon::SYNCING, "Syncing", t.muted_foreground)
                 } else {
-                    (icon::CLOUD, "Connected", GREEN)
+                    (icon::SYNCED, "Connected", t.foreground)
                 };
                 ui.menu_button(
-                    text(format!("{glyph}  {word}  {}", icon::CARET_DOWN), 14., color),
+                    text(
+                        format!("{glyph}  {word}  {}", icon::CHEVRON_DOWN),
+                        14.,
+                        color,
+                    ),
                     |ui| {
                         ui.set_min_width(210.);
                         if prefs.peers.is_empty() {
@@ -178,7 +188,7 @@ impl Window {
                             ui.label(text(
                                 format!("{} unresolved sync issues", self.data.holds),
                                 14.,
-                                WARN,
+                                t.destructive,
                             ));
                         }
                         ui.separator();
@@ -202,12 +212,12 @@ impl Window {
                 ui.separator();
                 if let Some(key) = self.key() {
                     ui.add_enabled_ui(self.data.redo, |ui| {
-                        if tool(ui, icon::ARROW_BEND_UP_RIGHT, "Redo").clicked() {
+                        if tool(ui, icon::REDO_ARROW, "Redo").clicked() {
                             self.send(Command::Redo(key.clone(), "global".into()));
                         }
                     });
                     ui.add_enabled_ui(self.data.undo, |ui| {
-                        if tool(ui, icon::ARROW_BEND_UP_LEFT, "Undo").clicked() {
+                        if tool(ui, icon::UNDO_ARROW, "Undo").clicked() {
                             self.send(Command::Undo(key, "global".into()));
                         }
                     });
@@ -221,6 +231,7 @@ impl Window {
         self.search.clear();
     }
     fn controls(&mut self, ui: &mut Ui, board: &Board, width: f32) {
+        let t = Tokens::of(ui);
         let total = board.cards.len();
         let done = board
             .cards
@@ -245,17 +256,17 @@ impl Window {
                 &title,
                 max.max(60.),
                 if compact { 23. } else { 28. },
-                INK,
+                t.foreground,
                 1,
             );
             let (area, hover) = ui.allocate_exact_size(vec2(galley.size().x, 36.), Sense::hover());
             ui.painter().galley(
                 area.left_center() - vec2(0., galley.size().y / 2.),
                 galley,
-                INK,
+                t.foreground,
             );
             hover.on_hover_text(&title);
-            if tool(ui, icon::PENCIL_SIMPLE, "Rename project").clicked() {
+            if tool(ui, icon::PENCIL, "Rename project").clicked() {
                 self.dialog = Some(Dialog::rename(title));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -271,7 +282,7 @@ impl Window {
         });
         ui.horizontal(|ui| {
             let (track, _) = ui.allocate_exact_size(vec2(102., 6.), Sense::hover());
-            ui.painter().rect_filled(track, 3, LINE);
+            ui.painter().rect_filled(track, 3, t.border);
             if done > 0 {
                 ui.painter().rect_filled(
                     Rect::from_min_size(
@@ -279,10 +290,14 @@ impl Window {
                         vec2(track.width() * done as f32 / total as f32, 6.),
                     ),
                     3,
-                    GREEN,
+                    t.foreground,
                 );
             }
-            ui.label(text(format!("{done} of {total} done"), 13., MUTED));
+            ui.label(text(
+                format!("{done} of {total} done"),
+                13.,
+                t.muted_foreground,
+            ));
             if compact {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     self.filters(ui, board)
@@ -291,6 +306,7 @@ impl Window {
         });
     }
     fn filters(&mut self, ui: &mut Ui, board: &Board) {
+        let t = Tokens::of(ui);
         let count = usize::from(self.owner.is_some()) + usize::from(self.priority.is_some());
         let title = if count == 0 {
             "Filter".into()
@@ -298,11 +314,7 @@ impl Window {
             format!("Filter ({count})")
         };
         ui.menu_button(
-            text(
-                format!("{}  {title}", icon::SLIDERS_HORIZONTAL),
-                14.,
-                if count > 0 { GREEN } else { INK },
-            ),
+            text(format!("{}  {title}", icon::SETTINGS), 14., t.foreground),
             |ui| {
                 ui.set_min_width(170.);
                 label(ui, "Priority");
@@ -341,50 +353,39 @@ impl Window {
                 }
             },
         );
-        Frame::new()
-            .stroke(Stroke::new(1., LINE))
-            .corner_radius(7)
-            .inner_margin(Margin::symmetric(10, 3))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(text(icon::MAGNIFYING_GLASS, 17., MUTED));
-                    ui.add(
-                        TextEdit::singleline(&mut self.search)
-                            .hint_text("Search cards")
-                            .frame(Frame::NONE)
-                            .align(Align2::LEFT_CENTER)
-                            .margin(Margin::symmetric(0, 6))
-                            .desired_width(140.),
-                    );
-                    if !self.search.is_empty() && tool(ui, icon::X, "Clear search").clicked() {
-                        self.search.clear();
-                    }
-                });
-            });
+        if !self.search.is_empty() && tool(ui, icon::XMARK_LIGHT, "Clear search").clicked() {
+            self.search.clear();
+        }
+        Field::new(&mut self.search)
+            .icon(icon::SEARCH)
+            .hint("Search cards")
+            .width(190.)
+            .small(ui);
     }
 }
 
 impl Window {
     fn lane(&mut self, ui: &mut Ui, stage: Stage, cards: &[&Card], filtered: bool) {
+        let t = Tokens::of(ui);
         let slot = ui.available_rect_before_wrap();
         let compact = slot.width() < 285.;
         let gap = if compact { 8 } else { 12 };
         let frame = Frame::new()
-            .fill(TINT)
+            .fill(t.muted)
             .corner_radius(13)
             .inner_margin(gap)
             .show(ui, |ui| {
                 ui.set_min_size(slot.shrink(gap as f32).size());
                 ui.horizontal(|ui| {
-                    let (glyph, color) = stage.mark();
+                    let (glyph, color) = stage.mark(t);
                     ui.label(text(glyph, 20., color));
-                    ui.label(text(stage.caption(), 15., INK).strong());
+                    ui.label(weighted(stage.caption(), 15., 600., t.foreground));
                     Frame::new()
-                        .fill(Color32::from_rgb(228, 234, 232))
+                        .fill(t.accent)
                         .corner_radius(10)
                         .inner_margin(Margin::symmetric(7, 2))
                         .show(ui, |ui| {
-                            ui.label(text(cards.len().to_string(), 12., MUTED));
+                            ui.label(text(cards.len().to_string(), 12., t.muted_foreground));
                         });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if tool(ui, icon::PLUS, "Add card").clicked() {
@@ -409,7 +410,7 @@ impl Window {
                                 } else {
                                     "Drop a card here"
                                 };
-                                ui.label(text(word, 14., FAINT));
+                                ui.label(text(word, 14., t.muted_foreground));
                                 if !filtered
                                     && secondary(ui, format!("{}  Add card", icon::PLUS)).clicked()
                                 {
@@ -433,7 +434,7 @@ impl Window {
                                 ui.painter().hline(
                                     response.rect.x_range(),
                                     pos.y,
-                                    Stroke::new(3., GREEN),
+                                    Stroke::new(3., t.foreground),
                                 );
                             }
                             if let Some(id) = response.dnd_release_payload::<String>()
@@ -448,7 +449,7 @@ impl Window {
             ui.painter().rect_stroke(
                 frame.response.rect,
                 13,
-                Stroke::new(1.5, GREEN),
+                Stroke::new(1.5, t.foreground),
                 StrokeKind::Inside,
             );
         }
@@ -463,13 +464,13 @@ impl Window {
         )]);
     }
 }
-fn colors(name: &str) -> (Color32, Color32) {
+fn colors(t: &Tokens, name: &str) -> (Color32, Color32) {
     let pair = match name {
         "Design" | "Lena Ortiz" => ([240, 234, 253], [100, 66, 162]),
         "Writing" | "Noah Park" => ([253, 237, 221], [144, 69, 17]),
         "Product" | "Mia Chen" => ([227, 240, 253], [38, 98, 160]),
         "Platform" | "Kai Morgan" => ([220, 243, 235], [20, 110, 80]),
-        _ => return (PALE, GREEN),
+        _ => return (t.accent, t.foreground),
     };
     let tint = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
     (tint(pair.0), tint(pair.1))
@@ -483,6 +484,7 @@ fn lines(ui: &Ui, txt: &str, width: f32, size: f32, color: Color32, max: usize) 
 }
 use ph_desktop::egui::text as egui_text;
 fn draw_card(ui: &mut Ui, card: &Card, compact: bool) -> Response {
+    let t = Tokens::of(ui);
     let padding = if compact { 12. } else { 17. };
     let width = ui.available_width();
     let inner = width - padding * 2.;
@@ -491,10 +493,11 @@ fn draw_card(ui: &mut Ui, card: &Card, compact: bool) -> Response {
         &card.title,
         inner,
         if compact { 15. } else { 17. },
-        INK,
+        t.foreground,
         2,
     );
-    let notes = (!card.notes.is_empty()).then(|| lines(ui, &card.notes, inner, 13.5, MUTED, 2));
+    let notes =
+        (!card.notes.is_empty()).then(|| lines(ui, &card.notes, inner, 14., t.muted_foreground, 2));
     let h = padding * 2.
         + 21.
         + 10.
@@ -508,18 +511,24 @@ fn draw_card(ui: &mut Ui, card: &Card, compact: bool) -> Response {
     }
     let draw = ui.painter();
     let border = if response.hovered() {
-        Color32::from_rgb(127, 164, 151)
+        t.muted_foreground
     } else {
-        LINE
+        t.border
     };
     draw.rect_filled(
         rect.translate(vec2(0., 1.)),
         10,
         Color32::from_black_alpha(9),
     );
-    draw.rect(rect, 10, WHITE, Stroke::new(1., border), StrokeKind::Inside);
+    draw.rect(
+        rect,
+        10,
+        t.background,
+        Stroke::new(1., border),
+        StrokeKind::Inside,
+    );
     let body = rect.shrink(padding);
-    let (bg, fg) = colors(&card.area);
+    let (bg, fg) = colors(t, &card.area);
     let area = if card.area.is_empty() {
         "General"
     } else {
@@ -535,7 +544,7 @@ fn draw_card(ui: &mut Ui, card: &Card, compact: bool) -> Response {
     let (level, ink) = match card.priority {
         Priority::High => (3, Color32::from_rgb(195, 80, 49)),
         Priority::Normal => (2, Color32::from_rgb(186, 132, 45)),
-        Priority::Low => (1, MUTED),
+        Priority::Low => (1, t.muted_foreground),
     };
     for idx in 0..3 {
         let bar = vec2(3.5, 5. + idx as f32 * 4.);
@@ -545,14 +554,14 @@ fn draw_card(ui: &mut Ui, card: &Card, compact: bool) -> Response {
                 bar,
             ),
             1,
-            if idx < level { ink } else { LINE },
+            if idx < level { ink } else { t.border },
         );
     }
     let y = body.top() + 31.;
     let note_y = y + title.size().y + 5.;
-    draw.galley(pos2(body.left(), y), title, INK);
+    draw.galley(pos2(body.left(), y), title, t.foreground);
     if let Some(notes) = notes {
-        draw.galley(pos2(body.left(), note_y), notes, MUTED);
+        draw.galley(pos2(body.left(), note_y), notes, t.muted_foreground);
     }
     let owner = if card.owner.is_empty() {
         "Unassigned"
@@ -567,7 +576,7 @@ fn draw_card(ui: &mut Ui, card: &Card, compact: bool) -> Response {
         .collect::<String>()
         .to_uppercase();
     let center = body.left_bottom() + vec2(12., -12.);
-    let (bg, fg) = colors(owner);
+    let (bg, fg) = colors(t, owner);
     draw.circle_filled(center, 12., bg);
     draw.text(
         center,
@@ -580,10 +589,14 @@ fn draw_card(ui: &mut Ui, card: &Card, compact: bool) -> Response {
         FontId::proportional(10.5),
         fg,
     );
-    let name = lines(ui, owner, inner - 36., 13., MUTED, 1);
-    draw.galley(center + vec2(20., -name.size().y * 0.5), name, MUTED);
+    let name = lines(ui, owner, inner - 36., 13., t.muted_foreground, 1);
+    draw.galley(
+        center + vec2(20., -name.size().y * 0.5),
+        name,
+        t.muted_foreground,
+    );
     if response.dragged() {
-        draw.rect_filled(rect, 10, Color32::from_white_alpha(145));
+        draw.rect_filled(rect, 10, t.background.gamma_multiply(0.57));
     }
     response
         .on_hover_cursor(CursorIcon::Grab)

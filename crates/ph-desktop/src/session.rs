@@ -144,7 +144,7 @@ async fn actor(
                 if matches!(cmd,Command::EditorRead(..)){ws.apply(cmd).await?;continue}
                 let account=matches!(cmd,Command::Account(_));
                 let reconnect=account||matches!(cmd,Command::Connect(_)|Command::Disconnect(_)|Command::Offline(_));
-                let edited=!matches!(cmd,Command::Refresh|Command::Location{..}|Command::Select(_));
+                let edited=!matches!(cmd,Command::Refresh|Command::Location{..}|Command::Select(_)|Command::Look(_));
                 if reconnect{network.shutdown().await;}
                 let result=ws.apply(cmd).await;
                 if account{ui.send(Update::Account(ws.runtime.client.clone()));}
