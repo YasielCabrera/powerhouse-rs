@@ -3,7 +3,7 @@
 use anyhow::Result;
 use clap::Parser;
 use ph_desktop::{
-    Config, Desktop,
+    Config, Desktop, Fill,
     start::{self, Report},
 };
 use std::{path::PathBuf, process::ExitCode, time::Duration};
@@ -54,6 +54,9 @@ struct Options {
     /// Store a drive with this number of documents and end, without a window.
     #[arg(long, value_name = "DOCUMENTS", conflicts_with_all = ["smoke_test", "measure"])]
     measure_data: Option<usize>,
+    /// The same for one document with this number of operations.
+    #[arg(long, value_name = "OPERATIONS", conflicts_with_all = ["smoke_test", "measure", "measure_data"])]
+    measure_history: Option<usize>,
     /// Runtime JSON, with paths resolved relative to the file.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -70,6 +73,7 @@ fn main() -> ExitCode {
     let report = if args.smoke_test.is_some()
         || args.measure.is_some()
         || args.measure_data.is_some()
+        || args.measure_history.is_some()
         || args.memory
     {
         Report::Print
@@ -120,8 +124,9 @@ fn run(args: Options) -> Result<()> {
         .demo(args.demo)
         .open(args.files)
         .window_size(args.width.into(), args.height.into());
-    if let Some(documents) = args.measure_data {
-        return app.fill(documents);
+    let drive = args.measure_data.map(Fill::Drive);
+    if let Some(fill) = drive.or(args.measure_history.map(Fill::History)) {
+        return app.fill(fill);
     }
     if let Some(seconds) = args.measure {
         app = app.measure(Duration::from_secs(seconds));

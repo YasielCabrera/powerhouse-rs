@@ -4,8 +4,9 @@ use super::*;
 use crate::egui::accesskit::{self, Role as Kind};
 use crate::{Config, Workspace, session::Start, uploads::Stage};
 use anyhow::{Context as _, Result};
-use ph_runtime::Runtime;
 use serde_json::json;
+
+mod document;
 
 struct Window {
     runtime: tokio::runtime::Runtime,
@@ -16,6 +17,7 @@ struct Window {
 }
 #[derive(Clone, Debug)]
 struct Widget {
+    id: accesskit::NodeId,
     name: String,
     rect: accesskit::Rect,
     focused: bool,
@@ -28,9 +30,16 @@ impl Widget {
 }
 impl Window {
     fn open(size: Vec2, prepare: impl AsyncFnOnce(&mut Workspace) -> Result<()>) -> Result<Self> {
+        Self::with(size, ph_runtime::Builder::new(Config::in_memory()), prepare)
+    }
+    fn with(
+        size: Vec2,
+        builder: ph_runtime::Builder,
+        prepare: impl AsyncFnOnce(&mut Workspace) -> Result<()>,
+    ) -> Result<Self> {
         let runtime = tokio::runtime::Runtime::new()?;
         let (ws, start) = runtime.block_on(async {
-            let mut ws = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+            let mut ws = Workspace::open(builder.open().await?).await?;
             prepare(&mut ws).await?;
             let start = Start::read(&ws).await?;
             anyhow::Ok((ws, start))
@@ -68,7 +77,14 @@ impl Window {
         let control = |kind| {
             matches!(
                 kind,
-                Kind::Button | Kind::RadioButton | Kind::TextInput | Kind::MenuItem
+                Kind::Button
+                    | Kind::RadioButton
+                    | Kind::TextInput
+                    | Kind::MenuItem
+                    | Kind::ComboBox
+                    | Kind::Tab
+                    | Kind::Switch
+                    | Kind::CheckBox
             )
         };
         let nodes: BTreeMap<_, _> = update.nodes.iter().map(|(id, node)| (*id, node)).collect();
@@ -79,6 +95,7 @@ impl Window {
             rest.extend(node.children().iter().rev());
             if control(node.role()) {
                 widgets.push(Widget {
+                    id,
                     name: node.label().unwrap_or_default().to_owned(),
                     rect: node.bounds().unwrap_or_default(),
                     focused: id == update.focus,
@@ -118,6 +135,17 @@ impl Window {
         self.point(at.center(), Some(false));
         self.frame(vec![]);
         Ok(())
+    }
+    /// Use a control as a screen reader does it.
+    fn activate(&mut self, target: &Widget) {
+        let request = accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: target.id,
+            data: None,
+        };
+        self.frame(vec![Event::AccessKitActionRequest(request)]);
+        self.frame(vec![]);
     }
     /// Move the pointer, and press or let go its button.
     fn point(&mut self, pos: Pos2, pressed: Option<bool>) -> Vec<Widget> {

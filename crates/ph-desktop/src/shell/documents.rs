@@ -102,6 +102,9 @@ impl Shell {
         if !drive && menu_item(ui, Some(icon::DUPLICATED), "Duplicate…").clicked() {
             self.open(Dialog::Duplicate(key(), title()));
         }
+        if !drive && menu_item(ui, Some(icon::DOWNLOAD_FILE), "Download").clicked() {
+            self.send(Command::Download(key()));
+        }
         // Only a document of the open drive has a place there.
         let here = self.data.visible.iter().any(|other| other.key == item.key);
         if self.data.prefs.drive.is_some()
@@ -110,6 +113,13 @@ impl Shell {
             && menu_item(ui, Some(icon::FOLDER_CLOSE), "Move to folder…").clicked()
         {
             self.open(Dialog::Move(item.key.document_id.clone()));
+        }
+        // The page of an editor of a package has no place for these.
+        if !drive && menu_item(ui, Some(icon::HISTORY), "Revision history").clicked() {
+            self.visit(item, Wanted::History);
+        }
+        if !drive && menu_item(ui, Some(icon::PEOPLE), "Manage access").clicked() {
+            self.visit(item, Wanted::Sharing);
         }
         let access = self.data.sharing.as_ref();
         if access.is_some_and(|access| drive && access.key == item.key)

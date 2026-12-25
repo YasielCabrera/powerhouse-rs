@@ -151,6 +151,8 @@ The other rows are about an app without `--tauri`:
 | The page has one native command, which opens an address in the system browser. The Powerhouse shell has more | Code for another command of that shell does not work. One click opens one page, and an address with a password is refused | [Use `openExternal`](desktop.md#open-a-page-in-the-system-browser) |
 | Each download opens the save dialog of the system, and the page has no `showSaveFilePicker` | Code that calls this function needs the normal download | [See downloads](desktop.md#save-a-download) |
 | A start error is a dialog, and the log leaves out details that can quote a document | The log has less than the one of the shell | [See the log](desktop.md#start-log-and-error-message) |
+| The native window checks each signature in the revision history. Connect shows each one as verified | An operation with a bad signature is red | [Read its details](desktop.md#read-the-revision-history) |
+| The native window shows the actions and the state of a document only after a switch in the settings. In Connect each editor decides | Other people see a page without these tabs | [Turn them on](desktop.md#see-the-actions-and-the-state) |
 | The app opens only `.phd` and `.phdm` files of up to 64 MiB | A larger file is refused with a reason | [Synchronize the document](desktop.md#share-documents-and-files) instead |
 
 The published shell cannot export a file or open one from the Finder on macOS, in its TypeScript apps too. See [the ways around it](desktop.md#limits-of-the-published-shell).

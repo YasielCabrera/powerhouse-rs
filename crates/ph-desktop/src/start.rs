@@ -4,13 +4,17 @@
 //! and shows a start error in a dialog of the system. [`Instance`] keeps one
 //! window for each profile.
 use crate::Config;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::{
+    ffi::OsString,
     fmt,
     io::IsTerminal,
     path::PathBuf,
-    process::ExitCode,
-    sync::{Mutex, Once, PoisonError},
+    process::{Command, ExitCode},
+    sync::{
+        Mutex, Once, PoisonError,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
 };
 
 mod instance;
@@ -61,6 +65,30 @@ pub(crate) fn describe(title: &str, profile: &Config) {
     let mut program = PROGRAM.lock().unwrap_or_else(PoisonError::into_inner);
     program.title = Some(title.into());
     program.profile = Some(profile.clone());
+}
+
+/// Whether the program starts again after its end.
+pub(crate) static RELOAD: AtomicBool = AtomicBool::new(false);
+/// Start this program again when its window is closed and its profile is free.
+pub(crate) fn reload_after_close() {
+    RELOAD.store(true, SeqCst);
+}
+/// Do what `reload_after_close` promised. `opened` are the documents of the
+/// first start, which the workspace has now. True if there is a new start.
+pub(crate) fn reload(opened: &[PathBuf]) -> Result<bool> {
+    let wanted = RELOAD.swap(false, SeqCst);
+    if wanted {
+        let arguments = arguments(std::env::args_os().skip(1), opened);
+        Command::new(std::env::current_exe()?)
+            .args(arguments)
+            .spawn()
+            .context("the app did not start again")?;
+    }
+    Ok(wanted)
+}
+fn arguments(given: impl Iterator<Item = OsString>, opened: &[PathBuf]) -> Vec<OsString> {
+    let file = |argument: &OsString| opened.iter().any(|path| path.as_os_str() == argument);
+    given.filter(|argument| !file(argument)).collect()
 }
 
 /// Print to the terminal that started this program. A release build for
@@ -128,11 +156,25 @@ pub fn run(title: &str, report: Report, program: impl FnOnce() -> Result<()>) ->
         Report::Probe => println!("{}", serde_json::json!({"dialog":text})),
         Report::Dialog if terminal() => {}
         Report::Dialog => {
-            rfd::MessageDialog::new()
+            // Connect has the same button for documents that it cannot open.
+            let (again, close) = ("Reload", "Close");
+            let answer = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title(format!("{title} stopped"))
                 .set_description(text)
+                .set_buttons(rfd::MessageButtons::OkCancelCustom(
+                    again.into(),
+                    close.into(),
+                ))
                 .show();
+            // Windows has its own words for the buttons.
+            let custom = rfd::MessageDialogResult::Custom(again.into());
+            if answer == rfd::MessageDialogResult::Ok || answer == custom {
+                reload_after_close();
+                if let Err(error) = reload(&[]) {
+                    eprintln!("Error: {error:?}");
+                }
+            }
         }
     }
     ExitCode::FAILURE
@@ -146,4 +188,16 @@ fn terminal() -> bool {
 fn message(error: &anyhow::Error, log: Option<PathBuf>) -> String {
     let log = log.map(|path| format!("\n\nThe log is in {}", path.display()));
     format!("{error:#}{}", log.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_start_does_not_import_the_same_documents_again() {
+        let given = ["--data-dir", "data", "Plan.phd", "--demo"].map(OsString::from);
+        let left = arguments(given.into_iter(), &["Plan.phd".into()]);
+        assert_eq!(left, ["--data-dir", "data", "--demo"]);
+    }
 }

@@ -3,7 +3,7 @@
 use crate::{Workspace, egui::*, workspace::Command};
 use anyhow::Result;
 use futures::{StreamExt, TryStreamExt, stream};
-use ph_sdk::{Creation, Relationship};
+use ph_sdk::{Action, Creation, Relationship};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -24,6 +24,14 @@ fn print(event: &str, mut fields: Value) {
 fn now() -> f64 {
     let time = SystemTime::now().duration_since(UNIX_EPOCH);
     time.unwrap_or_default().as_secs_f64() * 1000.
+}
+
+/// The data of a profile that is measured.
+pub enum Fill {
+    /// A drive with this number of documents.
+    Drive(usize),
+    /// A document with this number of operations.
+    History(usize),
 }
 
 /// Create a drive with this number of documents and open it. The documents
@@ -62,6 +70,23 @@ pub(crate) async fn fill(ws: &mut Workspace, documents: usize) -> Result<()> {
     .await
 }
 
+/// Create a document with this number of signed operations and open it.
+pub(crate) async fn fill_history(ws: &mut Workspace, operations: usize) -> Result<()> {
+    let client = ws.runtime.client.clone();
+    let doc = client
+        .create_named(ph_examples::SPRINT, "Long history")
+        .await?;
+    let key = doc.key();
+    let mut left = 0..operations;
+    while !left.is_empty() {
+        let goals = left.by_ref().take(500);
+        let goals = goals.map(|i| Action::new("SET_GOAL", json!({"goal": format!("Goal {i}")})));
+        let job = client.execute(&key, goals.collect()).await?;
+        job.readable().await?.ensure_applied()?;
+    }
+    ws.apply(Command::Select(key)).await
+}
+
 #[derive(Default)]
 struct Shared {
     frames: AtomicU64,
@@ -71,6 +96,7 @@ pub(crate) struct Measure {
     idle: Duration,
     shared: Arc<Shared>,
     scrolled: Vec<f32>,
+    history: bool,
 }
 impl Measure {
     pub(crate) fn new(idle: Duration) -> Self {
@@ -78,6 +104,7 @@ impl Measure {
             idle,
             shared: Arc::default(),
             scrolled: vec![],
+            history: false,
         }
     }
     /// The person at this computer can still move the pointer over the window.
@@ -96,7 +123,12 @@ impl Measure {
         }
         crate::smoke::drive_test_input(input, &mut events);
     }
-    pub(crate) fn step(&mut self, ctx: &Context, frame: &eframe::Frame) {
+    /// `history` is the time until the first rows of a history.
+    pub(crate) fn step(&mut self, ctx: &Context, frame: &eframe::Frame, history: Option<Duration>) {
+        if let Some(took) = history.filter(|_| !self.history) {
+            self.history = true;
+            print("history", json!({"ms": took.as_secs_f64() * 1000.}));
+        }
         match self.shared.frames.fetch_add(1, SeqCst) {
             0 => return ctx.request_repaint(),
             // The first frame is on the screen.
@@ -267,6 +299,10 @@ mod tests {
         assert_eq!(view.visible.len(), 40);
         assert_eq!(view.visible[39].title, "Document 00040");
         assert!(view.prefs.drive.is_some());
+        fill_history(&mut ws, 1200).await.unwrap();
+        let doc = ws.snapshot().await.unwrap().selected.unwrap();
+        assert_eq!(doc.revisions["global"], 1200);
+        assert_eq!(doc.state["global"]["goal"], "Goal 1199");
         ws.close().await.unwrap();
     }
 }

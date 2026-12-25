@@ -4,23 +4,16 @@ use anyhow::{Context, Result, ensure};
 use std::process::{Child, Command, Stdio};
 use url::{Host, Url};
 
-/// Accept a web page: `https`, or `http` on this computer, as for a Renown
-/// instance that runs locally. A page must not start a file or a program, and
-/// an address with a password can hide its real host.
-pub(super) fn permit(address: &str) -> Result<Url> {
+/// Accept a web page. A page must not start a file or a program, and an
+/// address with a password can hide its real host.
+fn page(address: &str) -> Result<Url> {
     let url = (address.len() <= 8192)
         .then(|| Url::parse(address).ok())
         .flatten()
         .context("This address is not valid")?;
-    let local = match url.host() {
-        Some(Host::Domain(name)) => name == "localhost",
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
     ensure!(
-        url.scheme() == "https" || url.scheme() == "http" && local,
-        "The app opens only https pages and pages on this computer"
+        matches!(url.scheme(), "https" | "http"),
+        "The app opens only web pages"
     );
     ensure!(
         url.username().is_empty() && url.password().is_none(),
@@ -28,10 +21,26 @@ pub(super) fn permit(address: &str) -> Result<Url> {
     );
     Ok(url)
 }
+/// Accept `https`, or `http` on this computer, as for a Renown instance that
+/// runs locally.
+pub(crate) fn permit(address: &str) -> Result<Url> {
+    let url = page(address)?;
+    let local = match url.host() {
+        Some(Host::Domain(name)) => name == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    ensure!(
+        url.scheme() == "https" || local,
+        "The app opens only https pages and pages on this computer"
+    );
+    Ok(url)
+}
 
 /// Start the browser. The caller waits for the process, and a failure there
 /// means that the system found no browser.
-pub(super) fn open(url: &Url) -> Result<Child> {
+pub(crate) fn open(url: &Url) -> Result<Child> {
     // No shell reads the address, and it starts with its scheme.
     let mut command = if cfg!(target_os = "macos") {
         Command::new("/usr/bin/open")
@@ -51,9 +60,23 @@ pub(super) fn open(url: &Url) -> Result<Child> {
         .context("The system browser did not start")
 }
 
+/// Open a page of a server that the person added to the app, and let the
+/// browser run on its own. Such a server can be in a network without `https`.
+pub(crate) fn browse_server(address: &str) -> Result<()> {
+    let mut browser = open(&page(address)?)?;
+    std::thread::spawn(move || {
+        if let Ok(status) = browser.wait()
+            && !status.success()
+        {
+            tracing::warn!("the system browser did not open the page: {status}");
+        }
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::permit;
+    use super::{page, permit};
 
     #[test]
     fn only_web_pages_leave_the_window() {
@@ -88,6 +111,11 @@ mod tests {
             "-a Calculator",
         ] {
             assert!(permit(address).is_err(), "{address}");
+        }
+        // A server of the person can be in a network without `https`.
+        assert!(page("http://192.168.1.4/graphql?a=1").is_ok());
+        for address in ["", "file:///etc/passwd", "http://name@192.168.1.4/"] {
+            assert!(page(address).is_err(), "{address}");
         }
         assert!(permit(&format!("https://example.org/{}", "a".repeat(8192))).is_err());
     }

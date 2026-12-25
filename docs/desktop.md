@@ -6,22 +6,22 @@ There are three ways to ship a desktop app. Choose one by what the app contains:
 - **An app written in Rust:** use the native workspace, `ph-desktop`, with your own models, editors or window, and [`ph-rs bundle`](#package-an-application). It needs no web engine for native editors.
 - **Development and small internal apps:** use [`ph-window`](#open-connect-in-a-desktop-window), through `ph-rs dev` or `ph-rs run HOST build` without `--tauri`. It shows a Connect site in a plain window.
 
-| Feature | `ph-rs run HOST build --tauri` | `ph-rs run HOST build`, `ph-window` | `ph-desktop` and `ph-rs bundle` |
-| --- | --- | --- | --- |
-| Recommended for | Products that use Connect | Development and small internal apps | Apps written in Rust |
-| User interface | Connect | Connect | Rust widgets, and React editors if you add them |
-| Name, icon, window title and size | Yes | Yes | Yes |
-| Sign-in page before the app opens | Yes | No | No |
-| Renown sign-in in the system browser | Yes | Yes | No. The account panel has a local wallet and credential files |
-| Tray icon, and an app that continues without its window | Yes | No | No |
-| Signed updates | Yes | No | No |
-| `settings.json` for the person who uses the app | [If the app has a sign-in page](#settings-of-the-person-who-uses-the-app) | No | No |
-| One window for each profile, also after a second start | Yes | [Yes](#start-log-and-error-message) | [Yes](#start-log-and-error-message) |
-| Log file | Yes | [`logs` in the profile](#start-log-and-error-message) | [`logs` in the profile](#start-log-and-error-message) |
-| Message when the app cannot start | On its page if the app has a sign-in page. Otherwise only in the log | A dialog of the system | A dialog of the system |
-| Documents that open from the file manager | On Windows and Linux. [Not on macOS](#limits-of-the-published-shell) | [`.phd` and `.phdm`](#open-documents-from-the-file-manager) | [`.phd` and `.phdm`](#open-documents-from-the-file-manager) |
-| Exports and other downloads | [Not on macOS](#limits-of-the-published-shell). Not tested on Windows and Linux | A save dialog | A save dialog |
-| Node in the installer | Always | Only with `--node-runtime` | Only with `--node-runtime` |
+| Feature                                                 | `ph-rs run HOST build --tauri`                                                  | `ph-rs run HOST build`, `ph-window`                         | `ph-desktop` and `ph-rs bundle`                               |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------- |
+| Recommended for                                         | Products that use Connect                                                       | Development and small internal apps                         | Apps written in Rust                                          |
+| User interface                                          | Connect                                                                         | Connect                                                     | Rust widgets, and React editors if you add them               |
+| Name, icon, window title and size                       | Yes                                                                             | Yes                                                         | Yes                                                           |
+| Sign-in page before the app opens                       | Yes                                                                             | No                                                          | No                                                            |
+| Renown sign-in in the system browser                    | Yes                                                                             | Yes                                                         | No. The account panel has a local wallet and credential files |
+| Tray icon, and an app that continues without its window | Yes                                                                             | No                                                          | No                                                            |
+| Signed updates                                          | Yes                                                                             | No                                                          | No                                                            |
+| `settings.json` for the person who uses the app         | [If the app has a sign-in page](#settings-of-the-person-who-uses-the-app)       | No                                                          | No                                                            |
+| One window for each profile, also after a second start  | Yes                                                                             | [Yes](#start-log-and-error-message)                         | [Yes](#start-log-and-error-message)                           |
+| Log file                                                | Yes                                                                             | [`logs` in the profile](#start-log-and-error-message)       | [`logs` in the profile](#start-log-and-error-message)         |
+| Message when the app cannot start                       | On its page if the app has a sign-in page. Otherwise only in the log            | A dialog of the system                                      | A dialog of the system                                        |
+| Documents that open from the file manager               | On Windows and Linux. [Not on macOS](#limits-of-the-published-shell)            | [`.phd` and `.phdm`](#open-documents-from-the-file-manager) | [`.phd` and `.phdm`](#open-documents-from-the-file-manager)   |
+| Exports and other downloads                             | [Not on macOS](#limits-of-the-published-shell). Not tested on Windows and Linux | A save dialog                                               | A save dialog                                                 |
+| Node in the installer                                   | Always                                                                          | Only with `--node-runtime`                                  | Only with `--node-runtime`                                    |
 
 This recommendation is a decision of this project, and it can change. TypeScript has one route, the published shell.
 
@@ -49,14 +49,14 @@ For a single local board use `cargo run --locked -p ph-tracker -- --demo` in an 
 
 ## Choose how much UI to own
 
-| Integration | Code you own | Where to start |
-| --- | --- | --- |
-| A native document editor | An egui widget, draft handling and user actions | [Generated note editor](../crates/ph-cli/templates/editor.rs.in) |
-| A whole native window | Navigation, layout, commands, conflict display and keyboard interaction | [Tracker window](../crates/ph-tracker/src/desktop/mod.rs) and [board](../crates/ph-tracker/src/desktop/board.rs) |
-| A React editor inside the native workspace | An approved browser bundle with a declared document type | [Field Notes checklist](../examples/field-notes/app.tsx) and [file editor](../examples/field-notes/files.tsx) |
-| A full Connect window | A site ZIP or a Powerhouse desktop host, with optional per-user Switchboard | [Connect in a desktop window](#open-connect-in-a-desktop-window) |
-| An independent application using its own UI toolkit | A Tokio runtime, client calls, subscriptions and orderly shutdown | [Application guide](applications.md#use-an-embedded-or-remote-reactor) |
-| The same application in a browser | A Yew or React editor and a Connect configuration | [Connect guide](connect.md) |
+| Integration                                         | Code you own                                                                | Where to start                                                                                                   |
+| --------------------------------------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| A native document editor                            | An egui widget, draft handling and user actions                             | [Generated note editor](../crates/ph-cli/templates/editor.rs.in)                                                 |
+| A whole native window                               | Navigation, layout, commands, conflict display and keyboard interaction     | [Tracker window](../crates/ph-tracker/src/desktop/mod.rs) and [board](../crates/ph-tracker/src/desktop/board.rs) |
+| A React editor inside the native workspace          | An approved browser bundle with a declared document type                    | [Field Notes checklist](../examples/field-notes/app.tsx) and [file editor](../examples/field-notes/files.tsx)    |
+| A full Connect window                               | A site ZIP or a Powerhouse desktop host, with optional per-user Switchboard | [Connect in a desktop window](#open-connect-in-a-desktop-window)                                                 |
+| An independent application using its own UI toolkit | A Tokio runtime, client calls, subscriptions and orderly shutdown           | [Application guide](applications.md#use-an-embedded-or-remote-reactor)                                           |
+| The same application in a browser                   | A Yew or React editor and a Connect configuration                           | [Connect guide](connect.md)                                                                                      |
 
 Use `ph-rs init ../notes` to start a model and editor, or `ph-rs init --template tracker ../planner` for a full application. Both projects depend on [one revision or checkout of the SDK](install.md#what-the-project-depends-on). Pin the application and SDK revisions together.
 
@@ -90,26 +90,28 @@ fn show(ui: &mut Ui, name: &mut String) -> bool {
 
 An app that used an earlier version of the SDK needs these changes:
 
-| Earlier | Now |
-| --- | --- |
-| `INK`, `WHITE` | `Tokens::of(ui).foreground`, `background` |
-| `MUTED`, `FAINT` | `muted_foreground` |
-| `LINE`, `TINT`, `PALE` | `border`, `muted`, `accent` |
-| `GREEN`, `WARN` | `primary` or `success`, `destructive` |
-| `theme::group()` | `theme::group(ui)` |
-| `ph_desktop::icons` with the names of Phosphor | The names of Connect, such as `icons::TRASH`. `icons::ALL` lists them |
-| `egui_extras` image loaders | Install them in your own window. The SDK has no SVG images anymore |
-| `FontDefinitions::default()` with the fonts of egui | It is empty. Use `Context::add_font` to add a font to the ones of the theme |
-| `Update::Synced` and `SyncError` after each exchange | They come only when something changed. Keep the last one of each channel |
-| `Snapshot::operations` with the whole history | It has the newest 50 operations, with the results of the time when they were stored: a later change of a group is not in `denied_reason`. For the others call `session.client.read().recent_operations(&key, snapshot.older.as_ref(), 50)` in a task, and again with `older` of its result until that is `None` |
-| `Command::Connect`, `Account`, `Import`, `Export`, `Attach` and `SaveAttachment` one after the other with the edits | They run beside the edits. `Update::Jobs` has the ones that run, and `Command::Cancel` ends one. A `match` on `Update` needs an arm for `Jobs`. `Workspace::apply` still waits for the end |
-| A `match` on `Update` without `Uploads` and `Told` | `Uploads` has the files that go to a drive. Send `Command::Upload` to change them. `Told` has a short message for the person |
-| `Snapshot::documents` and `visible` with a list of `Item` | They have shared lists of shared items: `Arc<Vec<Arc<Item>>>` |
-| `Snapshot::folders` with nodes of a drive | Each `Folder` has its node and the number of its files, and reads like the node |
-| `Command::Folder` stays where it is | It also opens the new folder |
-| `Command::Location` with a folder that is gone gives an error | It opens the drive |
-| `Update::Saved` as the end of the last error | An error stays until the person closes it |
-| A window that is always light | It follows the system. Call `Look::Light.apply(ctx)` in the window factory to keep it light |
+| Earlier                                                                                                             | Now                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `INK`, `WHITE`                                                                                                      | `Tokens::of(ui).foreground`, `background`                                                                                                                                                                                                                                                                       |
+| `MUTED`, `FAINT`                                                                                                    | `muted_foreground`                                                                                                                                                                                                                                                                                              |
+| `LINE`, `TINT`, `PALE`                                                                                              | `border`, `muted`, `accent`                                                                                                                                                                                                                                                                                     |
+| `GREEN`, `WARN`                                                                                                     | `primary` or `success`, `destructive`                                                                                                                                                                                                                                                                           |
+| `theme::group()`                                                                                                    | `theme::group(ui)`                                                                                                                                                                                                                                                                                              |
+| `ph_desktop::icons` with the names of Phosphor                                                                      | The names of Connect, such as `icons::TRASH`. `icons::ALL` lists them                                                                                                                                                                                                                                           |
+| `egui_extras` image loaders                                                                                         | Install them in your own window. The SDK has no SVG images anymore                                                                                                                                                                                                                                              |
+| `FontDefinitions::default()` with the fonts of egui                                                                 | It is empty. Use `Context::add_font` to add a font to the ones of the theme                                                                                                                                                                                                                                     |
+| `Update::Synced` and `SyncError` after each exchange                                                                | They come only when something changed. Keep the last one of each channel                                                                                                                                                                                                                                        |
+| `Snapshot::operations` with the whole history                                                                       | It has the newest 50 operations, with the results of the time when they were stored: a later change of a group is not in `denied_reason`. For the others call `session.client.read().recent_operations(&key, snapshot.older.as_ref(), 50)` in a task, and again with `older` of its result until that is `None` |
+| `Command::Connect`, `Account`, `Import`, `Export`, `Attach` and `SaveAttachment` one after the other with the edits | They run beside the edits. `Update::Jobs` has the ones that run, and `Command::Cancel` ends one. A `match` on `Update` needs an arm for `Jobs`. `Workspace::apply` still waits for the end                                                                                                                      |
+| A `match` on `Update` without `Uploads` and `Told`                                                                  | `Uploads` has the files that go to a drive. Send `Command::Upload` to change them. `Told` has a short message for the person                                                                                                                                                                                    |
+| `Snapshot::documents` and `visible` with a list of `Item`                                                           | They have shared lists of shared items: `Arc<Vec<Arc<Item>>>`                                                                                                                                                                                                                                                   |
+| `Snapshot::folders` with nodes of a drive                                                                           | Each `Folder` has its node and the number of its files, and reads like the node                                                                                                                                                                                                                                 |
+| `Command::Folder` stays where it is                                                                                 | It also opens the new folder                                                                                                                                                                                                                                                                                    |
+| `Command::Location` with a folder that is gone gives an error                                                       | It opens the drive                                                                                                                                                                                                                                                                                              |
+| `Update::Saved` as the end of the last error                                                                        | An error stays until the person closes it                                                                                                                                                                                                                                                                       |
+| Tabs above each document for its editor, actions, history and state                                                 | An editor has the page alone, below the toolbar of Connect. The history is a page of its own, and the actions and the state are [for developers](#see-the-actions-and-the-state). Your editor gets a column of at most 848 points                                                                               |
+| `Command::Rename` changes only the document                                                                         | It also changes the name that the document has in the open drive                                                                                                                                                                                                                                                |
+| A window that is always light                                                                                       | It follows the system. Call `Look::Light.apply(ctx)` in the window factory to keep it light                                                                                                                                                                                                                     |
 
 The colors, the font and the icons are generated from the TypeScript source, and the `source` profile fails when they no longer agree with it:
 
@@ -128,7 +130,8 @@ PH_TS_SOURCE=../powerhouse-reference node interop/look.mjs --site target/field-s
 
 Known differences from Connect:
 
-- The page of a document, the content of most dialogs and the content of the settings still have the earlier layout of this app.
+- The content of most dialogs and of the settings still has the earlier layout of this app.
+- The page of a document has [a few differences on purpose](#what-is-different-on-the-page-of-a-document).
 - The page of a drive is always the general one. An app of a package for a drive is a web page, and the window does not open it.
 - A name in the path of a drive gets shorter when the window is too narrow for all of them. In Connect the path covers the page below it.
 - A dialog makes the strip at the left darker too, and its first field has the focus.
@@ -149,18 +152,21 @@ After a restart the window shows the drive, the folder or the document that it s
 
 Some functions of this app have no place in Connect, or have it on a page that this app does not have yet:
 
-| Function | Where it is |
-| --- | --- |
-| All documents, also the ones outside of a drive, and the search in them | **Settings**, **All documents** |
-| A new document outside of a drive, and a new one with restricted access | **Home**, then **Settings**, **All documents**, **New document**. While a drive is open, the new document goes into this drive |
-| Import a document archive | The arrow above a document, or **Settings**, **All documents**. While a drive is open, you can also [drop files](#drop-files-on-a-drive) on the window |
-| The state of the exchange with the servers, and **Sync now** | **Settings**, **Sync**. With a server also the icon above a document |
-| Offline mode | **Settings**, **Sync**, **Sync settings** |
-| Connect to a drive of a server | **Settings**, **Sync**, **Sync settings** |
-| Who can read and change a drive | **Manage access** in the menu of its icon in the strip |
-| Move a document without a drag, or copy its ID | The menu of its row in **Settings**, **All documents** |
-| Theme | **Settings**, below the list |
-| Rename or delete a document or drive, or duplicate a document | The menu of its row or of its icon in the strip, with a right click or the button with three dots |
+| Function                                                                              | Where it is                                                                                                                     |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| All documents, also the ones outside of a drive, and the search in them               | **Settings**, **All documents**                                                                                                 |
+| A new document outside of a drive, and a new one with restricted access               | **Home**, then **Settings**, **All documents**, **New document**. While a drive is open, the new document goes into this drive  |
+| Revision history, or **Manage access**, of a document that has an editor of a package | The menu of its row in **Settings**, **All documents**. An editor of a package fills the page, and not each one has the toolbar |
+| Which editor opens a type, if there are two or more                                   | **Settings**, **Package Manager**                                                                                               |
+| The actions and the state of a document                                               | **Settings**, **Developer**. [They are off at first](#see-the-actions-and-the-state)                                            |
+| Import a document archive                                                             | **Settings**, **All documents**. While a drive is open, you can also [drop files](#drop-files-on-a-drive) on the window         |
+| The state of the exchange with the servers, and **Sync now**                          | **Settings**, **Sync**. If an exchange fails, also a message above the document                                                 |
+| Offline mode                                                                          | **Settings**, **Sync**, **Sync settings**                                                                                       |
+| Connect to a drive of a server                                                        | **Settings**, **Sync**, **Sync settings**                                                                                       |
+| Who can read and change a drive                                                       | **Manage access** in the menu of its icon in the strip                                                                          |
+| Move a document without a drag, or copy its ID                                        | The menu of its row in **Settings**, **All documents**                                                                          |
+| Theme                                                                                 | **Settings**, below the list                                                                                                    |
+| Rename or delete a document or drive, or duplicate or download a document             | The menu of its row or of its icon in the strip, with a right click or the button with three dots                               |
 
 Every icon, tile and row can be reached with Tab and used with Enter or Space, and has a name for a screen reader. Escape closes the settings.
 
@@ -179,12 +185,12 @@ In a drive that also is on a server, each document has the small icon of Connect
 
 The keyboard does the same as the mouse. Connect has none of these keys:
 
-| Key on a selected tile | What it does |
-| --- | --- |
-| Enter | Open it |
-| F2 | Rename it |
-| Delete, or Command and Backspace | Delete it, after the question |
-| Copy or cut, then paste | Duplicate it in the open folder, or move it there |
+| Key on a selected tile           | What it does                                      |
+| -------------------------------- | ------------------------------------------------- |
+| Enter                            | Open it                                           |
+| F2                               | Rename it                                         |
+| Delete, or Command and Backspace | Delete it, after the question                     |
+| Copy or cut, then paste          | Duplicate it in the open folder, or move it there |
 
 #### Drop files on a drive
 
@@ -201,6 +207,66 @@ Without an open drive, a dropped document opens and stays outside of all drives.
 #### What is different from Connect on purpose
 
 A folder cannot go into a folder that it contains, which makes both unreachable in Connect. The question before a deletion also has the number of documents. The question about a document that is there already offers only a copy. Connect also speaks of a replacement, but has no button for it. A file that waits for its turn says **Waiting…**, where Connect says **Pending resolution** in red. A file of another type is on the list with the reason. Connect drops it without a message. The list is empty after a restart.
+
+### Work in a document
+
+A document opens with the toolbar of Connect above its editor. An editor of the app and one of a package have the same place and size on the page as in Connect.
+
+| Part                 | What it does                                                                                                                                                                                                                   |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Undo and redo        | Undo or repeat the last change of the scope `global`. A button without anything to do is gray                                                                                                                                  |
+| **Download**         | Save the document as a `.phd` file                                                                                                                                                                                             |
+| The name             | Click it to change it. Enter or a click somewhere else keeps the new name, and Escape leaves the old one. The drive gets the same name                                                                                         |
+| **Update available** | Only for a document of an earlier version. It opens the question before the update                                                                                                                                             |
+| The clock            | Open the revision history                                                                                                                                                                                                      |
+| The Switchboard sign | Open the document on its server, in the system browser. Like in Connect, it does nothing for a document that is on no server. The address signs you in for ten minutes, so do not share it. A server without `https` works too |
+| The cross            | Go back to the folder, or to the settings if you opened the document from there                                                                                                                                                |
+
+The toolbar that an editor of a package brings, `DocumentToolbar` of the design system, does the same things in this window. Its change of the name reaches the drive only if the recipe of the editor has `readDrive: true`. An editor can download only the open document, and it can open a dialog or the browser once in two seconds.
+
+#### Read the revision history
+
+The page has the ID, the state and the branch of the document at the top. Click the ID or the braces to copy them. The list at the right selects the scope. Each operation has its number, its type, the address of the person, the time, the check of its signatures and its error. A skip has a line of its own.
+
+- **Details:** point at a part of an operation to see all of it. With the keyboard, Tab selects a part, and Enter opens and closes its details. In the details of a signature, `reason` says why the check failed.
+- **Pages:** a page has 100 operations. Only the open page is in memory, so a history of 20,000 operations opens as fast as a short one.
+- **Last Page:** the way to the oldest operations reads the ones between, in the background. The page shows how many it has read, and you can go somewhere else in the meantime.
+
+Escape or the arrow closes the history.
+
+#### When a document does not open as usual
+
+| What you see                                                         | What the button does                                                                                                                                                                                    |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **A newer version of this document type is installed**               | **Update document** asks first, and shows which fields come and go. Then it updates the document                                                                                                        |
+| **Document type not supported**, and a line at the top of the window | No loaded package has the model. **Open package manager** opens the settings. **View** lists all such types, and **Try install again** starts the app again, because it loads its packages at the start |
+| **Document version not supported**                                   | The document is newer than the model. Update the package                                                                                                                                                |
+| **No editor available**                                              | The model is there, but no editor. The document stays complete, and you can still download it and read its history. Its menu in **Settings**, **All documents** has both                                |
+| A message of the editor in the middle of the page                    | The editor stopped. Open the document again, or select another editor                                                                                                                                   |
+| **Lost connection to the server**                                    | The last exchange failed. **Reload** tries it at once                                                                                                                                                   |
+| **Lost connection to the reactor**                                   | Another window or program has the documents of this profile now. **Reload** starts the app again                                                                                                        |
+| A dialog instead of the window                                       | The app could not open its documents. **Reload** starts it again                                                                                                                                        |
+
+#### See the actions and the state
+
+Developers can turn on **Settings**, **Developer**, **Show the actions and the state of each document**. Each document then has three tabs:
+
+- **Editor:** the page as it was.
+- **Actions:** send an action of the model with your own input.
+- **State:** the state of each scope as in the state viewer of Connect, and above it the timeline. Each bar of the timeline is one hour with changes. Click a bar to see the state after this hour, and click it again to come back to the present.
+
+The switch is off at first, and only for the person who turns it on. The timeline reads the whole history in the background. While a document with a long history changes, its newest bars can come some seconds later.
+
+#### What is different on the page of a document
+
+- Connect has no switch for the actions and the state. There, each editor decides if it shows them.
+- The line about a missing model and the message about a connection move the page down. In Connect they cover the top of it.
+- A row of the history in a narrow window has three lines. In Connect its parts cover each other.
+- Connect shows the local time with the letters UTC. This page has the true UTC time.
+- Connect shows each signature as verified without a check. This page checks each one, so a bad signature is red.
+- An error on the page of the history has **Try again**.
+- The question before an update does not have the text that a package can give for each version. The models here do not carry it.
+- The names in the state are in the order of the alphabet.
 
 ## Share documents and files
 
@@ -235,7 +301,7 @@ ph-desktop --data-dir target/journal-data --demo \
   --package target/journal/powerhouse.json
 ```
 
-Open **Desktop beta**, edit the sprint goal and add a task. Open **Release files**, add a file and download it. Reopen the same directory with the same package. Use the editor selector to switch to the native editor. The selection is remembered per model. An editor switch invalidates calls still queued for the previous editor.
+Open **Desktop beta**, edit the sprint goal and add a task. Open **Release files**, add a file and download it. Reopen the same directory with the same package. To switch to the native editor, open **Settings**, **Package Manager** and select it under **Open Sprint with**. The selection is remembered per model. An editor switch invalidates calls still queued for the previous editor.
 
 - Node hosts the trusted server-side TypeScript model. [Wry](https://docs.rs/wry/0.58.2/wry/) embeds the client in the OS webview. Build `ph-desktop` with `--no-default-features` for native widgets alone. In that build import the model and register a native editor.
 - The bridge uses the Powerhouse React providers. It supports the selected document, typed action creators, dispatch callbacks and rejection details, history pages, evaluation and undo information. Use explicit `readDrive: true` in an editor recipe to expose readable siblings in the active drive. A sibling is never a write target.
@@ -316,12 +382,12 @@ On Linux the dialog needs a desktop portal or `zenity`. Without them the app sav
 
 A TypeScript desktop project may already rely on `app.json` features such as the sign-in page, loading artwork, file associations or signed updates. Add `--tauri` to build that project around the published `ph-desktop-shell` crate. The shell keeps its own windows and sign-in. Rust Switchboard and the Rust browser worker replace the Node services behind it.
 
-| | `ph-rs run HOST build` | `ph-rs run HOST build --tauri` |
-| --- | --- | --- |
-| Window | `ph-window`, built in this repository | The published Tauri shell |
-| Node in the installer | Only with `--node-runtime` | Always. The shell starts its services through a Node sidecar, and sign-in uses Powerhouse's local-key helper |
-| `app.json` | Name, identifier, icon and window | The complete file |
-| Address | Chosen on first launch | Fixed at build time by `--port` or the host's `connect` port |
+|                       | `ph-rs run HOST build`                | `ph-rs run HOST build --tauri`                                                                               |
+| --------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Window                | `ph-window`, built in this repository | The published Tauri shell                                                                                    |
+| Node in the installer | Only with `--node-runtime`            | Always. The shell starts its services through a Node sidecar, and sign-in uses Powerhouse's local-key helper |
+| `app.json`            | Name, identifier, icon and window     | The complete file                                                                                            |
+| Address               | Chosen on first launch                | Fixed at build time by `--port` or the host's `connect` port                                                 |
 
 ```sh
 npm ci --ignore-scripts
@@ -360,14 +426,14 @@ Nobody has checked these steps with a hosted feed and a Developer ID or Windows 
 
 An app with `signIn` reads `settings.json` in its data folder at each start. The shell without a sign-in page does not read this file. These entries have an effect:
 
-| Entry | Effect |
-| --- | --- |
-| `automations` | `false` turns the workflow runtime off, also when the app has workflows of its own |
-| `memory.workflowWorkerMb` | The memory limit of a workflow worker. Without the entry, the shell takes a sixteenth of the memory of the computer, from 512 to 2,048 MB |
-| `logLevel` | `error`, `warn`, `info`, `debug` or `verbose` for the service. The default is `info` |
-| `telemetry.errorReports` | `true` permits the error reports that the publisher configured. Without it, the service sends none |
-| `renown.url`, `renown.switchboardUrl` | The Renown instance for the sign-in and for the service |
-| `startupTimeoutSeconds`, `window.closeQuits` | Used by the shell itself |
+| Entry                                        | Effect                                                                                                                                    |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `automations`                                | `false` turns the workflow runtime off, also when the app has workflows of its own                                                        |
+| `memory.workflowWorkerMb`                    | The memory limit of a workflow worker. Without the entry, the shell takes a sixteenth of the memory of the computer, from 512 to 2,048 MB |
+| `logLevel`                                   | `error`, `warn`, `info`, `debug` or `verbose` for the service. The default is `info`                                                      |
+| `telemetry.errorReports`                     | `true` permits the error reports that the publisher configured. Without it, the service sends none                                        |
+| `renown.url`, `renown.switchboardUrl`        | The Renown instance for the sign-in and for the service                                                                                   |
+| `startupTimeoutSeconds`, `window.closeQuits` | Used by the shell itself                                                                                                                  |
 
 `memory.mainMb`, `memory.pgliteWorkerMb`, `concurrency.workflowRuns`, `registryUrl` and `telemetry.diagnostics` tune the TypeScript service. The log names each of them that the file contains, because they have no effect here.
 
@@ -456,21 +522,21 @@ These apps have no update feed and no tray icon. `ph-rs run HOST build --tauri` 
 
 ## Install and remove an app
 
-| Installer | For | App | Rights of an administrator |
-| --- | --- | --- | --- |
-| `nsis` | The current user | `%LOCALAPPDATA%\<product name>` | No |
-| `wix` | All users | `C:\Program Files\<product name>` | Yes |
-| `deb` | All users | `/usr/lib/<product name>` with `--tauri`, otherwise `/usr/lib/<program>`, and a program in `/usr/bin` | Yes |
-| `appimage` | The user who has the file | One file. It needs FUSE 2, which is `libfuse2t64` on Ubuntu | No |
-| `app`, `dmg` | The user who copies the app | The app bundle | No |
+| Installer    | For                         | App                                                                                                   | Rights of an administrator |
+| ------------ | --------------------------- | ----------------------------------------------------------------------------------------------------- | -------------------------- |
+| `nsis`       | The current user            | `%LOCALAPPDATA%\<product name>`                                                                       | No                         |
+| `wix`        | All users                   | `C:\Program Files\<product name>`                                                                     | Yes                        |
+| `deb`        | All users                   | `/usr/lib/<product name>` with `--tauri`, otherwise `/usr/lib/<program>`, and a program in `/usr/bin` | Yes                        |
+| `appimage`   | The user who has the file   | One file. It needs FUSE 2, which is `libfuse2t64` on Ubuntu                                           | No                         |
+| `app`, `dmg` | The user who copies the app | The app bundle                                                                                        | No                         |
 
 An app keeps its documents and keys in another folder, one for each user:
 
-| System | With `--tauri` | Otherwise |
-| --- | --- | --- |
-| Windows | `%APPDATA%\<identifier>` | `%LOCALAPPDATA%\<identifier>` |
-| Linux | `~/.local/share/<identifier>` | `~/.local/share/<identifier>` |
-| macOS | `~/Library/Application Support/<identifier>` | `~/Library/Application Support/<identifier>` |
+| System  | With `--tauri`                               | Otherwise                                    |
+| ------- | -------------------------------------------- | -------------------------------------------- |
+| Windows | `%APPDATA%\<identifier>`                     | `%LOCALAPPDATA%\<identifier>`                |
+| Linux   | `~/.local/share/<identifier>`                | `~/.local/share/<identifier>`                |
+| macOS   | `~/Library/Application Support/<identifier>` | `~/Library/Application Support/<identifier>` |
 
 **A removal keeps the documents.** A later installation with the same identifier opens them again. To delete them too, delete this folder after the removal. The `nsis` uninstaller of an app from `--tauri` also has a box to delete the data of the app. It is off, and a removal with `/S` leaves it off. This is a decision of this project, and it can change.
 
@@ -492,12 +558,12 @@ Do not change `identifier`, because it names the folder with the documents. If t
 
 Each app of an earlier version had the program `ph-window`. The documents, the settings and the sign-in stay in all cases, because their folder has the name of the identifier.
 
-| Installer | What to do |
-| --- | --- |
-| `deb`, `pacman` | Install the new version. It replaces the old one, if the product name is the same. After a change of the product name, first remove the old package |
-| `nsis` | Close the app and install the new version. The installer removes the old program and moves the file associations and the shortcuts. When the app is open, the installer stops and says so |
-| `wix` | First remove the old version in the Windows settings. The new version does not find it, because Windows Installer took all these apps for one |
-| `app`, `dmg`, `appimage` | Replace the old file |
+| Installer                | What to do                                                                                                                                                                                |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `deb`, `pacman`          | Install the new version. It replaces the old one, if the product name is the same. After a change of the product name, first remove the old package                                       |
+| `nsis`                   | Close the app and install the new version. The installer removes the old program and moves the file associations and the shortcuts. When the app is open, the installer stops and says so |
+| `wix`                    | First remove the old version in the Windows settings. The new version does not find it, because Windows Installer took all these apps for one                                             |
+| `app`, `dmg`, `appimage` | Replace the old file                                                                                                                                                                      |
 
 A script that starts `ph-window` of an installed app needs the new name. `ph-window` of this repository keeps its name.
 
@@ -526,30 +592,30 @@ npm run measure:desktop -- --check        # fail above the limits
 
 These are the middle values of three runs on one MacBook Pro (Apple M4 Max, macOS 26) on 2026-12-24 and 2026-12-25, with the lowest and the highest value. Other programs ran at the same time, so the times vary more than the rest. "Before" is the app of the same day without the look of Connect and without the changes below.
 
-| Number | Before | Now |
-| --- | --- | --- |
-| Size of the program | 30.4 MB | 31.6 MB |
-| Start until the first frame, with an existing profile | 395 ms (227 to 644) | 174 ms (172 to 188) |
-| Memory after the start | 155.0 MB (154.7 to 155.3) | 121.8 MB (121.8 to 122.2) |
-| Processor during a minute without input | 0.05 % of a core | 0.04 % of a core |
-| Frames during that minute | 0 | 0 |
-| Start with a drive of 10,000 documents | 4.2 s (3.6 to 6.1) | 2.2 s (2.1 to 3.0) |
-| Memory with this drive | 334 MB (328 to 334) | 183 MB (176 to 183) |
-| Memory at the end of a scroll through it | 530 MB (476 to 535) | 396 MB (396 to 401) |
-| Frame during this scroll | 51.8 ms | 0.2 ms |
-| Slowest 5% of these frames | 55.8 ms | 0.3 ms |
+| Number                                                | Before                    | Now                       |
+| ----------------------------------------------------- | ------------------------- | ------------------------- |
+| Size of the program                                   | 30.4 MB                   | 31.6 MB                   |
+| Start until the first frame, with an existing profile | 395 ms (227 to 644)       | 174 ms (172 to 188)       |
+| Memory after the start                                | 155.0 MB (154.7 to 155.3) | 121.8 MB (121.8 to 122.2) |
+| Processor during a minute without input               | 0.05 % of a core          | 0.04 % of a core          |
+| Frames during that minute                             | 0                         | 0                         |
+| Start with a drive of 10,000 documents                | 4.2 s (3.6 to 6.1)        | 2.2 s (2.1 to 3.0)        |
+| Memory with this drive                                | 334 MB (328 to 334)       | 183 MB (176 to 183)       |
+| Memory at the end of a scroll through it              | 530 MB (476 to 535)       | 396 MB (396 to 401)       |
+| Frame during this scroll                              | 51.8 ms                   | 0.2 ms                    |
+| Slowest 5% of these frames                            | 55.8 ms                   | 0.3 ms                    |
 
 - **Memory** is what the process alone uses, and on macOS the number of the Activity Monitor. About 72 MB of it are the buffers of the window on a display with two pixels per point. The additional memory of a scroll belongs to the graphics driver, and macOS takes it back when the window is quiet.
 - **Frame** is the work of the app for one frame, without the wait for the display.
 
 The same computer ran the Connect site of `examples/field-notes` in [`ph-window`](#open-connect-in-a-desktop-window), with an empty profile:
 
-| Number | `ph-desktop` | Connect in `ph-window` |
-| --- | --- | --- |
-| Size of the program | 31.6 MB | 60.8 MB, and 19.6 MB for the site |
-| Second start until it is ready | 0.2 s | 4.3 s (4.1 to 6.3) |
-| Memory after the start | 122 MB | 1,036 MB (1,012 to 1,040) in four processes: 424 MB for the program and 612 MB for WebKit |
-| Processor during a minute without input | 0.04 % of a core | 1.1 % of a core (0.9 to 3.1) |
+| Number                                  | `ph-desktop`     | Connect in `ph-window`                                                                    |
+| --------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------- |
+| Size of the program                     | 31.6 MB          | 60.8 MB, and 19.6 MB for the site                                                         |
+| Second start until it is ready          | 0.2 s            | 4.3 s (4.1 to 6.3)                                                                        |
+| Memory after the start                  | 122 MB           | 1,036 MB (1,012 to 1,040) in four processes: 424 MB for the program and 612 MB for WebKit |
+| Processor during a minute without input | 0.04 % of a core | 1.1 % of a core (0.9 to 3.1)                                                              |
 
 The app stays small for these reasons. Keep them in mind when you write an editor or a window:
 
@@ -588,11 +654,11 @@ ph-rs --package target/journal/powerhouse.json bundle crates/ph-desktop \
 
 The application embeds the receipts for the approved package archives and optional Node executable. On launch it verifies the resources, installs each package into a digest-specific directory in the user profile and checks it again on subsequent launches. A changed cache fails startup. Preserve user data, inspect the change and restore from an approved release. Never repair a cache by changing its recorded digest.
 
-| Host | Default format | Other CLI choices | Test coverage |
-| --- | --- | --- | --- |
-| macOS | `app` | `dmg` | `app` on Apple Silicon and Intel. `dmg` is not tested |
-| Linux | `deb` | `appimage`, `pacman` | `deb` and `appimage` on x64 under X11. The unpacked `deb` also on Debian 12 arm64. `pacman` and Wayland are not tested |
-| Windows | `nsis` | `wix` | Both on x64. Windows on ARM is not tested |
+| Host    | Default format | Other CLI choices    | Test coverage                                                                                                          |
+| ------- | -------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| macOS   | `app`          | `dmg`                | `app` on Apple Silicon and Intel. `dmg` is not tested                                                                  |
+| Linux   | `deb`          | `appimage`, `pacman` | `deb` and `appimage` on x64 under X11. The unpacked `deb` also on Debian 12 arm64. `pacman` and Wayland are not tested |
+| Windows | `nsis`         | `wix`                | Both on x64. Windows on ARM is not tested                                                                              |
 
 [The checks of the installers](qualification.md#installers) have the versions and dates.
 
@@ -632,12 +698,12 @@ You need a membership in the Apple Developer Program and the command line tools 
 
 The variables have the names that Tauri uses:
 
-| Variable | Purpose |
-| --- | --- |
-| `APPLE_SIGNING_IDENTITY` | The name of a certificate in your keychain, or the one to select in `APPLE_CERTIFICATE`. `-` rehearses the same steps with an ad hoc signature |
-| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD` | A `.p12` file in Base64, for a computer without the certificate |
-| `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH` | The key for the notary service |
-| `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Another way to sign in to the notary service. The password is an [app-specific one](https://support.apple.com/102654) |
+| Variable                                                  | Purpose                                                                                                                                        |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `APPLE_SIGNING_IDENTITY`                                  | The name of a certificate in your keychain, or the one to select in `APPLE_CERTIFICATE`. `-` rehearses the same steps with an ad hoc signature |
+| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`         | A `.p12` file in Base64, for a computer without the certificate                                                                                |
+| `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH` | The key for the notary service                                                                                                                 |
+| `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`             | Another way to sign in to the notary service. The password is an [app-specific one](https://support.apple.com/102654)                          |
 
 - The build imports `APPLE_CERTIFICATE` into a temporary keychain. It does not change your keychains or their settings.
 - The file must contain the certificate chain, or the system keychain must have Apple's Developer ID intermediate certificate. Otherwise `codesign` cannot build the chain.

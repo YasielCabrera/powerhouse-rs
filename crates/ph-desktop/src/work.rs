@@ -280,7 +280,7 @@ impl Workspace {
                 let task =
                     downloads::document(client, self.save_dialog.clone(), key, self.extensions());
                 let task = async move { task.await.map(|()| Finished::Nothing) };
-                ("Downloading a document".into(), Box::pin(task))
+                (DOWNLOADING.into(), Box::pin(task))
             }
             Command::DownloadFolder { id, name } => {
                 let (drive, ask) = (self.drive()?, self.save_dialog.clone());
@@ -421,6 +421,8 @@ impl Workspace {
 }
 
 /// The tasks that run now.
+/// The name of the job that asks where to save a document and writes it.
+pub(crate) const DOWNLOADING: &str = "Downloading a document";
 #[derive(Default)]
 pub(crate) struct Jobs {
     tasks: JoinSet<Result<Finished>>,

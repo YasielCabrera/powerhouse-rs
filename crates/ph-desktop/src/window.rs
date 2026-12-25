@@ -4,7 +4,7 @@
 //! that it uses in a browser. The only native command is
 //! `phDesktop.openExternal`, which opens a web page in the system browser.
 use crate::{
-    egui,
+    egui, external,
     start::{self, Arrival, Instance, Offer, Raised},
     theme,
 };
@@ -30,7 +30,6 @@ use wry::{
 pub use ph_host::window::Window;
 
 mod download;
-mod external;
 use download::Downloads;
 
 /// Optional acceptance run. Invoked explicitly against an isolated profile.

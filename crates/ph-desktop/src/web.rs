@@ -1,6 +1,6 @@
 //! Trusted editor bundles run in a child webview. Everything crossing the
 //! bridge is scoped to the document displayed when the view was created.
-use crate::{Commands, egui, theme, workspace::Snapshot};
+use crate::{Commands, egui, workspace::Snapshot};
 use anyhow::{Context, Result, ensure};
 use ph_runtime::Packages;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -8,6 +8,26 @@ pub(crate) struct Source {
     id: String,
     label: String,
     script: Arc<str>,
+}
+/// A button of the toolbar that a package editor draws itself. The app does
+/// the work, because the page has no files, no network and no other pages.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Request {
+    Undo(String),
+    Redo(String),
+    /// The document has a new name, and its drive gets it too.
+    Rename,
+    /// Only the document that the page shows.
+    Download(String),
+    History,
+    Switchboard,
+    Upgrade,
+    Close,
+    Toast {
+        text: String,
+        error: bool,
+    },
 }
 type Sources = BTreeMap<String, Vec<Source>>;
 
@@ -126,6 +146,10 @@ pub(crate) fn approved(packages: &Packages) -> Result<Sources> {
 pub(crate) struct Editors {
     sources: Sources,
     pub rect: Option<egui::Rect>,
+    /// The editor that stopped, and why. It starts again with the next
+    /// document or the next choice of an editor.
+    failed: Option<(ph_sdk::DocumentKey, u64, String)>,
+    pub(crate) requests: Vec<Request>,
     #[cfg(all(
         feature = "webview",
         any(target_os = "macos", target_os = "windows", target_os = "linux")
@@ -143,6 +167,8 @@ impl Editors {
             sources,
             folder,
             rect: None,
+            failed: None,
+            requests: vec![],
             #[cfg(all(
                 feature = "webview",
                 any(target_os = "macos", target_os = "windows", target_os = "linux")
@@ -155,35 +181,55 @@ impl Editors {
     }
     fn active(&self, ty: &str, prefs: &crate::workspace::Preferences) -> Option<&Source> {
         let entries = self.sources.get(ty)?;
-        let Some(selected) = prefs.editors.get(ty) else {
-            return entries.first();
-        };
-        entries.iter().find(|s| &s.id == selected)
+        let id = |source: &Source| source.id.clone();
+        let place = crate::editor_bridge::choice(entries.iter().map(id), prefs.editors.get(ty))?;
+        entries.get(place)
     }
-    pub(crate) fn picker(
+    /// Whether an editor of a package shows this document.
+    pub fn shows(&self, doc: &ph_sdk::Document, prefs: &crate::workspace::Preferences) -> bool {
+        let source = self.active(&doc.header.document_type, prefs);
+        source.is_some_and(|source| !source.script.is_empty())
+    }
+    /// The document types with an editor of a package.
+    pub fn types(&self) -> impl Iterator<Item = &String> {
+        self.sources.keys()
+    }
+    /// The editors of packages for a type, and the one that shows it.
+    pub fn choices(
         &self,
-        ui: &mut egui::Ui,
-        doc: &ph_sdk::Document,
+        ty: &str,
         prefs: &crate::workspace::Preferences,
-        commands: &Commands,
-    ) -> bool {
-        let ty = &doc.header.document_type;
-        let Some(entries) = self.sources.get(ty) else {
-            return false;
-        };
-        let current = self.active(ty, prefs);
-        theme::label(ui, "Open with");
-        let mut chosen = current.map(|source| source.id.clone());
-        let sources = entries.iter();
-        let sources = sources.map(|source| (Some(source.id.clone()), source.label.clone()));
-        let items: Vec<_> = std::iter::once((None, "Native editor".to_owned()))
-            .chain(sources)
-            .collect();
-        if theme::select(ui, "web-editor", &mut chosen, &items).changed() {
-            commands.send(crate::Command::SelectEditor(doc.key(), chosen));
+    ) -> (Option<String>, Vec<(Option<String>, String)>) {
+        let sources = self.sources.get(ty).into_iter().flatten();
+        let items = sources.map(|source| (Some(source.id.clone()), source.label.clone()));
+        let active = self.active(ty, prefs).map(|source| source.id.clone());
+        (active, items.collect())
+    }
+    /// Show the message instead of the editor of this document.
+    pub fn fail(&mut self, data: &Snapshot, message: String) {
+        let key = data.selected.as_ref().map(ph_sdk::Document::key);
+        self.failed = key.map(|key| (key, data.prefs.editor_epoch, message));
+        #[cfg(all(
+            feature = "webview",
+            any(target_os = "macos", target_os = "windows", target_os = "linux")
+        ))]
+        {
+            self.current = None;
         }
-        ui.add_space(8.);
-        current.is_some_and(|s| !s.script.is_empty())
+    }
+    /// What the person did since the last frame in the toolbar of an editor.
+    pub fn requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.requests)
+    }
+    pub fn failure(&self) -> Option<&str> {
+        self.failed.as_ref().map(|(.., message)| message.as_str())
+    }
+    /// Forget an editor that stopped when another one can start.
+    pub fn follow(&mut self, data: &Snapshot) {
+        let key = data.selected.as_ref().map(ph_sdk::Document::key);
+        let epoch = data.prefs.editor_epoch;
+        self.failed
+            .take_if(|(failed, then, _)| Some(&*failed) != key.as_ref() || *then != epoch);
     }
     #[cfg(not(all(
         feature = "webview",
@@ -236,6 +282,7 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
         Error { message: String },
         Dispatch { id: u32, actions: Vec<Value> },
         Query { id: u32, query: crate::EditorQuery },
+        Host { request: Request },
     }
     /// The address of the page above, and no other. WebView2 loads a text as an
     /// address with the whole text in it.
@@ -273,6 +320,7 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
         started: Instant,
         visible: bool,
         sent: Option<std::sync::Weak<Snapshot>>,
+        requests: Vec<Request>,
     }
     impl Child {
         fn open(
@@ -320,6 +368,7 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
                 started: Instant::now(),
                 visible: true,
                 sent: None,
+                requests: vec![],
             })
         }
         fn tick(
@@ -341,7 +390,12 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
                     Message::Ready if self.booted => {
                         self.ready = true;
                     }
-                    Message::Error { message } => anyhow::bail!("Web editor: {message}"),
+                    Message::Error { message } => anyhow::bail!("{message}"),
+                    Message::Host { request }
+                        if self.ready && self.visible && self.requests.len() < 64 =>
+                    {
+                        self.requests.push(request);
+                    }
                     msg @ (Message::Dispatch { id, .. } | Message::Query { id, .. }) => {
                         let send = || -> Result<_> {
                             ensure!(self.ready && self.visible, "editor not active");
@@ -453,6 +507,9 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
             commands: &Commands,
             modal: bool,
         ) -> Result<()> {
+            if self.failed.is_some() {
+                return Ok(());
+            }
             let Some(doc) = snapshot.selected.as_ref() else {
                 self.current = None;
                 return Ok(());
@@ -517,6 +574,7 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
                 #[cfg(target_os = "linux")]
                 super::pump_gtk(ctx);
                 child.tick(&source, ctx, commands, snapshot)?;
+                self.requests.append(&mut child.requests);
             }
             Ok(())
         }

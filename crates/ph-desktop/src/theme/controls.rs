@@ -26,6 +26,29 @@ pub const LARGE: &[Shadow] = &[
         color: Color32::from_black_alpha(26),
     },
 ];
+/// The shadow of a card, `shadow-sm`.
+pub(crate) const SMALL: &[Shadow] = &[
+    Shadow {
+        offset: vec2(0., 1.),
+        blur: 3.,
+        spread: 0.,
+        color: Color32::from_black_alpha(26),
+    },
+    Shadow {
+        offset: vec2(0., 1.),
+        blur: 2.,
+        spread: -1.,
+        color: Color32::from_black_alpha(26),
+    },
+];
+/// The shadow of a button that leads back. Connect has two more inside of it
+/// that nobody can see on its color.
+pub(crate) const BUTTON: &[Shadow] = &[Shadow {
+    offset: vec2(0., 4.),
+    blur: 8.,
+    spread: -4.,
+    color: Color32::from_black_alpha(26),
+}];
 /// The shadow of messages.
 const RAISED: &[Shadow] = &[Shadow {
     offset: vec2(0., 4.),
@@ -154,7 +177,9 @@ impl Line {
             let (part, tail) = rest.split_at(end);
             if shape {
                 rest = tail.trim_start();
-                job.append(part, 0., self.format(self.icon));
+                let after = job.text.chars().next_back();
+                let space = after.is_some_and(|c| !is_icon(c) && !c.is_whitespace());
+                job.append(part, if space { 8. } else { 0. }, self.format(self.icon));
                 gap = 8;
             } else {
                 let mut format = self.format(self.size);
@@ -373,6 +398,119 @@ fn compact(
         ..Line::new(14., 500., color)
     };
     press(ui, &shape, line, value)
+}
+/// Where to wrap a text in this width. egui counts the space at the end of a
+/// line, and a browser does not.
+pub(crate) fn wrap_at(size: f32, width: f32) -> f32 {
+    width + size * 0.28
+}
+/// Bold letters of one width. The font has only thin ones, so this draws them
+/// twice.
+pub(crate) fn bold(ui: &Ui, at: Pos2, galley: Arc<Galley>, color: Color32) {
+    let more = vec2(galley.job.sections[0].format.font_id.size * 0.05, 0.);
+    ui.painter().galley(at, Arc::clone(&galley), color);
+    ui.painter().galley(at + more, galley, color);
+}
+pub(crate) fn bold_mono(ui: &mut Ui, value: &str, size: f32, line: f32, color: Color32) {
+    let font = FontId::monospace(size);
+    let mut job = LayoutJob::simple(value.into(), font, color, ui.available_width());
+    job.sections[0].format.line_height = Some(line);
+    let galley = ui.painter().layout_job(job);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, value));
+    bold(ui, rect.min, galley, color);
+}
+/// The dark button of a card, which is lower than the one of a dialog.
+pub(crate) fn compact_button(ui: &mut Ui, value: &str) -> Response {
+    let t = Tokens::of(ui);
+    let shape = Shape {
+        padding: vec2(12., 6.),
+        min: Vec2::ZERO,
+        radius: 12.,
+        fill: t.primary,
+        border: None,
+        fades: true,
+    };
+    let line = Line {
+        spacing: 0.4,
+        ..Line::new(16., 500., t.primary_foreground)
+    };
+    press(ui, &shape, line, value)
+}
+/// The button in a line at the top of a page.
+pub(crate) fn small_button(ui: &mut Ui, value: &str) -> Response {
+    let t = Tokens::of(ui);
+    let shape = Shape {
+        padding: vec2(12., 4.),
+        min: Vec2::ZERO,
+        radius: 4.,
+        fill: t.primary,
+        border: None,
+        fades: true,
+    };
+    press(
+        ui,
+        &shape,
+        Line::new(14., 500., t.primary_foreground),
+        value,
+    )
+}
+/// A button that has the color of its line.
+pub(crate) fn outlined_button(ui: &mut Ui, value: &str, color: Color32) -> Response {
+    let t = Tokens::of(ui);
+    let shape = Shape {
+        padding: vec2(13., 5.),
+        min: Vec2::ZERO,
+        radius: 6.,
+        fill: t.background,
+        border: Some(color),
+        fades: true,
+    };
+    press(ui, &shape, Line::new(14., 400., color), value)
+}
+/// The buttons in the list of missing models.
+pub(crate) fn round_button(ui: &mut Ui, value: &str, dark: bool) -> Response {
+    let t = Tokens::of(ui);
+    let shape = Shape {
+        padding: if dark { vec2(12., 4.) } else { vec2(17., 9.) },
+        min: vec2(0., if dark { 32. } else { 38. }),
+        radius: 12.,
+        fill: if dark { t.primary } else { t.background },
+        border: (!dark).then_some(t.border),
+        fades: true,
+    };
+    let color = if dark {
+        t.primary_foreground
+    } else {
+        t.foreground
+    };
+    press(ui, &shape, Line::new(14., 600., color), value)
+}
+/// The two buttons of a dialog that has them as narrow as their texts.
+pub(crate) fn low_buttons(ui: &mut Ui, cancel: &str, confirm: &str) -> Option<bool> {
+    let t = Tokens::of(ui);
+    let shape = |fill| Shape {
+        padding: vec2(24., 6.),
+        min: Vec2::ZERO,
+        radius: 8.,
+        fill,
+        border: None,
+        fades: true,
+    };
+    let mut answer = None;
+    ui.horizontal(|ui| {
+        let line = Line::new(14., 600., t.muted_foreground);
+        if press(ui, &shape(t.muted), line, cancel).clicked() {
+            answer = Some(false);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let line = Line::new(14., 600., t.primary_foreground);
+            if press(ui, &shape(t.primary), line, confirm).clicked() {
+                answer = Some(true);
+            }
+        });
+    });
+    answer
 }
 /// The main action of a screen.
 pub fn primary(ui: &mut Ui, value: impl AsRef<str>) -> Response {
@@ -609,6 +747,7 @@ pub(crate) fn name_field(
     place: Rect,
     value: &mut String,
     line: Line,
+    align: Align,
 ) -> Response {
     let mut layouter = |ui: &Ui, value: &dyn TextBuffer, _: f32| {
         let mut format = line.format(line.size);
@@ -621,12 +760,23 @@ pub(crate) fn name_field(
         .frame(Frame::NONE)
         .margin(Margin::ZERO)
         .font(FontId::proportional(line.size))
-        .align(Align2::LEFT_CENTER)
+        .align(Align2([align, Align::Center]))
         .desired_width(place.width())
         .layouter(&mut layouter);
     let mut room = ui.new_child(UiBuilder::new().max_rect(place));
     room.spacing_mut().interact_size.y = place.height();
     room.add(edit)
+}
+
+/// Give a new field the focus and select its whole value.
+pub(crate) fn select_all(ui: &Ui, id: Id, value: &str) {
+    // A field without the focus drops its selection.
+    ui.memory_mut(|memory| memory.request_focus(id));
+    let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    let end = text::CCursor::new(value.chars().count());
+    let all = text::CCursorRange::two(text::CCursor::new(0), end);
+    state.cursor.set_char_range(Some(all));
+    state.store(ui.ctx(), id);
 }
 
 /// The search field above a list.
@@ -1025,6 +1175,16 @@ pub(crate) fn corner<R>(ctx: &Context, id: Id, add: impl FnOnce(&mut Ui) -> R) -
 }
 #[doc(hidden)]
 pub fn toast_body(ui: &mut Ui, notice: Notice, value: &str) -> bool {
+    message(ui, notice, value, None) == Some(false)
+}
+/// A message, and below it something that the person can do. The answer is
+/// true for that and false if the person closes the message.
+pub(crate) fn message(
+    ui: &mut Ui,
+    notice: Notice,
+    value: &str,
+    link: Option<&str>,
+) -> Option<bool> {
     let t = Tokens::of(ui);
     let (glyph, color) = match notice {
         Notice::Success => (icon::CHECK_CIRCLE_FILL, t.success),
@@ -1042,21 +1202,50 @@ pub fn toast_body(ui: &mut Ui, notice: Notice, value: &str) -> bool {
         let mut job = LayoutJob::default();
         let mut format = Line::new(14., 600., ink).format(14.);
         format.line_height = Some(21.);
+        if link.is_some() {
+            format.coords = coords(14., 500.);
+        }
         job.append(value, 0., format);
-        job.wrap.max_width = 236.;
+        job.wrap.max_width = wrap_at(14., 236.);
         let galley = ui.painter().layout_job(job);
-        let size = vec2(312., (galley.size().y + 28.).max(64.));
+        let below = if link.is_some() { 21. } else { 0. };
+        let size = vec2(312., (galley.size().y + below + 28.).max(64.));
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let middle = rect.center().y;
         icon_at(ui, pos2(rect.left() + 24., middle), glyph, 20., color);
-        let at = pos2(rect.left() + 44., middle - galley.rect.center().y);
+        let at = pos2(
+            rect.left() + 44.,
+            middle - below / 2. - galley.rect.center().y,
+        );
+        let bottom = at.y + galley.rect.bottom();
         ui.painter().galley(at, galley, ink);
+        let mut answer = None;
+        if let Some(link) = link {
+            let mut line = Line::new(14., 600., ink);
+            line.width = 236.;
+            let mut format = line.format(14.);
+            format.underline = Stroke::new(1., ink);
+            let job = LayoutJob::single_section(link.into(), format);
+            let galley = ui.painter().layout_job(job);
+            let place = Rect::from_min_size(pos2(at.x, bottom), vec2(galley.size().x, 21.));
+            let response = ui.interact(place, ui.scope_id().with("link"), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, link));
+            let at = place.left_center() - vec2(0., galley.rect.center().y);
+            ui.painter().galley(at, galley, ink);
+            focus(ui, &response, place, 2.);
+            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                answer = Some(true);
+            }
+        }
         let close = Rect::from_center_size(pos2(rect.right() - 16., middle), vec2(16., 16.));
         let response = ui.interact(close, ui.scope_id().with("close"), Sense::click());
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, close_name));
         let color = state(ui, &response).1(t.muted_foreground);
         icon_at(ui, close.center(), icon::XMARK_LIGHT, 16., color);
-        response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            answer = Some(false);
+        }
+        answer
     })
 }
 

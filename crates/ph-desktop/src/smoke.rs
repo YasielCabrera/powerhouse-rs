@@ -35,6 +35,7 @@ pub(crate) struct Smoke {
     stage: u8,
     account: bool,
     sharing: bool,
+    open_sharing: bool,
     /// The folder that the user selects in each save dialog.
     export: Option<PathBuf>,
     exported: PathBuf,
@@ -53,6 +54,7 @@ impl Smoke {
             stage: 0,
             account,
             sharing,
+            open_sharing: false,
             export: None,
             exported: PathBuf::new(),
             earlier: vec![],
@@ -66,6 +68,10 @@ impl Smoke {
     pub(crate) fn export(mut self, folder: Option<PathBuf>) -> Self {
         self.export = folder;
         self
+    }
+    /// The access of a document is in menus, which this run does not open.
+    pub(crate) fn wants_sharing(&mut self) -> bool {
+        std::mem::take(&mut self.open_sharing)
     }
     pub(crate) fn save_dialog(&self, name: &str) -> Option<PathBuf> {
         self.export.as_ref().map(|folder| folder.join(name))
@@ -150,10 +156,8 @@ impl Smoke {
                 }
             }
             0 if self.sharing => {
-                if self.start.elapsed() > Duration::from_millis(500)
-                    && let Some(pos) = control("sharing-control")
-                {
-                    self.click(pos);
+                if self.start.elapsed() > Duration::from_millis(500) {
+                    self.open_sharing = true;
                     self.stage = 10;
                 }
             }

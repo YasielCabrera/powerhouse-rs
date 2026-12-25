@@ -695,16 +695,10 @@ impl Explorer {
         }
         let id = ui.scope_id().with("name");
         if edit.fresh {
-            // A field without the focus drops its selection.
-            ui.memory_mut(|memory| memory.request_focus(id));
-            let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-            let end = text::CCursor::new(edit.value.chars().count());
-            let all = text::CCursorRange::two(text::CCursor::new(0), end);
-            state.cursor.set_char_range(Some(all));
-            state.store(ui.ctx(), id);
+            select_all(ui, id, &edit.value);
         }
         let before = edit.value.clone();
-        let response = name_field(ui, id, place, &mut edit.value, line);
+        let response = name_field(ui, id, place, &mut edit.value, line, Align::Min);
         response.widget_info(|| {
             let mut info = WidgetInfo::text_edit(true, &before, &before, "New Folder");
             info.label = Some("Name".into());

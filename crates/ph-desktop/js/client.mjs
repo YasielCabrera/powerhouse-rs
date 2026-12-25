@@ -7,6 +7,8 @@ import {
 } from "document-model";
 import { defineScalar } from "document-model/scalars";
 import { z } from "zod";
+import { DriveCollectionId } from "@powerhousedao/reactor";
+import { SWITCHBOARD, ask } from "./host.mjs";
 import { materializeHostModels } from "../../ph-model-wasm/js/materialize.mjs";
 
 function metadata(models) {
@@ -53,7 +55,7 @@ function page(items, options) {
 }
 const noop = () => {};
 const immutable = () => noop;
-export function snapshotStore(packet, editor, send, attachmentService) {
+export function snapshotStore(packet, editor, send, host, attachmentService) {
   const {
     document,
     drive,
@@ -62,6 +64,7 @@ export function snapshotStore(packet, editor, send, attachmentService) {
     folderId,
     models,
     user,
+    switchboard,
   } = packet;
   const { id, branch } = document.header;
   const did = drive?.header.id;
@@ -85,6 +88,7 @@ export function snapshotStore(packet, editor, send, attachmentService) {
     if (!drive || identifier !== did)
       throw new Error("Drive unavailable to this editor");
   }
+  const pkg = { ...metadata(models), editors: [editor] };
   const query = async (method, options = {}) =>
     (await send("query", { query: { method, ...options } })).result;
   const drives = {
@@ -103,6 +107,7 @@ export function snapshotStore(packet, editor, send, attachmentService) {
     },
   };
   const read = {
+    getDocumentModelModules: async () => ({ results: pkg.documentModels }),
     get,
     getMany,
     drives,
@@ -150,6 +155,21 @@ export function snapshotStore(packet, editor, send, attachmentService) {
   };
   const write = {
     async execute(identifier, target, actions) {
+      // The toolbar renames the document and then its entry in the drive,
+      // which is the only write to a drive that an editor can ask for.
+      const [{ type, input } = {}] = actions;
+      if (
+        drive &&
+        identifier === did &&
+        actions.length === 1 &&
+        type === "UPDATE_NODE" &&
+        input.id === id &&
+        input.name
+      ) {
+        ask("rename");
+        const done = Promise.resolve({});
+        return { written: done, readable: done, document: async () => drive };
+      }
       selected(identifier, target);
       const reply = await send("dispatch", { actions });
       const { receipt } = reply;
@@ -165,8 +185,20 @@ export function snapshotStore(packet, editor, send, attachmentService) {
       };
     },
   };
-  const client = { ...read, read, write };
-  const pkg = { ...metadata(models), editors: [editor] };
+  // The app signs the action. A new packet then shows the result.
+  const later = (name) => async (identifier, scope) => {
+    selected(identifier);
+    ask({ [name]: scope ?? "global" });
+  };
+  const client = {
+    ...read,
+    read,
+    write,
+    undoRedoAvailability: (identifier, scope) =>
+      read.getUndoRedoAvailability(identifier, undefined, scope),
+    undo: later("undo"),
+    redo: later("redo"),
+  };
   const registry = {
     getModule(type, version) {
       return pkg.documentModels
@@ -178,7 +210,35 @@ export function snapshotStore(packet, editor, send, attachmentService) {
         .at(-1);
     },
     getModules: () => pkg.documentModels,
+    /** The versions after `from`, up to `to`. */
+    computeUpgradePath(type, from, to) {
+      const known = models.filter(
+        (m) => m.definition.model.documentType === type,
+      );
+      return Array.from({ length: to - from }, (_, i) => {
+        const version = from + i + 1;
+        const model = known.find((m) => m.version === version);
+        if (model?.from !== version - 1)
+          throw new Error(`No upgrade to version ${version} of ${type}`);
+        return { toVersion: version };
+      });
+    },
   };
+  // Only the link of the toolbar reads this. The app has the real address.
+  const remotes =
+    switchboard && did
+      ? [
+          {
+            meta: {
+              collectionId: DriveCollectionId.forDrive(did),
+            },
+            channel: {
+              config: { url: SWITCHBOARD },
+              getConnectionState: () => ({ state: "connected" }),
+            },
+          },
+        ]
+      : [];
   return createPHStore({
     attachmentService,
     documentCache: new DocumentCache(read),
@@ -186,10 +246,20 @@ export function snapshotStore(packet, editor, send, attachmentService) {
     fullReactorClient: client,
     reactorClientModule: {
       client,
-      reactorModule: { documentModelRegistry: registry },
+      reactorModule: {
+        documentModelRegistry: registry,
+        syncModule: { syncManager: { list: () => remotes } },
+      },
     },
+    navigation: host.navigation(did, id),
+    toast: host.toast,
     vetraPackageManager: { packages: [pkg], subscribe: immutable },
-    renown: { user, status: user ? "authorized" : "initial", on: immutable },
+    renown: {
+      user,
+      status: user ? "authorized" : "initial",
+      on: immutable,
+      getBearerToken: async () => undefined,
+    },
     drives: drive ? [drive] : [],
     selectedNodeId: id,
     selectedDriveId: did,

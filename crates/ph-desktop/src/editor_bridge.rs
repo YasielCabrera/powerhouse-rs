@@ -37,9 +37,20 @@ pub(crate) fn active<'a>(
     editors: &BTreeMap<String, String>,
     ty: &'a str,
 ) -> Option<&'a ph_packages::Extension> {
-    available(packages, ty)
-        .find(|(id, _)| editors.get(ty).is_none_or(|selected| selected == id))
-        .map(|(_, editor)| editor)
+    let ids = available(packages, ty).map(|(id, _)| id);
+    let place = choice(ids, editors.get(ty))?;
+    available(packages, ty).nth(place).map(|(_, editor)| editor)
+}
+/// The place of the editor that the person chose. An empty name is the native
+/// editor. The package of a choice can be gone, and then the first one is used.
+pub(crate) fn choice(ids: impl Iterator<Item = String>, chosen: Option<&String>) -> Option<usize> {
+    let ids: Vec<_> = ids.collect();
+    let known = |chosen: &String| ids.iter().position(|id| id == chosen);
+    let place = match chosen {
+        Some(native) if native.is_empty() => return None,
+        chosen => chosen.and_then(known).unwrap_or_default(),
+    };
+    (place < ids.len()).then_some(place)
 }
 
 pub(crate) async fn snapshot(
@@ -55,6 +66,10 @@ pub(crate) async fn snapshot(
         return Ok(None);
     };
     let mut packet = json!({"document": doc.as_ph_document()});
+    // The toolbar of an editor asks for it. The address stays in the app.
+    if drive.is_some_and(|d| prefs.peers.iter().any(|peer| peer.drive == d.header.id)) {
+        packet["switchboard"] = json!(true);
+    }
     if editor.options["attachments"] == true {
         packet["attachments"] = json!(true);
     }
@@ -211,6 +226,21 @@ mod tests {
     use crate::{Command, Config, Workspace};
     use std::sync::mpsc::channel;
 
+    /// A package can be gone, and the person must still see an editor.
+    #[test]
+    fn an_unknown_choice_is_the_first_editor() {
+        let ids = || ["a", "b"].map(str::to_owned).into_iter();
+        for (chosen, place) in [
+            (None, Some(0)),
+            (Some("b"), Some(1)),
+            (Some("gone"), Some(0)),
+            (Some(""), None),
+        ] {
+            let chosen = chosen.map(str::to_owned);
+            assert_eq!(choice(ids(), chosen.as_ref()), place, "{chosen:?}");
+        }
+        assert_eq!(choice(std::iter::empty(), Some(&"gone".into())), None);
+    }
     #[tokio::test]
     async fn switching_editors_invalidates_queued_calls_and_recomputes_drive_access() -> Result<()>
     {

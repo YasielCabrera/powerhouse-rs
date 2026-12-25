@@ -1,11 +1,14 @@
 // The controls of Connect at the same places as in the native example `look`.
-import { Icon, PowerhouseButton } from "@powerhousedao/design-system";
+import { Icon, Modal, PowerhouseButton } from "@powerhousedao/design-system";
 import {
   ConnectConfirmationModal,
   ConnectDropdownMenu,
   ConnectSelect,
   ConnectTooltip,
   ConnectTooltipProvider,
+  DocumentStateViewer,
+  DocumentTimeline,
+  DocumentToolbar,
   FormInput,
   ModalButton,
   TabContent,
@@ -187,7 +190,9 @@ function Icons() {
 }
 const turned = {
   CHEVRON_RIGHT: ["ChevronDown", "rotate(-90deg)"],
+  CHEVRON_LEFT: ["ChevronDown", "rotate(90deg)"],
   UNDO_ARROW: ["RedoArrow", "scaleX(-1)"],
+  ARROW_CLOCKWISE: ["ArrowCouterclockwise", "scaleX(-1)"],
 };
 function Shape({ name, size }) {
   if (name.startsWith("LUCIDE_")) {
@@ -229,9 +234,249 @@ function Ready() {
     return () => clearTimeout(timer);
   }, []);
 }
-const Screen = { dialog: Dialog, icons: Icons, controls: Controls }[
-  location.hash.slice(1)
-];
+
+/** The document that `interop/look.mjs` opened, with its operations. */
+const { face, document: doc, operations } = window.LOOK ?? {};
+const type = doc?.header.documentType;
+const title = "text-sm text-foreground";
+/** The page of a generated editor. */
+function Editor({ children, ...props }) {
+  return (
+    <div className="mx-auto max-w-4xl bg-background p-6">
+      <DocumentToolbar document={doc} {...props} />
+      <div className="my-6">{children}</div>
+    </div>
+  );
+}
+function State(props) {
+  const failed = operations.filter(({ error }) => error).length;
+  const additions = operations.length - failed;
+  // The heights of `getTimelineItems` in reactor-browser.
+  const size = (n) => (n > 9 ? 4 : n > 3 ? 3 : n > 1 ? 2 : n);
+  const bar = {
+    id: "1",
+    type: "bar",
+    addSize: size(additions),
+    delSize: 0,
+    additions,
+    deletions: 0,
+    startDate: new Date(operations[0].timestampUtcMs),
+    endDate: new Date(operations[0].timestampUtcMs),
+  };
+  return (
+    <Editor {...props}>
+      <Tabs defaultValue="State">
+        <TabContent label="Editor" />
+        <TabContent label="Actions" />
+        <TabContent label="State">
+          <DocumentTimeline timeline={[bar]} />
+          <DocumentStateViewer state={doc.state} defaultScope="global" />
+        </TabContent>
+      </Tabs>
+    </Editor>
+  );
+}
+/** `ToolbarUpgradeButton`, which needs a model with two versions. */
+const update = {
+  update: () => (
+    <button className="grid size-fit place-items-center rounded-lg border border-border bg-background p-1 text-foreground">
+      <span className="px-1 text-xs">Update available</span>
+    </button>
+  ),
+};
+// The rest has the markup of `apps/connect`, which exports only whole pages.
+const link = "underline decoration-solid underline-offset-2";
+function Old() {
+  useEffect(() => {
+    const content = (
+      <div>
+        <p className="font-medium">
+          A newer version of this document type is installed.
+        </p>
+        <button className={link}>Update document</button>
+      </div>
+    );
+    toast(content, { type: "connect-warning", autoClose: false });
+  }, []);
+  return (
+    <>
+      <State componentOverrides={update} />
+      <ToastContainer position="bottom-right" />
+    </>
+  );
+}
+function Update() {
+  const compact =
+    "min-h-0 min-w-0 flex-none rounded-lg px-6 py-1.5 text-sm whitespace-nowrap";
+  return (
+    <>
+      <Old />
+      <Modal open onOpenChange={nothing}>
+        <div className="w-[400px] p-6">
+          <div className="pb-2 text-2xl font-bold text-foreground">
+            Update document
+          </div>
+          <div className="my-4 rounded-md bg-background p-4 text-left text-sm text-foreground">
+            <p>
+              This document will be updated from version 1 to version 2. Update
+              required for the latest features.
+            </p>
+            <p className="mt-3">
+              Your existing content is preserved and migrated automatically.
+              This update cannot be undone.
+            </p>
+          </div>
+          <div className="mt-4 flex justify-between gap-3">
+            <ModalButton variant="cancel" className={compact}>
+              Cancel
+            </ModalButton>
+            <ModalButton variant="confirm" className={compact}>
+              Update document
+            </ModalButton>
+          </div>
+        </div>
+      </Modal>
+    </>
+  );
+}
+const Refused = ({ title: name, children }) => (
+  <div className="flex size-full items-center justify-center p-6">
+    <div className="w-full max-w-lg rounded-lg border border-border bg-card p-6 text-foreground shadow-sm">
+      <div className="mb-3 flex items-center gap-2">
+        <Icon name="Error" className="size-5 shrink-0 text-destructive" />
+        <h3 className="min-w-0 text-lg font-semibold wrap-break-word text-foreground">
+          {name}
+        </h3>
+      </div>
+      <div className="wrap-break-word">
+        <p className={"mb-4 " + title}>{children}</p>
+        <PowerhouseButton className="px-3 py-1.5 text-base font-medium">
+          Open package manager
+        </PowerhouseButton>
+      </div>
+    </div>
+  </div>
+);
+const NoModel = () => (
+  <Refused title="Document type not supported">
+    This document can't be opened because the "{type}" document model isn't
+    installed. Install the package that provides it to open the document.
+  </Refused>
+);
+const NoEditor = () => (
+  <Refused title="No editor available">
+    The "{type}" document model is installed, but no editor for it was found.
+    Install a package that provides an editor for this document type.
+  </Refused>
+);
+const NoVersion = () => (
+  <Refused title="Document version not supported">
+    This document requires version 1 of the "{type}" document model, but only
+    version 0 is installed. Update the package that provides "{type}" to open
+    it.
+  </Refused>
+);
+const Banner = () => (
+  <div className="fixed inset-x-0 top-0 z-200 bg-background">
+    <div className="flex items-center justify-between gap-3 bg-warning/10 px-4 py-2 text-sm text-warning">
+      <span>1 document type couldn't load (missing model).</span>
+      <div className="flex items-center gap-2">
+        <button className="rounded-md border border-warning bg-background px-3 py-1 text-warning">
+          View
+        </button>
+        <button className="flex items-center text-warning">
+          <Icon name="XmarkLight" size={16} />
+        </button>
+      </div>
+    </div>
+  </div>
+);
+const Missing = () => (
+  <>
+    <NoModel />
+    <Banner />
+    <Modal
+      open
+      onOpenChange={nothing}
+      contentProps={{ className: "rounded-3xl" }}
+    >
+      <div className="w-[520px] max-w-[90vw] bg-background p-6">
+        <div className="border-b border-border pb-2 text-2xl font-bold text-foreground">
+          Missing document models
+        </div>
+        <div className="my-4 text-sm text-foreground">
+          The following document types couldn't be loaded. Documents using them
+          won't display until the underlying package is installed.
+        </div>
+        <div className="flex max-h-[60vh] flex-col gap-3 overflow-y-auto">
+          <div className="rounded-xl bg-background p-4">
+            <div className="mb-1 font-mono text-sm font-semibold text-foreground">
+              {type}
+            </div>
+            <div className="mb-2 text-xs text-foreground">
+              No loaded package has this document type.
+            </div>
+            <div className="flex justify-end">
+              <button className="min-h-[32px] rounded-xl bg-primary px-3 py-1 text-sm font-semibold text-primary-foreground">
+                Try install again
+              </button>
+            </div>
+          </div>
+        </div>
+        <div className="mt-4 flex justify-end">
+          <button className="min-h-[36px] rounded-xl border border-border bg-background px-4 py-2 text-sm font-semibold text-foreground">
+            Close
+          </button>
+        </div>
+      </div>
+    </Modal>
+  </>
+);
+const Lost = () => (
+  <>
+    <NoEditor />
+    <div className="fixed inset-x-0 top-0 z-30 flex justify-center p-3">
+      <div className="flex max-w-3xl items-center gap-3 rounded-lg border border-destructive bg-warning px-4 py-3 text-sm text-warning-foreground shadow-lg">
+        <div className="flex-1">
+          <div className="font-semibold">Lost connection to the reactor</div>
+          <div className="text-foreground">
+            Another window or program has the documents of this profile now.
+            Reload to reconnect.
+          </div>
+        </div>
+        <button className="rounded-sm bg-primary px-3 py-1 text-sm font-medium text-primary-foreground">
+          Reload
+        </button>
+      </div>
+    </div>
+  </>
+);
+const Stopped = () => (
+  <div className="flex size-full items-center justify-center">
+    <h3 className="max-w-lg min-w-0 text-center text-lg font-semibold wrap-break-word text-foreground">
+      Cannot read properties of undefined
+    </h3>
+  </div>
+);
+const Screen = {
+  dialog: Dialog,
+  icons: Icons,
+  controls: Controls,
+  state: State,
+  old: Old,
+  update: Update,
+  "no-editor": NoEditor,
+  "no-version": NoVersion,
+  "no-model": () => (
+    <>
+      <NoModel />
+      <Banner />
+    </>
+  ),
+  missing: Missing,
+  lost: Lost,
+  stopped: Stopped,
+}[face ?? location.hash.slice(1)];
 // Connect does this when it starts.
 const dark = localStorage.getItem("ph:theme") === "dark";
 document.documentElement.classList.toggle("dark", dark);

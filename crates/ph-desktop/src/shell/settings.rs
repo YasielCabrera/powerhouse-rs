@@ -7,15 +7,19 @@ use super::*;
 pub(super) enum Settings {
     #[default]
     Documents,
+    Packages,
     Sync,
+    Developer,
 }
 impl Settings {
-    const ALL: [Self; 2] = [Self::Documents, Self::Sync];
+    const ALL: [Self; 4] = [Self::Documents, Self::Packages, Self::Sync, Self::Developer];
 
     fn entry(self) -> (&'static str, &'static str) {
         match self {
             Self::Documents => (icon::FILES_EARMARK, "All documents"),
+            Self::Packages => (icon::PACKAGE_MANAGER, "Package Manager"),
             Self::Sync => (icon::SYNCING, "Sync"),
+            Self::Developer => (icon::BRACES, "Developer"),
         }
     }
 }
@@ -88,10 +92,7 @@ impl Shell {
         ui.painter().rect_stroke(main, 8., line, StrokeKind::Inside);
         let content = UiBuilder::new().max_rect(main.shrink2(vec2(13., 13.)));
         ui.scope_builder(content, |ui| {
-            let title = match tab {
-                Settings::Documents => "All documents",
-                Settings::Sync => "Sync",
-            };
+            let title = tab.entry().1;
             ui.label(weighted(title, 16., 600., t.foreground).line_height(Some(24.)));
             ui.add_space(8.);
             ScrollArea::vertical()
@@ -99,7 +100,9 @@ impl Shell {
                 .auto_shrink([false, false])
                 .show(ui, |ui| match tab {
                     Settings::Documents => self.all_documents(ui),
+                    Settings::Packages => self.packages(ui),
                     Settings::Sync => self.sync_status(ui),
+                    Settings::Developer => self.developer(ui),
                 });
         });
     }
@@ -123,6 +126,85 @@ impl Shell {
                 self.send(Command::Sync);
             }
         });
+    }
+    /// The packages that the app loaded at its start.
+    fn packages(&mut self, ui: &mut Ui) {
+        let t = Tokens::of(ui);
+        muted(
+            ui,
+            "A package brings document types and their editors. The app loads the packages of its configuration at each start.",
+        );
+        ui.add_space(8.);
+        for package in self.session.packages.iter() {
+            group(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.;
+                let name = weighted(&package.name, 14., 600., t.foreground);
+                ui.add(Label::new(name).wrap());
+                let of = |kind: &str| {
+                    let items = package.extensions.iter().filter(|item| item.kind == kind);
+                    items.count()
+                };
+                let count = |n: usize, one: &str| match n {
+                    1 => format!("1 {one}"),
+                    n => format!("{n} {one}s"),
+                };
+                let models = count(package.models().count(), "document type");
+                muted(ui, format!("{models} · {}", count(of("editor"), "editor")));
+            });
+        }
+        if self.session.packages.is_empty() {
+            muted(
+                ui,
+                "The app has only the document types that are a part of it.",
+            );
+        }
+        self.editor_choices(ui);
+        ui.add_space(8.);
+        muted(
+            ui,
+            "To add a package, start the app with --package and the path of its powerhouse.json, or add the package to the configuration of the project. Then open the app again.",
+        );
+    }
+    /// Which editor shows the documents of a type.
+    fn editor_choices(&mut self, ui: &mut Ui) {
+        let t = Tokens::of(ui);
+        let mut change = None;
+        for id in self.web.types() {
+            let (mut chosen, mut items) = self.web.choices(id, &self.data.prefs);
+            if self.factories.contains_key(id) {
+                items.insert(0, (None, "Native editor".into()));
+            }
+            // An app can lose the native editor that the person chose before.
+            if items.len() < 2 && chosen.is_some() {
+                continue;
+            }
+            let name = self.session.models.get(id).map_or(id, |model| &model.name);
+            ui.add_space(8.);
+            let title = weighted(format!("Open {name} with"), 14., 500., t.foreground);
+            ui.label(title.line_height(Some(20.)));
+            if select(ui, ("editor", id), &mut chosen, &items).changed() {
+                change = Some(Command::UseEditor(id.clone(), chosen));
+            }
+        }
+        if let Some(command) = change {
+            self.send(command);
+        }
+    }
+    fn developer(&mut self, ui: &mut Ui) {
+        let t = Tokens::of(ui);
+        let mut on = self.data.prefs.developer;
+        let name = "Show the actions and the state of each document";
+        ui.horizontal(|ui| {
+            if toggle(ui, &mut on, name).changed() {
+                self.send(Command::Developer(on));
+            }
+            ui.add(Label::new(text(name, 14., t.foreground)).wrap());
+        });
+        muted(
+            ui,
+            "A document then has the tabs Actions and State next to its editor. State also has a timeline that shows earlier states.",
+        );
     }
 }
 fn link(ui: &mut Ui, rect: Rect, item: Settings, active: bool) -> Response {

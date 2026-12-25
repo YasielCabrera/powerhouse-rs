@@ -8,7 +8,7 @@ use crate::{
     work::Step,
 };
 use anyhow::{Context, Result, ensure};
-use futures::stream;
+use futures::{future::BoxFuture, stream};
 use ph_attachments::Service;
 use ph_drive::Node;
 use ph_runtime::SyncReport;
@@ -29,6 +29,8 @@ use std::{
 };
 use uuid::Uuid;
 const UI: &str = "connect.workspace";
+/// How many operations a snapshot has.
+pub(crate) const PAGE: usize = 50;
 pub fn is_drive(ty: &str) -> bool {
     matches!(
         ty,
@@ -41,6 +43,8 @@ pub enum Command {
     Select(DocumentKey),
     /// Remember an editor for this model. None selects the native view.
     SelectEditor(DocumentKey, Option<String>),
+    /// The same for a document type, also without an open document.
+    UseEditor(String, Option<String>),
     Location {
         drive: Option<DocumentKey>,
         folder: Option<String>,
@@ -75,6 +79,8 @@ pub enum Command {
         name: String,
     },
     Rename(DocumentKey, String),
+    /// Only the entry in the drive, after an editor renamed the document.
+    FollowName(DocumentKey),
     Duplicate(DocumentKey, String),
     Delete(DocumentKey),
     Execute(DocumentKey, Vec<Action>),
@@ -105,6 +111,11 @@ pub enum Command {
     Cancel(u64),
     /// Remember the theme of the window.
     Look(Look),
+    /// Show or hide what only a developer needs on the page of a document.
+    Developer(bool),
+    /// Open the page of this document on the server of its drive in the
+    /// browser. Without a server it does nothing.
+    Switchboard(DocumentKey),
     Attach(DocumentKey, PathBuf),
     SaveAttachment(DocumentKey, String, PathBuf),
     Import(PathBuf),
@@ -136,6 +147,8 @@ pub struct Preferences {
     pub offline: bool,
     /// The theme of the window.
     pub look: Look,
+    /// Whether a document also has its actions, its state and its timeline.
+    pub developer: bool,
 }
 impl Preferences {
     /// Add the peers of the host configuration.
@@ -230,6 +243,8 @@ pub struct Workspace {
     pub(crate) transfers: crate::editor_files::Transfers,
     pub prefs: Preferences,
     pub(crate) save_dialog: crate::work::SaveDialog,
+    /// Opens a page in the browser of the system.
+    pub(crate) browser: fn(&str) -> Result<()>,
     pub(crate) imports: crate::work::Turns,
     /// How often the person went to another place.
     pub(crate) moves: u64,
@@ -261,6 +276,7 @@ impl Workspace {
             transfers: Default::default(),
             prefs,
             save_dialog: crate::work::save_dialog(),
+            browser: crate::external::browse_server,
             imports: Default::default(),
             moves: 0,
             revision: record.revision,
@@ -404,9 +420,7 @@ impl Workspace {
                 Recent {
                     items: operations,
                     older,
-                } = view
-                    .recent_operations(&doc.key(), None, crate::history::PAGE)
-                    .await?;
+                } = view.recent_operations(&doc.key(), None, PAGE).await?;
             }
             if doc.state.get(GLOBAL).is_some() {
                 let targets = view.targets(&doc.key(), GLOBAL).await?;
@@ -435,6 +449,31 @@ impl Workspace {
             holds,
             ..result
         })
+    }
+    /// The page of a document of the open drive on its server. None if the
+    /// drive has no server.
+    pub async fn switchboard_link(&self, key: &DocumentKey) -> Result<Option<String>> {
+        let drive = self.prefs.drive.as_ref();
+        let peers = &mut self.prefs.peers.iter();
+        let Some(peer) = peers.find(|p| drive.is_some_and(|d| d.document_id == p.drive)) else {
+            return Ok(None);
+        };
+        let doc = self.runtime.client.read().get_bare(key).await?;
+        let doc = doc.with_context(|| ph_wire::Fault::not_found(&key.document_id))?;
+        let registry = self.runtime.reactor().registry();
+        let model = registry.latest(&doc.header.document_type);
+        // Connect gives the page as much time.
+        let audience = peer.audience.as_ref().unwrap_or(&peer.url).clone();
+        let token = peer
+            .authenticated
+            .then(|| self.runtime.token_provider(600, Some(audience))())
+            .transpose()?;
+        Ok(Some(crate::switchboard_link::address(
+            &peer.url,
+            key,
+            model.map(|model| model.definition()),
+            token.as_deref(),
+        )))
     }
     pub async fn exchange(&self) -> Result<BTreeMap<String, SyncReport>> {
         ensure!(!self.prefs.offline, "offline mode");
@@ -478,14 +517,10 @@ impl Workspace {
                     "Editor selection changed"
                 );
                 let model = c.read().require(&key).await?.header.document_type;
-                if let Some(name) = &selection {
-                    ensure!(
-                        crate::editor_bridge::available(&self.runtime.packages, &model)
-                            .any(|(id, _)| id == *name),
-                        "Unknown editor for {model}"
-                    );
-                }
-                prefs.editors.insert(model, selection.unwrap_or_default());
+                self.choose_editor(&mut prefs, model, selection)?;
+            }
+            Command::UseEditor(model, selection) => {
+                self.choose_editor(&mut prefs, model, selection)?;
             }
             Command::Location { drive, folder } => {
                 if let Some(key) = &drive {
@@ -506,36 +541,13 @@ impl Workspace {
             }
             Command::New { model, name } | Command::NewProtected { model, name } => {
                 ensure!(!name.trim().is_empty(), "name is required");
-                let doc = if is_drive(&model) || prefs.drive.is_none() {
-                    if protected {
-                        c.create_protected(
-                            &model,
-                            ph_sdk::Creation {
-                                name,
-                                ..Default::default()
-                            },
-                        )
-                        .await?
-                        .document()
-                        .await?
-                    } else {
-                        c.create_named(&model, &name).await?
-                    }
-                } else if protected {
-                    self.drive()?
-                        .create_protected(&model, &name, prefs.folder.as_deref())
-                        .await?
-                } else {
-                    self.drive()?
-                        .create(&model, &name, prefs.folder.as_deref())
-                        .await?
-                };
+                let key = self.create(&model, name, protected).await?;
                 if is_drive(&model) {
-                    prefs.drive = Some(doc.key());
+                    prefs.drive = Some(key);
                     prefs.folder = None;
                     prefs.selected = None;
                 } else {
-                    prefs.selected = Some(doc.key());
+                    prefs.selected = Some(key);
                 }
             }
             Command::Folder(name) => {
@@ -557,8 +569,10 @@ impl Workspace {
                 }
             }
             Command::Rename(key, name) => {
-                c.rename(&key, &name).await?;
+                ensure!(!name.trim().is_empty(), "The name is empty");
+                self.rename(&key, Some(name)).await?;
             }
+            Command::FollowName(key) => self.rename(&key, None).await?,
             Command::Delete(key) => {
                 c.delete(&key, Propagation::Orphan).await?;
                 if prefs.drive.as_ref() == Some(&key) {
@@ -623,7 +637,8 @@ impl Workspace {
                 c.redo(&key, &scope).await?;
             }
             Command::Upgrade(key, v) => {
-                c.upgrade(&key, v).await?;
+                let upgraded = c.upgrade(&key, v).await;
+                upgraded.context("The document could not be updated")?;
             }
             Command::SaveCredential(path) => {
                 let proof = self
@@ -643,6 +658,8 @@ impl Workspace {
             }
             Command::Offline(offline) => prefs.offline = offline,
             Command::Look(look) => prefs.look = look,
+            Command::Developer(on) => prefs.developer = on,
+            Command::Switchboard(key) => self.open_switchboard(&key).await?,
             Command::Refresh | Command::Close | Command::Cancel(_) => {}
             Command::Connect(_)
             | Command::Account(_)
@@ -667,6 +684,86 @@ impl Workspace {
             self.moves += 1;
         }
         self.keep(prefs).await
+    }
+    fn choose_editor(
+        &self,
+        prefs: &mut Preferences,
+        model: String,
+        editor: Option<String>,
+    ) -> Result<()> {
+        if let Some(name) = &editor {
+            ensure!(
+                crate::editor_bridge::available(&self.runtime.packages, &model)
+                    .any(|(id, _)| id == *name),
+                "Unknown editor for {model}"
+            );
+        }
+        prefs.editors.insert(model, editor.unwrap_or_default());
+        Ok(())
+    }
+    // `run` has room on the stack for each future that it awaits. The large
+    // ones below come from functions of their own, already in a box.
+    fn create<'a>(
+        &'a self,
+        model: &'a str,
+        name: String,
+        protected: bool,
+    ) -> BoxFuture<'a, Result<DocumentKey>> {
+        Box::pin(async move {
+            let c = &self.runtime.client;
+            let folder = self.prefs.folder.as_deref();
+            let top = is_drive(model) || self.prefs.drive.is_none();
+            let doc = match (top, protected) {
+                (true, true) => {
+                    let creation = ph_sdk::Creation {
+                        name,
+                        ..Default::default()
+                    };
+                    let created = c.create_protected(model, creation).await?;
+                    created.document().await?
+                }
+                (true, false) => c.create_named(model, &name).await?,
+                (false, true) => {
+                    let drive = self.drive()?;
+                    drive.create_protected(model, &name, folder).await?
+                }
+                (false, false) => self.drive()?.create(model, &name, folder).await?,
+            };
+            Ok(doc.key())
+        })
+    }
+    /// Rename this document, or take the name that it has already. Its entry
+    /// in the open drive follows. A person can have the right to change only
+    /// the document.
+    fn rename<'a>(
+        &'a self,
+        key: &'a DocumentKey,
+        name: Option<String>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let client = &self.runtime.client;
+            if let Some(name) = name {
+                client.rename(key, &name).await?;
+            }
+            let Some(drive) = &self.prefs.drive else {
+                return Ok(());
+            };
+            let drive = client.drive(drive);
+            if !drive.has_file(&key.document_id).await? {
+                return Ok(());
+            }
+            let name = client.read().require(key).await?.header.name;
+            let followed = drive.follow_name(&key.document_id, &name).await;
+            followed.context("The document has its new name, but its drive shows the old one")
+        })
+    }
+    fn open_switchboard<'a>(&'a self, key: &'a DocumentKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            match self.switchboard_link(key).await? {
+                Some(address) => (self.browser)(&address),
+                None => Ok(()),
+            }
+        })
     }
     /// Use and store these preferences.
     pub(crate) async fn keep(&mut self, mut prefs: Preferences) -> Result<()> {
