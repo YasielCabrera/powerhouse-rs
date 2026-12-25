@@ -13,6 +13,7 @@ import { web } from "./web.mjs";
 import { buildClient } from "./client.mjs";
 import { packWorker } from "../../ph-connect-worker/js/package.mjs";
 import { offline } from "./offline.mjs";
+import { siteMode } from "./mode.mjs";
 import { brand } from "./brand.mjs";
 import { save } from "../../ph-connect-worker/js/licenses.mjs";
 import { MISSING_SERVICE } from "../../ph-connect-worker/js/renown.mjs";
@@ -324,13 +325,14 @@ try {
     await packWorker(local("owner"), file("__reactor_worker__"), { workflows });
   writeFileSync(
     file("bootstrap.js"),
-    storeless || desktop
-      ? 'await import("./main.js");'
-      : `
+    `(${siteMode})(${quote(namespace)});\n` +
+      (storeless || desktop
+        ? 'await import("./main.js");'
+        : `
     import {prepareConnect} from "./__reactor_worker__/prepare.js";
     await prepareConnect({namespace:${quote(namespace)}});
     await import("./main.js");
-  `,
+  `),
   );
   mkdirSync(file("__vendor__"));
   writeFileSync(
