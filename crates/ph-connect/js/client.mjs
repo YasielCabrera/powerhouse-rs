@@ -21,7 +21,8 @@ const require = createRequire(import.meta.url);
 // of packages replaces the screen that installs them. The workflow screens are
 // one of these packages, so the build and not the public settings turns them
 // on. The list of the documents in a drive has -1 columns in a window that is
-// narrower than 420 pixels, as on a phone, and then shows nothing.
+// narrower than 420 pixels, as on a phone, and then shows nothing. The Reactor
+// of TypeScript in the page is not part of a site. "mode.mjs" says why.
 const changes = {
   "../../../packages/powerhouse-vetra-packages/editors/generic-drive-explorer/components/file-content-view.tsx":
     [
@@ -30,6 +31,12 @@ const changes = {
         "Math.max(1, Math.floor(availableWidth / (ITEM_WIDTH + GAP)))",
       ],
     ],
+  "utils/reactor.ts": [
+    [
+      "): Promise<BrowserReactorClientModule> {\n  const signerConfig",
+      '): Promise<BrowserReactorClientModule> {\n  throw new Error("A Rust site has no Reactor in its page");\n  const signerConfig',
+    ],
+  ],
   "utils/registerServiceWorker.ts": [
     [
       "import { connectConfig }",

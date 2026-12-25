@@ -318,6 +318,8 @@ Another browser on Android that is based on Chromium needs the same version of C
 
 In another browser the site says so instead of starting. When only the shared worker is missing and `connect.instance.remoteBackends` has a server, the message also offers to **work online**, as in the `remote` mode, and the browser remembers that choice until it supports the worker. TypeScript can also run the Reactor inside the page with `reactorWorker: false`. A Rust site has no such mode.
 
+The mode is a setting of the site. In TypeScript a link with `?reactorClient=` or `?reactorWorker=` can change it, and the browser keeps that choice. A Rust site removes these values from the address and from the browser before it starts, so the documents of the user stay visible. The one exception is `reactorClient=remote` in a browser where the user chose to work online.
+
 ## Permit other servers
 
 A user can add a drive by its address. The worker of a site syncs only with these servers:

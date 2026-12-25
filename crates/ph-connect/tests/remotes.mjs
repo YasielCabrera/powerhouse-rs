@@ -1,12 +1,20 @@
 // A site and a drive of another server, which is a real second Switchboard. Then
-// the same site in a browser that cannot run its worker.
+// the links and imports of a large drive, and the same site in a browser that
+// cannot run its worker.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { until } from "../../../interop/mesh-peer.mjs";
 import { launch, browserName } from "../../ph-connect-worker/tests/launch.mjs";
 import { stopServer } from "./stop.mjs";
 
@@ -91,6 +99,21 @@ async function addDrive(page, url) {
   await page.getByPlaceholder("Drive URL").fill(url);
   await page.getByRole("button", { name: "Add drive", exact: true }).click();
   await page.getByRole("button", { name: "Add new drive" }).click();
+}
+
+async function drop(page, file) {
+  const transfer = await page.evaluateHandle(
+    ([name, data]) => {
+      const all = new DataTransfer();
+      const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+      all.items.add(new File([bytes], name));
+      return all;
+    },
+    [basename(file), readFileSync(file, "base64")],
+  );
+  const target = page.getByText("Day 1", { exact: true }).first();
+  for (const type of ["dragenter", "dragover", "drop"])
+    await target.dispatchEvent(type, { dataTransfer: transfer });
 }
 
 const example = resolve("examples/field-notes");
@@ -209,6 +232,103 @@ try {
   console.log(
     "PASS a drive without access shows the sign-in page, for an open drive and for a new one",
   );
+
+  const large = await create(host, "Harbor log");
+  const port = host.port;
+  await host.stop();
+  const all = { url: "${origin}/d/" + large };
+  host = await site({ drives: { defaultDrives: [all] } }, port);
+  page = await open(host.url);
+  await page.getByText("Harbor log").first().waitFor();
+  const last = await page.evaluate(async (drive) => {
+    const { client } = window.ph.reactorClientModule;
+    const { drives } = client.write;
+    const add = async (name, folder) => {
+      const draft = await client.read.newDocument("lab/sprint", { name });
+      await (
+        await drives.addFile(drive, draft, folder)
+      ).readable;
+      return draft.header.id;
+    };
+    const folder = await drives.addFolder(drive, "Archive");
+    await folder.readable;
+    await add("Harbor notes", folder.nodeId);
+    for (let day = 1; day < 300; day++) await add("Day " + day);
+    return add("Day 300");
+  }, large);
+  const arrived = `{document(idOrSlug:"${last}"){document{id}}}`;
+  await until(async () => {
+    const response = await fetch(host.url + "/graphql", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query: arrived }),
+    });
+    assert((await response.json()).data?.document);
+  }, "the last document on the server");
+
+  // The folder has a document with this name and type, and the root has not.
+  const file = join(temp, "Harbor notes.phd");
+  const other = (...args) =>
+    execFileSync(
+      "target/debug/ph-rs",
+      ["--data-dir", join(temp, "other"), "document", ...args],
+      { env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
+    );
+  const notes = JSON.parse(other("create", "lab/sprint", "Harbor notes"));
+  other("export", notes.header.id, file);
+  await page.goto(`${host.url}/d/${large}`);
+  await page.getByText("Archive", { exact: true }).first().waitFor();
+  await drop(page, file);
+  await page.getByText("Upload successful").waitFor();
+  const top = await page.evaluate(async (drive) => {
+    const { client } = window.ph.reactorClientModule;
+    const all = { cursor: "", limit: 1000 };
+    const { results } = await client.read.drives.listNodes(drive, null, all);
+    return results.map(({ name }) => name);
+  }, large);
+  assert.equal(top.filter((name) => name === "Harbor notes").length, 1);
+  await close();
+  console.log(
+    "PASS an import into the root does not ask about a document of a folder",
+  );
+
+  // Someone gets a link to the last document, in a browser without the drive.
+  page = await open(`${host.url}/d/${large}/${last}`);
+  // The download takes about 20 seconds, and longer on a busy computer.
+  const editor = page.locator("#document-editor-container");
+  await editor.waitFor({ timeout: 120_000 });
+  assert(page.url().endsWith(last), page.url());
+  console.log("PASS a new browser opens a link to the last of 300 documents");
+
+  // Connect also takes its Reactor from a link or from an earlier visit.
+  const kind = () => page.evaluate(() => window.ph?.reactorClientModule?.kind);
+  for (const [query, stored] of [
+    ["?reactorClient=in-process"],
+    ["?reactorWorker=false"],
+    ["", { "ph:reactorClient": "in-process", "ph:reactorWorker": "false" }],
+    // The choice to work online, which this browser never made.
+    ["?reactorClient=remote"],
+    ["", { "ph:reactorClient": "remote" }],
+  ]) {
+    await page.evaluate((stored) => {
+      for (const [key, value] of Object.entries(stored ?? {}))
+        localStorage.setItem(key, value);
+    }, stored);
+    await page.goto(host.url + "/" + query);
+    await page.getByText("Harbor log").first().waitFor();
+    assert.equal(await kind(), "worker");
+    assert(!page.url().includes("reactor"), page.url());
+    assert.equal(
+      await page.evaluate(
+        () =>
+          localStorage.getItem("ph:reactorClient") ??
+          localStorage.getItem("ph:reactorWorker"),
+      ),
+      null,
+    );
+  }
+  await close();
+  console.log("PASS a link and an earlier choice keep the worker of the site");
 
   // Only this API is missing, as in Chrome for Android before version 148.
   const old = () => delete globalThis.SharedWorker;
