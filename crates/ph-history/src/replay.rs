@@ -1,5 +1,5 @@
 use crate::{
-    Document, History, Link, MemberChange, Membership, Retractions, Targets, is_header,
+    Document, GroupMark, History, Link, MemberChange, Membership, Retractions, Targets, is_header,
     merged_order, model_at, targets,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -30,6 +30,12 @@ impl Evidence {
             address: self.bindings.get(&op.id).cloned(),
             key: op.action.signer_key().map(str::to_owned),
         }
+    }
+    pub fn marks(&self) -> BTreeMap<String, GroupMark> {
+        let groups = self.groups.iter();
+        groups
+            .map(|(id, members)| (id.clone(), members.mark()))
+            .collect()
     }
     /// The groups of the signer at this operation. A decision asks about no
     /// other member, so the lists have none.

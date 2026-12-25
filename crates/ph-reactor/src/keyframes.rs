@@ -155,7 +155,7 @@ impl Reactor {
         let rule = self.config().keyframes.rule(ty);
         let key = doc.key();
         // Without a checkpoint no read can continue from the state.
-        if !doc.ready() || head.checkpoint.is_none() || !head.groups.is_empty() {
+        if !doc.ready() || head.checkpoint.is_none() {
             return Ok(());
         }
         for scope in scopes {
@@ -332,6 +332,9 @@ impl Reactor {
         {
             return Ok(None);
         }
+        if !self.knows_groups(&cp).await? {
+            return Ok(None);
+        }
         // Suffix replay is limited to strict forward appends. On a rewrite,
         // ACL change, upgrade, undo or a suspect cache, replay the signed log.
         let mut suffix = Vec::new();
@@ -376,9 +379,15 @@ impl Reactor {
             registry: &registry,
             options: self.config().replay,
         };
+        let Some(groups) = self
+            .memberships_after(&cp, &doc.state, &actions, &mut Commit::default())
+            .await?
+        else {
+            return Ok(None);
+        };
         let evidence = Evidence {
             bindings: accounts,
-            groups: Default::default(),
+            groups,
         };
         let Ok(Some(result)) = replay.append_new(&cp, &doc, &saved.targets, &actions, &evidence)
         else {

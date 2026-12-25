@@ -4,16 +4,16 @@
 //! each, and only a replay reads them. All of this changes in the commit that
 //! also changes the head of the group, whose revision guards it.
 use crate::{
-    DocumentKey, GROUP, GROUP_DIRTY, HEAD, MAX_TRIES, Reactor, conflict,
+    Action, DocumentKey, GROUP, GROUP_DIRTY, HEAD, MAX_TRIES, Reactor, conflict,
     execution::{Head, reference_key},
     over_limit,
     protocol::SETTINGS,
 };
 use anyhow::{Result, ensure};
-use ph_history::{GroupMark, MemberChange, Membership};
+use ph_history::{Checkpoint, GroupMark, MemberChange, Membership};
 use ph_policy::{GROUP_DOCUMENT_TYPE, Groups, referenced_group_ids};
 use ph_store::{Commit, Keys, StoreError};
-use ph_wire::{AUTH, GLOBAL, Operation};
+use ph_wire::{AUTH, GLOBAL, Operation, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +49,9 @@ fn since(value: &Value) -> Option<i64> {
     value["since"].as_i64()
 }
 
+fn changed(group: &str) -> StoreError {
+    StoreError::Conflict(format!("group {group} changed"))
+}
 fn prefix(group: &str) -> String {
     reference_key(group, "")
 }
@@ -159,6 +162,52 @@ impl Reactor {
         }
         Ok(result)
     }
+    /// The same for operations after a checkpoint with this state.
+    /// `None` asks for a full replay, because a group changed the decisions
+    /// before the checkpoint.
+    pub(crate) async fn memberships_after(
+        &self,
+        checkpoint: &Checkpoint,
+        state: &Value,
+        actions: &[Action],
+        batch: &mut Commit,
+    ) -> Result<Option<BTreeMap<String, Membership>>> {
+        let mut result = BTreeMap::new();
+        let mut guards = vec![];
+        let times = actions.iter().map(|a| parse_millis(&a.timestamp_utc_ms));
+        let times = times.collect::<Result<Vec<_>>>()?;
+        let oldest = times.into_iter().min();
+        // An operation of the suffix cannot change the permissions.
+        let named = referenced_group_ids(&state[AUTH]);
+        for (group, known) in checkpoint.groups() {
+            let (revision, roster, next) = self.roster(group, known.changes, 1).await?;
+            let next = next.first().map(MemberChange::millis).transpose()?;
+            if !checkpoint.knows(group, roster.mark, next) {
+                return Ok(None);
+            }
+            guards.push((group, revision));
+            let members = if roster.mark.changes == 0 || !named.contains(group) {
+                Membership::unused(roster.mark)
+            } else if oldest > roster.latest {
+                // Only a purge in the meantime takes the state away.
+                let present = self.group_state(group).await?;
+                let present = present.ok_or_else(|| changed(group))?;
+                Membership::present(roster.mark, &present)
+            } else {
+                let (again, roster, changes) = self.roster(group, 0, u32::MAX).await?;
+                if again != revision {
+                    return Err(changed(group).into());
+                }
+                Membership::new(roster.mark, changes)?
+            };
+            result.insert(group.clone(), members);
+        }
+        for (group, revision) in guards {
+            batch.guard(MEMBERS, group, revision);
+        }
+        Ok(Some(result))
+    }
+
     /// Store what a write changed about the members of a group. `suffix` says
     /// that these changes only follow the stored ones. True if a document that
     /// names the group can be affected.
@@ -248,6 +297,18 @@ impl Reactor {
         Ok(())
     }
 
+    /// Whether the decisions before this checkpoint are the ones that its
+    /// groups give now.
+    pub(crate) async fn knows_groups(&self, checkpoint: &Checkpoint) -> Result<bool> {
+        for (group, known) in checkpoint.groups() {
+            let (_, roster, next) = self.roster(group, known.changes, 1).await?;
+            let next = next.first().map(MemberChange::millis).transpose()?;
+            if !checkpoint.knows(group, roster.mark, next) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     /// Mark the store for the conversion of its groups. The version that goes
     /// with it keeps an earlier release out from the first commit on.
     pub(crate) fn begin_groups(&self, batch: &mut Commit) {

@@ -272,6 +272,7 @@ impl Reactor {
             bindings: accounts,
             groups: self.memberships(&referenced, batch).await?,
         };
+        let marks = evidence.marks();
         let registry = self.registry();
         let key = key.clone();
         let options = self.config().replay;
@@ -284,12 +285,9 @@ impl Reactor {
                 replay.derive(&key, &history, &evidence)
             })
             .await?;
+        let checkpoint = ph_history::Checkpoint::from_projection(&projection, options, marks)?;
         let head = Head {
-            checkpoint: if referenced.is_empty() {
-                ph_history::Checkpoint::from_projection(&projection, self.config().replay)?
-            } else {
-                None
-            },
+            checkpoint,
             document: projection.document.without_links(),
             links: Linked::default(),
             targets: projection.targets.clone(),
@@ -385,7 +383,6 @@ impl Reactor {
         let key = &input.key;
         if let Some(head) = previous
             && let Some(checkpoint) = head.checkpoint.as_ref()
-            && head.groups.is_empty()
             && head.document.key() == *key
             && checkpoint.can_append(self.config().replay, actions)
         {
@@ -396,12 +393,15 @@ impl Reactor {
                     .store()
                     .has_operations(&key.document_id, &key.branch, &ids)
                     .await?
+                && let Some(groups) = self
+                    .memberships_after(checkpoint, &head.document.state, actions, batch)
+                    .await?
             {
                 let registry = self.registry();
                 let options = self.config().replay;
                 let evidence = Evidence {
                     bindings: input.bindings.clone(),
-                    groups: Default::default(),
+                    groups,
                 };
                 let mut next = head.clone();
                 next.bindings.clear();

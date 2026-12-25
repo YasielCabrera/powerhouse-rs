@@ -2,7 +2,7 @@
 //! cache. The signed log is always sufficient to reconstruct it. An upgrade
 //! belongs to the prefix, so an operation that sorts before it needs a replay.
 use crate::{
-    Delta, Document, Evidence, History, Projection, Replay, ReplayOptions, Targets,
+    Delta, Document, Evidence, GroupMark, History, Projection, Replay, ReplayOptions, Targets,
     replay::is_migration,
 };
 use anyhow::{Context, Result};
@@ -24,11 +24,30 @@ pub struct Checkpoint {
     options: ReplayOptions,
     /// A RETRACT received before its target can rewrite a future append.
     forward: BTreeMap<String, BTreeSet<String>>,
+    /// The groups that the permissions of the prefix named at any time, and
+    /// how much of their changes the decisions about the prefix know.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    groups: BTreeMap<String, GroupMark>,
     checksum: String,
 }
 impl Checkpoint {
     pub fn matches(&self, options: ReplayOptions) -> bool {
         self.options == options
+    }
+    pub fn groups(&self) -> &BTreeMap<String, GroupMark> {
+        &self.groups
+    }
+    /// Whether the decisions about the prefix are still the ones of a replay.
+    /// `now` is the present mark of the group, and `next` the time of the first
+    /// change that this checkpoint does not know. A change decides about later
+    /// operations only.
+    pub fn knows(&self, group: &str, now: GroupMark, next: Option<i64>) -> bool {
+        self.groups.get(group).is_some_and(|known| {
+            *known == now
+                || (known.generation == now.generation
+                    && known.changes < now.changes
+                    && next.is_some_and(|time| time > self.through))
+        })
     }
     /// Cover everything except the links, which can be stored apart.
     fn seal(&self, doc: &Document, targets: &BTreeMap<String, Targets>) -> Result<String> {
@@ -39,6 +58,18 @@ impl Checkpoint {
         }
     }
     fn sum(&self, doc: &Document, targets: &BTreeMap<String, Targets>) -> Result<String> {
+        if !self.groups.is_empty() {
+            return state_hash(&json!([
+                3,
+                self.through,
+                self.through_action,
+                self.options,
+                self.forward,
+                self.groups,
+                doc,
+                targets
+            ]));
+        }
         if let Some(last) = &self.through_action {
             return state_hash(&json!([
                 2,
@@ -73,8 +104,12 @@ impl Checkpoint {
         }
         Ok(())
     }
-    /// Construct only from a complete replay with current group evidence.
-    pub fn from_projection(p: &Projection, options: ReplayOptions) -> Result<Option<Self>> {
+    /// Construct only from a complete replay with this evidence.
+    pub fn from_projection(
+        p: &Projection,
+        options: ReplayOptions,
+        groups: BTreeMap<String, GroupMark>,
+    ) -> Result<Option<Self>> {
         // An upgrade can name more operations than this log has, for example
         // while a peer still sends them. The next ones then sort before it.
         let incomplete = |op: &Operation| {
@@ -93,6 +128,7 @@ impl Checkpoint {
             through_action: None,
             options,
             forward: BTreeMap::new(),
+            groups,
             checksum: String::new(),
         };
         for op in &p.rows {
@@ -134,7 +170,8 @@ impl Checkpoint {
     }
     /// Compare a stored checkpoint to a full rebuild. A v1 checkpoint has
     /// no action ID suffix. Its checksum still covers the complete v1
-    /// fields, the rebuilt document and the retraction targets.
+    /// fields, the rebuilt document and the retraction targets. The marks of
+    /// the groups can be older, if the later changes decide about nothing.
     pub fn agrees_with(
         &self,
         current: &Self,
@@ -142,7 +179,8 @@ impl Checkpoint {
         targets: &BTreeMap<String, Targets>,
     ) -> bool {
         self == current
-            || (self.through_action.is_none()
+            || ((self.through_action.is_none() || self.through_action == current.through_action)
+                && self.groups.keys().eq(current.groups.keys())
                 && self.through == current.through
                 && self.options == current.options
                 && self.forward == current.forward
@@ -189,8 +227,10 @@ impl Replay<'_> {
     ///
     /// The caller must verify that the operation IDs are absent in every
     /// physical stream of this document and guard the head and affected
-    /// stream revisions on commit. Group-dependent heads use full replay. For
-    /// a group document, `membership` holds only the changes of the suffix.
+    /// stream revisions on commit. For every group of the checkpoint, the
+    /// caller also verifies that the checkpoint `knows` it, supplies its
+    /// members and guards them. For a group document, `membership` holds only
+    /// the changes of the suffix.
     pub fn append_new(
         &self,
         checkpoint: &Checkpoint,
@@ -202,7 +242,7 @@ impl Replay<'_> {
         self.options.check()?;
         if !checkpoint.can_append(self.options, actions)
             || !checkpoint.valid(doc, targets)
-            || !evidence.groups.is_empty()
+            || !checkpoint.groups.keys().eq(evidence.groups.keys())
         {
             return Ok(None);
         }
@@ -210,6 +250,7 @@ impl Replay<'_> {
         let mut delta = History::default().plan(&key, actions.to_vec(), 0)?;
         let mut revisions = doc.revisions.clone();
         let mut next = checkpoint.clone();
+        next.groups = evidence.marks();
         for row in &mut delta.rows {
             let scope = &row.action.scope;
             row.index = doc
