@@ -3,7 +3,9 @@
 // WebSocket. docs/operations.md describes the results.
 //
 //   npm run load                      under two minutes
+//   npm run load -- --profile soak    15 minutes, with tokens of one minute
 //   npm run load -- --profile long    10,000 documents, 200 drives, 100 clients
+//   npm run load -- --profile day     the same for 24 hours, with less memory
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
@@ -29,6 +31,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { createServer } from "node:net";
 import { failures, growth, thin } from "./load/verdict.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -50,6 +53,36 @@ const profiles = {
     workflows: 1,
     uploads: 1,
     creates: 0.5,
+    replicas: 8,
+    slow: 0,
+    "token-seconds": 3600,
+    "restart-at": 0,
+    "max-memory-mb": 2048,
+    "max-client-memory-mb": 1024,
+  },
+  // Everything that a day has, in a quarter of an hour: tokens end, a
+  // subscriber falls behind, the server starts again, and memory has to stop
+  // growing.
+  soak: {
+    clients: 20,
+    drives: 20,
+    documents: 400,
+    minutes: 15,
+    session: 60,
+    edits: 30,
+    "local-edits": 10,
+    reads: 20,
+    lists: 10,
+    history: 5,
+    workflows: 2,
+    uploads: 1,
+    creates: 0.1,
+    replicas: 10,
+    slow: 1,
+    "token-seconds": 60,
+    "restart-at": 3,
+    "max-memory-mb": 700,
+    "max-client-memory-mb": 700,
   },
   long: {
     clients: 100,
@@ -65,11 +98,27 @@ const profiles = {
     workflows: 1,
     uploads: 0.5,
     creates: 0.05,
+    replicas: 100,
+    slow: 0,
+    "token-seconds": 3600,
+    "restart-at": 0,
+    "max-memory-mb": 2048,
+    "max-client-memory-mb": 2048,
   },
+};
+profiles.day = {
+  ...profiles.long,
+  minutes: 1440,
+  replicas: 25,
+  slow: 1,
+  "restart-at": 90,
+  "max-memory-mb": 750,
+  "max-client-memory-mb": 750,
 };
 const help = `Usage: npm run load -- [options]
 
-  --profile short|long    Sizes and rates (short)
+  --profile short|soak|long|day
+                          Sizes and rates (short)
   --store sqlite|postgres PostgreSQL needs initdb and pg_ctl on PATH (sqlite)
   --clients --drives --documents --minutes
                           Sizes, instead of those of the profile
@@ -77,9 +126,16 @@ const help = `Usage: npm run load -- [options]
   --creates               Requests per second of all clients together
   --upload-kb N           Size of an uploaded file (64)
   --sync-seconds N        Time between two exchanges of a replica (2)
-  --session N             Seconds until a client is replaced by a new one
+  --replicas N            How many clients also have a store of their own
+  --session N             Seconds until a client moves to another drive, with a
+                          new replica if it has one
+  --slow N                More subscribers, which are slower than the edits
+  --token-seconds N       How long a token is valid. The clients renew it
+  --restart-at N          Start the server again after N minutes (0 is never)
   --seed N                Repeats the same choices (1)
-  --max-memory-mb N       Stop when the server uses more (2048)
+  --max-memory-mb N       Stop when the server uses more
+  --max-client-memory-mb N
+                          Stop when the clients use more
   --max-store-gb N        Stop when the store is larger (20)
   --min-free-gb N         Stop when the disk has less room (5)
   --directory PATH        Folder for the temporary data (target/load)
@@ -87,11 +143,12 @@ const help = `Usage: npm run load -- [options]
   --no-build              Use the programs of an earlier build
   --server FILE           Test this ph-switchboard, for example an older one
   --keep                  Keep the data of the server
+  --keep-going            Continue after an error. The run still fails
 
 Stop a run early with Ctrl+C. It then still compares the documents.
 Press it again to stop at once.`;
 const numbers = [...Object.keys(profiles.short), "upload-kb", "sync-seconds"]
-  .concat("seed", "max-memory-mb", "max-store-gb", "min-free-gb")
+  .concat("seed", "max-store-gb", "min-free-gb")
   .map((name) => [name, { type: "string" }]);
 const { values } = parseArgs({
   options: {
@@ -102,6 +159,7 @@ const { values } = parseArgs({
     "no-build": { type: "boolean" },
     server: { type: "string" },
     keep: { type: "boolean" },
+    "keep-going": { type: "boolean" },
     help: { type: "boolean" },
     ...Object.fromEntries(numbers),
   },
@@ -110,14 +168,14 @@ if (values.help) {
   console.log(help);
   process.exit(0);
 }
-if (!profiles[values.profile]) throw Error("--profile is short or long");
+if (!profiles[values.profile])
+  throw Error("--profile is short, soak, long or day");
 if (!["sqlite", "postgres"].includes(values.store))
   throw Error("--store is sqlite or postgres");
 const size = {
   "upload-kb": 64,
   "sync-seconds": 2,
   seed: 1,
-  "max-memory-mb": 2048,
   "max-store-gb": 20,
   "min-free-gb": 5,
   ...profiles[values.profile],
@@ -127,8 +185,13 @@ for (const [name] of numbers)
     size[name] = Number(values[name]);
     if (!(size[name] >= 0)) throw Error(`--${name} needs a number`);
   }
+size.replicas = Math.min(size.replicas, size.clients);
+if (size["restart-at"] >= size.minutes) size["restart-at"] = 0;
 const plan = {
   clients: size.clients,
+  replicas: size.replicas,
+  slow: size.slow,
+  tokenSeconds: size["token-seconds"],
   drives: size.drives,
   documents: size.documents,
   seed: size.seed,
@@ -326,12 +389,14 @@ function database() {
 function lines(child) {
   const waiting = [];
   const seen = [];
-  const listeners = [];
+  const listeners = {};
   let closed = false;
   createInterface({ input: child.stdout })
     .on("line", (line) => {
       const value = JSON.parse(line);
-      if (value.sample) return listeners.forEach((f) => f(value.sample));
+      // What a program says by itself is not the answer to a command.
+      for (const kind of ["sample", "error", "event"])
+        if (value[kind]) return listeners[kind]?.(value[kind]);
       const next = waiting.shift();
       if (next) next.resolve(value);
       else seen.push(value);
@@ -341,7 +406,7 @@ function lines(child) {
       for (const next of waiting) next.reject(Error("the program ended"));
     });
   return {
-    onSample: (f) => listeners.push(f),
+    on: (kind, listener) => (listeners[kind] = listener),
     next: () =>
       seen.length
         ? Promise.resolve(seen.shift())
@@ -374,6 +439,24 @@ const system = Object.fromEntries(
 );
 
 const token = randomBytes(24).toString("hex");
+/**
+ * A free port that no system gives to a connection by itself. Otherwise a
+ * client could take the port of the server while that one starts again.
+ */
+async function freePort() {
+  for (;;) {
+    const port = 20000 + Math.floor(Math.random() * 10000);
+    const probe = createServer().listen(port, "127.0.0.1");
+    const free = await once(probe, "listening").then(
+      () => true,
+      () => false,
+    );
+    if (!free) continue;
+    probe.close();
+    await once(probe, "close");
+    return port;
+  }
+}
 async function serve(config, environment) {
   const log = createWriteStream(join(folder, "server.log"), { flags: "a" });
   const start = Date.now();
@@ -447,6 +530,8 @@ try {
   };
   result.options = { profile: values.profile, store: values.store, ...size };
 
+  plan.folder = join(folder, "replicas");
+  mkdirSync(plan.folder);
   const clients = spawn(
     program(`examples/load_clients`),
     [JSON.stringify(plan)],
@@ -455,6 +540,26 @@ try {
   cleanups.push(() => end(clients));
   const answers = lines(clients);
   const tell = (command) => clients.stdin.write(JSON.stringify(command) + "\n");
+  const reported = new Set();
+  answers.on("error", ({ kind, code, text }) => {
+    if (reported.size < 20)
+      progress(`ERROR ${text}${code ? ` (code ${code})` : ""}`);
+    reported.add(text);
+    if (!values["keep-going"] && !stopped) {
+      stopped = `the first error, in ${kind}: ${text}`;
+      interrupt();
+    }
+  });
+  /** Something that the run cannot pass any more. */
+  function hopeless(reason) {
+    if (!result.failures.includes(reason)) {
+      progress(`ERROR ${reason}`);
+      result.failures.push(reason);
+    }
+    if (values["keep-going"] || stopped) return;
+    stopped = reason;
+    interrupt();
+  }
   const ask = async (command) => {
     tell(command);
     return (await answers.next()).done;
@@ -485,7 +590,7 @@ try {
         systemModels: true,
         ...(pg && { postgresEnv: "LOAD_DATABASE" }),
       },
-      server: { host: "127.0.0.1", port: 0, metrics: true },
+      server: { host: "127.0.0.1", port: await freePort(), metrics: true },
       authorization: {
         policy: "DOCUMENT_PERMISSIONS",
         admins: [administrator],
@@ -515,6 +620,10 @@ try {
     }),
   );
   let server = await serve(config, environment);
+  let earlierErrors = 0;
+  const serverLog = () =>
+    read(join(folder, "server.log")).split("\n").filter(Boolean);
+  const isError = (line) => /\bERROR\b|panicked at/.test(line);
   result.store = pg ? `PostgreSQL ${pg.version}` : "SQLite";
   const stored = () =>
     bytes(data) - bytes(join(data, "attachments")) + (pg ? bytes(pg.data) : 0);
@@ -561,13 +670,25 @@ try {
     const reason =
       line.server.memoryMb > size["max-memory-mb"]
         ? `the server uses ${line.server.memoryMb} MB of memory`
-        : line.storeMb + line.attachmentsMb > size["max-store-gb"] * 1024
-          ? `the store has ${line.storeMb} MB`
-          : free < size["min-free-gb"]
-            ? `the disk has only ${round(free)} GB of room`
-            : undefined;
+        : line.clients.memoryMb > size["max-client-memory-mb"]
+          ? `the clients use ${line.clients.memoryMb} MB of memory`
+          : line.storeMb + line.attachmentsMb > size["max-store-gb"] * 1024
+            ? `the store has ${line.storeMb} MB`
+            : free < size["min-free-gb"]
+              ? `the disk has only ${round(free)} GB of room`
+              : undefined;
     if (reason && !stopped) {
       stopped = reason;
+      interrupt();
+    }
+    // The verdict counts these at the end.
+    if (values["keep-going"] || stopped) return;
+    const logged = serverLog().find(isError);
+    if (logged) stopped = `the server logged an error: ${logged}`;
+    else if (line.serverErrors)
+      stopped = `the server answered ${line.serverErrors} requests with an error`;
+    if (stopped) {
+      progress(`ERROR ${stopped}`);
       interrupt();
     }
   }
@@ -588,16 +709,42 @@ try {
     stopped = `it could not measure: ${error.message}`;
     interrupt();
   };
-  answers.onSample((requests) => {
+  // The clients wait while the server starts again.
+  const again = async () => {
+    const paused = new Promise((resolve) => answers.on("event", resolve));
+    tell({ op: "pause" });
+    await paused;
+    try {
+      // A new process counts from 0.
+      earlierErrors += (await metrics(server.url)).serverErrors;
+      const code = await end(server.child, "SIGTERM");
+      if (code !== 0) hopeless(`the server ended with ${code}`);
+      server = await serve(config, environment);
+      result.restartInRunSeconds = round(server.seconds, 2);
+      progress(`started the server again in ${result.restartInRunSeconds} s`);
+    } finally {
+      // Without a server they fail, but they must not wait for ever.
+      tell({ op: "resume" });
+    }
+  };
+  let restart = size["restart-at"] * 60;
+  answers.on("sample", (requests) => {
     const measured = pending.then(async () => {
       const line = await sample(requests);
       samples.push(line);
       guard(line);
+      if (restart && line.at >= restart && !stopped) {
+        restart = 0;
+        await again();
+        // The processor time of a new process starts at 0.
+        last = undefined;
+      }
       const errors = Object.values(line.errors).reduce((a, b) => a + b, 0);
       const edit = line.requests.edit;
       progress(
         `${line.at} s of the run, ${line.operations} operations, server ` +
           `${line.server.memoryMb} MB and ${line.server.processors} processors, ` +
+          `clients ${line.clients.memoryMb} MB, ` +
           `store ${line.storeMb} MB, flush ${line.diskFlushMs} ms, edit p95 ${edit?.p95} ms, ${errors} errors`,
       );
     });
@@ -606,6 +753,12 @@ try {
   progress(`runs ${plan.clients} clients for ${size.minutes} minutes`);
   result.run = await ask({ op: "run", seconds, report });
   await pending;
+  result.expected = {
+    // A client renews its token after at most 80 percent of its life.
+    renewal: size["token-seconds"] < size.minutes * 60,
+    slow: size.slow > 0,
+    restart: size["restart-at"] > 0,
+  };
   result.samples = thin(samples, 120);
   const flushes = samples.map((line) => line.diskFlushMs).sort((a, b) => a - b);
   result.diskFlushMs = {
@@ -625,6 +778,9 @@ try {
 
   progress("compares the documents");
   result.check = await ask({ op: "check" });
+  // Errors after the last edit count too.
+  for (const name of ["errors", "messages", "ends"])
+    result.run[name] = result.check[name];
 
   // Requests of one client on a quiet server.
   result.quiet = {};
@@ -659,12 +815,12 @@ try {
   server = await serve(config, environment);
   result.restartSeconds = round(server.seconds, 2);
   result.restarted = await ask({ op: "restarted", url: server.url });
-  const log = read(join(folder, "server.log")).split("\n").filter(Boolean);
+  const log = serverLog();
   result.server = {
-    errors: serverErrors,
+    errors: earlierErrors + serverErrors,
     logLines: log.length,
     firstLogLines: log.slice(0, 20),
-    errorLines: log.filter((line) => /\bERROR\b|panicked at/.test(line)),
+    errorLines: log.filter(isError),
   };
 } catch (error) {
   result.failures.push(error.message);
@@ -672,6 +828,8 @@ try {
   await cleanup();
 }
 result.failures.push(...failures(result));
+if (result.run)
+  progress(`ended subscriptions: ${JSON.stringify(result.run.ends)}`);
 if (stopped) result.failures.push(`the run ended early: ${stopped}`);
 result.passed = result.failures.length === 0;
 writeFileSync(values.output, JSON.stringify(result, null, 2) + "\n");

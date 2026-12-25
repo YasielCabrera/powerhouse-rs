@@ -4,38 +4,52 @@
 //! Each client has its own account, key, HTTP connections, WebSocket and
 //! replica. The commands come as JSON lines on standard input, and each answer
 //! is one JSON line.
-use anyhow::{Context, Result, bail, ensure};
-use futures::{StreamExt, future::try_join_all, stream};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use futures::{StreamExt, TryStreamExt, future::try_join_all, stream};
 use ph_identity::{AppKey, Claims, Credentials};
 use ph_sdk::{
     Action, CancellationToken, Client as Local, DocumentKey, GLOBAL, Reactor, system_models,
 };
 use ph_signing::{Identity, User};
+use ph_store_sqlite::SqliteStore;
 use ph_sync::{Remote, SyncManager};
-use ph_sync_graphql::Graphql;
+use ph_sync_graphql::{Changes, Graphql, Refused};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{BufRead, Write},
+    io::{BufRead, ErrorKind, Write},
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{task::JoinSet, time::MissedTickBehavior};
+use tokio::{
+    sync::{Mutex as AsyncMutex, RwLock, RwLockReadGuard, Semaphore, mpsc::UnboundedReceiver},
+    task::JoinSet,
+    time::MissedTickBehavior,
+};
 
 // As in the server.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[global_allocator]
 static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const TOKEN_SECONDS: u64 = 3600;
 /// The accepted edits that the end of the run looks for on the server.
 const KEPT_EDITS: usize = 20_000;
+/// The most texts of errors that a run keeps. An endless list of different
+/// ones would be a leak of its own.
+const TEXTS: usize = 100;
+/// The server does not tell when a subscription starts. After this time, no
+/// change can get lost between it and an answer.
+const STARTS: Duration = Duration::from_secs(1);
+/// An event that comes later than this counts as lost.
+const LATE: Duration = Duration::from_secs(30);
+/// After a restart, a subscriber can still report the time without a server.
+const GRACE: Duration = Duration::from_secs(3);
 /// A replica that does not agree with the server after this time differs.
 const SETTLE: Duration = Duration::from_secs(120);
 
@@ -44,6 +58,14 @@ const SETTLE: Duration = Duration::from_secs(120);
 #[serde(rename_all = "camelCase")]
 struct Plan {
     clients: usize,
+    /// How many of the clients also have a replica, with its store on the disk.
+    replicas: usize,
+    /// More subscribers, which take their events slower than they come.
+    slow: usize,
+    /// How long the token of a client is valid.
+    token_seconds: u64,
+    /// For the stores of the replicas.
+    folder: PathBuf,
     drives: usize,
     documents: usize,
     seed: u64,
@@ -62,6 +84,12 @@ struct Plan {
     upload_bytes: usize,
     /// The type of a drive.
     drive_model: String,
+}
+impl Plan {
+    /// Edits per second, on the server and in replicas.
+    fn edits(&self) -> f64 {
+        (self.edits_per_second + self.local_edits_per_second).max(1.)
+    }
 }
 
 // Results
@@ -105,6 +133,8 @@ struct Results {
     recent: BTreeMap<&'static str, Histogram>,
     errors: BTreeMap<&'static str, u64>,
     messages: BTreeMap<String, u64>,
+    /// Why the server ended subscriptions that the client then opened again.
+    ends: BTreeMap<String, u64>,
 }
 #[derive(Clone, Default)]
 struct Meter(Arc<Mutex<Results>>);
@@ -114,14 +144,20 @@ impl Meter {
         results.total.entry(kind).or_default().add(spent);
         results.recent.entry(kind).or_default().add(spent);
     }
+    /// Count an error, and tell the first one of each text at once.
     fn fail(&self, kind: &'static str, error: &anyhow::Error) {
         let mut results = self.0.lock().unwrap();
         *results.errors.entry(kind).or_default() += 1;
-        // An endless list of different texts would be a leak of its own.
         let text = format!("{kind}: {error:#}");
-        if results.messages.len() < 100 || results.messages.contains_key(&text) {
-            *results.messages.entry(text).or_default() += 1;
+        if let Some(count) = results.messages.get_mut(&text) {
+            *count += 1;
+        } else if results.messages.len() < TEXTS {
+            let _ = say(json!({"error":{"kind":kind,"code":code(error),"text":text}}));
+            results.messages.insert(text, 1);
         }
+    }
+    fn end(&self, reason: String) {
+        *self.0.lock().unwrap().ends.entry(reason).or_default() += 1;
     }
     /// Time a request from the moment that it was due. A request that had to
     /// wait for a slow one before it counts with the time of its wait.
@@ -156,8 +192,27 @@ impl Meter {
             })
             .collect();
         json!({"seconds":(seconds * 10.).round() / 10.,"requests":requests,
-            "errors":results.errors,"messages":results.messages})
+            "errors":results.errors,"messages":results.messages,"ends":results.ends})
     }
+}
+
+/// The code that the server gave to an error.
+fn code(error: &anyhow::Error) -> Option<&str> {
+    error.downcast_ref::<Refused>()?.code.as_deref()
+}
+/// Whether the server said that it ends a subscription, and why. Without its
+/// word the connection broke, which is an error.
+fn announced(error: &anyhow::Error) -> Option<&str> {
+    code(error).filter(|code| {
+        [
+            "UNAUTHENTICATED",
+            "credential-revoked",
+            "SUBSCRIPTION_LAGGED",
+            "SERVER_SHUTDOWN",
+            "shutdown",
+        ]
+        .contains(code)
+    })
 }
 
 /// A repeatable choice. The load needs no good randomness.
@@ -206,23 +261,26 @@ impl Account {
         };
         Identity::from_key(self.key.signing_key(), "Load test", user)
     }
-    fn bearer(&self) -> Result<String> {
+    fn bearer(&self, seconds: u64) -> Result<String> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
         let key = &self.key;
-        Ok(key.bearer(&self.address, "eip155", 1, now, TOKEN_SECONDS, None)?)
+        Ok(key.bearer(&self.address, "eip155", 1, now, seconds, None)?)
     }
     /// A token for each request, made again before it ends.
-    fn tokens(self: &Arc<Self>) -> impl Fn() -> Result<String> + Send + Sync + 'static {
+    fn tokens(
+        self: &Arc<Self>,
+        seconds: u64,
+    ) -> impl Fn() -> Result<String> + Send + Sync + 'static {
         let account = self.clone();
         let last: Mutex<Option<(Instant, String)>> = Mutex::default();
         move || {
             let mut last = last.lock().unwrap();
             if let Some((made, token)) = &*last
-                && made.elapsed().as_secs() < TOKEN_SECONDS / 2
+                && made.elapsed().as_secs() < seconds / 2
             {
                 return Ok(token.clone());
             }
-            let token = account.bearer()?;
+            let token = account.bearer(seconds)?;
             *last = Some((Instant::now(), token.clone()));
             Ok(token)
         }
@@ -255,6 +313,9 @@ impl Kept {
     }
 }
 
+/// The number of edits of each document.
+type State = Arc<[(usize, u32)]>;
+
 /// A drive and its documents.
 #[derive(Clone, Debug)]
 struct Drive {
@@ -275,6 +336,20 @@ struct Load {
     /// When each goal was sent, for the time until a subscriber hears of it.
     sent: Mutex<HashMap<String, Instant>>,
     sessions: AtomicU64,
+    /// A number for each document, to keep what subscribers heard small.
+    numbers: Mutex<HashMap<String, usize>>,
+    /// The documents that somebody edited during the run.
+    edited: Mutex<HashSet<usize>>,
+    /// The last read of all documents, and when it started.
+    state: AsyncMutex<(Option<Instant>, State)>,
+    /// What each subscriber knows, for the comparison at the end.
+    subscribers: Mutex<Vec<Arc<Heard>>>,
+    /// Each request holds it to read. The run takes it to write while the
+    /// server starts again.
+    gate: RwLock<()>,
+    restarting: AtomicBool,
+    /// The slow subscribers catch up at the end of the run.
+    hurry: AtomicBool,
     /// The place in `drives` of the drive that each client works with.
     homes: Vec<AtomicUsize>,
     http: reqwest::Client,
@@ -302,7 +377,10 @@ fn request(kind: &str) -> &str {
             "query($id:String!){workflowRuntime{runsPage(workflowId:$id,paging:{limit:25}){items{id status}}}}"
         }
         "changes" => {
-            "subscription{documentChanges(search:{type:\"lab/sprint\"}){type documents{id state}}}"
+            "subscription{documentChanges(search:{type:\"lab/sprint\"}){type documents{id state revisionsList{scope revision}}}}"
+        }
+        "revisions" => {
+            "query($parent:String!,$cursor:String){findDocuments(search:{type:\"lab/sprint\",parentId:$parent},paging:{limit:500,cursor:$cursor}){items{id revisionsList{scope revision}} hasNextPage cursor}}"
         }
         _ => unreachable!("unknown request"),
     }
@@ -316,14 +394,15 @@ impl Load {
     fn connect_to(&self, server: &str, client: usize) -> Result<Graphql> {
         let url = format!("{server}/graphql/r");
         let peer = Graphql::with_timeout(&url, Duration::from_secs(60))?;
-        Ok(peer.authenticated(self.accounts[client].tokens()))
+        Ok(peer.authenticated(self.accounts[client].tokens(self.plan.token_seconds)))
     }
     async fn ask(&self, peer: &Graphql, kind: &str, input: Value, field: &str) -> Result<Value> {
         peer.request(request(kind), input, field).await
     }
     /// The drive that a client works with. Four clients share a drive, and so
     /// edit the same documents. The next session of each moves to another drive,
-    /// so that no document gets all edits of a long run.
+    /// so that no drive gets all edits of a long run. A replica needs longer to
+    /// open the longer the history of its drive is.
     fn home(&self, client: usize) -> &Drive {
         &self.drives[self.homes[client].load(Ordering::Relaxed)]
     }
@@ -399,7 +478,46 @@ impl Load {
         let action = Action::new("SET_GOAL", json!({"goal":goal}));
         (goal, action)
     }
+    fn number(&self, document: &str) -> usize {
+        let mut numbers = self.numbers.lock().unwrap();
+        let next = numbers.len();
+        match numbers.get(document) {
+            Some(number) => *number,
+            None => *numbers.entry(document.into()).or_insert(next),
+        }
+    }
+    /// The documents of all drives with their number of edits.
+    async fn revisions(&self, peer: &Graphql) -> Result<Vec<(usize, u32)>> {
+        let drives = stream::iter(0..self.drives.len())
+            .map(|drive| self.revisions_of(peer, &self.drives[drive].id));
+        let drives: Vec<Vec<_>> = drives.buffer_unordered(4).try_collect().await?;
+        Ok(drives.concat())
+    }
+    async fn revisions_of(&self, peer: &Graphql, drive: &str) -> Result<Vec<(usize, u32)>> {
+        let (mut found, mut cursor) = (vec![], Value::Null);
+        loop {
+            let input = json!({"parent":drive,"cursor":cursor});
+            let page = self.ask(peer, "revisions", input, "findDocuments").await?;
+            for document in page["items"].as_array().into_iter().flatten() {
+                let id = document["id"].as_str().context("missing id")?;
+                found.push((self.number(id), revision(document)));
+            }
+            if page["hasNextPage"] != true {
+                return Ok(found);
+            }
+            cursor = page["cursor"].clone();
+        }
+    }
+    /// Wait while the server starts again. True if the caller waited.
+    async fn pass(&self) -> (RwLockReadGuard<'_, ()>, bool) {
+        match self.gate.try_read() {
+            Ok(pass) => (pass, false),
+            Err(_) => (self.gate.read().await, true),
+        }
+    }
     fn keep(&self, document: &str, action: &str) {
+        let number = self.number(document);
+        self.edited.lock().unwrap().insert(number);
         self.kept.lock().unwrap().add(Edit {
             document: document.into(),
             action: action.into(),
@@ -433,7 +551,7 @@ impl Load {
         for part in bytes.chunks_mut(8) {
             part.copy_from_slice(&random.next().to_le_bytes()[..part.len()]);
         }
-        let token = account.bearer()?;
+        let token = account.bearer(self.plan.token_seconds)?;
         let url = format!("{}/attachments/reservations", self.url);
         let named = json!({"fileName":"load.bin","mimeType":"application/octet-stream"});
         let request = self.http.post(&url).header("authorization", &token);
@@ -449,6 +567,17 @@ impl Load {
         Ok(())
     }
 }
+/// The number of edits of a document.
+fn revision(document: &Value) -> u32 {
+    let scopes = document["revisionsList"].as_array();
+    let global = scopes
+        .into_iter()
+        .flatten()
+        .find(|row| row["scope"] == GLOBAL);
+    global
+        .and_then(|row| row["revision"].as_u64())
+        .unwrap_or_default() as u32
+}
 async fn accepted(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
     let response = request.send().await?;
     let status = response.status();
@@ -458,8 +587,12 @@ async fn accepted(request: reqwest::RequestBuilder) -> Result<reqwest::Response>
     bail!("HTTP {status}: {}", response.text().await?)
 }
 
-/// The replica of a client, which a process on another computer would have.
+/// The replica of a client, which a process on another computer would have. Its
+/// store is on the disk, as in a native app. In memory, the replicas of a long
+/// run would keep the history of all drives many times.
 struct Replica {
+    store: SqliteStore,
+    file: PathBuf,
     client: usize,
     drive: Drive,
     remote: Remote,
@@ -468,16 +601,21 @@ struct Replica {
     transport: Graphql,
 }
 impl Replica {
-    fn new(load: &Load, client: usize) -> Result<Self> {
+    async fn open(load: &Load, client: usize) -> Result<Self> {
         let mut registry = ph_examples::registry()?;
         system_models::register(&mut registry)?;
-        let reactor = Reactor::builder(registry)
-            .identity(load.accounts[client].signer())
-            .build()?;
         let session = load.sessions.fetch_add(1, Ordering::Relaxed);
         let id = format!("load-{client}-{session}");
+        let file = load.plan.folder.join(format!("{id}.sqlite3"));
+        let store = SqliteStore::open(&file).await?;
+        let reactor = Reactor::builder(registry)
+            .identity(load.accounts[client].signer())
+            .store(Arc::new(store.clone()))
+            .build()?;
         let drive = load.home(client).clone();
         Ok(Self {
+            store,
+            file,
             client,
             remote: Remote::drive(&id, &drive.id),
             drive,
@@ -505,7 +643,29 @@ impl Replica {
         load.keep(&key.document_id, &id);
         Ok(())
     }
-    /// Exchange until neither side has more.
+    /// The client goes away, with everything that it had.
+    async fn close(self) -> Result<()> {
+        self.store.close().await;
+        for end in ["", "-wal", "-shm"] {
+            let mut file = self.file.clone().into_os_string();
+            file.push(end);
+            match std::fs::remove_file(file) {
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+    /// Exchange until the server has every edit of this replica. Others go on,
+    /// so there can always be news from them.
+    async fn deliver(&self) -> Result<()> {
+        let start = Instant::now();
+        while self.exchange().await?.pending > 0 {
+            ensure!(start.elapsed() < SETTLE, "the edits do not arrive");
+        }
+        Ok(())
+    }
+    /// Exchange until neither side has more, when nobody edits.
     async fn settle(&self) -> Result<()> {
         let start = Instant::now();
         loop {
@@ -570,8 +730,16 @@ async fn every(
     let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + phase, period);
     timer.set_missed_tick_behavior(MissedTickBehavior::Burst);
     while let Some(due) = stop.run_until_cancelled(timer.tick()).await {
+        let (_pass, waited) = load.pass().await;
+        let mut due = due.into_std();
+        if waited {
+            // The time without a server does not count.
+            due = Instant::now();
+            // Without a new phase, all clients would send at the same time.
+            timer.reset_after(period.mul_f64(random.below(1000) as f64 / 1000.));
+        }
         let work = actor.act(load, kind, &mut random);
-        load.meter.time(kind, due.into_std(), work).await;
+        load.meter.time(kind, due, work).await;
     }
 }
 
@@ -583,7 +751,7 @@ async fn replicate(
     stop: &CancellationToken,
     mut random: Random,
 ) -> Option<Replica> {
-    let edits = load.plan.clients as f64 / load.plan.local_edits_per_second;
+    let edits = load.plan.replicas as f64 / load.plan.local_edits_per_second;
     // The first sessions have different lengths, so that they do not all end at
     // the same time.
     let mut length = load.plan.session * (random.below(1000) + 1) as f64 / 1000.;
@@ -591,11 +759,16 @@ async fn replicate(
     while !stop.is_cancelled() {
         load.move_on(client, sessions);
         let opened = async {
-            let replica = Replica::new(load, client)?;
-            replica.exchange().await?;
-            Ok(replica)
+            let (_pass, _) = load.pass().await;
+            let start = Instant::now();
+            let opened = async {
+                let replica = Replica::open(load, client).await?;
+                replica.exchange().await?;
+                Ok(replica)
+            };
+            load.meter.time("open", start, opened).await
         };
-        let Some(replica) = load.meter.time("open", Instant::now(), opened).await else {
+        let Some(replica) = opened.await else {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         };
@@ -615,7 +788,11 @@ async fn replicate(
             return Some(replica);
         }
         // The server has every edit before the replica goes away.
-        let last = replica.settle();
+        let (_pass, _) = load.pass().await;
+        let last = async {
+            replica.deliver().await?;
+            replica.close().await
+        };
         load.meter.time("close", Instant::now(), last).await;
         length = load.plan.session;
         sessions += 1;
@@ -623,28 +800,223 @@ async fn replicate(
     None
 }
 
-async fn listen(load: &Load, client: usize, stop: &CancellationToken) {
-    while !stop.is_cancelled() {
-        let events = async {
-            let peer = load.connect(client)?;
-            let opened = peer.subscribe(request("changes"), json!({}), "documentChanges");
-            let mut events = opened.await?;
-            while let Some(event) = events.next().await {
-                let event = event?;
-                for document in event["documents"].as_array().into_iter().flatten() {
-                    let goal = document["state"][GLOBAL]["goal"].as_str();
-                    let sent = goal.and_then(|goal| load.sent.lock().unwrap().get(goal).copied());
-                    if let Some(sent) = sent {
-                        load.meter.add("event", sent.elapsed());
-                    }
-                }
-            }
-            bail!("the subscription ended")
-        };
-        if let Some(Err::<(), _>(error)) = stop.run_until_cancelled(events).await {
-            load.meter.fail("event", &error);
-            tokio::time::sleep(Duration::from_secs(1)).await;
+/// What a subscriber does about the end of its token.
+#[derive(Clone, Copy, PartialEq)]
+enum Habit {
+    /// It subscribes again in time, and ends the old subscription after that.
+    Renews,
+    /// The server ends the subscription, and then it subscribes again.
+    Forgets,
+    /// It takes its events slowly, until the server ends the subscription.
+    Slow,
+}
+/// What one subscriber knows: the number of edits of each document.
+struct Heard {
+    name: String,
+    revisions: Mutex<Vec<u32>>,
+}
+impl Heard {
+    fn hear(&self, document: usize, revision: u32) {
+        let mut known = self.revisions.lock().unwrap();
+        if known.len() <= document {
+            known.resize(document + 1, 0);
         }
+        // An answer can be older than an event that came before it.
+        known[document] = known[document].max(revision);
+    }
+    /// How many of these documents have changes that it did not hear of.
+    fn behind(&self, state: &[(usize, u32)]) -> usize {
+        let known = self.revisions.lock().unwrap();
+        let has = |document: usize| known.get(document).copied().unwrap_or_default();
+        state.iter().filter(|(id, last)| has(*id) < *last).count()
+    }
+}
+struct Subscriber<'a> {
+    load: &'a Load,
+    client: usize,
+    habit: Habit,
+    heard: Arc<Heard>,
+}
+impl Subscriber<'_> {
+    fn note(&self, event: &Value) {
+        for document in event["documents"].as_array().into_iter().flatten() {
+            if let Some(id) = document["id"].as_str() {
+                self.heard.hear(self.load.number(id), revision(document));
+            }
+            // The time of a slow one says nothing about the server.
+            let goal = document["state"][GLOBAL]["goal"].as_str();
+            let goal = goal.filter(|_| self.habit != Habit::Slow);
+            let sent = goal.and_then(|goal| self.load.sent.lock().unwrap().get(goal).copied());
+            if let Some(sent) = sent {
+                self.load.meter.add("event", sent.elapsed());
+            }
+        }
+    }
+    /// A subscription, and when to replace it.
+    async fn open(&self) -> Result<(Changes, tokio::time::Instant)> {
+        let life = match self.habit {
+            // Otherwise its token would end before it is far enough behind.
+            Habit::Slow => self.load.plan.token_seconds.max(3600),
+            _ => self.load.plan.token_seconds,
+        };
+        let account = self.load.accounts[self.client].clone();
+        let url = format!("{}/graphql/r", self.load.url);
+        let peer = Graphql::with_timeout(&url, Duration::from_secs(60))?;
+        let peer = peer.authenticated(move || account.bearer(life));
+        let mut query = request("changes").to_owned();
+        if self.habit == Habit::Slow {
+            // Megabytes wait on the way to a slow client. If they need more
+            // than 10 seconds, the server takes the client for a lost one and
+            // cannot say why it ends the connection. So the client takes about
+            // 3 MB per second, also when there are few edits.
+            let copies = (25_000. / self.load.plan.edits()).clamp(250., 2500.) as usize;
+            let copies: String = (0..copies).map(|n| format!("copy{n}:state ")).collect();
+            query = query.replace("{id state", &format!("{{{copies} id state"));
+        }
+        // Not all at once.
+        let early = Duration::from_secs(life).mul_f64(0.2 + 0.2 * (self.client % 10) as f64 / 10.);
+        let renew = tokio::time::Instant::now() + Duration::from_secs(life) - early;
+        let events = peer.subscribe(&query, json!({}), "documentChanges").await?;
+        Ok((events, renew))
+    }
+    /// The state of all documents, some time after a new subscription. After a
+    /// restart all subscribers need it at once, and the same one is good for
+    /// each that asked before the read started.
+    async fn state(&self) -> Result<State> {
+        tokio::time::sleep(STARTS).await;
+        let asked = Instant::now();
+        let mut last = self.load.state.lock().await;
+        if last.0.is_none_or(|started| started < asked) {
+            let started = Instant::now();
+            let peer = self.load.connect(self.client)?;
+            *last = (Some(started), self.load.revisions(&peer).await?.into());
+        }
+        Ok(last.1.clone())
+    }
+    /// The subscription was open all the time, so its own events have to bring
+    /// this state. The number of documents for which they did not.
+    async fn wait_for(&self, state: &[(usize, u32)], events: &mut Changes) -> Result<usize> {
+        let limit = tokio::time::Instant::now() + LATE;
+        loop {
+            let behind = self.heard.behind(state);
+            if behind == 0 {
+                return Ok(0);
+            }
+            match tokio::time::timeout_at(limit, events.next()).await {
+                Ok(event) => self.note(&event.context("the subscription ended without a reason")??),
+                Err(_) => return Ok(behind),
+            }
+        }
+    }
+    /// Follow the changes until the server ends the subscription. `ended` is
+    /// the end of the one before, and `ready` waits for the first one.
+    async fn follow(
+        &self,
+        ended: &mut Option<Instant>,
+        ready: &mut Option<Arc<Semaphore>>,
+    ) -> Result<()> {
+        let (mut events, mut renew) = self.open().await?;
+        if let Some(ready) = ready.take() {
+            // Nobody edits before all subscribers are ready.
+            tokio::time::sleep(STARTS).await;
+            ready.add_permits(1);
+        } else {
+            // Everything that changed while there was no subscription.
+            for &(document, revision) in self.state().await?.iter() {
+                self.heard.hear(document, revision);
+            }
+            if let Some(since) = ended.take() {
+                self.load.meter.add("resume", since.elapsed());
+            }
+        }
+        let accepted = || self.load.kept.lock().unwrap().seen;
+        let (before, mut taken) = (accepted(), 0);
+        loop {
+            let due = tokio::time::sleep_until(renew);
+            let event = tokio::select! {
+                event = events.next() => event,
+                () = due, if self.habit == Habit::Renews => {
+                    // Until here the old subscription is still open.
+                    let since = Instant::now();
+                    let (next, later) = self.open().await?;
+                    let state = self.state().await?;
+                    self.load.meter.add("renew", since.elapsed());
+                    let missed = self.wait_for(&state, &mut events).await?;
+                    if missed > 0 {
+                        let error = anyhow!("a subscription left out changes of {missed} documents");
+                        self.load.meter.fail("event", &error);
+                    }
+                    for &(document, revision) in state.iter() {
+                        self.heard.hear(document, revision);
+                    }
+                    (events, renew) = (next, later);
+                    continue;
+                }
+            };
+            self.note(&event.context("the subscription ended without a reason")??);
+            taken += 1;
+            // Half as fast as the edits. A client that takes even less loses
+            // its connection before the server can say why.
+            while self.habit == Habit::Slow
+                && !self.load.hurry.load(Ordering::Relaxed)
+                && accepted() - before < 2 * taken
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+async fn listen(
+    load: &Load,
+    client: usize,
+    habit: Habit,
+    ready: Arc<Semaphore>,
+    stop: &CancellationToken,
+) {
+    let name = match habit {
+        Habit::Slow => format!("slow subscriber {client}"),
+        _ => format!("subscriber {client}"),
+    };
+    let heard = Arc::new(Heard {
+        name,
+        revisions: Mutex::default(),
+    });
+    load.subscribers.lock().unwrap().push(heard.clone());
+    let subscriber = Subscriber {
+        load,
+        client,
+        habit,
+        heard,
+    };
+    let (mut ended, mut ready) = (None, Some(ready));
+    while !stop.is_cancelled() {
+        let follow = Box::pin(subscriber.follow(&mut ended, &mut ready));
+        let Some(result) = stop.run_until_cancelled(follow).await else {
+            return;
+        };
+        let Err(error) = result else { continue };
+        let restarting = load.restarting.load(Ordering::Relaxed);
+        match announced(&error) {
+            Some(reason) => load.meter.end(reason.into()),
+            // The server is away. The next attempt or a later one finds it.
+            None if restarting => {}
+            None if habit == Habit::Slow && error.downcast_ref::<Refused>().is_none() => {
+                load.meter.end("connection lost".into());
+            }
+            None => {
+                let who = match habit {
+                    Habit::Slow => "a slow subscriber",
+                    _ => "a subscriber",
+                };
+                load.meter.fail("event", &error.context(who));
+            }
+        }
+        ended.get_or_insert_with(Instant::now);
+        if let Some(ready) = ready.take() {
+            // The run already failed, and the others must not wait for it.
+            ready.add_permits(1);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
@@ -707,7 +1079,7 @@ async fn online(load: &Load, client: usize, stop: &CancellationToken, mut random
         anyhow::Ok(Online {
             client,
             peer: load.connect(client)?,
-            runtime: runtime.authenticated(load.accounts[0].tokens()),
+            runtime: runtime.authenticated(load.accounts[0].tokens(load.plan.token_seconds)),
         })
     };
     let actor = match open() {
@@ -729,7 +1101,22 @@ async fn online(load: &Load, client: usize, stop: &CancellationToken, mut random
         let seconds = plan.clients as f64 / rate;
         every(load, stop, kind, seconds, random.next(), &actor)
     });
-    futures::future::join_all(work).await;
+    // The sessions of a replica move a client that has one.
+    let sessions = async {
+        if client < plan.replicas {
+            std::future::pending::<()>().await;
+        }
+        let mut sessions = 0;
+        loop {
+            load.move_on(client, sessions);
+            sessions += 1;
+            tokio::time::sleep(Duration::from_secs_f64(plan.session)).await;
+        }
+    };
+    tokio::select! {
+        _ = futures::future::join_all(work) => {}
+        () = sessions => {}
+    }
 }
 
 /// Look for the kept edits in the histories of a server.
@@ -769,21 +1156,62 @@ fn say(value: Value) -> Result<()> {
     Ok(out.flush()?)
 }
 
+/// Hold all requests back while `scripts/load.mjs` starts the server again.
+async fn pause(load: &Load, turns: &mut UnboundedReceiver<bool>) -> Result<()> {
+    while let Some(paused) = turns.recv().await {
+        if !paused {
+            continue;
+        }
+        load.restarting.store(true, Ordering::Relaxed);
+        let closed = load.gate.write().await;
+        say(json!({"event":"paused"}))?;
+        while turns.recv().await == Some(true) {}
+        drop(closed);
+        tokio::time::sleep(GRACE).await;
+        load.restarting.store(false, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// What is still open after the last edit.
+#[derive(Default)]
+struct Open {
+    replicas: Vec<Replica>,
+    listeners: JoinSet<()>,
+    /// Ends the listeners.
+    quiet: CancellationToken,
+}
 async fn run(
     load: &Arc<Load>,
     seconds: f64,
     report: f64,
     stop: &CancellationToken,
-) -> Result<Vec<Replica>> {
+) -> Result<Open> {
     let mut random = Random(load.plan.seed);
-    let mut replicas = JoinSet::new();
-    let mut others = JoinSet::new();
-    for client in 0..load.plan.clients {
+    let mut open = Open::default();
+    let (mut replicas, mut others) = (JoinSet::new(), JoinSet::new());
+    let ready = Arc::new(Semaphore::new(0));
+    let Plan { clients, slow, .. } = load.plan;
+    for client in 0..clients + slow {
+        let habit = match client {
+            _ if client >= clients => Habit::Slow,
+            // One of ten, and one of a small number.
+            _ if client % 10 == 9 || clients < 10 && client + 1 == clients => Habit::Forgets,
+            _ => Habit::Renews,
+        };
+        let (own, ready, end) = (load.clone(), ready.clone(), open.quiet.clone());
+        let account = client % clients;
+        open.listeners.spawn(async move {
+            Box::pin(listen(&own, account, habit, ready, &end)).await;
+        });
+    }
+    let _ = ready.acquire_many((clients + slow) as u32).await?;
+    for client in 0..clients {
         let mut fork = || Random(random.next());
         let (own, end, seed) = (load.clone(), stop.clone(), fork());
-        replicas.spawn(async move { Box::pin(replicate(&own, client, &end, seed)).await });
-        let (own, end) = (load.clone(), stop.clone());
-        others.spawn(async move { Box::pin(listen(&own, client, &end)).await });
+        if client < load.plan.replicas {
+            replicas.spawn(async move { Box::pin(replicate(&own, client, &end, seed)).await });
+        }
         let (own, end, seed) = (load.clone(), stop.clone(), fork());
         others.spawn(async move { Box::pin(online(&own, client, &end, seed)).await });
     }
@@ -805,19 +1233,48 @@ async fn run(
     while let Some(done) = others.join_next().await {
         done?;
     }
-    let mut open = vec![];
     while let Some(replica) = replicas.join_next().await {
-        open.extend(replica?);
+        open.replicas.extend(replica?);
     }
     Ok(open)
 }
 
-/// Compare every replica with the server after the last edit.
-async fn check(load: &Load, replicas: &[Replica]) -> Result<Value> {
+/// The changes that a subscriber did not hear of, after some time to do so.
+async fn unheard(load: &Load) -> Result<Vec<String>> {
+    // Nobody edits now, so these numbers are the last ones.
+    let mut last = load.revisions(&load.connect(0)?).await?;
+    let edited = load.edited.lock().unwrap().clone();
+    last.retain(|(document, _)| edited.contains(document));
+    let start = Instant::now();
+    loop {
+        let mut behind = vec![];
+        for subscriber in load.subscribers.lock().unwrap().iter() {
+            let missed = subscriber.behind(&last);
+            if missed > 0 {
+                behind.push(format!("{}: {missed} documents", subscriber.name));
+            }
+        }
+        if behind.is_empty() || start.elapsed() > SETTLE {
+            return Ok(behind);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Compare every replica and every subscriber with the server after the last
+/// edit.
+async fn check(load: &Load, open: &mut Open) -> Result<Value> {
+    let replicas = &open.replicas;
     // The first round sends the last edits, and the second one gets those of
     // the other clients.
     for _ in 0..2 {
         try_join_all(replicas.iter().map(Replica::settle)).await?;
+    }
+    load.hurry.store(true, Ordering::Relaxed);
+    let unheard = unheard(load).await?;
+    open.quiet.cancel();
+    while let Some(done) = open.listeners.join_next().await {
+        done?;
     }
     let mut different = HashSet::new();
     for replica in replicas {
@@ -828,8 +1285,13 @@ async fn check(load: &Load, replicas: &[Replica]) -> Result<Value> {
         .flat_map(|replica| load.documents(&replica.drive))
         .collect();
     let (edits, missing) = missing(load, &load.url).await?;
+    let subscribers = load.subscribers.lock().unwrap().len();
+    // An error can still come after the last edit.
+    let late = load.meter.report(1., true);
     Ok(
         json!({"replicas":replicas.len(),"documents":documents.len(),"different":different,
+        "subscribers":subscribers,"unheard":unheard,
+        "errors":late["errors"],"messages":late["messages"],"ends":late["ends"],
         "acceptedEdits":load.kept.lock().unwrap().seen,"checkedEdits":edits,"missingEdits":missing}),
     )
 }
@@ -864,6 +1326,10 @@ async fn main() -> Result<()> {
         plan.clients > 0 && plan.drives > 0 && plan.documents >= plan.drives,
         "expected clients, drives and at least one document for each drive"
     );
+    ensure!(
+        (1..=plan.clients).contains(&plan.replicas) && plan.token_seconds > 0,
+        "expected one or more replicas, not more than clients, and a life of the tokens"
+    );
     let accounts: Vec<_> = (0..plan.clients)
         .map(|n| Arc::new(Account::new(n)))
         .collect();
@@ -880,11 +1346,19 @@ async fn main() -> Result<()> {
         added: Mutex::default(),
         sent: Mutex::default(),
         sessions: AtomicU64::default(),
+        numbers: Mutex::default(),
+        edited: Mutex::default(),
+        state: AsyncMutex::default(),
+        subscribers: Mutex::default(),
+        gate: RwLock::default(),
+        restarting: AtomicBool::default(),
+        hurry: AtomicBool::default(),
         homes: (0..plan.clients).map(|_| AtomicUsize::new(0)).collect(),
         http: reqwest::Client::builder().no_proxy().build()?,
         plan,
     };
     let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let (turn, mut turns) = tokio::sync::mpsc::unbounded_channel();
     let stop = CancellationToken::new();
     let ended = stop.clone();
     std::thread::spawn(move || {
@@ -895,10 +1369,17 @@ async fn main() -> Result<()> {
             else {
                 break;
             };
-            // It must also reach a run that is in progress.
-            if command["op"] == "stop" {
-                ended.cancel();
-            } else if sender.send(command).is_err() {
+            // These must also reach a run that is in progress.
+            let taken = match command["op"].as_str() {
+                Some("stop") => {
+                    ended.cancel();
+                    true
+                }
+                Some("pause") => turn.send(true).is_ok(),
+                Some("resume") => turn.send(false).is_ok(),
+                _ => sender.send(command).is_ok(),
+            };
+            if !taken {
                 break;
             }
         }
@@ -921,19 +1402,21 @@ async fn main() -> Result<()> {
     say(json!({"done":filled}))?;
 
     let load = Arc::new(load);
-    let mut replicas = vec![];
+    let own = load.clone();
+    tokio::spawn(async move { pause(&own, &mut turns).await });
+    let mut open = Open::default();
     while let Some(command) = commands.recv().await {
         let number = |name: &str| command[name].as_f64().context("missing number");
         let done = match command["op"].as_str().unwrap_or_default() {
             "run" => {
                 let (seconds, report) = (number("seconds")?, number("report")?);
                 let start = Instant::now();
-                replicas = run(&load, seconds, report, &stop).await?;
+                open = Box::pin(run(&load, seconds, report, &stop)).await?;
                 let mut total = load.meter.report(start.elapsed().as_secs_f64(), true);
                 total["sessions"] = json!(load.sessions.load(Ordering::Relaxed));
                 total
             }
-            "check" => check(&load, &replicas).await?,
+            "check" => Box::pin(check(&load, &mut open)).await?,
             "restarted" => {
                 let url = command["url"].as_str().context("missing url")?;
                 let (edits, missing) = missing(&load, url).await?;
@@ -941,7 +1424,7 @@ async fn main() -> Result<()> {
             }
             "probe" => {
                 let kind = command["kind"].as_str().unwrap_or_default();
-                let replica = replicas.first().context("no replica")?;
+                let replica = open.replicas.first().context("no replica")?;
                 probe(&load, replica, kind, number("times")? as usize).await?
             }
             op => bail!("unknown command {op}"),
