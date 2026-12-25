@@ -29,6 +29,7 @@ function owner(options) {
       },
     },
     instance: {
+      forget() {},
       async attachment(session, method, options, bytes) {
         const args = JSON.parse(options);
         if (method === "grant" && host.refuse?.(args))
@@ -235,6 +236,7 @@ test("a page that opens a file does not hold up the worker", async (t) => {
     clients: new Set(),
     inflight: new Set(),
     accepted: new Set(),
+    leaving: new Set(),
     track: ReactorHost.prototype.track,
     call: async (session, method) => method,
   });

@@ -208,8 +208,29 @@ function neverFinish(parts) {
 }
 if (searchParams.has("space")) limitSpace(Number(searchParams.get("space")));
 if (searchParams.has("hold")) neverFinish(Number(searchParams.get("hold")));
+// What the pages of a test asked the Reactor for, and the size of the answers.
+let tally = { calls: {}, bytes: 0 };
+if (searchParams.has("tally")) {
+  const { call } = host;
+  host.call = async (id, method, args) => {
+    const value = await call.call(host, id, method, args);
+    tally.calls[method] = (tally.calls[method] ?? 0) + 1;
+    tally.bytes += JSON.stringify(value ?? null).length;
+    return value;
+  };
+}
+// The numbers since the last question, once nothing runs any more.
+async function count() {
+  for (let calm = 0; calm < 5; calm = host.inflight.size ? 0 : calm + 1)
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  const counted = tally;
+  tally = { calls: {}, bytes: 0 };
+  return counted;
+}
 async function open(port) {
   port.addEventListener("message", async (e) => {
+    if (e.data?.k === "test-tally")
+      port.postMessage({ k: "test-tallied", ...(await count()) });
     if (e.data?.k === "test-approve") approval.resolve();
     if (e.data?.k === "test-fill")
       await fill(e.data).then(

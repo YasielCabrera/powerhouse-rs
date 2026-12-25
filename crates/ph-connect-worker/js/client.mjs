@@ -5,6 +5,7 @@ import {
   MessageRouter,
   RPC_PROTOCOL_VERSION,
 } from "@powerhousedao/reactor/rpc";
+import { presence } from "./presence.mjs";
 export async function connect(
   port,
   {
@@ -22,6 +23,8 @@ export async function connect(
   const transport = createPortTransport(port);
   const router = new MessageRouter(crypto.randomUUID());
   router.attach(transport);
+  // The worker removes this connection when the page is gone.
+  presence().then((message) => message && port.postMessage(message));
   // The worker name that comes with a reload is the one to connect to next.
   const moved = Promise.withResolvers();
   const client = createReactorClientProxy(router, {

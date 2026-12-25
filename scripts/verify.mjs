@@ -468,6 +468,12 @@ if (profiles.has("browser")) {
       { PH_BROWSER: browser },
     );
     add(
+      browser + " several tabs",
+      node,
+      ["crates/ph-connect-worker/tests/tabs.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
       browser + " package processors",
       node,
       ["crates/ph-connect-worker/tests/processors.mjs"],

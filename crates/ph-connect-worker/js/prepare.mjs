@@ -1,4 +1,5 @@
 import { attachProfile } from "./profile.mjs";
+import { announce } from "./presence.mjs";
 import { localWorkspace } from "./support.mjs";
 import { showProblem } from "../../ph-connect/js/problem.mjs";
 
@@ -58,11 +59,13 @@ export async function prepareConnect({ namespace, version }) {
       // A page that listens early knows soon that it is not the right one.
       if (attempt === 1 && !(await earlierWorker(namespace)))
         await Promise.all(files.map(download));
-      return await attachProfile({
+      const signer = await attachProfile({
         namespace,
         owner: new SharedWorker(url, { name, type: "module" }),
         worker: own?.() ?? new Worker(keys, { type: "module" }),
       });
+      await announce("ph-reactor:" + namespace);
+      return signer;
     } catch (error) {
       // That worker retired. Connect reads the name of the next one.
       if (!error.workerGen || attempt === 3) {
