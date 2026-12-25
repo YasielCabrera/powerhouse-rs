@@ -233,12 +233,9 @@ fn operation(ui: &mut Ui, op: &Operation) {
 }
 
 #[cfg(test)]
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
-
-#[cfg(test)]
 mod tests {
-    use super::{watched::Watched, *};
+    use super::*;
+    use crate::watched::Watched;
     use crate::workspace::{Command, Workspace};
     use anyhow::Result;
     use ph_runtime::{Builder, Config};
@@ -286,7 +283,7 @@ mod tests {
             catalog.receive(&mut events);
             store.take();
             catalog.refresh(&client.read()).await?;
-            let data = ws.show(&catalog).await?;
+            let data = ws.show(&mut catalog).await?;
             assert_eq!(data.documents.len(), documents);
             assert_eq!(data.operations.len(), PAGE);
             assert_eq!(data.operations[0].action.input["goal"], "Goal 0");

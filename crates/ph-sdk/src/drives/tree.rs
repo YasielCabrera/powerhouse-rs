@@ -14,6 +14,25 @@ impl Drive {
         parent: Option<&str>,
         name: Option<&str>,
     ) -> Result<(Node, WriteSet)> {
+        let (copy, receipt) = self.copy_nodes(id, parent, name).await?;
+        Ok((self.node(&copy).await?, receipt))
+    }
+    /// Copy a file, or a folder with its content, without an answer with the
+    /// node. See [`Self::put_folder`]. It gives the ID of the copy.
+    pub async fn put_copy(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        name: &str,
+    ) -> Result<(String, WriteSet)> {
+        self.copy_nodes(id, parent, Some(name)).await
+    }
+    async fn copy_nodes(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<(String, WriteSet)> {
         let layout = self.records().await?;
         self.parent(&layout, parent).await?;
         let source = match name {
@@ -79,7 +98,7 @@ impl Drive {
             related.push(handle);
         }
         let primary = self.commit(changes).await?;
-        let root = self.node(copied.get(id).context("copy failed")?).await?;
+        let root = copied.remove(id).context("copy failed")?;
         Ok((root, WriteSet { primary, related }))
     }
 

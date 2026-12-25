@@ -64,6 +64,10 @@ impl Drive {
             .cloned()
             .context("NodeNotFoundError")
     }
+    /// Whether the drive has this folder now.
+    pub async fn has_folder(&self, id: &str) -> Result<bool> {
+        Ok(self.records().await?.folders().get(id).is_some())
+    }
     /// Check a parent folder without the documents of the drive.
     async fn parent(&self, layout: &DriveLayout, folder: Option<&str>) -> Result<()> {
         if let Some(folder) = folder

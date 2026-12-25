@@ -62,7 +62,6 @@ pub(crate) struct Shell {
     data: Arc<Snapshot>,
     history: History,
     /// The drives in the order of the rail.
-    drives: Arc<[Item]>,
     gradient: home::Gradient,
     assets: Assets,
     /// The open entry of the settings. The session does not remember it.
@@ -101,7 +100,6 @@ impl Shell {
         Self {
             history,
             session,
-            drives: drives(&data).into(),
             data,
             gradient: Default::default(),
             assets: Default::default(),
@@ -171,7 +169,6 @@ impl Shell {
                         self.settings = None;
                     }
                     self.history.follow(&data);
-                    self.drives = drives(&data).into();
                     self.data = data;
                 }
                 Update::Jobs(jobs) => {
@@ -408,23 +405,6 @@ impl Shell {
                     });
             });
     }
-}
-/// The drives as Connect lists them: each type for itself, and the oldest
-/// drive first.
-fn drives(data: &Snapshot) -> Vec<Item> {
-    let kind = |model: &str| match model {
-        ph_sdk::system_models::document_drive::ID => 0,
-        ph_drive::DRIVE => 1,
-        _ => 2,
-    };
-    let drives = data.documents.iter().filter(|item| is_drive(&item.model));
-    let mut drives: Vec<_> = drives.cloned().collect();
-    drives.sort_by(|a, b| {
-        let place = |item: &Item| (kind(&item.model), item.created.clone());
-        let key = |item: &Item| item.key.document_id.clone();
-        place(a).cmp(&place(b)).then_with(|| key(a).cmp(&key(b)))
-    });
-    drives
 }
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {

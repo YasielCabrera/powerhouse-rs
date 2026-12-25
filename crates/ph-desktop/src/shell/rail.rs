@@ -117,7 +117,7 @@ impl Shell {
     fn items(&mut self, ui: &mut Ui, size: Vec2) {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let data = self.data.clone();
-        for drive in self.drives.clone().iter() {
+        for drive in self.data.drives.clone().iter() {
             let glyph = drive_icon(&data, &drive.key);
             let active = data.prefs.drive.as_ref() == Some(&drive.key)
                 || data.prefs.selected.as_ref() == Some(&drive.key);

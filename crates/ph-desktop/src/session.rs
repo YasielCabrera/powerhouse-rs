@@ -115,8 +115,8 @@ impl Start {
     }
     pub async fn read(ws: &Workspace) -> Result<Self> {
         let events = ws.runtime.reactor().subscribe();
-        let catalog = ws.catalog().await?;
-        let initial = ws.show(&catalog).await?;
+        let mut catalog = ws.catalog().await?;
+        let initial = ws.show(&mut catalog).await?;
         Ok(Self {
             events,
             catalog,
@@ -273,7 +273,7 @@ async fn actor(
         catalog.receive(&mut events);
         let snapshot = async {
             catalog.refresh(&ws.runtime.client.read()).await?;
-            ws.show(&catalog).await
+            ws.show(&mut catalog).await
         };
         match snapshot.await {
             Ok(snapshot) => {

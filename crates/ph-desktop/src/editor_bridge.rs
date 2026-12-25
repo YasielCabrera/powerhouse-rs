@@ -1,6 +1,6 @@
 //! The editor sees authorized snapshots. Private keys, credentials, storage
 //! handles and network clients remain in the native process.
-use crate::workspace::Preferences;
+use crate::{catalog::Catalog, workspace::Preferences};
 use anyhow::{Result, ensure};
 use ph_drive::{Kind, Node};
 use ph_runtime::Runtime;
@@ -47,7 +47,7 @@ pub(crate) async fn snapshot(
     prefs: &Preferences,
     selected: Option<&Document>,
     drive: Option<&Document>,
-    nodes: &[Node],
+    catalog: &Catalog,
 ) -> Result<Option<Value>> {
     let Some(doc) = selected else { return Ok(None) };
     let ty = &doc.header.document_type;
@@ -63,9 +63,12 @@ pub(crate) async fn snapshot(
     if editor.options["readDrive"] == true
         && let Some(drive) = drive
         && drive.header.branch == doc.header.branch
+        && let nodes = catalog.nodes()
         && nodes.iter().filter(file).any(|n| n.id == doc.header.id)
+        && let view = rt.client.read()
+        // Only such an editor gets the links of the drive.
+        && let Some(drive) = view.get(&drive.key()).await?
     {
-        let view = rt.client.read();
         let mut allowed = BTreeSet::new();
         let mut siblings = vec![];
         types.insert(drive.header.document_type.clone());
