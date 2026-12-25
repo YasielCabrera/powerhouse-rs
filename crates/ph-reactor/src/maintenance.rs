@@ -1,6 +1,6 @@
 use crate::{
     Change, Document, DocumentKey, Event, HEAD, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor,
-    VIEW,
+    State, VIEW,
     admission::check_signature,
     check::{SavedRows, rebuilt_through},
     conflict,
@@ -234,7 +234,7 @@ impl Reactor {
             let (p, mut head) = self.derive(key, log, &mut batch).await?;
             self.move_accounts(&old, &mut batch).await?;
             self.aliases(&mut batch, key, Some(&old), &head).await?;
-            if !self.keyframe_issues(key).await?.is_empty() {
+            if self.2 == State::Converting || !self.keyframe_issues(key).await?.is_empty() {
                 self.purge_keyframes(key, &mut batch).await?;
             }
             head.index_references(&mut batch, false);

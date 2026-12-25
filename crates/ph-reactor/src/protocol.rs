@@ -1,7 +1,7 @@
 //! Fleet-wide options. Authority belongs to the operator, never to a sync
 //! message, a co-resident package or an untrusted document.
 use crate::{
-    QUEUE, Reactor, ReplayOptions, Store,
+    QUEUE, Reactor, ReplayOptions, State, Store,
     links::{RECORDS, VERSION},
 };
 use anyhow::{Context, Result, ensure};
@@ -186,6 +186,9 @@ impl Reactor {
             && pinned(self.store().as_ref(), self.config().replay).await?
         {
             self.0.profile_checked.store(true, Ordering::Release);
+        }
+        if self.2 == State::Converting {
+            return Ok(());
         }
         // Boxed, because every read holds this future and nearly none needs it.
         Box::pin(self.upgrade_records()).await
