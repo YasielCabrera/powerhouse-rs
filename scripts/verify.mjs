@@ -398,6 +398,7 @@ if (source) {
     "scripts/desktop-look.mjs",
     "--check",
   );
+  add("Toolbar in a package editor", node, ["interop/editor-toolbar.mjs"]);
   add("Host export and replay flags", node, ["interop/host.mjs"]);
   add("Metric names and labels", node, ["interop/metric-labels.mjs"]);
   add("Live host launch and stop", node, ["interop/host-run.mjs"]);
