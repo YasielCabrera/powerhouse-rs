@@ -51,6 +51,11 @@ pub struct Picture {
     pub look: theme::Look,
     /// The names of the drives in a new workspace.
     pub drives: Vec<String>,
+    /// The place to show: `settings`, or the name of a drive. The start screen
+    /// without it.
+    pub page: Option<String>,
+    /// Where the pointer is.
+    pub pointer: Option<egui::Pos2>,
 }
 
 type EditorFactory = Box<dyn Fn() -> Box<dyn Editor>>;
@@ -70,6 +75,7 @@ pub struct Desktop {
     measure: Option<Duration>,
     picture: Option<Picture>,
     initial_size: [f32; 2],
+    min_size: [f32; 2],
     files: Vec<PathBuf>,
 }
 impl Desktop {
@@ -93,6 +99,7 @@ impl Desktop {
             measure: None,
             picture: None,
             initial_size: [1200., 780.],
+            min_size: [720., 520.],
             files: vec![],
         }
         .editor(editor::SprintEditor::default)
@@ -186,7 +193,6 @@ impl Desktop {
     pub fn run(mut self) -> Result<()> {
         let editors = std::mem::take(&mut self.editors);
         let smoke = self.smoke.take();
-        let title = self.title.clone();
         let testing = smoke.is_some();
         let account = testing && !self.runtime.config.memory;
         let sharing = self.smoke_sharing;
@@ -197,32 +203,42 @@ impl Desktop {
         let temporary = config.memory.then(tempfile::tempdir).transpose()?;
         let folder = temporary.as_ref().map_or(&*config.data_dir, |t| t.path());
         let folder = std::path::absolute(folder)?.join("webview");
-        let (file, look, drives) = match self.picture.take() {
-            Some(picture) => (Some(picture.file), Some(picture.look), picture.drives),
-            None => Default::default(),
-        };
+        let picture = self.picture.take();
+        let still = picture
+            .as_ref()
+            .map(|picture| smoke::Still::new(picture.file.clone()).pointer(picture.pointer));
+        let page = picture.as_ref().and_then(|picture| picture.page.clone());
+        let settings = page.as_deref() == Some("settings");
+        self.min_size = [360., 480.];
         self.run_window(
             async |ws| {
-                if let Some(look) = look {
-                    ws.prefs.look = look;
-                }
-                for name in drives {
+                let Some(picture) = picture else {
+                    return Ok(());
+                };
+                ws.prefs.look = picture.look;
+                for name in picture.drives {
                     let client = &ws.runtime.client;
-                    client.create_named(ph_drive::DRIVE, &name).await?;
+                    let drive = client.create_named(ph_drive::DRIVE, &name).await?;
+                    if page.as_ref() == Some(&name) {
+                        ws.prefs.drive = Some(drive.key());
+                    }
                 }
                 Ok(())
             },
             move |_, session| {
                 let web = web::Editors::new(web::approved(&session.packages)?, folder);
-                Ok(Box::new(shell::Shell::new(
+                let mut shell = shell::Shell::new(
                     session,
-                    title,
                     editors,
                     web,
                     smoke.map(|p| smoke::Smoke::new(p, tx, account, sharing).export(export)),
                     measure,
-                    file.map(smoke::Still::new),
-                )))
+                    still,
+                );
+                if settings {
+                    shell.open_settings();
+                }
+                Ok(Box::new(shell))
             },
         )?;
         if let Some(folder) = temporary {
@@ -288,7 +304,7 @@ impl Desktop {
         })?;
         let viewport = egui::ViewportBuilder::default()
             .with_inner_size(self.initial_size)
-            .with_min_inner_size([720., 520.])
+            .with_min_inner_size(self.min_size)
             .with_title(&self.title);
         // The logo of egui would take the place of the icon in the bundle, and
         // macOS keeps it in memory with 8 MB.

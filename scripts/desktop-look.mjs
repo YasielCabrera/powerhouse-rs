@@ -41,6 +41,18 @@ const installed = (part, name) => {
   while (!existsSync(join(folder, "package.json"))) folder = dirname(folder);
   return folder;
 };
+// The pictures of the account button.
+for (const name of [
+  "powerhouse-rounded",
+  "renown-short",
+  "renown-short-dark",
+  "renown-short-hover",
+  "renown-short-hover-dark",
+])
+  put(
+    `assets/pictures/${name}.png`,
+    readFileSync(join(design, "assets", `${name}.png`)),
+  );
 const constant = (name) =>
   name
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")

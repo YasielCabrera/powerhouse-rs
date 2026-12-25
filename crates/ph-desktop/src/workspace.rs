@@ -144,6 +144,7 @@ pub struct Item {
     pub title: String,
     pub model: String,
     pub modified: String,
+    pub created: String,
 }
 impl From<&Document> for Item {
     fn from(doc: &Document) -> Self {
@@ -152,6 +153,7 @@ impl From<&Document> for Item {
             title: doc.header.name.clone(),
             model: doc.header.document_type.clone(),
             modified: doc.header.last_modified_at_utc_iso.clone(),
+            created: doc.header.created_at_utc_iso.clone(),
         }
     }
 }
