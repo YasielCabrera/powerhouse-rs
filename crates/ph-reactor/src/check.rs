@@ -172,7 +172,13 @@ impl SavedRows {
     /// The rows whose hash is not the one of this replay, in its order.
     fn differing(&self, rows: &[Operation]) -> Vec<Differing> {
         let mut latest = 0;
-        let mut other_decision = false;
+        // Another decision about an upgrade can move it behind these rows.
+        let mut other_decision = rows.iter().any(|op| {
+            op.action.kind == "UPGRADE_DOCUMENT"
+                && self
+                    .get(op)
+                    .is_some_and(|saved| saved.denied != op.denied_reason)
+        });
         let mut found = vec![];
         for op in rows {
             let Some(saved) = self.get(op) else {
@@ -312,8 +318,8 @@ impl Reactor {
     }
 
     /// A record that cannot be read is a problem of its document. A store that
-    /// does not answer ends the check.
-    async fn readable<T>(&self, result: Result<T>) -> Result<Result<T>> {
+    /// does not answer ends the work.
+    pub(crate) async fn readable<T>(&self, result: Result<T>) -> Result<Result<T>> {
         match result {
             Err(e) if e.is::<StoreError>() && self.store().head().await.is_err() => Err(e),
             result => Ok(result),
@@ -517,11 +523,15 @@ impl Reactor {
             open.retain(|row| row.among(&then).is_some());
         }
         uncertain.append(&mut open);
-        if grouped {
-            // Later changes of a group decide again about earlier operations.
-            wrong.retain(|row| !row.other_decision);
-            uncertain.retain(|row| !row.other_decision);
-        }
+        // Later changes of a group decide again about earlier operations, and
+        // this version did so once about the upgraded documents.
+        let decided = match upgrades.len() {
+            0 | 1 => 0,
+            _ => self.decided_through().await?,
+        };
+        let expected = |row: &Differing| row.other_decision && (grouped || row.ordinal <= decided);
+        wrong.retain(|row| !expected(row));
+        uncertain.retain(|row| !expected(row));
 
         let through = self.store().get(SETTINGS, REBUILDS).await?.value;
         let through = rebuilt_through(through.as_ref());

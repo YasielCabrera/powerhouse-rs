@@ -43,6 +43,7 @@ mod refusal;
 pub use readonly::ReadOnlyModel;
 pub use refusal::is_outage;
 mod telemetry;
+mod upgrades;
 pub use telemetry::{Failure, Observation, Observer, notify};
 mod view;
 pub use admission::{Admission, SignerTrust, check_signature};
@@ -198,6 +199,9 @@ pub struct Reactor(Arc<Inner>, Arc<LocalAuthor>, State);
 enum State {
     Durable,
     Ahead,
+    /// Only the conversion of an earlier store has this handle. It must not
+    /// wait for itself.
+    Converting,
 }
 struct LocalAuthor {
     identity: Identity,

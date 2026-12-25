@@ -4,8 +4,11 @@
 use anyhow::{Context, Result};
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_reactor::{Action, Config, Creation, DocumentKey, Job, MemoryStore, Reactor, Store};
+use ph_signing::{Identity, User};
 use ph_store::{Commit, Snapshot};
-use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, millis_iso, parse_millis, timestamp};
+use ph_wire::{
+    AUTH, Coordinates, DOCUMENT, GLOBAL, LOCAL, Operation, Row, millis_iso, parse_millis, timestamp,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -66,9 +69,15 @@ fn open_counted(store: Arc<dyn Store>, calls: &Arc<AtomicUsize>) -> Result<React
         keyframes: serde_json::from_value(json!({"default":{"interval":4}}))?,
         ..Config::default()
     };
+    // Every account in these tests is the one that the signature names.
+    let trust = |action: &Action| {
+        let user = &json!(action)["context"]["signer"]["user"];
+        Ok(user["address"].as_str().map(str::to_owned))
+    };
     Reactor::builder(registry)
         .config(config)
         .store(store)
+        .trust(Arc::new(trust))
         .build()
 }
 
@@ -487,6 +496,99 @@ async fn writes_around_upgrades_equal_a_full_replay() -> Result<()> {
     }
     assert_eq!(r.verify_projections().await?, 1);
     Ok(())
+}
+
+fn allow(id: &str, address: &str, scope: &str) -> Value {
+    json!({"id":id,"effect":"allow","description":"","principal":{"address":address},
+        "capability":{"can":"execute","scope":scope}})
+}
+
+/// An operation as another peer sends it, without the checks of a local write.
+fn from_peer(author: &Reactor, key: &DocumentKey, mut action: Action) -> Result<Row> {
+    let identity = author.identity();
+    identity.sign_for(&key.document_id, &key.branch, &mut action, "")?;
+    Ok(Row {
+        context: Coordinates {
+            document_id: key.document_id.clone(),
+            document_type: KIND.into(),
+            scope: action.scope.clone(),
+            branch: key.branch.clone(),
+            ordinal: 1,
+        },
+        operation: Operation::new(key, action),
+    })
+}
+
+async fn arrive(r: &Reactor, key: &DocumentKey, row: Row) -> Result<()> {
+    let rows = [row];
+    compare(r, &[key], async |r| r.ingest("peer", &rows).await).await
+}
+
+/// Permissions follow the time also around an upgrade, and a refused upgrade
+/// changes nothing. Every write and every past state equals a full replay.
+#[tokio::test]
+async fn permissions_around_upgrades_equal_a_full_replay() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let user = User {
+        address: "0xguest".into(),
+        ..r.identity().user().clone()
+    };
+    let guest_key = ph_identity::AppKey::generate();
+    let guest_identity = Identity::from_key(guest_key.signing_key(), "guest", user);
+    let bob = r.with_author(guest_identity, || Ok(()));
+    let me = r.identity().user().address.clone();
+    let guest = bob.identity().user().address.clone();
+    let mut clock = Clock::new()?;
+    let key = create(&r, KIND).await?;
+    let auth = |kind: &str, input: Value| Action::scoped(AUTH, kind, input);
+    let grants = [allow("a", &me, "*"), allow("b", &guest, GLOBAL)];
+    let mut late = vec![clock.fold(1)?];
+    let init = auth("INITIALIZE_AUTH", json!({"version":1,"grants":grants}));
+    both(&r, &[&key], clock.stamp(init)?).await?;
+    for from in 1..=2 {
+        for by in 0..3 {
+            arrive(&r, &key, from_peer(&bob, &key, clock.fold(by)?)?).await?;
+        }
+        late.push(clock.fold(20)?);
+        let far = json!({GLOBAL:1_000_000_000,AUTH:1});
+        let refused = from_peer(&bob, &key, clock.stamp(upgrading(&key, from, far))?)?;
+        arrive(&r, &key, refused).await?;
+        assert_eq!(r.replay(&key).await?.document.version(), from);
+        let remove = auth("REMOVE_GRANT", json!({"id":"b"}));
+        both(&r, &[&key], clock.stamp(remove)?).await?;
+        late.push(clock.fold(30)?);
+        arrive(&r, &key, from_peer(&bob, &key, clock.fold(4)?)?).await?;
+        let revisions = json!(r.replay(&key).await?.document.revisions);
+        both(&r, &[&key], clock.stamp(upgrading(&key, from, revisions))?).await?;
+        assert_eq!(r.replay(&key).await?.document.version(), from + 1);
+        arrive(&r, &key, from_peer(&bob, &key, clock.fold(5)?)?).await?;
+        let back = auth("SET_GRANT", json!({"grant":allow("b", &guest, GLOBAL)}));
+        both(&r, &[&key], clock.stamp(back)?).await?;
+        arrive(&r, &key, from_peer(&bob, &key, clock.fold(6)?)?).await?;
+        let target = r.local().targets(&key, GLOBAL).await?.undo_target;
+        let undo = Action::new("RETRACT", json!({"target":target}));
+        both(&r, &[&key], clock.stamp(undo)?).await?;
+    }
+    while let Some(action) = late.pop() {
+        arrive(&r, &key, from_peer(&bob, &key, action)?).await?;
+        arrive(&r, &key, from_peer(&bob, &key, clock.fold(9)?)?).await?;
+    }
+    // Two refused upgrades, two edits after each removal, and one late edit
+    // after each of them.
+    let rows = r.replay(&key).await?.rows;
+    let denied = rows.iter().filter(|row| row.denied_reason.is_some());
+    assert_eq!(denied.count(), 8);
+    for event in r
+        .store()
+        .document(&key.document_id, "main", 0, 1024)
+        .await?
+    {
+        if let Ok(past) = r.replay_through(&key, event.ordinal).await {
+            let cached = r.document_through(&key, event.ordinal).await?;
+            assert_eq!(cached, past.document, "{}", event.ordinal);
+        }
+    }
+    r.check().await?.passed()
 }
 
 #[tokio::test]

@@ -780,11 +780,19 @@ The command converts the old records, deletes expired receipts and gives the fre
 
 **The members of a group are stored as one record for each change now.** An earlier version stored the complete list again for each change. The first start converts these lists in small commits, also in the browser. A crash does no harm, because the next start goes on. After the conversion, the first edit of each document that names a group replays its history once. Later edits do not. If the server logs `cannot prepare group`, the old record is damaged. Edits that need this group then fail with `cannot be read`, until you stop the server and run `ph-rs rebuild`.
 
+**The permissions around a model upgrade are decided again once.** An earlier version decided about some operations by their place before or after an upgrade, and not by their time. A TypeScript peer decides by the time, and now this version does so too. The first start checks each document that has an upgrade and also permissions or a deletion. This includes every document with a refused upgrade. The result of such a document can change: an edit that was refused can count now, and one that counted can be refused. The signed operations stay as they are, and all other documents keep their results.
+
+- Each document is one small commit, also in the browser. After a stop, the next start goes on.
+- If the model of a document is not installed, or its operations cannot be read, the server logs `keeps its stored result until it can be replayed`. The next start that can replay it decides about it.
+- A document that had to wait because two people upgraded it before their peers synced continues at the start. This needs no command, but [the migration must accept its own result](../crates/ph-model/README.md#execution-and-evolution). In the log and in the dead letters its reason was `invalid upgrade chain`.
+
+[Upgrades of a document](differences.md#upgrades-of-a-document) lists what counts, and what is different in TypeScript.
+
 The first start also converts the rows of analytics sources, if analytics is on. The server moves them before it accepts requests. It writes "preparing the stored analytics rows for this version" to the log. Connect does it in the browser before the first use.
 
 **The permissions of each document have a record of their own now.** The first start of this version divides the one record of the earlier version, and the log says so. It keeps every permission and takes less than a second for some thousand documents. The start works for a server with document permissions and for all others.
 
-**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` ``, `this version cannot read the stored records, version 2` or an unsupported schema version. This holds from the first step of the conversion on. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
+**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` ``, `this version cannot read the stored records, version 3` or an unsupported schema version. This holds from the first step of the conversion on. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
 
 ### Tested load
 
@@ -2088,7 +2096,7 @@ Error: found 2 problems:
 * **An operation is missing or its signature is wrong.** The document cannot be replayed. Restore a backup of the store.
 * **The saved hash of an operation is wrong.** The replay does not use this hash, so the document is correct. The same line appears for one more cause: the reducer of an application changed without a new version of its model. A restore and an import accept such a store and only log the hash.
 
-The command compares the operations that count now. It does not compare the hash of a row that a later reorder replaced. A late operation in another scope can change the state behind rows that are stored already. These rows keep the hash of the time when they were written, and the command takes that into account. A later change of a group can decide again about earlier operations of a document. The command does not compare the hashes after such an operation.
+The command compares the operations that count now. It does not compare the hash of a row that a later reorder replaced. A late operation in another scope can change the state behind rows that are stored already. These rows keep the hash of the time when they were written, and the command takes that into account. A later change of a group can decide again about earlier operations of a document. The command does not compare the hashes after such an operation. It also leaves out the hashes that [the new decision about an upgrade](#storage-growth-and-cleanup) replaced.
 
 A line that starts with `Note:` is not a failure either. It names a document that still waits for a check after [a change of a group](#change-a-group). The next start does this check.
 

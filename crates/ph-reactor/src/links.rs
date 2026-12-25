@@ -30,7 +30,9 @@ const TYPES: &str = "reactor.type";
 /// The version of the stored records, beside the replay profile. An earlier
 /// release refuses a version that it does not know.
 pub(crate) const RECORDS: &str = "records";
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
+/// An upgrade also changed the order of the permissions.
+const WITH_GROUPS: u32 = 2;
 /// The version whose documents have their links apart, but whose groups repeat
 /// the member list for each operation.
 const WITH_LINKS: u32 = 1;
@@ -712,14 +714,17 @@ impl Reactor {
         let _only = self.0.upgrading.lock().await;
         loop {
             let (revision, version) = self.record::<u32>(SETTINGS, RECORDS).await?;
-            if version == Some(WITH_LINKS) {
+            if matches!(version, Some(WITH_LINKS | WITH_GROUPS)) {
                 // First the version, so that an earlier release never reads a
-                // group whose record is gone.
+                // group whose record is gone, and never decides again.
                 let mut batch = Commit::default();
                 batch
                     .guard(SETTINGS, RECORDS, revision)
                     .put(SETTINGS, RECORDS, json!(VERSION));
-                self.begin_groups(&mut batch);
+                if version == Some(WITH_LINKS) {
+                    self.begin_groups(&mut batch);
+                }
+                self.begin_upgrades(&mut batch).await?;
                 match self.store().commit(batch).await {
                     Err(e) if e.is_conflict() => continue,
                     result => result?,
@@ -732,6 +737,7 @@ impl Reactor {
                     "this version cannot read the stored records, version {version}"
                 );
                 self.upgrade_groups().await?;
+                self.decide_upgrades().await?;
                 self.0.records_checked.store(true, Ordering::Release);
                 return Ok(());
             }
