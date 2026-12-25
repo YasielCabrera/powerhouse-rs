@@ -255,6 +255,11 @@ impl Window {
                 }
                 Update::Saved => self.notice = None,
                 Update::Error(err) => self.notice = Some(err),
+                Update::Newer(newer) => self.notice = Some(newer.to_string()),
+                Update::Packages { packages, models } => {
+                    self.session.packages = packages;
+                    self.session.models = models;
+                }
                 Update::Jobs(_) | Update::Told(..) | Update::Uploads(_) => {}
                 Update::Syncing => self.syncing = true,
                 Update::Synced { channel, .. } => {

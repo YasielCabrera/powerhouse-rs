@@ -1,12 +1,17 @@
 //! The window without a display: what a person can reach in it, and with
 //! which names for assistive technology.
 use super::*;
-use crate::egui::accesskit::{self, Role as Kind};
+use crate::egui::{
+    accesskit::{self, Role as Kind},
+    text::LayoutJob,
+};
 use crate::{Config, Workspace, session::Start, uploads::Stage};
 use anyhow::{Context as _, Result};
 use serde_json::json;
 
+mod dialogs;
 mod document;
+mod settings;
 
 struct Window {
     runtime: tokio::runtime::Runtime,
@@ -185,6 +190,48 @@ impl Window {
 fn names(widgets: &[Widget]) -> Vec<&str> {
     widgets.iter().map(|w| w.name.as_str()).collect()
 }
+/// The words that are drawn on the page.
+fn words(window: &mut Window) -> String {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window.size)),
+        focused: true,
+        ..Default::default()
+    };
+    let shell = &mut window.shell;
+    let mut output = window.ctx.run_ui(input, |ui| {
+        shell.updates();
+        shell.window(ui);
+        shell.above(ui.ctx());
+    });
+    output.textures_delta.clear();
+    let mut words = vec![];
+    fn collect(shape: &Shape, words: &mut Vec<String>) {
+        match shape {
+            Shape::Text(text) => {
+                let job: &LayoutJob = &text.galley.job;
+                words.push(job.text.clone());
+            }
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, words)),
+            _ => (),
+        }
+    }
+    for shape in &output.shapes {
+        collect(&shape.shape, &mut words);
+    }
+    words.join("\n")
+}
+fn wait_for(window: &mut Window, what: &str) -> Result<String> {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let words = words(window);
+        if words.contains(what) {
+            return Ok(words);
+        }
+        anyhow::ensure!(Instant::now() < end, "no {what}: {words}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 const WIDE: Vec2 = vec2(1200., 780.);
 
 async fn two_drives(ws: &mut Workspace) -> Result<()> {
@@ -222,6 +269,7 @@ fn the_settings_have_all_documents_and_the_theme() -> Result<()> {
     let mut window = Window::open(WIDE, two_drives)?;
     window.choose("Settings")?;
     assert_eq!(window.shell.page(), Page::Settings);
+    window.choose("All documents")?;
     let widgets = window.frame(vec![]);
     let all = names(&widgets);
     for name in ["All documents", "Sync", "Light", "Dark", "System"] {

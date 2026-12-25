@@ -371,6 +371,11 @@ async fn later(ws: &mut Workspace, command: Command) -> Result<Finished> {
     }
 }
 
+/// In a box, because a test thread has a small stack.
+fn finish(ws: &mut Workspace, finished: Finished) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(ws.finish(finished))
+}
+
 #[tokio::test]
 async fn a_result_goes_only_to_the_place_that_it_belongs_to() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -394,7 +399,7 @@ async fn a_result_goes_only_to_the_place_that_it_belongs_to() -> Result<()> {
     })
     .await?;
     let before = ws.snapshot().await?.visible.len();
-    ws.finish(imported).await?;
+    finish(&mut ws, imported).await?;
     assert_eq!(ws.snapshot().await?.visible.len(), before + 1);
     assert_eq!(ws.prefs.selected, None);
     // Without a step of the person it opens.
@@ -410,13 +415,13 @@ async fn a_result_goes_only_to_the_place_that_it_belongs_to() -> Result<()> {
     let files = ws.prefs.selected.clone().unwrap();
     let uploaded = later(&mut ws, Command::Attach(files.clone(), file.clone())).await?;
     ws.apply(Command::Delete(files)).await?;
-    let error = ws.finish(uploaded).await.unwrap_err().to_string();
+    let error = finish(&mut ws, uploaded).await.unwrap_err().to_string();
     assert_eq!(error, "The document was deleted, so plan.phd was not added");
 
     // The drive is gone when the document is there.
     let imported = later(&mut ws, Command::Import(file)).await?;
     ws.apply(Command::Delete(drive)).await?;
-    let error = ws.finish(imported).await.unwrap_err().to_string();
+    let error = finish(&mut ws, imported).await.unwrap_err().to_string();
     assert!(error.starts_with("The drive was deleted"), "{error}");
     ws.close().await
 }
@@ -815,4 +820,40 @@ fn imports_never_run_at_the_same_time() -> Result<()> {
     // The cancelled one is not in the drive.
     window.documents(&["1", "3"])?;
     window.close().map(drop)
+}
+
+/// The person closed the dialog, so the window has to say what went wrong.
+#[test]
+fn an_error_after_the_dialog_closed_is_not_lost() -> Result<()> {
+    let window = Window::open(Config::in_memory(), async |ws| ws.demo().await)?;
+    let drive = window.runtime.block_on(async {
+        let view = window.session.client.read();
+        let found = view.find(&Default::default()).await?;
+        let mut found = found.into_iter();
+        let drive = found.find(|doc| is_drive(&doc.header.document_type));
+        drive.map(|doc| doc.key()).context("no drive")
+    })?;
+    let gone = |cmd| {
+        let (sender, _) = oneshot::channel();
+        let left = CancellationToken::new();
+        left.cancel();
+        let answer = Some(Answer {
+            sender,
+            left: Some(left),
+        });
+        assert!(
+            window
+                .session
+                .commands
+                .0
+                .send(Request { cmd, answer })
+                .is_ok()
+        );
+    };
+    // This one ended together with its dialog, which is no error.
+    gone(Command::Import("no such file.phd".into()));
+    gone(Command::Rename(drive, " ".into()));
+    assert_eq!(window.error()?, "The name is empty");
+    window.close()?;
+    Ok(())
 }

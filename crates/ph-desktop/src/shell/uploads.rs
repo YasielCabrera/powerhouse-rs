@@ -3,7 +3,7 @@
 //! are those of `drop-zone`, `upload-file-list`, `upload-file-item` and
 //! `replace-duplicate-modal` in Connect.
 use super::*;
-use crate::uploads::{Change, Stage};
+use crate::uploads::{Change, Stage, size};
 
 const WIDTH: f32 = 358.;
 /// The highest list. The rest scrolls.
@@ -18,19 +18,6 @@ pub(super) struct List {
     collapsed: bool,
     /// The question about this file is open.
     asks: Option<u64>,
-}
-/// The size as Connect writes it.
-fn size(bytes: u64) -> String {
-    let mut value = bytes as f64;
-    let mut units = ["Bytes", "KB", "MB", "GB"].into_iter();
-    let mut unit = units.next().unwrap_or_default();
-    while value >= 1024.
-        && let Some(next) = units.next()
-    {
-        value /= 1024.;
-        unit = next;
-    }
-    format!("{} {unit}", (value * 100.).round() / 100.)
 }
 fn picture(model: Option<&str>) -> &'static icon::Layers {
     match model {

@@ -100,6 +100,10 @@ impl Account {
             configured: rt.config.actor.is_some(),
         }
     }
+    /// Whether a person signed in. The app has a key of its own without that.
+    pub fn signed_in(&self) -> bool {
+        self.configured || self.expires_at.is_some()
+    }
     pub fn label(&self) -> &str {
         match self.expires_at {
             Some(expiry) if expiry <= now() => "Renew sign-in",

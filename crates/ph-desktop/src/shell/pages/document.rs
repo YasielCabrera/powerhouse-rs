@@ -1,6 +1,5 @@
 //! The page of a document.
 use super::*;
-use crate::egui::text::LayoutJob;
 use ph_sdk::{Action, Creation, GLOBAL, ModelBuilder, ModelType};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -35,48 +34,6 @@ fn with_editor(window: &mut Window) {
         .factories
         .insert(ph_examples::SPRINT.into(), make);
 }
-/// The words that are drawn on the page.
-fn words(window: &mut Window) -> String {
-    let input = RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window.size)),
-        focused: true,
-        ..Default::default()
-    };
-    let shell = &mut window.shell;
-    let mut output = window.ctx.run_ui(input, |ui| {
-        shell.updates();
-        shell.window(ui);
-        shell.above(ui.ctx());
-    });
-    output.textures_delta.clear();
-    let mut words = vec![];
-    fn collect(shape: &Shape, words: &mut Vec<String>) {
-        match shape {
-            Shape::Text(text) => {
-                let job: &LayoutJob = &text.galley.job;
-                words.push(job.text.clone());
-            }
-            Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, words)),
-            _ => (),
-        }
-    }
-    for shape in &output.shapes {
-        collect(&shape.shape, &mut words);
-    }
-    words.join("\n")
-}
-fn wait_for(window: &mut Window, what: &str) -> Result<String> {
-    let end = Instant::now() + Duration::from_secs(20);
-    loop {
-        let words = words(window);
-        if words.contains(what) {
-            return Ok(words);
-        }
-        anyhow::ensure!(Instant::now() < end, "no {what}: {words}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
 #[test]
 fn the_toolbar_has_the_parts_of_connect_in_their_order() -> Result<()> {
     for size in [WIDE, vec2(560., 700.)] {
@@ -140,6 +97,7 @@ fn a_document_closes_to_the_place_where_it_was_opened() -> Result<()> {
     window.choose("Close document")?;
     window.until("the drive", |shell| shell.page() == Page::Drive)?;
     window.choose("Settings")?;
+    window.choose("All documents")?;
     window.choose("Plan")?;
     window.until("the document", |shell| shell.page() == Page::Document)?;
     window.choose("Close document")?;
@@ -292,8 +250,8 @@ struct Note {
 struct Retitle {
     title: String,
 }
-const NOTE: &str = "lab/test-note";
-fn note(version: u32) -> Result<ph_model::Model> {
+pub(super) const NOTE: &str = "lab/test-note";
+pub(super) fn note(version: u32) -> Result<ph_model::Model> {
     let model = ModelBuilder::new(NOTE, "TestNote", version, Note::default())
         .global::<Retitle>("editing", "retitle", |state, input, _| {
             state.title = input.title;

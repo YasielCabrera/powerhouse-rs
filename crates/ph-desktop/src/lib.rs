@@ -29,6 +29,8 @@ pub mod icons;
 mod launch;
 mod measure;
 mod network;
+mod online;
+pub mod packages;
 mod save;
 pub use launch::{launch, resource_directory};
 #[doc(hidden)]
@@ -93,6 +95,9 @@ pub struct Pretend {
     pub broken: Option<String>,
     /// Another program has the store.
     pub lost: bool,
+    /// Open `drive-settings` or `delete-drive` for the open drive, or
+    /// `no-access` or `newer`, which need a certain server or file.
+    pub dialog: Option<String>,
 }
 
 type EditorFactory = Box<dyn Fn() -> Box<dyn Editor>>;
@@ -113,6 +118,8 @@ pub struct Desktop {
     picture: Option<Picture>,
     initial_size: [f32; 2],
     min_size: [f32; 2],
+    /// The window asks where the documents go that the system opens.
+    picks: bool,
     files: Vec<PathBuf>,
 }
 impl Desktop {
@@ -137,6 +144,7 @@ impl Desktop {
             picture: None,
             initial_size: [1200., 780.],
             min_size: [720., 520.],
+            picks: false,
             files: vec![],
         }
         .editor(editor::SprintEditor::default)
@@ -250,6 +258,7 @@ impl Desktop {
         let pretend = picture.as_ref().map(|picture| picture.pretend.clone());
         let settings = page.as_deref() == Some("settings");
         self.min_size = [360., 480.];
+        self.picks = true;
         self.run_window(
             async |ws| {
                 // The page of the history reads what it shows.
@@ -311,6 +320,8 @@ impl Desktop {
         create: impl FnOnce(&eframe::CreationContext<'_>, Session) -> Result<Box<dyn eframe::App>>,
     ) -> Result<()> {
         let config = &self.runtime.config;
+        let profile = config.clone();
+        let picks = self.picks;
         let opened = self.files.clone();
         let mut instance = if config.memory {
             Instance::alone(self.files)
@@ -364,7 +375,7 @@ impl Desktop {
             ..Default::default()
         };
         #[cfg(all(feature = "webview", target_os = "linux"))]
-        let native = match web::linux_options(native, &workspace.runtime.packages) {
+        let native = match web::linux_options(native, &workspace.runtime.manager) {
             Ok(options) => options,
             Err(error) => {
                 let _ = rt.block_on(workspace.close());
@@ -380,16 +391,25 @@ impl Desktop {
                 theme::configure(&cc.egui_ctx);
                 initial.look().apply(&cc.egui_ctx);
                 rt.spawn(close_on_request(cc.egui_ctx.clone(), closed.clone()));
-                let (session, task) =
+                let (mut session, task) =
                     session::launch(rt.handle(), workspace, initial, cc.egui_ctx.clone());
                 actor = Some((task, session.commands.clone()));
                 let commands = session.commands.clone();
+                let (offer, offers) = mpsc::channel();
+                session.offers = offers;
+                let window = cc.egui_ctx.clone();
                 instance.show(cc.egui_ctx.clone(), move |arrival| {
-                    if let Arrival::Files(offer) = arrival {
-                        for path in offer.take() {
+                    let Arrival::Files(files) = arrival else {
+                        return;
+                    };
+                    for path in files.take() {
+                        if picks {
+                            let _ = offer.send(path);
+                        } else {
                             commands.send(Command::Import(path));
                         }
                     }
+                    window.request_repaint();
                 });
                 create(cc, session).map_err(Into::into)
             }),
@@ -403,9 +423,11 @@ impl Desktop {
             }
             None => Ok(()),
         };
+        let cleared = rt.block_on(start::clear(&profile));
         // A thread that waits for a name server or a file cannot be stopped.
         rt.shutdown_timeout(Duration::from_millis(200));
         drop(instance);
+        cleared?;
         // The person asked for a new start, also after a store that was lost.
         if start::reload(&opened)? {
             return Ok(());

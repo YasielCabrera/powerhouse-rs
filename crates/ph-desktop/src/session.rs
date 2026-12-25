@@ -1,14 +1,15 @@
 use crate::catalog::Catalog;
 use crate::egui;
 use crate::network::{Links, Servers};
+use crate::online::Online;
 use crate::theme::Notice;
-use crate::uploads::{Upload, Uploads};
+use crate::uploads::{NewerVersion, Upload, Uploads};
 use crate::work::{Finished, Jobs, Step};
-use crate::workspace::{Command, Snapshot, Workspace};
+use crate::workspace::{Command, Snapshot, Workspace, is_drive};
 use anyhow::Result;
+use futures::FutureExt;
 use ph_runtime::SyncReport;
 use ph_sdk::{CancellationToken, Event};
-use ph_sync::SyncManager;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -18,6 +19,9 @@ use tokio::{
     sync::{broadcast, mpsc as channel, oneshot, watch},
     task::JoinHandle,
 };
+use tokio_util::sync::DropGuard;
+const ADDED: &str = "New drive successfully added";
+
 #[derive(Clone)]
 pub struct ModelInfo {
     pub id: String,
@@ -38,15 +42,18 @@ impl Commands {
     pub fn track(&self, cmd: Command) -> Ticket {
         self.post(cmd, false)
     }
-    /// The same for a dialog that shows an error itself.
+    /// The same for a dialog that shows an error itself. A slow command ends
+    /// when the dialog drops the ticket.
     pub fn ask(&self, cmd: Command) -> Ticket {
         self.post(cmd, true)
     }
     fn post(&self, cmd: Command, quiet: bool) -> Ticket {
         let (sender, receiver) = oneshot::channel();
-        let answer = Some(Answer { sender, quiet });
+        let left = quiet.then(CancellationToken::new);
+        let _left = left.clone().map(CancellationToken::drop_guard);
+        let answer = Some(Answer { sender, left });
         let _ = self.0.send(Request { cmd, answer });
-        Ticket(receiver)
+        Ticket { receiver, _left }
     }
 }
 struct Request {
@@ -56,17 +63,27 @@ struct Request {
 /// Who waits for the end of a command.
 pub(crate) struct Answer {
     sender: oneshot::Sender<std::result::Result<(), Refused>>,
-    /// Only the sender of the command shows its error.
-    quiet: bool,
+    /// Only the sender of the command shows its error, and this tells that it
+    /// does not wait any more.
+    left: Option<CancellationToken>,
+}
+impl Answer {
+    pub fn left(&self) -> Option<CancellationToken> {
+        self.left.clone()
+    }
 }
 /// Why a command did not work.
 pub(crate) type Refused = Arc<anyhow::Error>;
 /// The end of a command that a window sent.
-pub struct Ticket(oneshot::Receiver<std::result::Result<(), Refused>>);
+pub struct Ticket {
+    receiver: oneshot::Receiver<std::result::Result<(), Refused>>,
+    _left: Option<DropGuard>,
+}
 impl Ticket {
     #[cfg(test)]
-    pub(crate) fn of(answer: oneshot::Receiver<std::result::Result<(), Refused>>) -> Self {
-        Self(answer)
+    pub(crate) fn of(receiver: oneshot::Receiver<std::result::Result<(), Refused>>) -> Self {
+        let _left = None;
+        Self { receiver, _left }
     }
     /// None while the app works on the command. The answer comes only once. The
     /// window draws a frame when it is there.
@@ -75,7 +92,7 @@ impl Ticket {
         Some(result.map_err(|error| format!("{error:#}")))
     }
     pub(crate) fn result(&mut self) -> Option<std::result::Result<(), Refused>> {
-        match self.0.try_recv() {
+        match self.receiver.try_recv() {
             Ok(result) => Some(result),
             Err(oneshot::error::TryRecvError::Empty) => None,
             Err(oneshot::error::TryRecvError::Closed) => {
@@ -96,6 +113,13 @@ pub enum Update {
     Snapshot(Arc<Snapshot>),
     Saved,
     Error(String),
+    /// The person installed or removed a package.
+    Packages {
+        packages: ph_runtime::Packages,
+        models: BTreeMap<String, ModelInfo>,
+    },
+    /// A document of a file needs a newer package.
+    Newer(NewerVersion),
     /// Something that the person asked for is ready.
     Told(Notice, String),
     /// The files that go to a drive, in the order in which they start. A file
@@ -119,17 +143,21 @@ struct ReturnPath {
     context: egui::Context,
     target: mpsc::Sender<Update>,
     /// For the account that is signed in now.
-    sync: watch::Sender<SyncManager>,
+    online: watch::Sender<Online>,
 }
 impl ReturnPath {
     fn send(&self, msg: Update) {
         let _ = self.target.send(msg);
         self.context.request_repaint();
     }
-    /// Show an error, unless the one who sent the command does it.
+    /// Show an error, unless the one who sent the command does it. A dialog
+    /// that closed before the end shows nothing any more.
     fn fail(&self, answer: Option<&Answer>, error: &anyhow::Error) {
-        if answer.is_none_or(|answer| !answer.quiet) {
-            self.send(Update::Error(format!("{error:#}")));
+        let left = answer.and_then(|answer| answer.left.as_ref());
+        if left.is_none_or(CancellationToken::is_cancelled) && !error.is::<crate::work::Left>() {
+            let newer = error.downcast_ref::<NewerVersion>().cloned();
+            let error = || Update::Error(format!("{error:#}"));
+            self.send(newer.map_or_else(error, Update::Newer));
         }
     }
     fn answer(&self, answer: Option<Answer>, result: std::result::Result<(), Refused>) {
@@ -146,13 +174,19 @@ pub struct Session {
     pub graphql: crate::GraphClient,
     pub client: ph_sdk::Client,
     /// The one that has the exchanges, because it remembers their channels.
-    pub(crate) sync: watch::Receiver<SyncManager>,
+    pub(crate) online: watch::Receiver<Online>,
     pub executor: tokio::runtime::Handle,
     pub packages: ph_runtime::Packages,
+    pub(crate) manager: ph_runtime::PackageManager,
     pub commands: Commands,
     pub updates: mpsc::Receiver<Update>,
+    /// The documents that the system opens, for a window that asks for their
+    /// drive.
+    pub(crate) offers: mpsc::Receiver<std::path::PathBuf>,
     pub models: BTreeMap<String, ModelInfo>,
     pub did: String,
+    /// Whether a person can delete the local data here, or why not.
+    pub(crate) clearable: std::result::Result<(), String>,
     pub initial: Arc<Snapshot>,
 }
 impl Session {
@@ -216,31 +250,30 @@ pub(crate) fn launch(
     ws.stay(&start.initial);
     let (sender, receive) = channel::unbounded_channel();
     let (target, updates) = mpsc::channel();
-    let (sync, current) = watch::channel(ws.sync.clone());
+    let (online, current) = watch::channel(Online::new(&ws));
     let session = Session {
         #[cfg(feature = "embedded")]
         graphql: ws.graphql(),
         client: ws.runtime.client.clone(),
-        sync: current,
+        online: current,
         executor: executor.clone(),
         packages: ws.runtime.manager.packages(),
+        manager: ws.runtime.manager.clone(),
         commands: Commands(sender),
         updates,
+        offers: mpsc::channel().1,
+        clearable: ws.runtime.config.clearable().map_err(|e| e.to_string()),
         models: models(&ws),
         did: ws.runtime.key.did().into(),
         initial: Arc::new(start.initial),
     };
-    let job = executor.spawn(actor(
-        ws,
-        start.catalog,
-        start.events,
-        receive,
-        ReturnPath {
-            context,
-            target,
-            sync,
-        },
-    ));
+    let back = ReturnPath {
+        context,
+        target,
+        online,
+    };
+    let actor = actor(ws, start.catalog, start.events, receive, back);
+    let job = executor.spawn(actor.boxed());
     (session, job)
 }
 
@@ -288,8 +321,19 @@ async fn actor(
                         | Command::Switchboard(_)
                 );
                 let answered = matches!(command, Command::EditorRead(..));
-                let removed = match &command {
-                    Command::RemoveNode { id, .. } => Some(catalog.has_folder(id)),
+                let message = match &command {
+                    Command::RemoveNode { id, .. } if catalog.has_folder(id) => {
+                        Some((Notice::Deleted, "Folder deleted"))
+                    }
+                    Command::RemoveNode { .. } => Some((Notice::Deleted, "File deleted")),
+                    Command::New { model, .. } | Command::NewProtected { model, .. }
+                        if is_drive(model) =>
+                    {
+                        Some((Notice::Success, ADDED))
+                    }
+                    Command::DeleteDrive { .. } => {
+                        Some((Notice::Deleted, "Drive successfully deleted"))
+                    }
                     _ => None,
                 };
                 match &command {
@@ -314,6 +358,11 @@ async fn actor(
                         continue;
                     }
                     Command::Refresh => catalog.forget(),
+                    Command::DeleteDrive { drive, .. } => {
+                        for peer in ws.prefs.of_drive(drive) {
+                            servers.stop(&peer.id).await;
+                        }
+                    }
                     // No exchange may use a channel that is removed.
                     Command::Disconnect(id) => servers.stop(id).await,
                     Command::Offline(true) => {
@@ -328,16 +377,15 @@ async fn actor(
                         ui.send(Update::Jobs(jobs.list()));
                         continue;
                     }
-                    Ok(Step::Now(command)) => ws.run(*command).await,
+                    Ok(Step::Now(command)) => ws.run(*command).boxed().await,
                     Err(error) => Err(error),
                 };
                 if answered {
                     ui.answer(asked, result.map_err(Arc::new));
                     continue;
                 }
-                if let (Ok(()), Some(folder)) = (&result, removed) {
-                    let message = if folder { "Folder deleted" } else { "File deleted" };
-                    ui.send(Update::Told(Notice::Deleted, message.into()));
+                if let (Ok(()), Some((notice, message))) = (&result, message) {
+                    ui.send(Update::Told(notice, message.into()));
                 }
                 match &result {
                     Ok(()) if edited => ui.send(Update::Saved),
@@ -360,15 +408,29 @@ async fn actor(
                     ui.send(Update::Uploads(vec![]));
                     catalog.forget();
                 }
-                if let Ok(Finished::Told(message)) = &result {
-                    ui.send(Update::Told(Notice::Success, message.clone()));
-                }
+                let message = match &result {
+                    Ok(Finished::Told(message)) => Some(message.clone()),
+                    Ok(Finished::Added(_)) => Some(ADDED.into()),
+                    Ok(Finished::Package(change)) => Some(change.1.clone()),
+                    _ => None,
+                };
+                let changed = matches!(result, Ok(Finished::Package(_)));
                 let result = match result {
-                    Ok(finished) => ws.finish(finished).await,
+                    Ok(finished) => ws.finish(finished).boxed().await,
                     Err(error) => Err(error),
                 };
+                if changed {
+                    // Also after an error: the services can have failed alone.
+                    ui.send(Update::Packages {
+                        packages: ws.runtime.manager.packages(),
+                        models: models(&ws),
+                    });
+                }
+                if let (Ok(()), Some(message)) = (&result, message) {
+                    ui.send(Update::Told(Notice::Success, message));
+                }
                 if account {
-                    ui.sync.send_replace(ws.sync.clone());
+                    ui.online.send_replace(Online::new(&ws));
                     ui.send(Update::Account(ws.runtime.client.clone()));
                 }
                 ui.send(Update::Jobs(jobs.list()));
@@ -380,6 +442,9 @@ async fn actor(
             }
             question = uploads.next() => {
                 let Some(question) = question else {
+                    if let Some(newer) = uploads.newer() {
+                        ui.send(Update::Newer(newer));
+                    }
                     ui.send(Update::Uploads(uploads.list()));
                     continue;
                 };

@@ -8,7 +8,7 @@ use crate::{
     work::Step,
 };
 use anyhow::{Context, Result, ensure};
-use futures::{future::BoxFuture, stream};
+use futures::{FutureExt, future::BoxFuture, stream};
 use ph_attachments::Service;
 use ph_drive::Node;
 use ph_runtime::SyncReport;
@@ -28,7 +28,7 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
-const UI: &str = "connect.workspace";
+pub(crate) const UI: &str = "connect.workspace";
 /// How many operations a snapshot has.
 pub(crate) const PAGE: usize = 50;
 pub fn is_drive(ty: &str) -> bool {
@@ -102,8 +102,19 @@ pub enum Command {
     Redo(DocumentKey, String),
     Upgrade(DocumentKey, u32),
     Account(crate::account::Change),
+    /// Install or remove a package while the app runs.
+    Package(crate::packages::Change),
     SaveCredential(PathBuf),
     Connect(Peer),
+    /// Connect to a drive that the person adds. Its server has to permit it, and
+    /// a drive that has a server already stays as it is.
+    AddDrive(Peer),
+    /// Delete a drive with all of its documents, but only here: it first loses
+    /// its servers. Then open the other drive.
+    DeleteDrive {
+        drive: DocumentKey,
+        then: Option<DocumentKey>,
+    },
     Disconnect(String),
     Sync,
     Offline(bool),
@@ -163,6 +174,22 @@ impl Preferences {
             }
         }
         Ok(())
+    }
+    /// What a person keeps when they delete the local data. The servers and the
+    /// open drive belong to the data: with its servers, the new store would get
+    /// the same drives again.
+    pub(crate) fn without_data(&self) -> Self {
+        Self {
+            editors: self.editors.clone(),
+            look: self.look,
+            developer: self.developer,
+            ..Self::default()
+        }
+    }
+    /// The servers of this drive.
+    pub(crate) fn of_drive(&self, drive: &DocumentKey) -> impl Iterator<Item = &Peer> {
+        let peers = self.peers.iter();
+        peers.filter(|peer| peer.drive == drive.document_id && peer.branch == drive.branch)
     }
     pub(crate) fn configured(&self, peer: &str) -> bool {
         self.configured_peers.contains(peer)
@@ -250,6 +277,19 @@ pub struct Workspace {
     pub(crate) moves: u64,
     revision: u64,
     include_history: bool,
+}
+/// Refuse a drive that the person deleted here. Its store still has the signed
+/// deletion, and an exchange would delete the drive on the server too.
+pub(crate) async fn never_deleted(client: &ph_sdk::Client, peer: &Peer) -> Result<()> {
+    let drive = DocumentKey::new(&peer.drive, &peer.branch);
+    let known = client.read().bare(&drive, true).await?;
+    if let Some(known) = known.filter(Document::deleted) {
+        anyhow::bail!(
+            "You deleted the drive \"{}\" on this computer, and a new connection would delete it on the server too. To get it back, clear the storage in the settings, or use another profile",
+            known.header.name
+        );
+    }
+    Ok(())
 }
 impl Workspace {
     pub async fn open(runtime: Runtime) -> Result<Self> {
@@ -505,10 +545,10 @@ impl Workspace {
         // These futures have the state of all commands. In a box they do not
         // use the stack of each caller.
         match self.begin(cmd)? {
-            Step::Now(cmd) => Box::pin(self.run(*cmd)).await,
+            Step::Now(cmd) => self.run(*cmd).boxed().await,
             Step::Later(work) => {
                 let finished = work.task.await?;
-                Box::pin(self.finish(finished)).await
+                self.finish(finished).boxed().await
             }
         }
     }
@@ -586,7 +626,14 @@ impl Workspace {
             }
             Command::FollowName(key) => self.rename(&key, None).await?,
             Command::Delete(key) => {
-                c.delete(&key, Propagation::Orphan).await?;
+                let found = c.read().require(&key).await?;
+                if is_drive(&found.header.document_type) {
+                    // The other people of a drive on a server keep it.
+                    self.delete_drive(&key).await?;
+                    prefs = self.prefs.clone();
+                } else {
+                    c.delete(&key, Propagation::Orphan).await?;
+                }
                 if prefs.drive.as_ref() == Some(&key) {
                     prefs.drive = None;
                     prefs.folder = None;
@@ -661,6 +708,15 @@ impl Workspace {
                     .context("no wallet delegation")?;
                 save_bytes(&path, &serde_json::to_vec_pretty(&proof)?).await?;
             }
+            Command::DeleteDrive { drive, then } => {
+                self.delete_drive(&drive).await?;
+                prefs = self.prefs.clone();
+                if prefs.drive.as_ref() == Some(&drive) {
+                    prefs.drive = then;
+                    prefs.folder = None;
+                    prefs.selected = None;
+                }
+            }
             Command::Disconnect(id) => {
                 self.sync.remove(ph_sync::Role::Request, &id).await?;
                 prefs.peers.retain(|p| p.id != id);
@@ -680,6 +736,8 @@ impl Workspace {
             Command::Switchboard(key) => self.open_switchboard(&key).await?,
             Command::Refresh | Command::Close | Command::Cancel(_) => {}
             Command::Connect(_)
+            | Command::AddDrive(_)
+            | Command::Package(_)
             | Command::Account(_)
             | Command::Attach(..)
             | Command::SaveAttachment(..)
@@ -749,6 +807,47 @@ impl Workspace {
             };
             Ok(doc.key())
         })
+    }
+    fn delete_drive<'a>(&'a mut self, drive: &'a DocumentKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let client = self.runtime.client.clone();
+            client.read().require(drive).await?;
+            let before = self.prefs.clone();
+            ensure!(
+                !before
+                    .of_drive(drive)
+                    .any(|peer| before.configured(&peer.id)),
+                "The configuration of this app has this drive, so each start would bring it back. Remove it there"
+            );
+            // The servers keep the drive, as in Connect. So they must be gone
+            // before there is a deletion that could reach them.
+            let peers: Vec<_> = before.of_drive(drive).cloned().collect();
+            for peer in &peers {
+                self.sync.remove(ph_sync::Role::Request, &peer.id).await?;
+            }
+            let mut prefs = before.clone();
+            prefs
+                .peers
+                .retain(|peer| !peers.iter().any(|gone| gone.id == peer.id));
+            self.keep(prefs).await?;
+            let deleted = client.delete(drive, Propagation::CascadeFiles).await;
+            if let Err(error) = deleted {
+                for peer in &peers {
+                    self.register(peer).await?;
+                }
+                self.keep(before).await?;
+                return Err(error);
+            }
+            Ok(())
+        })
+    }
+    /// Give this server a channel of its own.
+    pub(crate) async fn register(&self, peer: &Peer) -> Result<()> {
+        never_deleted(&self.runtime.client, peer).await?;
+        let transport = peer.transport(&self.runtime)?;
+        let source = ph_sync::Transport::source(&transport);
+        self.sync.register(&peer.remote(), source).await?;
+        Ok(())
     }
     /// Rename this document, or take the name that it has already. Its entry
     /// in the open drive follows. A person can have the right to change only

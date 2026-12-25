@@ -2,8 +2,8 @@
 //! one page. A new screen is one more `Page` with a file in `shell/`, or one
 //! more `Dialog`.
 use crate::{
-    EditorFactory,
-    dialogs::{Dialog, DialogState},
+    EditorFactory, ModelInfo,
+    dialogs::{Around, Dialog, DialogState, Next},
     editor::{Actions, Editor, EditorContext},
     egui::*,
     icons as icon,
@@ -17,6 +17,7 @@ use crate::{
         ARCHIVES, Command, Item, Preferences, Snapshot, archive_name, is_archive, is_drive,
     },
 };
+use ph_runtime::Packages;
 use ph_sdk::{Document, DocumentKey};
 use serde_json::Value;
 use std::{
@@ -26,12 +27,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod about;
 pub(crate) mod assets;
 mod document;
 mod documents;
 mod drive;
 mod home;
 mod missing;
+mod packages;
 mod pictures;
 mod rail;
 mod revisions;
@@ -45,6 +48,7 @@ mod uploads;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use assets::icon;
 use assets::{Asset, Assets};
+pub(crate) use rail::drive_icon;
 use settings::Settings;
 
 /// What is next to the rail.
@@ -60,6 +64,8 @@ enum Page {
 const SHOWN_JOBS: usize = 3;
 /// How long a message stays that closes itself.
 const TOLD: Duration = Duration::from_secs(5);
+/// How long the window waits for a drive that the person added, to open it.
+const ARRIVES: Duration = Duration::from_secs(30);
 /// A command that ends before this gets no message.
 const SHOW_JOB: Duration = Duration::from_millis(300);
 
@@ -105,6 +111,16 @@ pub(crate) struct Shell {
     lost: bool,
     search: String,
     dialog: Option<DialogState>,
+    /// The documents that the system opened. They wait for a drive.
+    offered: Vec<PathBuf>,
+    /// A document that needs a newer package. The message about it waits too.
+    newer: Option<crate::uploads::NewerVersion>,
+    /// The ID of a drive that the person added, and when.
+    expected: Option<(String, Instant)>,
+    servers: crate::online::Servers,
+    packages: packages::Packages,
+    /// The person wants to see the versions of the parts of the app.
+    versions: bool,
     actions: Actions,
     factories: BTreeMap<String, EditorFactory>,
     editors: BTreeMap<DocumentKey, Box<dyn Editor>>,
@@ -159,6 +175,12 @@ impl Shell {
             lost: false,
             search: String::new(),
             dialog: None,
+            offered: vec![],
+            newer: None,
+            expected: None,
+            servers: Default::default(),
+            packages: Default::default(),
+            versions: false,
             actions: Default::default(),
             factories,
             web,
@@ -208,6 +230,10 @@ impl Shell {
                     self.saved = Some(Instant::now());
                 }
                 Update::Uploads(uploads) => self.uploads = uploads,
+                Update::Packages { packages, models } => {
+                    self.replace_packages(packages, models);
+                }
+                Update::Newer(newer) => self.newer = Some(newer),
                 Update::Told(notice, message) => {
                     self.told.push((notice, message, Instant::now()));
                 }
@@ -255,6 +281,7 @@ impl Shell {
                     self.web.follow(&self.data);
                     self.find_missing();
                     self.arrive();
+                    self.enter();
                 }
                 Update::Jobs(jobs) => {
                     let since = |job: &Job| self.jobs.iter().find(|(old, _)| old == job);
@@ -291,6 +318,18 @@ impl Shell {
             }
         }
     }
+    /// A package was installed, replaced or removed.
+    fn replace_packages(&mut self, packages: Packages, models: BTreeMap<String, ModelInfo>) {
+        match crate::web::approved(&packages) {
+            Ok(sources) => self.web.replace(sources),
+            Err(error) => self.errors = Some(format!("{error:#}")),
+        }
+        self.session.packages = packages;
+        self.session.models = models;
+        self.packages.change();
+        self.missing = Default::default();
+        self.find_missing();
+    }
     pub(crate) fn pretend(&mut self, it: crate::Pretend) {
         for (id, version) in it.models {
             match (version, self.session.models.get_mut(&id)) {
@@ -305,6 +344,27 @@ impl Shell {
             self.web.fail(&self.data, message);
         }
         self.lost = it.lost;
+        let drive = || {
+            let key = self.data.prefs.drive.clone()?;
+            let drives = &self.data.drives;
+            drives.iter().find(|item| item.key == key).cloned()
+        };
+        let dialog = match it.dialog.as_deref() {
+            Some("drive-settings") => {
+                drive().map(|item| Dialog::DriveSettings(item.key.clone(), item.title.clone()))
+            }
+            Some("delete-drive") => drive().map(|item| Dialog::DeleteDrive(item.key.clone())),
+            Some("no-access") => Some(Dialog::NoAccess),
+            Some("newer") => Some(Dialog::Newer(crate::uploads::NewerVersion {
+                model: "lab/sprint".into(),
+                required: 2,
+                installed: vec![1],
+            })),
+            _ => None,
+        };
+        if let Some(dialog) = dialog {
+            self.open(dialog);
+        }
         self.missing = Default::default();
         self.find_missing();
     }
@@ -329,6 +389,48 @@ impl Shell {
         match wanted {
             Wanted::History => self.open_history(doc),
             Wanted::Sharing => self.open(Dialog::Sharing(key)),
+        }
+    }
+    /// Open the drive that the person added, unless they went somewhere else.
+    fn enter(&mut self) {
+        let wanted = self.expected.take_if(|(_, since)| {
+            since.elapsed() > ARRIVES || self.data.prefs.drive.is_some() || self.settings.is_some()
+        });
+        if wanted.is_some() {
+            return;
+        }
+        let Some((id, _)) = &self.expected else {
+            return;
+        };
+        let drives = self.data.drives.iter();
+        let found = drives
+            .map(|item| &item.key)
+            .find(|key| key.document_id == *id);
+        if let Some(key) = found.cloned() {
+            self.expected = None;
+            self.go(Some(key), None);
+        }
+    }
+    /// Take the documents that the system opened. They wait until no other
+    /// dialog is open, as in Connect.
+    fn take_offers(&mut self) {
+        let before = self.offered.len();
+        for path in self.session.offers.try_iter() {
+            if !self.offered.contains(&path) {
+                self.offered.push(path);
+            }
+        }
+        let more = self.offered.len() > before;
+        if more && self.dialog.as_ref().is_some_and(DialogState::has_files) {
+            self.dialog = None;
+        }
+        if self.blocked() {
+            return;
+        }
+        if let Some(newer) = self.newer.take() {
+            self.open(Dialog::Newer(newer));
+        } else if !self.offered.is_empty() {
+            self.open(Dialog::Files(self.offered.clone()));
         }
     }
     fn open(&mut self, dialog: Dialog) {
@@ -521,16 +623,42 @@ impl Shell {
         self.notices(ctx);
         self.upgrade_dialog(ctx);
         self.missing_dialog(ctx);
-        if let Some(dialog) = &mut self.dialog
-            && dialog.show(
-                ctx,
-                &self.data,
-                &self.session.models,
-                &self.session.commands,
-                &self.sync,
-            )
-        {
-            self.dialog = None;
+        self.take_offers();
+        let Some(dialog) = &mut self.dialog else {
+            return;
+        };
+        let session = &self.session;
+        let mut around = Around {
+            data: &self.data,
+            models: &session.models,
+            commands: &session.commands,
+            sync: &self.sync,
+            client: &session.client,
+            executor: &session.executor,
+            online: session.online.borrow().clone(),
+            settings: self.settings.is_some(),
+            servers: &mut self.servers,
+        };
+        let next = dialog.show(ctx, &mut around);
+        if matches!(next, Next::Stay) {
+            return;
+        }
+        self.dialog = None;
+        // What waits for this dialog comes with the next frame.
+        ctx.request_repaint();
+        match next {
+            Next::Stay | Next::Close => (),
+            Next::Taken => self.offered.clear(),
+            Next::Open(dialog) => self.open(dialog),
+            Next::Enter(id) => {
+                self.expected = Some((id, Instant::now()));
+                self.enter();
+            }
+            Next::Packages => self.settings = Some(Settings::Packages),
+            Next::Clear => {
+                crate::start::clear_after_close(&self.data.prefs);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
         }
     }
     /// A page that draws all of its room itself.
