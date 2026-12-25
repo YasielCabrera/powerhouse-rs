@@ -47,11 +47,7 @@ fn renown(active: Active) -> Result<Renown> {
             .unwrap();
         }
     });
-    Ok(Renown {
-        source: RenownSource::Rest,
-        url,
-        cache_ttl_ms: 60_000,
-    })
+    Ok(Renown::new(RenownSource::Rest, url))
 }
 
 struct Fleet {

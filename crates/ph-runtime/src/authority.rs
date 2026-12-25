@@ -15,9 +15,17 @@ pub struct Renown {
     /// How long an answer counts before the server asks again.
     #[serde(default = "default_ttl")]
     pub cache_ttl_ms: u64,
+    /// The most answers to keep. The oldest one that nobody uses goes first.
+    /// Must be above the number of accounts that are connected at once, each
+    /// counted once per app, because the server refuses further ones.
+    #[serde(default = "default_entries")]
+    pub cache_entries: usize,
 }
 fn default_ttl() -> u64 {
     60_000
+}
+fn default_entries() -> usize {
+    Authority::DEFAULT_ENTRIES
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,15 +34,21 @@ pub enum Source {
     Switchboard,
 }
 impl Renown {
+    pub fn new(source: Source, url: impl Into<String>) -> Self {
+        Self {
+            source,
+            url: url.into(),
+            cache_ttl_ms: default_ttl(),
+            cache_entries: default_entries(),
+        }
+    }
     pub fn authority(&self) -> Result<Authority> {
         let client = match self.source {
             Source::Rest => RenownClient::rest(&self.url)?,
             Source::Switchboard => RenownClient::switchboard(&self.url)?,
         };
-        Ok(Authority::new(
-            client,
-            Duration::from_millis(self.cache_ttl_ms),
-        ))
+        let ttl = Duration::from_millis(self.cache_ttl_ms);
+        Ok(Authority::bounded(client, ttl, self.cache_entries))
     }
 }
 pub(super) struct Trust {

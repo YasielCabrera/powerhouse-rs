@@ -55,10 +55,9 @@ pub(crate) struct Memory {
     channels: BTreeMap<String, Known>,
     swept: Option<Instant>,
 }
-const FORGET_AFTER: Duration = Duration::from_secs(600);
 impl Memory {
-    fn sweep(&mut self, now: Instant) {
-        let due = |last: Instant| now.saturating_duration_since(last) >= FORGET_AFTER;
+    fn sweep(&mut self, now: Instant, after: Duration) {
+        let due = |last: Instant| now.saturating_duration_since(last) >= after;
         if self.swept.is_none_or(due) {
             self.channels.retain(|_, known| !due(known.used));
             self.swept = Some(now);
@@ -152,7 +151,7 @@ impl SyncManager {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(set) = &ch.set {
             let now = Instant::now();
-            known.sweep(now);
+            known.sweep(now, self.forget_after);
             let entry = Known {
                 revision: ch.revision,
                 set: set.clone(),
@@ -179,7 +178,7 @@ mod tests {
         let mut memory = Memory::default();
         let start = Instant::now();
         let mut used = |id: u64, at| {
-            memory.sweep(at);
+            memory.sweep(at, Duration::from_secs(600));
             let known = Known {
                 revision: 1,
                 set: "set".into(),

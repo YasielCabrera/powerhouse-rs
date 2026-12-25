@@ -628,12 +628,14 @@ async fn licensed_mode_and_caller_floor_validate_config_before_listening() -> Re
     cfg.apply_environment(|k| match k {
         "VETRA_GATE_URL" => Some("https://test.invalid/apps/gate/check".into()),
         "ACCESS_GATE_GRACE_MS" => Some("1200".into()),
+        "PH_GATE_CACHE_ENTRIES" => Some("60".into()),
         "REQUIRE_AUTHENTICATED_CALLER_EXEMPT_PATHS" => {
             Some("/graphql/public, /graphql/join".into())
         }
         _ => None,
     })?;
     assert_eq!(cfg.authorization.access.grace_ms, 1200);
+    assert_eq!(cfg.authorization.access.cache_entries, 60);
     cfg.authorization.access.gate_token_env = "PH_NO_TOKEN_FOR_THIS_TEST".into();
     cfg.validate()?;
     let result = Switchboard::start(cfg.clone()).await;
@@ -667,6 +669,8 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
         ("REACTOR_DB_ACQUIRE_TIMEOUT_MS", "5000"),
         ("MAX_SKIP_THRESHOLD", "1000"),
         ("PH_JOB_RETENTION_DAYS", "30"),
+        ("PH_CHANNEL_CACHE_MINUTES", "2"),
+        ("PH_RENOWN_CACHE_ENTRIES", "50"),
         (
             "PH_KEYFRAMES",
             r#"{"default":{"interval":25},"types":{"lab/sprint":{"keep":2}}}"#,
@@ -691,6 +695,9 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
     assert_eq!(cfg.node.postgres_acquire_timeout_ms, Some(5000));
     assert_eq!(cfg.node.max_rewind, Some(1000));
     assert_eq!(cfg.node.job_retention_days, 30);
+    assert_eq!(cfg.node.channel_cache_minutes, 2);
+    let renown = cfg.node.renown.as_ref().context("Renown")?;
+    assert_eq!(renown.cache_entries, 50);
     assert_eq!(cfg.node.keyframes.rule("lab/sprint").interval, 25);
     assert!(!cfg.server.model_graphs && !cfg.server.inspection);
     assert!(!cfg.tools().context("MCP")?.writes());

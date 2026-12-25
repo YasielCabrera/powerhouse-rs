@@ -306,11 +306,7 @@ impl Settings {
             node: ph_runtime::Config {
                 drives: vec![ph_sdk::seed::DriveDeclaration::new("")],
                 catalog: vec![ph_runtime::Approved::local("")],
-                renown: Some(ph_runtime::Renown {
-                    source: ph_runtime::RenownSource::Rest,
-                    url: String::new(),
-                    cache_ttl_ms: 60_000,
-                }),
+                renown: Some(ph_runtime::Renown::new(ph_runtime::RenownSource::Rest, "")),
                 ..Config::default().node
             },
             privacy: Some(Default::default()),

@@ -444,6 +444,10 @@ pub struct AccessControl {
     /// How long an earlier answer counts while the gate service does not
     /// answer.
     pub grace_ms: u64,
+    /// The most answers to keep. The oldest one that nobody uses goes first.
+    /// Must be above the number of accounts that the server checks at the
+    /// same moment, because it refuses further ones.
+    pub cache_entries: usize,
 }
 impl Default for AccessControl {
     fn default() -> Self {
@@ -453,6 +457,7 @@ impl Default for AccessControl {
             gate_token_env: "VETRA_GATE_TOKEN".into(),
             app_id: None,
             grace_ms: 86_400_000,
+            cache_entries: 10_000,
         }
     }
 }
@@ -1102,6 +1107,9 @@ impl Config {
         if let Some(grace) = read("ACCESS_GATE_GRACE_MS") {
             auth.access.grace_ms = grace.parse()?;
         }
+        if let Some(entries) = environment::positive(read, "PH_GATE_CACHE_ENTRIES")? {
+            auth.access.cache_entries = entries.try_into()?;
+        }
         if let Some(value) = read("REQUIRE_AUTHENTICATED_CALLER") {
             auth.require_authenticated_caller = value
                 .parse()
@@ -1131,17 +1139,18 @@ impl Config {
             .map(|v| (v, ph_runtime::RenownSource::Rest))
             .or_else(|| graphql.map(|v| (v, ph_runtime::RenownSource::Switchboard)))
         {
-            self.node.renown = Some(ph_runtime::Renown {
-                source,
-                url,
-                cache_ttl_ms: 60_000,
-            });
+            self.node.renown = Some(ph_runtime::Renown::new(source, url));
         }
         if let Some(value) =
             read("PH_RENOWN_CACHE_TTL_MS").or_else(|| read("CREDENTIAL_VERIFICATION_CACHE_TTL_MS"))
             && let Some(options) = &mut self.node.renown
         {
             options.cache_ttl_ms = value.parse()?;
+        }
+        if let Some(entries) = environment::positive(read, "PH_RENOWN_CACHE_ENTRIES")?
+            && let Some(options) = &mut self.node.renown
+        {
+            options.cache_entries = entries.try_into()?;
         }
         let mut notices = vec![];
         environment::apply(self, read, &mut notices)?;
