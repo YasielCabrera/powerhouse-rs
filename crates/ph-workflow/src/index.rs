@@ -2,12 +2,7 @@
 //! one while it waits. The rows are in groups, one for each workflow, drive
 //! and kind of trigger. The filters of a list choose whole groups, so a list
 //! reads no row of a run that they leave out.
-use crate::{
-    Engine, Result, Run, Value, digest,
-    history::Listed,
-    journal::{POOL, RUNS},
-    json,
-};
+use crate::{Engine, Result, Run, Value, digest, history::Listed, journal::RUNS, json, pool::POOL};
 use anyhow::{Context, bail};
 use ph_extensions::CancellationToken;
 use ph_store::{Commit, Entry, MemoryStore, Store};

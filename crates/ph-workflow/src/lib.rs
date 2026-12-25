@@ -24,6 +24,7 @@ mod manual;
 pub mod oauth;
 mod observe;
 pub mod pieces;
+mod pool;
 mod redact;
 mod replay;
 mod resting;

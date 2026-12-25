@@ -621,7 +621,7 @@ Limits of workflow runs. See [workflow limits](operations.md#workflow-limits-and
 | --- | --- | --- | --- |
 | `workflowLimits.leaseMs` | number | `60000` | How long a run stays reserved after its server stops. |
 | `workflowLimits.maxParallel` | number | `16` | Runs executing at once, over all workflows of the store. Only one server can write to a store, so more servers do not add places. |
-| `workflowLimits.maxQueued` | number | `1024` | Runs queued or waiting, over all workflows. |
+| `workflowLimits.maxQueued` | number | `1024` | Runs in the line, over all workflows. A run that waits for a person, a delay or its next attempt is not in the line. |
 | `workflowLimits.maxQueuedPerWorkflow` | number | `100` | More queued runs of one workflow are recorded as cancelled. |
 | `workflowLimits.inputBytes` | number | `1048576` | The largest input of a run. |
 | `workflowLimits.outputBytes` | number | `1048576` | The largest output of a step. |

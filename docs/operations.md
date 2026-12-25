@@ -1874,7 +1874,7 @@ The workflow gets all headers with names in lower case, for example `{{trigger.p
 
 A JSON body that cannot be parsed arrives as text. The headers and the query count against `inputBytes` too. A delivery that is larger with them gets 413.
 
-An asynchronous webhook answers with its `responseStatus`, which is 202 by default, also when the policy `SINGLETON` or `maxQueuedPerWorkflow` refuses the run or the workflow is parked. The run is then `CANCELLED` with the reason. A synchronous webhook answers 409 with this run, or 429 for a full queue. A delivery to a parked workflow does not use up its ID, so the sender can repeat it after `unparkWorkflow`. If 1,024 runs of all workflows together wait, the answer is 503 and the sender can repeat the delivery.
+An asynchronous webhook answers with its `responseStatus`, which is 202 by default, also when the policy `SINGLETON` or `maxQueuedPerWorkflow` refuses the run or the workflow is parked. The run is then `CANCELLED` with the reason. A synchronous webhook answers 409 with this run, or 429 for a full queue. A delivery to a parked workflow does not use up its ID, so the sender can repeat it after `unparkWorkflow`. If `maxQueued` runs of all workflows, 1,024 by default, are in the line and did not start yet, the answer is 503 and the sender can repeat the delivery. Runs that wait for an approval, a webhook, a delay or their next attempt do not count.
 
 **The webhook of a piece** works in another way. The server stores a delivery, answers 200 and then runs the trigger of the piece, which makes zero, one or more items from it. Each item starts a run.
 
@@ -1893,6 +1893,13 @@ If a server of an earlier version uses the same PostgreSQL database during the u
 - A run that the earlier server is executing stays with it until it pauses, ends or loses its lease.
 
 So stop the earlier servers soon. A return to the earlier version has the same effect: it cannot read the runs that this version stored.
+
+**The list of the runs that wait.** Earlier versions kept the state of the line and each waiting run in one row. This version gives each waiting run a row of its own.
+
+- The first look at the line after the upgrade moves them, 64 at a time. A server that stops in the middle goes on at its next start. Nothing is lost, and no run starts twice.
+- After that, an earlier version cannot read the line. It starts no run, and its log has an error with `waiting`. So to go back, restore a backup from before the upgrade.
+- A run that already waits for its next attempt gets its place in the workflow back. If another run of a `SINGLETON` or `QUEUE` workflow works at that moment, both exist until one of them ends.
+- The positions of the polling triggers stay.
 
 **Secrets in stored runs.** Earlier versions replaced only the values of connections, also in what the next step got, and stored everything else as it was.
 
@@ -1961,7 +1968,7 @@ If the workflow goes on from another port than `next`, name it with `port`. A se
 
 ### Retry and timeout of a step
 
-A failed step uses the first retry that is set: its own `retry`, then `policy.defaultRetry` of the workflow, then the `defaultRetry` of the action in the piece. A step with `"maxAttempts": 1` is not repeated. In `policy.defaultRetry`, one attempt counts as not set. `retryOn` limits a retry to errors whose name is one of its entries or whose message contains one. An empty list allows every error, and an empty entry matches none. The time for one attempt is `timeoutSeconds` of the step, then `defaultTimeoutSeconds` of the action, then `stepTimeoutMs` in `workflowLimits`. A test of one step uses only the retry of the step itself.
+A failed step uses the first retry that is set: its own `retry`, then `policy.defaultRetry` of the workflow, then the `defaultRetry` of the action in the piece. A step with `"maxAttempts": 1` is not repeated. In `policy.defaultRetry`, one attempt counts as not set. `retryOn` limits a retry to errors whose name is one of its entries or whose message contains one. An empty list allows every error, and an empty entry matches none. The time for one attempt is `timeoutSeconds` of the step, then `defaultTimeoutSeconds` of the action, then `stepTimeoutMs` in `workflowLimits`. Until its next attempt, a run keeps its place in the workflow: a `SINGLETON` workflow refuses other runs, and a `QUEUE` workflow starts none. It takes none of the `maxParallel` places of the server in this time, and then goes before the runs that did not start yet. A test of one step uses only the retry of the step itself.
 
 ### Act on failed workflow runs
 

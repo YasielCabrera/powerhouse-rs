@@ -195,6 +195,7 @@ This table has the differences that you can notice first. [Workflows that differ
 | A parked workflow still accepts deliveries of its core webhook. TypeScript answers 404 | Each one leaves a `CANCELLED` run | [Stop the sender](operations.md#deliveries-that-start-a-workflow) |
 | Deliveries to the webhook of a piece wait while the workflow is parked. TypeScript answers 404, and the event is lost | They start their runs after `unparkWorkflow` or a new version | [Remove the workflow](operations.md#deliveries-that-start-a-workflow) if they must not run |
 | An item of a piece trigger has a limit, `inputBytes`. TypeScript has none | A larger one leaves a `FAILED` run and is lost | [Raise the limit](operations.md#deliveries-that-start-a-workflow) |
+| The whole server has a limit for the runs that did not start yet, `maxQueued`. TypeScript has only the limit for each workflow | A webhook answers 503 at the limit | [Raise the limit](operations.md#deliveries-that-start-a-workflow) |
 | A repeated delivery starts a run again when `retentionDays` removed the first one | A very late repetition runs twice | [Keep runs longer](operations.md#deliveries-that-start-a-workflow) than the sender repeats |
 | Runs of a removed workflow stay until somebody cancels them | They do not go on, and stay in the lists | [Cancel them](operations.md#change-a-workflow-that-has-unfinished-runs) |
 | The fields of an object in a text are in alphabetical order | The text of `{{trigger.payload}}` can differ | Select single fields |

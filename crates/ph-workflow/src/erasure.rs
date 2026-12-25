@@ -3,9 +3,10 @@
 use crate::{
     Engine, Result, Run, Status, Value, async_trait, digest,
     history::Listed,
-    journal::{CANCEL, POOL, RUNS},
+    journal::{CANCEL, RUNS},
     json,
     links::{CALLBACKS, failure_callback},
+    pool::POOL,
     services::{DOCUMENTS, UNKNOWN},
 };
 use anyhow::bail;
@@ -180,7 +181,7 @@ impl Engine {
                         batch.put(CALLBACKS, key, callback);
                     }
                 }
-                pool.remove(id);
+                self.leave(&mut pool, id, &mut batch).await?;
                 self.remove_links(id, &mut batch).await?;
                 self.release_claim(&job, &mut batch).await?;
                 Self::remove_run(&mut batch, &job)?;

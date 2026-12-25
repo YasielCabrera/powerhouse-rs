@@ -1,9 +1,8 @@
 //! The definitions that unfinished runs started with. A run keeps to its own,
 //! also after the workflow was edited or removed.
 use crate::{
-    Engine, Result, Run, Workflow, digest,
-    journal::{POOL, Pool},
-    json,
+    Engine, Result, Run, Workflow, digest, json,
+    pool::{POOL, Pool, Wait},
 };
 use ph_store::{Commit, Lease, Store};
 use std::collections::BTreeSet;
@@ -17,7 +16,7 @@ const RETRY_MS: u64 = 60_000;
 pub async fn unfinished_runs(store: &dyn Store) -> Result<bool> {
     let row = store.get(POOL, "slots").await?;
     let pool: Option<Pool> = row.value.map(serde_json::from_value).transpose()?;
-    Ok(pool.is_some_and(|pool| pool.unfinished().next().is_some()))
+    Ok(pool.is_some_and(|pool| !pool.is_idle()))
 }
 impl Engine {
     /// The definition that a run started with. None if it came from a version
@@ -49,14 +48,20 @@ impl Engine {
         let expiry = run.waiting.as_ref().and_then(|wait| wait.expires_at);
         for _ in 0..32 {
             let (revision, mut pool) = self.pool().await?;
-            if !pool.unfinished().any(|other| other == id) {
+            let mut batch = Commit::default();
+            let before = pool.counts();
+            self.leave(&mut pool, id, &mut batch).await?;
+            if pool.counts() == before {
                 return Ok(());
             }
             let retry = self.store.now_ms().await?.saturating_add(RETRY_MS);
-            pool.remove(id);
             let due = expiry.map_or(retry, |at| at.min(retry));
-            pool.waiting.insert(id.clone(), Some(due));
-            let mut batch = Commit::default();
+            // It gives its place back, because this can take long.
+            let wait = Wait {
+                place: None,
+                ..Wait::of(run, Some(due))
+            };
+            pool.suspend(id, wait, &mut batch)?;
             batch
                 .fence(lease)
                 .guard(POOL, "slots", revision)
@@ -80,15 +85,19 @@ impl Engine {
         for _ in 0..8 {
             // Every admission changes the pool, so no run can start to need a
             // definition between this read and the commit.
-            let (revision, mut pool) = self.stored_pool().await?;
+            let (revision, mut pool) = self.whole_pool().await?;
             let unparked = self.unpark_changed(&mut pool)?;
+            // Only what this needs, because a run can have a large payload.
             let mut runs = vec![];
-            for id in pool.unfinished() {
-                if self.contains_run(id).await? {
-                    runs.push(self.state(id).await?);
+            let line = pool.pending.iter().map(|(id, _)| id);
+            let mut ids: Vec<_> = line.chain(pool.active.keys()).cloned().collect();
+            self.each_wait(|id, _| ids.push(id)).await?;
+            for id in ids {
+                if let Some(run) = self.find(&id).await? {
+                    runs.push((id, run.workflow_id, run.revision));
                 }
             }
-            let mut missing: BTreeSet<&str> = runs.iter().map(|r| r.revision.as_str()).collect();
+            let mut missing: BTreeSet<&str> = runs.iter().map(|(.., r)| r.as_str()).collect();
             let mut batch = Commit::default();
             let mut after = None;
             loop {
@@ -131,17 +140,17 @@ impl Engine {
                     Err(e) => return Err(e.into()),
                 }
             }
-            for run in &runs {
-                let reason = if !self.is_installed(&run.workflow_id).await? {
+            for (run, workflow, revision) in &runs {
+                let reason = if !self.is_installed(workflow).await? {
                     "its workflow is not installed"
-                } else if missing.contains(run.revision.as_str()) {
+                } else if missing.contains(revision.as_str()) {
                     "its workflow changed before this server stored definitions"
                 } else {
                     continue;
                 };
                 tracing::warn!(
-                    run = run.id,
-                    workflow = run.workflow_id,
+                    run,
+                    workflow,
                     "a workflow run cannot continue, because {reason}. Cancel it, or install the workflow that it started with"
                 );
             }

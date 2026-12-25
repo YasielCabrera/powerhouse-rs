@@ -9,6 +9,7 @@ use crate::{
     json,
     links::{CALLBACKS, LINKS, StoredLink, failure_callback},
     observe::Leg,
+    pool::{POOL, Pool, Wait},
     queue_of,
     redact::{Known as Secrets, is_marked, was_marked},
     sealed::{Given, Keeper},
@@ -16,14 +17,8 @@ use crate::{
 use anyhow::{Context, bail, ensure};
 use ph_sdk::Subject;
 use ph_store::{Commit, Lease};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use uuid::Uuid;
-pub(crate) const POOL: &str = "workflow.scheduler";
 pub(crate) const RUNS: &str = "workflow.runs";
 const CLAIMS: &str = "workflow.claims";
 pub(crate) const CANCEL: &str = "workflow.cancel";
@@ -34,20 +29,6 @@ pub(crate) const PARKED_NAME: &str = "WorkflowParked";
 /// The payload of this run is lost, because it was larger than a run may have.
 const TOO_LARGE: &str = "TriggerItemTooLarge";
 
-#[derive(Default, Serialize, Deserialize)]
-pub(crate) struct Pool {
-    pending: Vec<(String, String)>,
-    active: BTreeMap<String, String>,
-    pub waiting: BTreeMap<String, Option<u64>>,
-    parked: BTreeSet<String>,
-    /// The revision that failed. Earlier versions did not record it.
-    #[serde(default)]
-    parked_revisions: BTreeMap<String, String>,
-    /// The lists of runs have a row for each run. An earlier version drops this
-    /// when it starts a run, because it writes no such row.
-    #[serde(default)]
-    pub indexed: bool,
-}
 /// What it means that a delivery already has a run.
 #[derive(Clone, Copy)]
 enum Known {
@@ -63,28 +44,9 @@ pub(crate) enum Slot {
     Parked,
 }
 impl Pool {
-    pub fn unfinished(&self) -> impl Iterator<Item = &String> {
-        let pending = self.pending.iter().map(|(id, _)| id);
-        pending.chain(self.active.keys()).chain(self.waiting.keys())
-    }
-    pub fn counts(&self) -> crate::RunCounts {
-        crate::RunCounts {
-            in_flight: self.active.len(),
-            waiting: self.pending.len(),
-            suspended: self.waiting.len(),
-        }
-    }
-    pub fn remove(&mut self, id: &str) {
-        self.active.remove(id);
-        self.pending.retain(|(k, _)| k != id);
-        self.waiting.remove(id);
-    }
     fn unpark(&mut self, id: &str) {
         self.parked.remove(id);
         self.parked_revisions.remove(id);
-    }
-    fn busy(&self, id: &str) -> usize {
-        self.active.values().filter(|s| s.as_str() == id).count()
     }
 }
 
@@ -183,12 +145,6 @@ impl Engine {
         }
         Ok(())
     }
-    /// Without the parked state of workflows that changed since.
-    pub(crate) async fn pool(&self) -> Result<(u64, Pool)> {
-        let (revision, mut pool) = self.stored_pool().await?;
-        self.unpark_changed(&mut pool)?;
-        Ok((revision, pool))
-    }
     /// True when it changed the pool.
     pub(crate) fn unpark_changed(&self, pool: &mut Pool) -> Result<bool> {
         let mut changed = false;
@@ -230,20 +186,6 @@ impl Engine {
         }
         Ok(())
     }
-    pub(crate) async fn stored_pool(&self) -> Result<(u64, Pool)> {
-        let row = self.store.get(POOL, "slots").await?;
-        Ok((
-            row.revision,
-            row.value
-                .map(serde_json::from_value)
-                .transpose()?
-                // No run has started yet.
-                .unwrap_or(Pool {
-                    indexed: true,
-                    ..Pool::default()
-                }),
-        ))
-    }
     /// A run as its history shows it, without secrets.
     pub async fn get(&self, id: &str) -> Result<Run> {
         let mut run = self.read(id).await?.entry.run;
@@ -255,17 +197,23 @@ impl Engine {
     }
     /// The run that has this pending waitpoint, without its steps.
     pub(crate) async fn waiting_for(&self, waitpoint: &str) -> Result<Option<Run>> {
-        for id in self.pool().await?.1.waiting.keys() {
-            let run = self.state(id).await?;
-            if run
-                .waiting
-                .as_ref()
-                .is_some_and(|w| w.waitpoint_id == waitpoint)
-            {
-                return Ok(Some(run));
+        self.whole_pool().await?;
+        let mut found = None;
+        self.each_wait(|id, wait| {
+            if wait.waitpoint.as_deref() == Some(waitpoint) {
+                found = Some(id);
             }
-        }
-        Ok(None)
+        })
+        .await?;
+        let Some(id) = found else {
+            return Ok(None);
+        };
+        // It can have gone on since.
+        let waits = |run: &Run| {
+            let wait = run.waiting.as_ref();
+            wait.is_some_and(|wait| wait.waitpoint_id == waitpoint)
+        };
+        Ok(self.find(&id).await?.filter(waits))
     }
     pub async fn list(&self, after: Option<&str>, limit: u32) -> Result<Vec<Run>> {
         let mut runs = vec![];
@@ -484,7 +432,7 @@ impl Engine {
             };
             let (revision, mut pool) = self.pool().await?;
             let queue = queue_of(id, test.as_ref().is_some_and(|test| test.person.is_some()));
-            let queued = pool.pending.iter().filter(|(_, w)| *w == queue).count();
+            let queued = pool.queued(&queue);
             // The history shows a firing that was dropped.
             let lost;
             let parked = pool.parked.contains(id) && automatic(kind);
@@ -508,7 +456,7 @@ impl Engine {
             };
             if refused.is_none() {
                 ensure!(
-                    pool.pending.len() + pool.waiting.len() < self.limits.max_queued,
+                    pool.pending.len() < self.limits.max_queued,
                     "{EVERY_QUEUE_FULL}"
                 );
                 pool.pending.push((run_id.clone(), queue));
@@ -601,12 +549,10 @@ impl Engine {
         }
         bail!("workflow admission busy")
     }
-    pub(crate) async fn queued(&self, id: &str) -> Result<usize> {
-        let (_, pool) = self.pool().await?;
-        Ok(pool.pending.iter().filter(|(_, flow)| flow == id).count())
-    }
     pub async fn parked(&self) -> Result<BTreeSet<String>> {
-        Ok(self.pool().await?.1.parked)
+        let mut pool = self.stored_pool().await?.1;
+        self.unpark_changed(&mut pool)?;
+        Ok(pool.parked)
     }
     pub async fn unpark(&self, id: &str) -> Result<()> {
         ensure!(self.is_known(id), "workflow not registered");
@@ -723,6 +669,7 @@ impl Engine {
         let (revision, mut pool) = self.pool().await?;
         let run = &job.entry.run;
         let waiting = run.waiting.as_ref().context("no pending waitpoint")?;
+        let retry = waiting.kind == WaitKind::Retry;
         ensure!(!run.overdue(now), "workflow deadline passed");
         ensure!(
             waiting.expires_at.is_none_or(|t| now < t),
@@ -737,8 +684,10 @@ impl Engine {
         let changes = job.changes()?;
         let mut b = changes.clone();
         let run = &job.entry.run;
-        pool.remove(&run.id);
-        pool.pending.push((run.id.clone(), run.queue()));
+        self.leave(&mut pool, &run.id, &mut b).await?;
+        // The next attempt goes before the line, so nobody takes its place.
+        let at = if retry { 0 } else { pool.pending.len() };
+        pool.pending.insert(at, (run.id.clone(), run.queue()));
         b.guard(POOL, "slots", revision)
             .guard(RUNS, &run.id, job.revision)
             .put(POOL, "slots", json!(pool));
@@ -795,18 +744,6 @@ impl Engine {
             }
         }
     }
-    pub(crate) async fn due(&self, cancelled: &BTreeSet<String>) -> Result<Vec<String>> {
-        let pool = self.pool().await?.1;
-        let now = self.store.now_ms().await?;
-        let mut due = pool.active.into_keys().collect::<Vec<_>>();
-        due.extend(pool.pending.into_iter().map(|p| p.0));
-        for (id, at) in pool.waiting {
-            if at.is_some_and(|t| t <= now) || cancelled.contains(&id) {
-                due.push(id)
-            }
-        }
-        Ok(due)
-    }
     /// `flow` is the definition of the run, for a workflow that starts no more.
     pub(crate) async fn reserve(&self, job: &Job, flow: &Workflow, lease: &Lease) -> Result<Slot> {
         let r = &job.entry.run;
@@ -814,10 +751,7 @@ impl Engine {
         let current = self.flow(&r.workflow_id).filter(|_| !r.tests_draft());
         let flow = current.as_deref().unwrap_or(flow);
         let name = &r.queue();
-        let limit = match flow.policy.concurrency {
-            Concurrency::Parallel => flow.policy.max_parallel_runs.unwrap_or(usize::MAX),
-            _ => 1,
-        };
+        let limit = flow.policy.places();
         for _ in 0..32 {
             let (rev, mut pool) = self.pool().await?;
             if pool.active.get(&r.id) == Some(name) {
@@ -837,9 +771,9 @@ impl Engine {
             {
                 return Ok(Slot::Busy);
             }
-            pool.remove(&r.id);
-            pool.active.insert(r.id.clone(), name.to_owned());
             let mut b = Commit::default();
+            self.leave(&mut pool, &r.id, &mut b).await?;
+            pool.active.insert(r.id.clone(), name.to_owned());
             b.fence(lease)
                 .guard(POOL, "slots", rev)
                 .put(POOL, "slots", json!(pool));
@@ -920,7 +854,7 @@ impl Engine {
             }
             if run.status.terminal() || run.status == Status::Waiting {
                 let (rev, mut pool) = self.pool().await?;
-                pool.remove(&run.id);
+                self.leave(&mut pool, &run.id, &mut b).await?;
                 if run.status == Status::Waiting {
                     let due = run
                         .waiting
@@ -930,7 +864,7 @@ impl Engine {
                         .chain(run.waiting.as_ref().and_then(|w| w.expires_at))
                         .chain(run.deadline)
                         .min();
-                    pool.waiting.insert(run.id.clone(), due);
+                    pool.suspend(&run.id, Wait::of(run, due), &mut b)?;
                 } else {
                     self.park_after(run, &mut pool)?;
                     b.delete(CANCEL, &run.id);
