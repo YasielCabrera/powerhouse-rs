@@ -18,6 +18,7 @@ export const rows = [
   { key: "largeStart", name: "Start with a large drive", show: ms },
   { key: "largeMemory", name: "Memory with a large drive", show: mb },
   { key: "scrolledMemory", name: "Memory after a scroll", show: mb },
+  { key: "restedMemory", name: "Memory 10 seconds later", show: mb },
   { key: "frame", name: "Frame during a scroll", show: ms },
   { key: "slowFrame", name: "Slowest 5% of these frames", show: ms },
   { key: "historyStart", name: "Start with a long history", show: ms },
@@ -54,21 +55,24 @@ export function format({ name, show }, { value, low, high }) {
   return `${name.padEnd(28)} ${show(value)}${spread}`;
 }
 
-// Middle values of three runs, in MB. Linux: Ubuntu 24.04 on arm64 with the
-// software renderer of Mesa. macOS: arm64 with a display of two pixels per point.
+// In MB, with the look, the dialogs and the settings of Connect. Linux: Ubuntu
+// 24.04 on arm64 with the software renderer of Mesa, one run. macOS: arm64 with a
+// display of two pixels per point, middle values of three runs.
 const measured = {
   linux: {
-    size: 31.2,
-    memory: 54.7,
-    largeMemory: 168.4,
-    scrolledMemory: 168.4,
+    size: 34.5,
+    memory: 54.4,
+    largeMemory: 110.4,
+    scrolledMemory: 110.4,
+    historyMemory: 67.4,
   },
   darwin: {
-    size: 29.6,
-    memory: 134.2,
-    largeMemory: 242,
-    scrolledMemory: 440.8,
-    historyMemory: 139,
+    size: 30.1,
+    memory: 122.4,
+    largeMemory: 183.1,
+    scrolledMemory: 396.5,
+    restedMemory: 195.6,
+    historyMemory: 140.3,
   },
 };
 

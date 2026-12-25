@@ -16,6 +16,12 @@ use std::{
 /// Time for the work that follows a start, such as the first layout.
 const SETTLE: Duration = Duration::from_secs(5);
 const SCROLLED: usize = 300;
+/// The time from one frame of the scroll to the next one, as on a display with
+/// 120 frames in a second. A window that nobody sees draws without a pause, and
+/// then the graphics driver keeps a buffer for each frame that still waits.
+const FRAME: Duration = Duration::from_millis(8);
+/// The system can take unused memory back in this time.
+const REST: Duration = Duration::from_secs(10);
 
 fn print(event: &str, mut fields: Value) {
     fields["event"] = event.into();
@@ -151,7 +157,7 @@ impl Measure {
         // This is the time of the frame before this one.
         self.scrolled.extend(frame.info().cpu_usage);
         if self.scrolled.len() <= SCROLLED {
-            return ctx.request_repaint();
+            return ctx.request_repaint_after(FRAME);
         }
         self.shared.scroll.store(false, SeqCst);
         self.scrolled.remove(0);
@@ -162,7 +168,13 @@ impl Measure {
             "scroll",
             json!({"median": at(0.5), "p95": at(0.95), "max": at(1.), "memory": memory}),
         );
-        ctx.send_viewport_cmd(ViewportCommand::Close);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(REST);
+            let memory = usage().map(|usage| usage.memory).unwrap_or_default();
+            print("rested", json!({"memory": memory}));
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        });
     }
 }
 fn watch(shared: &Shared, idle: Duration) -> Result<()> {
