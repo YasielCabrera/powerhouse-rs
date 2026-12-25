@@ -155,8 +155,8 @@ impl Contents {
 
 /// An error of the store says nothing about the document.
 pub fn about_store(error: &anyhow::Error) -> bool {
-    let mut causes = error.chain();
-    causes.any(|cause| !matches!(cause.downcast_ref(), None | Some(StoreError::Purged(_))))
+    let mut causes = error.chain().filter_map(|cause| cause.downcast_ref());
+    causes.any(StoreError::is_temporary)
 }
 
 pub struct Loaded {

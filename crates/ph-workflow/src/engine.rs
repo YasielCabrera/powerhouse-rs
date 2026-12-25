@@ -15,7 +15,7 @@ use crate::{
 use anyhow::{Context, bail, ensure};
 use futures::future::BoxFuture;
 use ph_extensions::{CancellationToken, Task, async_trait};
-use ph_sdk::reactor::{Observation, Observer};
+use ph_sdk::reactor::{Observation, Observer, is_outage};
 use ph_store::{Lease, Store};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -31,6 +31,8 @@ const DEADLINE: &str = "RunDeadlineExceeded";
 const EXPIRED: &str = "WaitpointExpired";
 const DISABLED: &str = "WorkflowDisabled";
 const OVERDUE: &str = "Run exceeded its runTimeoutSeconds and was cancelled";
+/// The levels that remain for the records that hold the output of a step.
+const AROUND_OUTPUT: u8 = 20;
 /// Why an outcome is unknown after a crash or a lost lease.
 const LOST: &str = "the server stopped before the call was answered";
 fn cancelled() -> Option<String> {
@@ -535,7 +537,7 @@ impl Engine {
                 job.learn(&known);
                 flow.definition.variables = variables;
             }
-            Err(error) if error.is::<ph_store::StoreError>() => return Err(error),
+            Err(error) if is_outage(&error) => return Err(error),
             Err(error) => {
                 return self
                     .finish(job, lease, Status::Failed, Some(error.to_string()))
@@ -585,7 +587,7 @@ impl Engine {
             match transition {
                 Ok(true) => return self.finish(job, lease, Status::Succeeded, None).await,
                 Ok(false) => {}
-                Err(e) if e.downcast_ref::<ph_store::StoreError>().is_some() => return Err(e),
+                Err(e) if is_outage(&e) => return Err(e),
                 Err(e) => {
                     // The run's deadline cuts a step short, too.
                     let cut = job.entry.run.steps.last().is_some_and(|step| {
@@ -1153,6 +1155,24 @@ impl Engine {
                 Err(e) => e.name.len() + e.message.len(),
                 _ => 0,
             };
+            // The journal would refuse the record of the step each time.
+            let (value, response) = match &outcome {
+                Ok(Outcome::Output { value, .. } | Outcome::Stop(value)) => (Some(value), None),
+                Ok(Outcome::Suspend {
+                    value, response, ..
+                }) => (Some(value), response.as_ref()),
+                Ok(Outcome::Respond {
+                    value, response, ..
+                }) => (Some(value), Some(response)),
+                _ => (None, None),
+            };
+            let mut values = value.into_iter().chain(response.map(|r| &r.body));
+            if values.any(|value| !ph_store::fits(value, AROUND_OUTPUT)) {
+                return Err(Failure {
+                    indeterminate: true,
+                    ..Failure::new("OutputLimit", "action returned output with too many levels")
+                });
+            }
             if size > self.limits.output_bytes {
                 return Err(Failure {
                     indeterminate: true,

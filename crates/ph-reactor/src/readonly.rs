@@ -162,7 +162,11 @@ impl Reactor {
     async fn inputs(&self, ids: impl Iterator<Item = String>) -> Result<BTreeMap<String, Input>> {
         let mut inputs = BTreeMap::new();
         for id in ids {
-            if let Some(input) = self.record::<Input>(INPUT, &id).await?.1 {
+            // An input that cannot be read stays where it is, and the run of
+            // its queue reports it.
+            if let Some(input) = self.store().get(INPUT, &id).await?.value
+                && let Ok(input) = serde_json::from_value(input)
+            {
                 inputs.insert(id, input);
             }
         }

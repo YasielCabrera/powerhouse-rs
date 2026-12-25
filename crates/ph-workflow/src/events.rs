@@ -10,8 +10,11 @@ use crate::{
 use anyhow::{Context, ensure};
 use ph_api::RequestContext;
 use ph_extensions::{Delivery, Processor};
-use ph_sdk::{DOCUMENT, DocumentKey, Filter, GLOBAL, reactor::event_row};
-use ph_store::{Commit, StoreError};
+use ph_sdk::{
+    DOCUMENT, DocumentKey, Filter, GLOBAL,
+    reactor::{event_row, is_outage},
+};
+use ph_store::Commit;
 use std::sync::Arc;
 
 pub(crate) const REACTOR: &str = "@powerhousedao/piece-reactor";
@@ -173,7 +176,7 @@ impl Processor for DocumentFeed {
             if let Err(error) = feed.process(delivery, state, batch).await {
                 // Trying again helps only in these cases, and holds up the
                 // other workflows.
-                if error.is::<StoreError>() || error.to_string() == EVERY_QUEUE_FULL {
+                if is_outage(&error) || error.to_string() == EVERY_QUEUE_FULL {
                     return Err(error);
                 }
                 tracing::warn!(workflow = flow.id, %error, "a document trigger did not start a run");

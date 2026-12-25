@@ -6,7 +6,7 @@
 use crate::{
     Action, DocumentKey, GROUP, GROUP_DIRTY, HEAD, MAX_TRIES, Reactor, State, conflict,
     execution::{Head, reference_key},
-    over_limit,
+    is_outage, over_limit,
     protocol::SETTINGS,
     wait,
 };
@@ -457,7 +457,7 @@ impl Reactor {
                         }
                         match self.refresh_document(row.value, since).await {
                             Ok(()) => {}
-                            Err(e) if e.is::<StoreError>() => return Err(e),
+                            Err(e) if is_outage(&e) => return Err(e),
                             // Read access follows the current members without
                             // this. Repeat it when the document can be replayed.
                             Err(e) => {
@@ -549,7 +549,7 @@ impl Reactor {
             match self.convert_group(&group, row.revision, row.value).await {
                 Ok(()) => {}
                 Err(e) if conflict(&e) => continue,
-                Err(e) if e.is::<StoreError>() => return Err(e),
+                Err(e) if is_outage(&e) => return Err(e),
                 Err(e) => tracing::error!("cannot prepare group {group}: {e:#}"),
             }
             after = Some(group);

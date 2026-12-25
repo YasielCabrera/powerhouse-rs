@@ -4,8 +4,7 @@
 use crate::{Engine, Failure, Result, Secret, Value, json};
 use anyhow::{Context, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ph_sdk::{Action, GLOBAL, Subject, system_models::connection};
-use ph_store::StoreError;
+use ph_sdk::{Action, GLOBAL, Subject, reactor::is_outage, system_models::connection};
 use std::collections::BTreeMap;
 
 /// The piece of a connector ID, which is `<package>[@version]#<short name>`.
@@ -151,7 +150,7 @@ impl Engine {
                 detail,
                 label: label.or_else(|| before.clone()),
             },
-            Err(error) if error.is::<StoreError>() => return Err(error),
+            Err(error) if is_outage(&error) => return Err(error),
             Err(error) => Checked {
                 ok: false,
                 detail: Some(error.to_string()),

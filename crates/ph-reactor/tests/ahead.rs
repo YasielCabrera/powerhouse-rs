@@ -2,9 +2,9 @@
 //! it, and nobody may learn about a change that is not in the journal yet.
 use anyhow::Result;
 use async_trait::async_trait;
-use ph_reactor::{Action, Creation, DocumentKey, Event, Job, JobStatus, Reactor};
+use ph_reactor::{Action, Admission, Creation, DocumentKey, Event, Job, JobStatus, Reactor};
 use ph_store::{
-    StoreError,
+    Commit, StoreError,
     journal::{Delta, Journal, JournalStore, Loaded},
 };
 use serde_json::{Value, json};
@@ -232,5 +232,46 @@ async fn no_edit_of_a_failed_write_is_reported() -> Result<()> {
     assert!(r.local().get(&key).await.is_err());
     tape.fail.store(false, SeqCst);
     assert_eq!(tasks(&open(&tape).await?.local().require(&key).await?), 0);
+    Ok(())
+}
+
+/// The browser has such a store, and its worker opens it in the same way.
+#[tokio::test]
+async fn a_job_that_the_store_refuses_does_not_stop_a_start() -> Result<()> {
+    let tape = Arc::new(Tape::default());
+    let r = open(&tape).await?;
+    let (key, other) = (sprint(&r).await?, sprint(&r).await?);
+    let refused = r.accept(&key, task(1), Admission::Local).await?.id;
+    let next = r.accept(&key, task(2), Admission::Local).await?.id;
+    let elsewhere = r.accept(&other, task(3), Admission::Local).await?.id;
+    // An earlier version accepted this action.
+    let grant = json!({
+        "id":"g", "description":"", "effect":"allow",
+        "principal":{"group":"a\0b"}, "capability":{"can":"read"}
+    });
+    let mut action = Action::scoped("auth", "SET_GRANT", json!({ "grant": grant }));
+    r.identity()
+        .sign_for(&key.document_id, &key.branch, &mut action, "")?;
+    let mut input = r
+        .store()
+        .get("reactor.input", &refused)
+        .await?
+        .value
+        .unwrap();
+    input["actions"] = json!([action]);
+    let mut batch = Commit::default();
+    batch.put("reactor.input", &refused, input);
+    r.store().commit(batch).await?;
+
+    let r = open(&tape).await?;
+    assert_eq!(r.recover().await?, 3);
+    let job = tape.job(&refused).unwrap();
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(job.error_name.as_deref(), Some("WriteRefusedError"));
+    for id in [&next, &elsewhere] {
+        assert_eq!(tape.job(id).unwrap().status, JobStatus::ReadReady);
+    }
+    assert_eq!(r.execute(&key, task(4)).await?.status, JobStatus::ReadReady);
+    assert_eq!(tasks(&r.local().require(&key).await?), 2);
     Ok(())
 }

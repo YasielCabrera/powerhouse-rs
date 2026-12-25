@@ -18,6 +18,7 @@ pub const PUSH: &str = "mutation Push($envelopes:[SyncEnvelopeInput!]!, $peerMan
 /// Room for one operation of the largest job, with its envelope and escapes.
 const MAX_BODY: usize = 128 * 1024 * 1024;
 type Credentials = Arc<dyn Fn() -> Result<String> + Send + Sync>;
+mod depth;
 mod discovery;
 pub use discovery::{DriveInfo, DriveLinkError};
 #[cfg(not(target_arch = "wasm32"))]
@@ -209,6 +210,16 @@ impl Graphql {
         variables: Value,
         field: &str,
     ) -> Result<T> {
+        let parse = |bytes: &[u8]| serde_json::from_slice(bytes);
+        self.ask(document, variables, field, parse).await
+    }
+    async fn ask<T: DeserializeOwned>(
+        &self,
+        document: &str,
+        variables: Value,
+        field: &str,
+        parse: impl FnOnce(&[u8]) -> serde_json::Result<Value>,
+    ) -> Result<T> {
         let (status, bytes) = self
             .fetch(
                 Some(json!({"query":document,"variables":variables})),
@@ -223,7 +234,7 @@ impl Graphql {
         let plain = || failure(None, format!("GraphQL HTTP {status}"));
         ensure!(explained(status), plain());
         let refused = status.as_u16() == 400;
-        let mut body: Value = match serde_json::from_slice(&bytes) {
+        let mut body: Value = match parse(&bytes) {
             // A proxy can answer this status with a page of its own.
             Err(_) if refused => bail!(plain()),
             body => body?,
@@ -280,7 +291,9 @@ impl Transport for Graphql {
             .await
     }
     async fn poll(&self, input: Poll) -> Result<Page> {
-        self.request(POLL, json!(input), "pollSyncEnvelopes").await
+        // One operation with too many levels must not hold up the others.
+        self.ask(POLL, json!(input), "pollSyncEnvelopes", depth::parse_page)
+            .await
     }
     async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
         let envelopes: Vec<_> = envelopes.iter().map(Envelope::transport_value).collect();

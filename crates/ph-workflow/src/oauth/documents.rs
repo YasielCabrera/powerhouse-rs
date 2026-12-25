@@ -716,7 +716,7 @@ impl Engine {
         let now = manager.now().await?;
         let answer = match answer {
             Ok(answer) => answer,
-            Err(error) if error.is::<StoreError>() => return Err(error),
+            Err(error) if ph_sdk::reactor::is_outage(&error) => return Err(error),
             Err(error) => {
                 let message = format!("Refreshing the OAuth2 token failed; reconnect: {error}");
                 if ends_sign_in(&error) {

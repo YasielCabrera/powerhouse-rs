@@ -19,9 +19,11 @@ fn invalid(message: &str) -> StoreError {
 
 // A program can construct a Value too deep to deserialize. Reject it before
 // it can make an otherwise valid store impossible to export or restore.
-fn json(value: &Value, depth: u8) -> Result<()> {
+pub(crate) fn json(value: &Value, depth: u8) -> Result<()> {
     match value {
-        Value::Object(_) | Value::Array(_) if depth == 0 => Err(invalid("excessive JSON nesting")),
+        Value::Object(_) | Value::Array(_) if depth == 0 => Err(invalid(&format!(
+            "a record can have {MAX_JSON_DEPTH} levels of lists and objects"
+        ))),
         Value::Object(map) => map.values().try_for_each(|v| json(v, depth - 1)),
         Value::Array(items) => items.iter().try_for_each(|v| json(v, depth - 1)),
         _ => Ok(()),

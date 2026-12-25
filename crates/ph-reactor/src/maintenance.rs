@@ -9,6 +9,7 @@ use crate::{
     over_limit,
     protocol::SETTINGS,
     readonly::is_unavailable,
+    refusal::is_passing,
 };
 use ph_wire::Fault;
 
@@ -27,6 +28,29 @@ impl Reactor {
         // Job ids sort by admission, so changes are published in that order.
         for entry in self.entries(PROJECT).await? {
             self.project(&entry.key).await?;
+        }
+        Ok(())
+    }
+    /// The same at a start, which one document must not stop.
+    pub(crate) async fn project_unfinished(&self) -> Result<()> {
+        for entry in self.entries(PROJECT).await? {
+            match self.project(&entry.key).await {
+                Err(error) if is_passing(&error) => return Err(error),
+                // Its document stays as it was for readers. The others go on.
+                Err(error) => {
+                    let document = match self.record::<Value>(JOB, &entry.key).await? {
+                        (_, Some(job)) => job["documentId"].as_str().map(str::to_owned),
+                        _ => None,
+                    };
+                    tracing::error!(
+                        job = entry.key,
+                        document,
+                        "a stored write cannot be published: {}",
+                        ph_wire::reason(&error)
+                    );
+                }
+                Ok(()) => {}
+            }
         }
         Ok(())
     }

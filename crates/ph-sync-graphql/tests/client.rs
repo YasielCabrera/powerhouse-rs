@@ -200,3 +200,61 @@ async fn a_drive_link_never_leads_to_another_origin() -> Result<()> {
     assert_eq!(requests.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+fn nested(levels: usize) -> String {
+    format!("{}0{}", "[".repeat(levels), "]".repeat(levels))
+}
+/// An envelope of one document, whose action has this input.
+fn envelope(document: &str, input: &str) -> String {
+    let time = "2026-01-01T00:00:00.000Z";
+    format!(
+        r#"{{"type":"OPERATIONS","channelMeta":{{"id":"a"}},"operations":[{{
+        "context":{{"documentId":"{document}","documentType":"{type}","branch":"main","scope":"global","ordinal":1}},
+        "operation":{{"id":"{document}","index":0,"skip":0,"timestampUtcMs":"{time}","hash":"",
+        "action":{{"id":"{document}","type":"SET_GOAL","scope":"global","timestampUtcMs":"{time}","input":{input}}}}}}}]}}"#,
+        type = ph_examples::SPRINT,
+    )
+}
+#[tokio::test]
+async fn an_operation_with_too_many_levels_does_not_hold_up_its_page() -> Result<()> {
+    let poll: ph_sync::Poll =
+        serde_json::from_value(json!({"channelId":"a","outboxAck":0,"outboxLatest":0}))?;
+    for (levels, read) in [(118, 118), (119, 118), (50_000, 118)] {
+        let deep = envelope("deep", &nested(levels));
+        let other = envelope("other", r#"{"goal":"[Shared"}"#);
+        let page = format!(
+            r#"{{"data":{{"pollSyncEnvelopes":{{"ackOrdinal":0,"hasMore":false,"envelopes":[{deep},{other}]}}}}}}"#
+        );
+        let (origin, _) = answering(json_answer("200 OK", &page)).await?;
+        let peer = Graphql::new(&format!("{origin}/graphql/r"))?;
+        let page = ph_sync::Transport::poll(&peer, poll.clone()).await?;
+        let mut rows = page.envelopes.iter().flat_map(|e| e.operations.iter());
+        let mut input = || rows.next().map(|row| &row[0].operation.action.input);
+        let (mut deep, mut found) = (input(), 0);
+        while let Some(list) = deep.filter(|value| value.is_array()) {
+            (deep, found) = (list.get(0), found + 1);
+        }
+        assert_eq!(found, read);
+        assert_eq!(input(), Some(&json!({"goal":"[Shared"})));
+    }
+    // Any other answer is taken as it is, or not at all.
+    let deep = format!(r#"{{"data":{{"value":{}}}}}"#, nested(126));
+    let error = ask(json_answer("200 OK", &deep)).await?;
+    assert!(error.to_string().contains("recursion"), "{error}");
+
+    // A server refuses the whole request, which is final for the client.
+    let host = Host::open(Reactor::memory(models()?)?);
+    let server = ph_api::serve(ApiBuilder::new(host).build()?, "127.0.0.1:0".parse()?).await?;
+    let peer = Graphql::new(&format!("http://{}/graphql/r", server.address))?;
+    let input = (0..120).fold(json!(0), |value, _| json!([value]));
+    let mut pushed: Value = serde_json::from_str(&envelope("deep", "0"))?;
+    pushed["operations"][0]["operation"]["action"]["input"] = input;
+    let variables = json!({"envelopes":[pushed]});
+    let pushed = peer.request::<bool>(ph_sync_graphql::PUSH, variables, "pushSyncEnvelopes");
+    let error = pushed.await.expect_err("the push was accepted");
+    let status = error
+        .downcast_ref::<Refused>()
+        .map(|refused| refused.status);
+    assert_eq!(status, Some(400), "{error}");
+    server.stop().await
+}

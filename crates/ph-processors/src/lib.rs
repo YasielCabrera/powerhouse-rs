@@ -53,7 +53,7 @@ pub fn resulting_state(document: Result<Option<ph_sdk::Document>>) -> Result<Val
     let document = match document {
         Ok(Some(document)) => document,
         Ok(None) => return Ok(Value::Null),
-        Err(error) if error.downcast_ref::<ph_store::StoreError>().is_some() => return Err(error),
+        Err(error) if ph_sdk::reactor::is_outage(&error) => return Err(error),
         Err(error) => {
             tracing::warn!(%error, "delivering an operation without its resulting state");
             return Ok(Value::Null);

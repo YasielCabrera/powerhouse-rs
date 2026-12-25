@@ -1287,6 +1287,19 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 
 **A write needs an answer from the service that knows its signer.** When that service does not answer, the request asks again for 2 seconds. One question can take up to 5 seconds. Then the request fails with status 503 and the code `TRUST_UNAVAILABLE`. The server stored nothing, and sync clients of Rust and TypeScript send the operations again.
 
+### Writes that the store refuses
+
+**A write that can never be stored fails, and nothing waits for it.** The store does not take a record with more than 120 lists and objects in each other, or a key that is too long or has the character U+0000.
+
+- **A new write is checked before it is accepted.** The request fails with `BAD_USER_INPUT` and the path of the field, such as `input.grant.principal.group`. The input and the context can have up to 115 levels, because the finished job needs five more. The check also refuses a group in a grant that is no possible document ID.
+- **A job can still fail later**, for example when a model nests its state deeper with each edit. The job ends as `FAILED` with the name `WriteRefusedError`, and later writes of the document continue. The error names the limit and not the data. The log has one error with the document and the job.
+- **An operation from a peer** that cannot be stored waits as a [dead letter](#repair-one-document-of-a-channel) of its document. The other documents of the channel go on.
+- **An outage is different.** After a lost connection, a conflict, a lost lease or with a store of a newer version, accepted writes wait and run later.
+
+**A start continues when the job of one document cannot run**, for example because its record is damaged. Later writes of this document wait, and all other documents work. The log has one error with the document and the job.
+
+A store that an earlier version could not open for this reason opens after the update without a step by hand. The refused job is then `FAILED`, and its edit is not in the document. Repeat the edit in another form if you need it. You can also delete and erase the document.
+
 ### Attachment limits
 
 The defaults of this server differ from the TypeScript Switchboard:

@@ -1,12 +1,12 @@
 use crate::{
     Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, SyncManager,
     quarantine::{Failure, UNSUPPORTED, temporary},
+    received::{pack, unpack},
 };
 use anyhow::{Context, Result, ensure};
 use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, protocols};
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The job of a dead letter for a stored page that cannot be read.
@@ -433,7 +433,7 @@ impl SyncManager {
                 let batch = std::mem::take(&mut batch);
                 self.reactor.store().commit(batch).await?;
             }
-            batch.put(INBOX, state.inbox_key(n as u64), json!(part));
+            batch.put(INBOX, state.inbox_key(n as u64), pack(part)?);
         }
         state.parts = parts.len() as u64;
         state.staged = parts.iter().map(|p| p.envelopes.len()).sum();
@@ -473,7 +473,7 @@ impl SyncManager {
                 state.parts = 0;
                 break;
             };
-            let page = serde_json::from_value(entry.value);
+            let page = unpack(entry.value);
             self.resume_page(state, page, entry.key).await?;
             resumed = true;
         }

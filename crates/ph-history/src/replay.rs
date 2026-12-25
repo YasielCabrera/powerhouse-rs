@@ -453,6 +453,12 @@ impl<'a> Replay<'a> {
         let context = json!({"header":doc.header,"state":doc.state,"operation":op,"initialState":doc.initial_state});
         match model.reduce(&doc.state[&a.scope], &serde_json::to_value(a)?, &context) {
             Ok(transition) => {
+                ensure!(
+                    has_levels(&transition.state, MAX_STATE_LEVELS),
+                    Fault::WRITE_REFUSED.because(format!(
+                        "the state has more than {MAX_STATE_LEVELS} levels of lists and objects"
+                    ))
+                );
                 doc.state[&a.scope] = transition.state;
                 Ok(transition.dispatches)
             }
@@ -469,6 +475,19 @@ impl<'a> Replay<'a> {
             }
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+/// A state between two edits of one job never reaches the store, which has a
+/// lower limit. Without this one it could need more stack than a thread has.
+const MAX_STATE_LEVELS: usize = 500;
+/// Whether at most `most` lists and objects are in each other.
+fn has_levels(value: &Value, most: usize) -> bool {
+    match value {
+        Value::Object(_) | Value::Array(_) if most == 0 => false,
+        Value::Object(fields) => fields.values().all(|value| has_levels(value, most - 1)),
+        Value::Array(items) => items.iter().all(|value| has_levels(value, most - 1)),
+        _ => true,
     }
 }
 

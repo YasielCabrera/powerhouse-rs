@@ -9,6 +9,7 @@ pub use local::{LocalChannel, LocalMessage};
 mod outbox;
 mod purge;
 mod quarantine;
+mod received;
 mod repair;
 pub use repair::Repair;
 mod requester;
@@ -20,7 +21,6 @@ mod visible;
 use anyhow::{Result, ensure};
 pub use inbox::{HASH_MISMATCH, ProgressReceipt, ordered};
 use ph_reactor::{Reactor, Subject};
-use ph_store::StoreError;
 pub use ph_wire::{Envelope, EnvelopeType, Filter, Manifest, Page, Poll, Row, Touch, Touched};
 pub use requester::{Exchange, Remote, Transport};
 pub use responder::LocalPeer;
@@ -194,7 +194,7 @@ impl SyncManager {
             };
             match result {
                 Ok(resumed) => count += resumed,
-                Err(error) if error.is::<StoreError>() => return Err(error),
+                Err(error) if ph_reactor::is_outage(&error) => return Err(error),
                 Err(error) => tracing::error!(
                     channel = %state.name,
                     id = %state.id,

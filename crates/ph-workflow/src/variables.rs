@@ -2,7 +2,6 @@
 //! TypeScript. A definition has only the reference of a `SECRET` variable.
 use crate::{CORE, Definition, Engine, Result, Value, Variable, json, redact::Known};
 use anyhow::{Context, bail, ensure};
-use ph_store::StoreError;
 
 const SECRET: &str = "SECRET";
 /// How a vault names its entries.
@@ -106,7 +105,7 @@ impl Engine {
             let secret = match self.secrets.resolve(flow, CORE, reference).await {
                 Ok(secret) => secret,
                 // The store can answer the next time.
-                Err(error) if error.is::<StoreError>() => return Err(error),
+                Err(error) if ph_sdk::reactor::is_outage(&error) => return Err(error),
                 Err(error) => bail!(
                     "Secret variable \"{}\" could not be resolved: {error}",
                     variable.key

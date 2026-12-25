@@ -413,7 +413,7 @@ impl Cleanup {
                     Ok(()) = regained.changed() => {
                         if let Err(e) = reactor.recover().await {
                             tracing::warn!("accepted writes still wait after the outage: {e:#}");
-                            if e.is::<ph_store::StoreError>() {
+                            if ph_sdk::reactor::is_outage(&e) {
                                 tokio::time::sleep(Duration::from_secs(1)).await;
                                 regained.mark_changed();
                             }
