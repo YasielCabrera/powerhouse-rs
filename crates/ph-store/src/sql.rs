@@ -112,6 +112,13 @@ pub struct Schema {
     pub pending: Vec<&'static str>,
 }
 
+/// The turn of a writer, its transaction and the present head.
+type Writer<'a, DB> = (
+    Option<tokio::sync::MutexGuard<'a, ()>>,
+    Transaction<'static, DB>,
+    u64,
+);
+
 pub trait Backend: Send + Sync {
     type Db: Database;
     const DIALECT: Dialect;
@@ -119,6 +126,12 @@ pub trait Backend: Send + Sync {
     const MIGRATIONS: &'static [Migration];
     fn pool(&self) -> &Pool<Self::Db>;
     fn monitor(&self) -> Option<&Arc<PoolMonitor>> {
+        None
+    }
+    /// The writers of this process wait here for each other, in their order.
+    /// SQLite has one writer at a time, and those that find it busy only ask
+    /// again after a pause, which gets longer.
+    fn turns(&self) -> Option<&tokio::sync::Mutex<()>> {
         None
     }
     fn compact(&self, _budget_ms: u64) -> impl Future<Output = Result<crate::Reclaim>> + Send {
@@ -320,8 +333,13 @@ where
         nonnegative(row.try_get(0)?)
     }
 
-    async fn writer<B: Backend<Db = DB>>(adapter: &B) -> Result<(Transaction<'static, DB>, u64)> {
+    async fn writer<B: Backend<Db = DB>>(adapter: &B) -> Result<Writer<'_, DB>> {
         let dialect = B::DIALECT;
+        // A writer that waits needs no connection, so readers can have it.
+        let turn = match adapter.turns() {
+            Some(turns) => Some(turns.lock().await),
+            None => None,
+        };
         let mut tx = Transaction::begin(
             acquire(adapter).await?,
             Some(dialect.write().into_sql_str()),
@@ -339,7 +357,7 @@ where
             }
         };
         let head = Self::checked_head::<B>(query(sql).fetch_one(&mut *tx).await?)?;
-        Ok((tx, head))
+        Ok((turn, tx, head))
     }
 
     /// Read only the requested revisions and stream heads, in bounded SQL
@@ -808,7 +826,7 @@ where
 
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
         let mut inputs = batch.inputs()?;
-        let (mut tx, head) = Sql::<DB>::writer(self).await?;
+        let (_turn, mut tx, head) = Sql::<DB>::writer(self).await?;
         Sql::<DB>::read_inputs(&mut tx, &mut inputs).await?;
         let now = if batch.requires_time() {
             nonnegative(
@@ -905,7 +923,7 @@ where
 
     async fn restore(&self, mut snapshot: Snapshot) -> Result<()> {
         snapshot.prepare_restore()?;
-        let (mut tx, head) = Sql::<DB>::writer(self).await?;
+        let (_turn, mut tx, head) = Sql::<DB>::writer(self).await?;
         if head != 0
             || query("SELECT namespace FROM ph_store_kv LIMIT 1")
                 .fetch_optional(&mut *tx)
