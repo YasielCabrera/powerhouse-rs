@@ -6,6 +6,7 @@ import {
   remoteParameters,
   retryDelay,
 } from "./remote-options.mjs";
+import * as waiting from "./waiting.mjs";
 const empty = () => ({
   state: "connecting",
   failureCount: 0,
@@ -93,7 +94,44 @@ export class Network {
       this.reopened.add(saved);
       this.entries.set(entry.name, saved);
     }
+    await this.takeWaiting();
     this.schedule();
+  }
+  // Without separate stores, the drive of the guest is still in this one.
+  get separate() {
+    return Boolean(this.host.wallet?.partitioned);
+  }
+  // The user signed in, maybe for one of these drives. A drive that this
+  // account cannot have stays for another one.
+  async takeWaiting() {
+    const { host } = this;
+    if (!this.separate || !host.user) return;
+    try {
+      const taken = [];
+      for (const drive of await waiting.list(host.namespace)) {
+        const { name, collectionId, url, filter, options, parameters } = drive;
+        const known = [...this.entries.values()].some(
+          (entry) => entry.collectionId === collectionId && entry.url === url,
+        );
+        const channel = { parameters: { url, ...parameters } };
+        try {
+          if (!known)
+            await this.op("add", [
+              this.entries.has(name) ? crypto.randomUUID() : name,
+              collectionId,
+              channel,
+              filter,
+              options,
+            ]);
+          taken.push(name);
+        } catch (error) {
+          console.warn(`The drive at ${url} still waits: ${error.message}`);
+        }
+      }
+      if (taken.length) await waiting.drop(host.namespace, taken);
+    } catch (error) {
+      console.error("The drives of the guest are not known", error);
+    }
   }
   schedule() {
     this.files.resume();
@@ -189,8 +227,33 @@ export class Network {
     this.files.stop();
     this.running = false;
     for (const entry of this.entries.values()) this.later(entry);
-    await Promise.allSettled(this.active.values());
+    await this.finish([...this.active.keys()]);
     await this.files.settled();
+  }
+  // Waits for the exchanges of these remotes. A server can need a minute for
+  // an answer that nobody needs now, so the exchange ends without it.
+  async finish(names) {
+    const running = () =>
+      names.map((name) => this.active.get(name)).filter(Boolean);
+    const { instance } = this.host;
+    while (running().length) {
+      for (const name of names) {
+        const entry = this.entries.get(name);
+        if (!entry || !this.plan(entry).asks) continue;
+        const args = JSON.stringify([entry.id]);
+        try {
+          await instance?.call("network", "sync.abort", args);
+        } catch (error) {
+          console.warn("An exchange continues", error);
+        }
+      }
+      let timer;
+      const pause = new Promise((resolve) => {
+        timer = setTimeout(resolve, 250);
+      });
+      await Promise.race([Promise.allSettled(running()), pause]);
+      clearTimeout(timer);
+    }
   }
   async save() {
     const data = [...this.entries.values()]
@@ -393,8 +456,9 @@ export class Network {
     if (manual(entry)) this.edited();
     else this.exchange(entry).catch(() => {});
   }
-  // Reports the refusal of a new remote to its caller, and drops the remote. A
-  // server that is away keeps it, and does not hold up the caller for long.
+  // Reports the refusal of a new remote to its caller. As in TypeScript, one
+  // that needs an account stays, and any other is dropped. A server that is
+  // away keeps it too, and does not hold up the caller for long.
   async welcome(entry) {
     if (this.host.options.autoSync === false) return;
     let timer;
@@ -404,14 +468,17 @@ export class Network {
     try {
       await Promise.race([this.exchange(entry, false, true), late]);
     } catch (error) {
-      if (!refuses(error) || this.entries.get(entry.name) !== entry) return;
-      await this.host.serial(async () => {
-        if (this.entries.get(entry.name) === entry)
-          await this.op("remove", [entry.name]);
-      });
+      const locked = needsAccount(error);
+      if (!(locked || refuses(error)) || this.entries.get(entry.name) !== entry)
+        return;
+      if (!locked)
+        await this.host.serial(async () => {
+          if (this.entries.get(entry.name) === entry)
+            await this.op("remove", [entry.name]);
+        });
       const reason = error.message.replace(error.code + ": ", "");
       throw Error(
-        `${needsAccount(error) ? "RemoteAccessError" : "RemoteRefusedError"}: ${new URL(entry.url).origin} refused this drive (${reason})`,
+        `${locked ? "RemoteAccessError" : "RemoteRefusedError"}: ${new URL(entry.url).origin} refused this drive (${reason})`,
       );
     } finally {
       clearTimeout(timer);
@@ -454,17 +521,17 @@ export class Network {
           state.state === "disconnected" &&
           !this.reopened.has(entry)
         ) {
-          await this.host.call("network", "sync.greet", [entry, token]);
+          await this.request(entry, "greet", [entry, token]);
           Object.assign(state, { state: "connected", receivingPages: true });
           this.report(entry);
           before = shown(entry);
           check();
         }
-        const result = await this.host.call(
-          "network",
-          first ? "sync.greet" : "sync.exchange",
-          [entry, token, this.reopened.has(entry)],
-        );
+        const result = await this.request(entry, first ? "greet" : "exchange", [
+          entry,
+          token,
+          this.reopened.has(entry),
+        ]);
         await this.advance(entry);
         if (!first) {
           this.reopened.delete(entry);
@@ -500,6 +567,12 @@ export class Network {
           this.later(entry, 0);
           throw error;
         }
+        // Nobody refused anything, and the next exchange starts from here.
+        if (/ExchangeStopped/.test(error.message)) {
+          receivingPages = state.receivingPages;
+          throw error;
+        }
+        const known = state.requiresAuth;
         Object.assign(state, {
           state: refuses(error) ? "error" : "disconnected",
           lastFailureUtcMs: Date.now(),
@@ -507,6 +580,7 @@ export class Network {
           requiresAuth: needsAccount(error),
         });
         plan.failures++;
+        if (!known && state.requiresAuth) await this.keepWaiting(entry);
         // What the server took or refused before this error.
         if (asked) await this.advance(entry).catch(() => {});
         this.later(
@@ -529,6 +603,24 @@ export class Network {
     this.active.set(entry.name, operation);
     return operation;
   }
+  async request(entry, method, args) {
+    const plan = this.plan(entry);
+    plan.asks = true;
+    try {
+      return await this.host.call("network", "sync." + method, args);
+    } finally {
+      plan.asks = false;
+    }
+  }
+  async keepWaiting({ name, collectionId, url, filter, options, parameters }) {
+    if (!this.separate || this.host.user) return;
+    const drive = { name, collectionId, url, filter, options, parameters };
+    await waiting
+      .keep(this.host.namespace, drive)
+      .catch((error) =>
+        console.error("The drive has to be added again", error),
+      );
+  }
   async adopt(msg) {
     return this.ports.attach(msg, empty());
   }
@@ -547,6 +639,16 @@ export class Network {
           options = {},
           id = crypto.randomUUID(),
         ] = args;
+        const again = this.entries.get(name);
+        // The user tries once more, for example after the sign-in.
+        if (
+          again?.state.requiresAuth &&
+          !this.complete.has(again) &&
+          again.collectionId === collectionId &&
+          again.url === new URL(config.parameters.url).href &&
+          [undefined, null, again.id].includes(args[5])
+        )
+          return again;
         if (
           typeof name !== "string" ||
           !name ||
@@ -599,14 +701,18 @@ export class Network {
         try {
           // The exchange can wait for a large file.
           await this.files.cancel(entry);
-          await this.active.get(entry.name)?.catch(() => {});
+          await this.finish([entry.name]);
           await this.files.cancel(entry);
           await call("remove", [entry.id]);
           this.entries.delete(entry.name);
           this.later(entry);
+          if (this.separate && !this.host.user)
+            await waiting.drop(this.host.namespace, [entry.name]);
           return await this.save();
         } finally {
           this.retiring.delete(entry);
+          // The remote is still here, and its exchange was stopped.
+          if (this.entries.get(entry.name) === entry) this.later(entry, 0);
         }
       }
       case "exchange":

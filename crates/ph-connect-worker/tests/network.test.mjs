@@ -486,6 +486,25 @@ function connected(t, answer, options = {}, saved = []) {
   const { network } = host;
   return { host, network, sent, add, stored: () => JSON.parse(remotes) };
 }
+// The part of IndexedDB that the list of the waiting drives needs.
+function memoryDatabase(t) {
+  const lists = new Map();
+  const request = (result) => {
+    const request = { result };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  };
+  const table = {
+    get: (key) => request(lists.get(key)),
+    put: (value, key) => request(lists.set(key, value)),
+    delete: (key) => request(lists.delete(key)),
+  };
+  const transaction = () => ({ objectStore: () => table });
+  const earlier = globalThis.indexedDB;
+  globalThis.indexedDB = { open: () => request({ transaction, close() {} }) };
+  t.after(() => (globalThis.indexedDB = earlier));
+  return () => [...lists.values()].flat();
+}
 const answered = (status, code, text = "no") =>
   Object.assign(Error(code ? `${code}: ${text}` : text), { status, code });
 
@@ -517,34 +536,113 @@ test("only a refused account asks the user to sign in", async (t) => {
   }
 });
 
-test("a new remote reports a refusal and leaves nothing behind", async (t) => {
+test("a refused drive that needs an account stays, and any other goes", async (t) => {
   let error = answered(200, "FORBIDDEN", "Forbidden: insufficient permissions");
   const answer = () => (error ? Promise.reject(error) : {});
   const { network, add, sent, stored } = connected(t, answer);
-  await assert.rejects(add("private"), {
+  const names = () => stored().map(({ name }) => name);
+  const refused = {
     message:
       "RemoteAccessError: https://hub.example refused this drive (Forbidden: insufficient permissions)",
-  });
-  assert.deepEqual(network.list(), []);
-  assert.deepEqual(stored(), []);
+  };
+  await assert.rejects(add("private"), refused);
+  const [{ connectionState }] = network.list();
+  assert.equal(connectionState.state, "error");
+  assert.equal(connectionState.requiresAuth, true);
+  assert.deepEqual(names(), ["private"]);
+  // Another try before the sign-in gets the same answer.
+  await assert.rejects(add("private"), refused);
+  assert.deepEqual(names(), ["private"]);
+
   error = answered(404, undefined, "GraphQL HTTP 404 Not Found");
   const other = { url: "https://hub.example/other" };
   await assert.rejects(
     add("lost", other),
     /^Error: RemoteRefusedError: https:\/\/hub\.example refused .*404/,
   );
-  assert.deepEqual(stored(), []);
+  assert.deepEqual(names(), ["private"]);
 
   // The user signed in and adds the drive again.
   error = undefined;
   sent.length = 0;
-  await add("mine");
+  await add("private");
   await Promise.all(network.active.values());
   assert.deepEqual(sent, ["greet", "exchange"]);
+  assert.equal(network.list()[0].connectionState.requiresAuth, false);
+  assert.deepEqual(names(), ["private"]);
+});
+
+test("a refused drive is tried at the next start and after a sign-in, until it is removed", async (t) => {
+  let error = answered(401);
+  const saved = {
+    name: "private",
+    id: "private",
+    collectionId: "drive.main.shelf",
+    url: "https://hub.example/graphql/r",
+  };
+  const answer = (method) =>
+    error && method === "exchange" ? Promise.reject(error) : {};
+  const { network, stored } = connected(t, answer, {}, [saved]);
+  const settled = () => Promise.allSettled(network.active.values());
+  const state = () => network.list()[0].connectionState.state;
+  await network.open();
+  await settled();
+  assert.equal(state(), "error");
+  // A sign-in starts the network again.
+  error = undefined;
+  await network.stop();
+  network.schedule();
+  await settled();
+  assert.equal(state(), "connected");
+
+  error = answered(401);
+  await assert.rejects(network.op("triggerPull", ["private"]));
+  assert.equal(state(), "error");
+  await network.op("remove", ["private"]);
+  assert.deepEqual(network.list(), []);
+  assert.deepEqual(stored(), []);
+});
+
+test("the drive of a guest waits for the sign-in, also when its server first was away", async (t) => {
+  const kept = memoryDatabase(t);
+  let error = Error("browser peer request failed");
+  const answer = (method) =>
+    error && ["greet", "exchange"].includes(method)
+      ? Promise.reject(error)
+      : {};
+  const { host, network, add } = connected(t, answer);
+  await add("private");
+  host.wallet = { partitioned: true };
+  assert.deepEqual(kept(), []);
+  error = answered(401);
+  for (let n = 0; n < 2; n++)
+    await assert.rejects(network.op("triggerPull", ["private"]));
   assert.deepEqual(
-    stored().map(({ name }) => name),
-    ["mine"],
+    kept().map(({ name }) => name),
+    ["private"],
   );
+  await network.op("remove", ["private"]);
+  assert.deepEqual(kept(), []);
+});
+
+test("an exchange that the worker stops is no failure of its server", async (t) => {
+  let error = Error("ExchangeStopped");
+  const { network, add } = connected(t, (method) =>
+    error && method === "exchange" ? Promise.reject(error) : {},
+  );
+  await add("team");
+  await Promise.allSettled(network.active.values());
+  const status = () => {
+    const [{ connectionState }] = network.list();
+    return [connectionState.state, connectionState.failureCount];
+  };
+  assert.deepEqual(status(), ["connected", 0]);
+  // The first download did not end.
+  assert.equal(network.list()[0].connectionState.receivingPages, true);
+  error = undefined;
+  await network.op("triggerPull", ["team"]);
+  assert.deepEqual(status(), ["connected", 0]);
+  assert.equal(network.list()[0].connectionState.receivingPages, false);
 });
 
 // As `isInitialSyncInFlight` of Connect, which decides whether a link waits.
@@ -931,4 +1029,43 @@ test("an idle remote sends no events, and the inspector knows its last exchange"
   manifest = { revision: "2" };
   await exchange();
   assert.deepEqual(await settled(), [20005, 90002]);
+});
+
+test("a server that never answers stops neither other remotes nor a removal", async (t) => {
+  const wait = clock(t);
+  const calls = { silent: 0, hub: 0 };
+  const silence = Promise.withResolvers();
+  const saved = ["silent", "hub"].map((name) => ({
+    name,
+    id: name,
+    collectionId: "drive.main." + name,
+    url: `https://${name}.example/graphql/r`,
+  }));
+  const { network, host } = connected(
+    t,
+    (method, { name } = {}) => {
+      if (method !== "exchange") return {};
+      calls[name]++;
+      if (name === "silent") return silence.promise;
+    },
+    {},
+    saved,
+  );
+  const ended = [];
+  host.instance = {
+    async call(_, method, args) {
+      assert.equal(method, "sync.abort");
+      ended.push(...JSON.parse(args));
+      silence.reject(Error("ExchangeStopped"));
+    },
+  };
+  await network.open();
+  await wait(29_000);
+  assert.deepEqual(calls, { silent: 1, hub: 10 });
+  await network.op("remove", ["silent"]);
+  assert.deepEqual(ended, ["silent"]);
+  assert.deepEqual(
+    network.list().map(({ meta }) => meta.name),
+    ["hub"],
+  );
 });

@@ -33,7 +33,6 @@ export function remoteParameters(settings) {
   for (const [name, value] of Object.entries(parameters)) {
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
       throw Error(`"${name}" parameter must be a number of milliseconds`);
-    // A sign-out and a restart wait for the request that runs.
     if (name === "requestTimeoutMs" && (value < 1 || value > 60_000))
       throw Error(`"${name}" parameter must be between 1 and 60000`);
     parameters[name] = Math.min(LONGEST, Math.ceil(value));

@@ -351,7 +351,7 @@ The worker syncs each remote on its own schedule. An application can set these v
 | `channelConfig.parameters.pollIntervalMs` | `interval` of `worker.mjs`, or 3000 | Time between the end of an exchange and the next one |
 | `channelConfig.parameters.retryBaseDelayMs` | 1000 | Longest delay after the first failure. It doubles with each further failure |
 | `channelConfig.parameters.retryMaxDelayMs` | 300000 | Limit for the retry delay |
-| `channelConfig.parameters.requestTimeoutMs` | 15000 | Time for one request, at most 60000. A sign-out waits for a request that runs |
+| `channelConfig.parameters.requestTimeoutMs` | 60000 | Time for one request, at most 60000. Other remotes do not wait for it, and a sign-out or the removal of the remote ends the request |
 | `options.pollBehavior` | `"auto"` | `"manual"` exchanges only after `sync.triggerPull` and for an edit |
 | `options.sinceTimestampUtcMs` | `"0"` | Start time, such as `"2026-01-31T00:00:00.000Z"`. The browser does not send older operations of its own |
 
@@ -363,7 +363,11 @@ A retry waits for a random time between half of its delay and all of it, so that
 
 ### When a server refuses a drive
 
-When a server refuses a new drive, Connect asks a user without access to sign in, and shows the reason of any other refusal. The drive is then not added, so add it again after the sign-in. Connect does this itself for the drives in `defaultDrives`. A server that does not answer within 5 seconds does not hold up the user: the drive is added, and its documents arrive when the server is back. A drive that a server refuses later has the sync state `error`, and Connect shows its sign-in page for it.
+When a server refuses a new drive because the user has no access, Connect asks the user to sign in. **The browser keeps the drive.** The worker tries it again after a delay, at the next start and after the sign-in, and the user does not enter the address again. `sync.add` still fails with `RemoteAccessError`, as in TypeScript. The refused drive is in the list of remotes in the inspector, and the user can remove it there. While it is in that list, Connect does not add the same drive a second time, so another try in the dialog shows no new question. Use the sign-in of Connect instead.
+
+On a site with [accounts](#bind-an-account-and-trusted-peers), a sign-in opens another store. The first account that signs in gets the refused drives of the guest, if the site permits their servers for accounts. The guest store keeps them too and offers them again when it runs, so remove a drive that nobody wants there. A drive of a server that is not permitted waits, and the console of the worker names it. **Clear Storage** also removes the drives that wait.
+
+For any other refusal, such as an address without a drive, Connect shows the reason and the drive is not added. A server that does not answer within 5 seconds does not hold up the user: the drive is added, and its documents arrive when the server is back. A drive that a server refuses later has the sync state `error`, and Connect shows its sign-in page for it.
 
 ## Bind an account and trusted peers
 
