@@ -16,6 +16,16 @@ const empty = () => ({
   receivingPages: false,
   requiresAuth: false,
 });
+// What a tab shows of a remote. The time of a poll alone is no news.
+const shown = ({ state, peer }) =>
+  JSON.stringify([
+    state.state,
+    state.receivingPages,
+    state.failureCount,
+    state.requiresAuth,
+    !state.lastSuccessUtcMs,
+    peer,
+  ]);
 // How long a new remote waits for the first answer of its server.
 const WELCOME_MS = 5000;
 // Wasm adds the status and the GraphQL code of an answer to its error.
@@ -52,6 +62,8 @@ export class Network {
     this.plans = new WeakMap();
     this.retiring = new WeakSet();
     this.reopened = new WeakSet();
+    // The remotes with a full exchange since this worker started.
+    this.complete = new WeakSet();
     this.statuses = new Map();
     this.touched = new Set();
     this.ports = new LocalPorts(this);
@@ -269,6 +281,32 @@ export class Network {
   inspect(entry) {
     return this.host.call("network", "sync.details", [entry.id]);
   }
+  // Tells the tabs the new state of a remote.
+  report({ name, id, state }) {
+    if (this.host.locked) return;
+    this.host.broadcast({
+      k: "bus-event",
+      eventType: 20005,
+      event: {
+        remoteName: name,
+        remoteId: id,
+        // As in TypeScript, both are the new state.
+        previous: state.state,
+        current: state.state,
+        snapshot: { ...state },
+      },
+    });
+  }
+  // Whether the remote sent something since the last call.
+  async advance(entry) {
+    const { peer, info } = await this.inspect(entry);
+    entry.peer = peer;
+    const plan = this.plan(entry);
+    const { seen } = info?.progress ?? {};
+    const moved = plan.seen !== seen;
+    plan.seen = seen;
+    return moved;
+  }
   async inspection(entry) {
     const { info } = await this.inspect(entry);
     const { processed, seen, acknowledged, emitted } = info.progress;
@@ -389,18 +427,38 @@ export class Network {
       const plan = this.plan(entry);
       const { waiting } = plan;
       plan.waiting = false;
-      state.receivingPages = true;
+      let before = shown(entry);
+      // Until the first full exchange ends, a page that opens a link waits for
+      // its document. A greeting tells it that the server answers.
+      const downloads = !manual(entry) && !this.complete.has(entry);
+      const { peer } = entry;
+      let receivingPages = false;
       try {
         const token = await this.credential(entry, check);
         check();
+        // The channel of an earlier session starts with an exchange, which can
+        // recover it.
+        if (
+          downloads &&
+          !first &&
+          state.state === "disconnected" &&
+          !this.reopened.has(entry)
+        ) {
+          await this.host.call("network", "sync.greet", [entry, token]);
+          Object.assign(state, { state: "connected", receivingPages: true });
+          this.report(entry);
+          before = shown(entry);
+          check();
+        }
         const result = await this.host.call(
           "network",
           first ? "sync.greet" : "sync.exchange",
           [entry, token, this.reopened.has(entry)],
         );
-        entry.peer = (await this.inspect(entry)).peer;
+        await this.advance(entry);
         if (!first) {
           this.reopened.delete(entry);
+          this.complete.add(entry);
           await this.files.exchange(entry, !!token);
         }
         Object.assign(state, {
@@ -409,6 +467,7 @@ export class Network {
           failureCount: 0,
           requiresAuth: false,
         });
+        receivingPages = first && downloads;
         plan.failures = 0;
         plan.waiting ||= first && waiting;
         // The greeting of a slow server can end after `welcome`.
@@ -416,6 +475,21 @@ export class Network {
         this.later(entry, plan.waiting ? this.soon(entry) : next);
         return result;
       } catch (error) {
+        plan.waiting ||= waiting;
+        // One exchange has a time limit, and a large drive needs several.
+        if (
+          downloads &&
+          /SyncTimeoutError/.test(error.message) &&
+          (await this.advance(entry).catch(() => false))
+        ) {
+          Object.assign(state, {
+            state: "connected",
+            lastSuccessUtcMs: Date.now(),
+          });
+          receivingPages = true;
+          this.later(entry, 0);
+          throw error;
+        }
         Object.assign(state, {
           state: refuses(error) ? "error" : "disconnected",
           lastFailureUtcMs: Date.now(),
@@ -423,7 +497,6 @@ export class Network {
           requiresAuth: needsAccount(error),
         });
         plan.failures++;
-        plan.waiting ||= waiting;
         this.later(
           entry,
           manual(entry) && !plan.waiting
@@ -432,23 +505,12 @@ export class Network {
         );
         throw error;
       } finally {
-        state.receivingPages = false;
+        state.receivingPages = receivingPages;
         if (this.active.get(entry.name) === operation)
           this.active.delete(entry.name);
-        if (!this.host.locked)
-          this.host.broadcast({
-            k: "bus-event",
-            eventType: 20005,
-            event: {
-              remoteName: entry.name,
-              remoteId: entry.id,
-              // As in TypeScript, both are the new state.
-              previous: state.state,
-              current: state.state,
-              snapshot: state,
-            },
-          });
-        this.changed();
+        if (shown(entry) !== before) this.report(entry);
+        if (JSON.stringify(entry.peer) === JSON.stringify(peer)) this.track();
+        else this.changed();
       }
     };
     const operation = (previous ?? Promise.resolve()).then(run, run);

@@ -18,7 +18,7 @@ for (const fail of [false, true]) {
         authorize: ReactorHost.prototype.authorize,
         broadcast() {},
         async call(id, method) {
-          if (method === "sync.details") return {};
+          if (["sync.details", "sync.greet"].includes(method)) return {};
           assert.equal(method, "sync.exchange");
           const snapshot = state;
           received.push(snapshot);
@@ -353,7 +353,11 @@ test("only saved remotes get restore negotiation, until the first successful exc
     current: "connected",
     snapshot: "connected",
   };
-  assert.equal(events.length, 3);
+  // The last exchange changed nothing that a tab shows.
+  assert.deepEqual(
+    events.map(({ current }) => current),
+    ["disconnected", "connected"],
+  );
   assert.deepEqual(events.at(-1), connected);
   await network.stop();
 });
@@ -452,6 +456,7 @@ function connected(t, answer, options = {}, saved = []) {
   const sent = [];
   host.call = async (_, method, args) => {
     if (method === "sync.statuses") return answer("statuses", ...args);
+    if (method === "sync.details") return answer("details", ...args) ?? {};
     if (!/^sync\.(greet|exchange)$/.test(method)) return {};
     sent.push(method.slice(5));
     return (await answer(method.slice(5), args[0])) ?? {};
@@ -542,6 +547,89 @@ test("a new remote reports a refusal and leaves nothing behind", async (t) => {
   );
 });
 
+// As `isInitialSyncInFlight` of Connect, which decides whether a link waits.
+const firstDownload = ({ state, ...status }) =>
+  state === "connected"
+    ? status.receivingPages
+    : state === "connecting" &&
+      (status.receivingPages || !status.lastSuccessUtcMs);
+
+test("a tab knows that the first download runs, and an idle remote is quiet", async (t) => {
+  const pages = Promise.withResolvers();
+  t.after(pages.resolve);
+  const started = Promise.withResolvers();
+  const { host, network, add, sent } = connected(t, (method) => {
+    if (method !== "exchange") return {};
+    started.resolve();
+    return pages.promise;
+  });
+  const seen = [];
+  let events = 0;
+  host.broadcast = ({ eventType, event }) => {
+    if (eventType === 90001) return;
+    events++;
+    const states =
+      eventType === 20005
+        ? [event.snapshot]
+        : event.remotes.map(({ connectionState }) => connectionState);
+    seen.push(...states.map(firstDownload));
+  };
+  await add("team");
+  await started.promise;
+  assert.deepEqual(sent, ["greet", "exchange"]);
+  assert(seen.length >= 2);
+  assert(seen.every(Boolean), String(seen));
+  pages.resolve();
+  await Promise.all(network.active.values());
+  assert.equal(seen.at(-1), false);
+  assert.equal(seen.filter((waits) => !waits).length, 1);
+
+  events = 0;
+  for (let n = 0; n < 3; n++) await network.op("triggerPull", ["team"]);
+  assert.equal(events, 0);
+});
+
+test("a first download that is interrupted is still the first one", async (t) => {
+  let seen = 0;
+  const away = Error("network error");
+  const slow = Error("SyncTimeoutError");
+  // What the server does with each request.
+  const steps = [away, {}, away, away, {}, slow, {}];
+  const { host, network, add, sent } = connected(t, (method) => {
+    if (method === "details") return { info: { progress: { seen } } };
+    if (method === "statuses") return {};
+    const step = steps.shift();
+    // A page came before the time of this exchange was over.
+    if (step === slow) seen += 100;
+    return step instanceof Error ? Promise.reject(step) : step;
+  });
+  const states = [];
+  host.broadcast = ({ eventType, event }) => {
+    if (eventType === 20005)
+      states.push([event.snapshot.state, firstDownload(event.snapshot)]);
+  };
+  // The test starts each exchange, not a timer.
+  network.begin = () => {};
+  const exchange = async (expected) => {
+    sent.length = states.length = 0;
+    await network.op("triggerPull", ["team"]).catch(() => {});
+    assert.deepEqual([[...sent], [...states]], expected);
+  };
+  await add("team");
+  assert.deepEqual(states, [["disconnected", false]]);
+  const downloads = ["connected", true];
+  const greeted = ["greet", "exchange"];
+  await exchange([greeted, [downloads, ["disconnected", false]]]);
+  await exchange([["greet"], [["disconnected", false]]]);
+  await exchange([greeted, [downloads, downloads]]);
+  await exchange([["exchange"], [["connected", false]]]);
+
+  // Nothing came this time, and it is not the first download.
+  steps.push(slow);
+  seen -= 100;
+  await exchange([["exchange"], [["disconnected", false]]]);
+});
+
 test("a server that is away holds up neither a new remote nor other calls", async (t) => {
   const gate = Promise.withResolvers();
   const { network, host, add, sent } = connected(t, (method) =>
@@ -596,6 +684,7 @@ function polled(t, remotes, options) {
         held: server.held ?? "SYNCED",
         note: server.outgoing || "SYNCED",
       };
+    if (method === "details") return {};
     times[entry.name].push(Date.now());
     if (server.down) throw Error("browser peer request failed");
     server.outgoing = false;
