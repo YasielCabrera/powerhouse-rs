@@ -39,6 +39,7 @@ pub use protocol::{FeatureFlags, Protocol};
 mod purge;
 mod readonly;
 mod reads;
+mod receipts;
 mod refusal;
 pub use readonly::ReadOnlyModel;
 pub use refusal::is_outage;

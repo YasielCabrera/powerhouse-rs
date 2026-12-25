@@ -2,7 +2,8 @@
 //! still recognizes a repeated action, and nothing that waits loses a receipt.
 use anyhow::Result;
 use ph_reactor::{
-    Action, Admission, Config, Creation, DocumentKey, JobStatus, MemoryStore, Plan, Reactor, Store,
+    Action, Admission, Config, Creation, DocumentKey, JobStatus, MemoryStore, Outcome, Plan,
+    Reactor, Store,
 };
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
@@ -35,6 +36,54 @@ fn plan(name: &str, key: &DocumentKey, parents: &[&str]) -> Plan {
 }
 async fn left(store: &MemoryStore, namespace: &str) -> Result<usize> {
     Ok(store.scan(namespace, "", None, 1024).await?.len())
+}
+
+/// The log has the operations, so a receipt with copies of them would double
+/// what a replica keeps.
+#[tokio::test]
+async fn a_stored_receipt_does_not_repeat_the_operations_of_the_log() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(&store, None)?;
+    let key = sprint(&r).await?;
+    let mut first = goal("First goal");
+    r.identity().sign(&key.document_id, &mut first, "")?;
+    r.execute(&key, vec![first.clone()]).await?;
+    // The second action is already in the log, and the last one fails.
+    let actions = vec![
+        goal("Second goal"),
+        first,
+        goal("Third goal"),
+        Action::new("NO_SUCH_ACTION", json!({"text":"Fourth goal"})),
+    ];
+    let ids: Vec<_> = actions.iter().map(|action| action.id.clone()).collect();
+    let job = r.submit(&key, actions).await?;
+    let check = async |r: &Reactor| {
+        let done = r.job(&job.id).await?.unwrap();
+        let result = done.result.unwrap();
+        assert_eq!((result.appended, result.duplicates), (3, 1));
+        let own: Vec<_> = result.operations.iter().map(|op| &op.action.id).collect();
+        assert_eq!(own, ids.iter().collect::<Vec<_>>());
+        for op in &result.operations {
+            let log = r.history(&key).await?;
+            assert!(log.streams["global"].contains(op), "{op:?}");
+        }
+        assert_eq!(result.outcomes.len(), 4);
+        let failed = &result.outcomes[&result.operations[3].id];
+        assert!(matches!(failed, Outcome::ReducerError { .. }), "{failed:?}");
+        anyhow::Ok(())
+    };
+    job.readable().await?;
+    check(&r).await?;
+    // Another process reads the same answer.
+    check(&open(&store, None)?).await?;
+
+    let stored = store.get("reactor.job", &job.id).await?;
+    let text = stored.value.unwrap().to_string();
+    for goal in ["Second goal", "Third goal", "Fourth goal"] {
+        assert!(!text.contains(goal), "{text}");
+    }
+    assert!(text.contains("First goal"), "{text}");
+    Ok(())
 }
 
 #[tokio::test]

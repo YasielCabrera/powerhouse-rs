@@ -32,7 +32,7 @@ async fn crash_before_execution_then_before_publishing_keeps_both_streams_consis
 {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("reactor.sqlite");
-    let (parent, child, id) = {
+    let (parent, child, id, ids) = {
         let r = open(&path).await?;
         let parent = r
             .create(ph_examples::DRIVE, Creation::default())
@@ -41,11 +41,12 @@ async fn crash_before_execution_then_before_publishing_keeps_both_streams_consis
             .await?
             .key();
         let (child, actions) = create(&r, &parent)?;
+        let ids: Vec<_> = actions.iter().map(|action| action.id.clone()).collect();
         let h = r
             .accept(&child, actions, Admission::Client(r.subject()))
             .await?;
         assert_eq!(r.queue_state().await?.total_pending, 1);
-        (parent, child, h.id)
+        (parent, child, h.id, ids)
     };
     let token = {
         let r = open(&path).await?;
@@ -82,7 +83,10 @@ async fn crash_before_execution_then_before_publishing_keeps_both_streams_consis
     assert_eq!(r.history(&parent).await?.streams[DOCUMENT].len(), 3);
     let job = r.job(&id).await?.unwrap();
     assert_eq!(job.status, JobStatus::ReadReady);
-    for op in job.result.unwrap().operations {
+    let operations = job.result.unwrap().operations;
+    let order: Vec<_> = operations.iter().map(|op| op.action.id.clone()).collect();
+    assert_eq!(order, ids);
+    for op in operations {
         let target = op.action.write_key(&child);
         ph_signing::verify_for(&target.document_id, &target.branch, &op.action)?;
         assert_eq!(op.action.operation_id(&target), op.id);

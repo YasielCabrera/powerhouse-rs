@@ -1,13 +1,15 @@
 //! What a store cannot keep. New writes are checked at admission. A job that
 //! the store refuses later fails, because it would be refused each time.
-use crate::Action;
+use crate::{Action, Operation};
 use anyhow::Result;
 use ph_store::{MAX_JSON_DEPTH, StoreError};
 use ph_wire::{AUTH, DOCUMENT, Fault, validate_name};
 use serde_json::Value;
 
 /// The job, its result, the list of operations, the operation and the action
-/// are around the input of an action when its job is done.
+/// are around the input of an action when its job is done. The stored receipt
+/// leaves the operations out, but the limit stays: peers and earlier versions
+/// store them there, and all must accept the same history.
 const AROUND: u8 = 5;
 /// The longest path of a field in an error.
 const LONGEST: usize = 200;
@@ -35,6 +37,19 @@ pub(crate) fn failure(error: anyhow::Error) -> anyhow::Error {
         Some(StoreError::Invalid(limit)) => Fault::WRITE_REFUSED.because(limit).into(),
         _ => error,
     }
+}
+
+/// Refuse an operation that a job with all of its operations could not store.
+pub(crate) fn check_done(op: &Operation) -> Result<(), StoreError> {
+    let mut values = [Some(&op.action.input), op.action.context.as_ref()]
+        .into_iter()
+        .flatten();
+    if values.all(|value| ph_store::fits(value, AROUND)) {
+        return Ok(());
+    }
+    Err(StoreError::Invalid(format!(
+        "a record can have {MAX_JSON_DEPTH} levels of lists and objects"
+    )))
 }
 
 /// Refuse a new write that no job could store, or that no TypeScript peer
