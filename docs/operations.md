@@ -838,11 +838,34 @@ In 45 minutes, the server with SQLite went from 203 to 255 MB of memory and stil
 - **Channels.** The server keeps the channel of each client that ever synchronized, as in TypeScript, because the client can return. A channel needs about 3 KB in the store for a drive with 20 documents. `/metrics`, `syncHolds`, `/operations` and the inspector read all of them: 0.2 seconds for 10,000 channels. `/metrics` and `syncHolds` read one page after the other, so a collector does not make the memory of the server follow the number of channels. The inspector, the console and an erasure hold all channels until they answer.
 - **New documents, links and permissions.** Each one makes every channel look through its own drive once at the next exchange. Ordinary edits do not.
 - **A replica that opens** gets the whole history of its drive. 100 clients that open 50 documents each at the same moment wait 4 to 5 seconds.
-- **Memory** follows the number of connections and of requests at the same time, and the documents in use. On Linux with glibc the server uses mimalloc, because the allocator of glibc kept the memory of closed connections. Other systems use their own allocator, which was not measured.
+- **Memory** follows the number of connections and of requests at the same time, and the documents in use. See the next section.
 
 The server writes the time of the last exchange of an idle client once per minute. After a restart, the inspector and `disclose` can show a time that is up to one minute old.
 
 **What was not tested:** a run of 24 hours, more than 100 clients at once, documents with a large state, packages with their own code, S3, a slow network, several servers behind a balancer, and other systems than Linux x64.
+
+### What holds memory
+
+These parts of the server stay in memory between two requests. All have a limit except the permissions and links, which grow with the number of documents:
+
+| What | Limit | Setting |
+| --- | --- | --- |
+| Pages of SQLite | 2 MB for each of 4 connections | None. PostgreSQL has its own |
+| Changes for subscribers | The last 1,024 changes, once for all subscribers. [A subscriber that is further behind](applications.md#follow-changes-without-a-gap) must subscribe again | None |
+| The documents of each client that synchronizes | Forgotten 10 to 20 minutes after the last exchange. The next exchange reads the drive again | `node.channelCacheMinutes` or `PH_CHANNEL_CACHE_MINUTES` |
+| Answers of Renown | 10,000 | `node.renown.cacheEntries` or `PH_RENOWN_CACHE_ENTRIES` |
+| Answers of the licence gate | 10,000 | `authorization.access.cacheEntries` or `PH_GATE_CACHE_ENTRIES` |
+| Traces of running jobs, only with telemetry | 16,384 | None |
+| Callers that wait for their turn | 1,024 without a request at the moment | None |
+| Permissions and links of documents | One entry for each document that has them. The server needs all of them to answer | None |
+
+**A smaller limit never deletes data.** The server reads or asks again.
+
+**Keep the limit for Renown above the number of accounts that are connected at once**, each counted once per app. The server does not forget an answer that a connection still uses. If all of them are in use, it refuses further accounts until a connection ends. The gate only needs one entry for each account that it checks at the same moment.
+
+The process has more memory than it uses. In a test with 8 clients it used 21 to 26 MB of 110 to 134 MB. The allocator keeps the rest for the next requests, so the number of the system goes up to the highest load and stays there. On Linux with glibc the server uses mimalloc, because the allocator of glibc kept the memory of closed connections. Other systems use their own allocator, which was not measured.
+
+**A replica in memory keeps the whole history of its drives**, because a history that is not in a store cannot be read again. An edit needs about 2.5 KB there. For an app that runs for a long time, use [a store on the disk](applications.md#use-an-embedded-or-remote-reactor). The replica then needs memory for the documents in use, and not for the history.
 
 ### Give variables to a package
 

@@ -67,11 +67,7 @@ impl Server {
         let reactor = &host.reactor;
         if let Some(renown) = &reactor.renown {
             if let Some(url) = &renown.url {
-                node.renown = Some(Renown {
-                    source: RenownSource::Rest,
-                    url: url.clone(),
-                    cache_ttl_ms: 60_000,
-                });
+                node.renown = Some(Renown::new(RenownSource::Rest, url));
             }
             if let Some(chain) = renown.chain_id {
                 node.chain_id = chain.try_into()?;

@@ -236,7 +236,7 @@ fn items(list: &str) -> Vec<String> {
     items.filter(|v| !v.is_empty()).map(str::to_owned).collect()
 }
 
-fn positive(read: Read<'_>, name: &str) -> Result<Option<u64>> {
+pub(super) fn positive(read: Read<'_>, name: &str) -> Result<Option<u64>> {
     read(name)
         .map(|raw| {
             raw.trim()
@@ -370,6 +370,12 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
             .trim()
             .parse()
             .context("PH_JOB_RETENTION_DAYS must be a number of days, or 0")?;
+    }
+    if let Some(minutes) = read("PH_CHANNEL_CACHE_MINUTES") {
+        config.node.channel_cache_minutes = minutes
+            .trim()
+            .parse()
+            .context("PH_CHANNEL_CACHE_MINUTES must be a number of minutes, or 0")?;
     }
     if let Some(raw) = read("PH_KEYFRAMES") {
         config.node.keyframes =

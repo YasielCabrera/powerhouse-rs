@@ -257,9 +257,8 @@ async fn main() -> Result<()> {
                 "only local authority fixtures"
             );
             cfg.node.renown = Some(ph_runtime::Renown {
-                source: serde_json::from_value(json!(source))?,
-                url: url.into(),
                 cache_ttl_ms: 30_000,
+                ..ph_runtime::Renown::new(serde_json::from_value(json!(source))?, url)
             });
             cfg.node.require_credentials = true;
             cfg.authorization.require_authenticated_caller = true;

@@ -56,6 +56,8 @@ const FIXED: &[(&[&str], &str)] = &[
             "DEFAULT_PROTECTION",
             "DOCUMENT_PERMISSIONS_ENABLED",
             "INSPECTION_ADMIN_ENABLED",
+            "PH_GATE_CACHE_ENTRIES",
+            "PH_RENOWN_CACHE_ENTRIES",
             "PH_RENOWN_CACHE_TTL_MS",
             "PH_RENOWN_SWITCHBOARD_URL",
             "PH_RENOWN_URL",

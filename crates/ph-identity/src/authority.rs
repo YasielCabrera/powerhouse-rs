@@ -17,13 +17,12 @@ use std::{
 };
 use tokio::sync::Mutex as AsyncMutex;
 
-const MAX_CACHED: usize = 10_000;
-
 #[derive(Clone)]
 pub struct Authority(Arc<Inner>);
 struct Inner {
     client: RenownClient,
     ttl: Duration,
+    limit: usize,
     entries: Mutex<Cache>,
     keep: OnceLock<Keep>,
 }
@@ -157,10 +156,18 @@ impl Inner {
 }
 
 impl Authority {
+    /// The answers that `new` keeps at most.
+    pub const DEFAULT_ENTRIES: usize = 10_000;
     pub fn new(client: RenownClient, ttl: Duration) -> Self {
+        Self::bounded(client, ttl, Self::DEFAULT_ENTRIES)
+    }
+    /// Keep at most this number of answers. An answer that a request or a
+    /// subscription uses stays, so the number of those at once is limited too.
+    pub fn bounded(client: RenownClient, ttl: Duration, entries: usize) -> Self {
         Self(Arc::new(Inner {
             client,
             ttl,
+            limit: entries.max(1),
             entries: Mutex::default(),
             keep: OnceLock::new(),
         }))
@@ -182,7 +189,7 @@ impl Authority {
         if let Some(found) = index.entries.get(key) {
             return Ok(found.clone());
         }
-        if index.entries.len() >= MAX_CACHED {
+        if index.entries.len() >= self.0.limit {
             let pos = index
                 .oldest
                 .iter()
@@ -259,5 +266,42 @@ impl Authority {
             keep.invalidate(address, chain_id, app);
         }
         Ok(affected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_cache_drops_the_oldest_answer_that_nobody_uses() {
+        let client = RenownClient::rest("http://127.0.0.1:1").unwrap();
+        let host = Authority::bounded(client, Duration::ZERO, 2);
+        let key = |address: &str| {
+            Binding::from(&Claims {
+                address: address.into(),
+                app_key: "did:key:z".into(),
+                chain_id: 1,
+                network_id: "eip155".into(),
+                expires_at: None,
+            })
+        };
+        let used = host.slot(&key("0x1")).unwrap();
+        drop(host.slot(&key("0x2")).unwrap());
+        let third = host.slot(&key("0x3")).unwrap();
+        let known: Vec<_> = host
+            .0
+            .entries
+            .lock()
+            .unwrap()
+            .entries
+            .keys()
+            .cloned()
+            .collect();
+        assert!(known == [key("0x1"), key("0x3")]);
+        // Nobody can take the place of an answer in use.
+        assert!(host.slot(&key("0x4")).is_err());
+        drop((used, third));
+        assert!(host.slot(&key("0x4")).is_ok());
     }
 }

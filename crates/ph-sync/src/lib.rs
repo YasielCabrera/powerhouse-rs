@@ -89,6 +89,7 @@ pub struct SyncManager {
     purge_authorities: Arc<BTreeSet<String>>,
     locks: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
     known: Arc<std::sync::Mutex<visible::Memory>>,
+    forget_after: std::time::Duration,
     health: Arc<std::sync::Mutex<BTreeMap<String, Health>>>,
     page_size: usize,
     max_buffered: usize,
@@ -110,6 +111,7 @@ impl SyncManager {
             purge_authorities: Arc::default(),
             locks: Arc::default(),
             known: Arc::default(),
+            forget_after: std::time::Duration::from_secs(600),
             health: Arc::default(),
             page_size: 128,
             max_buffered: 8192,
@@ -119,6 +121,12 @@ impl SyncManager {
     /// The most operations that one received page can hold.
     pub fn with_max_push(mut self, operations: usize) -> Self {
         self.max_push = operations;
+        self
+    }
+    /// How long this process remembers the documents of a channel after its
+    /// last exchange. An exchange after that finds them again.
+    pub fn with_channel_cache(mut self, time: std::time::Duration) -> Self {
+        self.forget_after = time;
         self
     }
     pub fn with_page_size(mut self, size: usize) -> Self {

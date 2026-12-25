@@ -64,18 +64,12 @@ impl Gate {
             // The shell is the only source of a run-time authority override.
             // Never infer an issuer from an incoming bearer or the page.
             if let Some(url) = self.switchboard_url {
-                config.node.renown = Some(Renown {
-                    source: RenownSource::Switchboard,
-                    url,
-                    cache_ttl_ms: 60_000,
-                });
+                config.node.renown = Some(Renown::new(RenownSource::Switchboard, url));
             }
-            let provider = config.node.renown.get_or_insert_with(|| Renown {
-                source: RenownSource::Rest,
-                url: self
-                    .renown_url
-                    .unwrap_or_else(|| "https://www.renown.id".into()),
-                cache_ttl_ms: 60_000,
+            let provider = config.node.renown.get_or_insert_with(|| {
+                let url = self.renown_url;
+                let url = url.unwrap_or_else(|| "https://www.renown.id".into());
+                Renown::new(RenownSource::Rest, url)
             });
             if matches!(provider.source, RenownSource::Switchboard) {
                 authority = Some(provider.url.clone());

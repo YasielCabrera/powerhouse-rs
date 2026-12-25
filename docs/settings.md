@@ -77,12 +77,14 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_RENOWN_URL`, `RENOWN_URL` | `node.renown.url` | A Renown service with the REST interface |
 | `PH_RENOWN_SWITCHBOARD_URL`, `SWITCHBOARD_URL` | `node.renown.url` | A Switchboard with the credentials. `SWITCHBOARD_URL` wins over `RENOWN_URL` |
 | `PH_RENOWN_CACHE_TTL_MS`, `CREDENTIAL_VERIFICATION_CACHE_TTL_MS` | `node.renown.cacheTtlMs` | How long an answer of the service counts |
+| `PH_RENOWN_CACHE_ENTRIES` | `node.renown.cacheEntries` | The most answers of the service to keep in memory |
 | `PH_RENOWN_PRIVATE_KEY` | | Secret. The application key as a JSON Web Key pair, in place of the key file in `node.dataDir` |
 | `ACCESS` | `authorization.access.mode` | `open` or `licensed` |
 | `VETRA_GATE_URL` | `authorization.access.gateUrl` | The address of the gate service |
 | `VETRA_GATE_TOKEN` | `authorization.access.gateTokenEnv` | Secret. The token for the gate service |
 | `VETRA_APP_ID` | `authorization.access.appId` | The ID of this application there |
 | `ACCESS_GATE_GRACE_MS` | `authorization.access.graceMs` | How long an earlier answer of the gate counts |
+| `PH_GATE_CACHE_ENTRIES` | `authorization.access.cacheEntries` | The most answers of the gate to keep in memory |
 | `RESOLVE_CALLER_IDENTITY` | | `false` is only accepted with the policy `OPEN` |
 | `SKIP_CREDENTIAL_VERIFICATION` | | `true` stops the start. See [develop without a Renown service](operations.md#develop-without-a-renown-service) |
 
@@ -95,6 +97,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `MAX_SKIP_THRESHOLD` | `node.maxRewind` | [How many operations a late edit can move](operations.md#execution-and-service-settings). 1,000 when nothing sets it |
 | `PH_KEYFRAMES` | `node.keyframes` | The keyframe settings as JSON |
 | `PH_JOB_RETENTION_DAYS` | `node.jobRetentionDays` | Days to keep the receipt of a job |
+| `PH_CHANNEL_CACHE_MINUTES` | `node.channelCacheMinutes` | Minutes to keep the documents of a client in memory after its last exchange |
 | `REACTOR_DOCUMENT_DECISIONS` | `node.protocol.featureFlags.documentDecisions` | A replay rule. All peers need the same one |
 | `REACTOR_AUTH_ENFORCEMENT` | `node.protocol.featureFlags.authEnforcement` | The same |
 | `REACTOR_AUTH_GROUPS` | `node.protocol.featureFlags.authGroups` | The same |
@@ -315,6 +318,7 @@ The store, the identity and the models. `ph-rs --config` and the desktop app rea
 | `node.renown.source` | `rest`, `switchboard` | Required | The kind of service: its REST interface, or the graph of a Switchboard. |
 | `node.renown.url` | text | Required | The address of the service. |
 | `node.renown.cacheTtlMs` | number | `60000` | How long an answer counts before the server asks again. |
+| `node.renown.cacheEntries` | number | `10000` | The most answers to keep. The oldest one that nobody uses goes first. Must be above the number of accounts that are connected at once, each counted once per app, because the server refuses further ones. |
 | `node.renownDirectory` | object |  | Opt into hosting the SDK's credential and profile API on this node. |
 | `node.renownDirectory.chainId` | number | Required | The chain of the accounts. |
 | `node.renownDirectory.accounts` | list of text | Required | The addresses that may sign in. |
@@ -357,6 +361,7 @@ The store, the identity and the models. `ph-rs --config` and the desktop app rea
 | `node.modelLimits.packages.NAME.workerMemoryMb` | number |  | As `workerMemoryMb` above, for this package. |
 | `node.modelLimits.packages.NAME.maxMessageBytes` | number |  | As `maxMessageBytes` above, for this package. |
 | `node.jobRetentionDays` | number | `7` | Days to keep the receipt of a finished job. 0 keeps every receipt. |
+| `node.channelCacheMinutes` | number | `10` | Minutes to remember the documents of a client after its last exchange. Its next exchange after that reads the whole drive once. A smaller number needs less memory when many clients come and go. Only a server uses it. |
 
 ### `server`
 
@@ -412,6 +417,7 @@ Who can use the server. See [choose the trust boundary](operations.md#choose-the
 | `authorization.access.gateTokenEnv` | text | `"VETRA_GATE_TOKEN"` | The variable with the token for the gate service. |
 | `authorization.access.appId` | text |  | The ID of this application at the gate service. |
 | `authorization.access.graceMs` | number | `86400000` | How long an earlier answer counts while the gate service does not answer. |
+| `authorization.access.cacheEntries` | number | `10000` | The most answers to keep. The oldest one that nobody uses goes first. Must be above the number of accounts that the server checks at the same moment, because it refuses further ones. |
 | `authorization.requireAuthenticatedCaller` | `true` or `false` | `false` | Refuse every request without a valid token. |
 | `authorization.requireAuthenticatedCallerExemptPaths` | list of text |  | Exact paths that need no token then. |
 | `authorization.purgeAuthorities` | list of text |  | The `did:key` of each server whose purge messages this one follows. A purge cannot be undone. |

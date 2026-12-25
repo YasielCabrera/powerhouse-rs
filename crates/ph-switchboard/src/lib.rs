@@ -507,7 +507,10 @@ impl Installation {
         host.sync = host
             .sync
             .with_purge_authorities(settings.purge_authorities.clone())?
-            .with_max_push(config.server.limits.max_push_operations);
+            .with_max_push(config.server.limits.max_push_operations)
+            .with_channel_cache(std::time::Duration::from_secs(
+                u64::from(runtime.config.channel_cache_minutes) * 60,
+            ));
         host.require_authenticated = settings.require_authenticated_caller;
         host.auth_exempt_paths = settings
             .require_authenticated_caller_exempt_paths
@@ -526,6 +529,7 @@ impl Installation {
                 ph_api::gate::Options {
                     app_id: cfg.app_id.clone(),
                     grace: std::time::Duration::from_millis(cfg.grace_ms),
+                    max_entries: cfg.cache_entries,
                     ..Default::default()
                 },
             )?));
