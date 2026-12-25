@@ -403,7 +403,7 @@ impl Builder {
     pub async fn start(mut self) -> Result<Switchboard> {
         self.waits = true;
         let app = Box::pin(Box::new(self).prepare_boxed()).await?;
-        Box::pin(app.start()).await
+        Box::pin(app.serve()).await
     }
 }
 
@@ -1276,7 +1276,10 @@ impl App {
             "readOnlyModels":self.runtime.reactor().read_only_models(),
             "models":self.runtime.reactor().registry().iter().map(|m|json!({"id":m.id(),"version":m.version()})).collect::<Vec<_>>()})
     }
-    pub async fn start(mut self) -> Result<Switchboard> {
+    pub async fn start(self) -> Result<Switchboard> {
+        Box::pin(Box::new(self).serve()).await
+    }
+    async fn serve(mut self: Box<Self>) -> Result<Switchboard> {
         if !self.api.host.trust.is_shared() {
             // `ph-rs` shows warnings only.
             tracing::warn!(
@@ -1330,7 +1333,8 @@ impl App {
     }
 }
 pub struct Switchboard {
-    pub app: App,
+    /// On the heap, see `prepare_boxed`.
+    pub app: Box<App>,
     server: api::Server,
     metrics: Option<api::Server>,
 }

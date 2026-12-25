@@ -386,7 +386,8 @@ pub struct Runtime {
     pub key: AppKey,
     pub account: Claims,
     pub config: Config,
-    parts: Parts,
+    /// Each function that holds a runtime needs room for it on the stack.
+    parts: Box<Parts>,
     owner: owner::Owner,
     session: CancellationToken,
     cleanup: Cleanup,
@@ -581,13 +582,13 @@ impl Builder {
     }
     async fn open_now(self) -> Result<Runtime> {
         self.config.validate()?;
-        let parts = Parts {
+        let parts = Box::new(Parts {
             config: self.config.clone(),
             registry: self.registry.clone(),
             loader: self.loader.clone(),
             reactor: self.reactor.clone(),
             trust: self.trust.clone(),
-        };
+        });
         let mut cfg = self.config;
         if self.backend.is_none() {
             cfg.check_storage().await?;
