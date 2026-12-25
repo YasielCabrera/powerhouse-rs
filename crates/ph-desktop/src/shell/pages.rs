@@ -137,7 +137,7 @@ fn the_start_screen_works_with_the_keyboard_and_has_names() -> Result<()> {
     window.choose("Archive")?;
     window.until("the drive", |shell| shell.page() == Page::Drive)?;
     let drive = window.shell.data.prefs.drive.clone();
-    assert_eq!(drive, Some(window.shell.drives[1].key.clone()));
+    assert_eq!(drive, Some(window.shell.data.drives[1].key.clone()));
     window.choose("Home")?;
     window.until("the start screen", |shell| shell.page() == Page::Home)?;
     window.choose("Create New Drive")?;

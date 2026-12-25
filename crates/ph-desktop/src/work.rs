@@ -10,7 +10,6 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use futures::{TryStreamExt, future::BoxFuture};
 use ph_attachments::{Options, Service, parse_ref};
-use ph_drive::Kind;
 use ph_runtime::Peer;
 use ph_sdk::{Action, Client, Document, DocumentKey, Subject};
 use serde_json::{Value, json};
@@ -360,13 +359,11 @@ impl Workspace {
                     })?;
                     let drive = client.drive(&drive);
                     // Without its folder, the document goes to the drive itself.
-                    let folder = match place.folder {
-                        Some(id) => drive.node(&id).await.ok(),
+                    let folder = match &place.folder {
+                        Some(id) => drive.has_folder(id).await?.then_some(id.as_str()),
                         None => None,
                     };
-                    let folder = folder.filter(|node| node.kind == Kind::Folder);
-                    let folder = folder.as_ref().map(|node| node.id.as_str());
-                    drive.add(&document, folder).await?;
+                    drive.put(&document, folder).await?;
                 }
                 // A person who went somewhere else stays there.
                 if place.moves == self.moves {

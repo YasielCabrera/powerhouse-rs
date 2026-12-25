@@ -10,11 +10,11 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use futures::stream;
 use ph_attachments::Service;
-use ph_drive::{Kind, Node};
+use ph_drive::Node;
 use ph_runtime::SyncReport;
 use ph_runtime::{Peer, Runtime};
 use ph_sdk::{
-    Action, Document, DocumentKey, DriveLayout, Filter, GLOBAL, Propagation,
+    Action, Document, DocumentKey, Filter, GLOBAL, Propagation,
     reactor::{Older, Operation, Recent},
 };
 use ph_store::Commit;
@@ -24,6 +24,7 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
@@ -53,6 +54,7 @@ pub enum Command {
         name: String,
     },
     Share(DocumentKey, crate::sharing::Change),
+    /// Add a folder to the open folder and open it.
     Folder(String),
     Move {
         id: String,
@@ -65,6 +67,12 @@ pub enum Command {
     RemoveNode {
         id: String,
         delete: bool,
+    },
+    /// Copy a file, or a folder with its content, into the open folder. The
+    /// person stays there.
+    Copy {
+        id: String,
+        name: String,
     },
     Rename(DocumentKey, String),
     Duplicate(DocumentKey, String),
@@ -145,6 +153,21 @@ pub struct Item {
     pub model: String,
     pub modified: String,
     pub created: String,
+    /// The address of the picture of a drive, if it has its own.
+    pub icon: Option<Arc<str>>,
+}
+/// A folder of the open drive.
+#[derive(Clone, Debug)]
+pub struct Folder {
+    pub node: Node,
+    /// The number of documents directly in it.
+    pub files: usize,
+}
+impl std::ops::Deref for Folder {
+    type Target = Node;
+    fn deref(&self) -> &Node {
+        &self.node
+    }
 }
 impl From<&Document> for Item {
     fn from(doc: &Document) -> Self {
@@ -154,6 +177,7 @@ impl From<&Document> for Item {
             model: doc.header.document_type.clone(),
             modified: doc.header.last_modified_at_utc_iso.clone(),
             created: doc.header.created_at_utc_iso.clone(),
+            icon: None,
         }
     }
 }
@@ -163,9 +187,19 @@ pub struct Snapshot {
     pub account: crate::account::Account,
     pub sharing: Option<crate::sharing::Access>,
     pub prefs: Preferences,
-    pub documents: Vec<Item>,
-    pub visible: Vec<Item>,
-    pub folders: Vec<Node>,
+    /// All documents by name. A snapshot shares its lists with the one
+    /// before, so its cost does not depend on the number of documents.
+    pub documents: Arc<Vec<Arc<Item>>>,
+    /// The drives, each type for itself and the oldest one first.
+    pub drives: Arc<Vec<Arc<Item>>>,
+    /// The documents in the open folder by name, or all without a drive.
+    pub visible: Arc<Vec<Arc<Item>>>,
+    /// All folders of the open drive, oldest first.
+    pub folders: Arc<Vec<Arc<Folder>>>,
+    /// The folders in the open folder by name.
+    pub inside: Arc<Vec<Arc<Folder>>>,
+    /// The open folder with the ones above it, from the top.
+    pub path: Vec<Arc<Folder>>,
     pub selected: Option<Document>,
     /// The newest operations of `selected`, with the newest one first. The
     /// view of the client reads the others with `recent_operations`.
@@ -307,60 +341,34 @@ impl Workspace {
             .drive(self.prefs.drive.as_ref().context("select a drive")?))
     }
     pub async fn snapshot(&self) -> Result<Snapshot> {
-        Box::pin(self.show(&self.catalog().await?)).await
+        Box::pin(self.show(&mut self.catalog().await?)).await
     }
     pub(crate) async fn catalog(&self) -> Result<Catalog> {
         Catalog::read(&self.runtime.client.read()).await
     }
-    pub(crate) async fn show(&self, catalog: &Catalog) -> Result<Snapshot> {
+    pub(crate) async fn show(&self, catalog: &mut Catalog) -> Result<Snapshot> {
         let view = self.runtime.client.read();
         let mut prefs = self.prefs.clone();
-        let live = catalog.documents.values().filter(|doc| !doc.deleted());
-        let mut docs: Vec<_> = live
-            .map(|doc| (doc.header.name.to_lowercase(), doc))
-            .collect();
-        docs.sort_by(|(a, left), (b, right)| {
-            let created = |doc: &&Document| doc.header.created_at_utc_iso.clone();
-            a.cmp(b).then_with(|| created(left).cmp(&created(right)))
-        });
-        let docs: Vec<Item> = docs.into_iter().map(|(_, doc)| Item::from(doc)).collect();
+        let mut result = Snapshot {
+            visible: catalog.documents.clone(),
+            documents: catalog.documents.clone(),
+            drives: catalog.drives.clone(),
+            ..Default::default()
+        };
         let mut drive = None;
         if let Some(key) = &prefs.drive {
-            drive = view.get(key).await?.filter(|doc| doc.key() == *key);
-            if drive.is_none() {
+            if let Some((doc, place)) = catalog.enter(&view, key, prefs.folder.as_deref()).await? {
+                drive = Some(doc);
+                prefs.folder.clone_from(&place.folder);
+                result.visible = place.visible.clone();
+                result.folders = place.folders.clone();
+                result.inside = place.inside.clone();
+                result.path.clone_from(&place.path);
+            } else {
                 prefs.drive = None;
                 prefs.folder = None;
             }
         }
-        let mut folders = vec![];
-        let mut nodes = vec![];
-        let visible: Vec<Item> = if let Some(drive) = &drive {
-            let listing = DriveLayout::read(drive)?.listing(&catalog.documents)?;
-            nodes = listing.list(None, None).into_iter().cloned().collect();
-            folders = listing
-                .list(None, Some(Kind::Folder))
-                .into_iter()
-                .cloned()
-                .collect();
-            if prefs
-                .folder
-                .as_ref()
-                .is_some_and(|id| !folders.iter().any(|d| d.id == *id))
-            {
-                prefs.folder = None;
-            }
-            let ids = listing
-                .list(Some(prefs.folder.as_deref()), Some(Kind::File))
-                .into_iter()
-                .map(|d| &d.id)
-                .collect::<BTreeSet<_>>();
-            docs.iter()
-                .filter(|d| ids.contains(&d.key.document_id))
-                .cloned()
-                .collect()
-        } else {
-            docs.clone()
-        };
         let selected = if let Some(key) = &prefs.selected {
             view.get(key).await?
         } else {
@@ -376,7 +384,7 @@ impl Workspace {
             &prefs,
             selected.as_ref(),
             drive.as_ref(),
-            &nodes,
+            catalog,
         )
         .await?;
         let mut operations = vec![];
@@ -409,9 +417,6 @@ impl Workspace {
             account: crate::account::Account::from_runtime(&self.runtime),
             sharing,
             prefs,
-            documents: docs,
-            visible,
-            folders,
             selected,
             operations,
             older,
@@ -420,6 +425,7 @@ impl Workspace {
             redo,
             head: self.runtime.store().head().await?,
             holds,
+            ..result
         })
     }
     pub async fn exchange(&self) -> Result<BTreeMap<String, SyncReport>> {
@@ -454,7 +460,8 @@ impl Workspace {
         let protected = matches!(cmd, Command::NewProtected { .. });
         match cmd {
             Command::Select(key) => {
-                c.read().require(&key).await?;
+                let found = c.read().get_bare(&key).await?;
+                found.with_context(|| ph_wire::Fault::not_found(&key.document_id))?;
                 prefs.selected = Some(key);
             }
             Command::SelectEditor(key, selection) => {
@@ -474,14 +481,11 @@ impl Workspace {
             }
             Command::Location { drive, folder } => {
                 if let Some(key) = &drive {
-                    let d = c.read().require(key).await?;
+                    let found = c.read().get_bare(key).await?;
+                    let d = found.with_context(|| ph_wire::Fault::not_found(&key.document_id))?;
+                    // The next snapshot opens the drive itself without the
+                    // folder.
                     ensure!(is_drive(&d.header.document_type), "not a drive");
-                    if let Some(id) = &folder {
-                        ensure!(
-                            c.drive(key).node(id).await?.kind == Kind::Folder,
-                            "missing folder"
-                        );
-                    }
                 } else {
                     ensure!(folder.is_none(), "folder requires drive");
                 }
@@ -527,13 +531,16 @@ impl Workspace {
                 }
             }
             Command::Folder(name) => {
-                self.drive()?.mkdir(&name, prefs.folder.as_deref()).await?;
+                let id = Uuid::now_v7().to_string();
+                let folder = prefs.folder.as_deref();
+                self.drive()?.put_folder(&id, &name, folder).await?;
+                prefs.folder = Some(id);
             }
             Command::Move { id, folder } => {
-                self.drive()?.move_node(&id, folder.as_deref()).await?;
+                self.drive()?.set_parent(&id, folder.as_deref()).await?;
             }
             Command::RenameNode { id, name } => {
-                self.drive()?.rename(&id, &name).await?;
+                self.drive()?.set_name(&id, &name).await?;
             }
             Command::RemoveNode { id, delete } => {
                 self.drive()?.remove(&id, delete).await?;
@@ -554,10 +561,14 @@ impl Workspace {
                     prefs.selected = None;
                 }
             }
+            Command::Copy { id, name } => {
+                let folder = prefs.folder.as_deref();
+                self.drive()?.put_copy(&id, folder, &name).await?;
+            }
             Command::Duplicate(key, name) => {
                 let doc = c.duplicate(&key, &name).await?;
                 if prefs.drive.is_some() && !is_drive(&doc.header.document_type) {
-                    self.drive()?.add(&doc, prefs.folder.as_deref()).await?;
+                    self.drive()?.put(&doc, prefs.folder.as_deref()).await?;
                 }
                 prefs.selected = Some(doc.key());
             }

@@ -1,18 +1,60 @@
 //! What the window lists. It keeps the name, the type and the times of each
-//! document, and reads a document again only after a change. A drive with very
+//! document and the tree of the open drive. It reads a document again only
+//! after a change and changes only its entries in the lists. A drive with very
 //! many documents then costs little memory, and an edit in it stays quick.
-use anyhow::Result;
+use crate::workspace::{Folder, Item, is_drive};
+use anyhow::{Context, Result};
+use ph_drive::{Child, Kind, Listing, Live, Node, Row};
 use ph_policy::referenced_group_ids;
-use ph_sdk::{AUTH, DOCUMENT, Document, DocumentKey, Event, Filter, View, system_models::GROUP};
-use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use ph_sdk::{
+    AUTH, Document, DocumentKey, DriveLayout, Event, Filter, GLOBAL, View,
+    reactor::{Followed, LinkPosition},
+    system_models::GROUP,
+};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
+pub(crate) mod names;
+
+/// A picture in a `data:` address can be large. Connect has no limit.
+const LARGEST_ICON: usize = 1 << 20;
+
+/// The parts of a document that a list shows and that place it in a drive.
+struct Entry {
+    item: Arc<Item>,
+    child: Child,
+    deleted: bool,
+    /// The revision of the policy.
+    policy: Option<u32>,
+}
+impl Entry {
+    fn new(doc: &Document) -> Result<Self> {
+        let mut item = Item::from(doc);
+        if is_drive(&item.model) {
+            let icon = doc.state[GLOBAL]["icon"].as_str();
+            let icon = icon.filter(|icon| !icon.is_empty() && icon.len() <= LARGEST_ICON);
+            item.icon = icon.map(Into::into);
+        }
+        Ok(Self {
+            item: Arc::new(item),
+            child: doc.child()?,
+            deleted: doc.deleted(),
+            policy: doc.revisions.get(AUTH).copied(),
+        })
+    }
+    fn group(&self) -> bool {
+        self.item.model == GROUP
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Catalog {
     /// By document ID, on the main branch. It has deleted documents too,
     /// because the names in a drive depend on them.
-    pub documents: BTreeMap<String, Document>,
+    entries: BTreeMap<String, Entry>,
     /// The groups in the policy of each document that has some. A person can
     /// read a group while a live document that they can read names it. None if
     /// the person cannot read the policy.
@@ -20,6 +62,14 @@ pub(crate) struct Catalog {
     changed: BTreeSet<String>,
     /// More changed than `changed` tells.
     stale: bool,
+    /// All documents that are not deleted, by name.
+    pub documents: Arc<Vec<Arc<Item>>>,
+    /// The drives as Connect lists them.
+    pub drives: Arc<Vec<Arc<Item>>>,
+    place: Option<Place>,
+    /// The entries that changed since `place` was read. True if a name, the
+    /// deletion or the type changed.
+    moved: BTreeMap<String, bool>,
 }
 
 fn named_groups(doc: &Document) -> Option<Vec<String>> {
@@ -28,21 +78,54 @@ fn named_groups(doc: &Document) -> Option<Vec<String>> {
     }
     doc.state.get(AUTH).map(referenced_group_ids)
 }
-
-/// The parts of a document that a list shows and that place it in a drive.
-fn brief(mut doc: Document) -> Document {
-    doc.state = json!({DOCUMENT: doc.state[DOCUMENT].take()});
-    doc.revisions.retain(|scope, _| scope == AUTH);
-    Document {
-        header: doc.header,
-        state: doc.state,
-        initial_state: json!(null),
-        revisions: doc.revisions,
-        hashes: BTreeMap::new(),
-        relationships: vec![],
-        folders: Default::default(),
-        renames: doc.renames,
-        keep_slug: doc.keep_slug,
+fn by_title(a: &Item, b: &Item) -> Ordering {
+    let place = |item: &Item| (item.title.to_lowercase(), item.created.clone());
+    let id = |item: &Item| item.key.document_id.clone();
+    place(a).cmp(&place(b)).then_with(|| id(a).cmp(&id(b)))
+}
+/// Each type for itself, and the oldest drive first.
+fn by_age(a: &Item, b: &Item) -> Ordering {
+    let kind = |item: &Item| match item.model.as_str() {
+        ph_sdk::system_models::document_drive::ID => 0,
+        ph_drive::DRIVE => 1,
+        _ => 2,
+    };
+    let place = |item: &Item| {
+        let id = item.key.document_id.clone();
+        (kind(item), item.created.clone(), id)
+    };
+    place(a).cmp(&place(b))
+}
+fn by_name(a: &Item, b: &Item) -> Ordering {
+    let id = |item: &Item| item.key.document_id.clone();
+    names::compare(&a.title, &b.title).then_with(|| id(a).cmp(&id(b)))
+}
+fn by_folder_name(a: &Folder, b: &Folder) -> Ordering {
+    names::compare(&a.name, &b.name).then_with(|| a.id.cmp(&b.id))
+}
+fn by_creation(a: &Folder, b: &Folder) -> Ordering {
+    (a.created, &a.id).cmp(&(b.created, &b.id))
+}
+/// Take an entry out of a sorted list, and put another one in. Only the list
+/// of pointers is copied while the window still has the previous one.
+fn patch<T>(
+    list: &mut Arc<Vec<Arc<T>>>,
+    old: Option<&Arc<T>>,
+    new: Option<Arc<T>>,
+    order: fn(&T, &T) -> Ordering,
+) {
+    if old.is_none() && new.is_none() {
+        return;
+    }
+    let list = Arc::make_mut(list);
+    if let Some(old) = old
+        && let Ok(at) = list.binary_search_by(|item| order(item, old))
+    {
+        list.remove(at);
+    }
+    if let Some(new) = new {
+        let at = list.binary_search_by(|item| order(item, &new));
+        list.insert(at.unwrap_or_else(|at| at), new);
     }
 }
 
@@ -53,19 +136,57 @@ impl Catalog {
             include_deleted: true,
             ..Default::default()
         };
+        let mut failed = Ok(());
         view.each(&filter, |doc| {
-            all.insert(doc);
+            if failed.is_ok() {
+                failed = all.insert(doc).map(drop);
+            }
         })
         .await?;
+        failed?;
+        let live = all.entries.values().filter(|entry| !entry.deleted);
+        let mut documents: Vec<_> = live.map(|entry| entry.item.clone()).collect();
+        let drives = documents.iter().filter(|item| is_drive(&item.model));
+        let mut drives: Vec<_> = drives.cloned().collect();
+        documents.sort_by_cached_key(|item| {
+            let id = item.key.document_id.clone();
+            (item.title.to_lowercase(), item.created.clone(), id)
+        });
+        drives.sort_by(|a, b| by_age(a, b));
+        all.documents = Arc::new(documents);
+        all.drives = Arc::new(drives);
         Ok(all)
     }
-    fn insert(&mut self, doc: Document) {
+    /// It returns the ID and the entry before.
+    fn insert(&mut self, doc: Document) -> Result<(String, Option<Entry>)> {
         let id = doc.header.id.clone();
         let groups = named_groups(&doc);
         if groups.as_ref().is_none_or(|groups| !groups.is_empty()) {
             self.groups.insert(id.clone(), groups);
         }
-        self.documents.insert(id, brief(doc));
+        let old = self.entries.insert(id.clone(), Entry::new(&doc)?);
+        Ok((id, old))
+    }
+    fn replace(&mut self, id: &str, doc: Option<Document>) -> Result<()> {
+        self.groups.remove(id);
+        let before = match doc {
+            Some(doc) => self.insert(doc)?.1,
+            None => self.entries.remove(id),
+        };
+        fn item(entry: Option<&Entry>) -> Option<&Arc<Item>> {
+            entry
+                .filter(|entry| !entry.deleted)
+                .map(|entry| &entry.item)
+        }
+        let (old, new) = (item(before.as_ref()), item(self.entries.get(id)));
+        patch(&mut self.documents, old, new.cloned(), by_title);
+        let drive = |item: &&Arc<Item>| is_drive(&item.model);
+        let (old, new) = (old.filter(drive), new.filter(drive));
+        patch(&mut self.drives, old, new.cloned(), by_age);
+        let new = self.entries.get(id).map(|entry| &entry.child);
+        let other = before.as_ref().map(|entry| &entry.child) != new;
+        *self.moved.entry(id.into()).or_default() |= other;
+        Ok(())
     }
     /// The next `refresh` reads everything.
     pub fn forget(&mut self) {
@@ -101,15 +222,15 @@ impl Catalog {
         {
             // An error leaves the ID for the next attempt.
             let new = document(view, &id).await?;
-            let old = self.documents.get(&id);
             // A policy and the members of a group also decide who can read
             // other documents.
-            let policy = |doc: Option<&Document>| {
-                let doc = doc?;
+            let old = self.entries.get(&id);
+            let old = old.map(|old| (old.group(), old.policy));
+            let policy = |doc: &Document| {
                 let group = doc.header.document_type == GROUP;
-                Some((group, doc.revisions.get(AUTH).copied()))
+                (group, doc.revisions.get(AUTH).copied())
             };
-            let shared = [policy(old), policy(new.as_ref())];
+            let shared = [old, new.as_ref().map(policy)];
             let named = [
                 self.groups.get(&id).cloned().unwrap_or(Some(vec![])),
                 new.as_ref().map_or(Some(vec![]), named_groups),
@@ -124,16 +245,11 @@ impl Catalog {
                 self.stale = true;
                 break;
             }
-            let mut rosters = vec![];
             for group in before.into_iter().chain(after).collect::<BTreeSet<_>>() {
-                rosters.push((document(view, &group).await?, group));
+                let roster = document(view, &group).await?;
+                self.replace(&group, roster)?;
             }
-            rosters.push((new, id.clone()));
-            for (doc, id) in rosters {
-                self.documents.remove(&id);
-                self.groups.remove(&id);
-                doc.into_iter().for_each(|doc| self.insert(doc));
-            }
+            self.replace(&id, new)?;
             self.changed.remove(&id);
         }
         if self.stale {
@@ -141,6 +257,71 @@ impl Catalog {
         }
         Ok(())
     }
+
+    /// Open this folder of a drive, or the drive itself. `None` if the drive
+    /// is gone. It answers with the drive without its links.
+    pub async fn enter(
+        &mut self,
+        view: &View,
+        key: &DocumentKey,
+        folder: Option<&str>,
+    ) -> Result<Option<(Document, &Place)>> {
+        let place = self.place.take().filter(|place| place.key == *key);
+        let seen = place.as_ref().map(|place| place.position);
+        let Some(followed) = view.follow(key, seen).await? else {
+            return Ok(None);
+        };
+        // An alias of the ID finds the document too.
+        if followed.document.key() != *key {
+            return Ok(None);
+        }
+        let mut document = followed.document.clone();
+        let place = match place {
+            Some(place) if followed.continued => place.follow(&followed, self),
+            _ => None,
+        };
+        let mut place = match place {
+            Some(place) => place,
+            None => {
+                let mut all = followed;
+                if all.continued {
+                    all = view.follow(key, None).await?.context("missing drive")?;
+                    document = all.document.clone();
+                }
+                Place::read(all, self)?
+            }
+        };
+        self.moved.clear();
+        let folder = folder.filter(|id| place.tree.folder(id).is_some());
+        place.open(folder, self);
+        let place = self.place.insert(place);
+        Ok(Some((document, place)))
+    }
+    /// All nodes of the open drive in their order.
+    pub fn nodes(&self) -> Vec<Node> {
+        let nodes: Listing = match self.place.as_ref().map(|place| &place.tree) {
+            None => return vec![],
+            Some(Tree::Listed { listing, .. }) => return cloned(listing),
+            Some(Tree::Live(live)) => live.ids().filter_map(|id| live.node(id)).collect(),
+        };
+        cloned(&nodes)
+    }
+    fn child(&self, id: &str) -> Option<Child> {
+        self.entries.get(id).map(|entry| entry.child.clone())
+    }
+    /// The tile of a file has the name that the drive gives it.
+    fn tile(&self, node: &Node) -> Option<Arc<Item>> {
+        let entry = self.entries.get(&node.id).filter(|entry| !entry.deleted)?;
+        if entry.item.title == node.name {
+            return Some(entry.item.clone());
+        }
+        let mut item = Item::clone(&entry.item);
+        item.title.clone_from(&node.name);
+        Some(Arc::new(item))
+    }
+}
+fn cloned(listing: &Listing) -> Vec<Node> {
+    listing.list(None, None).into_iter().cloned().collect()
 }
 async fn document(view: &View, id: &str) -> Result<Option<Document>> {
     let doc = view.bare(&DocumentKey::main(id), true).await?;
@@ -148,15 +329,235 @@ async fn document(view: &View, id: &str) -> Result<Option<Document>> {
     Ok(doc.filter(|doc| doc.header.id == id))
 }
 
+enum Tree {
+    Live(Live),
+    /// A drive whose rows are not complete, for example of the model
+    /// `powerhouse/document-drive`. Each change needs a new listing.
+    Listed {
+        listing: Listing,
+        /// Every document that the drive names.
+        linked: BTreeSet<String>,
+        /// The number of files in each folder.
+        files: BTreeMap<String, usize>,
+        revisions: BTreeMap<String, u32>,
+    },
+}
+impl Tree {
+    fn folder(&self, id: &str) -> Option<Folder> {
+        let (node, files) = match self {
+            Self::Live(live) => (live.node(id)?, live.files(id)),
+            Self::Listed { listing, files, .. } => (
+                listing.get(id)?.clone(),
+                files.get(id).copied().unwrap_or_default(),
+            ),
+        };
+        (node.kind == Kind::Folder).then_some(Folder { node, files })
+    }
+    fn node(&self, id: &str) -> Option<Node> {
+        match self {
+            Self::Live(live) => live.node(id),
+            Self::Listed { listing, .. } => listing.get(id).cloned(),
+        }
+    }
+    fn inside(&self, folder: Option<&str>) -> Vec<Node> {
+        match self {
+            Self::Live(live) => {
+                let nodes = live.inside(folder).filter_map(|id| live.node(id));
+                nodes.collect()
+            }
+            Self::Listed { listing, .. } => {
+                let nodes = listing.list(Some(folder), None);
+                nodes.into_iter().cloned().collect()
+            }
+        }
+    }
+}
+
+/// The open drive, and what its page shows of the open folder.
+pub(crate) struct Place {
+    key: DocumentKey,
+    position: LinkPosition,
+    tree: Tree,
+    /// All folders of the drive, oldest first.
+    pub folders: Arc<Vec<Arc<Folder>>>,
+    pub folder: Option<String>,
+    /// The folder with the folders above it, from the top.
+    pub path: Vec<Arc<Folder>>,
+    pub inside: Arc<Vec<Arc<Folder>>>,
+    pub visible: Arc<Vec<Arc<Item>>>,
+    /// `inside` and `visible` belong to `folder`.
+    ready: bool,
+}
+impl Place {
+    fn read(all: Followed, catalog: &Catalog) -> Result<Self> {
+        let mut doc = all.document;
+        doc.set_links(all.links);
+        let layout = DriveLayout::read(&doc)?;
+        let ids = layout.files().into_iter();
+        let children = ids.filter_map(|id| Some((id.to_owned(), catalog.child(id)?)));
+        let children: BTreeMap<_, _> = children.collect();
+        let tree = match layout.live(children.clone()) {
+            Some(live) => Tree::Live(live),
+            None => {
+                let listing = layout.nodes(children)?;
+                let mut files = BTreeMap::new();
+                for node in listing.list(None, Some(Kind::File)) {
+                    if let Some(folder) = &node.parent_folder {
+                        *files.entry(folder.clone()).or_default() += 1;
+                    }
+                }
+                let revisions = doc.revisions.clone();
+                Tree::Listed {
+                    listing,
+                    linked: layout.files().into_iter().map(str::to_owned).collect(),
+                    files,
+                    revisions,
+                }
+            }
+        };
+        let mut folders: Vec<Arc<Folder>> = match &tree {
+            Tree::Live(live) => {
+                let folders = live.ids().filter_map(|id| tree.folder(id));
+                folders.map(Arc::new).collect()
+            }
+            Tree::Listed { listing, .. } => {
+                let folders = listing.list(None, Some(Kind::Folder)).into_iter();
+                let folders = folders.filter_map(|node| tree.folder(&node.id));
+                folders.map(Arc::new).collect()
+            }
+        };
+        folders.sort_by(|a, b| by_creation(a, b));
+        Ok(Self {
+            key: doc.key(),
+            position: all.position,
+            tree,
+            folders: Arc::new(folders),
+            folder: None,
+            path: vec![],
+            inside: Arc::default(),
+            visible: Arc::default(),
+            ready: false,
+        })
+    }
+    /// Take the changes. `None` asks to read the drive again.
+    fn follow(mut self, followed: &Followed, catalog: &Catalog) -> Option<Self> {
+        self.position = followed.position;
+        let touched = match &mut self.tree {
+            Tree::Live(live) => {
+                let rows = followed.links.iter().filter_map(|link| link.row.clone());
+                let rows: Vec<Row> = rows.collect();
+                let changed = catalog.moved.keys().map(String::as_str);
+                live.follow(changed, &rows, |id| catalog.child(id))?
+            }
+            Tree::Listed {
+                linked, revisions, ..
+            } => {
+                let moved = catalog.moved.iter().filter(|(id, _)| linked.contains(*id));
+                let same = followed.links.is_empty()
+                    && *revisions == followed.document.revisions
+                    && moved.clone().all(|(_, other)| !other);
+                if !same {
+                    return None;
+                }
+                moved.map(|(id, _)| id.as_str().into()).collect()
+            }
+        };
+        if touched.is_empty() {
+            return Some(self);
+        }
+        let here = |node: &Node| node.parent_folder == self.folder;
+        let was = |id: &String| touched.contains(id.as_str());
+        let new = touched.iter().filter_map(|id| self.tree.node(id));
+        let (folders, files): (Vec<_>, Vec<_>) = new.partition(|node| node.kind == Kind::Folder);
+        if !folders.is_empty() || self.folders.iter().any(|folder| was(&folder.id)) {
+            let mut all = Vec::clone(&self.folders);
+            let mut inside = Vec::clone(&self.inside);
+            all.retain(|folder| !was(&folder.id));
+            inside.retain(|folder| !was(&folder.id));
+            for folder in folders.iter().filter_map(|node| self.tree.folder(&node.id)) {
+                let folder = Arc::new(folder);
+                if here(&folder) {
+                    let at = inside.binary_search_by(|other| by_folder_name(other, &folder));
+                    inside.insert(at.unwrap_or_else(|at| at), folder.clone());
+                }
+                let at = all.binary_search_by(|other| by_creation(other, &folder));
+                all.insert(at.unwrap_or_else(|at| at), folder);
+            }
+            self.folders = Arc::new(all);
+            self.inside = Arc::new(inside);
+        }
+        let files: Vec<_> = files.iter().filter(|node| here(node)).collect();
+        let shown = |item: &Arc<Item>| was(&item.key.document_id);
+        if !files.is_empty() || self.visible.iter().any(shown) {
+            let mut visible = Vec::clone(&self.visible);
+            visible.retain(|item| !shown(item));
+            for item in files.into_iter().filter_map(|node| catalog.tile(node)) {
+                let at = visible.binary_search_by(|other| by_name(other, &item));
+                visible.insert(at.unwrap_or_else(|at| at), item);
+            }
+            self.visible = Arc::new(visible);
+        }
+        Some(self)
+    }
+    fn open(&mut self, folder: Option<&str>, catalog: &Catalog) {
+        if !self.ready || self.folder.as_deref() != folder {
+            self.folder = folder.map(Into::into);
+            self.ready = true;
+            let nodes = self.tree.inside(folder);
+            let mut inside: Vec<_> = nodes
+                .iter()
+                .filter_map(|node| self.tree.folder(&node.id).map(Arc::new))
+                .collect();
+            let mut visible: Vec<_> = nodes
+                .iter()
+                .filter(|node| node.kind == Kind::File)
+                .filter_map(|node| catalog.tile(node))
+                .collect();
+            inside.sort_by_cached_key(|folder| (names::key(&folder.name), folder.id.clone()));
+            let id = |item: &Item| item.key.document_id.clone();
+            visible.sort_by_cached_key(|item| (names::key(&item.title), id(item)));
+            self.inside = Arc::new(inside);
+            self.visible = Arc::new(visible);
+        }
+        self.path.clear();
+        let mut next = self.folder.clone();
+        // Folders of a peer can contain each other.
+        while let Some(id) = next.take()
+            && !self.path.iter().any(|folder| folder.id == id)
+            && let Some(folder) = self.tree.folder(&id)
+        {
+            next.clone_from(&folder.parent_folder);
+            self.path.push(Arc::new(folder));
+        }
+        self.path.reverse();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watched::Watched;
     use crate::{
         sharing::Change,
-        workspace::{Command, Workspace},
+        workspace::{Command, Snapshot, Workspace},
     };
     use ph_runtime::{Config, Runtime};
-    use ph_sdk::{Action, Client, Creation, GLOBAL, Grant, Principal, Propagation, Subject};
+    use ph_sdk::{Action, Client, Creation, DOCUMENT, Grant, Principal, Propagation, Subject};
+    use serde_json::json;
+
+    fn contents(catalog: &Catalog) -> String {
+        let entries = catalog.entries.iter();
+        let entries = entries.map(|(id, entry)| (id, &entry.item, &entry.child, entry.policy));
+        let entries: Vec<_> = entries.collect();
+        format!("{entries:#?}{:#?}{:#?}", catalog.documents, catalog.drives)
+    }
+    fn lists(data: &Snapshot) -> String {
+        let folders = (&data.folders, &data.inside, &data.path);
+        format!(
+            "{:#?}{:#?}{:#?}{folders:#?}",
+            data.documents, data.drives, data.visible
+        )
+    }
 
     #[tokio::test]
     async fn a_refresh_after_each_change_agrees_with_a_full_read() -> Result<()> {
@@ -205,15 +606,106 @@ mod tests {
             let view = ws.runtime.client.read();
             catalog.refresh(&view).await?;
             let full = Catalog::read(&view).await?;
-            assert_eq!(json!(catalog.documents), json!(full.documents), "{name}");
-            let shown = ws.show(&catalog).await?;
-            assert_eq!(
-                format!("{:?}", shown.documents),
-                format!("{:?}", ws.snapshot().await?.documents),
-                "{name}"
-            );
+            assert_eq!(contents(&catalog), contents(&full), "{name}");
+            let shown = ws.show(&mut catalog).await?;
+            let full = ws.snapshot().await?;
+            assert_eq!(lists(&shown), lists(&full), "{name}");
         }
         ws.close().await
+    }
+
+    /// What the snapshot after each step reads in a drive of this size. The
+    /// steps change files, folders, the place and the content.
+    async fn costs(files: usize) -> Result<BTreeMap<&'static str, usize>> {
+        let store = Watched::new(Arc::new(ph_store::MemoryStore::default()));
+        let runtime = ph_runtime::Builder::new(Config::in_memory()).store(store.clone());
+        let mut ws = Workspace::open(runtime.open().await?).await?;
+        crate::measure::fill(&mut ws, files).await?;
+        let mut events = ws.runtime.reactor().subscribe();
+        let mut catalog = ws.catalog().await?;
+        let mut last = ws.show(&mut catalog).await?;
+        let (drive, first) = (last.prefs.drive.clone(), last.visible[4].key.clone());
+        let id = first.document_id.clone();
+        let mut costs = BTreeMap::new();
+        for step in 0..12 {
+            let folder = last.folders.first().map(|folder| folder.id.clone());
+            let place = |folder| Command::Location {
+                drive: drive.clone(),
+                folder,
+            };
+            let (name, command) = match step {
+                0 => ("folder", Command::Folder("Plans".into())),
+                1 => ("root", place(None)),
+                2 => (
+                    "move",
+                    Command::Move {
+                        id: id.clone(),
+                        folder,
+                    },
+                ),
+                3 => ("open", place(folder)),
+                4 => {
+                    let (id, folder) = (id.clone(), None);
+                    ("move back", Command::Move { id, folder })
+                }
+                5 => ("root again", place(None)),
+                6 => {
+                    let (id, name) = (id.clone(), "Document 00001".into());
+                    ("rename", Command::RenameNode { id, name })
+                }
+                7 => {
+                    let (id, name) = (id.clone(), "A copy".into());
+                    ("copy", Command::Copy { id, name })
+                }
+                8 => {
+                    let goal = Action::new("SET_GOAL", json!({"goal":"new"}));
+                    ("edit", Command::Execute(first.clone(), vec![goal]))
+                }
+                9 => ("select", Command::Select(first.clone())),
+                10 => ("back", place(None)),
+                _ => {
+                    let (id, delete) = (id.clone(), true);
+                    ("remove", Command::RemoveNode { id, delete })
+                }
+            };
+            ws.apply(command).await?;
+            // A background task of the write can end a moment later.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            catalog.receive(&mut events);
+            store.take();
+            catalog.refresh(&ws.runtime.client.read()).await?;
+            let data = ws.show(&mut catalog).await?;
+            costs.insert(name, store.take().read);
+            assert_eq!(lists(&data), lists(&ws.snapshot().await?), "{name}");
+            // Only the document and the drive are not the same ones in memory.
+            let old: BTreeSet<_> = last.documents.iter().map(Arc::as_ptr).collect();
+            let new = data
+                .documents
+                .iter()
+                .filter(|item| !old.contains(&Arc::as_ptr(item)));
+            assert!(new.count() <= 2, "{name}");
+            if step < 4 {
+                assert_eq!(data.documents.len(), files + 1, "{name}");
+            }
+            last = data;
+        }
+        assert_eq!(last.visible.len(), files);
+        ws.close().await?;
+        Ok(costs)
+    }
+
+    #[tokio::test]
+    async fn no_snapshot_reads_more_in_a_large_drive() -> Result<()> {
+        let small = costs(20).await?;
+        let large = costs(400).await?;
+        for (name, small) in &small {
+            assert!(
+                small.abs_diff(large[name]) <= 3,
+                "{name}: {small} {large:?}"
+            );
+            assert!(*small < 60, "{name}: {small}");
+        }
+        Ok(())
     }
 
     /// A member can read a group while a live document names it.
@@ -242,8 +734,8 @@ mod tests {
             catalog.receive(&mut events);
             catalog.refresh(&view).await?;
             let full = Catalog::read(&view).await?;
-            assert_eq!(json!(catalog.documents), json!(full.documents), "{scopes}");
-            let group = catalog.documents.contains_key(&group.document_id);
+            assert_eq!(contents(&catalog), contents(&full), "{scopes}");
+            let group = catalog.entries.contains_key(&group.document_id);
             assert_eq!(group, shown, "{scopes}");
             anyhow::Ok(())
         };

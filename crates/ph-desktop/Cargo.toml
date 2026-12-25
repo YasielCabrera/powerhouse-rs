@@ -41,6 +41,7 @@ tracing.workspace = true
 futures.workspace = true
 tokio-util = {version="0.7",features=["io"]}
 mime_guess = "2"
+unicode-normalization = "0.1"
 eframe = { version = "0.38.1", default-features = false, features = ["glow","clipboard","accesskit","x11","wayland"] }
 egui_system_font_provider = "0.38.1"
 epaint_default_fonts = "0.38.1"

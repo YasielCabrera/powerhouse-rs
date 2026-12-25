@@ -32,6 +32,9 @@ mod shell;
 mod smoke;
 pub mod start;
 pub mod theme;
+#[cfg(test)]
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
 mod web;
 mod work;
 pub mod workspace;

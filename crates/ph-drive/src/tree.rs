@@ -102,7 +102,7 @@ impl From<Stored> for Tree {
 }
 
 /// What a listing needs from the document behind a file.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Child {
     /// The name at creation.
     pub name: String,
@@ -191,6 +191,7 @@ impl Tree {
             taken: BTreeSet::new(),
             numbers: BTreeMap::new(),
             unknown: BTreeSet::new(),
+            files: BTreeMap::new(),
             touched: BTreeSet::new(),
             row: i64::MIN,
             event: i64::MIN,
@@ -268,6 +269,8 @@ pub struct Live {
     numbers: BTreeMap<Label, Numbers>,
     /// Files in the rows whose document is not in `children`.
     unknown: BTreeSet<String>,
+    /// How many files each folder has.
+    files: BTreeMap<Arc<str>, usize>,
     touched: BTreeSet<Arc<str>>,
     /// The latest time of a row and of an event.
     row: i64,
@@ -400,6 +403,22 @@ impl Live {
             .map(|(_, id)| &**id)
     }
 
+    /// The number of files directly in a folder.
+    pub fn files(&self, folder: &str) -> usize {
+        self.files.get(folder).copied().unwrap_or_default()
+    }
+    /// A file with a relationship came to this folder or left it. The folder
+    /// is different then too.
+    fn count(&mut self, folder: Option<&Arc<str>>, came: bool) {
+        let Some(folder) = folder else { return };
+        let files = self.files.entry(folder.clone()).or_default();
+        *files = if came { *files + 1 } else { *files - 1 };
+        if *files == 0 {
+            self.files.remove(folder);
+        }
+        self.touched.insert(folder.clone());
+    }
+
     fn rename(&mut self, id: &str, name: String) {
         if self
             .nodes
@@ -419,6 +438,9 @@ impl Live {
             .remove(&(entry.parent.clone(), entry.name.clone()));
         self.inside.remove(&(entry.parent.clone(), id.clone()));
         self.touched.insert(id);
+        if entry.edges != 0 {
+            self.count(entry.parent.as_ref(), false);
+        }
         if !self.numbers.is_empty() {
             let name = &*entry.name;
             let numbered = name.strip_suffix(')').and_then(|s| s.rsplit_once(" ("));
@@ -465,13 +487,17 @@ impl Live {
         let id: Arc<str> = id.into();
         self.inside.insert((parent.clone(), id.clone()));
         self.touched.insert(id.clone());
+        let edges = previous.as_ref().map_or(0, |entry| entry.edges);
+        if edges != 0 {
+            self.count(parent.as_ref(), true);
+        }
         let entry = Entry {
             kind,
             name,
             requested,
             parent,
             created: previous.as_ref().map_or(at, |entry| entry.created),
-            edges: previous.map_or(0, |entry| entry.edges),
+            edges,
         };
         self.nodes.insert(id, entry);
     }
@@ -572,9 +598,10 @@ impl Live {
                 }
                 if removed {
                     if let Some(entry) = self.nodes.get_mut(id) {
-                        entry.edges &= !edge;
-                        if entry.edges == 0 {
+                        if entry.edges & !edge == 0 {
                             self.remove(id);
+                        } else {
+                            entry.edges &= !edge;
                         }
                     }
                 } else if self.file(at, id) {
@@ -585,7 +612,12 @@ impl Live {
                     let parent = text(metadata, "parentFolderId").map(Into::into);
                     self.put(at, id, Kind::File, &name, parent);
                     if let Some(entry) = self.nodes.get_mut(id) {
+                        let first = entry.edges == 0;
                         entry.edges |= edge;
+                        let parent = entry.parent.clone();
+                        if first {
+                            self.count(parent.as_ref(), true);
+                        }
                     }
                 }
             }
@@ -810,6 +842,11 @@ mod tests {
                 };
                 let after = nodes(&live);
                 assert_eq!(after, nodes(&new), "{step}");
+                for folder in (0..4).map(|n| format!("d{n}")) {
+                    let files = live.inside(Some(&folder));
+                    let files = files.filter(|id| id.starts_with('f')).count();
+                    assert_eq!(live.files(&folder), files, "{step}");
+                }
                 for (id, node) in before.iter().chain(&after) {
                     let changed = before.get(id) != after.get(id);
                     assert!(

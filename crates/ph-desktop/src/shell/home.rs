@@ -42,7 +42,7 @@ impl Shell {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let data = self.data.clone();
-                let drives = self.drives.clone();
+                let drives = self.data.drives.clone();
                 let origin = pos2(page.left(), ui.cursor().top());
                 let mut end = 0.;
                 let last = drives.len();

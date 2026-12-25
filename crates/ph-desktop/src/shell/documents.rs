@@ -57,8 +57,8 @@ impl Shell {
         let folders = folders.filter(|d| d.parent_folder == data.prefs.folder);
         let entries: Vec<_> = up
             .into_iter()
-            .chain(folders.map(Entry::Folder))
-            .chain(data.visible.iter().map(Entry::Document))
+            .chain(folders.map(|folder| Entry::Folder(folder)))
+            .chain(data.visible.iter().map(|item| Entry::Document(item)))
             .collect();
         if entries.is_empty() {
             self.nothing(ui, "Start with a document");
@@ -83,7 +83,7 @@ impl Shell {
         let found = data.documents.iter().filter(|d| {
             d.title.to_lowercase().contains(&filter) || d.model.to_lowercase().contains(&filter)
         });
-        let entries: Vec<_> = found.map(Entry::Document).collect();
+        let entries: Vec<_> = found.map(|item| Entry::Document(item)).collect();
         if entries.is_empty() {
             let nothing = if filter.is_empty() {
                 "Start with a document"
