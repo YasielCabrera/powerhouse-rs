@@ -34,6 +34,10 @@ impl Checkpoint {
     pub fn matches(&self, options: ReplayOptions) -> bool {
         self.options == options
     }
+    /// The time of the newest operation of the prefix.
+    pub fn through(&self) -> i64 {
+        self.through
+    }
     pub fn groups(&self) -> &BTreeMap<String, GroupMark> {
         &self.groups
     }

@@ -305,6 +305,7 @@ async fn a_changed_group_is_no_damage() -> Result<()> {
     }
     send(&r, &group, vec![leave]).await?;
     r.recover().await?;
+    r.refresh_groups().await?;
     assert!(has_older_hashes(&r, &key).await?);
     assert_sound(&r.check().await?);
     Ok(())

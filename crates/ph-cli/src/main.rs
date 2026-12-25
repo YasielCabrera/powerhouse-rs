@@ -808,6 +808,7 @@ async fn execute(options: Options) -> Result<()> {
             "another process uses this store, and this command needs the store for itself. Stop that process first. Commands such as `ph-rs document list` can use a running server with `--url`"
         })
     })?;
+    let repairs = !matches!(options.command, Command::Doctor);
     let result = run(
         &runtime,
         options.command,
@@ -815,6 +816,10 @@ async fn execute(options: Options) -> Result<()> {
         &settings.attachments,
     )
     .await;
+    // No server goes on with this after the command.
+    if repairs && let Err(error) = runtime.reactor().refresh_groups().await {
+        eprintln!("Note: a changed group still waits for its documents: {error:#}");
+    }
     let closed = runtime.close().await;
     let mut value = result?;
     closed?;
@@ -876,6 +881,9 @@ async fn run(
             let check = r.check().await?;
             for problem in &check.uncertain {
                 eprintln!("Warning: {problem}. An earlier version could have written this hash.");
+            }
+            for document in &check.waiting {
+                eprintln!("Note: {document}. The server does it after its next start.");
             }
             check.passed()?;
             let verified = check.documents;

@@ -736,9 +736,11 @@ impl Reactor {
 
     /// Run all unfinished jobs in dependency order, including pending
     /// projections from a crash between commit and publication. Jobs that wait
-    /// for another attempt go on in the background.
+    /// for another attempt go on in the background, and so do the documents
+    /// that wait for a changed group.
     pub async fn recover(&self) -> Result<usize> {
         let (count, later) = self.run_unfinished().await?;
+        self.refresh_later().await;
         for key in later {
             self.start(key);
         }

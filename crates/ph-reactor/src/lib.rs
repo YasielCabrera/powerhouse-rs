@@ -216,6 +216,10 @@ struct Inner {
     profile_checked: AtomicBool,
     records_checked: AtomicBool,
     upgrading: tokio::sync::Mutex<()>,
+    /// One at a time decides again about the documents of changed groups.
+    refreshing: tokio::sync::Mutex<()>,
+    refresh_waits: AtomicBool,
+    refresh_retries: AtomicBool,
     structure: tokio::sync::Mutex<structure::Structure>,
     reads: reads::Reads,
     parents: std::sync::OnceLock<ParentIndex>,
@@ -280,6 +284,9 @@ impl Builder {
                 profile_checked: AtomicBool::new(false),
                 records_checked: AtomicBool::new(false),
                 upgrading: Default::default(),
+                refreshing: Default::default(),
+                refresh_waits: AtomicBool::new(false),
+                refresh_retries: AtomicBool::new(false),
                 parents: Default::default(),
                 read_only: Default::default(),
                 held: Default::default(),
@@ -392,7 +399,9 @@ impl Reactor {
     }
     pub async fn resume_projections(&self) -> Result<()> {
         self.0.projections.store(true, Ordering::Release);
-        self.project_pending().await
+        self.project_pending().await?;
+        self.refresh_later().await;
+        Ok(())
     }
     async fn entries(&self, namespace: &str) -> Result<Vec<Entry>> {
         self.verify_profile().await?;
