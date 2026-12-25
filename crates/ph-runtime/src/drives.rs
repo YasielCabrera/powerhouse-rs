@@ -148,50 +148,65 @@ impl Config {
 impl Runtime {
     /// Discover a link once and persist the canonical endpoint and ID. A
     /// later offline start reuses the same sync channel. A changed URL gets
-    /// a new channel and cannot inherit another drive's cursor.
-    pub async fn declared_peers(&self) -> Result<Vec<Peer>> {
+    /// a new channel and cannot inherit another drive's cursor. The work does
+    /// not borrow the runtime, so it can run in its own task.
+    pub fn declared_peers(&self) -> impl Future<Output = Result<Vec<Peer>>> + Send + use<> {
         const NS: &str = "runtime.drive-links";
-        let mut peers = Vec::new();
+        let store = self.store().clone();
+        let mut declared = Vec::new();
         for drive in &self.config.drives {
-            let Some(remote) = &drive.remote else {
-                continue;
-            };
-            let key = ph_wire::digest(&json!([drive.slug, remote.url, drive.id]))?;
-            let id = format!("host-drive-{key}");
-            let stored = self.store().get(NS, &key).await?;
-            let peer = match stored.value {
-                Some(v) => {
-                    let target = v["url"].as_str().context("missing stored endpoint")?;
-                    let document = v["drive"].as_str().context("missing stored drive id")?;
-                    ensure!(
-                        url::Url::parse(target)?.origin() == url::Url::parse(&remote.url)?.origin(),
-                        "drive link endpoint changed origin"
-                    );
+            if let Some(remote) = &drive.remote {
+                // Without a token, so this needs no account.
+                let resolve = |id: &str| {
                     Peer {
                         allow_insecure_http: remote.allow_insecure_http,
-                        ..Peer::new(&id, target, document)
-                    }
-                }
-                None => {
-                    let peer = Peer {
-                        allow_insecure_http: remote.allow_insecure_http,
-                        ..Peer::new(&id, &remote.url, drive.id.as_deref().unwrap_or(""))
+                        ..Peer::new(id, &remote.url, drive.id.as_deref().unwrap_or(""))
                     }
                     .resolve_link(self)
-                    .await?;
-                    let mut batch = Commit::default();
-                    batch.guard(NS, &key, stored.revision).put(
-                        NS,
-                        &key,
-                        json!({"url":peer.url,"drive":peer.drive}),
-                    );
-                    self.store().commit(batch).await?;
-                    peer
-                }
-            };
-            peer.transport(self)?;
-            peers.push(peer);
+                };
+                let key = ph_wire::digest(&json!([drive.slug, remote.url, drive.id]));
+                declared.push(key.map(|key| {
+                    let id = format!("host-drive-{key}");
+                    let found = resolve(&id);
+                    (key, id, remote.clone(), found)
+                }));
+            }
         }
-        Ok(peers)
+        async move {
+            let mut peers = Vec::new();
+            for entry in declared {
+                let (key, id, remote, found) = entry?;
+                let stored = store.get(NS, &key).await?;
+                let peer = match stored.value {
+                    Some(v) => {
+                        let target = v["url"].as_str().context("missing stored endpoint")?;
+                        let document = v["drive"].as_str().context("missing stored drive id")?;
+                        ensure!(
+                            url::Url::parse(target)?.origin()
+                                == url::Url::parse(&remote.url)?.origin(),
+                            "drive link endpoint changed origin"
+                        );
+                        Peer {
+                            allow_insecure_http: remote.allow_insecure_http,
+                            ..Peer::new(&id, target, document)
+                        }
+                    }
+                    None => {
+                        let peer = found.await?;
+                        let mut batch = Commit::default();
+                        batch.guard(NS, &key, stored.revision).put(
+                            NS,
+                            &key,
+                            json!({"url":peer.url,"drive":peer.drive}),
+                        );
+                        store.commit(batch).await?;
+                        peer
+                    }
+                };
+                peer.channel()?;
+                peers.push(peer);
+            }
+            Ok(peers)
+        }
     }
 }

@@ -5,7 +5,7 @@ use ph_sync::{Exchange, Remote, SyncManager};
 use ph_sync_graphql::Graphql;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinHandle};
 
 /// Channel IDs survive restarts. A change of endpoint must allocate a fresh
@@ -57,25 +57,33 @@ impl Peer {
     }
     /// Resolve a shared /d/ link before persisting a channel. The API URL
     /// and canonical drive ID, rather than the mutable slug, pin the peer.
-    pub async fn resolve_link(mut self, runtime: &Runtime) -> Result<Self> {
-        if Self::is_drive_link(&self.url) {
-            let mut graph = self.graphql()?;
-            if self.authenticated {
-                let token = runtime.bearer(60, self.audience.as_deref())?;
-                graph = graph.authenticated(move || Ok(token.clone()));
+    /// The work does not borrow the runtime, so it can run in its own task.
+    pub fn resolve_link(
+        mut self,
+        runtime: &Runtime,
+    ) -> impl Future<Output = Result<Self>> + Send + use<> {
+        let token = self
+            .authenticated
+            .then(|| runtime.token_provider(60, self.audience.clone()));
+        async move {
+            if Self::is_drive_link(&self.url) {
+                let mut graph = self.graphql()?;
+                if let Some(token) = token {
+                    graph = graph.authenticated(token);
+                }
+                let (_, info) = graph.discover_drive().await?;
+                ensure!(
+                    self.drive.is_empty() || self.drive == info.id,
+                    "drive link does not match the requested ID"
+                );
+                self.drive = info.id;
+                self.url = info.graphql_endpoint;
             }
-            let (_, info) = graph.discover_drive().await?;
-            ensure!(
-                self.drive.is_empty() || self.drive == info.id,
-                "drive link does not match the requested ID"
-            );
-            self.drive = info.id;
-            self.url = info.graphql_endpoint;
+            ph_wire::validate_name(&self.drive).map_err(|_| {
+                anyhow::anyhow!("supply a drive ID after the GraphQL URL, or use a /d/ link")
+            })?;
+            Ok(self)
         }
-        ph_wire::validate_name(&self.drive).map_err(|_| {
-            anyhow::anyhow!("supply a drive ID after the GraphQL URL, or use a /d/ link")
-        })?;
-        Ok(self)
     }
     pub fn new(id: &str, url: &str, drive: &str) -> Self {
         Self {
@@ -107,7 +115,7 @@ impl Peer {
             .scopes(self.scopes.clone())
     }
     /// The connection without a token.
-    fn channel(&self) -> Result<Graphql> {
+    pub(crate) fn channel(&self) -> Result<Graphql> {
         ph_wire::validate_name(&self.id)?;
         ph_wire::validate_name(&self.drive)?;
         ph_wire::validate_name(&self.branch)?;
@@ -253,6 +261,15 @@ impl PeerSession {
     /// Exchange operations, then files. Transfers that take longer continue
     /// between the calls, as long as this session exists.
     pub async fn sync(&self, timeout: Duration) -> Result<SyncReport> {
+        self.sync_beside_files(timeout, timeout).await
+    }
+    /// As [`PeerSession::sync`], but wait only this long for the files, so that
+    /// the next operations do not wait for a large one.
+    pub async fn sync_beside_files(
+        &self,
+        timeout: Duration,
+        files: Duration,
+    ) -> Result<SyncReport> {
         let started = tokio::time::Instant::now();
         let operations = self
             .manager
@@ -266,7 +283,7 @@ impl PeerSession {
             let mut transfers = self.transfers.lock().await;
             // The operations do not wait for transfers of an earlier call.
             let wait = match &*transfers {
-                None => timeout.saturating_sub(started.elapsed()),
+                None => timeout.saturating_sub(started.elapsed()).min(files),
                 Some(_) => Duration::ZERO,
             };
             let running = transfers.get_or_insert_with(|| {

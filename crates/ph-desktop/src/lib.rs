@@ -16,6 +16,7 @@ pub use editor_bridge::EditorQuery;
 pub mod icons;
 mod launch;
 mod measure;
+mod network;
 mod save;
 pub use launch::{launch, resource_directory};
 #[cfg(feature = "embedded")]
@@ -31,12 +32,13 @@ mod smoke;
 pub mod start;
 pub mod theme;
 mod web;
+mod work;
 pub mod workspace;
 use anyhow::{Context, Result};
 pub use editor::{Editor, EditorContext};
 pub use ph_runtime::{self as runtime, Config};
 use ph_sdk::CancellationToken;
-pub use session::{Commands, ModelInfo, Session, Update};
+pub use session::{Commands, Job, ModelInfo, Session, Update};
 use start::{Arrival, Instance};
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, time::Duration};
 pub use workspace::{Command, Workspace};
@@ -331,6 +333,8 @@ impl Desktop {
             commands.send(Command::Close);
             rt.block_on(task)??;
         }
+        // A thread that waits for a name server or a file cannot be stopped.
+        rt.shutdown_timeout(Duration::from_millis(200));
         result.map_err(|e| anyhow::anyhow!("desktop event loop: {e}"))
     }
 }

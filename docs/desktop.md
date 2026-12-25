@@ -101,6 +101,7 @@ An app that used an earlier version of the SDK needs these changes:
 | `egui_extras` image loaders | Install them in your own window. The SDK has no SVG images anymore |
 | `FontDefinitions::default()` with the fonts of egui | It is empty. Use `Context::add_font` to add a font to the ones of the theme |
 | `Update::Synced` and `SyncError` after each exchange | They come only when something changed. Keep the last one of each channel |
+| `Command::Connect`, `Account`, `Import`, `Export`, `Attach` and `SaveAttachment` one after the other with the edits | They run beside the edits. `Update::Jobs` has the ones that run, and `Command::Cancel` ends one. A `match` on `Update` needs an arm for `Jobs`. `Workspace::apply` still waits for the end |
 | A window that is always light | It follows the system. Call `Look::Light.apply(ctx)` in the window factory to keep it light |
 
 The colors, the font and the icons are generated from the TypeScript source, and the `source` profile fails when they no longer agree with it:
@@ -123,6 +124,12 @@ Known differences from Connect: the layout of the screens is still the earlier o
 ## Share documents and files
 
 In Powerhouse, create a drive and add a document to it. In the connection dialog paste the drive link, or supply the `/graphql/r` endpoint and the drive ID. Use offline mode before moving between networks. A saved connection resumes on the next launch. A document outside the selected collection stays local. For authentication and credential enrollment follow the [private drive example](operations.md#enroll-a-client-and-synchronize-a-private-drive).
+
+The window exchanges documents with each server on its own, so a server that does not answer delays neither the others nor your edits. It asks each server every 3 seconds. A large file moves beside the edits. A saved peer with another `intervalMs` than the default of 2000 has its own interval. After errors of a server the wait for this server doubles, up to one minute. **Sync now**, a change of the connection settings, or a change of the network of the computer ends the wait.
+
+Some commands take long: to connect to a server, to change the account, and to import, export, add or save a file. They run beside the others, and you can go on with your work. If one of them takes longer than a moment, a message in the corner shows it, and its cross cancels it. The result goes to the document or the drive that you started with. The window drops it if this document or drive is gone, or if you changed the account. Offline mode ends the commands that need a server. An import continues to write its document after you cancel it or change the account, once it has read the file. This document is then in the list of all documents, outside of the drive.
+
+When you close the window, it saves your last edits, ends the exchanges and the slow commands, and is gone within two seconds. The rest of a large import runs at the next start, and its document is then outside of the drive. Only an app with an [embedded server](#run-local-subgraphs-and-processors) can take longer: it first answers the requests that are already there, for as long as `server.drainSeconds` allows.
 
 The account panel supports a local encrypted wallet, an existing Web3 keystore or a delegation for the profile's application key. Wallet login requires a persistent profile. Changing accounts puts the workspace offline and resets the current selection. Explicitly reconnect as the new user. Keep backups of the application key, encrypted wallet and its recovery material separately. Document exports exclude these keys.
 

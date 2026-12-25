@@ -901,6 +901,8 @@ pub enum Notice {
     Success,
     Warning,
     Deleted,
+    /// Something that still runs. To close the message cancels it.
+    Working,
 }
 /// The space between a message and the bottom of the window.
 const BELOW_TOAST: f32 = 36.;
@@ -912,10 +914,14 @@ pub(crate) fn above_toast(ctx: &Context, id: Id) -> Option<f32> {
 }
 /// A message in the corner of the window. True if the person closes it.
 pub fn toast(ctx: &Context, id: Id, notice: Notice, value: &str) -> bool {
+    corner(ctx, id, |ui| toast_body(ui, notice, value))
+}
+/// The place for messages, one below the other.
+pub(crate) fn corner<R>(ctx: &Context, id: Id, add: impl FnOnce(&mut Ui) -> R) -> R {
     let area = Area::new(id)
         .order(Order::Foreground)
         .anchor(Align2::RIGHT_BOTTOM, vec2(-20., -BELOW_TOAST));
-    area.show(ctx, |ui| toast_body(ui, notice, value)).inner
+    area.show(ctx, add).inner
 }
 #[doc(hidden)]
 pub fn toast_body(ui: &mut Ui, notice: Notice, value: &str) -> bool {
@@ -924,6 +930,11 @@ pub fn toast_body(ui: &mut Ui, notice: Notice, value: &str) -> bool {
         Notice::Success => (icon::CHECK_CIRCLE_FILL, t.success),
         Notice::Warning => (icon::WARNING_FILL, t.warning),
         Notice::Deleted => (icon::TRASH_FILL, t.destructive),
+        Notice::Working => (icon::SYNCING, t.info),
+    };
+    let close_name = match notice {
+        Notice::Working => "Cancel",
+        _ => "Close",
     };
     // Connect has the same message in both themes.
     raised(ui, super::WHITE, None, 6., RAISED, |ui| {
@@ -942,7 +953,7 @@ pub fn toast_body(ui: &mut Ui, notice: Notice, value: &str) -> bool {
         ui.painter().galley(at, galley, ink);
         let close = Rect::from_center_size(pos2(rect.right() - 16., middle), vec2(16., 16.));
         let response = ui.interact(close, ui.scope_id().with("close"), Sense::click());
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close"));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, close_name));
         let color = state(ui, &response).1(t.muted_foreground);
         icon_at(ui, close.center(), icon::XMARK_LIGHT, 16., color);
         response.on_hover_cursor(CursorIcon::PointingHand).clicked()

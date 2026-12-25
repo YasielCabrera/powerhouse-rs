@@ -460,13 +460,28 @@ impl Runtime {
     pub fn bearer(&self, duration: u64, audience: Option<&str>) -> Result<String> {
         self.token_provider(duration, audience.map(str::to_owned))()
     }
-    pub async fn close(mut self) -> Result<()> {
+    /// Run all accepted writes, and release the store.
+    pub async fn close(self) -> Result<()> {
+        self.close_within(Duration::MAX).await
+    }
+    /// As [`Runtime::close`], but leave the accepted writes that need longer
+    /// than `limit` in the store. They run at the next start.
+    pub async fn close_within(mut self, limit: Duration) -> Result<()> {
         self.session.cancel();
         let _ = (&mut self.cleanup.task).await;
-        // Accepted writes also run at the next start. Without a store, this
-        // would only delay the stop.
+        // Without a store, this would only delay the stop.
         let drained = if self.store().writable() {
-            self.reactor().finish().await
+            let reactor = self.reactor().clone();
+            // A task of its own, because a long reducer does not yield.
+            let mut writes = tokio::spawn(async move { reactor.finish().await });
+            match tokio::time::timeout(limit, &mut writes).await {
+                Ok(count) => count.map_err(Into::into).flatten(),
+                Err(_) => {
+                    self.reactor().pause_queue();
+                    writes.abort();
+                    Ok(0)
+                }
+            }
         } else {
             Ok(0)
         };

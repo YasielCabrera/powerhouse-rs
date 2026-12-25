@@ -5,10 +5,11 @@ use crate::{
     catalog::Catalog,
     save::{self, Access},
     theme::Look,
+    work::Step,
 };
 use anyhow::{Context, Result, ensure};
-use futures::{TryStreamExt, stream};
-use ph_attachments::{Options, Service, parse_ref};
+use futures::stream;
+use ph_attachments::Service;
 use ph_drive::{Kind, Node};
 use ph_runtime::SyncReport;
 use ph_runtime::{Peer, Runtime};
@@ -92,6 +93,8 @@ pub enum Command {
     Disconnect(String),
     Sync,
     Offline(bool),
+    /// End a slow command of `Update::Jobs`.
+    Cancel(u64),
     /// Remember the theme of the window.
     Look(Look),
     Attach(DocumentKey, PathBuf),
@@ -118,8 +121,9 @@ pub struct Preferences {
     pub look: Look,
 }
 impl Preferences {
-    async fn attach_configured(&mut self, runtime: &Runtime) -> Result<()> {
-        for peer in runtime.declared_peers().await? {
+    /// Add the peers of the host configuration.
+    pub(crate) fn attach(&mut self, declared: Vec<Peer>) -> Result<()> {
+        for peer in declared {
             if self.configured_peers.insert(peer.id.clone()) {
                 ensure!(
                     !self.peers.iter().any(|old| old.id == peer.id),
@@ -129,6 +133,9 @@ impl Preferences {
             }
         }
         Ok(())
+    }
+    pub(crate) fn configured(&self, peer: &str) -> bool {
+        self.configured_peers.contains(peer)
     }
 }
 #[derive(Clone, Debug)]
@@ -173,6 +180,11 @@ pub struct Workspace {
     pub attachments: Service,
     pub(crate) transfers: crate::editor_files::Transfers,
     pub prefs: Preferences,
+    pub(crate) save_dialog: crate::work::SaveDialog,
+    /// Ends when the import that started last ends.
+    pub(crate) last_import: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// How often the person went to another place.
+    pub(crate) moves: u64,
     revision: u64,
     include_history: bool,
 }
@@ -190,7 +202,7 @@ impl Workspace {
         // Project peers are provisioned from the active host configuration.
         // Do not keep following declarations removed by a later release.
         if !prefs.offline {
-            prefs.attach_configured(&runtime).await?;
+            prefs.attach(runtime.declared_peers().await?)?;
         }
         Ok(Self {
             #[cfg(feature = "embedded")]
@@ -200,6 +212,9 @@ impl Workspace {
             attachments,
             transfers: Default::default(),
             prefs,
+            save_dialog: crate::work::save_dialog(),
+            last_import: None,
+            moves: 0,
             revision: record.revision,
             include_history: true,
         })
@@ -418,12 +433,21 @@ impl Workspace {
         }
         Ok(result)
     }
+    /// Apply a command and wait for its end, also if it needs the network. A
+    /// window runs such a command beside the others.
     pub async fn apply(&mut self, cmd: Command) -> Result<()> {
-        // The future has the state of all commands. In a box it does not use
-        // the stack of each caller.
-        Box::pin(self.change(cmd)).await
+        // These futures have the state of all commands. In a box they do not
+        // use the stack of each caller.
+        match self.begin(cmd)? {
+            Step::Now(cmd) => Box::pin(self.run(*cmd)).await,
+            Step::Later(work) => {
+                let finished = work.task.await?;
+                Box::pin(self.finish(finished)).await
+            }
+        }
     }
-    async fn change(&mut self, cmd: Command) -> Result<()> {
+    /// Apply a command that `begin` found to be quick.
+    pub(crate) async fn run(&mut self, cmd: Command) -> Result<()> {
         let c = &self.runtime.client;
         let mut prefs = self.prefs.clone();
         let protected = matches!(cmd, Command::NewProtected { .. });
@@ -590,49 +614,6 @@ impl Workspace {
                     .context("no wallet delegation")?;
                 save_bytes(&path, &serde_json::to_vec_pretty(&proof)?).await?;
             }
-            Command::Account(change) => {
-                let proof = change.prepare(&self.runtime).await?;
-                // Pause all saved endpoints before changing who would sign
-                // their requests, including after a crash during this step.
-                let previous = self.prefs.clone();
-                self.prefs.offline = true;
-                self.prefs.editor_epoch = self.prefs.editor_epoch.wrapping_add(1);
-                self.clear_transfers().await;
-                self.prefs.selected = None;
-                self.prefs.drive = None;
-                self.prefs.folder = None;
-                if let Err(error) = self.persist().await {
-                    self.prefs = previous;
-                    return Err(error);
-                }
-                #[cfg(feature = "embedded")]
-                self.host.stop().await?;
-                let changed = if let Some(proof) = proof {
-                    self.runtime.sign_in(&proof)
-                } else {
-                    self.runtime.sign_out()
-                };
-                self.sync = SyncManager::new(self.runtime.reactor().clone());
-                self.attachments = self.runtime.attachment_cache()?;
-                #[cfg(feature = "embedded")]
-                self.mount_services().await?;
-                return changed;
-            }
-            Command::Connect(peer) => {
-                prefs.attach_configured(&self.runtime).await?;
-                ensure!(
-                    !prefs.configured_peers.contains(&peer.id),
-                    "host peer id already in use"
-                );
-                let peer = peer.resolve_link(&self.runtime).await?;
-                let transport = peer.transport(&self.runtime)?;
-                self.sync
-                    .register(&peer.remote(), ph_sync::Transport::source(&transport))
-                    .await?;
-                prefs.peers.retain(|p| p.id != peer.id);
-                prefs.peers.push(peer);
-                prefs.offline = false;
-            }
             Command::Disconnect(id) => {
                 self.sync.remove(ph_sync::Role::Request, &id).await?;
                 prefs.peers.retain(|p| p.id != id);
@@ -640,34 +621,32 @@ impl Workspace {
             Command::Sync => {
                 self.exchange().await?;
             }
-            Command::Offline(offline) => {
-                if !offline {
-                    prefs.attach_configured(&self.runtime).await?;
-                }
-                prefs.offline = offline;
-            }
+            Command::Offline(offline) => prefs.offline = offline,
             Command::Look(look) => prefs.look = look,
-            Command::Attach(key, path) => self.attach(&key, &path).await?,
-            Command::SaveAttachment(key, reference, path) => {
-                self.download(&key, &reference, &path).await?
-            }
-            Command::Import(path) => {
-                crate::start::open::check(&path)?;
-                let doc = c
-                    .import_bytes(&tokio::fs::read(path).await?)
-                    .await?
-                    .document;
-                if prefs.drive.is_some() && !is_drive(&doc.header.document_type) {
-                    self.drive()?.add(&doc, prefs.folder.as_deref()).await?;
-                }
-                prefs.selected = Some(doc.key());
-            }
-            Command::Export(key, path) => {
-                let data = c.export(&key).await?.encode()?;
-                save_bytes(&path, &data).await?;
-            }
-            Command::Refresh | Command::Close => {}
+            Command::Refresh | Command::Close | Command::Cancel(_) => {}
+            Command::Connect(_)
+            | Command::Account(_)
+            | Command::Attach(..)
+            | Command::SaveAttachment(..)
+            | Command::Import(_)
+            | Command::Export(..) => unreachable!("`begin` gives these a task"),
         }
+        let place = |prefs: &Preferences| {
+            let Preferences {
+                selected,
+                drive,
+                folder,
+                ..
+            } = prefs;
+            (selected.clone(), drive.clone(), folder.clone())
+        };
+        if place(&prefs) != place(&self.prefs) {
+            self.moves += 1;
+        }
+        self.keep(prefs).await
+    }
+    /// Use and store these preferences.
+    pub(crate) async fn keep(&mut self, mut prefs: Preferences) -> Result<()> {
         if json!(&prefs) != json!(&self.prefs) {
             if prefs.editors != self.prefs.editors || prefs.selected != self.prefs.selected {
                 self.clear_transfers().await;
@@ -681,67 +660,50 @@ impl Workspace {
         }
         Ok(())
     }
-    async fn attach(&self, key: &DocumentKey, path: &Path) -> Result<()> {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("invalid filename")?;
-        let doc = self.runtime.client.read().require(key).await?;
-        ensure!(
-            doc.header.document_type == ph_examples::files::ID,
-            "this editor requires lab/files"
-        );
-        let file = tokio::fs::File::open(path).await?;
-        ensure!(
-            file.metadata().await?.len() <= self.attachments.max_bytes,
-            "file exceeds attachment limit"
-        );
-        let mime = mime_guess::from_path(path).first_or_octet_stream();
-        let mut options = Options::new(name, mime.essence_str());
-        options.document_id = Some(key.document_id.clone());
-        options.extension = path.extension().and_then(|s| s.to_str()).map(str::to_owned);
-        let owner = self.runtime.reactor().subject();
-        let reservation = self.attachments.reserve(&owner, options).await?;
-        let stream = tokio_util::io::ReaderStream::new(file).map_err(Into::into);
-        let upload = self
-            .attachments
-            .upload(&owner, &reservation.reservation_id, stream)
-            .await?;
-        self.runtime
-            .client
-            .apply(
-                key,
-                Action::new(
-                    "ADD_FILE",
-                    json!({"name":name,"attachment":upload.reference}),
-                ),
-            )
-            .await?;
-        Ok(())
+    /// Sign in with this credential, or sign out without one.
+    pub(crate) async fn change_account(&mut self, proof: Option<serde_json::Value>) -> Result<()> {
+        // Pause all saved endpoints before changing who would sign
+        // their requests, including after a crash during this step.
+        let previous = self.prefs.clone();
+        self.prefs.offline = true;
+        self.prefs.editor_epoch = self.prefs.editor_epoch.wrapping_add(1);
+        self.clear_transfers().await;
+        self.prefs.selected = None;
+        self.prefs.drive = None;
+        self.prefs.folder = None;
+        self.moves += 1;
+        if let Err(error) = self.persist().await {
+            self.prefs = previous;
+            return Err(error);
+        }
+        #[cfg(feature = "embedded")]
+        self.host.stop().await?;
+        let changed = if let Some(proof) = proof {
+            self.runtime.sign_in(&proof)
+        } else {
+            self.runtime.sign_out()
+        };
+        self.sync = SyncManager::new(self.runtime.reactor().clone());
+        self.attachments = self.runtime.attachment_cache()?;
+        #[cfg(feature = "embedded")]
+        self.mount_services().await?;
+        changed
     }
-    async fn download(&self, key: &DocumentKey, reference: &str, path: &Path) -> Result<()> {
-        let doc = self.runtime.client.read().require(key).await?;
-        ensure!(
-            doc.state["global"]["entries"]
-                .as_array()
-                .is_some_and(|v| v.iter().any(|item| item["attachment"] == reference)),
-            "missing attachment"
-        );
-        let hash = parse_ref(reference)?;
-        self.save_file(&hash, path).await
+    /// Leave a drive or folder that the snapshot no longer found, for example
+    /// because another person deleted it.
+    pub(crate) fn stay(&mut self, snapshot: &Snapshot) {
+        self.prefs.drive.clone_from(&snapshot.prefs.drive);
+        self.prefs.folder.clone_from(&snapshot.prefs.folder);
     }
-    pub(crate) async fn save_file(&self, hash: &str, path: &Path) -> Result<()> {
-        let (_, object) = self.attachments.get(hash).await?;
-        let bytes = object.into_stream().map_err(Into::into);
-        save::stream(path, Access::Usual, bytes).await
-    }
+    /// End within two seconds. A write that takes longer, for example of a large
+    /// import, runs at the next start.
     pub async fn close(mut self) -> Result<()> {
         self.clear_transfers().await;
         #[cfg(feature = "embedded")]
         let drained = self.host.stop().await;
         #[cfg(not(feature = "embedded"))]
         let drained = Ok(());
-        drained.and(self.runtime.close().await)
+        drained.and(self.runtime.close_within(Duration::from_secs(1)).await)
     }
 }
 /// Write a file that only this user can read. It replaces a file with the

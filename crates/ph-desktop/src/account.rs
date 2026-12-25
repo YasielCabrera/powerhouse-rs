@@ -29,46 +29,55 @@ pub enum Change {
     Logout,
 }
 impl Change {
-    pub(crate) async fn prepare(self, rt: &Runtime) -> Result<Option<serde_json::Value>> {
+    /// Read and check the new credential. A wallet needs a second for its
+    /// password, so this work does not borrow the runtime.
+    pub(crate) fn prepare(
+        self,
+        rt: &Runtime,
+    ) -> Result<impl Future<Output = Result<Option<serde_json::Value>>> + Send + use<>> {
         ensure!(!rt.config.memory, "wallet sign-in requires a saved profile");
         let key = rt.key.clone();
         let config = rt.config.clone();
-        let proof = match self {
-            Self::Logout => return Ok(None),
-            Self::Import(path) => {
-                ensure!(
-                    tokio::fs::metadata(&path).await?.len() <= 256 * 1024,
-                    "credential is too large"
-                );
-                serde_json::from_slice(&tokio::fs::read(path).await?)?
-            }
-            Self::Unlock {
-                path,
-                password,
-                create,
-            } => {
-                tokio::task::spawn_blocking(move || {
-                    let path = path.unwrap_or_else(|| config.wallet_path());
-                    let wallet = if create {
-                        Wallet::create(&path, &password.0)?
-                    } else {
-                        Wallet::open(&path, &password.0)?
-                    };
-                    config.delegate(&key, &wallet, 365)
-                })
-                .await??
-            }
-        };
-        let claims = verify_credential(&proof, now())?;
-        ensure!(
-            claims.app_key == rt.key.did(),
-            "the credential belongs to a different app key"
-        );
-        ensure!(
-            claims.chain_id == rt.account.chain_id && claims.network_id == rt.account.network_id,
-            "the credential belongs to a different network"
-        );
-        Ok(Some(proof))
+        let account = rt.account.clone();
+        Ok(async move {
+            let did = key.did().to_owned();
+            let proof = match self {
+                Self::Logout => return Ok(None),
+                Self::Import(path) => {
+                    ensure!(
+                        tokio::fs::metadata(&path).await?.len() <= 256 * 1024,
+                        "credential is too large"
+                    );
+                    serde_json::from_slice(&tokio::fs::read(path).await?)?
+                }
+                Self::Unlock {
+                    path,
+                    password,
+                    create,
+                } => {
+                    tokio::task::spawn_blocking(move || {
+                        let path = path.unwrap_or_else(|| config.wallet_path());
+                        let wallet = if create {
+                            Wallet::create(&path, &password.0)?
+                        } else {
+                            Wallet::open(&path, &password.0)?
+                        };
+                        config.delegate(&key, &wallet, 365)
+                    })
+                    .await??
+                }
+            };
+            let claims = verify_credential(&proof, now())?;
+            ensure!(
+                claims.app_key == did,
+                "the credential belongs to a different app key"
+            );
+            ensure!(
+                claims.chain_id == account.chain_id && claims.network_id == account.network_id,
+                "the credential belongs to a different network"
+            );
+            Ok(Some(proof))
+        })
     }
 }
 #[derive(Debug, Default, Clone)]
