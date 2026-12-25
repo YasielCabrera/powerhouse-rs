@@ -5,13 +5,13 @@ use crate::{
     Command, EditorQuery, Workspace, downloads, editor_files,
     save::{self, Access},
     session::Job,
-    workspace::is_drive,
+    workspace::{ARCHIVES, is_drive},
 };
 use anyhow::{Context, Result, ensure};
 use futures::{TryStreamExt, future::BoxFuture};
 use ph_attachments::{Options, Service, parse_ref};
 use ph_runtime::Peer;
-use ph_sdk::{Action, Client, Document, DocumentKey, Subject};
+use ph_sdk::{Action, CancellationToken, Client, Document, DocumentKey, Subject};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::oneshot,
+    sync::Mutex,
     task::{AbortHandle, Id, JoinSet},
 };
 
@@ -60,6 +60,9 @@ pub(crate) enum Finished {
     },
     Account(Option<Value>),
 }
+/// Only the import that has the lock runs, because each one is in memory. A
+/// cancelled import keeps it until its document is stored.
+pub(crate) type Turns = Arc<Mutex<()>>;
 /// Where the person was when the import started.
 pub(crate) struct Place {
     drive: Option<DocumentKey>,
@@ -101,7 +104,7 @@ impl Drop for Answer {
     }
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
 }
@@ -160,8 +163,34 @@ async fn upload(
         reference,
     })
 }
-async fn import(client: Client, path: PathBuf, place: Place) -> Result<Finished> {
-    crate::start::open::check(&path)?;
+/// Put a new document into a drive. Without its folder, it goes to the drive
+/// itself.
+pub(crate) async fn place(
+    client: &Client,
+    document: &Document,
+    drive: &DocumentKey,
+    folder: Option<String>,
+) -> Result<()> {
+    client.read().get(drive).await?.with_context(|| {
+        let name = &document.header.name;
+        format!("The drive was deleted, so {name} is only in the list of all documents")
+    })?;
+    let drive = client.drive(drive);
+    let folder = match &folder {
+        Some(id) => drive.has_folder(id).await?.then_some(id.as_str()),
+        None => None,
+    };
+    drive.put(document, folder).await?;
+    Ok(())
+}
+async fn import(
+    client: Client,
+    path: PathBuf,
+    place: Place,
+    token: CancellationToken,
+) -> Result<Finished> {
+    crate::start::open::known(&path, &ARCHIVES)?;
+    crate::start::open::fits(&path)?;
     let bytes = tokio::fs::read(&path).await?;
     let read = move || ph_sdk::Archive::decode(&bytes);
     let archive = tokio::task::spawn_blocking(read).await??;
@@ -169,6 +198,7 @@ async fn import(client: Client, path: PathBuf, place: Place) -> Result<Finished>
         let found = client.read().get(drive).await?;
         found.context("The drive was deleted, so the import stopped")?;
     }
+    ensure!(!token.is_cancelled(), "cancelled");
     let document = client.import_archive(archive).await?.document;
     Ok(Finished::Imported {
         document: Box::new(document),
@@ -268,16 +298,18 @@ impl Workspace {
                     folder: self.prefs.folder.clone(),
                     moves: self.moves,
                 };
-                // One after the other, because each one is in memory.
-                let (end, next) = oneshot::channel::<()>();
-                let before = self.last_import.replace(next);
+                let turns = self.imports.clone();
                 let task = async move {
-                    if let Some(before) = before {
-                        let _ = before.await;
-                    }
-                    let result = import(client, path, place).await;
-                    drop(end);
-                    result
+                    let turn = turns.lock_owned().await;
+                    let token = CancellationToken::new();
+                    let _cancel = token.clone().drop_guard();
+                    // The end of this task does not end the other one.
+                    let import = async move {
+                        let result = import(client, path, place, token).await;
+                        drop(turn);
+                        result
+                    };
+                    tokio::spawn(import).await?
                 };
                 (name, Box::pin(task))
             }
@@ -376,19 +408,7 @@ impl Workspace {
                     && !is_drive(&document.header.document_type)
                 {
                     let client = &self.runtime.client;
-                    client.read().get(&drive).await?.with_context(|| {
-                        let name = &document.header.name;
-                        format!(
-                            "The drive was deleted, so {name} is only in the list of all documents"
-                        )
-                    })?;
-                    let drive = client.drive(&drive);
-                    // Without its folder, the document goes to the drive itself.
-                    let folder = match &place.folder {
-                        Some(id) => drive.has_folder(id).await?.then_some(id.as_str()),
-                        None => None,
-                    };
-                    drive.put(&document, folder).await?;
+                    self::place(client, &document, &drive, place.folder).await?;
                 }
                 // A person who went somewhere else stays there.
                 if place.moves == self.moves {

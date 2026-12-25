@@ -10,16 +10,28 @@ pub const EXTENSIONS: [&str; 2] = ["phd", "phdm"];
 
 /// Refuse a file that cannot be a document, before the app reads it.
 pub(crate) fn check(path: &Path) -> Result<()> {
-    let name = path.file_name().unwrap_or(path.as_os_str());
-    let name = name.to_string_lossy();
+    known(path, &EXTENSIONS)?;
+    fits(path)
+}
+fn name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+}
+pub(crate) fn known(path: &Path, extensions: &[&str]) -> Result<()> {
+    let name = name(path);
     let known = path
         .extension()
         .and_then(|kind| kind.to_str())
-        .is_some_and(|kind| EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(kind)));
+        .is_some_and(|kind| extensions.iter().any(|e| e.eq_ignore_ascii_case(kind)));
     ensure!(
         known,
         "{name} is not a Powerhouse document. Open a .phd or .phdm file"
     );
+    Ok(())
+}
+pub(crate) fn fits(path: &Path) -> Result<()> {
+    let name = name(path);
     let about = std::fs::metadata(path).with_context(|| format!("cannot read {name}"))?;
     ensure!(about.is_file(), "{name} is not a file");
     ensure!(

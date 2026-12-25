@@ -15,7 +15,9 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
+import { zipSync } from "fflate";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { builtinModules } from "node:module";
@@ -75,7 +77,11 @@ const entries = {
     `A folder with a name ${long}/And another one below it with a long name/Third/`,
     `A document with a name ${long}|lab/sprint`,
   ],
+  "Drive 4": ["Release plan|lab/sprint"],
+  "Drive 5": ["Release plan|lab/sprint"],
 };
+/** Files for a drop. The first one is in the drive already. */
+const files = ["Release plan.sprint.phd", "Weather report.phd", "Broken.phd"];
 /** The steps for a click at this place. */
 const click = (x, y) => [`move ${x} ${y}`, "down", "up"];
 const studio = { drives: 3, page: "Product studio" };
@@ -146,6 +152,24 @@ const screens = {
     ],
   },
   settings: { size: wide, drives: 3, page: "settings" },
+  "drive-drop-zone": {
+    size: wide,
+    drives: 4,
+    page: "Drive 4",
+    steps: [`hold ${files.join("|")}`],
+  },
+  "drive-uploads": {
+    size: wide,
+    drives: 4,
+    page: "Drive 4",
+    steps: [`drop ${files.join("|")}`, "wait 1500"],
+  },
+  "drive-upload-exists": {
+    size: wide,
+    drives: 5,
+    page: "Drive 5",
+    steps: [`drop ${files[0]}`, "wait 1500", ...click(1110, 721)],
+  },
   "start-many-drives": { size: wide, drives: drives.length },
   "start-many-drives-narrow": { size: narrow, drives: drives.length },
 };
@@ -238,6 +262,36 @@ async function gallery(page, origin, _screen, name) {
   await page.waitForSelector("#ready", { state: "attached", timeout: 10000 });
 }
 const filled = new Set();
+/** Connect makes the documents, and the native window reads the same files. */
+async function makeFiles(page, origin) {
+  await page.goto(origin);
+  await page.waitForFunction(() => window.ph?.reactorClient);
+  for (const file of files) {
+    const doc = await page.evaluate(async (name) => {
+      const { read, write } = window.ph.reactorClient;
+      const draft = await read.newDocument("lab/sprint");
+      draft.header.name = name;
+      await (
+        await write.create(draft)
+      ).readable;
+      const { results } = await read.find({ type: "lab/sprint" });
+      const doc = results.find(({ header }) => header.name === name);
+      const { results: rows } = await read.getOperations(doc.header.id);
+      const operations = Object.groupBy(rows, ({ action }) => action.scope);
+      return JSON.parse(JSON.stringify({ ...doc, operations }));
+    }, file.split(".")[0]);
+    const parts = {
+      "header.json": doc.header,
+      "state.json": doc.initialState,
+      "current-state.json": doc.state,
+      "operations.json": doc.operations,
+    };
+    for (const [name, part] of Object.entries(parts))
+      parts[name] = Buffer.from(JSON.stringify(part));
+    const bytes = file === "Broken.phd" ? "no document" : zipSync(parts);
+    writeFileSync(join(temp, file), bytes);
+  }
+}
 /** The same content as in the native window. */
 async function fill(page, drive) {
   if (filled.has(drive) || !entries[drive]) return;
@@ -281,6 +335,21 @@ async function act(page, step) {
   if (name === "up") await page.mouse.up();
   if (name === "key") await page.keyboard.press(value);
   if (name === "type") await page.keyboard.type(value);
+  if (name === "wait") await page.waitForTimeout(Number(value));
+  if (name === "hold" || name === "drop") {
+    const read = (file) => [file, [...readFileSync(join(temp, file))]];
+    await page.evaluate(
+      ([type, files]) => {
+        const dataTransfer = new DataTransfer();
+        for (const [name, bytes] of files)
+          dataTransfer.items.add(new File([new Uint8Array(bytes)], name));
+        const event = { bubbles: true, cancelable: true, dataTransfer };
+        const at = document.elementFromPoint(700, 600);
+        at.dispatchEvent(new DragEvent(type, event));
+      },
+      [name === "hold" ? "dragover" : name, value.split("|").map(read)],
+    );
+  }
   await page.waitForTimeout(200);
 }
 /** The whole window, in the same browser profile as the screens before it. */
@@ -335,8 +404,14 @@ try {
   const [line] = await once(lines, "line", { signal });
   const origin = JSON.parse(line).url.replace(/\/$/, "");
   browser = await launch("chromium", undefined, { loopbackOnly: true });
+  if (chosen.some((name) => screens[name].page?.match(/^Drive [45]$/))) {
+    const context = await browser.newContext({ serviceWorkers: "block" });
+    await makeFiles(await context.newPage(), origin);
+    await context.close();
+  }
   for (const theme of options.theme) {
     let context, page;
+    filled.clear();
     for (const name of chosen) {
       const screen = screens[name];
       const [width, height] = screen.size;
@@ -349,7 +424,11 @@ try {
           app.push("--entry", `${drive}/${entry}`);
       }
       if (screen.page) app.push("--page", screen.page);
-      for (const step of screen.steps ?? []) app.push("--step", step);
+      for (const step of screen.steps ?? []) {
+        const [, does, held] = step.match(/^(hold|drop) (.+)$/) ?? [];
+        const paths = held?.split("|").map((file) => join(temp, file));
+        app.push("--step", does ? `${does} ${paths.join("|")}` : step);
+      }
       if (theme === "dark") app.push("--dark");
       execFileSync(
         exe("target/debug/examples/look"),

@@ -1,6 +1,10 @@
 //! The window without its picture, with servers that are slow or silent.
 use super::*;
-use crate::{Config, account::Change, editor_bridge::EditorQuery};
+use crate::{
+    Config, account,
+    editor_bridge::EditorQuery,
+    uploads::{Change, Stage},
+};
 use anyhow::{Context, bail};
 use ph_api::{Api, Host, serve};
 use ph_runtime::{Peer, Runtime};
@@ -163,7 +167,7 @@ fn another_account_drops_what_the_earlier_one_started() -> Result<()> {
     let window = Window::open(Config::at(dir.path()), async |_| Ok(()))?;
     window.send(Command::Connect(link(&url)));
     window.jobs("the connection starts", 1)?;
-    window.send(Command::Account(Change::Logout));
+    window.send(Command::Account(account::Change::Logout));
     window.until("the account", |update| {
         matches!(update, Update::Account(_)).then_some(())
     })?;
@@ -512,5 +516,239 @@ fn a_folder_downloads_as_a_zip_file_with_its_tree() -> Result<()> {
     let mut bytes = vec![];
     std::io::Read::read_to_end(&mut zip.by_name(files[1])?, &mut bytes)?;
     assert_eq!(ph_sdk::Archive::decode(&bytes)?.header["name"], "Old");
+    window.close().map(drop)
+}
+
+type Files = Vec<Arc<Upload>>;
+impl Window {
+    /// The list of uploads, when each one is in the stage that `is` accepts.
+    fn uploads(&self, what: &str, is: impl Fn(&[Arc<Upload>]) -> bool) -> Result<Files> {
+        self.until(what, |update| match update {
+            Update::Uploads(files) if is(&files) => Some(files),
+            _ => None,
+        })
+    }
+    /// The page of the drive has these documents, at the latest soon.
+    fn documents(&self, names: &[&str]) -> Result<()> {
+        self.send(Command::Refresh);
+        let title = |item: &Arc<crate::workspace::Item>| item.title.clone();
+        let mut last = vec![];
+        let found = self.until("the page", |update| {
+            if let Update::Snapshot(data) = update {
+                last = data.visible.iter().map(title).collect();
+            }
+            (last == names).then_some(())
+        });
+        found.with_context(|| format!("{last:?}"))
+    }
+}
+fn ended(files: &[Arc<Upload>]) -> bool {
+    let ends = |file: &Arc<Upload>| !matches!(file.stage, Stage::Waiting | Stage::Running(_));
+    files.iter().all(ends)
+}
+async fn studio(ws: &mut Workspace) -> Result<ph_sdk::Drive> {
+    let client = ws.runtime.client.clone();
+    let key = client.create_named(ph_drive::DRIVE, "Studio").await?.key();
+    ws.prefs.drive = Some(key.clone());
+    Ok(client.drive(&key))
+}
+
+#[test]
+fn dropped_files_go_to_the_open_folder_and_ask_about_a_double_one() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = |name: &str| dir.path().join(name);
+    std::fs::write(file("Broken.phd"), "no")?;
+    std::fs::write(file("notes.txt"), "no")?;
+    let window = Window::open(Config::in_memory(), async |ws| {
+        let space = studio(ws).await?;
+        let client = &ws.runtime.client;
+        let folder = space.mkdir("Reports", None).await?;
+        for name in ["Plan", "Budget"] {
+            let doc = client.create_named(ph_examples::SPRINT, name).await?;
+            let bytes = client.export(&doc.key()).await?.encode()?;
+            std::fs::write(file(&format!("{name}.sprint.phd")), bytes)?;
+            if name == "Plan" {
+                space.add(&doc, Some(&folder.id)).await?;
+            } else {
+                // The person deleted it here and has only the file.
+                client
+                    .delete(&doc.key(), ph_sdk::Propagation::Orphan)
+                    .await?;
+            }
+        }
+        std::fs::copy(file("Budget.sprint.phd"), file("Costs (1).phd"))?;
+        ws.prefs.folder = Some(folder.id);
+        Ok(())
+    })?;
+    let names = [
+        "Plan.sprint.phd",
+        "Broken.phd",
+        "Budget.sprint.phd",
+        "notes.txt",
+        "Costs (1).phd",
+    ];
+    let paths = names.iter().map(|name| file(name)).collect();
+    window.send(Command::Upload(Change::Add(paths)));
+    let files = window.uploads("the end", |files| files.len() == 5 && ended(files))?;
+    assert!(files.iter().map(|file| file.name.as_str()).eq(names));
+    let [plan, broken, budget, notes, costs] = &files[..] else {
+        bail!("{files:?}")
+    };
+    assert_eq!(plan.stage, Stage::Exists);
+    assert_eq!(plan.model.as_deref(), Some(ph_examples::SPRINT));
+    let failed = |file: &Upload, reason: &str| match &file.stage {
+        Stage::Failed(error) => assert!(error.contains(reason), "{error}"),
+        stage => panic!("{stage:?}"),
+    };
+    failed(broken, "is not a Powerhouse document");
+    failed(notes, "notes.txt is not a Powerhouse document");
+    assert!(matches!(budget.stage, Stage::Done(_)), "{budget:?}");
+    // The same document in another file.
+    assert_eq!(costs.stage, Stage::Exists);
+    for file in [plan, costs] {
+        window.send(Command::Upload(Change::Copy(file.id)));
+    }
+    let done = |file: &Arc<Upload>| matches!(file.stage, Stage::Done(_));
+    let files = window.uploads("the copies", |files| {
+        files.iter().filter(|file| done(file)).count() == 3
+    })?;
+    window.documents(&["Budget", "Costs (1)", "Plan", "Plan (2)"])?;
+    // The list is empty only when the person says so.
+    window.send(Command::Upload(Change::Cancel(files[1].id)));
+    assert_eq!(window.uploads("one less", |_| true)?.len(), 4);
+    window.send(Command::Upload(Change::Clear(files[0].drive.clone())));
+    window.uploads("the empty list", |files| files.is_empty())?;
+    window.close().map(drop)
+}
+
+#[test]
+fn an_archive_with_folders_makes_them_again() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Reports.zip");
+    let mut folder = None;
+    let window = Window::open(Config::in_memory(), async |ws| {
+        let saved = path.clone();
+        ws.save_dialog = Arc::new(move |_| {
+            let saved = saved.clone();
+            Box::pin(async move { Some(saved) })
+        });
+        let space = studio(ws).await?;
+        let reports = space.mkdir("Reports", None).await?;
+        let year = space.mkdir("2026", Some(&reports.id)).await?;
+        for (name, folder) in [("Plan", &reports), ("Old", &year)] {
+            space
+                .create(ph_examples::SPRINT, name, Some(&folder.id))
+                .await?;
+        }
+        folder = Some(reports.id);
+        Ok(())
+    })?;
+    let id = folder.context("no folder")?;
+    let name = "Reports".into();
+    window.send(Command::DownloadFolder {
+        id: id.clone(),
+        name,
+    });
+    window.until("the file", |update| {
+        matches!(update, Update::Told(..)).then_some(())
+    })?;
+    // The folder and one of its documents are there. The other folder is gone.
+    window.send(Command::Location {
+        drive: window.session.initial.prefs.drive.clone(),
+        folder: Some(id.clone()),
+    });
+    let data = window.snapshot("the folder", |data| data.path.len() == 1)?;
+    let delete = true;
+    let year = data.inside[0].id.clone();
+    window.send(Command::RemoveNode { id: year, delete });
+    window.send(Command::Location {
+        drive: data.prefs.drive.clone(),
+        folder: None,
+    });
+    window.send(Command::Upload(Change::Add(vec![path])));
+    let files = window.uploads("the end", |files| files.len() == 2 && ended(files))?;
+    let stage = |name: &str| {
+        let file = files.iter().find(|file| file.name == name);
+        file.map(|file| file.stage.clone())
+    };
+    assert_eq!(stage("Plan.sprint.phd"), Some(Stage::Exists));
+    assert!(matches!(stage("Old.sprint.phd"), Some(Stage::Done(_))));
+    window.send(Command::Location {
+        drive: data.prefs.drive.clone(),
+        folder: Some(id),
+    });
+    let data = window.snapshot("the folder again", |data| data.path.len() == 1)?;
+    assert_eq!(data.inside[0].name, "2026");
+    assert_eq!(data.inside[0].files, 1);
+    window.close().map(drop)
+}
+
+/// Each import is in memory. A cancelled one still ends its write, and the next
+/// one starts after that, from the list as well as from the dialog.
+#[test]
+fn imports_never_run_at_the_same_time() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let dir = tempfile::tempdir()?;
+    let slow = Arc::new(AtomicBool::new(false));
+    let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (intake, busy) = (ph_examples::intake()?, slow.clone());
+    let (inside, highest) = (now.clone(), most.clone());
+    let definition = intake.definition().clone();
+    let model = ph_model::Model::new(definition, 1, move |state, action, context| {
+        if busy.load(SeqCst) {
+            highest.fetch_max(inside.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            inside.fetch_sub(1, SeqCst);
+        }
+        intake.reduce(state, action, context)
+    })?;
+    let paths: Vec<_> = (0..4)
+        .map(|n| dir.path().join(format!("{n}.phd")))
+        .collect();
+    let builder = ph_runtime::Builder::new(Config::in_memory()).model(model);
+    let window = Window::with(builder?, async |ws| {
+        studio(ws).await?;
+        // This store must not know the documents.
+        let mut registry = ph_examples::registry()?;
+        registry.register(ph_examples::intake()?)?;
+        let client = Client::new(Reactor::memory(registry)?);
+        for (n, path) in paths.iter().enumerate() {
+            let name = n.to_string();
+            let doc = client.create_named(ph_examples::INTAKE, &name).await?;
+            let mark = Action::new("MARK", json!({"label": "a", "n": n}));
+            client.apply(&doc.key(), mark).await?;
+            std::fs::write(path, client.export(&doc.key()).await?.encode()?)?;
+        }
+        Ok(())
+    })?;
+    slow.store(true, SeqCst);
+    let wait = |what: &str, is: &dyn Fn() -> bool| {
+        let end = Instant::now() + SOON;
+        while !is() {
+            anyhow::ensure!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    };
+    let runs = || now.load(SeqCst) == 1;
+    // Two from the dialog, of which the first one is cancelled, and two files on
+    // the list with the same.
+    for path in &paths[..2] {
+        window.send(Command::Import(path.clone()));
+    }
+    let jobs = window.jobs("two imports", 2)?;
+    wait("the first import", &runs)?;
+    window.send(Command::Upload(Change::Add(paths[2..].to_vec())));
+    window.send(Command::Cancel(jobs[0].id));
+    let files = window.uploads("the first upload", |files| {
+        matches!(files[0].stage, Stage::Running(20..))
+    })?;
+    wait("the first upload", &runs)?;
+    window.send(Command::Upload(Change::Cancel(files[0].id)));
+    let files = window.uploads("the end", |files| files.len() == 1 && ended(files))?;
+    assert!(matches!(files[0].stage, Stage::Done(_)), "{files:?}");
+    assert_eq!(most.load(SeqCst), 1);
+    // The cancelled one is not in the drive.
+    window.documents(&["1", "3"])?;
     window.close().map(drop)
 }

@@ -231,3 +231,9 @@ pub const TOOLTIP: &[Shadow] = &[
         color: Color32::from_rgba_unmultiplied_const(0, 0, 0, 13),
     },
 ];
+pub const CHARCOAL: &[Shadow] = &[Shadow {
+    offset: vec2(1.0, 4.0),
+    blur: 15.0,
+    spread: 0.0,
+    color: Color32::from_rgba_unmultiplied_const(74, 88, 115, 64),
+}];

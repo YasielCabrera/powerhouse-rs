@@ -130,7 +130,7 @@ impl Line {
             width: f32::INFINITY,
         }
     }
-    fn format(&self, size: f32) -> TextFormat {
+    pub(crate) fn format(&self, size: f32) -> TextFormat {
         TextFormat {
             font_id: FontId::proportional(size),
             color: self.color,
