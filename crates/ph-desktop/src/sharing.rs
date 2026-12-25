@@ -3,6 +3,7 @@
 use crate::{
     Command, Commands,
     egui::*,
+    icons as icon,
     theme::*,
     workspace::{Snapshot, is_drive},
 };
@@ -123,7 +124,7 @@ impl Access {
     }
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Target {
     #[default]
     Account,
@@ -193,12 +194,7 @@ fn valid_address(s: &str) -> bool {
         .is_some_and(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 fn input(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
-    ui.add(
-        TextEdit::singleline(value)
-            .hint_text(hint)
-            .desired_width(f32::INFINITY)
-            .margin(Margin::symmetric(10, 8)),
-    )
+    Field::new(value).hint(hint).small(ui)
 }
 
 impl Panel {
@@ -209,18 +205,19 @@ impl Panel {
         data: &Snapshot,
         commands: &Commands,
     ) {
+        let t = Tokens::of(ui);
         let send = |change| commands.send(Command::Share(access.key.clone(), change));
-        ui.spacing_mut().item_spacing.y = 7.;
-        group().fill(TINT).inner_margin(13).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.;
+        group(ui).fill(t.muted).inner_margin(13).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (symbol, status) = if access.protected() {
-                    (icon::LOCK_SIMPLE, "Restricted")
+                    (icon::LOCK, "Restricted")
                 } else {
-                    (icon::LOCK_SIMPLE_OPEN, "Open")
+                    (icon::GLOBE, "Open")
                 };
                 pill(ui, &format!("{symbol}  {status}"));
-                ui.add(Label::new(text(&access.name, 15., INK).strong()).truncate());
+                ui.add(Label::new(weighted(&access.name, 14., 600., t.foreground)).truncate());
             });
             if is_drive(&access.model) {
                 muted(
@@ -268,9 +265,14 @@ impl Panel {
                         let room = (ui.available_width() - 116.).max(136.);
                         ui.vertical(|ui| {
                             ui.set_width(room);
-                            ui.add(Label::new(text(title(g, data), 14., INK).strong()).truncate())
-                                .on_hover_text(g["principal"].to_string());
-                            ui.add(Label::new(text(capability(g), 12.5, MUTED)).truncate());
+                            ui.add(
+                                Label::new(weighted(title(g, data), 14., 600., t.foreground))
+                                    .truncate(),
+                            )
+                            .on_hover_text(g["principal"].to_string());
+                            ui.add(
+                                Label::new(text(capability(g), 12., t.muted_foreground)).truncate(),
+                            );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if access.can_revoke
@@ -280,7 +282,7 @@ impl Panel {
                             }
                             if access.can_reorder
                                 && i + 1 < grants.len()
-                                && tool(ui, icon::ARROW_DOWN, "Apply later").clicked()
+                                && tool(ui, icon::CHEVRON_DOWN, "Apply later").clicked()
                             {
                                 send(Change::Move(id.into(), (i + 1) as u32));
                             }
@@ -295,8 +297,8 @@ impl Panel {
                     if self.confirmation.as_deref() == Some(id) {
                         ui.label(text(
                             "Removing this rule changes future access and may lock you out.",
-                            12.5,
-                            WARN,
+                            12.,
+                            t.destructive,
                         ));
                         ui.horizontal(|ui| {
                             if secondary(ui, "Cancel").clicked() {
@@ -308,16 +310,21 @@ impl Panel {
                             }
                         });
                     }
-                    CollapsingHeader::new(text("Rule details", 12., MUTED)).show(ui, |ui| {
-                        ui.add(
-                            Label::new(
-                                RichText::new(serde_json::to_string_pretty(g).unwrap_or_default())
+                    CollapsingHeader::new(text("Rule details", 12., t.muted_foreground)).show(
+                        ui,
+                        |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(
+                                        serde_json::to_string_pretty(g).unwrap_or_default(),
+                                    )
                                     .monospace()
                                     .size(11.),
-                            )
-                            .wrap(),
-                        );
-                    });
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
                 });
             }
             if grants.len() > 1 {
@@ -338,11 +345,11 @@ impl Panel {
             }
             for address in roster {
                 ui.horizontal(|ui| {
-                    ui.add(Label::new(text(terse(address), 14., INK)).truncate())
+                    ui.add(Label::new(text(terse(address), 14., t.foreground)).truncate())
                         .on_hover_text(address);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if access.can_remove_member
-                            && tool(ui, icon::USER_MINUS, "Remove from group").clicked()
+                            && tool(ui, icon::XMARK_LIGHT, "Remove from group").clicked()
                         {
                             send(Change::RemoveMember(address.clone()));
                         }
@@ -361,25 +368,16 @@ impl Panel {
         }
     }
     fn form(&mut self, ui: &mut Ui, data: &Snapshot, access: &Access) -> Option<Grant> {
+        let t = Tokens::of(ui);
         label(ui, "Share global content");
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_value(&mut self.target, Target::Account, "Wallet")
-                .changed()
-            {
-                self.recipient.clear();
-            }
-            if ui
-                .selectable_value(&mut self.target, Target::Device, "App key")
-                .changed()
-            {
-                self.recipient.clear();
-            }
-            if access.model != GROUP {
-                ui.selectable_value(&mut self.target, Target::Team, "Group");
-            }
-            ui.selectable_value(&mut self.target, Target::Public, "Everyone");
-        });
+        let mut kinds = vec![(Target::Account, "Wallet"), (Target::Device, "App key")];
+        if access.model != GROUP {
+            kinds.push((Target::Team, "Group"));
+        }
+        kinds.push((Target::Public, "Everyone"));
+        if tabs(ui, &mut self.target, &kinds) {
+            self.recipient.clear();
+        }
         let principal = match self.target {
             Target::Team => {
                 let groups: Vec<_> = data
@@ -387,19 +385,11 @@ impl Panel {
                     .iter()
                     .filter(|d| d.model == GROUP && d.key.branch == "main")
                     .collect();
-                let choice = groups.iter().find(|d| d.key.document_id == self.group_id);
-                ComboBox::from_id_salt("choose-group")
-                    .width(ui.available_width())
-                    .selected_text(choice.map_or("Choose a group", |d| d.title.as_str()))
-                    .show_ui(ui, |ui| {
-                        for d in &groups {
-                            ui.selectable_value(
-                                &mut self.group_id,
-                                d.key.document_id.clone(),
-                                &d.title,
-                            );
-                        }
-                    });
+                let items: Vec<_> = groups
+                    .iter()
+                    .map(|d| (d.key.document_id.clone(), d.title.clone()))
+                    .collect();
+                select(ui, "choose-group", &mut self.group_id, &items);
                 if groups.is_empty() {
                     muted(ui, "Create a Reactor group and add members first.");
                 }
@@ -425,16 +415,15 @@ impl Panel {
             Target::Public => {
                 ui.label(text(
                     "Includes visitors without a signed account.",
-                    12.5,
-                    WARN,
+                    12.,
+                    t.destructive,
                 ));
                 Some(Principal::Anyone)
             }
         };
         let mut grant = None;
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.editor, false, "Can view");
-            ui.selectable_value(&mut self.editor, true, "Can edit");
+            checkbox(ui, &mut self.editor, "Can edit");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(principal.is_some(), |ui| {
                     let button = primary(ui, "Grant access");

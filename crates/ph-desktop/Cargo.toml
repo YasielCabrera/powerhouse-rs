@@ -40,9 +40,9 @@ tracing.workspace = true
 futures.workspace = true
 tokio-util = {version="0.7",features=["io"]}
 mime_guess = "2"
-eframe = { version = "0.38.1", default-features = false, features = ["glow","default_fonts","system_fonts","clipboard","accesskit","x11","wayland"] }
-egui-phosphor = "0.15"
-egui_extras = { version = "0.38.1", default-features=false, features=["svg"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow","clipboard","accesskit","x11","wayland"] }
+egui_system_font_provider = "0.38.1"
+epaint_default_fonts = "0.38.1"
 rfd = "0.15.4"
 png = "0.18"
 dirs = "7"

@@ -64,6 +64,61 @@ Use `ph-rs init ../notes` to start a model and editor, or `ph-rs init --template
 
 For a custom application use `Desktop::run_window` on the main thread. Its startup callback receives an open `Workspace`. The window factory receives a `Session`. The background task owns storage, sync, credentials and the command queue. Use the session to send commands and render snapshots. Avoid blocking the render thread on a database query. On exit the session stops network tasks and releases the store lease. See [session handling](../crates/ph-desktop/src/session.rs) and [the workspace commands](../crates/ph-desktop/src/workspace.rs).
 
+## Use the look of Connect
+
+A window of `ph-desktop` has the colors, the font, the icons and the controls of Connect at the pinned version, but it draws them with [egui](https://docs.rs/egui) and not with a web engine. For Connect itself in a window use [`ph-window`](#open-connect-in-a-desktop-window). Its built site with the default configuration is the reference for the look.
+
+The person selects the light theme, the dark theme or the theme of the system at the bottom of the sidebar. These are the three themes of Connect, and the theme of the system is the default. The profile keeps the choice. Your own window can show the same switch with `theme::theme_switch`, and it applies the choice with `Look::apply`. `Command::Look` saves it, and `data.prefs.look` has the saved one.
+
+Widgets of egui get the colors of the theme without more work. For your own drawing, read the colors in each frame, because the theme can change:
+
+```rust
+use ph_desktop::{egui::*, icons, theme::{self, Field, Tokens}};
+
+fn show(ui: &mut Ui, name: &mut String) -> bool {
+    let t = Tokens::of(ui);
+    ui.label(theme::text("Name of the project", 14., t.muted_foreground));
+    Field::new(name).icon(icons::HDD).hint("Drive name").show(ui);
+    theme::primary(ui, format!("{} Create", icons::PLUS)).clicked()
+}
+```
+
+- **Tokens:** the fields of `Tokens` have the names that Connect uses in its CSS, such as `background`, `muted_foreground` and `destructive`.
+- **Controls:** the module `theme` has the buttons, fields, select, menus, tooltip, switch, checkbox, tabs, dialog and message of Connect.
+- **Icons:** `icons` has each icon of Connect that has one color. An icon is a character of a font, so it can be a part of a text. egui draws only the sizes that a window shows, and keeps them in the picture that it has for letters anyway.
+- **Font:** the app contains Inter with all weights, for the same writing systems as Connect. For other writing systems it reads a font of the computer when a text needs it. `theme::weighted` sets the weight, for example 600. `RichText::strong` changes only the color.
+
+An app that used an earlier version of the SDK needs these changes:
+
+| Earlier | Now |
+| --- | --- |
+| `INK`, `WHITE` | `Tokens::of(ui).foreground`, `background` |
+| `MUTED`, `FAINT` | `muted_foreground` |
+| `LINE`, `TINT`, `PALE` | `border`, `muted`, `accent` |
+| `GREEN`, `WARN` | `primary` or `success`, `destructive` |
+| `theme::group()` | `theme::group(ui)` |
+| `ph_desktop::icons` with the names of Phosphor | The names of Connect, such as `icons::TRASH`. `icons::ALL` lists them |
+| `egui_extras` image loaders | Install them in your own window. The SDK has no SVG images anymore |
+| `FontDefinitions::default()` with the fonts of egui | It is empty. Use `Context::add_font` to add a font to the ones of the theme |
+| A window that is always light | It follows the system. Call `Look::Light.apply(ctx)` in the window factory to keep it light |
+
+The colors, the font and the icons are generated from the TypeScript source, and the `source` profile fails when they no longer agree with it:
+
+```sh
+PH_TS_SOURCE=../powerhouse-reference node scripts/desktop-look.mjs           # write the files
+PH_TS_SOURCE=../powerhouse-reference node scripts/desktop-look.mjs --check   # compare them
+```
+
+The pictures show the rest. This command takes the same screens of a built Connect site and of the native app, in both themes, and puts them side by side. It needs a built checkout, a display and Chrome, and no person:
+
+```sh
+cargo build --locked -p ph-cli -p ph-switchboard
+target/debug/ph-rs connect build examples/field-notes -o target/field-site.zip
+PH_TS_SOURCE=../powerhouse-reference node interop/look.mjs --site target/field-site.zip --output target/look
+```
+
+Known differences from Connect: the layout of the screens is still the earlier one of this app, with a wide sidebar and a list instead of the tiles of the start screen. Letters are drawn by egui and not by the browser, so a text can be up to half a pixel apart, and a little lighter on macOS. The page of a React editor stays light in the dark theme. The message in the corner has Inter instead of the default font of the browser.
+
 ## Share documents and files
 
 In Powerhouse, create a drive and add a document to it. In the connection dialog paste the drive link, or supply the `/graphql/r` endpoint and the drive ID. Use offline mode before moving between networks. A saved connection resumes on the next launch. A document outside the selected collection stays local. For authentication and credential enrollment follow the [private drive example](operations.md#enroll-a-client-and-synchronize-a-private-drive).
@@ -471,6 +526,6 @@ The tests on macOS use ad hoc signatures and a certificate that they create them
 
 ### License notices
 
-An installer contains `powerhouse-LICENSE` with the AGPL-3.0-only text for the SDK, and `THIRD-PARTY-LICENSES.txt`. The build creates this list from `Cargo.lock`. It names each package that Cargo links into the program for the target system, with its version, license, source and license texts. Development and build dependencies are not in it. The npm packages inside the GraphQL page of the server come from [a list in the SDK](../crates/ph-api/assets/licenses.json). An embedded Connect site has its own list, which also covers the bundled npm packages.
+An installer contains `powerhouse-LICENSE` with the AGPL-3.0-only text for the SDK, and `THIRD-PARTY-LICENSES.txt`. The build creates this list from `Cargo.lock`. It names each package that Cargo links into the program for the target system, with its version, license, source and license texts. Development and build dependencies are not in it. The npm packages inside the GraphQL page of the server come from [a list in the SDK](../crates/ph-api/assets/licenses.json). So do [the font and the icons](../crates/ph-desktop/assets/licenses.json) of the native app. An embedded Connect site has its own list, which also covers the bundled npm packages.
 
 The build prints a warning for each package without license information, and the list starts with these packages. A prebuilt file or an approved package archive that you add with `--package` or `--wasm` is always one of them, because it does not say what it contains. The packages inside the sign-in helper of the Powerhouse shell are there too. Check them before you distribute the build.

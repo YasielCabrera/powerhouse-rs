@@ -315,6 +315,44 @@ impl Smoke {
         }
     }
 }
+/// Stores one picture of a window that shows its final state.
+pub struct Still {
+    file: PathBuf,
+    frames: usize,
+    start: Instant,
+    done: bool,
+}
+impl Still {
+    pub fn new(file: PathBuf) -> Self {
+        Self {
+            file,
+            frames: 0,
+            start: Instant::now(),
+            done: false,
+        }
+    }
+    pub fn inject(&self, input: &mut RawInput) {
+        drive_test_input(input, &mut vec![]);
+    }
+    /// Call this at the end of each frame.
+    pub fn step(&mut self, ctx: &Context) {
+        self.frames += 1;
+        // The first frames measure texts, open what the screen shows and let
+        // it appear.
+        let ready = self.frames > 20 && self.start.elapsed() > Duration::from_millis(600);
+        if ready && !self.done {
+            self.done = true;
+            let (file, window) = (self.file.clone(), ctx.clone());
+            ctx.request_screenshot(move |image| {
+                if let Err(error) = capture(&image, &file) {
+                    eprintln!("cannot write {}: {error}", file.display());
+                }
+                window.send_viewport_cmd(ViewportCommand::Close);
+            });
+        }
+        ctx.request_repaint_after(Duration::from_millis(20));
+    }
+}
 #[cfg(all(feature = "webview", target_os = "macos"))]
 mod mac_capture;
 #[cfg(all(feature = "webview", target_os = "macos"))]

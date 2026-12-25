@@ -1,6 +1,6 @@
 //! Trusted editor bundles run in a child webview. Everything crossing the
 //! bridge is scoped to the document displayed when the view was created.
-use crate::{Commands, egui, workspace::Snapshot};
+use crate::{Commands, egui, theme, workspace::Snapshot};
 use anyhow::{Context, Result, ensure};
 use ph_runtime::Packages;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -172,34 +172,16 @@ impl Editors {
             return false;
         };
         let current = self.active(ty, prefs);
-        ui.horizontal(|ui| {
-            ui.label("Open with");
-            egui::ComboBox::from_id_salt("web-editor")
-                .selected_text(current.map_or("Native editor", |s| s.label.as_str()))
-                .width(ui.available_width().min(350.))
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(current.is_none(), "Native editor")
-                        .clicked()
-                    {
-                        commands.send(crate::Command::SelectEditor(doc.key(), None));
-                    }
-                    for source in entries {
-                        if ui
-                            .selectable_label(
-                                current.is_some_and(|s| s.id == source.id),
-                                &source.label,
-                            )
-                            .clicked()
-                        {
-                            commands.send(crate::Command::SelectEditor(
-                                doc.key(),
-                                Some(source.id.clone()),
-                            ));
-                        }
-                    }
-                });
-        });
+        theme::label(ui, "Open with");
+        let mut chosen = current.map(|source| source.id.clone());
+        let sources = entries.iter();
+        let sources = sources.map(|source| (Some(source.id.clone()), source.label.clone()));
+        let items: Vec<_> = std::iter::once((None, "Native editor".to_owned()))
+            .chain(sources)
+            .collect();
+        if theme::select(ui, "web-editor", &mut chosen, &items).changed() {
+            commands.send(crate::Command::SelectEditor(doc.key(), chosen));
+        }
         ui.add_space(8.);
         current.is_some_and(|s| !s.script.is_empty())
     }
@@ -239,7 +221,7 @@ mod native {
     const BOOT: &str = r#"<!doctype html><html><head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; connect-src 'none'">
-<style>body{margin:0;color:#192b2c;font:15px system-ui}*{box-sizing:border-box}input,button{font:inherit}</style>
+<style>body{margin:0;background:#fcfcfc;color:#404446;font:15px system-ui}*{box-sizing:border-box}input,button{font:inherit}</style>
 </head><body><div id="root"></div><script>
 window.addEventListener("error",e=>window.ipc.postMessage(JSON.stringify({type:"error",message:e.message})));
 window.addEventListener("unhandledrejection",e=>window.ipc.postMessage(JSON.stringify({type:"error",message:String(e.reason)})));

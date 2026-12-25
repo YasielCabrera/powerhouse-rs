@@ -8,7 +8,8 @@ use anyhow::{Context as _, Result, ensure};
 use clap::Parser;
 use dialogs::Dialog;
 use ph_desktop::theme::{
-    FAINT, GREEN, INK, LINE, MUTED, PALE, TINT, WARN, WHITE, label, primary, secondary, text, tool,
+    self, Field, Tokens, label, modal_title, primary, quiet, secondary, select, text, tool,
+    weighted,
 };
 use ph_desktop::{
     Command, Config, Desktop, Session, Update, Workspace, eframe,

@@ -1,0 +1,209 @@
+//! Draw one screen and store it as a PNG file. `interop/look.mjs`
+//! puts the same screen of Connect next to it.
+use anyhow::{Result, bail};
+use clap::Parser;
+use ph_desktop::{
+    Config, Desktop, Picture, Still, eframe,
+    egui::*,
+    icons,
+    theme::{self, Field, Look, Notice, Size, Tokens, Tone},
+};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+struct Options {
+    /// controls, dialog, icons or start.
+    screen: String,
+    #[arg(long)]
+    dark: bool,
+    #[arg(long, num_args = 2, default_values_t = [1200., 780.])]
+    size: Vec<f32>,
+    /// A drive on the start screen.
+    #[arg(long)]
+    drive: Vec<String>,
+    #[arg(long)]
+    output: PathBuf,
+}
+fn main() -> Result<()> {
+    let options = Options::parse();
+    let look = if options.dark {
+        Look::Dark
+    } else {
+        Look::Light
+    };
+    let desktop = Desktop::new(Config::in_memory()).window_size(options.size[0], options.size[1]);
+    if options.screen == "start" {
+        return desktop
+            .picture(Picture {
+                file: options.output,
+                look,
+                drives: options.drive,
+            })
+            .run();
+    }
+    let draw: fn(&mut Ui) = match options.screen.as_str() {
+        "controls" => controls,
+        "dialog" => dialog,
+        "icons" => all_icons,
+        other => bail!("unknown screen {other}"),
+    };
+    desktop.run_window(
+        async |_| Ok(()),
+        move |cc, _| {
+            look.apply(&cc.egui_ctx);
+            let still = Still::new(options.output);
+            Ok(Box::new(Screen { still, draw }))
+        },
+    )
+}
+struct Screen {
+    still: Still,
+    draw: fn(&mut Ui),
+}
+impl eframe::App for Screen {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let fill = Tokens::of(ui).background;
+        let frame = Frame::new().fill(fill);
+        CentralPanel::default().frame(frame).show(ui, self.draw);
+        self.still.step(ui.ctx());
+    }
+    fn raw_input_hook(&mut self, _: &Context, raw: &mut RawInput) {
+        self.still.inject(raw);
+    }
+}
+
+/// The same places as in `interop/look/connect.jsx`.
+fn at<R>(ui: &mut Ui, x: f32, y: f32, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let rect = Rect::from_min_size(pos2(x, y), vec2(width, 400.));
+    let place = UiBuilder::new()
+        .id_salt((x as i32, y as i32))
+        .max_rect(rect);
+    ui.scope_builder(place, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        add(ui)
+    })
+    .inner
+}
+fn controls(ui: &mut Ui) {
+    let tones = [Tone::Dark, Tone::Light, Tone::Red, Tone::Blue];
+    for (row, size) in [(24., Size::Medium), (88., Size::Small)] {
+        for (i, tone) in tones.into_iter().enumerate() {
+            let x = 24. + 130. * i as f32;
+            at(ui, x, row, 200., |ui| {
+                theme::button(ui, tone, size, "Button")
+            });
+            at(ui, x + 540., row, 200., |ui| {
+                ui.add_enabled_ui(false, |ui| theme::button(ui, tone, size, "Button"));
+            });
+        }
+    }
+    at(ui, 24., 140., 170., |ui| {
+        theme::modal_button(ui, false, "Cancel")
+    });
+    at(ui, 206., 140., 170., |ui| {
+        theme::modal_button(ui, true, "Create")
+    });
+    at(ui, 388., 140., 170., |ui| {
+        ui.add_enabled_ui(false, |ui| theme::modal_button(ui, true, "Create"));
+    });
+    let mut value = "Product studio".to_owned();
+    let mut empty = String::new();
+    at(ui, 24., 212., 300., |ui| Field::new(&mut value).show(ui));
+    at(ui, 340., 212., 300., |ui| {
+        Field::new(&mut empty)
+            .icon(icons::HDD)
+            .hint("Drive name")
+            .show(ui)
+    });
+    at(ui, 656., 212., 300., |ui| {
+        let error = Some("Enter a name");
+        Field::new(&mut value).error(error).show(ui)
+    });
+    at(ui, 24., 300., 300., |ui| Field::new(&mut value).small(ui));
+    at(ui, 340., 300., 300., |ui| {
+        Field::new(&mut empty).hint("Drive name").small(ui)
+    });
+    let items = ["Private", "Public", "Team"].map(|name| (name, name.to_owned()));
+    let mut chosen = "Private";
+    at(ui, 24., 360., 362., |ui| {
+        theme::select(ui, "closed", &mut chosen, &items);
+    });
+    at(ui, 410., 360., 362., |ui| {
+        let id = ui.make_persistent_id("open");
+        ui.data_mut(|d| d.insert_temp(id, true));
+        theme::select(ui, "open", &mut chosen, &items);
+    });
+    for (i, (mut on, enabled)) in [(false, true), (true, true), (false, false), (true, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let x = 24. + 130. * i as f32;
+        if enabled {
+            at(ui, x, 540., 100., |ui| theme::toggle(ui, &mut on, "On"));
+        }
+        at(ui, x, 584., 120., |ui| {
+            ui.add_enabled_ui(enabled, |ui| theme::checkbox(ui, &mut on, "Offline"));
+        });
+    }
+    let mut tab = 0;
+    at(ui, 24., 624., 420., |ui| {
+        theme::tabs(
+            ui,
+            &mut tab,
+            &[(0, "Drives"), (1, "Documents"), (2, "Packages")],
+        );
+    });
+    let mut look = if ui.ctx().theme() == Theme::Dark {
+        Look::Dark
+    } else {
+        Look::Light
+    };
+    at(ui, 480., 630., 200., |ui| {
+        theme::theme_switch(ui, &mut look)
+    });
+    at(ui, 24., 700., 300., |ui| {
+        theme::tip_body(ui, Tokens::of(ui), "Create a new drive");
+    });
+    at(ui, 200., 700., 300., |ui| {
+        theme::menu_body(ui, |ui| {
+            theme::menu_item(ui, Some(icons::PENCIL), "Rename");
+            theme::menu_item(ui, Some(icons::DUPLICATED), "Duplicate");
+            theme::menu_danger(ui, Some(icons::TRASH), "Delete");
+        });
+    });
+    theme::toast(
+        ui.ctx(),
+        Id::unique("toast"),
+        Notice::Success,
+        "Document exported successfully",
+    );
+}
+fn dialog(ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
+    theme::modal(&ctx, Id::unique("dialog"), 400., |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        theme::modal_title(ui, "Delete drive");
+        ui.add_space(24. + 8. + 16.);
+        let color = Tokens::of(ui).foreground;
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(326.);
+            let body = "Are you sure you want to delete this drive? All files and subfolders within it will be removed.";
+            ui.label(theme::text(body, 16., color).line_height(Some(24.)));
+        });
+        ui.add_space(16. + 32.);
+        theme::modal_buttons(ui, "Cancel", "Delete", true);
+    });
+}
+fn all_icons(ui: &mut Ui) {
+    let color = Tokens::of(ui).foreground;
+    for (i, (_, glyph)) in icons::ALL.iter().enumerate() {
+        for (row, size) in [(0., 16.), (22., 24.), (52., 32.)] {
+            let x = 24. + 46. * (i % 25) as f32;
+            let y = 24. + 100. * (i / 25) as f32 + row;
+            let center = pos2(x + 16., y + size / 2.);
+            let font = FontId::proportional(size);
+            ui.painter()
+                .text(center, Align2::CENTER_CENTER, glyph, font, color);
+        }
+    }
+}

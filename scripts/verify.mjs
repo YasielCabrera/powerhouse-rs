@@ -392,6 +392,11 @@ if (profiles.has("interop")) {
 }
 lane = "peers";
 if (source) {
+  js(
+    "Colors, font and icons of the desktop app",
+    "scripts/desktop-look.mjs",
+    "--check",
+  );
   add("Host export and replay flags", node, ["interop/host.mjs"]);
   add("Metric names and labels", node, ["interop/metric-labels.mjs"]);
   add("Live host launch and stop", node, ["interop/host-run.mjs"]);

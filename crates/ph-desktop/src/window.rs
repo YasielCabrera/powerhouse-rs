@@ -508,7 +508,7 @@ impl Shell {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = theme::secondary(ui, "Close").clicked();
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let message = theme::text(message, 13.5, theme::WARN);
+                        let message = theme::text(message, 14., theme::Tokens::of(ui).destructive);
                         ui.add(egui::Label::new(message).wrap());
                     });
                 });

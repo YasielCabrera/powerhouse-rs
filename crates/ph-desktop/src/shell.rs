@@ -2,9 +2,10 @@ use crate::{
     EditorFactory,
     dialogs::{Dialog, DialogState},
     editor::{Actions, Editor, EditorContext},
-    egui::{self, *},
+    egui::*,
+    icons as icon,
     session::{Session, Update},
-    smoke::Smoke,
+    smoke::{Smoke, Still},
     theme::*,
     workspace::{ARCHIVES, Command, Item, Snapshot, archive_name, is_archive, is_drive},
 };
@@ -43,6 +44,7 @@ pub(crate) struct Shell {
     sync: BTreeMap<String, std::result::Result<String, String>>,
     syncing: bool,
     smoke: Option<Smoke>,
+    still: Option<Still>,
 }
 impl Shell {
     pub(crate) fn new(
@@ -51,6 +53,7 @@ impl Shell {
         factories: BTreeMap<String, EditorFactory>,
         web: crate::web::Editors,
         smoke: Option<Smoke>,
+        still: Option<Still>,
     ) -> Self {
         let data = session.initial.clone();
         Self {
@@ -71,6 +74,7 @@ impl Shell {
             sync: Default::default(),
             syncing: false,
             smoke,
+            still,
         }
     }
     fn send(&self, c: Command) {
@@ -146,23 +150,23 @@ impl Shell {
             self.send(Command::Select(item.key.clone()));
         }
     }
-    fn status(&self) -> (&'static str, &'static str, Color32) {
+    fn status(&self, t: &Tokens) -> (&'static str, &'static str, Color32) {
         if self.data.prefs.offline {
-            return (icon::CLOUD_SLASH, "Offline mode", MUTED);
+            return (icon::CLOUD_SLASH, "Offline mode", t.muted_foreground);
         }
         if self.data.prefs.peers.is_empty() {
-            return (icon::DESKTOP, "Local workspace", GREEN);
+            return (icon::HDD, "Local workspace", t.foreground);
         }
         if self.sync.values().any(std::result::Result::is_err) {
-            return (icon::WARNING_CIRCLE, "Retrying sync", WARN);
+            return (icon::ERROR, "Retrying sync", t.destructive);
         }
         if self.data.holds > 0 {
-            return (icon::WARNING_CIRCLE, "Sync needs attention", WARN);
+            return (icon::ERROR, "Sync needs attention", t.destructive);
         }
         if self.syncing || self.sync.len() < self.data.prefs.peers.len() {
-            return (icon::ARROWS_CLOCKWISE, "Syncing", MUTED);
+            return (icon::SYNCING, "Syncing", t.muted_foreground);
         }
-        (icon::CLOUD_CHECK, "In sync", GREEN)
+        (icon::SYNCED, "In sync", t.success)
     }
     fn document_row(&mut self, ui: &mut Ui, item: &Item) {
         let active = self.data.prefs.selected.as_ref() == Some(&item.key)
@@ -171,56 +175,53 @@ impl Shell {
         if response.clicked() {
             self.select(item);
         }
-        response.context_menu(|ui| {
-            if is_drive(&item.model) && ui.button("Edit drive settings").clicked() {
+        context_menu(&response, |ui| {
+            if is_drive(&item.model)
+                && menu_item(ui, Some(icon::SETTINGS), "Edit drive settings").clicked()
+            {
                 self.send(Command::Select(item.key.clone()));
-                ui.close();
             }
-            if ui.button("Rename…").clicked() {
+            if menu_item(ui, Some(icon::PENCIL), "Rename…").clicked() {
                 self.open(Dialog::Rename(item.key.clone(), item.title.clone()));
-                ui.close();
             }
-            if !is_drive(&item.model) && ui.button("Duplicate…").clicked() {
+            if !is_drive(&item.model)
+                && menu_item(ui, Some(icon::DUPLICATED), "Duplicate…").clicked()
+            {
                 self.open(Dialog::Duplicate(item.key.clone(), item.title.clone()));
-                ui.close();
             }
             if self.data.prefs.drive.is_some()
                 && !is_drive(&item.model)
-                && ui.button("Move to folder…").clicked()
+                && menu_item(ui, Some(icon::FOLDER_CLOSE), "Move to folder…").clicked()
             {
                 self.open(Dialog::Move(item.key.document_id.clone()));
-                ui.close();
             }
-            if ui.button("Copy document ID").clicked() {
+            if menu_item(ui, Some(icon::COPY), "Copy document ID").clicked() {
                 ui.ctx().copy_text(item.key.document_id.clone());
-                ui.close();
             }
-            if ui.button("Delete…").clicked() {
+            if menu_danger(ui, Some(icon::TRASH), "Delete…").clicked() {
                 self.open(Dialog::Delete(item.key.clone(), item.title.clone()));
-                ui.close();
             }
         });
     }
+    fn document_rows(&mut self, ui: &mut Ui, items: &[&Item]) {
+        rows(ui, items.len(), ROW, 0., |ui, i| {
+            self.document_row(ui, items[i]);
+        });
+    }
     fn sidebar(&mut self, ui: &mut Ui) {
+        let t = Tokens::of(ui);
         let data = self.data.clone();
         ui.spacing_mut().item_spacing.y = 4.;
         ui.horizontal(|ui| {
-            ui.add(
-                Image::new(egui::include_image!("../assets/powerhouse.svg"))
-                    .fit_to_exact_size(vec2(26., 26.)),
-            );
-            ui.label(text(&self.title, 18., INK).strong());
+            let (rect, _) = ui.allocate_exact_size(vec2(28., 28.), Sense::hover());
+            icon_at(ui, rect.center(), icon::CONNECT_SMALL, 28., t.foreground);
+            ui.label(weighted(&self.title, 18., 600., t.foreground));
         });
         ui.add_space(19.);
-        ui.add(
-            TextEdit::singleline(&mut self.search)
-                .hint_text(format!("{}  Search documents", icon::MAGNIFYING_GLASS))
-                .margin(Margin::symmetric(9, 9))
-                .desired_width(f32::INFINITY),
-        );
+        search(ui, &mut self.search, "Search documents");
         ui.add_space(13.);
-        let (g, status, color) = self.status();
-        let mut body = ui.available_height() - 95.;
+        let (g, status, color) = self.status(t);
+        let mut body = ui.available_height() - 127.;
         body = body.max(90.);
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), body),
@@ -234,17 +235,16 @@ impl Shell {
                         if !self.search.is_empty() {
                             let filter = self.search.to_lowercase();
                             label(ui, "Search results");
-                            for item in data.documents.iter().filter(|d| {
+                            let found = data.documents.iter().filter(|d| {
                                 d.title.to_lowercase().contains(&filter)
                                     || d.model.to_lowercase().contains(&filter)
-                            }) {
-                                self.document_row(ui, item);
-                            }
+                            });
+                            self.document_rows(ui, &found.collect::<Vec<_>>());
                             return;
                         }
                         if row(
                             ui,
-                            icon::GRID_FOUR,
+                            icon::FILES_EARMARK,
                             "All documents",
                             data.prefs.drive.is_none() && data.prefs.selected.is_none(),
                         )
@@ -271,7 +271,7 @@ impl Shell {
                         ui.horizontal(|ui| {
                             label(ui, "Documents");
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if tool(ui, icon::FILE_PLUS, "New document").clicked() {
+                                if tool(ui, icon::PLUS, "New document").clicked() {
                                     self.open(Dialog::New)
                                 }
                                 if data.prefs.drive.is_some()
@@ -283,7 +283,7 @@ impl Shell {
                         });
                         if let Some(id) = &data.prefs.folder
                             && let Some(node) = data.folders.iter().find(|n| &n.id == id)
-                            && row(ui, icon::ARROW_BEND_UP_LEFT, "Up one folder", false).clicked()
+                            && row(ui, icon::BASE_ARROW_LEFT, "Up one folder", false).clicked()
                         {
                             self.send(Command::Location {
                                 drive: data.prefs.drive.clone(),
@@ -295,31 +295,28 @@ impl Shell {
                             .iter()
                             .filter(|d| d.parent_folder == data.prefs.folder)
                         {
-                            let r = row(ui, icon::FOLDER, &f.name, false);
+                            let r = row(ui, icon::FOLDER_CLOSE, &f.name, false);
                             if r.clicked() {
                                 self.send(Command::Location {
                                     drive: data.prefs.drive.clone(),
                                     folder: Some(f.id.clone()),
                                 });
                             }
-                            r.context_menu(|ui| {
-                                if ui.button("Rename…").clicked() {
+                            context_menu(&r, |ui| {
+                                if menu_item(ui, Some(icon::PENCIL), "Rename…").clicked() {
                                     self.open(Dialog::RenameFolder(f.id.clone(), f.name.clone()));
-                                    ui.close();
                                 }
-                                if ui.button("Move…").clicked() {
+                                if menu_item(ui, Some(icon::FOLDER_CLOSE), "Move…").clicked() {
                                     self.open(Dialog::Move(f.id.clone()));
-                                    ui.close();
                                 }
-                                if ui.button("Remove folder…").clicked() {
+                                if menu_danger(ui, Some(icon::TRASH), "Remove folder…").clicked()
+                                {
                                     self.open(Dialog::RemoveFolder(f.id.clone(), f.name.clone()));
-                                    ui.close();
                                 }
                             });
                         }
-                        for item in data.visible.iter().filter(|d| !is_drive(&d.model)) {
-                            self.document_row(ui, item);
-                        }
+                        let files = data.visible.iter().filter(|d| !is_drive(&d.model));
+                        self.document_rows(ui, &files.collect::<Vec<_>>());
                         if data.visible.is_empty() {
                             muted(ui, "No documents yet");
                         }
@@ -328,33 +325,16 @@ impl Shell {
         );
         divider(ui);
         ui.add_space(6.);
-        ui.horizontal(|ui| {
-            if ui
-                .add(
-                    Button::new(text(format!("{g}  {status}"), 13.5, color))
-                        .frame_when_inactive(false),
-                )
-                .clicked()
-            {
-                self.open(Dialog::Network);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if tool(ui, icon::SLIDERS_HORIZONTAL, "Sync settings").clicked() {
-                    self.open(Dialog::Network);
-                }
-            });
-        });
+        if quiet(ui, format!("{g} {status}"), color).clicked() {
+            self.open(Dialog::Network);
+        }
         let account = &data.account;
         let label = if account.expires_at.is_some() {
             format!("{}  {}", account.label(), terse(&account.address))
         } else {
             account.label().to_owned()
         };
-        let account_control = ui
-            .add(
-                Button::new(text(format!("{}  {label}", icon::USER_CIRCLE), 13., MUTED))
-                    .frame_when_inactive(false),
-            )
+        let account_control = quiet(ui, format!("{} {label}", icon::PERSON), t.muted_foreground)
             .on_hover_text("Wallet and app key");
         ui.data_mut(|d| {
             d.insert_temp(Id::unique("account-control"), account_control.rect.center())
@@ -362,11 +342,18 @@ impl Shell {
         if account_control.clicked() {
             self.open(Dialog::Account);
         }
+        ui.add_space(4.);
+        let mut look = data.prefs.look;
+        if theme_switch(ui, &mut look) {
+            look.apply(ui.ctx());
+            self.send(Command::Look(look));
+        }
     }
     fn header(&mut self, ui: &mut Ui) {
+        let t = Tokens::of(ui);
         let data = self.data.clone();
         ui.horizontal(|ui| {
-            if tool(ui, icon::SIDEBAR, "Toggle sidebar").clicked() {
+            if tool(ui, icon::COLLAPSE, "Toggle sidebar").clicked() {
                 self.sidebar = !self.sidebar;
             }
             ui.add_space(3.);
@@ -376,14 +363,7 @@ impl Shell {
                 .find(|d| data.prefs.drive.as_ref() == Some(&d.key))
                 .map(|i| i.title.as_str())
                 .unwrap_or("All documents");
-            if ui
-                .add(
-                    Button::new(text(title, 14., MUTED))
-                        .frame_when_inactive(false)
-                        .truncate(),
-                )
-                .clicked()
-            {
+            if quiet(ui, title, t.muted_foreground).clicked() {
                 self.send(Command::Location {
                     drive: data.prefs.drive.clone(),
                     folder: None,
@@ -395,7 +375,7 @@ impl Shell {
                 .find(|f| Some(&f.id) == data.prefs.folder.as_ref())
             {
                 muted(ui, icon::CARET_RIGHT);
-                if ui.add(Button::new(&folder.name).frame(false)).clicked() {
+                if quiet(ui, &folder.name, t.muted_foreground).clicked() {
                     self.send(Command::Location {
                         drive: data.prefs.drive.clone(),
                         folder: Some(folder.id.clone()),
@@ -406,11 +386,13 @@ impl Shell {
                 && ui.available_width() > 390.
             {
                 muted(ui, icon::CARET_RIGHT);
-                ui.add_sized(
-                    [ui.available_width().min(218.) - 8., 24.],
-                    Label::new(text(&doc.header.name, 14., INK))
-                        .truncate()
-                        .halign(Align::Min),
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width().min(218.) - 8., 24.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add_space(6.);
+                        ui.add(Label::new(text(&doc.header.name, 14., t.foreground)).truncate());
+                    },
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -421,9 +403,9 @@ impl Shell {
                     let response = tool(
                         ui,
                         if access.protected() {
-                            icon::LOCK_SIMPLE
+                            icon::LOCK
                         } else {
-                            icon::USERS
+                            icon::PEOPLE
                         },
                         "Manage access",
                     );
@@ -434,7 +416,7 @@ impl Shell {
                         self.open(Dialog::Sharing(access.key.clone()));
                     }
                 }
-                if tool(ui, icon::UPLOAD_SIMPLE, "Import document archive").clicked()
+                if tool(ui, icon::ARROW_UP, "Import document archive").clicked()
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter("Powerhouse documents", &ARCHIVES)
                         .pick_file()
@@ -442,24 +424,24 @@ impl Shell {
                     self.send(Command::Import(path));
                 }
                 if let Some(doc) = &data.selected {
-                    let button = tool(ui, icon::DOWNLOAD_SIMPLE, "Export document");
+                    let button = tool(ui, icon::DOWNLOAD_FILE, "Export document");
                     ui.data_mut(|d| {
                         d.insert_temp(Id::unique("export-control"), button.rect.center())
                     });
                     if button.clicked() {
                         self.export(doc);
                     }
-                    if tool(ui, icon::CLOCK_COUNTER_CLOCKWISE, "Toggle activity").clicked() {
+                    if tool(ui, icon::HISTORY, "Toggle activity").clicked() {
                         self.activity = !self.activity;
                     }
                     if !ui.ctx().egui_wants_keyboard_input() && ui.available_width() > 100. {
                         ui.add_enabled_ui(data.redo, |ui| {
-                            if tool(ui, icon::ARROW_U_UP_RIGHT, "Redo").clicked() {
+                            if tool(ui, icon::REDO_ARROW, "Redo").clicked() {
                                 self.send(Command::Redo(doc.key(), "global".into()))
                             }
                         });
                         ui.add_enabled_ui(data.undo, |ui| {
-                            if tool(ui, icon::ARROW_U_UP_LEFT, "Undo").clicked() {
+                            if tool(ui, icon::UNDO_ARROW, "Undo").clicked() {
                                 self.send(Command::Undo(doc.key(), "global".into()))
                             }
                         });
@@ -469,6 +451,7 @@ impl Shell {
         });
     }
     fn home(&mut self, ui: &mut Ui) {
+        let t = Tokens::of(ui);
         let data = self.data.clone();
         let name = data
             .folders
@@ -482,7 +465,7 @@ impl Shell {
                     .map(|d| d.title.as_str())
             })
             .unwrap_or("All documents");
-        ui.label(text(name, 29., INK).strong());
+        ui.label(weighted(name, 24., 600., t.foreground));
         ui.add_space(8.);
         ui.horizontal(|ui| {
             if primary(ui, "New document").clicked() {
@@ -500,23 +483,23 @@ impl Shell {
         if data.visible.is_empty() {
             ui.add_space(56.);
             ui.vertical_centered(|ui| {
-                ui.label(text(icon::FILES, 46., GREEN));
-                ui.label(text("Start with a document", 22., INK).strong());
+                ui.label(text(icon::FILES_EARMARK, 46., t.foreground));
+                ui.label(weighted("Start with a document", 18., 600., t.foreground));
                 muted(ui, "Create one here or import a signed archive.");
             });
         }
-        for item in &data.visible {
+        // Each row has the space of its line and of the divider below it.
+        rows(ui, data.visible.len(), 36., 1., |ui, i| {
+            let item = &data.visible[i];
             ui.horizontal(|ui| {
-                ui.label(text(glyph(&item.model), 22., GREEN));
-                if ui
-                    .add_sized(
-                        [(ui.available_width() * 0.49).max(80.), 36.],
-                        Button::new(text(&item.title, 15., INK))
-                            .truncate()
-                            .frame_when_inactive(false),
-                    )
-                    .clicked()
-                {
+                ui.label(text(glyph(&item.model), 22., t.foreground));
+                let width = (ui.available_width() * 0.49).max(80.);
+                let title = ui.allocate_ui(vec2(width, 36.), |ui| {
+                    let title = quiet(ui, &item.title, t.foreground);
+                    ui.add_space((width - title.rect.width()).max(0.));
+                    title
+                });
+                if title.inner.clicked() {
                     self.select(item);
                 }
                 muted(
@@ -532,9 +515,10 @@ impl Shell {
                 });
             });
             divider(ui);
-        }
+        });
     }
     fn document(&mut self, ui: &mut Ui, doc: &Document, wide: bool) {
+        let t = Tokens::of(ui);
         let model_id = &doc.header.document_type;
         let Some(model) = self.session.models.get(model_id) else {
             ui.label("Model unavailable");
@@ -542,11 +526,11 @@ impl Shell {
         };
         let model_name = model.name.clone();
         ui.horizontal(|ui| {
-            ui.label(text(glyph(model_id), 19., GREEN));
+            ui.label(text(glyph(model_id), 20., t.foreground));
             ui.label(text(
                 format!("{}  ·  v{}", model_name, doc.version()),
                 13.,
-                MUTED,
+                t.muted_foreground,
             ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if tool(ui, icon::COPY, "Duplicate document").clicked() {
@@ -567,47 +551,28 @@ impl Shell {
                     ui.label(text(
                         format!("{}  {status}", icon::CHECK_CIRCLE),
                         12.,
-                        GREEN,
+                        t.foreground,
                     ));
                 }
             });
         });
         ui.horizontal(|ui| {
-            ui.add(Label::new(text(&doc.header.name, 30., INK).strong()).wrap());
-            if tool(ui, icon::PENCIL_SIMPLE, "Rename").clicked() {
+            ui.add(Label::new(weighted(&doc.header.name, 24., 600., t.foreground)).wrap());
+            if tool(ui, icon::PENCIL, "Rename").clicked() {
                 self.open(Dialog::Rename(doc.key(), doc.header.name.clone()));
             }
         });
         ui.add_space(6.);
-        ui.horizontal_wrapped(|ui| {
-            for (tab, name) in [
-                (Tab::Editor, "Editor"),
-                (Tab::Actions, "Actions"),
-                (Tab::State, "State"),
-                (Tab::History, "History"),
-            ] {
-                if wide && tab == Tab::History {
-                    continue;
-                }
-                let selected = self.tab == tab;
-                if ui
-                    .add(
-                        Button::new(text(name, 13.5, if selected { GREEN } else { MUTED }))
-                            .fill(if selected { PALE } else { WHITE })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(6),
-                    )
-                    .clicked()
-                {
-                    self.tab = tab;
-                }
-            }
-            if ui.available_width() > 85. {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    muted(ui, format!("{}  {}", icon::GIT_BRANCH, doc.header.branch));
-                });
-            }
-        });
+        let mut items = vec![
+            (Tab::Editor, "Editor"),
+            (Tab::Actions, "Actions"),
+            (Tab::State, "State"),
+        ];
+        if !wide {
+            items.push((Tab::History, "History"));
+        }
+        tabs(ui, &mut self.tab, &items);
+        muted(ui, format!("{} {}", icon::BRANCH, doc.header.branch));
         divider(ui);
         ui.add_space(12.);
         let Some(model) = self.session.models.get(model_id) else {
@@ -636,6 +601,12 @@ impl Shell {
                     let mut rect = ui.clip_rect();
                     rect.min = ui.cursor().min.max(rect.min);
                     rect.max.x = rect.max.x.min(ui.max_rect().max.x);
+                    if self.errors.is_some() {
+                        match above_toast(ui.ctx(), Id::unique("error")) {
+                            Some(y) => rect.max.y = rect.max.y.min(y).max(rect.min.y + 20.),
+                            None => ui.ctx().request_repaint(),
+                        }
+                    }
                     self.web.rect = Some(rect.shrink(2.));
                     ui.allocate_space(rect.size().max(vec2(1., 1.)));
                 } else if let Some(make) = self.factories.get(model_id) {
@@ -709,7 +680,30 @@ impl Shell {
         }
     }
 }
+/// Add only the rows that the user can see, each `height` points high, in a
+/// scroll area. `line` is the height of a second widget in each row, or 0.
+fn rows(ui: &mut Ui, count: usize, height: f32, line: f32, mut add: impl FnMut(&mut Ui, usize)) {
+    let gap = ui.spacing().item_spacing.y;
+    let step = height + gap + if line > 0. { line + gap } else { 0. };
+    let top = ui.cursor().top();
+    let seen = ui.clip_rect();
+    let first = ((seen.top() - top) / step).floor().max(0.) as usize;
+    let last = ((seen.bottom() - top) / step).ceil().max(0.) as usize;
+    let (first, last) = (first.min(count), last.min(count));
+    let space = |ui: &mut Ui, rows: usize| {
+        if rows > 0 {
+            ui.allocate_space(vec2(0., rows as f32 * step - gap));
+        }
+    };
+    space(ui, first);
+    for i in first..last {
+        // The number of the first visible row must not change the IDs.
+        ui.push_id(i, |ui| add(ui, i));
+    }
+    space(ui, count - last);
+}
 fn state_fields(ui: &mut Ui, state: &Value) {
+    let t = Tokens::of(ui);
     if let Some(fields) = state.as_object() {
         for (k, v) in fields {
             label(ui, k);
@@ -717,14 +711,19 @@ fn state_fields(ui: &mut Ui, state: &Value) {
                 Value::String(s) => s.clone(),
                 v => serde_json::to_string_pretty(v).unwrap_or_default(),
             };
-            ui.add(Label::new(text(value, 15., INK)).wrap().selectable(true));
+            ui.add(
+                Label::new(text(value, 14., t.foreground))
+                    .wrap()
+                    .selectable(true),
+            );
             divider(ui);
         }
     }
 }
 fn activity(ui: &mut Ui, data: &Snapshot) {
+    let t = Tokens::of(ui);
     ui.horizontal(|ui| {
-        ui.label(text("Activity", 17., INK).strong());
+        ui.label(weighted("Activity", 16., 600., t.foreground));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             pill(ui, &data.operations.len().to_string());
         });
@@ -738,25 +737,26 @@ fn activity(ui: &mut Ui, data: &Snapshot) {
             .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
             .unwrap_or_default();
         let color = if op.error.is_some() || op.denied_reason.is_some() {
-            WARN
+            t.destructive
         } else if op.action.scope == "document" {
-            MUTED
+            t.muted_foreground
         } else {
-            GREEN
+            t.foreground
         };
         ui.horizontal_top(|ui| {
             ui.label(text(
                 if op.error.is_some() {
-                    icon::WARNING_CIRCLE
+                    icon::ERROR
                 } else {
-                    icon::CIRCLE_DASHED
+                    icon::RING
                 },
                 16.,
                 color,
             ));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.;
-                let title = ui.add(Label::new(text(title, 14., INK)).sense(Sense::click()));
+                let title =
+                    ui.add(Label::new(text(title, 14., t.foreground)).sense(Sense::click()));
                 if title.clicked() {
                     ui.ctx()
                         .copy_text(serde_json::to_string_pretty(op).unwrap_or_default());
@@ -769,15 +769,15 @@ fn activity(ui: &mut Ui, data: &Snapshot) {
                     .or_else(|| op.action.input.get("label"))
                     .and_then(Value::as_str)
                 {
-                    ui.add(Label::new(text(s, 12., MUTED)).truncate());
+                    ui.add(Label::new(text(s, 12., t.muted_foreground)).truncate());
                 }
                 if let Some(reason) = op.error.as_ref().or(op.denied_reason.as_ref()) {
-                    ui.label(text(reason, 12., WARN));
+                    ui.label(text(reason, 12., t.destructive));
                 }
                 ui.label(text(
                     format!("{}  ·  {}", op.action.scope, date(&op.timestamp_utc_ms)),
                     12.,
-                    FAINT,
+                    t.muted_foreground,
                 ));
             });
         });
@@ -786,15 +786,8 @@ fn activity(ui: &mut Ui, data: &Snapshot) {
     divider(ui);
     if let Some(d) = &data.selected {
         label(ui, "Document ID");
-        if ui
-            .add(
-                Button::new(text(
-                    format!("{}   {}", terse(&d.header.id), icon::COPY),
-                    12.,
-                    GREEN,
-                ))
-                .frame(false),
-            )
+        let copy = format!("{} {}", terse(&d.header.id), icon::COPY);
+        if quiet(ui, copy, t.foreground)
             .on_hover_text(&d.header.id)
             .clicked()
         {
@@ -804,6 +797,7 @@ fn activity(ui: &mut Ui, data: &Snapshot) {
 }
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let t = Tokens::of(ui);
         self.updates();
         self.web.rect = None;
         let ctx = ui.ctx().clone();
@@ -820,7 +814,7 @@ impl eframe::App for Shell {
                 .resizable(false)
                 .frame(
                     Frame::new()
-                        .fill(TINT)
+                        .fill(t.muted)
                         .inner_margin(Margin::symmetric(15, 22)),
                 )
                 .show(ui, |ui| self.sidebar(ui));
@@ -830,7 +824,7 @@ impl eframe::App for Shell {
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(WHITE)
+                    .fill(t.background)
                     .inner_margin(Margin::symmetric(20, 15)),
             )
             .show(ui, |ui| self.header(ui));
@@ -844,7 +838,7 @@ impl eframe::App for Shell {
                 .resizable(false)
                 .frame(
                     Frame::new()
-                        .fill(WHITE)
+                        .fill(t.background)
                         .inner_margin(Margin::symmetric(21, 27)),
                 )
                 .show(ui, |ui| {
@@ -856,18 +850,10 @@ impl eframe::App for Shell {
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(WHITE)
+                    .fill(t.background)
                     .inner_margin(Margin::symmetric(if width < 910. { 18 } else { 36 }, 26)),
             )
             .show(ui, |ui| {
-                if let Some(error) = self.errors.clone() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(text(error, 14., WARN));
-                        if tool(ui, icon::X, "Dismiss").clicked() {
-                            self.errors = None;
-                        }
-                    });
-                }
                 let data = self.data.clone();
                 ScrollArea::vertical()
                     .id_salt(("editor", &data.prefs.selected))
@@ -882,6 +868,11 @@ impl eframe::App for Shell {
                         }
                     });
             });
+        if let Some(error) = &self.errors
+            && toast(&ctx, Id::unique("error"), Notice::Warning, error)
+        {
+            self.errors = None;
+        }
         if let Some(dialog) = &mut self.dialog
             && dialog.show(
                 &ctx,
@@ -918,13 +909,57 @@ impl eframe::App for Shell {
         {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        if let Some(still) = &mut self.still {
+            still.step(&ctx);
+        }
     }
     fn raw_input_hook(&mut self, _ctx: &Context, raw: &mut RawInput) {
         if let Some(test) = &mut self.smoke {
             test.inject(raw);
         }
+        if let Some(still) = &self.still {
+            still.inject(raw);
+        }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.send(Command::Close);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_adds_only_the_rows_in_the_window() {
+        let ctx = Context::default();
+        crate::theme::configure(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400., 300.));
+        let mut seen = vec![];
+        let mut full = 0.;
+        for offset in [0., 100_000.] {
+            let input = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                seen.clear();
+                let list = ScrollArea::vertical().vertical_scroll_offset(offset);
+                let output = list.show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.;
+                    rows(ui, 10_000, 36., 0., |ui, i| {
+                        seen.push(i);
+                        ui.allocate_space(vec2(100., 36.));
+                    });
+                });
+                full = output.content_size.y;
+            });
+            output.textures_delta.clear();
+            let first = (offset / 40.) as usize;
+            assert!(seen.contains(&(first + 1)), "{seen:?}");
+            assert!(seen.len() < 12, "{seen:?}");
+            // The scroll bar covers the rows that are not there.
+            assert!((full - (10_000. * 40. - 4.)).abs() < 1., "{full}");
+        }
     }
 }

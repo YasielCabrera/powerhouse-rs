@@ -445,6 +445,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut notices = Notices::default();
         notices.cargo(&root.join("../ph-window"), &compiler()?.0, &[])?;
+        notices.cargo(&root.join("../ph-desktop"), &compiler()?.0, &[])?;
         notices.cargo(&root.join("../ph-connect-worker"), WASM, &[])?;
         assert_eq!(notices.unknown(), Vec::<&str>::new());
         let list = notices.render("LICENSE.txt")?;
@@ -453,6 +454,9 @@ mod tests {
             "axum 0.8",
             "egui 0.",
             "graphiql 4.1.2: MIT",
+            // The font and a part of the icons of ph-desktop.
+            "@fontsource-variable/inter 5.3.0: OFL-1.1",
+            "lucide-react 1.16.0: ISC",
         ] {
             assert!(list.contains(package), "{package}");
         }
