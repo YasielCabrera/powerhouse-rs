@@ -40,6 +40,9 @@ pub struct NodeOptions {
     pub timeout: Duration,
     pub max_frame_bytes: usize,
     pub heap_mb: u32,
+    /// End the process after this time without a call. The next call starts it
+    /// again, which takes a part of a second. None keeps it.
+    pub idle: Option<Duration>,
     /// Where the console of the package goes.
     pub output: Output,
     /// The package that the log names. The default is the module.
@@ -110,6 +113,7 @@ impl Default for NodeOptions {
             timeout: Duration::from_secs(10),
             max_frame_bytes: 16 * 1024 * 1024,
             heap_mb: 256,
+            idle: None,
             output: Output::Log,
             package: None,
             environment: BTreeMap::new(),
@@ -202,13 +206,12 @@ impl NodeOptions {
             let package = self.package.clone().unwrap_or_else(|| specifier.to_owned());
             host.on_crash(move || crashed.report(&package, "models"));
         }
-        host_models(host)
+        host_models(host.shared(self.idle)?)
     }
 }
 
 /// Bind the models of a host that replaces its engine after a fault.
-fn host_models<E: Engine + 'static>(host: Host<E>) -> Result<Vec<Model>> {
-    let host = Arc::new(host);
+fn host_models<E: Engine + 'static>(host: Arc<Host<E>>) -> Result<Vec<Model>> {
     let calls = host.clone();
     let models = bind(host.models().clone(), move |request| calls.call(request))?;
     Ok(models
