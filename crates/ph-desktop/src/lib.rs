@@ -1,13 +1,14 @@
 //! Embedded Powerhouse desktop with a native editor API.
 pub use eframe::{self, egui};
 pub use ph_sdk as sdk;
-#[doc(hidden)]
-pub use smoke::Still;
 pub use smoke::capture as save_frame;
 pub use smoke::drive_test_input;
+#[doc(hidden)]
+pub use smoke::{Step, Still};
 pub mod account;
 mod catalog;
 mod dialogs;
+mod downloads;
 mod editor;
 mod editor_bridge;
 mod editor_files;
@@ -54,11 +55,14 @@ pub struct Picture {
     pub look: theme::Look,
     /// The names of the drives in a new workspace.
     pub drives: Vec<String>,
-    /// The place to show: `settings`, or the name of a drive. The start screen
-    /// without it.
+    /// The folders and documents in them. `Drive/Folder/` is a folder, and
+    /// `Drive/Folder/Name|lab/sprint` is a document of this model.
+    pub entries: Vec<String>,
+    /// The place to show: `settings`, or the name of a drive with the folders
+    /// below it, such as `Drive/Folder`. The start screen without it.
     pub page: Option<String>,
-    /// Where the pointer is.
-    pub pointer: Option<egui::Pos2>,
+    /// What the person does before the picture.
+    pub steps: Vec<Step>,
 }
 
 type EditorFactory = Box<dyn Fn() -> Box<dyn Editor>>;
@@ -209,7 +213,7 @@ impl Desktop {
         let picture = self.picture.take();
         let still = picture
             .as_ref()
-            .map(|picture| smoke::Still::new(picture.file.clone()).pointer(picture.pointer));
+            .map(|picture| smoke::Still::new(picture.file.clone()).steps(picture.steps.clone()));
         let page = picture.as_ref().and_then(|picture| picture.page.clone());
         let settings = page.as_deref() == Some("settings");
         self.min_size = [360., 480.];
@@ -219,12 +223,11 @@ impl Desktop {
                     return Ok(());
                 };
                 ws.prefs.look = picture.look;
-                for name in picture.drives {
-                    let client = &ws.runtime.client;
-                    let drive = client.create_named(ph_drive::DRIVE, &name).await?;
-                    if page.as_ref() == Some(&name) {
-                        ws.prefs.drive = Some(drive.key());
-                    }
+                let folders = fill(ws, &picture).await?;
+                let place = picture.page.and_then(|page| folders.get(&page).cloned());
+                if let Some((drive, folder)) = place {
+                    ws.prefs.drive = Some(drive);
+                    ws.prefs.folder = folder;
                 }
                 Ok(())
             },
@@ -359,6 +362,35 @@ impl Desktop {
         rt.shutdown_timeout(Duration::from_millis(200));
         result.map_err(|e| anyhow::anyhow!("desktop event loop: {e}"))
     }
+}
+
+/// The drive and the folder at each path.
+type Places = std::collections::BTreeMap<String, (ph_sdk::DocumentKey, Option<String>)>;
+/// Create what a picture shows.
+async fn fill(ws: &Workspace, picture: &Picture) -> Result<Places> {
+    let client = &ws.runtime.client;
+    let mut places = Places::new();
+    for name in &picture.drives {
+        let drive = client.create_named(ph_drive::DRIVE, name).await?;
+        places.insert(name.clone(), (drive.key(), None));
+    }
+    for entry in &picture.entries {
+        let (path, model) = match entry.split_once('|') {
+            Some((path, model)) => (path, Some(model)),
+            None => (entry.trim_end_matches('/'), None),
+        };
+        let (above, name) = path.rsplit_once('/').context("an entry needs a drive")?;
+        let place = places.get(above);
+        let (drive, folder) = place.with_context(|| format!("no {above}"))?.clone();
+        let space = client.drive(&drive);
+        if let Some(model) = model {
+            space.create(model, name, folder.as_deref()).await?;
+        } else {
+            let folder = space.mkdir(name, folder.as_deref()).await?;
+            places.insert(path.into(), (drive, Some(folder.id)));
+        }
+    }
+    Ok(places)
 }
 
 /// Ctrl+C and `ph-rs stop` close the window as a person does, so that the

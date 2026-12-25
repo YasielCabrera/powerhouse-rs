@@ -16,7 +16,6 @@ use crate::{
         ARCHIVES, Command, Item, Preferences, Snapshot, archive_name, is_archive, is_drive,
     },
 };
-use ph_drive::Node;
 use ph_sdk::{Document, DocumentKey};
 use serde_json::Value;
 use std::{
@@ -29,6 +28,7 @@ use std::{
 pub(crate) mod assets;
 mod document;
 mod documents;
+mod drive;
 mod home;
 mod rail;
 mod settings;
@@ -46,6 +46,8 @@ enum Page {
     Document,
     Settings,
 }
+/// How long a message stays that closes itself.
+const TOLD: Duration = Duration::from_secs(5);
 /// A command that ends before this gets no message.
 const SHOW_JOB: Duration = Duration::from_millis(300);
 
@@ -61,7 +63,7 @@ pub(crate) struct Shell {
     session: Session,
     data: Arc<Snapshot>,
     history: History,
-    /// The drives in the order of the rail.
+    explorer: drive::Explorer,
     gradient: home::Gradient,
     assets: Assets,
     /// The open entry of the settings. The session does not remember it.
@@ -76,6 +78,8 @@ pub(crate) struct Shell {
     web: crate::web::Editors,
     saved: Option<Instant>,
     pub(crate) errors: Option<String>,
+    /// Messages that close themselves.
+    told: Vec<(Notice, String, Instant)>,
     sync: BTreeMap<String, std::result::Result<String, String>>,
     /// The servers with an exchange that the window shows.
     syncing: BTreeSet<String>,
@@ -101,6 +105,7 @@ impl Shell {
             history,
             session,
             data,
+            explorer: Default::default(),
             gradient: Default::default(),
             assets: Default::default(),
             settings: None,
@@ -114,6 +119,7 @@ impl Shell {
             editors: BTreeMap::new(),
             saved: None,
             errors: None,
+            told: vec![],
             sync: Default::default(),
             syncing: Default::default(),
             jobs: vec![],
@@ -145,7 +151,11 @@ impl Shell {
                     self.errors = None;
                     self.saved = Some(Instant::now());
                 }
+                Update::Told(notice, message) => {
+                    self.told.push((notice, message, Instant::now()));
+                }
                 Update::Error(error) => {
+                    self.explorer.settle(false);
                     self.errors = Some(error);
                 }
                 Update::Snapshot(data) => {
@@ -165,9 +175,12 @@ impl Shell {
                         (selected.clone(), drive.clone())
                     };
                     let next = place(&data);
-                    if next != place(&self.data) && next != (None, None) {
+                    let moved = next != place(&self.data);
+                    if moved && next != (None, None) {
                         self.settings = None;
                     }
+                    let folder = data.prefs.folder != self.data.prefs.folder;
+                    self.explorer.settle(moved || folder);
                     self.history.follow(&data);
                     self.data = data;
                 }
@@ -205,7 +218,7 @@ impl Shell {
         }
     }
     fn open(&mut self, dialog: Dialog) {
-        self.dialog = Some(DialogState::new(dialog, &self.session.models));
+        self.dialog = Some(DialogState::new(dialog));
     }
     pub(crate) fn open_settings(&mut self) {
         self.settings.get_or_insert_default();
@@ -283,7 +296,11 @@ impl Shell {
         {
             ctx.request_repaint_after(SHOW_JOB);
         }
-        if self.errors.is_none() && self.slow_jobs().next().is_none() {
+        self.told.retain(|(.., since)| since.elapsed() < TOLD);
+        if let Some((.., since)) = self.told.first() {
+            ctx.request_repaint_after(TOLD.saturating_sub(since.elapsed()));
+        }
+        if self.errors.is_none() && self.told.is_empty() && self.slow_jobs().next().is_none() {
             return;
         }
         let (closed, cancelled) = corner(ctx, Id::unique("notices"), |ui| {
@@ -294,6 +311,12 @@ impl Shell {
                     cancelled = Some(job.id);
                 }
             }
+            let mut index = 0;
+            self.told.retain(|(notice, message, _)| {
+                index += 1;
+                let body = |ui: &mut Ui| toast_body(ui, *notice, message);
+                !ui.push_id(("told", index), body).inner
+            });
             let error = self.errors.as_ref();
             let closed = error.is_some_and(|error| toast_body(ui, Notice::Warning, error));
             (closed, cancelled)
@@ -306,11 +329,11 @@ impl Shell {
         }
     }
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.dialog.is_some() || ctx.egui_wants_keyboard_input() {
+        if self.dialog.is_some() || ctx.text_edit_focused() {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
-            self.open(Dialog::New)
+            self.open(Dialog::New { protect: false });
         }
         if let Some(doc) = &self.data.selected {
             if self.data.redo
@@ -351,8 +374,24 @@ impl Shell {
         self.rail(ui);
         match (self.page(), self.settings) {
             (Page::Settings, Some(tab)) => self.plain(ui, |shell, ui| shell.settings(ui, tab)),
-            (Page::Document | Page::Drive, _) => self.content(ui),
+            (Page::Document, _) => self.content(ui),
+            (Page::Drive, _) => self.plain(ui, |shell, ui| shell.drive(ui)),
             _ => self.plain(ui, |shell, ui| shell.home(ui)),
+        }
+    }
+    /// What is in front of the page.
+    fn above(&mut self, ctx: &Context) {
+        self.notices(ctx);
+        if let Some(dialog) = &mut self.dialog
+            && dialog.show(
+                ctx,
+                &self.data,
+                &self.session.models,
+                &self.session.commands,
+                &self.sync,
+            )
+        {
+            self.dialog = None;
         }
     }
     /// A page that draws all of its room itself.
@@ -362,7 +401,7 @@ impl Shell {
             .frame(frame)
             .show(ui, |ui| add(self, ui));
     }
-    /// A document or a drive below its header, with the history at the side.
+    /// A document below its header, with the history at the side.
     fn content(&mut self, ui: &mut Ui) {
         let t = Tokens::of(ui);
         let frame = |x, y| {
@@ -399,8 +438,6 @@ impl Shell {
                         ui.set_width(ui.available_width());
                         if let Some(doc) = &data.selected {
                             self.document(ui, doc, wide);
-                        } else {
-                            self.drive(ui);
                         }
                     });
             });
@@ -418,18 +455,7 @@ impl eframe::App for Shell {
         });
         self.import_dropped(dropped);
         self.window(ui);
-        self.notices(&ctx);
-        if let Some(dialog) = &mut self.dialog
-            && dialog.show(
-                &ctx,
-                &self.data,
-                &self.session.models,
-                &self.session.commands,
-                &self.sync,
-            )
-        {
-            self.dialog = None;
-        }
+        self.above(&ctx);
         if let Err(error) = self.web.present(
             frame,
             &ctx,
@@ -469,7 +495,7 @@ impl eframe::App for Shell {
         if let Some(measure) = &mut self.measure {
             measure.inject(raw);
         }
-        if let Some(still) = &self.still {
+        if let Some(still) = &mut self.still {
             still.inject(raw);
         }
     }

@@ -109,6 +109,13 @@ pub enum Command {
     SaveAttachment(DocumentKey, String, PathBuf),
     Import(PathBuf),
     Export(DocumentKey, PathBuf),
+    /// Ask where to save this document, and write it there.
+    Download(DocumentKey),
+    /// The same for a folder of the open drive, as a zip file.
+    DownloadFolder {
+        id: String,
+        name: String,
+    },
     Refresh,
     Close,
 }
@@ -334,7 +341,7 @@ impl Workspace {
         self.revision = self.runtime.store().commit(batch).await?.revisions[0];
         Ok(())
     }
-    fn drive(&self) -> Result<ph_sdk::Drive> {
+    pub(crate) fn drive(&self) -> Result<ph_sdk::Drive> {
         Ok(self
             .runtime
             .client
@@ -641,7 +648,9 @@ impl Workspace {
             | Command::Attach(..)
             | Command::SaveAttachment(..)
             | Command::Import(_)
-            | Command::Export(..) => unreachable!("`begin` gives these a task"),
+            | Command::Export(..)
+            | Command::Download(_)
+            | Command::DownloadFolder { .. } => unreachable!("`begin` gives these a task"),
         }
         let place = |prefs: &Preferences| {
             let Preferences {
@@ -731,7 +740,10 @@ pub fn archive_name(doc: &Document, model: Option<&ModelInfo>) -> String {
     } else {
         model.map(|m| m.extension.as_str())
     };
-    let name = match doc.header.name.as_str() {
+    file_name(&doc.header.name, extension)
+}
+pub(crate) fn file_name(name: &str, extension: Option<&str>) -> String {
+    let name = match name {
         "" => "Untitled",
         name => name,
     };

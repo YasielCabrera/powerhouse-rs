@@ -5,10 +5,11 @@ use crate::{
     egui::*,
     workspace::{Command, Snapshot},
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use std::{
-    path::PathBuf,
-    sync::mpsc::Sender,
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc::Sender},
     time::{Duration, Instant},
 };
 const TITLE: &str = "Verify the release build";
@@ -321,9 +322,56 @@ pub struct Still {
     frames: usize,
     start: Instant,
     done: bool,
-    pointer: Option<Pos2>,
-    /// Since when the pointer rests.
+    steps: VecDeque<Step>,
+    /// Whether the person did something before the picture.
+    acts: bool,
+    pointer: Pos2,
+    held: Vec<PathBuf>,
+    /// The last step.
     rests: Instant,
+}
+/// Something that a person does before a picture.
+#[derive(Clone, Debug)]
+pub enum Step {
+    Move(Pos2),
+    /// Press the button of the mouse, or let it go.
+    Button(bool),
+    Key(Key),
+    Type(String),
+    /// Hold files above the window.
+    Hold(Vec<PathBuf>),
+    Drop(Vec<PathBuf>),
+}
+/// A file of `Step::Drop`.
+#[derive(Debug)]
+pub(crate) struct Dropped(pub PathBuf);
+impl DroppedFile for Dropped {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn bytes(&self) -> std::result::Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|error| error.to_string())
+    }
+}
+impl std::str::FromStr for Step {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        let (name, rest) = value.split_once(' ').unwrap_or((value, ""));
+        let files = || rest.split('|').map(PathBuf::from).collect();
+        Ok(match name {
+            "move" => {
+                let (x, y) = rest.split_once(' ').context("two numbers")?;
+                Self::Move(pos2(x.parse()?, y.parse()?))
+            }
+            "down" => Self::Button(true),
+            "up" => Self::Button(false),
+            "key" => Self::Key(Key::from_name(rest).context("unknown key")?),
+            "type" => Self::Type(rest.into()),
+            "hold" => Self::Hold(files()),
+            "drop" => Self::Drop(files()),
+            other => anyhow::bail!("unknown step {other}"),
+        })
+    }
 }
 impl Still {
     pub fn new(file: PathBuf) -> Self {
@@ -332,34 +380,76 @@ impl Still {
             frames: 0,
             start: Instant::now(),
             done: false,
-            pointer: None,
+            steps: VecDeque::new(),
+            acts: false,
+            pointer: Pos2::ZERO,
+            held: vec![],
             rests: Instant::now(),
         }
     }
-    pub fn pointer(mut self, at: Option<Pos2>) -> Self {
-        self.pointer = at;
+    pub fn steps(mut self, steps: Vec<Step>) -> Self {
+        self.acts = !steps.is_empty();
+        self.steps = steps.into();
         self
     }
-    pub fn inject(&self, input: &mut RawInput) {
-        // egui wants to see it move and then rest.
-        let moves = self.pointer.filter(|_| self.frames < 5);
-        let at = moves.map(|at| at + vec2(self.frames as f32 / 5., 0.));
-        drive_test_input(
-            input,
-            &mut at.map(Event::PointerMoved).into_iter().collect(),
-        );
+    pub fn inject(&mut self, input: &mut RawInput) {
+        // The window has time to show the result of each step.
+        let next = self.frames > 10 && self.frames.is_multiple_of(6);
+        let mut events = vec![];
+        let mut dropped = vec![];
+        let step = if next { self.steps.pop_front() } else { None };
+        if step.is_some() {
+            self.rests = Instant::now();
+        }
+        match step {
+            Some(Step::Move(at)) => {
+                self.pointer = at;
+                events.push(Event::PointerMoved(at));
+            }
+            Some(Step::Button(pressed)) => events.push(Event::PointerButton {
+                pos: self.pointer,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }),
+            Some(Step::Key(key)) => {
+                events.extend([true, false].map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }));
+            }
+            Some(Step::Type(text)) => events.push(Event::Text(text)),
+            Some(Step::Hold(files)) => self.held = files,
+            Some(Step::Drop(files)) => {
+                self.held.clear();
+                dropped = files;
+            }
+            None => (),
+        }
+        drive_test_input(input, &mut events);
+        let files = self.held.iter();
+        let files = files.map(|path| HoveredFile {
+            path: Some(path.clone()),
+            ..Default::default()
+        });
+        input.hovered_files = files.collect();
+        input.dropped_files = dropped
+            .into_iter()
+            .map(|path| Arc::new(Dropped(path)) as _)
+            .collect();
     }
     /// Call this at the end of each frame.
     pub fn step(&mut self, ctx: &Context) {
         self.frames += 1;
-        if self.frames <= 5 {
-            self.rests = Instant::now();
-        }
         // The first frames measure texts, open what the screen shows and let
         // it appear.
         let ready = self.frames > 20
             && self.start.elapsed() > Duration::from_millis(600)
-            && (self.pointer.is_none() || self.rests.elapsed() > Duration::from_millis(1500));
+            && self.steps.is_empty()
+            && (!self.acts || self.rests.elapsed() > Duration::from_millis(1500));
         if ready && !self.done {
             self.done = true;
             let (file, window) = (self.file.clone(), ctx.clone());

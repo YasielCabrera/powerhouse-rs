@@ -30,6 +30,7 @@ const { values: options } = parseArgs({
     site: { type: "string" },
     output: { type: "string", default: "target/look" },
     screen: { type: "string", multiple: true },
+    theme: { type: "string", multiple: true, default: ["light", "dark"] },
   },
 });
 const source = process.env.PH_TS_SOURCE;
@@ -57,9 +58,30 @@ const [wide, narrow] = [
   [1200, 780],
   [480, 700],
 ];
+/** What is in the drives, as the native example reads it. */
+const long = "that is much too long for its tile";
+const entries = {
+  "Product studio": [
+    ...["Reports/", "Reports/2026/", "Research/", "Archive/"],
+    "Reports/2026/First quarter|lab/sprint",
+    ...["Release plan", "Budget", "Team notes", "Interviews", "Roadmap"].map(
+      (name) => `${name}|lab/sprint`,
+    ),
+    ...["Photos", "Contracts"].map((name) => `${name}|lab/files`),
+  ],
+  "A drive with a very long name": [
+    `A folder with a name ${long}/`,
+    `A folder with a name ${long}/And another one below it with a long name/`,
+    `A folder with a name ${long}/And another one below it with a long name/Third/`,
+    `A document with a name ${long}|lab/sprint`,
+  ],
+};
+/** The steps for a click at this place. */
+const click = (x, y) => [`move ${x} ${y}`, "down", "up"];
+const studio = { drives: 3, page: "Product studio" };
 /** Each screen has the size of its window. The ones of the whole window also
- * have the number of drives, and can have the page and the place of the
- * pointer. The workspace of Connect gets its drives one after the other, so
+ * have the number of drives, and can have the page and what the person does
+ * there. The workspace of Connect gets its drives one after the other, so
  * these are in the order of that number. */
 const screens = {
   controls: { size: [1100, 880] },
@@ -69,10 +91,60 @@ const screens = {
   "start-no-drives-narrow": { size: narrow, drives: 0 },
   start: { size: wide, drives: 3 },
   "start-narrow": { size: narrow, drives: 3 },
-  "start-tooltip": { size: wide, drives: 3, pointer: [29, 96] },
-  "start-tile": { size: wide, drives: 3, pointer: [541, 128] },
-  "start-login": { size: wide, drives: 3, pointer: [29, 701] },
-  "drive-rail": { size: wide, drives: 3, page: "Research" },
+  "start-tooltip": { size: wide, drives: 3, steps: ["move 29 96"] },
+  "start-tile": { size: wide, drives: 3, steps: ["move 541 128"] },
+  "start-login": { size: wide, drives: 3, steps: ["move 29 701"] },
+  "drive-empty": { size: wide, drives: 3, page: "Research" },
+  drive: { size: wide, ...studio },
+  "drive-narrow": { size: narrow, ...studio },
+  "drive-folder": {
+    size: wide,
+    drives: 3,
+    page: "Product studio/Reports/2026",
+  },
+  "drive-long-names": {
+    size: wide,
+    drives: 3,
+    page: "A drive with a very long name",
+  },
+  "drive-long-path": {
+    size: narrow,
+    drives: 3,
+    page: entries["A drive with a very long name"][2]
+      .replace(/^/, "A drive with a very long name/")
+      .slice(0, -1),
+  },
+  "drive-hover-file": { size: wide, ...studio, steps: ["move 200 230"] },
+  "drive-folder-menu": { size: wide, ...studio, steps: click(320, 122) },
+  "drive-file-menu": { size: wide, ...studio, steps: click(326, 234) },
+  "drive-rename-folder": {
+    size: wide,
+    ...studio,
+    steps: [...click(320, 122), ...click(320, 229)],
+  },
+  "drive-rename-file": {
+    size: wide,
+    ...studio,
+    steps: [...click(326, 234), ...click(326, 341)],
+  },
+  "drive-new-folder": { size: wide, ...studio, steps: click(300, 24) },
+  "drive-new-document": { size: wide, ...studio, steps: click(1100, 178) },
+  "drive-delete-folder": {
+    size: wide,
+    ...studio,
+    steps: [...click(320, 122), ...click(320, 266)],
+  },
+  "drive-drag": {
+    size: wide,
+    ...studio,
+    steps: [
+      "move 200 234",
+      "down",
+      "move 260 200",
+      "move 460 130",
+      "move 470 125",
+    ],
+  },
   settings: { size: wide, drives: 3, page: "settings" },
   "start-many-drives": { size: wide, drives: drives.length },
   "start-many-drives-narrow": { size: narrow, drives: drives.length },
@@ -165,8 +237,54 @@ async function gallery(page, origin, _screen, name) {
   await page.goto(`${origin}/look#${name}`);
   await page.waitForSelector("#ready", { state: "attached", timeout: 10000 });
 }
+const filled = new Set();
+/** The same content as in the native window. */
+async function fill(page, drive) {
+  if (filled.has(drive) || !entries[drive]) return;
+  filled.add(drive);
+  await page.evaluate(
+    async ([drive, entries]) => {
+      const { read, write } = window.ph.reactorClient;
+      const type = "powerhouse/document-drive";
+      const { results } = await read.find({ type });
+      const { id } = results.find(({ header }) => header.name === drive).header;
+      const folders = new Map();
+      for (const entry of entries) {
+        const [path, model] = entry.replace(/\/$/, "").split("|");
+        const at = path.lastIndexOf("/");
+        const [above, name] = [
+          path.slice(0, Math.max(at, 0)),
+          path.slice(at + 1),
+        ];
+        const parent = folders.get(above);
+        if (!model) {
+          const folder = await write.drives.addFolder(id, name, parent);
+          await folder.readable;
+          folders.set(path, folder.nodeId);
+          continue;
+        }
+        const draft = await read.newDocument(model);
+        draft.header.name = name;
+        await (
+          await write.drives.addFile(id, draft, parent)
+        ).readable;
+      }
+    },
+    [drive, entries[drive]],
+  );
+}
+async function act(page, step) {
+  const [name, ...rest] = step.split(" ");
+  const value = rest.join(" ");
+  if (name === "move") await page.mouse.move(...rest.map(Number));
+  if (name === "down") await page.mouse.down();
+  if (name === "up") await page.mouse.up();
+  if (name === "key") await page.keyboard.press(value);
+  if (name === "type") await page.keyboard.type(value);
+  await page.waitForTimeout(200);
+}
 /** The whole window, in the same browser profile as the screens before it. */
-async function start(page, origin, { drives: count, page: place, pointer }) {
+async function start(page, origin, { drives: count, page: place }) {
   await page.goto(origin);
   const tile = (name) => page.getByRole("heading", { name, exact: true });
   await tile("Create New Drive").waitFor();
@@ -176,14 +294,21 @@ async function start(page, origin, { drives: count, page: place, pointer }) {
     await field.pressSequentially(name);
     await page.getByRole("button", { name: "Create new drive" }).click();
     await page.waitForURL((url) => url.pathname !== "/");
+    await fill(page, name);
     await page.goto(origin);
     await tile(name).waitFor();
   }
   if (place === "settings")
     await page.getByRole("link", { name: "Settings" }).click();
-  else if (place) await tile(place).click();
+  else if (place) {
+    const [drive, ...folders] = place.split("/");
+    await tile(drive).click();
+    for (const folder of folders)
+      await page.getByText(folder, { exact: true }).first().click();
+  }
   await page.evaluate(() => document.activeElement?.blur());
-  return pointer;
+  const { width, height } = page.viewportSize();
+  await page.mouse.move(width - 1, height - 1);
 }
 
 let server, browser;
@@ -210,7 +335,7 @@ try {
   const [line] = await once(lines, "line", { signal });
   const origin = JSON.parse(line).url.replace(/\/$/, "");
   browser = await launch("chromium", undefined, { loopbackOnly: true });
-  for (const theme of ["light", "dark"]) {
+  for (const theme of options.theme) {
     let context, page;
     for (const name of chosen) {
       const screen = screens[name];
@@ -218,10 +343,13 @@ try {
       const file = (side) => join(output, `${name}-${theme}-${side}.png`);
       const app = [screen.drives === undefined ? name : "window"];
       app.push("--size", ...screen.size.map(String));
-      for (const drive of drives.slice(0, screen.drives ?? 0))
+      for (const drive of drives.slice(0, screen.drives ?? 0)) {
         app.push("--drive", drive);
+        for (const entry of entries[drive] ?? [])
+          app.push("--entry", `${drive}/${entry}`);
+      }
       if (screen.page) app.push("--page", screen.page);
-      if (screen.pointer) app.push("--pointer", ...screen.pointer.map(String));
+      for (const step of screen.steps ?? []) app.push("--step", step);
       if (theme === "dark") app.push("--dark");
       execFileSync(
         exe("target/debug/examples/look"),
@@ -246,12 +374,14 @@ try {
       // The corner of the settings page, where nothing reacts.
       await page.mouse.move(width - 1, height - 1);
       const open = screen.drives === undefined ? gallery : start;
-      const pointer = await open(page, origin, screen, name);
+      await open(page, origin, screen, name);
       await page.evaluate(() => document.fonts.ready);
-      if (pointer) await page.mouse.move(...pointer);
+      await page.waitForTimeout(300);
+      for (const step of screen.steps ?? []) await act(page, step);
       // Let the animations of the last step end.
-      await page.waitForTimeout(pointer ? 1500 : 700);
-      await page.screenshot({ path: file("connect") });
+      await page.waitForTimeout(screen.steps ? 1500 : 400);
+      await page.screenshot({ path: file("connect"), caret: "initial" });
+      await page.mouse.up();
       await pair(context, file, screen.size, `${name}, ${theme}`);
       console.log(`${name} ${theme}: ${file("pair")}`);
     }

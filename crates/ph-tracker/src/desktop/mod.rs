@@ -254,7 +254,7 @@ impl Window {
                 }
                 Update::Saved => self.notice = None,
                 Update::Error(err) => self.notice = Some(err),
-                Update::Jobs(_) => {}
+                Update::Jobs(_) | Update::Told(..) => {}
                 Update::Syncing => self.syncing = true,
                 Update::Synced { channel, .. } => {
                     self.syncing = false;

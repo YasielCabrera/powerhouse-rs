@@ -1,6 +1,7 @@
 use crate::catalog::Catalog;
 use crate::egui;
 use crate::network::Servers;
+use crate::theme::Notice;
 use crate::work::{Finished, Jobs, Step};
 use crate::workspace::{Command, Snapshot, Workspace};
 use anyhow::Result;
@@ -43,6 +44,8 @@ pub enum Update {
     Snapshot(Arc<Snapshot>),
     Saved,
     Error(String),
+    /// Something that the person asked for is ready.
+    Told(Notice, String),
     /// All slow commands that run now. The oldest one is the first.
     Jobs(Vec<Job>),
     /// An exchange with each server starts. Each one sends its own end.
@@ -183,6 +186,10 @@ async fn actor(
                     Command::Refresh | Command::Location { .. } | Command::Select(_) | Command::Look(_)
                 );
                 let answered = matches!(command, Command::EditorRead(..));
+                let removed = match &command {
+                    Command::RemoveNode { id, .. } => Some(catalog.has_folder(id)),
+                    _ => None,
+                };
                 match &command {
                     Command::Close => break,
                     Command::Sync => {
@@ -217,6 +224,10 @@ async fn actor(
                 if answered {
                     continue;
                 }
+                if let (Ok(()), Some(folder)) = (&result, removed) {
+                    let message = if folder { "Folder deleted" } else { "File deleted" };
+                    ui.send(Update::Told(Notice::Deleted, message.into()));
+                }
                 match result {
                     Ok(()) if edited => ui.send(Update::Saved),
                     Ok(()) => (),
@@ -234,6 +245,9 @@ async fn actor(
                     servers.stop_all().await;
                     jobs.cancel_all();
                     catalog.forget();
+                }
+                if let Ok(Finished::Told(message)) = &result {
+                    ui.send(Update::Told(Notice::Success, message.clone()));
                 }
                 let result = match result {
                     Ok(finished) => ws.finish(finished).await,

@@ -1,4 +1,4 @@
-//! The page of one document, and the line above it and above a drive.
+//! The page of one document, and the line above it.
 use super::*;
 
 impl Shell {
@@ -50,7 +50,7 @@ impl Shell {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary(ui, format!("{}  New", icon::PLUS)).clicked() {
-                    self.open(Dialog::New)
+                    self.open(Dialog::New { protect: false });
                 }
                 if let Some(access) = &data.sharing {
                     let response = tool(

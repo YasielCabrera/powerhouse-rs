@@ -459,3 +459,58 @@ fn the_window_closes_during_a_long_import() -> Result<()> {
     })?;
     again.close().map(drop)
 }
+
+/// Another app reads these names and folders.
+#[test]
+fn a_folder_downloads_as_a_zip_file_with_its_tree() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("saved.zip");
+    let mut folder = None;
+    let window = Window::open(Config::in_memory(), async |ws| {
+        let saved = path.clone();
+        ws.save_dialog = Arc::new(move |name| {
+            assert_eq!(name, "Reports.zip");
+            let saved = saved.clone();
+            Box::pin(async move { Some(saved) })
+        });
+        let client = ws.runtime.client.clone();
+        let drive = client.create_named(ph_drive::DRIVE, "Studio").await?;
+        let space = client.drive(&drive.key());
+        let reports = space.mkdir("Reports", None).await?;
+        let year = space.mkdir("2026/27", Some(&reports.id)).await?;
+        space.mkdir("..", Some(&reports.id)).await?;
+        for (name, folder) in [
+            ("Plan", None),
+            ("Old", Some(&year.id)),
+            ("New", Some(&year.id)),
+        ] {
+            let folder = folder.map(String::as_str);
+            space.create(ph_examples::SPRINT, name, folder).await?;
+        }
+        ws.prefs.drive = Some(drive.key());
+        folder = Some(reports.id);
+        Ok(())
+    })?;
+    let id = folder.context("no folder")?;
+    let name = "Reports".into();
+    window.send(Command::DownloadFolder { id, name });
+    let told = window.until("the end", |update| match update {
+        Update::Told(_, message) => Some(message),
+        _ => None,
+    })?;
+    assert_eq!(told, "Downloaded 2 files");
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&path)?)?;
+    let names = zip.file_names().map(|name| Ok(name?.into_owned()));
+    let mut names = names.collect::<Result<Vec<_>>>()?;
+    names.sort();
+    let files = [
+        "Reports/2026-27/New.sprint.phd",
+        "Reports/2026-27/Old.sprint.phd",
+    ];
+    let folders = ["Reports/", "Reports/-/", "Reports/2026-27/"];
+    assert_eq!(names, [&folders[..], &files].concat());
+    let mut bytes = vec![];
+    std::io::Read::read_to_end(&mut zip.by_name(files[1])?, &mut bytes)?;
+    assert_eq!(ph_sdk::Archive::decode(&bytes)?.header["name"], "Old");
+    window.close().map(drop)
+}
