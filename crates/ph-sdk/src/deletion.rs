@@ -1,5 +1,5 @@
 use crate::{
-    Action, Batch, Client, DOCUMENT, Document, DocumentKey, DriveLayout, Plan, Propagation,
+    Action, Batch, Client, DOCUMENT, DocumentKey, DriveLayout, DrivePages, Plan, Propagation,
     Relationship, View, WriteSet, system_models::document_drive,
 };
 use anyhow::{Context, Result, ensure};
@@ -105,14 +105,9 @@ pub async fn deletion_plan(
 }
 
 /// A folder owns its descendant files. A file selected alone is orphan-deleted.
-/// Validate against the caller's filtered listing, never a drive's raw state.
-pub async fn removal_plan(
-    view: &View,
-    drive: &Document,
-    listing: &ph_drive::Listing,
-    id: &str,
-) -> Result<Vec<Plan>> {
-    let items = listing.descendants(id);
+/// The caller's pages say what it may see, never a drive's raw state.
+pub async fn removal_plan(view: &View, drive: &DrivePages<'_>, id: &str) -> Result<Vec<Plan>> {
+    let items = crate::drives::below(drive, id).await?;
     let root = items.first().context("NodeNotFoundError")?;
     let propagation = if root.kind == ph_drive::Kind::Folder {
         Propagation::Cascade
@@ -121,7 +116,7 @@ pub async fn removal_plan(
     };
     let mut files = vec![];
     let mut folders = vec![];
-    let layout = DriveLayout::read(drive)?;
+    let layout = drive.planned(items.iter().cloned())?;
     let key = drive.key();
     for n in items.into_iter().rev() {
         match n.kind {

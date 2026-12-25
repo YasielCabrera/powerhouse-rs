@@ -136,7 +136,6 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
         Some(kind) => Some(ctx.draft(kind, None, Creation::default())?),
         None => None,
     };
-    let fresh = draft.is_some();
     let doc = draft.as_ref().unwrap_or(&args["document"]);
     let header = &doc["header"];
     ensure!(
@@ -163,7 +162,7 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
             ),
             "missing CREATE_DOCUMENT"
         );
-        let link = placement(ctx, parent.as_ref(), header, fresh).await?;
+        let link = placement(ctx, parent.as_ref(), header).await?;
         let job = ctx.submit(&key, actions).await?.readable().await?;
         job.ensure_applied()?;
         if let Some((parent, changes)) = link {
@@ -176,7 +175,7 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
             doc["state"]["auth"] == ph_policy::default_auth(),
             Fault::SIGNED_ACTION_REQUIRED
         );
-        store_draft(ctx, doc, parent.as_ref(), fresh).await?
+        store_draft(ctx, doc, parent.as_ref()).await?
     };
     Ok(gql_document(&created))
 }
@@ -186,27 +185,23 @@ async fn placement(
     ctx: &RequestContext,
     parent: Option<&DocumentKey>,
     header: &Value,
-    fresh: bool,
 ) -> Result<Option<(DocumentKey, Vec<Action>)>> {
     use ph_sdk::system_models::{DRIVE, document_drive};
     let Some(parent) = parent else {
         return Ok(None);
     };
-    let doc = if fresh {
-        ctx.require_bare(parent).await?
-    } else {
-        // The caller chose the id. It can be the id of a folder of the drive.
-        ctx.require(parent).await?
-    };
+    let doc = ctx.require_bare(parent).await?;
     let key = doc.key();
     let child = id(header, &["id"])?;
     let changes = match doc.header.document_type.as_str() {
-        DRIVE | document_drive::ID => ph_sdk::DriveLayout::read(&doc)?.attach(
-            child,
-            header["name"].as_str().unwrap_or_default(),
-            id(header, &["documentType"])?,
-            None,
-        )?,
+        DRIVE | document_drive::ID => {
+            let pages = ctx.drive_pages(&key).await?;
+            let pages = pages.with_context(|| Fault::not_found(&key.document_id))?;
+            // The caller chose the id. It can be the id of a folder of the drive.
+            let layout = pages.layout(&[child], None).await?;
+            let name = header["name"].as_str().unwrap_or_default();
+            layout.attach(child, name, id(header, &["documentType"])?, None)?
+        }
         _ => vec![Relationship::new(&key, child, "child").action("ADD_RELATIONSHIP")],
     };
     ensure!(
@@ -218,14 +213,12 @@ async fn placement(
     Ok(Some((key, changes)))
 }
 
-/// `fresh` tells that this server just made the id of the draft.
 pub(crate) async fn store_draft(
     ctx: &RequestContext,
     draft: &Value,
     parent: Option<&DocumentKey>,
-    fresh: bool,
 ) -> Result<Document> {
-    let link = placement(ctx, parent, &draft["header"], fresh).await?;
+    let link = placement(ctx, parent, &draft["header"]).await?;
     let child = if let Some((key, changes)) = link {
         let (_, mut children) = ctx
             .link_drafts(&key, changes, std::slice::from_ref(draft))
@@ -413,14 +406,15 @@ impl RequestContext {
         drive: &DocumentKey,
         node: &str,
     ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
-        let drive = self.require(drive).await?;
-        ensure!(drive.header.branch == "main", "expected a main drive");
-        let listing = self.drive_listing(&drive.key()).await?;
-        let plans = ph_sdk::removal_plan(&self.view, &drive, &listing, node).await?;
+        let pages = self.drive_pages(drive).await?;
+        let pages = pages.with_context(|| Fault::not_found(&drive.document_id))?;
+        let drive = pages.key();
+        ensure!(drive.branch == "main", "expected a main drive");
+        let plans = ph_sdk::removal_plan(&self.view, &pages, node).await?;
         let (mut removed, mut updated) = delete(self, plans).await?;
         let idx = updated
             .iter()
-            .position(|h| h.key == drive.key())
+            .position(|h| h.key == drive)
             .context("missing drive cleanup job")?;
         let primary = updated.remove(idx);
         removed.extend(updated);

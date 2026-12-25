@@ -2,16 +2,25 @@ use anyhow::Result;
 use ph_sdk::{
     Action, Client, Creation, Filter, GLOBAL, Grant, Principal, Propagation, Reactor, Registry,
     Subject,
+    rebuild::EarlierDrive,
     system_models::{self, document_drive},
 };
+use ph_store::MemoryStore;
 use serde_json::json;
+use std::sync::Arc;
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+use watched::Watched;
 
 fn client() -> Result<Client> {
+    client_of(Arc::new(MemoryStore::default()))
+}
+fn client_of(store: Arc<dyn ph_store::Store>) -> Result<Client> {
     let mut registry = Registry::new();
     system_models::register(&mut registry)?;
     registry.register(document_drive::model()?)?;
     registry.register(ph_examples::sprint()?)?;
-    Ok(Reactor::memory(registry)?.into())
+    Ok(Reactor::builder(registry).store(store).build()?.into())
 }
 
 #[tokio::test]
@@ -240,5 +249,36 @@ async fn equal_names_get_the_numbers_and_the_order_of_typescript() -> Result<()>
     let listing = layout.listing(&documents)?;
     assert_eq!(listing.get("old").unwrap().name, "Old");
     assert_eq!(listing.get(&id).unwrap().name, "Docs");
+    Ok(())
+}
+
+/// The reads of a copy of an earlier drive with this number of files.
+async fn copied(files: usize) -> Result<usize> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let c = client_of(store.clone())?;
+    let mut nodes = vec![json!({"id":"folder","name":"Folder","kind":"folder"})];
+    for n in 0..files {
+        let name = format!("File {n}");
+        let file = c.create_named(ph_examples::SPRINT, &name).await?;
+        nodes.push(json!({"id":file.header.id,"name":name,
+            "kind":"file","parentFolder":(n % 2 == 0).then_some("folder")}));
+    }
+    let earlier: EarlierDrive = serde_json::from_value(json!({
+        "id":"earlier","slug":"earlier","name":"Earlier","nodes":nodes,
+        "type":system_models::DRIVE}))?;
+    store.take();
+    let id = earlier.rebuild(&c).await?;
+    let read = store.take().read;
+    let drive = c.drive(&ph_sdk::DocumentKey::main(&id));
+    let listing = drive.listing().await?;
+    assert_eq!(listing.list(None, None).len(), files + 1);
+    assert_eq!(listing.descendants("folder").len(), files.div_ceil(2) + 1);
+    Ok(read)
+}
+
+#[tokio::test]
+async fn the_copy_of_an_earlier_drive_grows_with_its_files_only() -> Result<()> {
+    let (small, large) = tokio::try_join!(copied(100), copied(200))?;
+    assert!(large * 10 <= small * 21, "{small} reads and then {large}");
     Ok(())
 }

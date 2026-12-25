@@ -94,20 +94,25 @@ impl EarlierDrive {
                     waiting.push(node);
                     continue;
                 }
-                let present = drive.listing().await?.get(&node.id).is_some();
-                let parent = match parent {
-                    // A user can have removed the folder after an earlier call.
-                    Some(folder) if drive.listing().await?.get(folder).is_some() => Some(folder),
-                    _ => None,
-                };
+                // Read only these two nodes. All others would make the work grow
+                // with the square of the drive.
+                let view = client.read();
+                let pages = drive.pages(&view).await?;
+                let ids = [Some(&node.id), parent].into_iter().flatten();
+                let found = pages.nodes(ids.map(String::as_str)).await?;
+                let present = |id: &String| found.iter().any(|node| node.id == *id);
+                // A user can have removed the folder after an earlier call.
+                let parent = parent.filter(|folder| present(folder));
                 let parent = parent.map(String::as_str);
-                if !present && node.kind == "folder" {
-                    drive.mkdir_as(&node.id, &node.name, parent).await?;
-                } else if !present {
+                if present(&node.id) {
+                    // An earlier call stopped after this node.
+                } else if node.kind == "folder" {
+                    drive.put_folder(&node.id, &node.name, parent).await?;
+                } else {
                     let key = DocumentKey::main(&node.id);
-                    match client.read().get(&key).await? {
+                    match client.read().get_bare(&key).await? {
                         Some(document) if !document.deleted() => {
-                            drive.add(&document, parent).await?;
+                            drive.put(&document, parent).await?;
                         }
                         // It can arrive with a later call.
                         _ => continue,

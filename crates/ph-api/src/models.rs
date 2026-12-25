@@ -288,7 +288,7 @@ impl Subgraph for ModelGraph {
                     ..Default::default()
                 };
                 let draft = ctx.draft(kind, Some(self.model.version()), options)?;
-                let doc = crate::reactor::store_draft(ctx, &draft, parent.as_ref(), true).await?;
+                let doc = crate::reactor::store_draft(ctx, &draft, parent.as_ref()).await?;
                 Ok(gql_document(&doc))
             }
             other => {

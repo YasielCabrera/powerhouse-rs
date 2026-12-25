@@ -1,11 +1,10 @@
 use crate::{
-    Action, Client, Creation, Document, DocumentKey, Filter, Relationship, View, WriteHandle,
+    Action, Client, Creation, Document, DocumentKey, DrivePages, Relationship, View, WriteHandle,
     WriteSet,
 };
 use anyhow::{Context, Result, ensure};
 use ph_drive::{Kind, Listing, Node};
 use ph_wire::Fault;
-use std::collections::BTreeMap;
 mod drafts;
 mod tree;
 pub use ph_reactor::{DriveLayout, detach_file};
@@ -20,24 +19,39 @@ pub async fn listing(view: &View, key: &DocumentKey) -> Result<Listing> {
 pub async fn listing_for(
     view: &View,
     key: &DocumentKey,
-    visible: impl Fn(&str) -> bool,
+    visible: impl Fn(&str) -> bool + Send + Sync,
 ) -> Result<Listing> {
-    let layout = DriveLayout::read(&view.require(key).await?)?;
-    let ids = layout.files().into_iter().filter(|id| visible(id));
-    let filter = Filter {
-        branch: Some(key.branch.clone()),
-        include_deleted: true,
-        ..Default::default()
-    };
-    let mut children = BTreeMap::new();
-    let mut failed = None;
-    let each = |doc: Document| match doc.child() {
-        Ok(child) => drop(children.insert(doc.header.id, child)),
-        Err(error) => failed = Some(error),
-    };
-    view.each_of(ids, &filter, each).await?;
-    failed.map_or(Ok(()), Err)?;
-    layout.nodes(children)
+    let pages = view.drive_pages(key, visible).await?;
+    let pages = pages.with_context(|| Fault::not_found(&key.document_id))?;
+    pages.listing().await
+}
+
+/// The node and everything below it. A folder comes before its content.
+pub(crate) async fn below(drive: &DrivePages<'_>, id: &str) -> Result<Vec<Node>> {
+    let nodes: Listing = drive.descendants(id).await?.into_iter().collect();
+    Ok(nodes.descendants(id).into_iter().cloned().collect())
+}
+
+/// The kinds of the relationships from the drive to this file.
+async fn links(view: &View, drive: &DocumentKey, file: &Node) -> Result<Vec<String>> {
+    let key = DocumentKey::new(&file.id, &drive.branch);
+    let edges = view.sources(&key, None).await?.into_iter();
+    let edges = edges.filter(|edge| edge.source_id == drive.document_id);
+    Ok(edges.map(|edge| edge.relationship_type).collect())
+}
+
+async fn layout(drive: &DrivePages<'_>, ids: &[&str], parent: Option<&str>) -> Result<DriveLayout> {
+    let document = &drive.document;
+    ensure!(
+        document.header.document_type != crate::system_models::document_drive::ID
+            || document.state.get(crate::GLOBAL).is_some(),
+        "missing drive scope"
+    );
+    if let Some(parent) = parent {
+        let folder = drive.node(parent).await?.context("NodeNotFoundError")?;
+        ensure!(folder.kind == Kind::Folder, "expected parent folder");
+    }
+    drive.layout(ids, parent).await
 }
 
 /// The files and folders of one drive.
@@ -56,62 +70,35 @@ impl Drive {
     pub async fn listing(&self) -> Result<Listing> {
         listing(&self.client.read(), &self.key).await
     }
+    /// The nodes of this drive, for a caller that needs only a few of them.
+    pub async fn pages<'a>(&self, view: &'a View) -> Result<DrivePages<'a>> {
+        let pages = view.drive_pages(&self.key, |_| true).await?;
+        pages.with_context(|| Fault::not_found(&self.key.document_id))
+    }
     /// Find a file or a folder by its ID.
     pub async fn node(&self, id: &str) -> Result<Node> {
-        self.listing()
-            .await?
-            .get(id)
-            .cloned()
-            .context("NodeNotFoundError")
+        let view = self.client.read();
+        let node = self.pages(&view).await?.node(id).await?;
+        node.context("NodeNotFoundError")
     }
     /// Whether the drive has this folder now.
     pub async fn has_folder(&self, id: &str) -> Result<bool> {
-        Ok(self.records().await?.folders().get(id).is_some())
+        let view = self.client.read();
+        let node = self.pages(&view).await?.node(id).await?;
+        Ok(node.is_some_and(|node| node.kind == Kind::Folder))
     }
     /// Whether the drive has this document now.
     pub async fn has_file(&self, id: &str) -> Result<bool> {
-        Ok(self.records().await?.files().contains(id))
+        let view = self.client.read();
+        let node = self.pages(&view).await?.node(id).await?;
+        Ok(node.is_some_and(|node| node.kind == Kind::File))
     }
-    /// Check a parent folder without the documents of the drive.
-    async fn parent(&self, layout: &DriveLayout, folder: Option<&str>) -> Result<()> {
-        if let Some(folder) = folder
-            && layout.folders().get(folder).is_none()
-        {
-            ensure!(
-                self.node(folder).await?.kind == Kind::Folder,
-                "expected parent folder"
-            )
-        }
-        Ok(())
-    }
-    /// Find a file or a folder without the other documents of the drive. The
-    /// number in its name can be another one.
-    async fn alone(&self, layout: &DriveLayout, id: &str) -> Result<Node> {
-        if let Some(folder) = layout.folders().get(id) {
-            return Ok(folder.clone());
-        }
-        let key = DocumentKey::new(id, &self.key.branch);
-        let document = match layout.files().contains(id) {
-            true => self.client.read().bare(&key, true).await?,
-            false => None,
-        };
-        let document = document.map(|doc| Ok((id.to_owned(), doc.child()?)));
-        let children = document.into_iter().collect::<Result<_>>()?;
-        let nodes = layout.nodes(children)?;
-        nodes.get(id).cloned().context("NodeNotFoundError")
-    }
-    async fn records(&self) -> Result<DriveLayout> {
-        let doc = self.client.read().require(&self.key).await?;
-        Self::layout(&doc)
-    }
-    fn layout(doc: &Document) -> Result<DriveLayout> {
-        if doc.header.document_type == crate::system_models::document_drive::ID {
-            ensure!(
-                doc.state.get(crate::GLOBAL).is_some(),
-                "missing drive scope"
-            );
-        }
-        DriveLayout::read(doc)
+    /// What a command on these nodes needs. It also checks the folder that they
+    /// go to.
+    async fn layout(&self, ids: &[&str], parent: Option<&str>) -> Result<DriveLayout> {
+        let view = self.client.read();
+        let pages = self.pages(&view).await?;
+        layout(&pages, ids, parent).await
     }
     async fn check(&self, actions: &[Action]) -> Result<()> {
         ensure!(
@@ -151,11 +138,9 @@ impl Drive {
     }
     /// Add a folder with a new ID. Like [`Self::put`], [`Self::set_name`] and
     /// [`Self::set_parent`], this does not answer with the node, because its
-    /// name can depend on all documents of the drive. A caller that keeps a
-    /// listing then waits less in a large drive.
+    /// name can depend on the nodes with an equal name.
     pub async fn put_folder(&self, id: &str, name: &str, parent: Option<&str>) -> Result<WriteSet> {
-        let layout = self.records().await?;
-        self.parent(&layout, parent).await?;
+        let layout = self.layout(&[], parent).await?;
         ensure!(!name.trim().is_empty(), "missing folder name");
         Ok(self
             .commit(vec![layout.mkdir(id, name, parent)])
@@ -181,13 +166,12 @@ impl Drive {
             self.key.branch == child.header.branch,
             "drive and document branch mismatch"
         );
-        let records = self.records().await?;
-        self.parent(&records, parent).await?;
+        let layout = self.layout(&[&child.header.id], parent).await?;
         let key = self.client.reactor().resolve(&self.key).await?;
         let child = self.client.read().require(&child.key()).await?;
         ensure!(key != child.key(), "cannot add drive to itself");
         let h = &child.header;
-        let actions = records.attach(&h.id, &h.name, &h.document_type, parent)?;
+        let actions = layout.attach(&h.id, &h.name, &h.document_type, parent)?;
         Ok(self.commit(actions).await?.into())
     }
     /// Create a document as a file of this drive.
@@ -231,8 +215,7 @@ impl Drive {
         parent: Option<&str>,
         protected: bool,
     ) -> Result<Document> {
-        let records = self.records().await?;
-        self.parent(&records, parent).await?;
+        let layout = self.layout(&[], parent).await?;
         let options = Creation {
             name: name.into(),
             branch: self.key.branch.clone(),
@@ -251,7 +234,7 @@ impl Drive {
             options
         };
         let created = options.prepare(descriptor, self.client.reactor().identity())?;
-        let changes = records.attach(&created.key.document_id, name, model, parent)?;
+        let changes = layout.attach(&created.key.document_id, name, model, parent)?;
         // The relationship writes to the drive in the same durable ticket
         // as the child's genesis. A structured drive's file-node operation
         // follows only once that ticket has been applied.
@@ -285,8 +268,10 @@ impl Drive {
     }
     /// Rename a file or a folder without reading the others.
     pub async fn set_name(&self, id: &str, name: &str) -> Result<WriteSet> {
-        let layout = self.records().await?;
-        let node = self.alone(&layout, id).await?;
+        let view = self.client.read();
+        let pages = self.pages(&view).await?;
+        let node = pages.node(id).await?.context("NodeNotFoundError")?;
+        let layout = layout(&pages, &[id], None).await?;
         ensure!(!name.trim().is_empty(), "missing node name");
         let changes: Vec<_> = layout.rename(&node, name).into_iter().collect();
         if node.kind == Kind::Folder {
@@ -305,8 +290,10 @@ impl Drive {
     }
     /// Give the entry of a document the name that the document has already.
     pub async fn follow_name(&self, id: &str, name: &str) -> Result<()> {
-        let layout = self.records().await?;
-        let node = self.alone(&layout, id).await?;
+        let view = self.client.read();
+        let pages = self.pages(&view).await?;
+        let node = pages.node(id).await?.context("NodeNotFoundError")?;
+        let layout = layout(&pages, &[id], None).await?;
         let changes: Vec<_> = layout.rename(&node, name).into_iter().collect();
         if !changes.is_empty() {
             self.commit(changes).await?;
@@ -328,12 +315,12 @@ impl Drive {
     }
     /// Move a file or a folder without reading the others.
     pub async fn set_parent(&self, id: &str, parent: Option<&str>) -> Result<WriteSet> {
-        let doc = self.client.read().require(&self.key).await?;
-        let layout = Self::layout(&doc)?;
-        self.parent(&layout, parent).await?;
-        let node = self.alone(&layout, id).await?;
-        let edges = doc.relationships.iter().filter(|e| e.target_id == id);
-        let edges = edges.map(|e| e.relationship_type.as_str());
+        let view = self.client.read();
+        let pages = self.pages(&view).await?;
+        let layout = layout(&pages, &[id], parent).await?;
+        let node = pages.node(id).await?.context("NodeNotFoundError")?;
+        let edges = links(&view, &pages.key(), &node).await?;
+        let edges = edges.iter().map(String::as_str);
         let changes = layout.relocate(&node, parent, edges)?;
         Ok(self.commit(changes).await?.into())
     }
