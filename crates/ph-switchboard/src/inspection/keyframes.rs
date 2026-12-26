@@ -1,7 +1,8 @@
 //! A supervised maintenance task, independent of GraphQL request lifetimes.
 //! One store operation at a time. Never cancel a commit midway.
 use super::*;
-use ph_extensions::{CancellationToken, Priority, Task};
+use ph_extensions::{CancellationToken, Priority};
+use ph_rt::duty::{Budget, Duty, Next};
 use ph_sdk::{
     Reactor,
     reactor::keyframes::{Frame, Rule, Target},
@@ -9,6 +10,7 @@ use ph_sdk::{
 use ph_store::Reclaim;
 use ph_wire::Fault;
 use serde::Serialize;
+use std::collections::VecDeque;
 use tokio::sync::Notify;
 
 fn now() -> i64 {
@@ -172,8 +174,15 @@ impl Run {
 }
 
 enum Work {
-    Clean(CancellationToken),
+    /// With the documents that are left, after the first pass.
+    Clean(CancellationToken, Option<VecDeque<Target>>),
     Reclaim,
+}
+enum Cleaned {
+    All,
+    Cancelled,
+    /// The budget ended, or edits go first.
+    Later(Next),
 }
 #[derive(Default)]
 struct State {
@@ -231,7 +240,7 @@ impl Service {
                 state.report = Some(Run::new(
                     args["dryRun"].as_bool().context(Fault::BAD_USER_INPUT)?,
                 ));
-                state.work = Some(Work::Clean(cancel));
+                state.work = Some(Work::Clean(cancel, None));
                 self.wake.notify_one();
                 Ok(json!(state.report))
             }
@@ -255,32 +264,36 @@ impl Service {
     }
 }
 
+/// How long to wait before the next look whether edits still go first.
+const PARKED: Duration = Duration::from_millis(250);
+
 impl Service {
+    fn parked(&self) -> bool {
+        let parked = self.priority.status()["level"] == 0;
+        self.update(|r| r.parked = parked);
+        parked
+    }
+    /// Pause between two deletions, and for as long as edits go first.
     async fn yield_to_writes(
         &self,
         cancel: &CancellationToken,
         shutdown: &CancellationToken,
-        pause: bool,
     ) -> bool {
         loop {
             if cancel.is_cancelled() || shutdown.is_cancelled() {
                 return false;
             }
-            let status = self.priority.status();
-            let parked = status["level"] == 0;
-            self.update(|r| r.parked = parked);
-            if !parked && !pause {
-                return true;
-            }
+            let parked = self.parked();
             let delay = if parked {
-                250
+                PARKED
             } else {
-                status["settings"]["pauseMs"].as_u64().unwrap_or(0).max(20)
+                let pause = &self.priority.status()["settings"]["pauseMs"];
+                Duration::from_millis(pause.as_u64().unwrap_or(0).max(20))
             };
             tokio::select! {
                 _=shutdown.cancelled()=>return false,
                 _=cancel.cancelled()=>return false,
-                _=tokio::time::sleep(Duration::from_millis(delay))=>{}
+                _=tokio::time::sleep(delay)=>{}
             }
             if !parked {
                 return true;
@@ -290,17 +303,28 @@ impl Service {
     async fn clean(
         &self,
         cancel: &CancellationToken,
-        shutdown: &CancellationToken,
-    ) -> Result<bool> {
-        let targets = self.reactor.keyframe_targets().await?;
+        targets: &mut Option<VecDeque<Target>>,
+        budget: &Budget,
+    ) -> Result<Cleaned> {
+        let shutdown = budget.stop();
+        let targets = match targets {
+            Some(targets) => targets,
+            None => targets.insert(self.reactor.keyframe_targets().await?.into()),
+        };
         let dry = self.update(|r| {
-            r.documents_total = targets.len();
+            r.documents_total = r.documents_total.max(targets.len());
             r.dry_run
         });
-        for doc in targets {
-            if !self.yield_to_writes(cancel, shutdown, false).await {
-                return Ok(false);
+        while !targets.is_empty() {
+            if cancel.is_cancelled() || shutdown.is_cancelled() {
+                return Ok(Cleaned::Cancelled);
             }
+            if self.parked() {
+                return Ok(Cleaned::Later(Next::after(PARKED)));
+            }
+            let Some(doc) = targets.pop_front() else {
+                break;
+            };
             let frames = self.reactor.keyframes(&doc.key).await?;
             let rule = self.reactor.config().keyframes.rule(&doc.document_type);
             for stream in frames.chunk_by(|a, b| a.scope == b.scope) {
@@ -310,8 +334,8 @@ impl Service {
                 }
                 let mut left = &stream[keep..];
                 while !left.is_empty() {
-                    if !self.yield_to_writes(cancel, shutdown, true).await {
-                        return Ok(false);
+                    if !self.yield_to_writes(cancel, shutdown).await {
+                        return Ok(Cleaned::Cancelled);
                     }
                     let mut n = 0;
                     let mut bytes = 0;
@@ -330,9 +354,17 @@ impl Service {
                 }
             }
             self.update(|r| r.documents_seen += 1);
+            budget.item();
+            budget.rows(frames.len());
+            if budget.spent() && !targets.is_empty() && !shutdown.is_cancelled() {
+                return Ok(Cleaned::Later(Next::Now));
+            }
             tokio::task::yield_now().await;
         }
-        Ok(!cancel.is_cancelled() && !shutdown.is_cancelled())
+        Ok(match cancel.is_cancelled() || shutdown.is_cancelled() {
+            true => Cleaned::Cancelled,
+            false => Cleaned::All,
+        })
     }
     async fn compact(&self) -> Result<Reclaim> {
         let store = self.reactor.store();
@@ -376,39 +408,46 @@ impl Service {
 }
 
 #[async_trait]
-impl Task for Service {
+impl Duty for Service {
     fn name(&self) -> &str {
         "switchboard.keyframes"
     }
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
-        loop {
-            tokio::select! {
-                _=stop.cancelled()=>return Ok(()),
-                _=self.wake.notified()=>{},
+    /// Only an operator starts this work, and its report is in memory. If the
+    /// host ends in the middle, the operator starts it again.
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let work = self.lock().work.take();
+        match work {
+            None => return Ok(Next::Change(None)),
+            Some(Work::Reclaim) => {
+                self.finish_reclaim(self.compact().await);
+                budget.item();
             }
-            let work = self.lock().work.take();
-            match work {
-                None => continue,
-                Some(Work::Reclaim) => self.finish_reclaim(self.compact().await),
-                Some(Work::Clean(cancel)) => {
-                    let done = self.clean(&cancel, &stop).await;
-                    let mut state = self.lock();
-                    state.cancel = None;
-                    if let Some(run) = state.report.as_mut() {
-                        run.parked = false;
-                        run.finished_at_utc_ms = Some(now());
-                        run.state = match done {
-                            Ok(true) => "done",
-                            Ok(false) => "cancelled",
-                            Err(error) => {
-                                tracing::warn!(%error,"keyframe cleanup failed");
-                                run.error = Some("Cleanup failed. Check the server log.");
-                                "failed"
-                            }
-                        };
-                    }
+            Some(Work::Clean(cancel, mut targets)) => {
+                let cleaned = self.clean(&cancel, &mut targets, budget).await;
+                let mut state = self.lock();
+                if let Ok(Cleaned::Later(next)) = cleaned {
+                    state.work = Some(Work::Clean(cancel, targets));
+                    return Ok(next);
+                }
+                state.cancel = None;
+                if let Some(run) = state.report.as_mut() {
+                    run.parked = false;
+                    run.finished_at_utc_ms = Some(now());
+                    run.state = match cleaned {
+                        Ok(Cleaned::All) => "done",
+                        Ok(_) => "cancelled",
+                        Err(error) => {
+                            tracing::warn!(%error,"keyframe cleanup failed");
+                            run.error = Some("Cleanup failed. Check the server log.");
+                            "failed"
+                        }
+                    };
                 }
             }
         }
+        Ok(Next::Change(None))
+    }
+    async fn woken(&self) {
+        self.wake.notified().await
     }
 }

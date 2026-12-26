@@ -1,9 +1,9 @@
 use anyhow::Result;
-use futures::FutureExt;
 use ph_extensions::{CancellationToken, Task, async_trait};
+use ph_rt::duty::{Budget, Duty, Next};
 use ph_runtime::PeerSession;
 use std::time::Duration;
-use tokio::{sync::watch, time::MissedTickBehavior};
+use tokio::sync::watch;
 
 /// Finishes what an outage of the store interrupted.
 pub(crate) struct Resume {
@@ -31,49 +31,21 @@ pub(crate) struct Follower {
     pub interval: Duration,
 }
 #[async_trait]
-impl Task for Follower {
+impl Duty for Follower {
     fn name(&self) -> &str {
         &self.session.remote.name
     }
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
-        while !stop.is_cancelled() {
-            let report = tokio::select! {
-                result=self.session.sync(Duration::from_secs(60))=>result?,
-                _=stop.cancelled()=>break
-            };
-            tracing::debug!(channel=%self.session.remote.id,pushed=report.pushed,applied=report.applied,pending=report.pending,attachments_pending=report.attachments.pending,attachments_failed=report.attachments.failed,"replication cycle");
-            tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(self.interval)=>{}}
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let limit = Duration::from_secs(60);
+        let report = self.session.sync_within(limit, budget).await?;
+        tracing::debug!(channel=%self.session.remote.id,pushed=report.pushed,applied=report.applied,pending=report.pending,attachments_pending=report.attachments.pending,attachments_failed=report.attachments.failed,"replication cycle");
+        if report.paused {
+            return Ok(Next::Now);
         }
+        Ok(Next::after(self.interval))
+    }
+    async fn close(&self) -> Result<()> {
         self.session.stop().await;
-        Ok(())
-    }
-}
-pub(crate) struct Sweeper(pub ph_attachments::Service);
-#[async_trait]
-impl Task for Sweeper {
-    fn name(&self) -> &str {
-        "powerhouse/attachments"
-    }
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
-        let mut unused = tokio::time::interval(Duration::from_secs(60 * 60));
-        unused.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        while !stop.is_cancelled() {
-            self.0.sweep().await?;
-            if unused.tick().now_or_never().is_some() {
-                let removal = self.0.remove_unused();
-                match stop.run_until_cancelled(removal).await {
-                    Some(Err(error)) => {
-                        let reason = ph_wire::reason(&error);
-                        tracing::warn!("unused attachments were not removed: {reason}");
-                    }
-                    Some(Ok(Some(_))) => {}
-                    // Files can be closed until that removal ends.
-                    Some(Ok(None)) => unused.reset_immediately(),
-                    None => break,
-                }
-            }
-            tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(60))=>{}}
-        }
         Ok(())
     }
 }

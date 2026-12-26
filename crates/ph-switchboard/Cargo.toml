@@ -20,6 +20,7 @@ ph-workflow = { path = "../ph-workflow" }
 ph-analytics = { path = "../ph-analytics" }
 ph-privacy = { path = "../ph-privacy" }
 anyhow.workspace = true
+ph-rt = { path = "../ph-rt" }
 ph-runtime = { path = "../ph-runtime" }
 ph-sdk = { path = "../ph-sdk" }
 ph-sync = { path = "../ph-sync" }
