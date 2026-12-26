@@ -68,7 +68,7 @@
   },
   "scripts": {
     "build:rust": "cargo build --locked --features embedded --target-dir target",
-    "build:wasm": "cargo build --locked -p ledger --release --target wasm32-unknown-unknown --target-dir target",
+    "build:wasm": "cargo build --locked -p ledger --features guest --release --target wasm32-unknown-unknown --target-dir target",
     "bundle": "node interop/bundle.ts",
     "build": "npm run build:rust && npm run build:wasm && npm run bundle && node interop/definitions.ts",
     "demo": "npm run build && node interop/demo.ts",

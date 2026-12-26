@@ -4,13 +4,13 @@ An import-free model can run in the Rust Wasmi interpreter or as a regular TypeS
 
 ## Build and verify
 
-Use a Cargo library with `crate-type = ["rlib", "cdylib"]`. Call `ph_model::export_model!(model)` for a constructor returning `ph_model::Result<ph_model::Model>` or `ph_model::export_models!(models)` for a constructor returning a vector of models. The exports activate on wasm32.
+Use a Cargo library with `crate-type = ["rlib", "cdylib"]`. Call `ph_model::export_model!(model)` for a constructor returning `ph_model::Result<ph_model::Model>` or `ph_model::export_models!(models)` for a constructor returning a vector of models. The exports exist only on wasm32 with the feature `guest` of `ph-model`. `ph-rs build` sets it. Without it, several models can be linked into one program.
 
 From the repository root, with the npm dependencies installed, run
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo build -p ph-sprint-example --lib --example board_model --release --target wasm32-unknown-unknown --target-dir target
+cargo build -p ph-sprint-example --lib --example board_model --features ph-model/guest --release --target wasm32-unknown-unknown --target-dir target
 node --test crates/ph-model-wasm/js/*.test.mjs
 cargo test -p ph-model-wasm --test artifacts -- --ignored native_and_wasm
 cargo test -p ph-model-wasm --test artifacts -- --ignored a_versioned_guest

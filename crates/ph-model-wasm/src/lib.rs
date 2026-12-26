@@ -110,7 +110,7 @@ impl Guest {
             .ok_or_else(|| fault("missing memory"))?;
         let prepare = instance
             .get_typed_func::<u32, u32>(&store, "prepare")
-            .map_err(fault)?;
+            .map_err(|_| fault("this module exports no model. Build it with `ph-rs build`, or with the feature ph-model/guest"))?;
         let run = instance
             .get_typed_func::<(), u32>(&store, "run")
             .map_err(fault)?;

@@ -5,6 +5,12 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+# One module with both models, for the contract cases.
+[[example]]
+name = "example_models"
+path = "examples/example_models.rs"
+crate-type = ["cdylib"]
+
 [dependencies]
 ph-field-notes = { path = "../../examples/field-notes/models" }
 ph-model = { path = "../ph-model" }

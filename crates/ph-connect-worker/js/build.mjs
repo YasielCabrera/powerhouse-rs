@@ -41,6 +41,8 @@ if (!process.argv.includes("--bundle-only")) {
       "ph-sprint-example",
       "--example",
       "board_model",
+      "--features",
+      "ph-model/guest",
       "--release",
       "--target",
       "wasm32-unknown-unknown",

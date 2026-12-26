@@ -93,6 +93,8 @@ const cargo = (name, ...args) =>
   add(name, "cargo", [args.shift(), "--locked", ...args]);
 const play = (name, ...args) => js(name, "interop/" + args.shift(), ...args);
 const wasm = ["--release", "--target", "wasm32-unknown-unknown"];
+// What a model exports for a WebAssembly host.
+const guest = ["--features", "ph-model/guest"];
 // These crates also run without an operating system. A crate stays here once it
 // is in the list. What needs a system belongs in a section of its manifest for
 // native targets, or behind a feature `native` that is on by default.
@@ -165,7 +167,7 @@ if (!values["no-build"]) {
     );
 }
 if (!values["no-build"] && !onlyRust) {
-  cargo("Ledger", "build", "-p", "ledger", ...wasm);
+  cargo("Ledger", "build", "-p", "ledger", "--features", "guest", ...wasm);
   cargo(
     "Code-first models",
     "build",
@@ -177,6 +179,7 @@ if (!values["no-build"] && !onlyRust) {
     "ph-system-models",
     "--lib",
     "--examples",
+    ...guest,
     ...wasm,
   );
   cargo(
@@ -185,6 +188,7 @@ if (!values["no-build"] && !onlyRust) {
     "-p",
     "ph-tracker",
     "--no-default-features",
+    ...guest,
     ...wasm,
   );
   // A model is import-free. Building with the Yew editor in one Cargo

@@ -40,6 +40,8 @@ try {
       "--release",
       "--lib",
       "--no-default-features",
+      "--features",
+      "ph-model/guest",
       "--target",
       "wasm32-unknown-unknown",
     );

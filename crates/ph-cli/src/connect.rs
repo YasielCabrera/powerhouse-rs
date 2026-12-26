@@ -254,6 +254,8 @@ impl Command {
                             "-p",
                             "ph-system-models",
                             "--examples",
+                            "--features",
+                            GUEST,
                             "--release",
                             "--target",
                             "wasm32-unknown-unknown",
@@ -276,7 +278,7 @@ impl Command {
                     root = project.clone();
                 }
                 if root.join("Cargo.toml").try_exists()? {
-                    packages.push(project_wasm(&root, *no_build)?);
+                    packages.push(model_wasm(&root, *no_build)?);
                     notices.cargo(&root, WASM, &model)?;
                 }
                 for path in wasm {
@@ -430,7 +432,23 @@ fn public_settings(path: &Path) -> Result<(Value, ph_sdk::ReplayOptions)> {
     Ok((public, replay))
 }
 
+/// The feature with which a model exports its functions.
+const GUEST: &str = "ph-model/guest";
+
+/// The compiled models of a project, with the functions that a host calls.
+pub(crate) fn model_wasm(root: &Path, skip: bool) -> Result<PathBuf> {
+    // An earlier SDK always exports them, and does not know the feature.
+    let known = !skip
+        && crate::project::dependency(root, "ph-model")?
+            .is_some_and(|model| model["features"].get("guest").is_some());
+    compile_wasm(root, skip, known.then_some(GUEST))
+}
+
 pub(crate) fn project_wasm(root: &Path, skip: bool) -> Result<PathBuf> {
+    compile_wasm(root, skip, None)
+}
+
+fn compile_wasm(root: &Path, skip: bool, feature: Option<&str>) -> Result<PathBuf> {
     let (package, target) = crate::project::package(root, true)?;
     let name = package["targets"]
         .as_array()
@@ -460,6 +478,7 @@ pub(crate) fn project_wasm(root: &Path, skip: bool) -> Result<PathBuf> {
                 "--target-dir",
             ])
             .arg(&target)
+            .args(feature.iter().flat_map(|name| ["--features", name]))
             .status()?;
         ensure!(result.success(), "Wasm build failed in {}", root.display());
     }

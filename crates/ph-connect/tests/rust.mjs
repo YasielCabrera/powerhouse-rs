@@ -128,6 +128,8 @@ try {
     "build",
     "--lib",
     "--no-default-features",
+    "--features",
+    "ph-model/guest",
     "--release",
     "--target",
     "wasm32-unknown-unknown",

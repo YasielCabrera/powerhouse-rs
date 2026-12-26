@@ -125,6 +125,11 @@ macro_rules! export_model {
 
 /// Export an import-free cdylib from `fn() -> ph_model::Result<Vec<Model>>`.
 /// The returned vector's order defines the ABI indexes.
+///
+/// Only the feature `guest` of this crate exports the functions, and
+/// `ph-rs build` sets it. Each model has the same names, so a program that
+/// contains several of them could not be linked otherwise.
+#[cfg(feature = "guest")]
 #[macro_export]
 macro_rules! export_models {
     ($build:expr) => {
@@ -158,5 +163,14 @@ macro_rules! export_models {
                 BUFFER.with_borrow(|buffer| buffer.as_ptr())
             }
         };
+    };
+}
+
+/// Without the feature `guest` this exports nothing.
+#[cfg(not(feature = "guest"))]
+#[macro_export]
+macro_rules! export_models {
+    ($build:expr) => {
+        const _: fn() -> $crate::Result<Vec<$crate::Model>> = $build;
     };
 }
