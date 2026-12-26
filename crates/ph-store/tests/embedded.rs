@@ -167,6 +167,14 @@ async fn a_long_value_lies_in_parts_that_nobody_sees() -> Result<()> {
     store.commit(batch).await?;
     assert_eq!(host.count("ph_store_parts"), 22);
     let mut batch = Commit::default();
+    batch.put("values", "gone", json!("x".repeat(3_000_000)));
+    store.commit(batch).await?;
+    assert_eq!(host.count("ph_store_parts"), 26);
+    let mut batch = Commit::default();
+    batch.forget("values", "gone");
+    store.commit(batch).await?;
+    assert_eq!(host.count("ph_store_parts"), 22);
+    let mut batch = Commit::default();
     batch.purge("doc");
     store.commit(batch).await?;
     assert_eq!(host.count("ph_store_parts"), 0);

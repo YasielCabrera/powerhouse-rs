@@ -3,8 +3,9 @@
 use anyhow::Result;
 use ph_reactor::{
     Action, Admission, Config, Creation, DocumentKey, JobStatus, MemoryStore, Outcome, Plan,
-    Reactor, Store,
+    Reactor, Store, Sweep,
 };
+use ph_store::Commit;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
@@ -36,6 +37,104 @@ fn plan(name: &str, key: &DocumentKey, parents: &[&str]) -> Plan {
 }
 async fn left(store: &MemoryStore, namespace: &str) -> Result<usize> {
     Ok(store.scan(namespace, "", None, 1024).await?.len())
+}
+
+/// The keys of a namespace, also of deleted records.
+async fn stored(store: &MemoryStore, namespace: &str) -> Result<Vec<String>> {
+    let rows = store.export().await?.records.into_iter();
+    let rows = rows.filter(|row| row.namespace == namespace);
+    Ok(rows.map(|row| row.key).collect())
+}
+
+#[tokio::test]
+async fn a_finished_job_leaves_no_key_behind() -> Result<()> {
+    // The second one publishes in a commit of its own.
+    for worker in [false, true] {
+        let store = Arc::new(MemoryStore::default());
+        let config = Config {
+            job_retention: NOW,
+            projection_worker: worker,
+            ..Config::default()
+        };
+        let r = Reactor::builder(ph_examples::registry()?)
+            .config(config)
+            .store(store.clone())
+            .build()?;
+        let key = sprint(&r).await?;
+        for n in 0..50 {
+            r.execute(&key, vec![goal(&format!("Goal {n}"))]).await?;
+        }
+        r.project_pending().await?;
+        for namespace in ["reactor.input", "reactor.project"] {
+            assert_eq!(stored(&store, namespace).await?, [""; 0], "{namespace}");
+        }
+        assert_eq!(stored(&store, "reactor.recent").await?.len(), 1);
+        assert_eq!(r.prune_receipts(|| false).await?, 51);
+        assert_eq!(stored(&store, "reactor.job").await?, [""; 0]);
+        // The queue keeps its key, because each new job guards the revision.
+        assert_eq!(stored(&store, "reactor.queue").await?.len(), 1);
+        r.execute(&key, vec![goal("Last goal")]).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_keys_of_an_earlier_version_go_away_once() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(&store, None)?;
+    let key = sprint(&r).await?;
+    let before = store.export().await?.records;
+    let own = [
+        "reactor.input",
+        "reactor.project",
+        "reactor.job",
+        "reactor.recent",
+    ];
+    let leave = async |names: &[&str]| -> Result<()> {
+        for namespace in names {
+            let mut batch = Commit::default();
+            for n in 0..30 {
+                batch.delete(*namespace, format!("{n:02}"));
+            }
+            store.commit(batch).await?;
+        }
+        Ok(())
+    };
+    leave(&own).await?;
+    leave(&["reactor.head", "reactor.queue"]).await?;
+
+    let (mut place, mut removed, mut pages) = (Sweep::default(), 0, 0);
+    while !place.is_done() {
+        let count = r.sweep_page(&mut place, 7).await?;
+        assert!(count <= 7);
+        removed += count;
+        pages += 1;
+        // The place is lost, for example with the process.
+        if pages == 6 {
+            place = Sweep::default();
+        }
+    }
+    assert_eq!(removed, 120);
+    for namespace in own {
+        let live = before.iter().filter(|row| row.namespace == namespace);
+        let live: Vec<_> = live.filter(|row| row.value.is_some()).collect();
+        let names: Vec<_> = live.iter().map(|row| row.key.clone()).collect();
+        assert_eq!(stored(&store, namespace).await?, names, "{namespace}");
+    }
+    // A guard can still ask for the revisions of these.
+    for namespace in ["reactor.head", "reactor.queue"] {
+        assert_eq!(stored(&store, namespace).await?.len(), 31);
+    }
+    r.execute(&key, vec![goal("Still works")]).await?;
+
+    // The store knows that this is done, so later starts do not look again.
+    leave(&own).await?;
+    let mut place = Sweep::default();
+    assert_eq!(r.sweep_page(&mut place, 7).await?, 0);
+    assert!(place.is_done());
+    // The command looks again, because the earlier version can have run.
+    assert_eq!(r.compact(|| false).await?.markers, 120);
+    Ok(())
 }
 
 /// The log has the operations, so a receipt with copies of them would double

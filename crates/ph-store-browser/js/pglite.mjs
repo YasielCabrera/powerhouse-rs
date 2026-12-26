@@ -384,6 +384,12 @@ export async function attachJournal(db, onFault = () => {}) {
           ON CONFLICT(namespace,key) DO UPDATE SET body=excluded.body`,
           [JSON.stringify(delta.records)],
         );
+      if (delta.forgotten.length)
+        await tx.query(
+          `DELETE FROM ph_records USING json_array_elements($1::json) r
+          WHERE namespace=r->>0 AND key=r->>1`,
+          [JSON.stringify(delta.forgotten)],
+        );
       if (delta.events.length)
         await tx.query(
           `INSERT INTO ph_events

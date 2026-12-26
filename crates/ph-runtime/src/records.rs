@@ -285,6 +285,10 @@ impl Records {
                 last.insert(name(namespace, key), change);
             }
         }
+        // The receipt has no revision for them, so the store tells it later.
+        for (namespace, key) in &batch.forgotten {
+            last.insert(name(namespace, key), None);
+        }
         for id in &batch.purges {
             last.insert(name(PURGED, id), None);
         }

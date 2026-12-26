@@ -65,6 +65,9 @@ impl Journal for Tape {
             assert!(!body.is_empty());
             records.insert((namespace, key), body);
         }
+        for name in &changes.forgotten {
+            records.remove(name);
+        }
         let records = records.into_iter().map(|((ns, key), body)| (ns, key, body));
         tape.1.records = records.collect();
         tape.1.events.extend(changes.events);

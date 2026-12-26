@@ -2,7 +2,7 @@
 use crate::{Reactor, Runtime};
 use anyhow::Result;
 use ph_identity::Authority;
-use ph_reactor::Pruning;
+use ph_reactor::{Pruning, Sweep};
 use ph_rt::duty::{Budget, Duty, Next};
 use std::{
     sync::{
@@ -31,6 +31,7 @@ impl Runtime {
             Arc::new(Receipts {
                 reactor: reactor.clone(),
                 place: Mutex::default(),
+                sweep: Mutex::default(),
             }),
             Arc::new(Jobs {
                 reactor: reactor.clone(),
@@ -50,13 +51,31 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub(crate) const RECEIPTS: &str = "powerhouse/receipts";
-/// Deletes expired job receipts.
+/// Deletes expired job receipts, and what the jobs of an earlier version left.
 struct Receipts {
     reactor: Reactor,
     place: Mutex<(Pruning, usize)>,
+    /// It stays at its end, so only the first round reads for it.
+    sweep: Mutex<Sweep>,
 }
 impl Receipts {
     const INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+    /// False if the budget ended first.
+    async fn sweep(&self, budget: &Budget) -> Result<bool> {
+        let mut place = lock(&self.sweep).clone();
+        while !place.is_done() {
+            let rows = budget.page(256);
+            self.reactor.sweep_page(&mut place, rows).await?;
+            *lock(&self.sweep) = place.clone();
+            budget.item();
+            budget.rows(rows as usize);
+            if budget.spent() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 #[ph_rt::async_trait]
 impl Duty for Receipts {
@@ -64,6 +83,13 @@ impl Duty for Receipts {
         RECEIPTS
     }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
+        match self.sweep(budget).await {
+            Ok(false) => return Ok(Next::Now),
+            Ok(true) => {}
+            Err(e) => {
+                tracing::warn!(target: LOG, "the keys of finished jobs were not removed: {e:#}");
+            }
+        }
         let (mut place, mut count) = std::mem::take(&mut *lock(&self.place));
         loop {
             let rows = budget.page(256);

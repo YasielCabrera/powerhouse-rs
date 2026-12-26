@@ -6,8 +6,8 @@
 //! Every read gives the last durable state, and no commit returns before its
 //! write. Only `Store::ahead` shows the state with the waiting commits.
 use crate::{
-    Commit, Entry, Event, Keys, MemoryStore, Receipt, Record, Result, Snapshot, Store, StoreError,
-    StoredRecord, Stream, Visitor, memory::Change,
+    Commit, Deleted, Entry, Event, Keys, MemoryStore, Receipt, Record, Result, Snapshot, Store,
+    StoreError, StoredRecord, Stream, Visitor, memory::Change,
 };
 use async_trait::async_trait;
 use futures::lock::Mutex;
@@ -25,6 +25,10 @@ pub const VERSION: u32 = 1;
 pub struct Delta {
     pub head: String,
     pub records: Vec<(String, String, String)>,
+    /// The namespace and the key of each record that goes away. None of them is
+    /// in `records`.
+    #[serde(default)]
+    pub forgotten: Vec<(String, String)>,
     pub events: Vec<(String, String, String)>,
     pub purged: Vec<String>,
     pub valid_until: Option<String>,
@@ -48,6 +52,7 @@ impl Delta {
         Ok(Self {
             head: snapshot.head.to_string(),
             records: records.collect::<Result<_>>()?,
+            forgotten: Vec::new(),
             events: events.collect::<Result<_>>()?,
             purged: snapshot.purged,
             valid_until: None,
@@ -55,16 +60,20 @@ impl Delta {
     }
     /// One write for all these commits, with the last value of each record.
     fn from_changes(changes: &[Change]) -> Result<Self> {
+        // One commit never writes a record that it also forgets.
         let mut last = HashMap::new();
         for (n, change) in changes.iter().enumerate() {
             for (i, (ns, key, _)) in change.records.iter().enumerate() {
-                last.insert((ns, key), (n, i));
+                last.insert((ns, key), (n, Some(i)));
+            }
+            for (ns, key) in &change.forgotten {
+                last.insert((ns, key), (n, None));
             }
         }
         let mut delta = Self::default();
         for (n, change) in changes.iter().enumerate() {
             for (i, (ns, key, record)) in change.records.iter().enumerate() {
-                if last[&(ns, key)] == (n, i) {
+                if last[&(ns, key)] == (n, Some(i)) {
                     let body = serde_json::to_string(&StoredRow {
                         namespace: ns,
                         key,
@@ -73,6 +82,13 @@ impl Delta {
                     });
                     let row = (ns.clone(), key.clone(), body.map_err(backend)?);
                     delta.records.push(row);
+                }
+            }
+            for (ns, key) in &change.forgotten {
+                // Twice in one commit is once here.
+                if last.get(&(ns, key)) == Some(&(n, None)) {
+                    last.remove(&(ns, key));
+                    delta.forgotten.push((ns.clone(), key.clone()));
                 }
             }
             for row in &change.events {
@@ -318,6 +334,9 @@ impl Store for JournalStore {
         limit: u32,
     ) -> Result<Vec<Entry>> {
         self.state()?.scan(namespace, prefix, after, limit).await
+    }
+    async fn deleted(&self, ns: &str, after: Option<&str>, limit: u32) -> Result<Deleted> {
+        self.state()?.deleted(ns, after, limit).await
     }
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
         self.state()?.visit(ranges, each).await

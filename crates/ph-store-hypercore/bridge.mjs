@@ -129,6 +129,8 @@ async function persist(bee, { position, delta }) {
         record,
       );
     }
+    for (const [namespace, key] of delta.forgotten)
+      await batch.del(root + "r/" + segment(namespace) + "/" + segment(key));
     for (const row of delta.events) {
       const [ordinal, id, body] = row;
       const { stream, payload } = JSON.parse(body);

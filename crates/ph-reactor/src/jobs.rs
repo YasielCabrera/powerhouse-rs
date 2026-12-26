@@ -761,6 +761,7 @@ impl Reactor {
                     Ok(Some((change, views))) => {
                         batch.guards.extend(views.guards);
                         batch.changes.extend(views.changes);
+                        batch.forgotten.extend(views.forgotten);
                         job.status = JobStatus::ReadReady;
                         published = Some((change, began.elapsed()));
                     }
@@ -878,7 +879,7 @@ impl Reactor {
         let receipt = job.receipt(&batch)?;
         batch
             .guard(JOB, *id, *revision)
-            .delete(INPUT, *id)
+            .forget(INPUT, *id)
             .put(JOB, *id, receipt);
         let raced = || raced(id);
         let mut wake = BTreeSet::new();

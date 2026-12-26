@@ -1,3 +1,5 @@
+#[path = "../../ph-store/tests/common/mod.rs"]
+mod common;
 use ph_store::{Commit, Result, Store, StoreError};
 use ph_store_browser::{BrowserStore, Delta, Journal, Loaded, VERSION};
 use serde_json::json;
@@ -44,12 +46,31 @@ impl Journal for Faults {
                 .retain(|x| (x.0.as_str(), x.1.as_str()) != (record.0.as_str(), record.1.as_str()));
             db.1.records.push(record);
         }
+        for (ns, key) in delta.forgotten {
+            db.1.records.retain(|x| (&x.0, &x.1) != (&ns, &key));
+        }
         db.1.events.extend(delta.events);
+        db.1.events.retain(|event| !delta.purged.contains(&event.1));
+        for id in delta.purged {
+            if !db.1.purged.contains(&id) {
+                db.1.purged.push(id);
+            }
+        }
         if fail == 2 {
             return Err(StoreError::Backend("reply lost".into()));
         }
         Ok(db.0.to_string())
     }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_browser_store_keeps_the_contract() -> Result<()> {
+    let journal = Arc::new(Faults::default());
+    let db = Arc::new(BrowserStore::open(journal.clone()).await?);
+    common::contract(db.clone(), db.clone()).await?;
+    // The journal has the same as the memory.
+    let again = BrowserStore::open(journal).await?;
+    assert_eq!(again.export().await?, db.export().await?);
+    Ok(())
 }
 #[tokio::test]
 async fn lost_commit_reply_and_quota_fail_closed() -> Result<()> {

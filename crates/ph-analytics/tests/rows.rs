@@ -163,6 +163,9 @@ impl Journal for Disk {
         for (namespace, key, body) in delta.records {
             records.insert((namespace, key), body);
         }
+        for name in &delta.forgotten {
+            records.remove(name);
+        }
         let records = records.into_iter();
         disk.1.records = records.map(|((ns, key), body)| (ns, key, body)).collect();
         disk.1.head = delta.head;

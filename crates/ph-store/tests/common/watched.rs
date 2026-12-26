@@ -180,6 +180,15 @@ impl Store for Watched {
         }
         Ok(self.entries(namespace, rows))
     }
+    async fn deleted(
+        &self,
+        namespace: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<ph_store::Deleted> {
+        self.ask();
+        self.inner.deleted(namespace, after, limit).await
+    }
     async fn visit(
         &self,
         ranges: &[ph_store::Keys<'_>],
