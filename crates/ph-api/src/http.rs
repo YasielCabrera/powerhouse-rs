@@ -391,13 +391,11 @@ async fn admission(
     route: &str,
     suffix: &str,
 ) -> Result<crate::Identity, Response> {
-    let identity = resolve(api, headers).await;
-    let identity = identity.map_err(|error| unauthenticated(&error))?;
-    api.host
-        .admit_graphql(&identity, route, suffix)
-        .await
-        .map_err(refused)?;
-    Ok(identity)
+    let header = authorization(headers).map_err(|error| unauthenticated(&error))?;
+    let identity = api.host.admit_request(header, route, suffix).await;
+    identity
+        .map_err(refused)?
+        .map_err(|error| unauthenticated(&error))
 }
 async fn authenticate(
     api: &Api,

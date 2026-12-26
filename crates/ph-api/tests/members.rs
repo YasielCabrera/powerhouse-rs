@@ -1,0 +1,290 @@
+//! What two servers with one store show of the documents of each other. The
+//! second one works at an exact moment of a read of the first one.
+use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
+use futures::future::BoxFuture;
+use ph_api::{Host, Identity, Right};
+use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
+use ph_sdk::{Action, Admission, Creation, DOCUMENT, DocumentKey, JobStatus, Plan, Reactor};
+use ph_store::{
+    Commit, Entry, Event, Keys, MemoryStore, Receipt, Record, Snapshot, Store, Stream, Visitor,
+};
+use serde_json::json;
+use std::{
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const OWNER: &str = "0x000000000000000000000000000000000000aaaa";
+const HEADS: &str = "reactor.head";
+/// The last record that a start reads before it stores the settings.
+const CALLERS: &str = "callers";
+
+type Work = BoxFuture<'static, Result<()>>;
+
+/// The store of one server. The other server has the same `inner`.
+struct Member {
+    inner: Arc<MemoryStore>,
+    /// What happens after the next read of this namespace or key.
+    after: Mutex<Option<(&'static str, Work)>>,
+}
+impl Member {
+    fn of(inner: &Arc<MemoryStore>) -> Arc<Self> {
+        let (inner, after) = (inner.clone(), Mutex::default());
+        Arc::new(Self { inner, after })
+    }
+    fn after_read(&self, name: &'static str, work: Work) {
+        *self.after.lock().unwrap() = Some((name, work));
+    }
+    async fn passed(&self, names: &[&str]) {
+        let work = {
+            let mut after = self.after.lock().unwrap();
+            after.take_if(|(name, _)| names.contains(name))
+        };
+        if let Some((_, work)) = work {
+            work.await.unwrap();
+        }
+    }
+}
+#[async_trait]
+impl Store for Member {
+    fn takes_many(&self) -> bool {
+        true
+    }
+    fn shared(&self) -> Option<u64> {
+        Some(1)
+    }
+    async fn get(&self, namespace: &str, key: &str) -> ph_store::Result<Record> {
+        let row = self.inner.get(namespace, key).await;
+        self.passed(&[namespace, key]).await;
+        row
+    }
+    async fn scan(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> ph_store::Result<Vec<Entry>> {
+        let rows = self.inner.scan(namespace, prefix, after, limit).await;
+        self.passed(&[namespace]).await;
+        rows
+    }
+    async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> ph_store::Result<()> {
+        self.inner.visit(ranges, each).await
+    }
+    async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> ph_store::Result<Vec<Event>> {
+        self.inner.stream(stream, from, limit).await
+    }
+    async fn document(
+        &self,
+        id: &str,
+        branch: &str,
+        after: u64,
+        limit: u32,
+    ) -> ph_store::Result<Vec<Event>> {
+        self.inner.document(id, branch, after, limit).await
+    }
+    async fn feed(&self, after: u64, limit: u32) -> ph_store::Result<Vec<Event>> {
+        self.inner.feed(after, limit).await
+    }
+    async fn head(&self) -> ph_store::Result<u64> {
+        self.inner.head().await
+    }
+    async fn is_purged(&self, document_id: &str) -> ph_store::Result<bool> {
+        self.inner.is_purged(document_id).await
+    }
+    async fn commit(&self, batch: Commit) -> ph_store::Result<Receipt> {
+        self.inner.commit(batch).await
+    }
+    async fn export(&self) -> ph_store::Result<Snapshot> {
+        self.inner.export().await
+    }
+    async fn restore(&self, snapshot: Snapshot) -> ph_store::Result<()> {
+        self.inner.restore(snapshot).await
+    }
+    async fn now_ms(&self) -> ph_store::Result<u64> {
+        self.inner.now_ms().await
+    }
+}
+
+fn host(store: Arc<Member>, protected: bool) -> Result<Host> {
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store);
+    let auth = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], protected);
+    Ok(Host::new(reactor.build()?, auth, Credentials::default()))
+}
+fn login(host: &Host, app: &AppKey) -> Result<Identity> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let claims = Claims {
+        address: OWNER.into(),
+        app_key: app.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    host.credentials.grant(&claims, None)?;
+    host.authenticate(Some(&app.bearer(OWNER, "eip155", 1, now, 120, None)?))
+}
+/// A job that creates a sprint below the parent, and the ID of the sprint.
+fn child_of(app: &AppKey, parent: &str) -> Result<(String, Plan)> {
+    let user = ph_signing::User {
+        address: OWNER.into(),
+        network_id: "eip155".into(),
+        chain_id: 1,
+    };
+    let signer = ph_signing::Identity::from_key(app.signing_key(), "test", user);
+    let draft = Creation::default().prepare(&ph_examples::sprint()?, &signer)?;
+    let id = draft.key.document_id;
+    let link = json!({"sourceId":parent,"targetId":id,"relationshipType":"child"});
+    let mut actions = draft.actions;
+    let mut link = Action::scoped(DOCUMENT, "ADD_RELATIONSHIP", link);
+    signer.sign_for(parent, "main", &mut link, "")?;
+    actions.push(link);
+    let plan = Plan {
+        key: "new".into(),
+        document_id_or_slug: id.clone(),
+        scope: DOCUMENT.into(),
+        branch: None,
+        actions,
+        depends_on: vec![],
+    };
+    Ok((id, plan))
+}
+async fn create(host: &Host, user: Identity, plan: Plan) -> Result<()> {
+    let made = host.request(user).submit_batch(vec![plan]).await?;
+    made.jobs[0].1.readable().await?.ensure_applied()
+}
+async fn protect(host: &Host, id: &str) -> Result<()> {
+    host.edit_permissions(|all| all.set_protected(id, true))
+        .await
+}
+async fn is_open(host: &Host, id: &str) -> Result<bool> {
+    let stranger = host.request(Identity::default());
+    stranger.authorize(id, Right::Read).await
+}
+
+/// Only the parent protects the new document, so the other server must know the
+/// parent before anybody there can see it.
+#[tokio::test]
+async fn a_new_document_is_hidden_until_the_other_server_knows_its_parent() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let first = host(Member::of(&store), false)?;
+    let second = host(Member::of(&store), false)?;
+    first.recover().await?;
+    second.recover().await?;
+    let app = AppKey::generate();
+    let (here, there) = (login(&first, &app)?, login(&second, &app)?);
+    let owner = first.request(here.clone());
+    let parent = owner.create(ph_examples::DRIVE, Creation::default());
+    let parent = parent.await?.header.id;
+    second.reactor.renew().await?;
+
+    let open = owner.create(ph_examples::SPRINT, Creation::default());
+    let open = open.await?.header.id;
+    let (child, plan) = child_of(&app, &parent)?;
+    protect(&first, &parent).await?;
+    create(&first, here, plan).await?;
+    assert!(is_open(&first, &open).await?);
+    assert!(!is_open(&first, &child).await?);
+
+    // The other server has read nothing since.
+    assert!(!is_open(&second, &child).await?);
+    second.reactor.renew().await?;
+    assert!(is_open(&second, &open).await?);
+    assert!(!is_open(&second, &child).await?);
+    let owner = second.request(there);
+    assert!(owner.authorize(&child, Right::Read).await?);
+    Ok(())
+}
+
+/// The heads of many documents come in pages. A document of a later page can be
+/// newer than the page with its parent.
+#[tokio::test]
+async fn a_document_that_comes_during_a_start_has_its_parent() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let first = host(Member::of(&store), false)?;
+    first.recover().await?;
+    let app = AppKey::generate();
+    let user = login(&first, &app)?;
+    let owner = first.request(user.clone());
+    let mut drives = vec![];
+    for _ in 0..12 {
+        let drive = owner.create(ph_examples::DRIVE, Creation::default());
+        drives.push(drive.await?.header.id);
+    }
+    for _ in 0..300 {
+        let sprint = first
+            .reactor
+            .create(ph_examples::SPRINT, Creation::default());
+        sprint.await?.readable().await?.ensure_applied()?;
+    }
+    let page = store.scan(HEADS, "", None, 256).await?;
+    let key = |id: &str| DocumentKey::main(id).storage_key();
+    let is_in_page = |id: &str| page.iter().any(|row| row.key == key(id));
+    let parent = drives.into_iter().find(|id| is_in_page(id));
+    let parent = parent.context("no drive in the first page")?;
+    protect(&first, &parent).await?;
+    let last = &page.last().context("no page")?.key;
+    let (child, plan) = loop {
+        let (id, plan) = child_of(&app, &parent)?;
+        if key(&id) > *last {
+            break (id, plan);
+        }
+    };
+
+    let member = Member::of(&store);
+    let second = host(member.clone(), false)?;
+    let other = first.clone();
+    let work = async move { create(&other, user, plan).await };
+    member.after_read(HEADS, Box::pin(work));
+    second.recover().await?;
+    ensure!(member.after.lock().unwrap().is_none(), "nothing happened");
+    assert!(!is_open(&second, &child).await?);
+    second.reactor.renew().await?;
+    assert!(!is_open(&second, &child).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn servers_that_start_at_once_agree_on_the_permissions() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let member = Member::of(&store);
+    let first = host(member.clone(), true)?;
+    let second = host(Member::of(&store), true)?;
+    let other = second.clone();
+    let work = async move { other.recover().await };
+    member.after_read(CALLERS, Box::pin(work));
+    first.recover().await?;
+    ensure!(member.after.lock().unwrap().is_none(), "nothing happened");
+    assert_eq!(first.authorization()?, second.authorization()?);
+    let app = AppKey::generate();
+    let (here, there) = (login(&first, &app)?, login(&second, &app)?);
+    let made = first.request(here);
+    let made = made.create(ph_examples::SPRINT, Creation::default());
+    let id = made.await?.header.id;
+    second.reactor.renew().await?;
+    assert!(second.request(there).authorize(&id, Right::Write).await?);
+    assert!(!is_open(&second, &id).await?);
+    Ok(())
+}
+
+/// During an update only some servers have the new package.
+#[tokio::test]
+async fn a_server_without_the_model_leaves_the_write_to_the_others() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let first = host(Member::of(&store), true)?;
+    let second = Reactor::builder(Default::default()).store(Member::of(&store));
+    let second = second.build()?;
+    let made = first
+        .reactor
+        .create(ph_examples::SPRINT, Creation::default());
+    let key = made.await?.document().await?.key();
+    let edit = Action::new("SET_GOAL", json!({"goal":"Ship"}));
+    let accepted = first.reactor.accept(&key, vec![edit], Admission::Local);
+    let job = accepted.await?;
+    second.run(&key).await?;
+    let left = second.job(&job.id).await?.context("no job")?;
+    assert_eq!(left.status, JobStatus::Pending);
+    first.reactor.run(&key).await?;
+    job.readable().await?.ensure_applied()
+}

@@ -19,6 +19,7 @@ use std::sync::{
 };
 mod caller;
 mod creation;
+mod follow;
 mod stored;
 pub use caller::Right;
 use stored::{POLICY, Reach, Stored};
@@ -72,10 +73,23 @@ impl Identity {
         self.claims.as_ref()
     }
 }
+/// New documents whose owner is not stored yet. Nobody may see them.
+#[derive(Default)]
+struct Hidden {
+    /// This process makes them.
+    here: std::collections::BTreeSet<String>,
+    /// They are in the store, and another process made them.
+    elsewhere: std::collections::BTreeSet<String>,
+}
+impl Hidden {
+    fn contains(&self, id: &str) -> bool {
+        self.here.contains(id) || self.elsewhere.contains(id)
+    }
+}
 #[derive(Clone)]
 struct Permissions(
     Arc<RwLock<Authorization>>,
-    Arc<RwLock<std::collections::BTreeSet<String>>>,
+    Arc<RwLock<Hidden>>,
     Option<ph_reactor::ParentIndex>,
     /// Moves with each change of the first two.
     Arc<AtomicU64>,
@@ -89,14 +103,14 @@ impl Permissions {
         self.3.fetch_add(1, Ordering::SeqCst);
         Ok(guard)
     }
-    fn hidden(&self) -> Result<RwLockWriteGuard<'_, std::collections::BTreeSet<String>>> {
+    fn hidden(&self) -> Result<RwLockWriteGuard<'_, Hidden>> {
         let guard = self.1.write();
         let guard = guard.map_err(|_| anyhow::anyhow!("unavailable policy gate"))?;
         self.3.fetch_add(1, Ordering::SeqCst);
         Ok(guard)
     }
     fn ready(&self, id: &str) -> bool {
-        self.1.read().is_ok_and(|pending| !pending.contains(id))
+        self.1.read().is_ok_and(|hidden| !hidden.contains(id))
     }
 }
 impl Permissions {
@@ -118,6 +132,11 @@ impl Permissions {
             None => decision(&auth, None),
             Some(index) => index.check(id, |parents| decision(&auth, Some(parents))),
         }
+    }
+    /// Whether this server can decide about the document, see
+    /// [`ph_reactor::ParentIndex::knows`].
+    fn knows(&self, id: &str) -> bool {
+        self.2.as_ref().is_none_or(|index| index.knows(id))
     }
     fn has_admins(&self) -> Result<bool> {
         self.0
@@ -142,6 +161,9 @@ impl Access for Permissions {
         Some(self.3.load(Ordering::SeqCst) + links)
     }
     fn read(&self, actor: &Subject, id: &str) -> bool {
+        if !self.knows(id) {
+            return false;
+        }
         self.decide(id, |auth, parents| {
             auth.access_via(id, actor.address.as_deref(), PermissionLevel::Read, parents)
         })
@@ -251,12 +273,24 @@ impl Host {
             links,
             Default::default(),
         );
+        let host = Self {
+            credentials,
+            ..Self::with(reactor, permissions, Arc::default())
+        };
+        host.follow_others();
+        host
+    }
+    fn with(
+        reactor: Reactor,
+        permissions: Permissions,
+        policy_lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> Self {
         let sync = SyncManager::new(reactor.clone()).with_access(Arc::new(permissions.clone()));
         Self {
             reactor,
             services: Default::default(),
             sync,
-            credentials,
+            credentials: Credentials::default(),
             authority: None,
             tokens: TokenRules::default(),
             require_authenticated: false,
@@ -273,7 +307,7 @@ impl Host {
             subscriptions: Default::default(),
             omitted: Default::default(),
             permissions,
-            policy_lock: Arc::default(),
+            policy_lock,
         }
     }
     pub fn audience(mut self, audience: impl Into<String>) -> Self {
@@ -367,14 +401,24 @@ impl Host {
     /// Authenticate the bearer first. Admission additionally checks an
     /// operator's caller requirement and the currently configured gate.
     pub async fn admit(&self, identity: &Identity) -> Result<()> {
+        if identity.claims().is_some() && identity.remote.is_none() {
+            futures::future::try_join(self.renew(), async {
+                Ok(self.credentials.refresh().await?)
+            })
+            .await?;
+        } else {
+            self.renew().await?;
+        }
+        self.admit_now(identity).await
+    }
+    /// The same for a caller that just asked the store for changes.
+    async fn admit_now(&self, identity: &Identity) -> Result<()> {
         let Some(c) = identity.claims() else {
             ensure!(!self.requires_identity(), Fault::UNAUTHENTICATED);
             return Ok(());
         };
         if let (Some(authority), Some(grant)) = (&self.authority, &identity.remote) {
             grant.refresh(authority, c, seconds()).await?;
-        } else {
-            self.credentials.refresh().await?;
         }
         ensure!(self.current(identity)?, Fault::UNAUTHENTICATED);
         if let Some(gate) = &self.access_gate {
@@ -396,6 +440,11 @@ impl Host {
             self.claim(claim, c).await?;
         }
         Ok(())
+    }
+    /// Learn what other servers with the same store changed about who may do
+    /// what. A route that calls [`Host::admit`] needs no call of its own.
+    pub async fn renew(&self) -> Result<()> {
+        self.reactor.renew().await
     }
     /// The record comes first and is durable at once, so an owner that one
     /// request saw is still the owner after a crash.
@@ -421,18 +470,43 @@ impl Host {
         route: &str,
         suffix: &str,
     ) -> Result<()> {
-        if identity.claims().is_none() && !self.auth_exempt_paths.is_empty() {
-            let mut path = format!("{}/graphql", self.prefix);
-            if !route.is_empty() {
-                path.push('/');
-                path.push_str(route)
-            }
-            path.push_str(suffix);
-            if self.auth_exempt_paths.contains(&path) {
-                return Ok(());
-            }
+        if self.is_exempt(identity, route, suffix) {
+            return self.renew().await;
         }
         self.admit(identity).await
+    }
+    /// `authenticate_request` and `admit_graphql` in one, for a request that
+    /// starts now. It asks the store for all changes at the same time. The inner
+    /// error is about the identity.
+    pub(crate) async fn admit_request(
+        &self,
+        header: Option<&str>,
+        route: &str,
+        suffix: &str,
+    ) -> Result<Result<Identity>> {
+        let asked = futures::future::join(self.authenticate_request(header), self.renew());
+        let (identity, renewed) = asked.await;
+        let identity = match identity {
+            Ok(identity) => identity,
+            Err(error) => return Ok(Err(error)),
+        };
+        renewed?;
+        if !self.is_exempt(&identity, route, suffix) {
+            self.admit_now(&identity).await?;
+        }
+        Ok(Ok(identity))
+    }
+    fn is_exempt(&self, identity: &Identity, route: &str, suffix: &str) -> bool {
+        if identity.claims().is_some() || self.auth_exempt_paths.is_empty() {
+            return false;
+        }
+        let mut path = format!("{}/graphql", self.prefix);
+        if !route.is_empty() {
+            path.push('/');
+            path.push_str(route)
+        }
+        path.push_str(suffix);
+        self.auth_exempt_paths.contains(&path)
     }
     pub fn authorization(&self) -> Result<Authorization> {
         let mut auth = self.permissions.snapshot()?;
@@ -499,6 +573,7 @@ impl Host {
         self.reactor.load_parents().await?;
         self.reactor.recover().await?;
         self.recover_creations().await?;
+        self.sync.join().await?;
         self.sync.recover_channels().await?;
         Ok(())
     }
@@ -513,6 +588,9 @@ impl Host {
         Ok(())
     }
     async fn reload_permissions(&self) -> Result<()> {
+        if self.reactor.store().shared().is_some() {
+            return self.renew().await;
+        }
         let _lock = self.policy_lock.lock().await;
         let current = self.stored_permissions(Reach::All).await?.1;
         *self.permissions.edit()? = current;
@@ -544,12 +622,21 @@ impl Host {
     /// documents because a settings file or a variable is missing.
     async fn restore_permissions(&self) -> Result<()> {
         let settings = self.permissions.snapshot()?;
+        loop {
+            let restored = self.try_restore(&settings).await;
+            // Another server that starts was faster, so look at its result.
+            if !self.is_raced(&restored) {
+                return restored;
+            }
+        }
+    }
+    async fn try_restore(&self, settings: &Authorization) -> Result<()> {
         let store = self.reactor.store();
         let stored = Stored::read(store.as_ref(), Reach::All).await?;
         let previous = stored
             .settings
             .is_some()
-            .then(|| stored.permissions(&settings));
+            .then(|| stored.permissions(settings));
         let checks = store.get(POLICY, CALLERS).await?;
         let checked: Callers = checks
             .value
@@ -562,7 +649,7 @@ impl Host {
         };
         // The next settings on top of the stored grants.
         let mut next = previous.clone().unwrap_or_else(|| settings.clone());
-        next.configure(&settings);
+        next.configure(settings);
 
         let describe = |auth: &Authorization, callers: &Callers| {
             format!(
@@ -606,9 +693,9 @@ impl Host {
         batch
             .guard(POLICY, CALLERS, checks.revision)
             .put(POLICY, CALLERS, json!(callers));
-        self.commit_permissions(batch, Reach::All, |_| Ok(())).await
+        self.try_permissions(batch, Reach::All, |_| Ok(())).await
     }
-    pub async fn edit_permissions(&self, update: impl FnOnce(&mut Authorization)) -> Result<()> {
+    pub async fn edit_permissions(&self, mut update: impl FnMut(&mut Authorization)) -> Result<()> {
         self.change_permissions(Reach::All, |auth| {
             update(auth);
             Ok(())
@@ -618,7 +705,7 @@ impl Host {
     async fn change_permissions<T>(
         &self,
         reach: Reach<'_>,
-        update: impl FnOnce(&mut Authorization) -> Result<T>,
+        update: impl FnMut(&mut Authorization) -> Result<T>,
     ) -> Result<T> {
         self.commit_permissions(Commit::default(), reach, update)
             .await
@@ -626,9 +713,35 @@ impl Host {
     /// `update` sees and changes only the documents in reach.
     async fn commit_permissions<T>(
         &self,
+        batch: Commit,
+        reach: Reach<'_>,
+        mut update: impl FnMut(&mut Authorization) -> Result<T>,
+    ) -> Result<T> {
+        loop {
+            let changed = self
+                .try_permissions(batch.clone(), reach, &mut update)
+                .await;
+            // Another server was faster. The change starts from its result.
+            if !self.is_raced(&changed) {
+                return changed;
+            }
+        }
+    }
+    /// Whether another server changed the permissions at the same time.
+    fn is_raced<T>(&self, changed: &Result<T>) -> bool {
+        self.reactor.store().shared().is_some()
+            && changed.as_ref().is_err_and(|error| {
+                let error = error.downcast_ref::<StoreError>();
+                error.is_some_and(
+                    |error| matches!(error, StoreError::Conflict(at) if stored::is_policy(at)),
+                )
+            })
+    }
+    async fn try_permissions<T>(
+        &self,
         mut batch: Commit,
         reach: Reach<'_>,
-        update: impl FnOnce(&mut Authorization) -> Result<T>,
+        mut update: impl FnMut(&mut Authorization) -> Result<T>,
     ) -> Result<T> {
         let lock = self.policy_lock.clone().lock_owned().await;
         let (stored, mut current) = self.stored_permissions(reach).await?;
@@ -650,7 +763,8 @@ impl Host {
         let host = self.clone();
         ph_rt::spawn(async move {
             let _lock = lock;
-            if let Err(error) = host.reactor.store().commit(batch).await {
+            let store = host.reactor.store().as_ref();
+            if let Err(error) = follow::commit(store, batch).await {
                 // The store can still have the change. If it does not answer
                 // now, `resume` reads it later.
                 if let Ok((_, stored)) = host.stored_permissions(Reach::All).await {
@@ -1070,7 +1184,7 @@ impl RequestContext {
     pub(crate) async fn manage<T>(
         &self,
         id: &str,
-        update: impl FnOnce(&mut Authorization, &str) -> Result<T>,
+        update: impl Fn(&mut Authorization, &str) -> Result<T>,
     ) -> Result<T> {
         self.host
             .change_permissions(Reach::Document(id), |p| {

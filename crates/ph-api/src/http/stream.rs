@@ -87,7 +87,8 @@ fn run(
     ctx.caller = caller;
     let shutdown = api.host.shutdown.clone();
     async_stream::stream!{
-        if signed&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);return;}
+        let admitted=if signed{ctx.host.admit(&ctx.identity).await}else{ctx.host.renew().await};
+        if let Err(error)=admitted{yield ended(&error);return;}
         // A subscription holds its connection's place. Only other operations
         // count as running queries.
         let once=!subscribes(&mut request);

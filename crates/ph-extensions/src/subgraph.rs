@@ -246,6 +246,7 @@ pub struct NodeTask {
     worker: Node,
     name: String,
     period: Duration,
+    changes: Changes,
 }
 impl NodeTask {
     pub async fn open(entry: PackageEntry, options: NodeOptions) -> Result<Self> {
@@ -261,7 +262,15 @@ impl NodeTask {
             worker,
             name,
             period: Duration::from_millis(millis),
+            changes: Changes::default(),
         })
+    }
+    /// The changes of the store of this server. If several processes share the
+    /// store, only one of them does the job at a time.
+    #[must_use]
+    pub fn following(mut self, changes: &Changes) -> Self {
+        self.changes = changes.clone();
+        self
     }
     pub fn node(&self) -> Node {
         self.worker.clone()
@@ -273,7 +282,7 @@ impl Task for NodeTask {
         &self.name
     }
     async fn run(&self, stop: CancellationToken) -> Result<()> {
-        ph_rt::duty::run(self, &Changes::default(), &stop).await
+        ph_rt::duty::run(self, &self.changes, &stop).await
     }
     fn duties(&self) -> Vec<Arc<dyn Duty>> {
         vec![Arc::new(self.clone())]

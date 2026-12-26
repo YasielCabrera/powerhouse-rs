@@ -45,6 +45,9 @@ impl Permissions {
             // Its creation has not finished, so nobody can use it yet.
             return Ok(Some(false));
         }
+        if !self.knows(id) && !matches!(right, Right::Execute("CREATE_DOCUMENT")) {
+            return Ok(Some(false));
+        }
         let auth = self.0.read().map_err(unavailable)?;
         match &self.2 {
             None => Ok(Some(right.check(&auth, id, user, None))),

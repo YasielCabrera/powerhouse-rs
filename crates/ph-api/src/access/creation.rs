@@ -47,7 +47,8 @@ impl RequestContext {
             }
         } else {
             ensure!(
-                self.can_change(&key.document_id, &action.kind)
+                self.host.permissions.knows(&key.document_id)
+                    && self.can_change(&key.document_id, &action.kind)
                     && (target == key || self.can_change(&target.document_id, &action.kind)),
                 Fault::FORBIDDEN
             );
@@ -275,17 +276,30 @@ impl Host {
         let job = handle.wait_status(false).await?;
         if job.status.written() {
             self.apply_creation(&handle.key.document_id).await?;
+            self.reactor.renew().await?;
         }
         self.publish_id(&handle.key.document_id)
     }
     fn hide_id(&self, id: &str) -> Result<bool> {
-        Ok(self.permissions.hidden()?.insert(id.into()))
+        let mut hidden = self.permissions.hidden()?;
+        Ok(!hidden.elsewhere.contains(id) && hidden.here.insert(id.into()))
     }
     fn publish_id(&self, id: &str) -> Result<()> {
-        self.permissions.hidden()?.remove(id);
+        self.permissions.hidden()?.here.remove(id);
         Ok(())
     }
-    async fn apply_creation(&self, id: &str) -> Result<()> {
+    pub(super) async fn apply_creation(&self, id: &str) -> Result<()> {
+        let applied = self.apply_receipt(id).await;
+        if applied.is_err() && self.reactor.store().shared().is_some() {
+            // Another process can have done the same at the same time.
+            let row = self.reactor.store().get(CREATED, id).await?;
+            if row.value.is_none() {
+                return Ok(());
+            }
+        }
+        applied
+    }
+    async fn apply_receipt(&self, id: &str) -> Result<()> {
         let row = self.reactor.store().get(CREATED, id).await?;
         let Some(value) = row.value else {
             return Ok(());
@@ -303,7 +317,7 @@ impl Host {
             let protected =
                 (auth.policy() != AuthorizationPolicy::DocumentPermissions).then_some(true);
             auth.initialize(id, &request.creator, protected);
-            auth.set_parents(id, request.parents);
+            auth.set_parents(id, request.parents.clone());
             Ok(())
         })
         .await
@@ -311,6 +325,11 @@ impl Host {
     /// The owner of an interrupted creation is recorded under every policy, so
     /// that a later change back finds it.
     pub(super) async fn recover_creations(&self) -> Result<()> {
+        if self.reactor.store().shared().is_some() {
+            // Another server can still do this. `Guardian::adopt` does it for
+            // one that ended.
+            return Ok(());
+        }
         let mut after = None;
         loop {
             let rows = self
@@ -324,7 +343,7 @@ impl Host {
             after = Some(last.key.clone());
             for row in rows {
                 // The request that creates this document still records it.
-                if self.permissions.hidden()?.contains(&row.key) {
+                if self.permissions.hidden()?.here.contains(&row.key) {
                     continue;
                 }
                 let Err(error) = self.apply_creation(&row.key).await else {
