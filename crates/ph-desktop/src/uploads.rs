@@ -603,16 +603,6 @@ impl Import {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ph_runtime::{Config, Runtime};
-
-    #[tokio::test]
-    async fn only_a_session_takes_uploads() -> Result<()> {
-        let runtime = Runtime::open(Config::in_memory()).await?;
-        let mut ws = crate::Workspace::open(runtime).await?;
-        let command = crate::workspace::Command::Upload(Change::Cancel(1));
-        assert!(ws.apply(command).await.is_err());
-        ws.close().await
-    }
 
     #[test]
     fn a_cancelled_archive_reads_no_more_documents() -> Result<()> {

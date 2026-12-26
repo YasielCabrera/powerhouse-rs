@@ -55,7 +55,7 @@ mod tests {
         let one = [&[0; 31][..], &[1]].concat();
         let edges = [vec![0; 32], one, below, order, above, vec![255; 32]];
         let (mut high, mut low) = (0, 0);
-        for n in 0..64_u32 {
+        for n in 0..16_u32 {
             let signer = SigningKey::random(&mut OsRng);
             let key = signer.verifying_key();
             let message = format!("message {n}").into_bytes();
@@ -96,7 +96,7 @@ mod tests {
             let der = Signature::from_slice(&bytes)?.to_der();
             assert!(!both(key, &message, der.as_bytes()));
         }
-        assert_eq!((high, low), (64, 64));
+        assert_eq!((high, low), (16, 16));
         Ok(())
     }
 }

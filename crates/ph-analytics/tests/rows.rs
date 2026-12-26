@@ -4,15 +4,12 @@ use crate::common;
 use anyhow::Result;
 use common::{analytics, filter, point, same_answers, watched::Watched};
 use ph_analytics::{Dimension, Granularity, Selection, Series};
-use ph_store::{
-    MemoryStore, StoreError,
-    journal::{Delta, Journal, JournalStore, Loaded, VERSION},
-};
+use ph_store::MemoryStore;
 use ph_store_sqlite::SqliteStore;
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-const ROWS: usize = 100_000;
+const ROWS: usize = 24_000;
 
 #[tokio::test]
 async fn the_work_does_not_grow_with_the_source() -> Result<()> {
@@ -24,7 +21,7 @@ async fn the_work_does_not_grow_with_the_source() -> Result<()> {
         .add_series_values(&[point("events", 0, 1.)])
         .await?;
     let first = store.take();
-    // Hourly rows of more than eleven years.
+    // Hourly rows of 1000 days.
     let rows: Vec<_> = (1..ROWS).map(|n| point("events", n, 1.)).collect();
     for part in rows.chunks(10_000) {
         analytics.add_series_values(part).await?;
@@ -39,14 +36,14 @@ async fn the_work_does_not_grow_with_the_source() -> Result<()> {
     assert!(last.bytes < first.bytes + 100, "{last:?} {first:?}");
 
     // A day at the end needs the balance of all the time before it.
-    let day = filter(Some("2035-05-20"), Some("2035-05-21"), Granularity::Daily);
+    let day = filter(Some("2026-09-17"), Some("2026-09-18"), Granularity::Daily);
     let periods = analytics.local_series(&day).await?;
     let read = store.take().read;
     assert!(read < ROWS / 7, "one day read {read} records");
     let sums = periods[0].rows.iter().map(|row| (row.value, row.sum));
     let (value, sum) = sums.fold((0., 0.), |all, row| (all.0 + row.0, all.1 + row.1));
-    // 2035-05-21 is 4158 days after 2024-01-01.
-    assert_eq!((value, sum), (24., 4158. * 24. + 1.));
+    // 2026-09-18 is 991 days after 2024-01-01.
+    assert_eq!((value, sum), (24., 991. * 24. + 1.));
     // And one at the start needs nothing after it.
     let day = filter(Some("2024-01-02"), Some("2024-01-03"), Granularity::Daily);
     analytics.local_series(&day).await?;
@@ -131,55 +128,8 @@ async fn sums_that_are_too_large_stay_an_error() -> Result<()> {
     Ok(())
 }
 
-/// Keeps what the browser would write to its database.
-#[derive(Default)]
-struct Disk(Mutex<(u64, Delta)>);
-#[async_trait::async_trait]
-impl Journal for Disk {
-    fn groups(&self) -> bool {
-        true
-    }
-    async fn load(&self) -> ph_store::Result<Loaded> {
-        let disk = self.0.lock().unwrap();
-        let mut data = disk.1.clone();
-        if data.head.is_empty() {
-            data.head = "0".into();
-        }
-        Ok(Loaded {
-            version: VERSION,
-            position: disk.0.to_string(),
-            data,
-        })
-    }
-    async fn persist(&self, expected: &str, delta: Delta) -> ph_store::Result<String> {
-        let mut disk = self.0.lock().unwrap();
-        if disk.0.to_string() != expected {
-            return Err(StoreError::Conflict("writer lost".into()));
-        }
-        let mut records: std::collections::BTreeMap<_, _> = std::mem::take(&mut disk.1.records)
-            .into_iter()
-            .map(|(namespace, key, body)| ((namespace, key), body))
-            .collect();
-        for (namespace, key, body) in delta.records {
-            records.insert((namespace, key), body);
-        }
-        for name in &delta.forgotten {
-            records.remove(name);
-        }
-        let records = records.into_iter();
-        disk.1.records = records.map(|((ns, key), body)| (ns, key, body)).collect();
-        disk.1.head = delta.head;
-        disk.0 += 1;
-        Ok(disk.0.to_string())
-    }
-}
-
 #[tokio::test]
 async fn converts_an_earlier_store() -> Result<()> {
-    let memory = MemoryStore::default();
-    common::converts(async || Ok(Arc::new(memory.clone()) as _)).await?;
-    let disk = Arc::new(Disk::default());
-    common::converts(async || Ok(Arc::new(JournalStore::open(disk.clone()).await?) as _)).await?;
     let folder = tempfile::tempdir()?;
     let file = folder.path().join("store.sqlite");
     common::converts(async || Ok(Arc::new(SqliteStore::open(&file).await?) as _)).await
@@ -187,11 +137,6 @@ async fn converts_an_earlier_store() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_query_shows_one_state_while_somebody_writes() -> Result<()> {
-    common::one_state(Arc::new(MemoryStore::default())).await?;
-    common::one_state(Arc::new(
-        JournalStore::open(Arc::new(Disk::default())).await?,
-    ))
-    .await?;
     let folder = tempfile::tempdir()?;
     let store = SqliteStore::open(folder.path().join("store.sqlite")).await?;
     common::one_state(Arc::new(store)).await

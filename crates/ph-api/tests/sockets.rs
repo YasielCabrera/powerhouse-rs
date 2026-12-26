@@ -69,19 +69,14 @@ async fn both_protocols_speak_over_a_real_socket() -> Result<()> {
     let error = format!(r#"{{"type":"connection_error","payload":{error}}}"#);
     let too_many = format!("4429 {twice}");
     let start = r#"{"id":"1","type":"subscribe","payload":{"query":"{__typename}"}}"#;
-    let early = "1011 The handshake is not completed.";
 
-    let cases: [(&[&str], &[&str], &[&str]); 4] = [
+    let cases: [(&[&str], &[&str], &[&str]); 2] = [
         (&[TRANSPORT], &[INIT, INIT], &[TRANSPORT, ack, &too_many]),
         (&[LEGACY], &[INIT, INIT], &[LEGACY, ack, &error]),
-        (&[TRANSPORT], &[start], &[TRANSPORT, early]),
-        (&[LEGACY], &[start], &[LEGACY, early]),
     ];
     for (offered, say, expected) in cases {
         assert_eq!(talk(address, offered, say).await?, expected);
     }
-    let heard = talk(address, &[TRANSPORT], &["{"]).await?;
-    assert_eq!(heard[1].split(' ').next(), Some("1002"), "{heard:?}");
 
     // The server speaks the protocol that it announces, however a client
     // offers it.

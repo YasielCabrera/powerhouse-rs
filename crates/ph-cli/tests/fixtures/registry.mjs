@@ -5,6 +5,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -21,6 +22,37 @@ const places = Object.keys(read("package-lock.json").packages).filter(
   (path) => path && existsSync(join(path, "package.json")),
 );
 
+// `document-model` loads only these packages. The rest of what this package
+// names is for tools, and would add 70 packages to each installation of a test.
+const shared = "@powerhousedao/shared";
+const loaded = [
+  "@noble/hashes",
+  "change-case",
+  "fflate",
+  "mutative",
+  "safe-stable-stringify",
+  "sha1-uint8array",
+  "zod",
+];
+const small = new Map();
+function withoutTools(path) {
+  if (!small.has(path)) {
+    const copy = join(folder, "without-tools-" + small.size, "package");
+    const filter = (from) => basename(from) !== "node_modules";
+    cpSync(path, copy, { recursive: true, filter });
+    const meta = read(join(path, "package.json"));
+    const all = Object.entries(installed(path, meta.dependencies));
+    meta.dependencies = Object.fromEntries(
+      all.filter(([name]) => loaded.includes(name)),
+    );
+    delete meta.peerDependencies;
+    delete meta.peerDependenciesMeta;
+    writeFileSync(join(copy, "package.json"), JSON.stringify(meta));
+    small.set(path, copy);
+  }
+  return small.get(path);
+}
+
 // `folder/packages.json` lists the packages of the test as they are now.
 const versions = (name) => {
   const own = read(join(folder, "packages.json"))
@@ -31,7 +63,11 @@ const versions = (name) => {
   for (const path of places)
     if (path.endsWith("node_modules/" + name)) {
       const { name: actual, version } = read(join(path, "package.json"));
-      if (actual === name) found.set(version, { path: resolve(path) });
+      if (actual !== name) continue;
+      const real = resolve(path);
+      found.set(version, {
+        path: name === shared ? withoutTools(real) : real,
+      });
     }
   return [...found.values()];
 };
@@ -162,13 +198,17 @@ async function answer(req, path) {
     : json({}, 404);
 }
 const archives = new Map();
-function archive(path) {
+// Nothing reads the types and the source maps of a module of this checkout,
+// and they are half of its files.
+const unread = ["map", "ts", "cts", "mts"].map((end) => `--exclude=*.${end}`);
+function archive({ path, secret }) {
   if (!archives.has(path))
     archives.set(
       path,
       new Promise((done, failed) => {
         // Run in the parent folder, because tar takes C: for another host.
-        const args = ["-czf", "-", "--exclude=node_modules", basename(path)];
+        const skip = ["--exclude=node_modules", ...(secret ? [] : unread)];
+        const args = ["-czf", "-", ...skip, basename(path)];
         const tar = spawn("tar", args, {
           // macOS otherwise adds files for its own metadata.
           env: { ...process.env, COPYFILE_DISABLE: "1" },
@@ -201,16 +241,17 @@ const server = createServer(async (req, res) => {
       return res.writeHead(401).end();
     if (!list.length) return res.writeHead(404).end("{}");
     if (wanted) {
-      const { path } = list.find(
+      const found = list.find(
         (v) => read(join(v.path, "package.json")).version + ".tgz" === wanted,
       );
-      return res.end(await archive(path));
+      return res.end(await archive(found));
     }
     const all = {};
     let latest;
-    for (const { path } of list) {
+    for (const found of list) {
+      const { path } = found;
       const meta = read(join(path, "package.json"));
-      const bytes = await archive(path);
+      const bytes = await archive(found);
       // A test can publish an archive that does not match its hash.
       const hash = createHash("sha512").update(bytes).digest("base64");
       const integrity = meta.testIntegrity ?? "sha512-" + hash;

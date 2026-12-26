@@ -96,6 +96,16 @@ async fn an_open_host_serves_the_graph_of_a_plugin() -> Result<()> {
             "{message}: {text}"
         );
     }
+
+    // A client that leaves does not stop the plugin.
+    let mut socket = Socket::open(site.server.url(), &[]).await?;
+    socket.start("start", "subscription {tunnelStart}").await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    socket.complete("start").await?;
+    // The server ends a process that does not answer for three seconds.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let answer = site.ask(false, "{tunnel}").await?;
+    assert_eq!(answer, json!({"data": {"tunnel": "up"}}));
     site.server.stop()
 }
 
@@ -127,19 +137,5 @@ async fn a_plugin_reads_the_policy_of_a_protected_host() -> Result<()> {
     assert_eq!(facts["request"], expected);
     assert_eq!(facts["canRead"], true);
     assert_eq!(facts["filter"], "all");
-    site.server.stop()
-}
-
-#[tokio::test]
-async fn a_client_that_leaves_does_not_stop_the_plugin() -> Result<()> {
-    let site = Site::start(json!({"policy": "OPEN"}))?;
-    let mut socket = Socket::open(site.server.url(), &[]).await?;
-    socket.start("start", "subscription {tunnelStart}").await?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    socket.complete("start").await?;
-    // The server ends a process that does not answer for three seconds.
-    tokio::time::sleep(Duration::from_millis(3500)).await;
-    let answer = site.ask(false, "{tunnel}").await?;
-    assert_eq!(answer, json!({"data": {"tunnel": "up"}}));
     site.server.stop()
 }

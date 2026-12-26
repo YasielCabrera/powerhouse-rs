@@ -1165,9 +1165,9 @@ mod tests {
     /// The first page of a long history costs as much as the one of a short
     /// history, and so does each other page that has a known place.
     #[tokio::test]
-    async fn a_page_reads_the_same_in_a_history_of_20_000_operations() -> Result<()> {
+    async fn a_page_reads_the_same_in_a_long_history() -> Result<()> {
         let mut costs = vec![];
-        for operations in [500, 20_000] {
+        for operations in [500, 3_000] {
             let (store, ws, key) = history(operations).await?;
             store.take();
             let first = page(&ws, &key, &Pages::default(), 0).await?;

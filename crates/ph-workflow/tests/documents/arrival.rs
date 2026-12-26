@@ -91,7 +91,7 @@ async fn a_secret_waits_for_the_document_of_its_owner() -> Result<()> {
 #[tokio::test]
 async fn only_a_member_of_the_drive_waits_for_a_document() -> Result<()> {
     let mut w = World::new().await?;
-    w.wait_limit = Some(Duration::from_secs(1));
+    w.wait_limit = Some(Duration::from_millis(200));
     let s = w.serve(vec![], true).await?;
     let (drive, key, archive) = elsewhere(&s, &w).await?;
     let (id, drive) = (&key.document_id, &drive.document_id);

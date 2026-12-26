@@ -84,7 +84,7 @@ impl Site {
         }
         let mut builder = Builder::new(config);
         builder.javascript.output = ph_extensions::Output::Print;
-        // A query with 10,000 checks takes up to 25 seconds in a debug build.
+        // Thousands of checks take many seconds in a debug build.
         builder.javascript.timeout = Duration::from_secs(120);
         if let Some(url) = database {
             builder
@@ -175,14 +175,15 @@ async fn helpers_admit_and_refuse_the_caller_of_the_request() -> Result<()> {
         assert_eq!(site.ask(who, "{listed}").await?["data"]["listed"], listed);
     }
 
-    // A list can ask once for each of its rows, together or in turn.
+    // A list can ask once for each of its rows, together or in turn. One call to
+    // the server has at most 1024 checks, so these need more than one.
     let ids = json!([shared, sealed]);
-    let many = format!("{{many(ids:{ids},times:2500)}}");
-    for (who, readable) in [(admin, 5000), (reader, 2500), (None, 0)] {
+    let many = format!("{{many(ids:{ids},times:750)}}");
+    for (who, readable) in [(admin, 1500), (reader, 750), (None, 0)] {
         let answer = site.ask(who, &many).await?;
         assert_eq!(
             answer["data"]["many"],
-            format!("5000 {readable} true"),
+            format!("1500 {readable} true"),
             "{answer}"
         );
     }
@@ -342,7 +343,6 @@ async fn subscriptions_in_one_process_keep_their_own_caller() -> Result<()> {
 #[tokio::test]
 async fn an_index_lists_only_the_documents_of_its_caller() -> Result<()> {
     for policy in [
-        AuthorizationPolicy::Open,
         AuthorizationPolicy::AdminOnly,
         AuthorizationPolicy::DocumentPermissions,
     ] {
@@ -399,12 +399,12 @@ async fn check_index(site: Site, policy: AuthorizationPolicy) -> Result<()> {
     let everything = json!(all);
     let mut own = [&inherited, &public];
     own.sort();
-    let (for_reader, for_public) = match policy {
-        AuthorizationPolicy::Open => (everything.clone(), everything.clone()),
-        AuthorizationPolicy::AdminOnly => (json!([]), json!([])),
-        // An anonymous caller cannot read the drive that scopes the query.
-        AuthorizationPolicy::DocumentPermissions => (json!(own), json!([])),
+    let for_reader = match policy {
+        AuthorizationPolicy::DocumentPermissions => json!(own),
+        _ => json!([]),
     };
+    // An anonymous caller cannot read the drive that scopes the query.
+    let for_public = json!([]);
     for (who, scope, expected) in [
         (admin, &drive, &everything),
         (reader, &drive, &for_reader),

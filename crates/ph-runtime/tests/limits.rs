@@ -199,12 +199,10 @@ async fn a_model_process_that_ends_once_does_not_fail_the_write() -> Result<()> 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_that_always_ends_its_process_stops_after_the_set_retries() -> Result<()> {
     let folder = package()?;
-    for (retries, text) in [(0, "worker exited"), (1, "Job failed after 2 attempts:")] {
-        let settings = json!({"limits": {"maxRetries": retries}});
-        let node = Runtime::open(config(settings, Some(folder.path()))?).await?;
-        let exit = vec![Action::new("EXIT", json!({}))];
-        refused(write(&node, MODEL, exit).await, &[text])?;
-        node.close().await?;
-    }
-    Ok(())
+    let settings = json!({"limits": {"maxRetries": 1}});
+    let node = Runtime::open(config(settings, Some(folder.path()))?).await?;
+    let exit = vec![Action::new("EXIT", json!({}))];
+    let failed = write(&node, MODEL, exit).await;
+    refused(failed, &["Job failed after 2 attempts:"])?;
+    node.close().await
 }

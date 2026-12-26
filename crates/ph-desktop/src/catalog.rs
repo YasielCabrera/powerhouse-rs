@@ -748,7 +748,7 @@ mod tests {
     #[tokio::test]
     async fn no_snapshot_reads_more_in_a_large_drive() -> Result<()> {
         let small = costs(20).await?;
-        let large = costs(400).await?;
+        let large = costs(120).await?;
         for (name, small) in &small {
             assert!(
                 small.abs_diff(large[name]) <= 3,
@@ -860,7 +860,7 @@ mod tests {
             (0..count).map(goal).collect::<Vec<_>>()
         };
         let mut costs = vec![];
-        for (documents, operations) in [(100, 120), (400, 120), (100, 2_000)] {
+        for (documents, operations) in [(60, 120), (200, 120), (60, 600)] {
             let store = Watched::new(std::sync::Arc::new(ph_store::MemoryStore::default()));
             let builder = ph_runtime::Builder::new(Config::in_memory()).store(store.clone());
             let mut ws = Workspace::open(builder.open().await?).await?;

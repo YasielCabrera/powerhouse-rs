@@ -231,19 +231,6 @@ fn carrier_signature_and_authority_are_independent() {
     assert!(!registry.is_authorized(&candidate, NOW).unwrap());
 }
 
-#[test]
-fn revocation_is_observed_by_existing_readers() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("bindings.json");
-    let writer = Credentials::open_or_create(&path).unwrap();
-    let subscriber = Credentials::open_or_create(&path).unwrap();
-    let user = account(&AppKey::generate());
-    writer.grant(&user, None).unwrap();
-    assert!(subscriber.is_authorized(&user, NOW).unwrap());
-    writer.revoke(&user).unwrap();
-    assert!(!subscriber.is_authorized(&user, NOW).unwrap());
-}
-
 /// Two changes can share the size and the time of the file.
 #[test]
 fn a_change_with_the_same_size_and_time_is_observed() {

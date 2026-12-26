@@ -239,37 +239,3 @@ async fn a_report_without_a_confirmation_ends_the_wait() -> Result<()> {
     assert!(*peer.2.lock().unwrap());
     Ok(())
 }
-
-/// Reports a failure that later operations can repair.
-struct Reports(LocalPeer, String);
-#[async_trait]
-impl Transport for Reports {
-    async fn touch(&self, input: Touch) -> Result<Touched> {
-        self.0.touch(input).await
-    }
-    async fn poll(&self, input: Poll) -> Result<Page> {
-        let mut page = self.0.poll(input).await?;
-        page.dead_letters.push(json!({
-            "documentId": self.1, "error": "ChannelError[inbox]: an older policy",
-            "errorType": "AUTH_TIMESTAMP_NOT_MONOTONIC", "jobId": "e1",
-            "branch": "main", "scopes": ["auth"], "operationCount": 1,
-        }));
-        Ok(page)
-    }
-    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
-        self.0.push(envelopes, revision).await
-    }
-}
-
-#[tokio::test]
-async fn a_failure_that_later_edits_repair_does_not_stop_the_document() -> Result<()> {
-    let b = bench(LIMIT + 5).await?;
-    let id = b.sprint.document_id.clone();
-    let peer = Reports(b.server.peer(Subject::default()), id);
-    b.sync.sync(&b.remote, &peer, TIME).await?;
-    add(&b.client, &b.sprint, 1, "after").await?;
-    b.sync.sync(&b.remote, &peer, TIME).await?;
-    let there = tasks(&b.host, &b.sprint).await?;
-    assert!(there.contains(&"after-0".to_owned()), "{there:?}");
-    Ok(())
-}

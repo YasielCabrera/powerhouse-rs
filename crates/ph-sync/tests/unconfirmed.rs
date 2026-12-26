@@ -11,11 +11,13 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Mutex, MutexGuard},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use tokio::time::Instant;
 
 const NAME: &str = "laptop";
 /// The channel looks for a document that is held back after a third of this.
+/// The channel reads the clock of tokio, so the paused clock skips each wait.
 const TIME: Duration = Duration::from_secs(24);
 
 struct Item {
@@ -255,7 +257,7 @@ fn count(ids: &[String], id: &String) -> usize {
     ids.iter().filter(|known| *known == id).count()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_document_that_the_server_holds_back_for_another_client_waits_alone() -> Result<()> {
     let server = Server::new();
     let app = App::new(&server).await?;
@@ -304,7 +306,7 @@ async fn a_document_that_the_server_holds_back_for_another_client_waits_alone() 
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_repair_of_one_of_two_scopes_does_not_block_the_channel() -> Result<()> {
     let server = Server::new();
     let app = App::new(&server).await?;
@@ -347,7 +349,7 @@ async fn a_repair_of_one_of_two_scopes_does_not_block_the_channel() -> Result<()
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_failure_that_can_be_repaired_does_not_end_in_a_timeout() -> Result<()> {
     let server = Server::new();
     let app = App::new(&server).await?;
@@ -381,7 +383,7 @@ async fn a_failure_that_can_be_repaired_does_not_end_in_a_timeout() -> Result<()
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_new_start_of_the_server_gets_the_unconfirmed_edits_again() -> Result<()> {
     let server = Server::new();
     let app = App::new(&server).await?;
@@ -407,7 +409,7 @@ async fn a_new_start_of_the_server_gets_the_unconfirmed_edits_again() -> Result<
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_operator_can_wait_for_the_server_again() -> Result<()> {
     let server = Server::new();
     let app = App::new(&server).await?;
@@ -430,7 +432,7 @@ async fn an_operator_can_wait_for_the_server_again() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refused_push_of_a_document_with_a_failure_waits() -> Result<()> {
     let server = Server::new();
     let app = App::new(&server).await?;
@@ -452,7 +454,7 @@ async fn a_refused_push_of_a_document_with_a_failure_waits() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_document_continues_when_only_a_repairable_failure_is_left() -> Result<()> {
     let server = Server::new();
     let app = App::new(&server).await?;
@@ -486,7 +488,7 @@ async fn a_document_continues_when_only_a_repairable_failure_is_left() -> Result
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_server_that_is_replaced_before_a_push_gets_the_unconfirmed_edits() -> Result<()> {
     let server = Server::new();
     let app = App::new(&server).await?;
@@ -505,7 +507,7 @@ async fn a_server_that_is_replaced_before_a_push_gets_the_unconfirmed_edits() ->
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_purge_that_takes_long_stops_no_document() -> Result<()> {
     let server = Server::new();
     let app = App::new(&server).await?;

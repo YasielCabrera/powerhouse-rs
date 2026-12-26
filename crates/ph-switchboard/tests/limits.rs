@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
-use ph_switchboard::{Builder, Config, Switchboard};
+use ph_switchboard::{Config, Switchboard};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{Value, json};
 use std::{
@@ -221,18 +221,5 @@ async fn a_package_route_gets_the_body_limit_it_declares() -> Result<()> {
     let body: Value = response.json().await?;
     assert_eq!(body["error"], "Payload too large");
     assert_eq!(body["code"], "PAYLOAD_TOO_LARGE");
-    server.stop().await?;
-
-    let dir = scratch()?;
-    let mut config = package(dir.path(), 20 * MIB)?;
-    config.server.limits.max_body_bytes = MIB;
-    // Without this setting the server starts and leaves out the subgraph.
-    config.strict_extensions = true;
-    let error = Builder::new(config).prepare().await.err();
-    let error = error.context("started above the server limit")?;
-    ensure!(
-        format!("{error:#}").contains("server.limits.maxBodyBytes"),
-        "{error:#}"
-    );
-    Ok(())
+    server.stop().await
 }

@@ -377,12 +377,17 @@ impl Journal for Tape {
 async fn an_earlier_store_reads_the_same() -> Result<()> {
     tokio::try_join!(
         every_store(EARLIER),
-        every_store(WITHOUT_PAGES),
-        every_store(WITHOUT_SUMMARIES),
+        in_memory(WITHOUT_PAGES),
+        in_memory(WITHOUT_SUMMARIES),
         every_store(WITH_NODES)
     )?;
     Ok(())
 }
+async fn in_memory(fixture: &str) -> Result<()> {
+    let earlier: Earlier = serde_json::from_str(fixture)?;
+    reads_the_same(fixture, Arc::new(MemoryStore::resume(earlier.store)?)).await
+}
+/// The oldest and the newest version. The stores differ, not the conversion.
 async fn every_store(fixture: &str) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let sqlite = SqliteStore::open(dir.path().join("store.db")).await?;
@@ -398,7 +403,7 @@ async fn every_store(fixture: &str) -> Result<()> {
     let r = open(Arc::new(JournalStore::open(tape).await?))?;
     assert_eq!(observe(&r, &earlier.keys).await?, earlier.seen);
 
-    reads_the_same(fixture, Arc::new(MemoryStore::resume(earlier.store)?)).await
+    in_memory(fixture).await
 }
 async fn reads_the_same(fixture: &str, store: Arc<dyn Store>) -> Result<()> {
     let fixture: Earlier = serde_json::from_str(fixture)?;
@@ -460,11 +465,9 @@ async fn stop_anywhere(earlier: &str) -> Result<()> {
         let image = store.export().await?;
         assert_eq!(records(&image, &ADDED), added, "{stops}");
         assert_eq!(documents(&image), documents(&whole), "{stops}");
-        // The same records read the same, and this store has many edits.
-        if finished || ![WITHOUT_SUMMARIES, WITH_NODES].contains(&earlier) {
-            assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen, "{stops}");
-        }
+        // The same records read the same, so one look at them is enough.
         if finished {
+            assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen);
             break;
         }
         stops += 1;
@@ -824,11 +827,11 @@ async fn work(files: usize) -> Result<BTreeMap<&'static str, Work>> {
 
 #[tokio::test]
 async fn the_work_does_not_grow_with_the_drive() -> Result<()> {
-    let (small, large) = (work(100).await?, work(1500).await?);
+    let (small, large) = (work(100).await?, work(1100).await?);
     for (name, small) in small {
         let large = large[name];
         // A background task can read a record more or less. The large drive has
-        // 1400 more files.
+        // 1000 more files, and needs more than one page of 1024 rows.
         let difference = large.read.abs_diff(small.read);
         assert!(difference <= 3, "{name}: {small:?} to {large:?}");
         assert_eq!(large.written, small.written, "{name}");
@@ -891,7 +894,7 @@ async fn tree_work(files: usize) -> Result<BTreeMap<&'static str, Work>> {
 
 #[tokio::test]
 async fn the_work_does_not_grow_with_the_document_drive() -> Result<()> {
-    let (small, large) = (tree_work(100).await?, tree_work(1500).await?);
+    let (small, large) = (tree_work(100).await?, tree_work(1100).await?);
     for (name, small) in small {
         let large = large[name];
         let difference = large.read.abs_diff(small.read);

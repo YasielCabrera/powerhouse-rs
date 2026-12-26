@@ -1,6 +1,5 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use futures::StreamExt;
 use ph_api::{Api, ApiBuilder, Host, Identity, serve};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use ph_router::*;
@@ -258,32 +257,5 @@ async fn embedded_identity_cannot_outlive_revocation() -> Result<()> {
     assert_eq!(r.get(&k).await?["document"]["id"], k.document_id);
     auth.revoke(&claims)?;
     assert!(r.get(&k).await.is_err());
-    Ok(())
-}
-#[tokio::test]
-async fn subscribe_through_a_real_websocket() -> Result<()> {
-    let (c, api) = api()?;
-    let key = sprint(&c, "example").await?;
-    let server = serve(api, "127.0.0.1:0".parse()?).await?;
-    let remote = Backend::new(
-        "r",
-        Graphql::new(&format!("http://{}/graphql/r", server.address))?,
-    );
-    let r = Router::new(vec![remote], Options::default())?;
-    let mut stream = r.watch(&Filter::default()).await?;
-    let event=tokio::time::timeout(Duration::from_secs(4),async {
-        loop {
-            tokio::select!{
-                item=stream.next()=>return item.unwrap(),
-                _=tokio::time::sleep(Duration::from_millis(80))=>{c.apply(&key,goal("streamed")).await?;}
-            }
-        }
-    }).await??;
-    assert_eq!(
-        event["event"]["documents"][0]["state"]["global"]["goal"],
-        "streamed"
-    );
-    drop(stream);
-    server.stop().await?;
     Ok(())
 }

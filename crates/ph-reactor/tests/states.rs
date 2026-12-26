@@ -46,7 +46,7 @@ async fn the_nearest_keyframe_costs_the_same_in_a_long_history() -> Result<()> {
     // No job of ten operations ends at a multiple of ten, but each passes one.
     let mut costs = Vec::new();
     let mut done = 0;
-    for count in [100, 2_000] {
+    for count in [100, 1_000] {
         while done < count {
             let actions = (done..done + 10).map(goal).collect();
             r.execute(&key, actions).await?.ensure_applied()?;

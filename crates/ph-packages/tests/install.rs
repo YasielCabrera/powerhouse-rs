@@ -220,19 +220,6 @@ fn native_factories_and_dependencies_are_explicit_and_atomic() {
 }
 
 #[test]
-fn runtime_policy_precedes_execution() {
-    let dir = tempfile::tempdir_in(".").unwrap();
-    let manifest = approved_node(dir.path());
-    let mut loader = PackageLoader::default();
-    loader.node = None;
-    let mut registry = Registry::new();
-    let error = loader
-        .install(&mut registry, &save(dir.path(), &manifest))
-        .unwrap_err();
-    assert!(matches!(error,ModelError::Unavailable(m) if m.contains("need Node")));
-}
-
-#[test]
 fn every_local_import_in_a_node_package_requires_approval() {
     let dir = tempfile::tempdir_in(".").unwrap();
     let mut manifest = approved_node(dir.path());

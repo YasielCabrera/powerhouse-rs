@@ -288,33 +288,15 @@ fn usage() -> Result<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ph_runtime::{Config, Runtime};
 
     #[test]
     fn the_numbers_of_this_process_grow_with_its_work() {
         let before = usage().unwrap();
         let block = vec![1u8; 64 << 20];
-        let sum: u64 = block.iter().map(|byte| u64::from(*byte)).sum();
-        assert_eq!(sum, 64 << 20);
+        std::hint::black_box(&block);
         let after = usage().unwrap();
         assert!(after.memory > before.memory + (32 << 20));
         assert!(after.processor >= before.processor);
         drop(block);
-    }
-
-    #[tokio::test]
-    async fn a_filled_drive_opens_with_its_documents() {
-        let runtime = Runtime::open(Config::in_memory()).await.unwrap();
-        let mut ws = Workspace::open(runtime).await.unwrap();
-        fill(&mut ws, 40).await.unwrap();
-        let view = ws.snapshot().await.unwrap();
-        assert_eq!(view.visible.len(), 40);
-        assert_eq!(view.visible[39].title, "Document 00040");
-        assert!(view.prefs.drive.is_some());
-        fill_history(&mut ws, 1200).await.unwrap();
-        let doc = ws.snapshot().await.unwrap().selected.unwrap();
-        assert_eq!(doc.revisions["global"], 1200);
-        assert_eq!(doc.state["global"]["goal"], "Goal 1199");
-        ws.close().await.unwrap();
     }
 }

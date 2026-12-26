@@ -77,15 +77,20 @@ fn endpoint(server: &Switchboard, token: &str) -> Arc<Endpoint> {
 }
 const FIRE: &str =
     r#"mutation{workflowRuntime{fire(workflowId:"send"){runId status steps{status output}}}}"#;
-/// Send a mutation, and hang up while its step works.
-async fn hang_up(api: &Arc<Endpoint>, slow: &Slow, query: &str, variables: Value) -> Result<()> {
+/// Send a mutation, and hang up while its step works. The step ends after this
+/// pause, in which the server notices the closed connection.
+async fn hang_up(
+    api: &Arc<Endpoint>,
+    slow: &Slow,
+    (query, variables): (&str, Value),
+    pause: Duration,
+) -> Result<()> {
     let (client, query) = (api.clone(), query.to_owned());
     let request = tokio::spawn(async move { client.call(&query, variables).await });
     slow.started().await?;
     request.abort();
     assert!(request.await.is_err_and(|error| error.is_cancelled()));
-    // The server notices the closed connection, and more than a lease passes.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(pause).await;
     slow.release.notify_one();
     Ok(())
 }
@@ -109,7 +114,9 @@ async fn a_run_goes_on_after_its_request_was_dropped() -> Result<()> {
     let slow = Slow::default();
     let sb = server(&setup.config, &slow).await?;
     let api = endpoint(&sb, &setup.token);
-    hang_up(&api, &slow, FIRE, json!({})).await?;
+    // More than a lease passes.
+    let lease = Duration::from_millis(2500);
+    hang_up(&api, &slow, (FIRE, json!({})), lease).await?;
     let run = ended(&api).await?;
     assert_eq!(run["status"], "SUCCEEDED", "{run}");
     assert_eq!(run["steps"][0]["output"], "sent");
@@ -120,14 +127,16 @@ async fn a_run_goes_on_after_its_request_was_dropped() -> Result<()> {
     assert_eq!(failed["status"], "FAILED", "{failed}");
     slow.refuse.store(false, Ordering::SeqCst);
     let rerun = "mutation($id:String!){workflowRuntime{rerun(runId:$id){status}}}";
-    hang_up(&api, &slow, rerun, json!({"id":failed["runId"]})).await?;
+    let pause = Duration::from_millis(500);
+    let variables = json!({"id":failed["runId"]});
+    hang_up(&api, &slow, (rerun, variables), pause).await?;
     let run = ended(&api).await?;
     assert_eq!(run["triggerKind"], "rerun");
     assert_eq!(run["status"], "SUCCEEDED", "{run}");
     assert_eq!(slow.calls.load(Ordering::SeqCst), 2);
 
     let test = r#"mutation{workflowRuntime{testStep(workflowId:"send",stepId:"call"){status}}}"#;
-    hang_up(&api, &slow, test, json!({})).await?;
+    hang_up(&api, &slow, (test, json!({})), pause).await?;
     let run = ended(&api).await?;
     assert_eq!(run["triggerKind"], "test");
     assert_eq!(run["status"], "SUCCEEDED", "{run}");

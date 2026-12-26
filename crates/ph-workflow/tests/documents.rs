@@ -16,7 +16,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 mod arrival;
-mod clock;
+pub(crate) mod clock;
 mod connections;
 mod drafts;
 mod sign_in;
@@ -428,18 +428,6 @@ async fn a_configured_workflow_wins_over_a_document_with_its_id() -> Result<()> 
     s.stop().await
 }
 
-#[tokio::test]
-async fn documents_only_run_if_the_host_asks_for_it() -> Result<()> {
-    let w = World::new().await?;
-    let s = w.serve(vec![], false).await?;
-    let key = s.create(&w.admin, WORKFLOW, "Stored").await?;
-    s.edit(&w.admin, &key, draft()).await?;
-    s.edit(&w.admin, &key, vec![publish(), status("ENABLED")])
-        .await?;
-    s.refused(&w.admin, &key, "not available").await?;
-    s.stop().await
-}
-
 async fn local(s: &Server, me: &Person) -> Result<DocumentKey> {
     let connection = s.create(me, CONNECTION, "Local").await?;
     let input = json!({"connectorId":system_models::connection::REACTOR_CONNECTOR,
@@ -578,6 +566,8 @@ async fn a_document_trigger_starts_with_what_happens_later() -> Result<()> {
     let key = s.create(me, WORKFLOW, "Follows").await?;
     s.edit(me, &key, vec![on, publish(), status("ENABLED")])
         .await?;
+    // Documents only run if the host asks for it.
+    s.refused(&w.admin, &key, "not available").await?;
     let goal = |goal: &str| vec![Edit::new("SET_GOAL", json!({"goal":goal}))];
     s.edit(me, &sprint, goal("before the setting")).await?;
     s.stop().await?;
@@ -601,44 +591,6 @@ async fn a_document_trigger_starts_with_what_happens_later() -> Result<()> {
     s.api.host.reactor.purge(&key.document_id).await?;
     s.feed().await?;
     assert!(s.engine.get(run).await.is_err());
-    s.stop().await
-}
-
-/// All documents share the feed, so one workflow must not stop it.
-#[tokio::test]
-async fn the_document_triggers_go_on_while_many_runs_wait() -> Result<()> {
-    let w = World::new().await?;
-    let ask = json!({"id":"ask","key":"ask","actionName":"approval","pieceName":CORE,
-        "pieceVersion":"1","config":{}});
-    let s = w
-        .serve(vec![flow("asks", Value::Null, vec![ask])?], true)
-        .await?;
-    let me = &w.editor;
-    let sprint = s.create(me, "lab/sprint", "Sprint").await?;
-    let connection = local(&s, me).await?;
-    let mut on = trigger(REACTOR, "document-event", json!({"actionType":"SET_GOAL"}));
-    on.input["reactorConnectionId"] = json!(connection.document_id);
-    let key = s.create(me, WORKFLOW, "Follows").await?;
-    s.edit(me, &key, vec![on, publish(), status("ENABLED")])
-        .await?;
-    // The feed starts here.
-    s.feed().await?;
-    let mut last = String::new();
-    for n in 0..1024 {
-        last = s.engine.run("asks", &n.to_string(), json!({})).await?.id;
-    }
-    until("the approvals", async || {
-        Ok((s.engine.counts().await?.suspended == 1024).then_some(()))
-    })
-    .await?;
-    let goal = Edit::new("SET_GOAL", json!({"goal":"after"}));
-    s.edit(me, &sprint, vec![goal]).await?;
-    s.feed().await?;
-    let id = &key.document_id;
-    let runs = s.engine.list(Some(&last), 10).await?;
-    let run = runs.iter().find(|run| run.workflow_id == *id);
-    let run = &run.context("the event started no run")?.id;
-    assert_eq!(ended(&s.engine, run).await?.status, Status::Succeeded);
     s.stop().await
 }
 
@@ -672,46 +624,7 @@ async fn who_reads_a_workflow_starts_it_and_who_edits_it_decides() -> Result<()>
 }
 
 #[tokio::test]
-async fn a_connection_gives_its_credential_only_to_its_piece() -> Result<()> {
-    let w = World::new().await?;
-    let s = w.serve(vec![], true).await?;
-    let me = &w.editor;
-    let connection = s.create(me, CONNECTION, "Account").await?;
-    let id = &connection.document_id;
-    let create = format!(
-        r#"mutation{{workflowRuntime{{createSecret(documentId:"{id}",value:"hunter2-secret"){{ref}}}}}}"#
-    );
-    // Only who can change the connection stores its password.
-    assert!(s.call(&w.reader, &create).await.is_err());
-    let reference = s.call(me, &create).await?["createSecret"]["ref"].take();
-    let connector = |piece: &str| {
-        let input = json!({"connectorId":format!("{piece}#test"),"authType":"CUSTOM_AUTH"});
-        let config = Edit::new("SET_CONFIG", json!({"config":{"user":"me"}}));
-        let secret = json!({"id":"s1","name":"password","ref":reference});
-        let connector = Edit::new("SET_CONNECTOR", input);
-        vec![connector, config, Edit::new("SET_SECRET_REF", secret)]
-    };
-    s.edit(me, &connection, connector("piece-test")).await?;
-    let mut login = step("login", "piece-test", "leak", json!({}));
-    login["connectionId"] = json!(id);
-    let key = s.create(me, WORKFLOW, "Login").await?;
-    let mut edits = vec![trigger(CORE, "manual", json!({}))];
-    edits.extend(add(login));
-    edits.extend([publish(), status("ENABLED")]);
-    s.edit(me, &key, edits).await?;
-    // This action fails with the password that it got.
-    let run = s.fire(me, &key).await?;
-    let error = run["steps"][0]["error"].as_str().context("error")?;
-    assert_eq!(error, "login failed for [redacted:secret]");
-    s.edit(me, &connection, connector("piece-other")).await?;
-    let run = s.fire(me, &key).await?;
-    let error = run["steps"][0]["error"].as_str().context("error")?;
-    assert_eq!(error, "Connection is not available to this block");
-    s.stop().await
-}
-
-#[tokio::test]
-async fn a_connection_uses_only_secrets_of_its_own() -> Result<()> {
+async fn a_connection_serves_its_piece_with_secrets_of_its_own() -> Result<()> {
     let w = World::new().await?;
     let daily = flow("daily", Value::Null, vec![])?;
     let s = w.serve(vec![daily], true).await?;
@@ -725,15 +638,16 @@ async fn a_connection_uses_only_secrets_of_its_own() -> Result<()> {
     let other = w
         .vault
         .create(Some("daily"), None, None, "configured-secret");
-    let input = json!({"connectorId":"piece-test#test","authType":"CUSTOM_AUTH"});
+    let (own, other) = (own.await?.reference, other.await?.reference);
+    let connector = |piece: &str| {
+        let input = json!({"connectorId":format!("{piece}#test"),"authType":"CUSTOM_AUTH"});
+        Edit::new("SET_CONNECTOR", input)
+    };
     let uses = |reference: &str| {
         let input = json!({"id":"s1","name":"password","ref":reference});
         Edit::new("SET_SECRET_REF", input)
     };
-    let edits = vec![
-        Edit::new("SET_CONNECTOR", input),
-        uses(&own.await?.reference),
-    ];
+    let edits = vec![connector("piece-test"), uses(&own)];
     s.edit(me, &connection, edits).await?;
     // The slug of the document is the ID of a workflow of the settings.
     let mut login = step("login", "piece-test", "leak", json!({}));
@@ -748,8 +662,14 @@ async fn a_connection_uses_only_secrets_of_its_own() -> Result<()> {
         run["steps"][0]["error"],
         "login failed for [redacted:secret]"
     );
-    s.edit(me, &connection, vec![uses(&other.await?.reference)])
-        .await?;
+    // The credential belongs to one piece.
+    let edits = vec![connector("piece-other"), uses(&own)];
+    s.edit(me, &connection, edits).await?;
+    let run = s.fire(me, &key).await?;
+    let error = "Connection is not available to this block";
+    assert_eq!(run["steps"][0]["error"], error);
+    let edits = vec![connector("piece-test"), uses(&other)];
+    s.edit(me, &connection, edits).await?;
     let run = s.fire(me, &key).await?;
     let error = "The secret \"password\" of this connection is unavailable";
     assert_eq!(run["steps"][0]["error"], error);

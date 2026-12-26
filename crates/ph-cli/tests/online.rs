@@ -118,6 +118,9 @@ fn a_command_without_the_store_names_its_owner_and_the_url() {
     let listed = command(folder, &["--data-dir", "data", "document", "list"]).output();
     let text = error(&listed.unwrap());
     assert!(text.contains(&owner) && text.contains("--url"), "{text}");
+    // This server needs no token.
+    let there = ["document", "list", "--url", &server.url];
+    assert_eq!(json(&mut command(folder, &there)), json!([]));
     // A server cannot do these.
     for line in [
         &["document", "duplicate", "x", "y"][..],
@@ -170,111 +173,101 @@ fn the_server_accepts_a_token_made_while_it_runs() {
 fn document_commands_change_a_running_server() {
     // Commands with a server must not open a store of this folder.
     let elsewhere = tempfile::tempdir().unwrap();
-    for authenticated in [false, true] {
-        let folder = tempfile::tempdir().unwrap();
-        let folder = folder.path();
-        let settings = if authenticated {
-            private(folder)
-        } else {
-            open()
-        };
-        let server = Server::start(folder, settings);
-        let token = Server::token(folder);
-        let call = |args: &[&str]| {
-            let mut args = [args, &["--url", &server.url]].concat();
-            if authenticated {
-                args.extend(["--token-env", TOKEN]);
-            }
-            json(command(elsewhere.path(), &args).env(TOKEN, &token))
-        };
-        let id = |value: &Value| value["header"]["id"].as_str().unwrap().to_owned();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let server = Server::start(folder, private(folder));
+    let token = Server::token(folder);
+    let call = |args: &[&str]| {
+        let args = [args, &["--url", &server.url, "--token-env", TOKEN]].concat();
+        json(command(elsewhere.path(), &args).env(TOKEN, &token))
+    };
+    let id = |value: &Value| value["header"]["id"].as_str().unwrap().to_owned();
 
-        let drive = call(&["drive", "create", "Team"]);
-        assert_eq!(drive["header"]["name"], "Team");
-        let drive = id(&drive);
-        let plans = call(&["drive", "mkdir", &drive, "Plans"]);
-        let plans = plans["id"].as_str().unwrap();
-        let create = [
-            "document",
-            "create",
-            "lab/sprint",
-            "Winter",
-            "--drive",
-            &drive,
-        ];
-        let sprint = call(&[&create[..], &["--folder", plans]].concat());
-        assert_eq!(sprint["header"]["name"], "Winter");
-        let sprint = id(&sprint);
-        let files = call(&["drive", "list", &drive, "--folder", plans]);
-        let file = json!([{"id":sprint,"name":"Winter","driveId":drive,"kind":"file","parentFolder":plans,"documentType":"lab/sprint"}]);
-        assert_eq!(files, file);
-        let archive = call(&["drive", "mkdir", &drive, "Archive"]);
-        let archive = archive["id"].as_str().unwrap();
-        let moved = call(&["drive", "move", &drive, &sprint, "--folder", archive]);
-        assert_eq!(moved["parentFolder"], archive);
-        let renamed = call(&["drive", "rename", &drive, &sprint, "Spring"]);
-        assert_eq!(renamed["name"], "Spring");
+    let drive = call(&["drive", "create", "Team"]);
+    assert_eq!(drive["header"]["name"], "Team");
+    let drive = id(&drive);
+    let plans = call(&["drive", "mkdir", &drive, "Plans"]);
+    let plans = plans["id"].as_str().unwrap();
+    let create = [
+        "document",
+        "create",
+        "lab/sprint",
+        "Winter",
+        "--drive",
+        &drive,
+    ];
+    let sprint = call(&[&create[..], &["--folder", plans]].concat());
+    assert_eq!(sprint["header"]["name"], "Winter");
+    let sprint = id(&sprint);
+    let files = call(&["drive", "list", &drive, "--folder", plans]);
+    let file = json!([{"id":sprint,"name":"Winter","driveId":drive,"kind":"file","parentFolder":plans,"documentType":"lab/sprint"}]);
+    assert_eq!(files, file);
+    let archive = call(&["drive", "mkdir", &drive, "Archive"]);
+    let archive = archive["id"].as_str().unwrap();
+    let moved = call(&["drive", "move", &drive, &sprint, "--folder", archive]);
+    assert_eq!(moved["parentFolder"], archive);
+    let renamed = call(&["drive", "rename", &drive, &sprint, "Spring"]);
+    assert_eq!(renamed["name"], "Spring");
 
-        let applied = call(&[
-            "document",
-            "apply",
-            &sprint,
-            "SET_NAME",
-            r#"{"name":"Summer"}"#,
-        ]);
-        assert_eq!(applied["header"]["name"], "Summer");
-        assert_eq!(
-            call(&["document", "rename", &sprint, "Autumn"])["header"]["name"],
-            "Autumn"
-        );
-        let got = call(&["document", "get", &sprint]);
-        assert_eq!(got["header"]["name"], "Autumn");
-        assert!(got["state"]["global"].is_object());
-        let goal = call(&[
-            "document",
-            "apply",
-            &sprint,
-            "SET_GOAL",
-            r#"{"goal":"Ship"}"#,
-        ]);
-        assert_eq!(goal["state"]["global"]["goal"], "Ship");
-        let undone = call(&["document", "undo", &sprint]);
-        assert_eq!(undone["state"]["global"]["goal"], "");
-        let redone = call(&["document", "redo", &sprint]);
-        assert_eq!(redone["state"]["global"]["goal"], "Ship");
-        let version = redone["state"]["document"]["version"].to_string();
-        let same = call(&["document", "upgrade", &sprint, &version]);
-        assert_eq!(same["header"]["revision"], redone["header"]["revision"]);
-        let history = call(&["document", "history", &sprint]);
-        let names = history
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|o| o["action"]["type"] == "SET_NAME");
-        assert!(names.count() >= 4, "{history}");
+    let applied = call(&[
+        "document",
+        "apply",
+        &sprint,
+        "SET_NAME",
+        r#"{"name":"Summer"}"#,
+    ]);
+    assert_eq!(applied["header"]["name"], "Summer");
+    assert_eq!(
+        call(&["document", "rename", &sprint, "Autumn"])["header"]["name"],
+        "Autumn"
+    );
+    let got = call(&["document", "get", &sprint]);
+    assert_eq!(got["header"]["name"], "Autumn");
+    assert!(got["state"]["global"].is_object());
+    let goal = call(&[
+        "document",
+        "apply",
+        &sprint,
+        "SET_GOAL",
+        r#"{"goal":"Ship"}"#,
+    ]);
+    assert_eq!(goal["state"]["global"]["goal"], "Ship");
+    let undone = call(&["document", "undo", &sprint]);
+    assert_eq!(undone["state"]["global"]["goal"], "");
+    let redone = call(&["document", "redo", &sprint]);
+    assert_eq!(redone["state"]["global"]["goal"], "Ship");
+    let version = redone["state"]["document"]["version"].to_string();
+    let same = call(&["document", "upgrade", &sprint, &version]);
+    assert_eq!(same["header"]["revision"], redone["header"]["revision"]);
+    let history = call(&["document", "history", &sprint]);
+    let names = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["action"]["type"] == "SET_NAME");
+    assert!(names.count() >= 4, "{history}");
 
-        let child = call(&["document", "list", "--parent", &drive]);
-        assert_eq!(child[0]["id"], sprint);
-        assert_eq!(child[0]["documentType"], "lab/sprint");
-        let all = call(&["document", "list"]);
-        let all = all.as_array().unwrap().iter().map(|header| &header["id"]);
-        let all: Vec<_> = all.collect();
-        assert!(all.len() == 2 && all.contains(&&json!(sprint)), "{all:?}");
-        assert_eq!(
-            call(&["drive", "remove", &drive, &sprint]),
-            json!({"removed":1})
-        );
-        assert_eq!(call(&["drive", "add", &drive, &sprint])["name"], "Autumn");
-        assert_eq!(
-            call(&["document", "delete", &sprint]),
-            json!({"deleted":true})
-        );
-        assert_eq!(
-            call(&["document", "list", "--model", "lab/sprint"]),
-            json!([])
-        );
-        assert!(!elsewhere.path().join(".powerhouse").exists());
-    }
+    let child = call(&["document", "list", "--parent", &drive]);
+    assert_eq!(child[0]["id"], sprint);
+    assert_eq!(child[0]["documentType"], "lab/sprint");
+    let all = call(&["document", "list"]);
+    let all = all.as_array().unwrap().iter().map(|header| &header["id"]);
+    let all: Vec<_> = all.collect();
+    assert!(all.len() == 2 && all.contains(&&json!(sprint)), "{all:?}");
+    assert_eq!(
+        call(&["drive", "remove", &drive, &sprint]),
+        json!({"removed":1})
+    );
+    assert_eq!(call(&["drive", "add", &drive, &sprint])["name"], "Autumn");
+    assert_eq!(
+        call(&["document", "delete", &sprint]),
+        json!({"deleted":true})
+    );
+    assert_eq!(
+        call(&["document", "list", "--model", "lab/sprint"]),
+        json!([])
+    );
+    assert!(!elsewhere.path().join(".powerhouse").exists());
 }
 
 #[test]

@@ -89,10 +89,13 @@ async fn the_database_of_a_typescript_server_is_refused_until_it_is_allowed() ->
 
 #[tokio::test]
 #[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
-async fn a_server_writes_again_after_40_seconds_without_postgres() -> Result<()> {
+async fn a_server_writes_again_after_an_outage_longer_than_its_lease() -> Result<()> {
     let pg = Cluster::start();
     let dir = tempfile::tempdir()?;
-    let mut child = command(dir.path(), &pg.url(), &["--port", "0"])
+    let settings = json!({"node":{"leaseMs":5000}}).to_string();
+    std::fs::write(dir.path().join("settings.json"), settings)?;
+    let args = ["--port", "0", "--config", "settings.json"];
+    let mut child = command(dir.path(), &pg.url(), &args)
         .stdout(Stdio::piped())
         .spawn()?;
     let mut output = BufReader::new(child.stdout.take().context("stdout")?);
@@ -110,19 +113,19 @@ async fn a_server_writes_again_after_40_seconds_without_postgres() -> Result<()>
     let (status, body) = create().await?;
     ensure!(status == 200 && body["errors"].is_null(), "{body}");
 
-    // The outage itself is longer than the default lease of 30 seconds.
+    // The outage itself is longer than the lease.
     let stopped = Instant::now();
     pg.stop();
     let asked = Instant::now();
     let answer = client.get(format!("{url}/ready")).send().await?;
     assert_eq!(answer.status(), 503);
     assert!(asked.elapsed() < Duration::from_secs(10));
-    sleep(Duration::from_secs(38).saturating_sub(stopped.elapsed())).await;
+    sleep(Duration::from_secs(7).saturating_sub(stopped.elapsed())).await;
     let (status, body) = create().await?;
     assert_eq!(status, 503, "{body}");
     let code = &body["errors"][0]["extensions"]["code"];
     assert_eq!(code, "STORE_UNAVAILABLE", "{body}");
-    sleep(Duration::from_secs(40).saturating_sub(stopped.elapsed())).await;
+    sleep(Duration::from_secs(8).saturating_sub(stopped.elapsed())).await;
     pg.resume();
 
     timeout(Duration::from_secs(30), async {

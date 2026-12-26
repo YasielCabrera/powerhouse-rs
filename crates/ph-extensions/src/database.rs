@@ -391,8 +391,12 @@ mod tests {
         assert_eq!(stored.address().await?, address, "it still has a user");
         assert_eq!(lost.address().await?, memory, "its tables were lost");
         drop(second);
-        tokio::time::sleep(UNUSED + Duration::from_secs(3)).await;
-        assert!(matches!(*stored.state.lock().await, State::Idle));
+        let ended = async {
+            while !matches!(*stored.state.lock().await, State::Idle) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(UNUSED * 6, ended).await?;
         assert_ne!(stored.address().await?, address);
         stored.close().await?;
         lost.close().await

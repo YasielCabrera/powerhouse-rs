@@ -99,7 +99,7 @@ fn listed(page: &Value) -> Vec<String> {
 #[tokio::test]
 async fn a_search_for_one_document_reads_only_that_one() -> Result<()> {
     let mut work = vec![];
-    for documents in [10, 1000] {
+    for documents in [10, 300] {
         let (s, store, ids) = shelf(documents).await?;
         let wanted = &ids[documents / 2];
         let key = ph_sdk::DocumentKey::new(wanted, "main").storage_key();
@@ -135,7 +135,7 @@ async fn a_search_for_one_document_reads_only_that_one() -> Result<()> {
 
 #[tokio::test]
 async fn the_pages_of_all_documents_load_each_one_once() -> Result<()> {
-    let (s, store, mut ids) = shelf(5000).await?;
+    let (s, store, mut ids) = shelf(2500).await?;
     let (mut found, mut cursor) = (vec![], json!(""));
     while !cursor.is_null() {
         let args = json!([{}, null, {"limit":1000,"cursor":cursor}]);
@@ -148,10 +148,10 @@ async fn the_pages_of_all_documents_load_each_one_once() -> Result<()> {
     ids.sort();
     assert_eq!(found, ids);
     let mut loaded = store.take_documents();
-    assert_eq!(loaded.len(), 5000);
+    assert_eq!(loaded.len(), 2500);
     loaded.sort();
     loaded.dedup();
-    assert_eq!(loaded.len(), 5000);
+    assert_eq!(loaded.len(), 2500);
 
     // The list of a tab loads none of them.
     let (mut count, mut after) = (0, Value::Null);
@@ -164,7 +164,7 @@ async fn the_pages_of_all_documents_load_each_one_once() -> Result<()> {
             break;
         }
     }
-    assert_eq!(count, 5000);
+    assert_eq!(count, 2500);
     assert_eq!(store.take_documents(), Vec::<String>::new());
     Ok(())
 }

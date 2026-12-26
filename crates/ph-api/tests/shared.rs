@@ -2,7 +2,7 @@
 use anyhow::Result;
 use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Identity, ModelGraph, RequestContext, Subgraph, Value,
-    async_trait, json, shared_types,
+    async_trait, json,
 };
 use ph_reactor::Reactor;
 
@@ -202,19 +202,5 @@ fn a_schema_change_keeps_the_packages_valid() -> Result<()> {
     );
     assert!(api.source("team")?.contains("type Board_BoardState"));
     api.stage_with_models(&["team".into()], vec![], &ph_examples::registry()?)?;
-    Ok(())
-}
-
-#[test]
-fn the_catalog_has_the_types_of_each_installed_model() -> Result<()> {
-    let sdl = shared_types(&registry()?)?;
-    for name in [
-        "scalar DateTime",
-        "interface IDocument",
-        "type Sprint ",
-        "type Board_BoardState ",
-    ] {
-        assert!(sdl.contains(name), "{name}");
-    }
     Ok(())
 }

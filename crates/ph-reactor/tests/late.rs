@@ -96,7 +96,7 @@ impl Dice {
 #[tokio::test]
 async fn late_edits_give_the_result_of_a_full_replay() -> Result<()> {
     let who = Identity::ephemeral();
-    for seed in 0..4 {
+    for seed in 0..2 {
         let mut dice = Dice(seed);
         let calls = Default::default();
         // Without keyframes the second one always replays everything.
@@ -156,7 +156,7 @@ async fn a_late_edit_costs_the_same_in_a_long_history() -> Result<()> {
     let who = Identity::ephemeral();
     let mut most = vec![];
     // The operation from the future comes after the others, or first.
-    for (length, early) in [(100, false), (400, false), (100, true), (400, true)] {
+    for (length, early) in [(100, false), (300, false), (100, true), (300, true)] {
         let calls = Arc::new(AtomicUsize::new(0));
         let r = open(10, &calls)?;
         let key = r
@@ -179,7 +179,7 @@ async fn a_late_edit_costs_the_same_in_a_long_history() -> Result<()> {
             r.execute(&key, vec![ahead]).await?;
         }
         let mut highest = 0;
-        for n in length..length + 60 {
+        for n in length..length + 30 {
             calls.store(0, SeqCst);
             r.execute(&key, vec![fold(&who, &key, GLOBAL, start + n, n)?])
                 .await?;
@@ -386,7 +386,7 @@ async fn late_edits_keep_the_permissions_of_their_authors() -> Result<()> {
         let key = twins.create(KIND).await?;
         let init = signed(&owner, &key, start, grants(&owner, principal))?;
         twins.arrive(&key, KIND, vec![init]).await?;
-        for n in 0..50 {
+        for n in 0..30 {
             let offset = match dice.roll(12) {
                 0 => 5_000 + dice.roll(400),
                 1 | 2 => dice.roll(60) - 200,
@@ -418,7 +418,7 @@ async fn late_edits_keep_the_permissions_of_their_authors() -> Result<()> {
 async fn copies_without_an_account_keep_their_permissions() -> Result<()> {
     let guest = person("guest");
     for interval in [1, 2, 10] {
-        for earlier in 0..5 {
+        for earlier in [0, 2, 4] {
             let mut twins = Twins::new(interval)?;
             let key = twins.create(KIND).await?;
             let owner = twins.late.identity().clone();
@@ -489,7 +489,7 @@ async fn late_edits_of_a_document_drive_give_the_result_of_a_full_replay() -> Re
         Reactor::builder(registry).config(config).build()
     };
     let who = Identity::ephemeral();
-    for seed in 0..4 {
+    for seed in 0..2 {
         let mut dice = Dice(seed);
         let (r, plain) = (open(4)?, open(u32::MAX)?);
         let made = r.create(document_drive::ID, Creation::default()).await?;

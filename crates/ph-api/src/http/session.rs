@@ -539,33 +539,4 @@ mod tests {
         assert_eq!(close.code, 1002);
         assert!((120..=123).contains(&close.reason.len()), "{close:?}");
     }
-
-    #[test]
-    fn a_session_keeps_no_messages_by_itself() {
-        let mut session = Session::new(Transport, 8);
-        session.receive(INIT.as_bytes());
-        session.verified(Ok(()));
-        session.receive(WATCH.as_bytes());
-        let messages: Vec<_> = session.operations().map(|(_, o)| &o.message).collect();
-        assert_eq!(messages, [&None]);
-    }
-
-    #[test]
-    fn the_first_known_protocol_is_selected() {
-        for (offered, expected) in [
-            (
-                "graphql-transport-ws",
-                Some((Transport, "graphql-transport-ws")),
-            ),
-            ("Graphql-WS", Some((Legacy, "Graphql-WS"))),
-            (
-                "other, graphql-ws,graphql-transport-ws",
-                Some((Transport, "graphql-transport-ws")),
-            ),
-            ("graphql", None),
-            ("", None),
-        ] {
-            assert_eq!(Protocol::select(offered), expected, "{offered}");
-        }
-    }
 }

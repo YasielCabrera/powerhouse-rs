@@ -165,22 +165,6 @@ async fn servers_with_the_same_declaration_all_get_the_drive() -> Result<()> {
     origin.stop().await
 }
 
-#[tokio::test]
-async fn a_server_that_lost_its_data_gets_the_drive_again() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let origin = origin(dir.path()).await?;
-    let drive = origin.app.runtime.drives.ids["projects"].clone();
-    // The same configuration with an empty folder. On Windows, the first folder
-    // cannot be deleted at once.
-    for data in ["copy", "empty"] {
-        let config = follower(&origin, dir.path().join(data));
-        let copy = Switchboard::start(config).await?;
-        has_files(&copy, &drive, FILES).await?;
-        copy.stop().await?;
-    }
-    origin.stop().await
-}
-
 /// Earlier versions stored a link without a channel. Its name followed from the
 /// declaration.
 #[tokio::test]

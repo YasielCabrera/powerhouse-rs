@@ -316,6 +316,20 @@ async fn every_field_answers_each_caller_by_its_grant() -> Result<()> {
     // Without its value, this run fails at once.
     let done = run(admin, "qa", json!({"name":null})).await?;
     assert_eq!(done["status"], "FAILED", "{done}");
+    // A run that waits, and its waitpoint.
+    let wait = async || -> Result<(Value, Value)> {
+        let id = run(admin, "qa", json!({"name":"x"})).await?["runId"].clone();
+        let query = "query($id:String!){workflowRuntime{run(id:$id){waitpoints{id}}}}";
+        let found = admin.call(query, json!({"id":id})).await?;
+        Ok((id, found["run"]["waitpoints"][0]["id"].clone()))
+    };
+    let secret = async || -> Result<Value> {
+        let create = r#"mutation{workflowRuntime{createSecret(value:"v",documentId:"qa"){ref}}}"#;
+        let made = admin.call(create, json!({})).await?;
+        Ok(made["createSecret"]["ref"].clone())
+    };
+    // The queries change nothing, so they share these.
+    let (kept, kept_secret) = (wait().await?, secret().await?);
 
     for (kind, name, rows) in [
         ("query", "WorkflowRuntimeQueries", QUERIES),
@@ -329,16 +343,20 @@ async fn every_field_answers_each_caller_by_its_grant() -> Result<()> {
         );
         for (field, selection, expected) in rows {
             for ((who, caller), expected) in callers.all().into_iter().zip(expected) {
-                let waiting = run(admin, "qa", json!({"name":"x"})).await?["runId"].clone();
-                let found = admin
-                    .call(
-                        "query($id:String!){workflowRuntime{run(id:$id){waitpoints{id}}}}",
-                        json!({"id":waiting}),
-                    )
-                    .await?;
-                let secret = admin.call(r#"mutation{workflowRuntime{createSecret(value:"v",documentId:"qa"){ref}}}"#, json!({})).await?;
+                let changes = |names: &[&str]| {
+                    kind == "mutation" && names.iter().any(|name| selection.contains(name))
+                };
+                let own_run = changes(&["$run", "$wait"]);
+                let (waiting, waitpoint) = match own_run {
+                    true => wait().await?,
+                    false => kept.clone(),
+                };
+                let secret = match changes(&["$secret"]) {
+                    true => secret().await?,
+                    false => kept_secret.clone(),
+                };
                 let variables = json!({"run":waiting,"done":done["runId"],"core":CORE,
-                    "wait":found["run"]["waitpoints"][0]["id"],"secret":secret["createSecret"]["ref"],
+                    "wait":waitpoint,"secret":secret,
                     "block":{"pieceName":CORE,"pieceVersion":"1","name":"delay","kind":"action"}});
                 let declared = [
                     ("run", "String!"),
@@ -379,8 +397,11 @@ async fn every_field_answers_each_caller_by_its_grant() -> Result<()> {
                     assert!(!reply.to_string().contains(private.as_str().context("run")?));
                 }
                 // Leave nothing that waits, or the queue fills up.
-                let cancel = "mutation($id:String!){workflowRuntime{cancelRun(runId:$id){status}}}";
-                admin.call(cancel, json!({"id":waiting})).await?;
+                if own_run {
+                    let cancel =
+                        "mutation($id:String!){workflowRuntime{cancelRun(runId:$id){status}}}";
+                    admin.call(cancel, json!({"id":waiting})).await?;
+                }
             }
         }
     }

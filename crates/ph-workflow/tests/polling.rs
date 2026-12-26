@@ -159,7 +159,7 @@ async fn a_trigger_does_not_poll_while_its_workflow_is_busy() -> Result<()> {
             ("third", json!(start + 3)),
         ])?;
         // Long enough for some polls.
-        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
         assert_eq!(stored(&engine, "polls").await?, polls, "{policy}");
         assert_eq!(stored(&engine, "lastPoll").await?, position);
         assert_eq!(mails(&engine).await?.len(), 1, "{policy}");
@@ -175,7 +175,7 @@ async fn a_trigger_does_not_poll_while_its_workflow_is_busy() -> Result<()> {
         .await?;
         mailbox.has(&[("fourth", json!(start + 4))])?;
         let polls = stored(&engine, "polls").await?;
-        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert_eq!(stored(&engine, "polls").await?, polls, "{policy}");
 
         mailbox.gate.add_permits(3);
@@ -200,14 +200,14 @@ async fn a_trigger_does_not_poll_while_its_workflow_is_busy() -> Result<()> {
 /// As in TypeScript, a trigger is its piece, its name and its settings.
 #[tokio::test]
 async fn an_edit_that_keeps_the_trigger_keeps_its_position() -> Result<()> {
-    let edits: [(&str, Value, bool); 5] = [
-        ("/connectionId", json!("monday"), true),
-        ("/pieceVersion", json!("1.0.1"), true),
-        ("/config/pollEverySeconds", json!(1800), true),
-        ("/id", json!("other"), true),
-        ("/config/folder", json!("spam"), false),
+    let same = [
+        ("/connectionId", json!("monday")),
+        ("/pieceVersion", json!("1.0.1")),
+        ("/config/pollEverySeconds", json!(1800)),
+        ("/id", json!("other")),
     ];
-    for (path, value, keeps) in edits {
+    let other = [("/config/folder", json!("spam"))];
+    for (edits, keeps) in [(&same[..], true), (&other[..], false)] {
         let mailbox = Mailbox::new()?;
         let mut trigger = mailbox.trigger();
         trigger["config"]["folder"] = json!("inbox");
@@ -222,14 +222,16 @@ async fn an_edit_that_keeps_the_trigger_keeps_its_position() -> Result<()> {
             tokio::task::yield_now().await;
         }
 
-        *trigger.pointer_mut(path).context("path")? = value;
+        for (path, value) in edits {
+            *trigger.pointer_mut(path).context("path")? = value.clone();
+        }
         let engine = mailbox.engine(trigger, json!({})).await?;
         engine.tick().await?;
-        assert_eq!(stored(&engine, "republished").await?, keeps, "{path}");
+        assert_eq!(stored(&engine, "republished").await?, keeps);
         let same = stored(&engine, "lastPoll").await? == position;
-        assert_eq!(same, keeps, "{path}");
+        assert_eq!(same, keeps, "{edits:?}");
         engine.poll_now("mail").await?;
-        assert_eq!(mails(&engine).await?.len(), usize::from(keeps), "{path}");
+        assert_eq!(mails(&engine).await?.len(), usize::from(keeps));
     }
     Ok(())
 }

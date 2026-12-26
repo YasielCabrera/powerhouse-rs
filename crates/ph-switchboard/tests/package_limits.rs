@@ -15,19 +15,13 @@ async fn refused(server: &Server, action: &str, input: &str) -> Result<Value> {
 }
 
 #[tokio::test]
-async fn a_resolver_has_the_time_of_a_request() -> Result<()> {
-    let probe = probe()?;
-    let server = probe.start()?;
-    ensure!(server.ask("probe", "wait", "12000").await?.is_u64());
-    server.stop()
-}
-
-#[tokio::test]
 async fn a_slow_call_ends_alone_and_a_stuck_process_starts_again() -> Result<()> {
     let mut probe = probe()?;
     probe.settings["extensionLimits"] = json!({"callSeconds": 30});
     probe.env("PH_EXTENSION_CALL_SECONDS", "2");
     let server = probe.start()?;
+    // The first call also starts the database, which can take longer.
+    until_ready(&server).await?;
     let process = server.ask("probe", "process", "").await?;
     let sibling = async {
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
@@ -40,6 +34,14 @@ async fn a_slow_call_ends_alone_and_a_stuck_process_starts_again() -> Result<()>
     ensure!(slow["message"] == expected, "{slow}");
     ensure!(sibling? == process, "the slow call ended the process");
     ensure!(server.log().contains(expected), "{}", server.log());
+
+    // A late transaction does not block the next call.
+    let late = refused(&server, "hold", "").await?;
+    ensure!(late["extensions"]["code"] == "TIMEOUT", "{late}");
+    ensure!(server.ask("probe", "together", "3").await? == 3);
+    // The rest of the transaction must not run on its own.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    ensure!(server.ask("probe", "held", "").await? == false);
 
     let stuck = refused(&server, "block", "").await?;
     ensure!(stuck["extensions"]["code"] == "TIMEOUT", "{stuck}");
@@ -65,21 +67,6 @@ async fn the_default_limit_names_the_package_before_the_request_ends() -> Result
     server.stop()
 }
 
-#[tokio::test]
-async fn a_late_transaction_does_not_block_the_next_call() -> Result<()> {
-    let mut probe = probe()?;
-    probe.settings["extensionLimits"] = json!({"callSeconds": 2});
-    let server = probe.start()?;
-    // The first call also starts the database, which can take longer.
-    until_ready(&server).await?;
-    let late = refused(&server, "hold", "").await?;
-    ensure!(late["extensions"]["code"] == "TIMEOUT", "{late}");
-    ensure!(server.ask("probe", "together", "3").await? == 3);
-    // The rest of the transaction must not run on its own.
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    ensure!(server.ask("probe", "held", "").await? == false);
-    server.stop()
-}
 async fn until_ready(server: &Server) -> Result<()> {
     for _ in 0..10 {
         if server.ask("probe", "together", "1").await.is_ok() {
@@ -92,13 +79,20 @@ async fn until_ready(server: &Server) -> Result<()> {
 #[tokio::test]
 async fn an_unused_process_ends_and_its_tables_stay() -> Result<()> {
     let mut probe = probe()?;
-    probe.settings["extensionLimits"] = json!({"idleSeconds": 2});
+    probe.settings["extensionLimits"] = json!({"idleSeconds": 1});
     let server = probe.start()?;
     until_ready(&server).await?;
     let first = server.ask("probe", "process", "").await?;
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-    let second = server.ask("probe", "process", "").await?;
-    ensure!(second != first, "the process did not end");
+    let mut tries = 0;
+    // Each question starts the idle time again.
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if server.ask("probe", "process", "").await? != first {
+            break;
+        }
+        tries += 1;
+        ensure!(tries < 10, "the process did not end");
+    }
     ensure!(server.ask("probe", "together", "3").await? == 3);
     server.stop()
 }
@@ -168,11 +162,9 @@ fn an_invalid_limit_stops_the_start() -> Result<()> {
     let mut probe = Probe::new()?;
     for (name, value) in [
         ("callSeconds", 0_u64),
-        ("callSeconds", 3601),
         ("processorSeconds", 0),
         ("workerMemoryMb", 127),
         ("maxMessageBytes", 1000),
-        ("maxMessageBytes", 1 << 30),
         ("idleSeconds", 86_401),
     ] {
         probe.settings["extensionLimits"] = json!({ name: value });

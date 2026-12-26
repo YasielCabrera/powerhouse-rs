@@ -8,7 +8,7 @@ use ph_sdk::{
 };
 use ph_store::{MemoryStore, Snapshot, Store};
 use ph_sync::{Remote, Role, SyncManager};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
@@ -160,30 +160,14 @@ async fn two_upgrades_of_one_document_do_not_stop_its_sync() -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
+/// The stores of both peers after `both_upgrade` and one exchange, exported by
+/// the version that stopped the document.
+#[derive(Deserialize)]
 struct Stopped {
     host: Snapshot,
     client: Snapshot,
     remote: Remote,
     key: DocumentKey,
-}
-
-/// Run on the version that stopped the document, with the path of the new
-/// fixture in `PH_FIXTURE`.
-#[tokio::test]
-#[ignore = "writes a fixture"]
-async fn write_fixture() -> Result<()> {
-    let peers = both_upgrade().await?;
-    peers.exchange().await?;
-    assert!(peers.dead_letters().await? > 0);
-    let stopped = Stopped {
-        host: peers.host.reactor().store().export().await?,
-        client: peers.client.reactor().store().export().await?,
-        remote: peers.remote,
-        key: peers.key,
-    };
-    std::fs::write(std::env::var("PH_FIXTURE")?, serde_json::to_vec(&stopped)?)?;
-    Ok(())
 }
 
 #[tokio::test]

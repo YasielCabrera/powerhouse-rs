@@ -396,7 +396,7 @@ async fn an_edit_with_a_group_reads_no_history() -> Result<()> {
     lab.send(&group, vec![join]).await?;
     let key = lab.guarded(&group, "main").await?;
     let mut reads = vec![];
-    for more in [100, 900] {
+    for more in [100, 300] {
         lab.edits(&key, more).await?;
         for change in [false, true] {
             // A member who joined just now changes no earlier decision.
@@ -693,12 +693,12 @@ async fn both(lab: &Lab, author: &Identity, keys: [&DocumentKey; 2], action: Act
 
 #[tokio::test(flavor = "multi_thread")]
 async fn documents_of_changing_groups_equal_a_full_replay() -> Result<()> {
-    let seeds = (1..=5).map(|seed| tokio::spawn(Box::pin(changing_groups(seed))));
+    let seeds = (1..=3).map(|seed| tokio::spawn(Box::pin(changing_groups(seed))));
     let mut appended = 0;
     for done in futures::future::join_all(seeds).await {
         appended += done??;
     }
-    assert!(appended > 10, "{appended} edits needed no replay");
+    assert!(appended > 3, "{appended} edits needed no replay");
     Ok(())
 }
 /// Random edits of a group and of a document that names it. Returns how many

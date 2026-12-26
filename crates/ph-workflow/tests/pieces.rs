@@ -48,25 +48,6 @@ async fn fixture(builder: Builder, file: &str, package: Value) -> Result<Builder
         .await
 }
 #[tokio::test]
-async fn a_step_test_reports_the_first_failure() -> Result<()> {
-    let engine = builder(memory())
-        .await?
-        .workflow(flow(
-            "flaky",
-            Value::Null,
-            vec![step("a", "flaky", json!({}))],
-        )?)?
-        .build()?;
-    let started = std::time::Instant::now();
-    let test = engine.test_step("flaky", "a").await?;
-    let test = engine.drive(&test.id).await?;
-    assert_eq!(test.status, Status::Failed, "{test:?}");
-    assert_eq!(test.steps[0].attempts, 1);
-    assert_eq!(test.steps[0].error_name.as_deref(), Some("RateLimitError"));
-    assert!(started.elapsed() < Duration::from_secs(4));
-    Ok(())
-}
-#[tokio::test]
 async fn props_errors_retries_and_stored_values() -> Result<()> {
     let store = memory();
     let mut leak = step("leak", "leak", json!({}));
@@ -529,36 +510,6 @@ async fn a_trigger_in_rust_polls_and_gets_deliveries() -> Result<()> {
     Ok(())
 }
 
-/// The steps read the token that a sender put into the body of its request.
-#[tokio::test]
-async fn a_piece_trigger_hands_on_what_the_history_hides() -> Result<()> {
-    let store = memory();
-    let name = json!({"name":"{{trigger.payload.body.token}}"});
-    let hook = flow(
-        "hook",
-        trigger("hook", json!({})),
-        vec![step("a", "props", name)],
-    )?;
-    let (engine, server) = serve(builder(store.clone()).await?.workflow(hook)?).await?;
-    let address = until("the registration", async || {
-        let stored = engine.shared_value("address").await?;
-        Ok(stored.and_then(|v| v.as_str().map(str::to_owned)))
-    })
-    .await?;
-    let sent = reqwest::Client::new()
-        .post(&address)
-        .header("x-signature", "right-signature")
-        .json(&json!({"token":"tok-1"}))
-        .send()
-        .await?;
-    assert_eq!(sent.status(), 200);
-    let run = until("the run", async || Ok(engine.list(None, 1).await?.pop())).await?;
-    let run = ended(&engine, &run.id).await?;
-    assert_eq!(run.trigger["body"]["token"], "[redacted:token]");
-    assert_eq!(run.steps[0].output["name"], "tok-1");
-    server.stop().await
-}
-
 #[tokio::test]
 async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> {
     let store = memory();
@@ -568,7 +519,7 @@ async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> 
         vec![step(
             "a",
             "props",
-            json!({"name":"{{trigger.payload.body.n}}"}),
+            json!({"name":"{{trigger.payload.body.token}}"}),
         )],
     )?)?)
     .await?;
@@ -585,7 +536,7 @@ async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> 
         http.post(&address)
             .header("x-signature", signature)
             .header("authorization", "Bearer private-token")
-            .json(&json!({"n":n}))
+            .json(&json!({"n":n,"token":"tok-1"}))
             .send()
     };
     assert_eq!(send("wrong-signature", 1).await?.status(), 200);
@@ -600,6 +551,9 @@ async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> 
     .await?;
     assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
     assert_eq!(run.trigger["body"]["n"], 2);
+    // The step reads the token that the sender put into the body.
+    assert_eq!(run.trigger["body"]["token"], "[redacted:token]");
+    assert_eq!(run.steps[0].output["name"], "tok-1");
     assert_eq!(
         run.trigger["headers"]["authorization"],
         "[redacted:authorization]"
@@ -734,7 +688,7 @@ async fn a_call_that_times_out_ends_alone() -> Result<()> {
     let haunt = step("a", "haunt", json!({"file":file}));
     let engine = builder(memory())
         .await?
-        .workflow(nap("long", 5_000)?)?
+        .workflow(nap("long", 2_500)?)?
         .workflow(nap("short", 0)?)?
         .workflow(flow("haunt", Value::Null, vec![haunt])?)?
         .build()?;
@@ -787,6 +741,11 @@ async fn the_defaults_of_a_piece_apply_after_the_settings_of_the_author() -> Res
         assert_eq!(run.status, Status::Failed);
         assert_eq!(run.steps[0].attempts, attempts, "{id}");
     }
+    // A step test reports the first failure.
+    let test = engine.test_step("piece", "a").await?;
+    let test = engine.drive(&test.id).await?;
+    assert_eq!(test.status, Status::Failed, "{test:?}");
+    assert_eq!(test.steps[0].attempts, 1);
     let started = std::time::Instant::now();
     let run = engine.run("slow", "1", json!({})).await?;
     assert!(

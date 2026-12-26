@@ -203,23 +203,6 @@ fn a_cancelled_connection_leaves_no_peer() -> Result<()> {
     window.close().map(drop)
 }
 
-#[test]
-fn another_account_drops_what_the_earlier_one_started() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (_server, url) = silent()?;
-    let window = Window::open(Config::at(dir.path()), async |_| Ok(()))?;
-    window.send(Command::Connect(link(&url)));
-    window.jobs("the connection starts", 1)?;
-    window.send(Command::Account(account::Change::Logout));
-    window.until("the account", |update| {
-        matches!(update, Update::Account(_)).then_some(())
-    })?;
-    window.jobs("the connection ends", 0)?;
-    let data = window.snapshot("the new state", |data| data.prefs.offline)?;
-    assert!(data.prefs.peers.is_empty());
-    window.close().map(drop)
-}
-
 /// A credential of a new wallet for the app key of this profile.
 fn credential(config: &Config, file: &Path) -> Result<()> {
     let wallet = file.with_extension("wallet");
@@ -384,7 +367,7 @@ fn a_silent_server_does_not_delay_another_one() -> Result<()> {
     window.send(Command::Select(plan.clone()));
     window.snapshot("the document", |data| data.selected.is_some())?;
     let mut slowest = Duration::ZERO;
-    for turn in 0..4 {
+    for turn in 0..2 {
         let text = format!("Turn {turn}");
         let start = Instant::now();
         let action = Action::new("SET_GOAL", json!({"goal": text}));

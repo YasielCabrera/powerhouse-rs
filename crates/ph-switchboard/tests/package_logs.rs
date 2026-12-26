@@ -21,7 +21,7 @@ fn probe() -> Result<Probe> {
 }
 
 #[tokio::test]
-async fn output_reaches_the_log_with_its_level_and_package() -> Result<()> {
+async fn output_and_uncaught_errors_reach_the_log_without_a_flood() -> Result<()> {
     let probe = probe()?;
     let server = probe.start()?;
     let text = format!("key {SECRET} \u{1b}[31mred\u{1b}[0m\n  INFO a forged line");
@@ -49,13 +49,8 @@ async fn output_reaches_the_log_with_its_level_and_package() -> Result<()> {
         );
     }
     ensure!(!log.contains(SECRET), "{log}");
-    server.stop()
-}
 
-#[tokio::test]
-async fn an_uncaught_error_is_in_the_log_with_its_stack() -> Result<()> {
-    let probe = probe()?;
-    let server = probe.start()?;
+    // An uncaught error is there with its stack.
     let query = r#"{teamprobe(action:"crash",input:"The probe broke")}"#;
     let answer = server.post(query, &[]).await?.to_string();
     ensure!(
@@ -72,15 +67,9 @@ async fn an_uncaught_error_is_in_the_log_with_its_stack() -> Result<()> {
         "{log}"
     );
     ensure!(log.contains("at Timeout.crashOfTheProbe"), "{log}");
-    // The next call gets a new process.
-    server.ask("probe", "environment", "PROBE_SECRET").await?;
-    server.stop()
-}
 
-#[tokio::test]
-async fn a_package_that_logs_in_a_loop_does_not_wait_or_grow() -> Result<()> {
-    let probe = probe()?;
-    let server = probe.start()?;
+    // The next call gets a new process. One that logs in a loop does not wait
+    // or grow, and does not fill the log.
     let cost = server.ask("probe", "flood", "flood ").await?;
     ensure!(
         cost["milliseconds"].as_f64().context("time")? < 5_000.0,

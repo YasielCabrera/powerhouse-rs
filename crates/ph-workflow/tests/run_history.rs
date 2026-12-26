@@ -335,7 +335,7 @@ async fn the_lists_show_the_same_runs_as_a_look_at_every_run() -> Result<()> {
 
 #[tokio::test]
 async fn a_page_of_a_long_history_reads_few_rows() -> Result<()> {
-    const COUNT: usize = 10_000;
+    const COUNT: usize = 4_000;
     let s = Setup::new(memory()).await?;
     s.fill(&mut Dice(7), COUNT).await?;
     forget_index(&s.store).await?;

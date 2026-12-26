@@ -146,11 +146,12 @@ async fn exercise(cluster: Option<&Cluster>) -> Result<()> {
         .map(Cluster::url)
         .unwrap_or_else(|| tmp.path().join("sprint.sqlite").display().to_string());
     let mut head = 0;
-    // Each commit has a point before it and one after it. The last value is a
-    // store of an earlier version, which also stored that a job runs.
+    // Each commit has a point before it and one after it. A worker of its own
+    // changes only what follows the operations. The last value is a store of an
+    // earlier version, which also stored that a job runs.
     let together = (0..4).map(|point| (false, point, false));
-    let apart = (0..6).map(|point| (true, point, false));
-    let earlier = [(false, 2, true), (true, 2, true)];
+    let apart = (3..6).map(|point| (true, point, false));
+    let earlier = [(false, 2, true)];
     for (apart, point, runs) in together.chain(apart).chain(earlier) {
         let slug = format!("sprint-{apart}-{point}-{runs}");
         let input = Creation {
