@@ -433,7 +433,8 @@ impl Observer for SlowPublication {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn readers_hear_about_a_prerequisite_before_the_job_that_needs_it() -> Result<()> {
     for projection_worker in [false, true] {
-        let slow = Arc::new(SlowPublication::default());
+        // The jobs that create the documents are not slow.
+        let slow = Arc::new(SlowPublication(AtomicUsize::new(1)));
         let reactor = Reactor::builder(ph_examples::registry()?)
             .config(Config {
                 executors: 4,
@@ -442,9 +443,22 @@ async fn readers_hear_about_a_prerequisite_before_the_job_that_needs_it() -> Res
                 ..Config::default()
             })
             .build()?;
+        let mut events = reactor.subscribe();
+        let mut heard = async || -> Result<Vec<DocumentKey>> {
+            let mut order = vec![];
+            while order.len() < 2 {
+                let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await??;
+                if let Event::Document { key, .. } = event {
+                    order.push(key);
+                }
+            }
+            Ok(order)
+        };
         let first = sprint(&reactor).await?;
         let second = sprint(&reactor).await?;
-        let mut events = reactor.subscribe();
+        // A document can be readable a moment before its event, and an event of
+        // the creation must not count as one of the batch.
+        assert_eq!(heard().await?.len(), 2);
         slow.0.store(0, SeqCst);
         reactor
             .submit_batch(
@@ -454,14 +468,11 @@ async fn readers_hear_about_a_prerequisite_before_the_job_that_needs_it() -> Res
             .await?
             .wait()
             .await?;
-        let mut order = vec![];
-        while order.len() < 2 {
-            let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await??;
-            if let Event::Document { key, .. } = event {
-                order.push(key);
-            }
-        }
-        assert_eq!(order, [first, second], "worker: {projection_worker}");
+        assert_eq!(
+            heard().await?,
+            [first, second],
+            "worker: {projection_worker}"
+        );
     }
     Ok(())
 }
