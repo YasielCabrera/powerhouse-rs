@@ -59,5 +59,11 @@ postgres = ["native", "dep:ph-store-pg"]
 quickjs = ["ph-packages/quickjs"]
 
 [dev-dependencies]
+futures.workspace = true
+ph-store-pg = { path = "../ph-store-pg" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+[[test]]
+name = "fleet"
+required-features = ["postgres"]

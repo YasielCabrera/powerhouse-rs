@@ -2,8 +2,8 @@
 use crate::{Reactor, Runtime};
 use anyhow::Result;
 use ph_identity::Authority;
-use ph_reactor::Pruning;
-use ph_rt::duty::{Budget, Duty, Next};
+use ph_reactor::{Pruning, TakeOver};
+use ph_rt::duty::{Budget, Duty, Next, Place};
 use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -38,6 +38,12 @@ impl Runtime {
                 behind: AtomicBool::new(false),
             }),
         ];
+        if reactor.store().shared().is_some() {
+            duties.push(Arc::new(Left {
+                reactor: reactor.clone(),
+                seen: Mutex::default(),
+            }));
+        }
         if let Some(authority) = &self.authority {
             duties.push(Arc::new(Kept(authority.clone())));
         }
@@ -109,6 +115,9 @@ impl Duty for Jobs {
     fn name(&self) -> &str {
         "powerhouse/jobs"
     }
+    fn place(&self) -> Place {
+        Place::Process
+    }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         // In one step, so that no other outage gets lost.
         let news = lock(&self.regained).borrow_and_update().has_changed();
@@ -138,12 +147,42 @@ impl Duty for Jobs {
     }
 }
 
+/// Goes on with the accepted writes of an instance that ended.
+struct Left {
+    reactor: Reactor,
+    seen: Mutex<TakeOver>,
+}
+#[ph_rt::async_trait]
+impl Duty for Left {
+    fn name(&self) -> &str {
+        "powerhouse/take-over"
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        budget.item();
+        let mut seen = std::mem::take(&mut *lock(&self.seen));
+        let waits = self.reactor.take_over(&mut seen).await;
+        *lock(&self.seen) = seen;
+        let pause = match waits {
+            Ok(true) => 1,
+            Ok(false) => 3,
+            Err(e) => {
+                tracing::warn!(target: LOG, "the writes of the other instances were not checked: {e:#}");
+                3
+            }
+        };
+        Ok(Next::after(Duration::from_secs(pause)))
+    }
+}
+
 /// Writes the kept credentials that the store could not take before.
 struct Kept(Authority);
 #[ph_rt::async_trait]
 impl Duty for Kept {
     fn name(&self) -> &str {
         "powerhouse/credentials"
+    }
+    fn place(&self) -> Place {
+        Place::Process
     }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         budget.item();

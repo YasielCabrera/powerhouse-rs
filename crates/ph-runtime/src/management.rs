@@ -17,25 +17,33 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub(crate) const STATE: &str = "runtime.packages";
 pub(crate) const KEY: &str = "catalog-v1";
+/// The topic of `ph_store::changes` that moves with each change of a package.
+pub const PACKAGES: &str = "packages";
 /// Give the store this list of installed packages before it starts. It keeps
 /// its other ones, because its documents can need them.
 #[cfg(feature = "native")]
 pub(crate) async fn install(store: &dyn Store, mut installed: serde_json::Value) -> Result<()> {
-    let before = store.get(STATE, KEY).await?;
-    let own = before.value.as_ref().and_then(|value| value.as_object());
-    if let (Some(own), Some(installed)) = (own, installed.as_object_mut()) {
-        for (name, package) in own {
-            installed.entry(name).or_insert_with(|| package.clone());
+    loop {
+        let before = store.get(STATE, KEY).await?;
+        let own = before.value.as_ref().and_then(|value| value.as_object());
+        if let (Some(own), Some(installed)) = (own, installed.as_object_mut()) {
+            for (name, package) in own {
+                installed.entry(name).or_insert_with(|| package.clone());
+            }
         }
-    }
-    if before.value.as_ref() != Some(&installed) {
+        if before.value.as_ref() == Some(&installed) {
+            return Ok(());
+        }
         let mut batch = Commit::default();
         batch
             .guard(STATE, KEY, before.revision)
-            .put(STATE, KEY, installed);
-        store.commit(batch).await?;
+            .put(STATE, KEY, installed.clone());
+        match store.commit(batch).await {
+            // Another server that starts was faster.
+            Err(error) if error.is_conflict() => {}
+            result => return Ok(result.map(drop)?),
+        }
     }
-    Ok(())
 }
 fn local_registry() -> String {
     "ph+local://approved".into()
@@ -179,6 +187,8 @@ pub struct PackageChange {
     pub info: Installed,
     /// The parts of the new package share one check while this change exists.
     _starting: Option<Starting>,
+    /// Another server stored this change already.
+    stored: bool,
 }
 
 /// TypeScript logs at each start which parts of a package do not load.
@@ -315,7 +325,7 @@ impl PackageManager {
         let approved = cfg.catalog.clone();
         let development = cfg.development.as_ref().map(|d| d.name.clone());
         let factory = loader.clone();
-        let (allowed, catalog, records, changed) = ph_rt::spawn_blocking(move || {
+        let (allowed, catalog, mut records, changed) = ph_rt::spawn_blocking(move || {
             let fixed = catalog.packages.iter().map(|p| p.name.clone()).collect();
             let (allowed, starting) = sources(approved, &fixed)?;
             let (mut catalog, records) = reopen(catalog, &allowed, &prior, &factory)?;
@@ -333,7 +343,26 @@ impl PackageManager {
             batch
                 .guard(STATE, KEY, revision)
                 .put(STATE, KEY, json!(records));
-            revision = store.commit(batch).await?.revisions[0];
+            revision = match store.commit(batch).await {
+                // Another server of the group starts with the same settings.
+                Err(error) if error.is_conflict() => {
+                    let record = store.get(STATE, KEY).await?;
+                    let found = record.value.map(serde_json::from_value::<Records>);
+                    // Each server noted the time of its own start.
+                    let found = found.transpose()?.filter(|found| {
+                        let mut found = found.clone();
+                        for (name, package) in &mut found {
+                            if let Some(own) = records.get(name) {
+                                package.installed_at.clone_from(&own.installed_at);
+                            }
+                        }
+                        found == records
+                    });
+                    records = found.context("another server changed the installed packages during this start. Start again, with the same settings for every server")?;
+                    record.revision
+                }
+                stored => stored?.revisions[0],
+            };
         }
         let state = State {
             revision,
@@ -479,6 +508,50 @@ impl PackageManager {
         info.installed_at = ph_wire::timestamp();
         self.stage(guard, reactor, info, Some(source.package)).await
     }
+    /// The next change that another server with the same store made. None if
+    /// this server has all of them.
+    pub async fn follow(&self, reactor: &Reactor) -> Result<Option<PackageChange>> {
+        if reactor.store().shared().is_none() {
+            return Ok(None);
+        }
+        let guard = self.gate.clone().lock_owned().await;
+        let record = self.store.get(STATE, KEY).await?;
+        let own = self.state();
+        if record.revision == own.revision {
+            return Ok(None);
+        }
+        let stored = record.value.map(serde_json::from_value::<Records>);
+        let stored = stored.transpose()?.unwrap_or_default();
+        let gone = own.records.values().filter(|p| p.managed);
+        if let Some(gone) = gone.into_iter().find(|p| !stored.contains_key(&p.name)) {
+            let mut change = self.stage(guard, reactor, gone.clone(), None).await?;
+            change.stored = true;
+            return Ok(Some(change));
+        }
+        let news = stored.values().filter(|p| p.managed);
+        for package in news {
+            let known = own.records.get(&package.name);
+            // One that this server loads when it starts stays as it is.
+            if known.is_some_and(|p| !p.managed || p.digest == package.digest) {
+                continue;
+            }
+            let source = self.source(&package.name);
+            let source = source.filter(|source| source.entry.digest == package.digest);
+            let source = source.with_context(|| {
+                format!(
+                    "another server installed {}, and this server has no approval for the same files. Approve them here too",
+                    package.name
+                )
+            })?;
+            let new = Some(source.package);
+            let mut change = self.stage(guard, reactor, package.clone(), new).await?;
+            change.stored = true;
+            return Ok(Some(change));
+        }
+        let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
+        current.revision = record.revision;
+        Ok(None)
+    }
     pub async fn uninstall(&self, reactor: &Reactor, name: &str) -> Result<PackageChange> {
         let guard = self.gate.clone().lock_owned().await;
         let info = self.get(name).context("PackageNotInstalledError")?;
@@ -578,6 +651,7 @@ impl PackageManager {
             info,
             removing,
             _starting: starting,
+            stored: false,
         })
     }
 }
@@ -611,6 +685,14 @@ impl PackageChange {
         );
         let lock = reactor.model_update(&self.previous, self.removing).await;
         let mut lock = lock.context(PackageInUse("it cannot change now".into()))?;
+        if self.stored {
+            authorize()?;
+            lock.publish(self.registry);
+            let current = self.manager.current.write();
+            *current.unwrap_or_else(|e| e.into_inner()) = self.next;
+            publish();
+            return Ok(self.info);
+        }
         let policy = ph_sdk::ModelPolicy {
             strict: self.manager.strict,
             previous: ph_sdk::model_set(&self.previous),
@@ -623,8 +705,16 @@ impl PackageChange {
             .guard(STATE, KEY, self.next.revision)
             .put(STATE, KEY, json!(self.next.records));
         authorize()?;
-        let receipt = self.manager.store.commit(batch).await?;
-        self.next.revision = *receipt.revisions.last().expect("package receipt");
+        let place = batch.changes.len() - 1;
+        let store = self.manager.store.as_ref();
+        let receipt = match store.shared() {
+            Some(_) => {
+                let news = [(PACKAGES, json!(self.info.name))];
+                ph_store::changes::commit(store, batch, &news).await?
+            }
+            None => store.commit(batch).await?,
+        };
+        self.next.revision = receipt.revisions[place];
         lock.publish(self.registry);
         *self
             .manager

@@ -1,8 +1,11 @@
 //! The start of a native program: it reads the files, opens the database, takes
 //! the lease, and then assembles the runtime.
 use crate::{
-    CancellationToken, Catalog, Config, Parts, Registry, Runtime, Store, load_packages, management,
-    owner, writer::Writing,
+    CancellationToken, Catalog, Config, Instances, Parts, Registry, Runtime, Store,
+    fleet::{Fleet, LEASE, Shared},
+    instances, load_packages, management,
+    owner::{self, Sharing},
+    writer::Writing,
 };
 use anyhow::{Result, ensure};
 use ph_identity::Records;
@@ -20,12 +23,15 @@ pub(crate) struct Native {
     pub recipe: Recipe,
     owner: owner::Owner,
     background: Background,
+    fleet: Option<Watch>,
 }
 impl Native {
     /// End the background work, and wait until its last commit is done.
     pub async fn stop(mut self) -> owner::Owner {
         self.background.stop.cancel();
         let _ = (&mut self.background.task).await;
+        // The duties of the server that uses this runtime ended before it.
+        self.fleet = None;
         self.owner
     }
 }
@@ -44,6 +50,23 @@ pub(crate) struct Recipe {
 struct Background {
     task: tokio::task::JoinHandle<()>,
     stop: CancellationToken,
+}
+/// Looks after the other instances until it is dropped.
+struct Watch(CancellationToken);
+impl Watch {
+    fn start(runtime: &Runtime, owner: &owner::Owner) -> Self {
+        let stop = CancellationToken::new();
+        let fleet = Fleet::new(owner.guarded());
+        let changes = runtime.reactor().growth();
+        changes.share(Arc::new(Shared(fleet.clone())));
+        tokio::spawn(fleet.run(runtime.reactor().clone(), stop.clone()));
+        Self(stop)
+    }
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 impl Background {
     /// A program with a short life leaves the old receipts alone.
@@ -155,6 +178,10 @@ impl Builder {
         };
         let mut cfg = self.config;
         if self.backend.is_none() {
+            ensure!(
+                cfg.instances == Instances::One || cfg.postgres_env.is_some(),
+                instances::POSTGRES
+            );
             cfg.check_storage().await?;
         }
         cfg.prepare_drives()?;
@@ -176,8 +203,11 @@ impl Builder {
         };
         let (authority, historical) = cfg.signers()?;
         // A store in memory has its records there already.
+        let many = cfg.instances == Instances::Many;
         let megabytes = match &self.backend {
             None if cfg.memory => 0,
+            // Another server can change every record.
+            _ if many => 0,
             _ => cfg.record_cache_mb.unwrap_or(32),
         };
         let records = (megabytes as usize).saturating_mul(1024 * 1024);
@@ -185,7 +215,14 @@ impl Builder {
             Some(store) => (store, "the store".into()),
             None => (cfg.database().await?, cfg.store_name()),
         };
-        let owner = owner::Owner::acquire(backend, name, cfg.lease_ms, records, self.wait).await?;
+        ensure!(!many || backend.takes_many(), instances::POSTGRES);
+        let (lease_ms, sharing) = match many {
+            // The others go on with the work of this one soon after its end.
+            true => (cfg.lease_ms.min(LEASE.as_millis() as u64), Sharing::Many),
+            false => (cfg.lease_ms, Sharing::One),
+        };
+        let owner = owner::Owner::acquire(backend, name, lease_ms, records, self.wait, sharing);
+        let owner = owner.await?;
         let started = async {
             let (claims, credentials) = match local {
                 Some((account, Some(credentials))) => (account, credentials),
@@ -234,7 +271,10 @@ impl Builder {
         };
         runtime.writing = Writing::with(owner.lost(), owner.regained(), owner.state());
         runtime.duties.clear();
+        // The duties wait for their turn from the first moment.
+        let fleet = many.then(|| Watch::start(&runtime, &owner));
         runtime.native = Some(Box::new(Native {
+            fleet,
             background: Background::start(&runtime),
             recipe,
             owner,

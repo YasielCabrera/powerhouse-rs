@@ -4,7 +4,11 @@
 //! The database checks the lease inside each commit. This side only decides
 //! when to renew it, when to stop asking for commits, and whether the store is
 //! still the same after an outage.
-use crate::{records::Records, writer::Writer};
+use crate::{
+    fleet::{self, CLAIM},
+    records::Records,
+    writer::Writer,
+};
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use ph_sdk::CancellationToken;
@@ -15,7 +19,7 @@ use ph_store::{
 use std::{
     sync::{
         Arc, Mutex, PoisonError, RwLock as State,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, SystemTime},
 };
@@ -25,7 +29,7 @@ use tokio::{
     time::{Instant, sleep, timeout_at},
 };
 
-const NAME: &str = "runtime/writer";
+pub(crate) const NAME: &str = "runtime/writer";
 /// The pause between two attempts to get a lease.
 const RETRY: Duration = Duration::from_millis(500);
 /// A record that nobody used for this time leaves the memory.
@@ -53,9 +57,20 @@ fn label() -> String {
     format!("Process {}{on} ({id})", std::process::id())
 }
 
+/// Who else can write to the store at the same time.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Sharing {
+    /// Nobody. The lease of the process is the one of the writer.
+    One,
+    /// Other instances. Each has a lease of its own, see [`fleet`].
+    Many,
+}
+
 /// An uninterrupted time as the writer. An outage ends it, and the next one
 /// does not wait for commits that this one left behind.
-struct Term {
+pub(crate) struct Term {
+    /// The name of the lease.
+    pub name: String,
     /// Commits share this lock. A renewal takes it alone, because it replaces
     /// the fence that a commit carries.
     lease: RwLock<Lease>,
@@ -82,6 +97,7 @@ impl End {
 impl Term {
     fn new(lease: Lease, until: End, records: usize) -> Arc<Self> {
         Arc::new(Self {
+            name: lease.name.clone(),
             lease: RwLock::new(lease),
             until: Mutex::new(until),
             over: CancellationToken::new(),
@@ -98,7 +114,7 @@ impl Term {
     fn extend(&self, until: End) {
         *self.until.lock().unwrap_or_else(PoisonError::into_inner) = until;
     }
-    fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         !self.over.is_cancelled() && Instant::now() < self.until()
     }
     /// The records in memory, while nobody else can change those in the store.
@@ -108,8 +124,11 @@ impl Term {
     }
 }
 
-struct GuardedStore {
-    backend: Arc<dyn Store>,
+pub(crate) struct GuardedStore {
+    pub backend: Arc<dyn Store>,
+    sharing: Sharing,
+    /// How many terms there were.
+    terms: AtomicU64,
     term: State<Option<Arc<Term>>>,
     /// A commit found that the lease is not valid.
     refused: Notify,
@@ -119,12 +138,26 @@ struct GuardedStore {
     records: usize,
 }
 impl GuardedStore {
-    fn term(&self) -> Option<Arc<Term>> {
+    pub fn term(&self) -> Option<Arc<Term>> {
         let term = self.term.read().unwrap_or_else(PoisonError::into_inner);
         term.clone()
     }
+    /// The kind of the lease, for the log.
+    fn lease(&self) -> &'static str {
+        match self.sharing {
+            Sharing::One => "writer",
+            Sharing::Many => "instance",
+        }
+    }
+    async fn release(&self, lease: &Lease) -> Result<()> {
+        match self.sharing {
+            Sharing::One => self.backend.release_lease(lease).await,
+            Sharing::Many => fleet::leave(self.backend.as_ref(), lease).await,
+        }
+    }
     fn replace(&self, next: Option<Arc<Term>>) -> Option<Arc<Term>> {
         let mut term = self.term.write().unwrap_or_else(PoisonError::into_inner);
+        self.terms.fetch_add(1, Relaxed);
         std::mem::replace(&mut *term, next)
     }
 }
@@ -141,12 +174,23 @@ struct Keeper {
     store: Arc<GuardedStore>,
     name: String,
     owner: String,
-    /// The last fence that the database confirmed.
+    /// The last revision of the writer lease that the database confirmed.
     fence: u64,
     ttl: Duration,
     cancel: CancellationToken,
     regained: watch::Sender<u64>,
     state: watch::Sender<Writer>,
+}
+/// A lease of this process, and the revision of the writer lease.
+pub(crate) struct Held {
+    pub lease: Lease,
+    pub fence: u64,
+}
+impl From<Lease> for Held {
+    fn from(lease: Lease) -> Self {
+        let fence = lease.fence;
+        Self { lease, fence }
+    }
 }
 enum Renewal {
     Kept {
@@ -163,7 +207,7 @@ impl Keeper {
     }
     /// The next lease, or None if this process may not write to the store any
     /// more. A request that timed out can still have renewed the lease.
-    async fn retake(&self) -> Result<Option<Lease>> {
+    async fn retake(&self) -> Result<Option<Held>> {
         let backend = &self.store.backend;
         let Some(found) = backend.lease(NAME).await? else {
             return Ok(None);
@@ -179,7 +223,15 @@ impl Keeper {
             Err(StoreError::LeaseLost(_)) => backend.resume_lease(&found, self.ttl_ms()).await,
             renewed => renewed,
         }
-        .map(Some)
+        .map(|lease| Some(lease.into()))
+    }
+    /// Another instance took over the work of this one when its lease ended.
+    /// So this one comes back under a new name.
+    async fn rejoin(&self) -> Result<Option<Held>> {
+        let backend = self.store.backend.as_ref();
+        let held = fleet::join(backend, &self.owner, self.ttl_ms()).await?;
+        // The revision never goes back, except in an older copy of the store.
+        Ok(Some(held).filter(|held| held.fence > self.fence))
     }
     fn report_taken(&self) {
         tracing::error!(
@@ -200,17 +252,20 @@ impl Keeper {
             let (asked, end) = (Instant::now(), End::after(self.ttl));
             let limit = until.min(asked + self.ttl / 2);
             let attempt = async {
-                if first {
-                    let renewed = self.store.backend.renew_lease(&lease, self.ttl_ms());
-                    renewed.await.map(Some)
-                } else {
-                    self.retake().await
+                let backend = self.store.backend.as_ref();
+                match self.store.sharing {
+                    Sharing::Many => fleet::renew(backend, &lease, self.ttl_ms()).await.map(Some),
+                    Sharing::One if first => {
+                        let renewed = backend.renew_lease(&lease, self.ttl_ms()).await;
+                        renewed.map(|lease| Some(lease.into()))
+                    }
+                    Sharing::One => self.retake().await,
                 }
             };
             match timeout_at(limit, attempt).await {
                 Ok(Ok(Some(next))) => {
                     self.fence = next.fence;
-                    *lease = next;
+                    *lease = next.lease;
                     term.extend(end);
                     return Renewal::Kept { retried: !first };
                 }
@@ -231,10 +286,16 @@ impl Keeper {
         let mut warned = Instant::now();
         loop {
             let (asked, end) = (Instant::now(), End::after(self.ttl));
-            let reason = match timeout_at(asked + self.ttl / 2, self.retake()).await {
+            let attempt = async {
+                match self.store.sharing {
+                    Sharing::One => self.retake().await,
+                    Sharing::Many => self.rejoin().await,
+                }
+            };
+            let reason = match timeout_at(asked + self.ttl / 2, attempt).await {
                 Ok(Ok(Some(next))) => {
                     self.fence = next.fence;
-                    let term = Term::new(next, end, self.store.records);
+                    let term = Term::new(next.lease, end, self.store.records);
                     // The database refuses what the earlier term still sends.
                     if let Some(before) = self.store.replace(Some(term)) {
                         before.over.cancel();
@@ -295,7 +356,8 @@ impl Keeper {
                 Renewal::Ended if self.cancel.is_cancelled() => return,
                 Renewal::Ended => {
                     tracing::error!(
-                        "the writer lease of {} ended without a renewal. This process refuses writes until it has the lease again",
+                        "the {} lease of {} ended without a renewal. This process refuses writes until it has a lease again",
+                        self.store.lease(),
                         self.name
                     );
                     // Commits that still wait for an answer end now.
@@ -317,7 +379,8 @@ impl Keeper {
                 return;
             }
             tracing::warn!(
-                "the writer lease of {} is back. No other process had it, so writes continue",
+                "the {} lease of {} is back, so writes continue",
+                self.store.lease(),
                 self.name
             );
             self.store.uncertain.store(false, Relaxed);
@@ -343,6 +406,7 @@ impl Owner {
         ttl_ms: u64,
         records: usize,
         mut wait: Wait,
+        sharing: Sharing,
     ) -> anyhow::Result<Self> {
         ensure!(
             (1000..=3_600_000).contains(&ttl_ms),
@@ -352,10 +416,17 @@ impl Owner {
         let owner = label();
         let start = Instant::now();
         let mut seen = None;
-        let (lease, end) = loop {
+        let (held, end) = loop {
             let end = End::after(ttl);
-            match backend.acquire_lease(NAME, &owner, ttl_ms).await {
-                Ok(lease) => break (lease, end),
+            let attempt = match sharing {
+                Sharing::Many => fleet::join(backend.as_ref(), &owner, ttl_ms).await,
+                Sharing::One => {
+                    let acquired = backend.acquire_lease(NAME, &owner, ttl_ms).await;
+                    acquired.map(Held::from)
+                }
+            };
+            match attempt {
+                Ok(held) => break (held, end),
                 Err(StoreError::Conflict(_)) => {}
                 Err(error) => return Err(error).context("could not acquire the writer lease"),
             }
@@ -393,6 +464,8 @@ impl Owner {
         };
         let store = Arc::new(GuardedStore {
             backend,
+            sharing,
+            terms: AtomicU64::new(0),
             term: State::new(None),
             refused: Notify::new(),
             uncertain: AtomicBool::new(false),
@@ -405,13 +478,13 @@ impl Owner {
             store: store.clone(),
             name,
             owner,
-            fence: lease.fence,
+            fence: held.fence,
             ttl,
             cancel: cancel.clone(),
             regained,
             state,
         };
-        store.replace(Some(Term::new(lease, end, records)));
+        store.replace(Some(Term::new(held.lease, end, records)));
         let renewal = tokio::spawn(keeper.run());
         Ok(Self {
             store,
@@ -422,6 +495,9 @@ impl Owner {
         })
     }
     pub(crate) fn store(&self) -> Arc<dyn Store> {
+        self.store.clone()
+    }
+    pub(crate) fn guarded(&self) -> Arc<GuardedStore> {
         self.store.clone()
     }
     pub(crate) fn lost(&self) -> CancellationToken {
@@ -442,7 +518,7 @@ impl Owner {
         let released = match term.filter(|term| term.valid()) {
             // A commit without an answer can hold the lock until the end.
             Some(term) => match timeout_at(term.until(), term.lease.write()).await {
-                Ok(lease) => self.store.backend.release_lease(&lease).await,
+                Ok(lease) => self.store.release(&lease).await,
                 Err(_) => Err(lost()),
             },
             None => Err(lost()),
@@ -460,7 +536,7 @@ impl Drop for Owner {
                 let release = handle.spawn(async move {
                     if let Some(term) = store.replace(None) {
                         let lease = term.lease.write().await;
-                        let _ = store.backend.release_lease(&lease).await;
+                        let _ = store.release(&lease).await;
                     }
                 });
                 let mut releases = RELEASES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -489,8 +565,24 @@ impl Store for GuardedStore {
     fn writable(&self) -> bool {
         self.term().is_some_and(|term| term.valid())
     }
+    fn shared(&self) -> Option<u64> {
+        (self.sharing == Sharing::Many).then(|| self.terms.load(Relaxed))
+    }
     async fn healthy(&self) -> bool {
         self.backend.healthy().await
+    }
+    async fn leases(&self, prefix: &str) -> Result<Vec<Lease>> {
+        self.backend.leases(prefix).await
+    }
+    async fn acquire_lease(&self, name: &str, owner: &str, ttl_ms: u64) -> Result<Lease> {
+        if self.sharing == Sharing::One {
+            return ph_store::acquire_lease(self, name, owner, ttl_ms).await;
+        }
+        let term = self.term().ok_or_else(lost)?;
+        crate::fleet::free(self, name).await?;
+        // The others can see whether this instance still lives.
+        let owner = format!("{owner}@{}", term.name);
+        ph_store::acquire_lease(self, name, &owner, ttl_ms).await
     }
     fn pool_stats(&self) -> Option<ph_store::PoolStats> {
         self.backend.pool_stats()
@@ -594,9 +686,18 @@ impl Store for GuardedStore {
             let lease = timeout_at(term.until(), term.lease.read()).await;
             let lease = lease.map_err(|_| lost())?;
             batch.fence(&lease);
+            // Work of a duty counts only while this instance has the duty.
+            let claim = CLAIM.try_with(Arc::clone).ok();
+            if let Some(claim) = &claim {
+                claim.guard(&mut batch)?;
+            }
             // Without a definite answer the records stay out of the memory.
             let writing = term.records.as_ref().map(|records| records.write(&batch));
             let result = self.backend.commit(batch).await;
+            let result = match &claim {
+                Some(claim) => claim.check(result),
+                None => result,
+            };
             match (&result, writing) {
                 (Ok(receipt), Some(writing)) => writing.done(receipt),
                 (Err(StoreError::Backend(_)), _) | (_, None) => {}
@@ -611,7 +712,7 @@ impl Store for GuardedStore {
         };
         match &result {
             // A computer that slept finds out here.
-            Err(StoreError::LeaseLost(name)) if name == NAME => self.refused.notify_one(),
+            Err(StoreError::LeaseLost(name)) if *name == term.name => self.refused.notify_one(),
             Err(StoreError::Backend(_)) => self.uncertain.store(true, Relaxed),
             _ => {}
         }

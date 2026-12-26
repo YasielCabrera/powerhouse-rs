@@ -193,26 +193,26 @@ impl Runtime {
             let mut silent = None;
             for entry in declared {
                 let (key, remote, found) = entry?;
+                let known = |v: serde_json::Value| {
+                    let target = v["url"].as_str().context("missing stored endpoint")?;
+                    let document = v["drive"].as_str().context("missing stored drive id")?;
+                    // An earlier version named it after the declaration.
+                    let id = match v["channel"].as_str() {
+                        Some(id) => id.to_owned(),
+                        None => format!("host-drive-{key}"),
+                    };
+                    ensure!(
+                        url::Url::parse(target)?.origin() == url::Url::parse(&remote.url)?.origin(),
+                        "drive link endpoint changed origin"
+                    );
+                    anyhow::Ok(Peer {
+                        allow_insecure_http: remote.allow_insecure_http,
+                        ..Peer::new(&id, target, document)
+                    })
+                };
                 let stored = store.get(NS, &key).await?;
                 let peer = match stored.value {
-                    Some(v) => {
-                        let target = v["url"].as_str().context("missing stored endpoint")?;
-                        let document = v["drive"].as_str().context("missing stored drive id")?;
-                        // An earlier version named it after the declaration.
-                        let id = match v["channel"].as_str() {
-                            Some(id) => id.to_owned(),
-                            None => format!("host-drive-{key}"),
-                        };
-                        ensure!(
-                            url::Url::parse(target)?.origin()
-                                == url::Url::parse(&remote.url)?.origin(),
-                            "drive link endpoint changed origin"
-                        );
-                        Peer {
-                            allow_insecure_http: remote.allow_insecure_http,
-                            ..Peer::new(&id, target, document)
-                        }
-                    }
+                    Some(value) => known(value)?,
                     None if !discover => continue,
                     None => {
                         let peer = match found.await {
@@ -228,8 +228,14 @@ impl Runtime {
                             &key,
                             json!({"url":peer.url,"drive":peer.drive,"channel":peer.id}),
                         );
-                        store.commit(batch).await?;
-                        peer
+                        match store.commit(batch).await {
+                            // Another server that starts found it first.
+                            Err(error) if error.is_conflict() => {
+                                let stored = store.get(NS, &key).await?.value;
+                                known(stored.context("missing stored endpoint")?)?
+                            }
+                            result => result.map(|_| peer)?,
+                        }
                     }
                 };
                 peer.channel()?;

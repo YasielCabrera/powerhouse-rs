@@ -2,7 +2,7 @@
 //! program does the rest before it, in `Builder::open`.
 use crate::{
     AppKey, CancellationToken, Catalog, Claims, Client, Config, Credentials, DriveReport,
-    IdentityStore, Reactor, Registry, Runtime, Store, authority, load_packages,
+    IdentityStore, Instances, Reactor, Registry, Runtime, Store, authority, load_packages,
     management::PackageManager, registry, writer::Writing,
 };
 use anyhow::Result;
@@ -145,7 +145,11 @@ impl Config {
             settings.max_rewind = limit;
         }
         self.limits.apply(&mut settings);
-        settings.state_cache = (self.state_cache_mb as usize).saturating_mul(1024 * 1024);
+        // A state in memory says nothing about the commits of other servers.
+        settings.state_cache = match self.instances {
+            Instances::One => (self.state_cache_mb as usize).saturating_mul(1024 * 1024),
+            Instances::Many => 0,
+        };
         settings.job_retention = (self.job_retention_days > 0)
             .then(|| Duration::from_secs(u64::from(self.job_retention_days) * 24 * 60 * 60));
         settings.withhold_uninitialized |= self.withhold_uninitialized;

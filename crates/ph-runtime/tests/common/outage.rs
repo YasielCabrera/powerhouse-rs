@@ -29,6 +29,8 @@ pub struct Outage<S = MemoryStore> {
     pub commits: AtomicUsize,
     /// How many records it read by key.
     pub reads: AtomicUsize,
+    /// How many pages of the feed it read.
+    pub feeds: AtomicUsize,
 }
 
 #[allow(dead_code, reason = "each test file uses its own part")]
@@ -48,6 +50,7 @@ impl<S: Store> Outage<S> {
             delay: Default::default(),
             commits: Default::default(),
             reads: Default::default(),
+            feeds: Default::default(),
         })
     }
     /// Lose the answer of the next commit to this namespace.
@@ -81,6 +84,9 @@ impl<S: Store> Outage<S> {
 
 #[async_trait]
 impl<S: Store> Store for Outage<S> {
+    fn takes_many(&self) -> bool {
+        self.inner.takes_many()
+    }
     async fn healthy(&self) -> bool {
         !self.broken.load(SeqCst)
     }
@@ -112,6 +118,7 @@ impl<S: Store> Store for Outage<S> {
         self.connect()?.document(id, branch, after, limit).await
     }
     async fn feed(&self, after: u64, limit: u32) -> Result<Vec<Event>> {
+        self.feeds.fetch_add(1, SeqCst);
         self.connect()?.feed(after, limit).await
     }
     async fn head(&self) -> Result<u64> {
