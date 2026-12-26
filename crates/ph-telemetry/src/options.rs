@@ -1,0 +1,107 @@
+//! The settings.
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Options {
+    /// Collector base URL. Per-signal OTLP paths are appended here.
+    pub endpoint: String,
+    /// The full URL for traces, if they go to another collector.
+    pub traces_endpoint: Option<String>,
+    /// False sends traces only.
+    pub metrics: bool,
+    /// The name of this server in the exported data.
+    pub service_name: String,
+    /// The time between two exports of metrics.
+    pub interval_ms: u64,
+    /// The time for one export.
+    pub timeout_ms: u64,
+    /// The part of the traces to send, from 0 to 1.
+    pub sample_ratio: f64,
+    /// Describe this server in all exported data, such as `tenant.id`.
+    pub attributes: BTreeMap<String, String>,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            endpoint: "http://127.0.0.1:4318".into(),
+            traces_endpoint: None,
+            metrics: true,
+            service_name: "powerhouse-rs".into(),
+            interval_ms: 15000,
+            timeout_ms: 3000,
+            sample_ratio: 1.,
+            attributes: Default::default(),
+        }
+    }
+}
+impl Options {
+    pub fn validate(&self) -> Result<()> {
+        for endpoint in std::iter::once(&self.endpoint).chain(&self.traces_endpoint) {
+            let url = url::Url::parse(endpoint)?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none(),
+                "use a collector URL without credentials, query or fragment"
+            );
+        }
+        ensure!(
+            self.attributes.len() <= 64
+                && self
+                    .attributes
+                    .iter()
+                    .all(|(k, v)| (1..=128).contains(&k.len()) && v.len() <= 1024),
+            "telemetry has too many attributes, or one is too long"
+        );
+        ensure!(
+            (100..=3600000).contains(&self.interval_ms) && (100..=30000).contains(&self.timeout_ms),
+            "invalid telemetry interval or timeout"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&self.sample_ratio),
+            "trace sampling ratio must be from zero to one"
+        );
+        ensure!(
+            !self.service_name.trim().is_empty() && self.service_name.len() <= 128,
+            "invalid telemetry service name"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct ErrorReports {
+    /// Where to send events. It has a key, so do not log it.
+    pub dsn: String,
+    /// The environment in each report, such as `production`.
+    pub environment: Option<String>,
+    /// The release in each report.
+    pub release: Option<String>,
+}
+impl std::fmt::Debug for ErrorReports {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ErrorReports")
+            .field("environment", &self.environment)
+            .field("release", &self.release)
+            .finish_non_exhaustive()
+    }
+}
+impl ErrorReports {
+    pub fn validate(&self) -> Result<()> {
+        // The error of the parser can repeat the address with its key.
+        #[cfg(feature = "native")]
+        let valid = self.dsn.parse::<sentry::types::Dsn>().is_ok();
+        #[cfg(not(feature = "native"))]
+        let valid = url::Url::parse(&self.dsn)
+            .is_ok_and(|url| url.has_host() && !url.username().is_empty());
+        ensure!(valid, "SENTRY_DSN is not a valid address");
+        Ok(())
+    }
+}

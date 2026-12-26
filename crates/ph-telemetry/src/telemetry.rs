@@ -1,12 +1,7 @@
-//! Opt-in, per-instance OpenTelemetry for Reactor, Switchboard and native apps.
-//! No process-global providers. A trace contains operation classes, timings
-//! and counts. Document identifiers, actors, jobs and payloads never leave it.
-mod errors;
-mod metrics;
-mod provider;
+//! The metrics and traces of one Reactor and its server.
 mod server;
+use crate::{Options, metrics, provider::Providers};
 use anyhow::Result;
-pub use errors::{ErrorReports, Reporter};
 use metrics::{Metrics, Workflows, consumer, ms, pool, truth};
 use opentelemetry::{
     Context, KeyValue,
@@ -20,8 +15,6 @@ use ph_rt::duty::{Budget, Duty, Next};
 use ph_store::PoolObserver;
 use ph_sync::{Role, SyncManager};
 use ph_workflow::Engine;
-pub use provider::Options;
-use provider::Providers;
 use std::{
     collections::HashMap,
     sync::{

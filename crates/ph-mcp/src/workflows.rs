@@ -1,18 +1,8 @@
 //! The tools that help an assistant to build and run workflows. The server
 //! answers them, if it runs workflows.
 use crate::tool;
-use anyhow::Result;
-use ph_api::{RequestContext, async_trait};
 use rmcp::model::Tool;
-use serde_json::{Value, json};
-
-/// The workflow runtime of a server.
-#[async_trait]
-pub trait Workflows: Send + Sync {
-    /// Answer one of the tools with the access of the caller. The arguments
-    /// have the form that the tool declares.
-    async fn call(&self, ctx: &RequestContext, tool: &str, arguments: &Value) -> Result<Value>;
-}
+use serde_json::json;
 
 /// The tools of a server with workflows. Two of them change something: a check
 /// writes its result to the connection.

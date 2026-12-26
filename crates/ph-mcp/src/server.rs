@@ -1,12 +1,5 @@
-//! The Rust MCP server is a transport over the authorized Reactor API.
-//! Stdio has a fixed local identity. HTTP admits the callers that GraphQL
-//! admits and binds each one to just that request.
-mod actions;
-mod drives;
-mod error;
-mod schema;
-mod views;
-mod workflows;
+//! The tools over HTTP and for a client that is a program on the same computer.
+use crate::{Options, Remotes, ToolError, Workflows, actions, drives, schema, views, workflows};
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Router,
@@ -20,44 +13,14 @@ use axum::{
     middleware::{self, Next},
     response::Response,
 };
-pub use drives::{RemoteDrives, Remotes};
-pub use error::{Code, ToolError};
 use ph_api::{Host, Identity, authorization, rpc_failure};
 use ph_sdk::{
     Document, DocumentKey, Fault, Filter,
     system_models::{DRIVE, document_drive},
 };
-pub use rmcp;
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
-pub use workflows::Workflows;
-
-#[derive(Clone, Default, Debug, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
-pub struct Options {
-    /// Offer the tools that change documents. A server that leaves this out
-    /// offers them only on a loopback address.
-    ///
-    /// [`router`] alone never does.
-    pub allow_writes: Option<bool>,
-    /// `false` leaves out the tools that delete. Otherwise they follow
-    /// `allow_writes`.
-    pub allow_delete: Option<bool>,
-    /// Only these action types, if set.
-    pub allowed_action_types: Option<BTreeSet<String>>,
-    /// More host names for `/mcp` alone.
-    pub allowed_hosts: Vec<String>,
-}
-impl Options {
-    pub fn writes(&self) -> bool {
-        self.allow_writes == Some(true)
-    }
-    pub fn deletes(&self) -> bool {
-        self.writes() && self.allow_delete != Some(false)
-    }
-}
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Tools {
@@ -86,7 +49,7 @@ const WRITES: [(&str, bool); 8] = [
     ("deleteDrive", true),
 ];
 
-fn tool(
+pub(crate) fn tool(
     name: &'static str,
     description: &'static str,
     properties: Value,
@@ -195,7 +158,7 @@ fn catalog(options: &Options, remotes: bool, workflows: bool) -> Vec<Tool> {
     list
 }
 
-fn target(args: &Value) -> Result<DocumentKey> {
+pub(crate) fn target(args: &Value) -> Result<DocumentKey> {
     let mut names = ["documentId", "driveId", "parentId", "id"]
         .into_iter()
         .filter_map(|k| args[k].as_str());
@@ -260,7 +223,11 @@ pub(crate) async fn read(ctx: &ph_api::RequestContext, key: &DocumentKey) -> Res
     let document = ctx.require(key).await;
     document.map_err(|error| refused(ctx, key, error))
 }
-fn refused(ctx: &ph_api::RequestContext, key: &DocumentKey, error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn refused(
+    ctx: &ph_api::RequestContext,
+    key: &DocumentKey,
+    error: anyhow::Error,
+) -> anyhow::Error {
     let hidden = [Fault::DOCUMENT_NOT_FOUND, Fault::DOCUMENT_PURGED];
     match ctx.is_admin() {
         Ok(false) if hidden.iter().any(|fault| fault.caused(&error)) => {
