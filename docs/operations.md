@@ -944,18 +944,22 @@ These parts of the server stay in memory between two requests. All have a limit 
 
 **Keep the limit for Renown above the number of accounts that are connected at once**, each counted once per app. The server does not forget an answer that a connection still uses. If all of them are in use, it refuses further accounts until a connection ends. The gate only needs one entry for each account that it checks at the same moment.
 
-**The process has more memory than it uses.** The allocator keeps free blocks for the next requests, so the number of the system goes up to the highest load and stays there. `powerhouse_memory_used_bytes` in [the metrics](#scrape-the-metrics) is the memory in use. This is one run of the soak for 65 minutes, with 150,000 operations:
+**The process has more memory than it uses.** The allocator keeps free blocks for the next requests, so the number of the system goes up with the busiest moments and stays there. `powerhouse_memory_used_bytes` in [the metrics](#scrape-the-metrics) is the memory in use. This is one run of the soak for 65 minutes, with 163,000 operations:
 
 | Minute | In use | Process |
 | --- | --- | --- |
-| 5 | 31 MB | 167 MB |
-| 15 | 33 MB | 191 MB |
-| 25 | 34 MB | 198 MB |
-| 35 | 35 MB | 245 MB |
-| 50 | 38 MB | 262 MB |
-| 65 | 38 MB | 245 MB |
+| 5 | 30 MB | 115 MB |
+| 10 | 31 MB | 129 MB |
+| 20 | 34 MB | 156 MB |
+| 30 | 34 MB | 159 MB |
+| 40 | 36 MB | 162 MB |
+| 50 | 34 MB | 162 MB |
+| 58 | 34 MB | 164 MB |
+| 65 | 34 MB | 191 MB |
 
-The memory in use rose because the load made 390 new documents, and because the server remembers the documents of each client for 10 to 20 minutes. The caches did not cause the difference: the records had 6 MB of their 32, and no processor asked for a document state. With a limit of 1 MB for each cache, the process still had 222 MB after 20 minutes. The step at minute 28 came from a build on the same computer. Requests waited for seconds, so many of them were in memory at once. After that, the process did not grow for 35 minutes.
+The memory in use rose for about 20 minutes and then stayed between 33 and 37 MB, except for one minute with 40 MB. It rose because the server remembers the documents of each client for 10 to 20 minutes, and because the load made 390 new documents. The process still rose, more slowly and in steps. The last step was 20 MB in minute 59 and 60, while the memory in use stayed the same. Free blocks of the allocator explain such a step, and a leak in Rust code would show in the memory in use. This run does not show where the steps end.
+
+The caches are not the cause. In an earlier run the records had 6 MB of their 32, and no processor asked for a document state. With a limit of 1 MB for both caches, the process did not have less memory.
 
 To find a leak, watch the memory in use first. It does not have the memory of SQLite and of other libraries in C, so a process that grows for hours is also a reason to look. On Linux with glibc the server uses mimalloc, because the allocator of glibc kept the memory of closed connections. Other systems use their own allocator, which was not measured.
 
