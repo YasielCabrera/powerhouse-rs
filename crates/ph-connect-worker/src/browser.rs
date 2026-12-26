@@ -517,7 +517,7 @@ impl WorkerReactor {
                         json!({"type":"JOB","id":id,"key":key,"status":status})
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    Err(_) => json!({"type":"RESYNC"}),
+                    Ok(Event::Missed) | Err(_) => json!({"type":"RESYNC"}),
                 };
                 if cb
                     .call1(&JsValue::UNDEFINED, &JsValue::from_str(&value.to_string()))

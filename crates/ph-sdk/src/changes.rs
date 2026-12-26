@@ -244,9 +244,9 @@ pub fn document_changes(view: View, search: ChangeSearch) -> ChangeFeed {
     Box::pin(async_stream::try_stream! {
         loop {
             let event = match rx.recv().await {
-                Ok(event) => event,
                 Err(RecvError::Closed) => break,
-                Err(RecvError::Lagged(_)) => Err(Fault::lagged())?,
+                Err(RecvError::Lagged(_)) | Ok(Event::Missed) => Err(Fault::lagged())?,
+                Ok(event) => event,
             };
             if let Some(change) = project_change(&view, &search, event).await? {
                 yield change;
