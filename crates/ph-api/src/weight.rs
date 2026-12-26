@@ -1,6 +1,7 @@
 //! Bound the work in a query before async-graphql sees it. The library
 //! follows every copy of a fragment when it checks its own limits, so a
 //! short query can ask for 2^30 visits. Measure each fragment once instead.
+use crate::text::parse;
 use async_graphql::{
     ErrorExtensionValues, Pos, Positioned, Request, Response, ServerError, ServerResult,
     ValidationResult, Value, Variables,
@@ -25,9 +26,6 @@ pub(crate) const MAX_SELECTIONS: usize = 20_000;
 /// Nested selection sets, counted through fragments.
 pub(crate) const MAX_NESTING: usize = 64;
 
-/// Names, numbers and signs in the text of a query. Its syntax tree takes far
-/// more memory than the text.
-const MAX_TOKENS: usize = 1_000_000;
 /// Bytes of arguments that a query may repeat. The library copies a variable
 /// for each field that uses it. The values that a request contains are free.
 const MAX_REPEATED: u64 = 64 * 1024 * 1024;
@@ -72,20 +70,19 @@ impl Extension for Admission {
         next: NextPrepareRequest<'_>,
     ) -> ServerResult<Request> {
         let mut request = next.run(ctx, request).await?;
-        parse(&mut request)?;
+        let variables = std::mem::take(&mut request.variables);
+        let name = request.operation_name.clone();
+        let doc = parse(&mut request)?;
         aside(|| {
-            let variables = std::mem::take(&mut request.variables);
             let registry = &ctx.schema_env.registry;
-            let name = request.operation_name.clone();
-            let doc = request.parsed_query()?;
             let result = check(doc, registry, &variables, self.max_cost);
             let _ = self.unusable.set(match operation(doc, name.as_deref()) {
                 Ok(operation) => crate::variables::check(operation, &variables, registry),
                 Err(error) => vec![error],
             });
-            request.variables = variables;
             result
         })?;
+        request.variables = variables;
         Ok(request)
     }
     async fn parse_query(
@@ -174,71 +171,12 @@ pub(crate) fn operation<'a>(
 }
 
 /// Give an error of the library a code. Keep the one that it has.
-fn coded(mut error: ServerError, code: &str) -> ServerError {
+pub(crate) fn coded(mut error: ServerError, code: &str) -> ServerError {
     let fields = error.extensions.get_or_insert_default();
     if fields.get("code").is_none() {
         fields.set("code", code);
     }
     error
-}
-
-/// Parse a query once for all its readers.
-pub(crate) fn parse(request: &mut Request) -> ServerResult<&ExecutableDocument> {
-    if crowded(&request.query) {
-        return Err(refusal(
-            format!(
-                "Query is too complex. Its text has more than {MAX_TOKENS} tokens. \
-                 Send large values as variables."
-            ),
-            "QUERY_TOO_COMPLEX",
-            None,
-        ));
-    }
-    aside(|| request.parsed_query()).map_err(|error| coded(error, PARSE_FAILED))
-}
-fn crowded(query: &str) -> bool {
-    if query.len() <= MAX_TOKENS {
-        return false;
-    }
-    let bytes = query.as_bytes();
-    let word = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b'+');
-    let (mut at, mut tokens) = (0, 0);
-    while at < bytes.len() {
-        let rest = &bytes[at..];
-        at += match rest[0] {
-            b' ' | b'\t' | b'\r' | b'\n' | b',' => {
-                at += 1;
-                continue;
-            }
-            b'#' => rest
-                .iter()
-                .take_while(|b| !matches!(b, b'\r' | b'\n'))
-                .count(),
-            b'"' if rest.starts_with(b"\"\"\"") => quoted(rest, b"\"\"\""),
-            b'"' => quoted(rest, b"\""),
-            byte if word(byte) => rest.iter().take_while(|b| word(**b)).count(),
-            _ => 1,
-        };
-        tokens += 1;
-        if tokens > MAX_TOKENS {
-            return true;
-        }
-    }
-    false
-}
-/// The length of a string with its quotes.
-fn quoted(text: &[u8], quote: &[u8]) -> usize {
-    let mut at = quote.len();
-    while at < text.len() {
-        if text[at] == b'\\' {
-            at += 2;
-        } else if text[at..].starts_with(quote) {
-            return at + quote.len();
-        } else {
-            at += 1;
-        }
-    }
-    text.len()
 }
 
 /// Parsing and validation never wait, so a slow document would hold a runtime
@@ -271,7 +209,7 @@ pub(crate) fn aside<T>(work: impl FnOnce() -> T) -> T {
         work()
     }
 }
-/// The only thread cannot hand its other tasks over. `MAX_TOKENS` and the
+/// The only thread cannot hand its other tasks over. The limits of the text and the
 /// limits of the expanded query bound this work.
 #[cfg(not(feature = "native"))]
 pub(crate) fn aside<T>(work: impl FnOnce() -> T) -> T {

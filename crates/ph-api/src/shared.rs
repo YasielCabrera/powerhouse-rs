@@ -7,10 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use apollo_compiler::ast::{Definition, Document};
-use async_graphql_parser::{
-    parse_schema,
-    types::{BaseType, Type, TypeDefinition, TypeKind, TypeSystemDefinition},
-};
+use async_graphql_parser::types::{BaseType, Type, TypeDefinition, TypeKind, TypeSystemDefinition};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::{
@@ -21,7 +18,7 @@ use std::{
 type Definitions = Vec<TypeDefinition>;
 
 fn definitions(sdl: &str) -> Result<Definitions> {
-    Ok(parse_schema(sdl)?
+    Ok(crate::text::parse_schema(sdl)?
         .definitions
         .into_iter()
         .filter_map(|item| match item {

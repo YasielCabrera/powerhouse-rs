@@ -25,12 +25,15 @@ async fn open() -> Result<Server> {
     ph_api::serve(api, "127.0.0.1:0".parse()?).await
 }
 async fn websocket(address: &str, query: &str) -> Result<Value> {
+    over_socket(address, query, "graphql-transport-ws", "subscribe").await
+}
+async fn over_socket(address: &str, query: &str, protocol: &str, start: &str) -> Result<Value> {
     let mut request = format!("ws://{address}/graphql/subscriptions").into_client_request()?;
     request
         .headers_mut()
-        .insert("sec-websocket-protocol", "graphql-transport-ws".parse()?);
+        .insert("sec-websocket-protocol", protocol.parse()?);
     let (mut socket, _) = connect_async(request).await?;
-    let start = json!({"id":"1","type":"subscribe","payload":{"query":query}});
+    let start = json!({"id":"1","type":start,"payload":{"query":query}});
     for frame in [json!({"type":"connection_init"}), start] {
         socket.send(Message::text(frame.to_string())).await?;
     }
@@ -89,6 +92,84 @@ async fn nested_fragments_are_refused_at_once_on_every_transport() -> Result<()>
         }
     }
     server.stop().await
+}
+
+/// The runtime of the server has threads with a stack of 1 MiB. That is half of
+/// a native server, and as much as a WebAssembly module has.
+#[test]
+fn nested_text_is_refused_on_every_transport() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(1024 * 1024)
+        .enable_all()
+        .build()?;
+    let checks = runtime.spawn(async {
+        let server = open().await?;
+        let address = server.address.to_string();
+        let url = format!("http://{address}/graphql");
+        let client = reqwest::Client::new();
+        let send = async |transport: &str, query: &str| -> Result<String> {
+            let stream = format!("{url}/stream");
+            let body = json!({"query":query});
+            let request = match transport {
+                "post" => client.post(&url).json(&body),
+                "get" => client.get(&url).query(&[("query", query)]),
+                "sse" => client.post(stream).json(&body),
+                "sse-get" => client.get(stream).query(&[("query", query)]),
+                "ws" => return Ok(websocket(&address, query).await?.to_string()),
+                _ => {
+                    let answer = over_socket(&address, query, "graphql-ws", "start").await?;
+                    return Ok(answer.to_string());
+                }
+            };
+            let request = request.header("accept", "text/event-stream");
+            Ok(request.send().await?.text().await?)
+        };
+        let nested = |open: &str, close: &str, levels: usize| {
+            let (open, close) = (open.repeat(levels), close.repeat(levels));
+            format!("{{system(a:{open}1{close}){{version}}}}")
+        };
+        for transport in ["post", "get", "sse", "sse-get", "ws", "legacy-ws"] {
+            // The deepest text that is parsed fits, and is only a wrong query.
+            for (open, close) in [("[", "]"), ("{a:", "}")] {
+                let answer = send(transport, &nested(open, close, 62)).await?;
+                ensure!(answer.contains("Unknown argument"), "{transport}: {answer}");
+            }
+            // A line of an HTTP request cannot hold the largest one.
+            let sizes: &[usize] = match transport.ends_with("get") {
+                true => &[65, 200, 2_000],
+                false => &[65, 200, 2_000, 1_000_000],
+            };
+            for levels in sizes {
+                for (open, close) in [("[", "]"), ("{a:", "}"), ("(", ")")] {
+                    let answer = send(transport, &nested(open, close, *levels)).await?;
+                    ensure!(answer.contains("nested levels"), "{transport}: {answer}");
+                    ensure!(answer.contains("QUERY_TOO_COMPLEX"), "{transport}");
+                }
+            }
+            let answer = send(transport, "{system{version}}").await?;
+            ensure!(answer.contains(r#""version":"#), "{transport}: {answer}");
+        }
+        // The JSON around a query has its own limit.
+        for levels in [200, 2_000, 1_000_000] {
+            let (open, close) = ("[".repeat(levels), "]".repeat(levels));
+            let query = "query($a:JSONObject){system{version}}";
+            let body = format!(r#"{{"query":"{query}","variables":{{"a":{open}{close}}}}}"#);
+            let request = client.post(&url).header("content-type", "application/json");
+            let answer = request.body(body).send().await?.text().await?;
+            ensure!(answer.contains("BAD_REQUEST"), "{answer}");
+        }
+        server.stop().await?;
+        // A call inside the application has the same limit.
+        let api = Api::new(Host::open(Reactor::memory(ph_examples::registry()?)?))?;
+        let deep = nested("[", "]", 200);
+        let caller = ph_api::Identity::default();
+        let answer = api.subscribe("", caller, deep.as_str()).await;
+        let error = answer.err().map(|error| error.to_string());
+        ensure!(error.is_some_and(|error| error.contains("nested levels")));
+        Ok(())
+    });
+    runtime.block_on(checks)?
 }
 
 #[tokio::test]

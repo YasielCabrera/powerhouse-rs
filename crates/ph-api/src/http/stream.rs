@@ -43,11 +43,12 @@ impl Api {
         request: impl Into<Request>,
     ) -> anyhow::Result<BoxStream<'static, Payload>> {
         self.host.admit_graphql(&identity, route, "/stream").await?;
-        let request = request.into();
-        let document = async_graphql_parser::parse_query(&request.query)?;
+        let mut request = request.into();
+        let chosen = request.operation_name.clone();
+        let document =
+            crate::text::parse(&mut request).map_err(|error| anyhow::anyhow!(error.message))?;
         let mut selected = document.operations.iter().filter(|(name, _)| {
-            request
-                .operation_name
+            chosen
                 .as_deref()
                 .is_none_or(|n| name.is_some_and(|k| k.as_str() == n))
         });
@@ -128,7 +129,7 @@ fn late(limit: Option<Duration>) -> Payload {
     )])
 }
 fn subscribes(request: &mut Request) -> bool {
-    crate::weight::parse(request).is_ok_and(|doc| {
+    crate::text::parse(request).is_ok_and(|doc| {
         doc.operations
             .iter()
             .all(|(_, op)| op.node.ty == OperationType::Subscription)
@@ -251,7 +252,7 @@ async fn query(
         return no_query();
     }
     let chosen = request.operation_name.clone();
-    let doc = match crate::weight::parse(&mut request) {
+    let doc = match crate::text::parse(&mut request) {
         Ok(doc) => doc,
         Err(error) => {
             let answer = Payload::from_errors(vec![error]);

@@ -7,12 +7,9 @@ use async_graphql::{
         TypeRef,
     },
 };
-use async_graphql_parser::{
-    parse_schema,
-    types::{
-        BaseType, FieldDefinition, InputValueDefinition, Type, TypeDefinition, TypeKind,
-        TypeSystemDefinition,
-    },
+use async_graphql_parser::types::{
+    BaseType, FieldDefinition, InputValueDefinition, Type, TypeDefinition, TypeKind,
+    TypeSystemDefinition,
 };
 use async_graphql_value::{ConstValue, Name};
 use async_trait::async_trait;
@@ -1169,7 +1166,7 @@ fn compile(
     let mut catalog = Catalog::default();
     let service = discovery.as_ref().map(|d| d.service());
     for graph in graphs.into_iter().chain(service) {
-        let parsed = parse_schema(graph.sdl())
+        let parsed = crate::text::parse_schema(graph.sdl())
             .with_context(|| format!("invalid schema of {}", label(graph.as_ref())))?;
         for item in parsed.definitions {
             let TypeSystemDefinition::Type(ty) = item else {

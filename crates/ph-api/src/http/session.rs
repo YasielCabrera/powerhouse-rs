@@ -13,7 +13,8 @@
 //! A host that loses its memory starts with [`Session::keep_messages`], saves
 //! the messages of [`Session::operations`] and continues with
 //! [`Session::resume`].
-use crate::weight::{operation, parse, refusal};
+use crate::text::parse;
+use crate::weight::{operation, refusal};
 use async_graphql::{Request, Response, http::ClientMessage};
 use async_graphql_parser::types::OperationType;
 use serde::Serialize;

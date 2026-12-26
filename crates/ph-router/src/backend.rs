@@ -451,7 +451,7 @@ impl Request {
         if !self.query.contains("mutation") {
             return false;
         }
-        let Ok(document) = async_graphql::parser::parse_query(&self.query) else {
+        let Ok(document) = ph_api::parse_query(&self.query) else {
             return true;
         };
         let mut operations = document.operations.iter();
@@ -466,5 +466,23 @@ impl Request {
             && is_drive(&header["documentType"]);
         let id = creates.then(|| header["id"].as_str()).flatten();
         id.filter(|id| nameable(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_that_is_too_deep_to_read_counts_as_a_write() {
+        let request = |query: String| Request::new("mutation", query, Value::Null);
+        let nested = |levels: usize| {
+            let (open, close) = ("[".repeat(levels), "]".repeat(levels));
+            request(format!("{{mutation(a:{open}1{close})}}"))
+        };
+        assert!(!nested(10).is_mutation());
+        for levels in [200, 2_000, 1_000_000] {
+            assert!(nested(levels).is_mutation());
+        }
     }
 }

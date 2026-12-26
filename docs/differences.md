@@ -300,7 +300,7 @@ For invalid requests, reads of missing documents and errors that a model declare
 | A database or file error in a resolver | The text of the error | `Internal server error`, and the text in the log | The text can contain paths, addresses and table names. |
 | A store that does not answer | Status 200 and an error | Status 503 and `STORE_UNAVAILABLE` | A proxy and a client can see that a later try can succeed. |
 | A write whose signer cannot be checked, because the service for it does not answer | A failed job after 4 attempts | Status 503 and `TRUST_UNAVAILABLE` after 2 seconds, or after 5 when the service holds the connection | The operations are not lost. A sync client sends them again. |
-| A query that is too large or costs too much | Runs | `QUERY_TOO_COMPLEX` | One caller cannot block the server. See [request limits](operations.md#request-limits). |
+| A query that is too large, costs too much, or has more than 64 nested levels | Runs | `QUERY_TOO_COMPLEX` | One caller cannot block the server. See [request limits](operations.md#request-limits). |
 | A request with the hash of a persisted query instead of its text | `PERSISTED_QUERY_NOT_FOUND`, and the client sends the text once | `BAD_REQUEST` with status 400 | Rust does not store queries. Turn persisted queries off in the client. |
 
 The text of a syntax or validation error comes from the GraphQL library, so its words differ. Other texts can differ in their words too, and a Rust text has no prefix such as `Failed to fetch document:`, except in `execute`, `executeAsync` and `findDocuments`.
