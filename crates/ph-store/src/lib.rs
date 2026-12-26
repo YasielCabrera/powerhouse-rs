@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+pub mod changes;
 #[cfg(feature = "embedded")]
 pub mod embedded;
 #[cfg(any(
@@ -16,7 +17,7 @@ pub mod sql;
 mod validation;
 
 use async_trait::async_trait;
-pub use lease::Lease;
+pub use lease::{Lease, acquire as acquire_lease, stored as stored_lease};
 pub use memory::MemoryStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -210,6 +211,35 @@ impl Commit {
     pub fn fence(&mut self, lease: &Lease) -> &mut Self {
         self.fences.push(lease.clone());
         self
+    }
+    /// Fail if anybody renewed or took this lease since it was read. It can
+    /// have ended.
+    pub fn unchanged(&mut self, lease: &Lease) -> &mut Self {
+        self.guard(lease::NAMESPACE, &lease.name, lease.fence)
+    }
+    /// Renew a lease as a part of this batch. It is no fence for the batch.
+    pub fn renew(&mut self, lease: &Lease, expires_at_ms: u64) -> &mut Self {
+        let next = Lease {
+            fence: lease.fence + 1,
+            expires_at_ms,
+            ..lease.clone()
+        };
+        self.fence(lease)
+            .put(lease::NAMESPACE, &lease.name, serde_json::json!(next))
+    }
+    /// Take a lease as a part of this batch. `revision` is the one of its
+    /// record, and an earlier lease must have ended.
+    pub fn acquire(&mut self, lease: &Lease) -> &mut Self {
+        self.guard(lease::NAMESPACE, &lease.name, lease.fence - 1)
+            .put(lease::NAMESPACE, &lease.name, serde_json::json!(lease))
+    }
+    /// Remove a lease that has ended, unless somebody changed it since.
+    pub fn forget(&mut self, lease: &Lease) -> &mut Self {
+        self.unchanged(lease).delete(lease::NAMESPACE, &lease.name)
+    }
+    /// Give a lease back as a part of this batch.
+    pub fn release(&mut self, lease: &Lease) -> &mut Self {
+        self.fence(lease).delete(lease::NAMESPACE, &lease.name)
     }
 }
 
@@ -422,6 +452,18 @@ pub trait Store: Send + Sync {
     fn writable(&self) -> bool {
         true
     }
+    /// Whether several processes can write to this store at the same time, and
+    /// each one reads the commits of the others.
+    fn takes_many(&self) -> bool {
+        false
+    }
+    /// None while only this process writes to the store. Otherwise other
+    /// processes can change every record at any time, so what this one keeps in
+    /// memory needs a check, see [`changes`]. The number moves when this
+    /// process was away for a while. It then has to read everything again.
+    fn shared(&self) -> Option<u64> {
+        None
+    }
     /// False when the store cannot work again until it is opened again.
     async fn healthy(&self) -> bool {
         true
@@ -430,6 +472,11 @@ pub trait Store: Send + Sync {
     /// The stored lease, also after it has expired. None after a release.
     async fn lease(&self, name: &str) -> Result<Option<Lease>> {
         lease::read(self, name).await
+    }
+    /// The stored leases with this beginning of their names, also those that
+    /// have expired. A lease and its revision come from one read.
+    async fn leases(&self, prefix: &str) -> Result<Vec<Lease>> {
+        lease::scan(self, prefix).await
     }
     async fn acquire_lease(&self, name: &str, owner: &str, ttl_ms: u64) -> Result<Lease> {
         lease::acquire(self, name, owner, ttl_ms).await

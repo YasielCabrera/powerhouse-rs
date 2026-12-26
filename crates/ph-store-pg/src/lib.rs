@@ -3,7 +3,7 @@ use ph_store::{
     Result, StoreError,
     sql::{self, Backend, Dialect, Migration},
 };
-use sqlx::{PgPool, Postgres, postgres::PgPoolOptions};
+use sqlx::{PgPool, Postgres, Row, postgres::PgPoolOptions};
 mod source;
 pub use source::{OpenError, Source};
 
@@ -34,6 +34,7 @@ impl PoolLimits {
 pub struct PgStore {
     monitor: std::sync::Arc<sql::PoolMonitor>,
     pool: PgPool,
+    pooled: bool,
 }
 
 impl PgStore {
@@ -49,9 +50,14 @@ impl PgStore {
 
     /// Bind an application-provided pool and initialize the storage schema.
     pub async fn from_pool(pool: PgPool) -> Result<Self> {
-        let encoding: String = sqlx::query_scalar("SHOW server_encoding")
+        Self::open(pool, false).await
+    }
+    /// `pooled` tells that a transaction pooler is between here and the server.
+    async fn open(pool: PgPool, pooled: bool) -> Result<Self> {
+        let encoding: String = sqlx::raw_sql("SHOW server_encoding")
             .fetch_one(&pool)
-            .await?;
+            .await?
+            .try_get(0)?;
         if encoding != "UTF8" {
             return Err(StoreError::Invalid(
                 "PostgreSQL requires UTF8 server encoding".into(),
@@ -60,6 +66,7 @@ impl PgStore {
         let store = Self {
             pool,
             monitor: Default::default(),
+            pooled,
         };
         sql::migrate(&store).await?;
         Ok(store)
@@ -95,8 +102,20 @@ impl Backend for PgStore {
     fn monitor(&self) -> Option<&std::sync::Arc<sql::PoolMonitor>> {
         Some(&self.monitor)
     }
+    fn takes_many(&self) -> bool {
+        true
+    }
+    fn pooled(&self) -> bool {
+        self.pooled
+    }
     async fn compact(&self, budget_ms: u64) -> Result<ph_store::Reclaim> {
         use ph_store::Reclaim;
+        if self.pooled {
+            // Its time limits belong to a session.
+            return Ok(Reclaim::Unsupported(
+                "The server reaches PostgreSQL through a transaction pooler. Run VACUUM (FULL) ph_store_kv on a direct connection while no server runs.",
+            ));
+        }
         if budget_ms < 500 {
             return Ok(Reclaim::Busy);
         }

@@ -3,7 +3,7 @@
 use crate::{PgStore, PoolLimits};
 use percent_encoding::percent_decode_str;
 use ph_store::sql::{self, Schema};
-use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
+use sqlx::{Connection, PgConnection, Row, postgres::PgConnectOptions};
 use std::{fmt, io::ErrorKind, str::FromStr, time::Duration};
 use tokio::time::{Instant, sleep, timeout_at};
 
@@ -19,6 +19,8 @@ impl std::error::Error for OpenError {}
 
 pub struct Source {
     options: PgConnectOptions,
+    /// The URL says that a transaction pooler answers there.
+    pooled: bool,
     place: String,
     secrets: Secrets,
 }
@@ -113,13 +115,18 @@ impl Source {
         };
         let kept: Vec<_> = query.split('&').filter(known).collect();
         let scheme = &url[..url.len() - rest.len()];
+        let pooled = kept.contains(&"statement-cache-capacity=0");
         let url = format!("{scheme}{authority}{path}?{}", kept.join("&"));
-        let options = PgConnectOptions::from_str(&url).map_err(|error| {
+        let mut options = PgConnectOptions::from_str(&url).map_err(|error| {
             let reason = secrets.clean(&error.to_string());
             OpenError(format!(
                 "the PostgreSQL URL is not valid: {reason}. {encode}"
             ))
         })?;
+        if pooled {
+            // PgBouncer refuses a setting of the session that it does not know.
+            options = options.extra_float_digits(None);
+        }
         secrets.0.push(options.get_username().to_owned());
         let database = match options.get_database() {
             Some(name) => format!("the database {name}"),
@@ -139,6 +146,7 @@ impl Source {
         };
         Ok(Self {
             options,
+            pooled,
             place,
             secrets,
         })
@@ -227,7 +235,7 @@ impl Source {
     pub async fn is_typescript(&self, limits: PoolLimits) -> Result<bool, OpenError> {
         let mut db = self.connect(limits.acquire_timeout).await?;
         // The catalog also answers a user without rights on the schema.
-        let found = sqlx::query_scalar(
+        let found = sqlx::raw_sql(
             r#"SELECT to_regclass('ph_store_clock') IS NULL AND EXISTS (
                 SELECT 1 FROM pg_catalog.pg_class c
                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -235,6 +243,7 @@ impl Source {
         )
         .fetch_one(&mut db)
         .await
+        .and_then(|row| row.try_get(0))
         .map_err(|e| self.failed(&self.describe(&e)))?;
         let _ = db.close().await;
         Ok(found)
@@ -256,7 +265,7 @@ impl Source {
             .connect_with(self.options.clone())
             .await
             .map_err(|e| self.failed(&self.describe(&e)))?;
-        PgStore::from_pool(pool).await.map_err(|e| {
+        PgStore::open(pool, self.pooled).await.map_err(|e| {
             let reason = self.secrets.clean(&e.to_string());
             self.failed(&format!("the migration of its tables failed: {reason}"))
         })

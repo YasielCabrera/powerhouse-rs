@@ -8,6 +8,9 @@ use ph_store_pg::PgStore;
 use ph_store_sqlite::SqliteStore;
 use serde_json::json;
 use std::sync::Arc;
+#[allow(dead_code, reason = "the other tests use the rest")]
+#[path = "support/pooler.rs"]
+mod pooler;
 mod support;
 use support::Cluster;
 
@@ -122,6 +125,30 @@ async fn postgres_contract() -> Result<()> {
 
 /// `ph-reactor` checks what this store answers after it was compacted. Here
 /// both databases must become smaller and end with the same records.
+/// Each transaction can get another connection of the server there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_transaction_pooler_between_the_store_and_the_server_changes_nothing()
+-> anyhow::Result<()> {
+    let cluster = Cluster::start();
+    let pooler = pooler::Pooler::start(&cluster).await;
+    let limits = || ph_store_pg::PoolLimits {
+        max_connections: 4,
+        acquire_timeout: std::time::Duration::from_secs(20),
+    };
+    let source = ph_store_pg::Source::parse(pooler.url())?;
+    assert!(!source.is_typescript(limits()).await?);
+    let a = Arc::new(source.open(limits()).await?);
+    let b = Arc::new(source.open(limits()).await?);
+    common::contract(a.clone(), b.clone()).await?;
+    // It needs a connection of its own for a longer time.
+    let reclaimed = a.reclaim(2000).await?;
+    assert!(matches!(reclaimed, ph_store::Reclaim::Unsupported(_)));
+    a.close().await;
+    b.close().await;
+    Ok(())
+}
+
 async fn compacted(store: Arc<dyn Store>) -> anyhow::Result<ph_store::Snapshot> {
     let fixture = include_str!("../../ph-reactor/tests/fixtures/earlier-store.json");
     let mut fixture: serde_json::Value = serde_json::from_str(fixture)?;

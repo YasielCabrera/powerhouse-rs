@@ -13,7 +13,7 @@ use crate::{
 use async_trait::async_trait;
 use sqlx::{
     AssertSqlSafe, ColumnIndex, Database, Decode, Encode, Executor, IntoArguments, Pool, Row,
-    SqlSafeStr, Transaction, Type, pool::PoolConnection, query,
+    SqlSafeStr, Transaction, Type, pool::PoolConnection, query, raw_sql,
 };
 use std::{
     borrow::Cow,
@@ -109,6 +109,16 @@ pub trait Backend: Send + Sync {
     fn turns(&self) -> Option<&tokio::sync::Mutex<()>> {
         None
     }
+    /// Whether a connection keeps nothing between two transactions, because a
+    /// pooler gives each one to another connection of the server. A statement
+    /// is prepared before it runs, so then each read needs a transaction.
+    fn pooled(&self) -> bool {
+        false
+    }
+    /// See [`Store::takes_many`].
+    fn takes_many(&self) -> bool {
+        false
+    }
     fn compact(&self, _budget_ms: u64) -> impl Future<Output = Result<crate::Reclaim>> + Send {
         async {
             Ok(crate::Reclaim::Unsupported(
@@ -199,7 +209,7 @@ where
         Ok(rows.into_iter().map(SqlRow).collect())
     }
     async fn script(&mut self, text: &'static str) -> Result<()> {
-        sqlx::raw_sql(text).execute(&mut *self.0).await?;
+        raw_sql(text).execute(&mut *self.0).await?;
         Ok(())
     }
     async fn now_ms(&mut self) -> Result<u64> {
@@ -210,18 +220,27 @@ where
 
 /// Takes a connection of the pool for its first statement, so that a request
 /// that is not valid never waits for one.
-struct Pooled<'a, B: Backend>(&'a B, Option<PoolConnection<B::Db>>);
+struct Pooled<'a, B: Backend>(&'a B, Option<Held<B::Db>>);
+enum Held<DB: Database> {
+    Connection(PoolConnection<DB>),
+    /// It only reads, so its end is a rollback.
+    Transaction(Transaction<'static, DB>),
+}
 
 impl<'a, B: Backend> Pooled<'a, B> {
     fn new(backend: &'a B) -> Self {
         Self(backend, None)
     }
     async fn connection(&mut self) -> Result<Connected<'_, B>> {
-        let connection = match &mut self.1 {
-            Some(connection) => connection,
-            empty => empty.insert(acquire(self.0).await?),
+        let held = match &mut self.1 {
+            Some(held) => held,
+            empty if self.0.pooled() => empty.insert(Held::Transaction(snapshot(self.0).await?)),
+            empty => empty.insert(Held::Connection(acquire(self.0).await?)),
         };
-        Ok(Connected(&mut **connection))
+        Ok(Connected(match held {
+            Held::Connection(connection) => &mut **connection,
+            Held::Transaction(transaction) => &mut **transaction,
+        }))
     }
 }
 impl<B: Backend<Db = DB>, DB: Database> Session for Pooled<'_, B>
@@ -289,11 +308,12 @@ where
         }
         Dialect::Postgres => "SELECT COUNT(to_regclass('ph_store_clock'))",
     };
-    let tables: i64 = query(tables).fetch_one(&mut *db).await?.try_get(0)?;
+    // These two are not prepared, so they also work through a pooler.
+    let tables: i64 = raw_sql(tables).fetch_one(&mut *db).await?.try_get(0)?;
     let version = if tables == 0 {
         None
     } else {
-        query("SELECT version FROM ph_store_clock WHERE singleton=1")
+        raw_sql("SELECT version FROM ph_store_clock WHERE singleton=1")
             .fetch_optional(&mut *db)
             .await?
     };
@@ -347,6 +367,9 @@ where
     for<'a> &'a str: Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
+    fn takes_many(&self) -> bool {
+        Backend::takes_many(self)
+    }
     fn pool_stats(&self) -> Option<crate::PoolStats> {
         Some(crate::PoolStats {
             size: self.pool().size(),
