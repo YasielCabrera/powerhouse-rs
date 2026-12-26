@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_model::ModelError;
+use ph_rt::time::Instant;
 use ph_signing::SignatureError;
 use ph_store::{Commit, Entry, StoreError};
 use ph_wire::Fault;
@@ -16,7 +17,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
-use web_time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -253,8 +253,8 @@ impl Job {
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 fn now_ms() -> i64 {
-    web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
+    ph_rt::time::SystemTime::now()
+        .duration_since(ph_rt::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_millis() as i64)
 }
 

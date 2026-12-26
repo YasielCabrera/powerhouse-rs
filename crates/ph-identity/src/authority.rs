@@ -5,6 +5,7 @@ use crate::{
     Claims, IdentityError, RenownClient, Result, TokenRules, credentials::Binding, http::Refusal,
     offline::Keep, verify_bearer,
 };
+use ph_rt::time::{Duration, Instant};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -13,7 +14,6 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
 };
 use tokio::sync::Mutex as AsyncMutex;
 

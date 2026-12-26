@@ -1,11 +1,13 @@
 use crate::{
-    CancellationToken, FactoryHost, Priority, Value, async_trait,
+    CancellationToken, FactoryHost, Priority, Value,
     drives::{Pass, Sessions, known},
     json,
     records::{Drive, prefix, put_drive},
     timing::{Measurement, Timing},
 };
 use anyhow::{Context, Result, ensure};
+use ph_rt::async_trait;
+use ph_rt::time::Instant;
 use ph_sdk::{DocumentKey, Reactor, reactor::PurgeRecord};
 use ph_store::{Commit, Event, Lease};
 use ph_wire::Fault;
@@ -19,7 +21,6 @@ use std::{
     },
     time::Duration,
 };
-use web_time::Instant;
 
 pub(crate) const CHECKPOINTS: &str = "processor.checkpoint";
 /// Versions without `Checkpoint::purges_through` noted each purge here.
@@ -64,8 +65,7 @@ pub(crate) struct Purges {
 /// A processor is host code. Keep effects idempotent under the supplied
 /// delivery key. A failed effect does not move the checkpoint. State changes
 /// and the cursor are persisted in one fenced transaction.
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 pub trait Processor: Send + Sync + 'static {
     fn name(&self) -> &str;
     fn revision(&self) -> &str {
@@ -236,7 +236,7 @@ impl Runner {
                         return Ok(true);
                     }
                 }
-                crate::pause(Duration::from_millis(20)).await;
+                ph_rt::time::sleep(Duration::from_millis(20)).await;
             }
         };
         crate::deadline(timeout, wait).await.unwrap_or(Ok(false))
@@ -600,7 +600,7 @@ impl Runner {
                             .is_some_and(ph_store::StoreError::is_conflict) =>
                 {
                     conflicts += 1;
-                    tokio::task::yield_now().await;
+                    ph_rt::yield_now().await;
                 }
                 result => break result,
             }
@@ -675,8 +675,8 @@ impl Runner {
                     .await?;
                 drop(slot);
                 match settings.give_way {
-                    "pause" => crate::pause(Duration::from_millis(settings.pause_ms)).await,
-                    "yield" => tokio::task::yield_now().await,
+                    "pause" => ph_rt::time::sleep(Duration::from_millis(settings.pause_ms)).await,
+                    "yield" => ph_rt::yield_now().await,
                     _ => (),
                 }
             } else {
@@ -689,7 +689,7 @@ impl Runner {
             if backfill {
                 continue;
             }
-            let tick = crate::pause(IDLE);
+            let tick = ph_rt::time::sleep(IDLE);
             tokio::pin!(tick);
             loop {
                 tokio::select! {
@@ -709,7 +709,7 @@ impl Runner {
                         if self.due().await? {
                             break;
                         }
-                        tick.set(crate::pause(IDLE));
+                        tick.set(ph_rt::time::sleep(IDLE));
                     },
                     _=cancel.cancelled()=>return Ok(()),
                 }
@@ -717,8 +717,7 @@ impl Runner {
         }
     }
 }
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 impl crate::Task for Runner {
     fn name(&self) -> &str {
         self.processor.name()

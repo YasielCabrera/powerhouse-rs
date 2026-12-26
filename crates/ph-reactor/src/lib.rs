@@ -475,10 +475,7 @@ impl Reactor {
 }
 
 async fn wait(ms: u32) {
-    #[cfg(not(target_arch = "wasm32"))]
-    tokio::time::sleep(Duration::from_millis(ms.into())).await;
-    #[cfg(target_arch = "wasm32")]
-    gloo_timers::future::TimeoutFuture::new(ms).await;
+    ph_rt::time::sleep(Duration::from_millis(ms.into())).await;
 }
 
 // Subscribe before the first durable read. A lagged receiver or an event

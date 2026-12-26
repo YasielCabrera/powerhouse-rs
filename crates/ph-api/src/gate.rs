@@ -2,6 +2,7 @@
 //! The only data sent to the licence service is the verified account.
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
+use ph_rt::time::{Duration, Instant};
 use reqwest::{
     Client, Url,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
@@ -11,7 +12,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
 use tokio::sync::Mutex as Lock;
 

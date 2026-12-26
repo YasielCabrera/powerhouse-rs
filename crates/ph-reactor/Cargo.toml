@@ -23,18 +23,11 @@ serde_json.workspace = true
 sha2.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-
+ph-rt = { path = "../ph-rt" }
 tokio = { version = "1", features = ["sync","macros"] }
-web-time = "1"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio.workspace = true
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-gloo-timers = { version = "0.3", features = ["futures"] }
-wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
+tokio.workspace = true
 ph-examples = { path = "../ph-examples" }
 ph-store = { path = "../ph-store", features = ["journal"] }
 ph-store-sqlite = { path = "../ph-store-sqlite" }

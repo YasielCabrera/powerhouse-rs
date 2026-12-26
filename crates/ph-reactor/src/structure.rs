@@ -39,10 +39,7 @@ impl Reactor {
         let look = async move { reactor.look(head).await };
         // A caller can stop in the middle, such as a poll over a slow
         // connection. It must not stop with the lock.
-        #[cfg(not(target_arch = "wasm32"))]
-        return tokio::spawn(look).await?;
-        #[cfg(target_arch = "wasm32")]
-        look.await
+        ph_rt::spawn(look).await?
     }
     async fn look(&self, head: u64) -> Result<u64> {
         let store = self.store();

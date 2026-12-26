@@ -1,10 +1,11 @@
 //! Maintenance of the processors that a stopped host left in its store. Their
 //! code is not loaded, so they can be moved but not cleared.
 use crate::{
-    Commit, Delivery, DriveFactory, FactoryHost, Processor, Result, Runner, Value, async_trait,
+    Commit, Delivery, DriveFactory, FactoryHost, Processor, Result, Runner, Value,
     processor::{CHECKPOINTS, Checkpoint},
 };
 use anyhow::bail;
+use ph_rt::async_trait;
 use ph_sdk::Reactor;
 use std::time::Duration;
 
@@ -44,8 +45,7 @@ pub async fn stored_processors(reactor: &Reactor) -> Result<Vec<Runner>> {
     }
 }
 
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 impl Processor for Stored {
     fn name(&self) -> &str {
         &self.name
@@ -64,8 +64,7 @@ impl Processor for Stored {
     }
 }
 struct Idle<'a>(&'a DriveFactory);
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 impl FactoryHost for Idle<'_> {
     fn factory(&self) -> &DriveFactory {
         self.0

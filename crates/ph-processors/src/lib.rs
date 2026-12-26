@@ -28,26 +28,17 @@ pub use processor::{Checkpoint, Delivery, Processor, Runner};
 pub use projection::{Projection, ProjectionRecord};
 pub use serde_json::{Value, json};
 
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[ph_rt::async_trait]
 pub trait Task: Send + Sync + 'static {
     fn name(&self) -> &str;
     async fn run(&self, stop: CancellationToken) -> Result<()>;
-}
-
-async fn pause(duration: std::time::Duration) {
-    #[cfg(not(target_arch = "wasm32"))]
-    tokio::time::sleep(duration).await;
-    #[cfg(target_arch = "wasm32")]
-    gloo_timers::future::TimeoutFuture::new(duration.as_millis().min(i32::MAX as u128) as u32)
-        .await;
 }
 
 async fn deadline<T>(duration: std::time::Duration, run: impl Future<Output = T>) -> Option<T> {
     tokio::select! {
         biased;
         value=run=>Some(value),
-        _=pause(duration)=>None,
+        _=ph_rt::time::sleep(duration)=>None,
     }
 }
 

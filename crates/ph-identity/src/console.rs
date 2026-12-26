@@ -4,15 +4,12 @@ use crate::{
     Claims, IdentityError, RenownClient,
     http::{client, endpoint, read_json},
 };
+use ph_rt::time::{Duration, SystemTime, UNIX_EPOCH, sleep, timeout};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
-use tokio::time::{sleep, timeout};
 
 /// The public Renown service.
 pub const RENOWN: &str = "https://www.renown.id";

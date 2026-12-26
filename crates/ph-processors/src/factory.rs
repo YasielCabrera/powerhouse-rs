@@ -2,16 +2,16 @@
 //! one set of processors per drive, and each of them gets the operations of the
 //! whole server that its filter selects. Rust keeps their filters, positions
 //! and failures, and asks the guest only to run a handler.
-use crate::{Result, Value, async_trait, json};
+use crate::{Result, Value, json};
 use anyhow::ensure;
 use ph_drive::DRIVE;
+use ph_rt::async_trait;
 use std::{collections::BTreeSet, time::Duration};
 
 /// The handlers of one factory. A handler that throws is an answer,
 /// `{"error": message}`. An `Err` means that the host cannot run it now: the
 /// record is not parked, and the delivery is tried again.
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 pub trait FactoryHost: Send + Sync {
     fn factory(&self) -> &DriveFactory;
     /// The `host` that a processor module sees: key, address, requiresPerson.

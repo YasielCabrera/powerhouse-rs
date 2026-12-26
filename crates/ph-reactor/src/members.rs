@@ -39,10 +39,7 @@ const CHUNK: usize = 256;
 /// The longest pause before the documents of a group are tried again.
 const MAX_PAUSE: Duration = Duration::from_secs(60);
 
-#[cfg(not(target_arch = "wasm32"))]
 type Task = futures::future::BoxFuture<'static, ()>;
-#[cfg(target_arch = "wasm32")]
-type Task = futures::future::LocalBoxFuture<'static, ()>;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 struct Roster {
@@ -369,13 +366,11 @@ impl Reactor {
             return;
         }
         let task = self.durable().refresh_task();
-        #[cfg(not(target_arch = "wasm32"))]
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn(task)),
-            Err(_) => self.0.refresh_waits.store(false, SeqCst),
+        if ph_rt::in_runtime() {
+            ph_rt::spawn(task);
+        } else {
+            self.0.refresh_waits.store(false, SeqCst);
         }
-        #[cfg(target_arch = "wasm32")]
-        wasm_bindgen_futures::spawn_local(task);
     }
     /// A named type, because a rebuild in this task can start the next one.
     fn refresh_task(self) -> Task {

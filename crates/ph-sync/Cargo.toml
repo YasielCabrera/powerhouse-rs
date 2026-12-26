@@ -12,20 +12,17 @@ ph-store = { path = "../ph-store" }
 ph-wire = { path = "../ph-wire" }
 ph-drive = { path = "../ph-drive" }
 anyhow.workspace = true
-async-trait.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-
+ph-rt = { path = "../ph-rt" }
 tokio = {version="1",features=["sync"]}
-web-time = "1"
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio.workspace = true
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-gloo-timers = {version="0.3",features=["futures"]}
+
 [dev-dependencies]
+async-trait.workspace = true
+tokio.workspace = true
 ph-examples = {path="../ph-examples"}
 ph-identity = {path="../ph-identity"}
 ph-sdk = {path="../ph-sdk"}

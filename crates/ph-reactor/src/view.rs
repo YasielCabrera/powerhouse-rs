@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ph_history::grouped_targets;
 use ph_policy::{Groups, ReadGate, reads_on_state, referenced_group_ids};
+use ph_rt::time::Instant;
 use ph_wire::Fault;
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, parse_millis};
 use serde::{Deserialize, Serialize};
@@ -16,14 +17,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use web_time::Instant;
 
 /// The in-memory store never waits. Let other tasks and timers run between
 /// two pages of a long read.
-pub(crate) async fn pause() {
-    #[cfg(not(target_arch = "wasm32"))]
-    tokio::task::yield_now().await;
-}
+pub(crate) use ph_rt::yield_now as pause;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -716,12 +713,14 @@ impl View {
             .map(|id| DocumentKey::new(id, branch).storage_key());
         let keys: Vec<_> = keys.collect::<BTreeSet<_>>().into_iter().collect();
         let mut result = Vec::new();
-        for chunk in keys.chunks(64) {
+        for (n, chunk) in keys.chunks(64).enumerate() {
+            if n > 0 {
+                pause().await;
+            }
             let refs = chunk.iter().map(String::as_str).collect::<Vec<_>>();
             let page = self.reactor.store().lookup(VIEW, &refs).await?;
             self.project_page(page, filter, &mut result).await?;
             result.drain(..).for_each(&mut each);
-            pause().await;
         }
         Ok(())
     }

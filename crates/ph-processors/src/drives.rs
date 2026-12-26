@@ -13,6 +13,7 @@ use crate::{
     timing::{Measurement, now},
 };
 use anyhow::Context;
+use ph_rt::time::Instant;
 use ph_sdk::{
     DocumentKey, Filter,
     reactor::{PurgeRecord, Row, event_row},
@@ -24,7 +25,6 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, atomic::Ordering},
     time::Duration,
 };
-use web_time::Instant;
 
 /// TypeScript merges waiting operations into batches of this size.
 const BATCH_ROWS: usize = 500;
@@ -1085,7 +1085,7 @@ impl<'a> Pass<'a> {
             tokio::select! {
                 biased;
                 answer=&mut answer=>break answer,
-                _=crate::pause(Duration::from_millis(self.runner.ttl() / 3))=>{
+                _=ph_rt::time::sleep(Duration::from_millis(self.runner.ttl() / 3))=>{
                     *self.lease = store.renew_lease(self.lease, self.runner.ttl()).await?;
                     self.renewed = Instant::now();
                 }
@@ -1498,7 +1498,7 @@ impl Runner {
                         return Ok(());
                     }
                 }
-                crate::pause(Duration::from_millis(20)).await;
+                ph_rt::time::sleep(Duration::from_millis(20)).await;
             }
         };
         crate::deadline(limit, wait).await.unwrap_or(Ok(()))

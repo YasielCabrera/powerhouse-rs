@@ -286,10 +286,7 @@ impl Reactor {
                 }
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        tokio::spawn(retry);
-        #[cfg(target_arch = "wasm32")]
-        wasm_bindgen_futures::spawn_local(retry);
+        ph_rt::spawn(retry);
     }
     pub(crate) async fn commit_heads(&self, batch: Commit) -> ph_store::Result<Receipt> {
         let Some(index) = self.0.parents.get().cloned() else {
@@ -363,18 +360,7 @@ impl Reactor {
         };
         // Caller cancellation must not split the durable change and cache
         // publication. The authorized host registers the index on native.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            tokio::spawn(apply).await.map_err(|_| unavailable())?
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            wasm_bindgen_futures::spawn_local(async move {
-                let _ = tx.send(apply.await);
-            });
-            rx.await.map_err(|_| unavailable())?
-        }
+        ph_rt::spawn(apply).await.map_err(|_| unavailable())?
     }
 }
 

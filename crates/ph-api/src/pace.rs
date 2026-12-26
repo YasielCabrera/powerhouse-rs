@@ -13,11 +13,11 @@ use futures::{
     StreamExt,
     stream::{self, BoxStream},
 };
+use ph_rt::time::{Duration, Instant};
 use std::{
     future::poll_fn,
     pin::pin,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
 
 const SLICE: Duration = Duration::from_millis(10);
@@ -79,7 +79,7 @@ impl Extension for Turn {
         next: NextResolve<'_>,
     ) -> ServerResult<Option<Value>> {
         while self.spent() {
-            tokio::task::yield_now().await;
+            ph_rt::yield_now().await;
         }
         next.run(ctx, info).await
     }

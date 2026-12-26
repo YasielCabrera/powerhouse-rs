@@ -3,6 +3,7 @@
 //! write: other readers use the durable state, and events wait for it here.
 use crate::{Event, Reactor, State};
 use anyhow::Result;
+use ph_rt::time::Instant;
 use std::{
     sync::{
         Mutex,
@@ -10,7 +11,6 @@ use std::{
     },
     time::Duration,
 };
-use web_time::Instant;
 
 /// How much work one write can cover. A worker of a browser does nothing else
 /// during this time, so it is short.
@@ -102,10 +102,7 @@ impl Reactor {
                 }
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        tokio::spawn(task);
-        #[cfg(target_arch = "wasm32")]
-        wasm_bindgen_futures::spawn_local(task);
+        ph_rt::spawn(task);
     }
 }
 

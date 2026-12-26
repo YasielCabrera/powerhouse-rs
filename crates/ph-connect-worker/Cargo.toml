@@ -10,7 +10,7 @@ async-trait.workspace = true
 ph-attachment-sync = {path="../ph-attachment-sync"}
 ph-analytics = { path = "../ph-analytics" }
 ph-processors = { path = "../ph-processors" }
-web-time = "1"
+ph-rt = { path = "../ph-rt" }
 ph-signing = { path = "../ph-signing" }
 ph-attachment-core = { path = "../ph-attachment-core" }
 anyhow.workspace = true

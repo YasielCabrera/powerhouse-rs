@@ -6,6 +6,7 @@ use ph_identity::{
 use ph_reactor::{
     Action, Admission, Document, DocumentKey, Reactor, Subject, View, Window, WriteHandle,
 };
+use ph_rt::time::{SystemTime, UNIX_EPOCH};
 use ph_store::{Commit, StoreError};
 use ph_sync::{Access, SyncManager};
 use ph_wire::Fault;
@@ -17,7 +18,6 @@ use std::sync::{
     Arc, RwLock, RwLockWriteGuard,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
 mod caller;
 mod creation;
 mod stored;
@@ -393,7 +393,7 @@ impl Host {
         let _lock = self.policy_lock.lock().await;
         let mut next = self.permissions.snapshot()?;
         let (record, caller) = (claim.clone(), caller.clone());
-        let (next, claimed) = tokio::task::spawn_blocking(move || {
+        let (next, claimed) = ph_rt::spawn_blocking(move || {
             let claimed = next.claim_local_owner(&record.file, record.bound, &caller)?;
             Ok::<_, ph_identity::IdentityError>((next, claimed))
         })
@@ -641,7 +641,7 @@ impl Host {
         // A disconnected caller must not leave revoked access in the live
         // cache after the store has accepted the revocation.
         let host = self.clone();
-        tokio::spawn(async move {
+        ph_rt::spawn(async move {
             let _lock = lock;
             if let Err(error) = host.reactor.store().commit(batch).await {
                 // The store can still have the change. If it does not answer

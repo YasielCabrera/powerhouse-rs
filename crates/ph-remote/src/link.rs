@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use async_trait::async_trait;
+use ph_rt::async_trait;
 #[cfg(not(target_arch = "wasm32"))]
 use ph_sync_graphql::Changes;
 use ph_sync_graphql::Graphql;
@@ -9,8 +9,7 @@ use std::sync::Arc;
 
 /// Carries the requests of a [`Client`](crate::Client) to a server that the
 /// implementation chooses. `ph-router` uses it for one attempt on one backend.
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 pub trait Link: Send + Sync {
     /// The value of `field` in the answer.
     async fn request(&self, query: &str, variables: Value, field: &str) -> Result<Value>;

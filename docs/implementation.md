@@ -165,6 +165,7 @@ Each link opens the implementation. Internal database keys, service handles, sch
 | [ph-reactor](../crates/ph-reactor) · [ph-sdk](../crates/ph-sdk) | Queue, execution, recovery, versioned views, jobs, token-bounded reads, typed clients, drives, groups, upgrade helpers and subscriptions. |
 | [ph-sync](../crates/ph-sync) · [ph-sync-graphql](../crates/ph-sync-graphql) | Both channel roles, holds, filters, local transport, GraphQL requests, streams and reconnect. |
 | [ph-identity](../crates/ph-identity) · [ph-runtime](../crates/ph-runtime) | Profile and wallet keys, Renown grants, enrollment, signer trust, package activation, database ownership, drive provisioning and peer sessions. |
+| [ph-rt](../crates/ph-rt) · [ph-rt-macros](../crates/ph-rt-macros) | Tasks, timers and the clock, natively from Tokio and in WebAssembly from the event loop. |
 | [ph-attachment-core](../crates/ph-attachment-core) · [ph-attachment-sync](../crates/ph-attachment-sync) · [ph-attachments](../crates/ph-attachments) | Typed references, authorized reconciliation shared with Wasm, streaming stores, HTTP reservations, verification, retention and S3. |
 | [ph-remote](../crates/ph-remote) · [ph-router](../crates/ph-router) · [ph-cutover](../crates/ph-cutover) | Online read and signed write clients, [one client for several servers](../crates/ph-router/README.md), cutover checkpoints and rollback. |
 

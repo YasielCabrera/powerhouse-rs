@@ -1,16 +1,15 @@
 use crate::quarantine::Cause;
 use crate::{Channel, Envelope, Filter, Manifest, Page, Poll, Role, SyncManager, Touch, Touched};
 use anyhow::{Result, ensure};
-use async_trait::async_trait;
+use ph_rt::async_trait;
+use ph_rt::time::Instant;
 use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::protocols;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use web_time::Instant;
 
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 pub trait Transport: Send + Sync {
     /// Stable endpoint identity. Prevents accidental reuse of acknowledgements
     /// after an application redirects a saved channel to another server.
@@ -125,10 +124,7 @@ const PATIENCE: Duration = Duration::from_secs(8);
 const ROUNDS: usize = 10;
 
 async fn delay(ms: u32) {
-    #[cfg(not(target_arch = "wasm32"))]
-    tokio::time::sleep(Duration::from_millis(ms.into())).await;
-    #[cfg(target_arch = "wasm32")]
-    gloo_timers::future::TimeoutFuture::new(ms).await;
+    ph_rt::time::sleep(Duration::from_millis(ms.into())).await;
 }
 
 async fn push(

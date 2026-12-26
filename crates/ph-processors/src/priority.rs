@@ -1,7 +1,9 @@
 //! The portable part of the Switchboard backfill controller. A host may feed
 //! its own latency samples or run this controller as a supervised task.
-use crate::{CancellationToken, Task, Value, async_trait, json};
+use crate::{CancellationToken, Task, Value, json};
 use anyhow::{Result, ensure};
+use ph_rt::async_trait;
+use ph_rt::time::Instant;
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,7 +12,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
-use web_time::Instant;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -237,8 +238,7 @@ impl Priority {
         }
     }
 }
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 impl Task for Priority {
     fn name(&self) -> &str {
         "switchboard.catch-up"
@@ -249,7 +249,7 @@ impl Task for Priority {
             let tick = Duration::from_secs(1);
             tokio::select! {
                 _=stop.cancelled()=>return Ok(()),
-                _=crate::pause(tick)=>self.tick(self.sample(start.elapsed().saturating_sub(tick)))
+                _=ph_rt::time::sleep(tick)=>self.tick(self.sample(start.elapsed().saturating_sub(tick)))
             }
         }
     }

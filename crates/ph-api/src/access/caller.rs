@@ -2,11 +2,9 @@
 //! answer comes from the live permissions. An answer that the host cannot
 //! give is an error, never a refusal or an empty list.
 use super::*;
+use ph_rt::time::{Duration, Instant};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::{Duration, Instant},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 type Links = BTreeMap<String, BTreeSet<String>>;
 
@@ -141,7 +139,7 @@ impl RequestContext {
             let mut waiting = vec![];
             for (n, id) in ids.into_iter().enumerate() {
                 if n % 1024 == 1023 {
-                    tokio::task::yield_now().await;
+                    ph_rt::yield_now().await;
                 }
                 match self.host.permissions.answer(&id, user, right)? {
                     Some(true) => permitted.push(id),
@@ -159,7 +157,7 @@ impl RequestContext {
                 return Err(anyhow::Error::new(busy)
                     .context("authorization unavailable, the parents of a document are changing"));
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ph_rt::time::sleep(Duration::from_millis(5)).await;
             ids = waiting;
         }
     }
