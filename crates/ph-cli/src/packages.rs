@@ -1,8 +1,10 @@
+use crate::{guest, sdk};
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
+use ph_model::{Model, Registry};
 use ph_model_js::NodeOptions;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub enum Package {
@@ -93,6 +95,30 @@ pub enum Package {
         root: PathBuf,
         #[arg(long)]
         output: Option<String>,
+    },
+    /// Bundle the models of a trusted JavaScript or TypeScript package into one
+    /// file that runs without Node.
+    ///
+    /// The file runs in QuickJS, on a server and on a Worker. Some modules of
+    /// Node have a small replacement: the hashes of node:crypto, and Buffer. A
+    /// model that needs another one is refused. The command runs the cases in
+    /// the folder `cases` in Node and in QuickJS, and both must give the
+    /// expected results.
+    Bundle {
+        /// An installed npm package or a source file.
+        module: String,
+        /// Bundle the models. Other parts of a package cannot be bundled yet.
+        #[arg(long, required = true)]
+        models: bool,
+        /// One export with a model. The default is all models.
+        #[arg(long, value_name = "EXPORT")]
+        select: Option<String>,
+        /// The file to write.
+        #[arg(long)]
+        output: PathBuf,
+        /// Another suite of cases to run.
+        #[arg(long = "case", value_name = "SUITE")]
+        cases: Vec<PathBuf>,
     },
     /// Load and print the definitions supplied by a trusted JavaScript entry.
     Models {
@@ -218,6 +244,13 @@ impl Package {
                 ensure!(child.success(), "package exited with {child}");
                 Value::Null
             }
+            Self::Bundle {
+                module,
+                models: _,
+                select,
+                output,
+                cases,
+            } => bundle(module, select.as_deref().unwrap_or_default(), output, cases)?,
             Self::Lock {
                 name,
                 host,
@@ -258,4 +291,62 @@ impl Package {
             }
         })
     }
+}
+
+/// Whether the first model of these cases is in the registry. Cases that are
+/// not valid count too, so that running them gives the reason.
+fn opens(cases: &[u8], registry: &Registry) -> bool {
+    let suite: Value = serde_json::from_slice(cases).unwrap_or_default();
+    let model = suite["steps"][0]["send"]["documentType"].as_str();
+    model.is_none_or(|model| registry.latest(model).is_some())
+}
+
+fn bundle(module: &str, export: &str, output: &Path, cases: &[PathBuf]) -> Result<Value> {
+    let project = std::env::current_dir()?;
+    let source = ph_model_js::bundle(&project, &sdk::built(), module, export)?;
+    let mut hosts = [
+        ("Node", NodeOptions::default().load(module, export)?),
+        ("QuickJS", ph_model_js::load_bundle(&source)?),
+    ]
+    .map(|(name, models)| (name, models, Registry::new()));
+    for (_, models, registry) in &mut hosts {
+        registry.register_all(models.clone())?;
+    }
+    let [(_, node, _), (_, quickjs, registry)] = &hosts;
+    let same = |(one, other): (&Model, &Model)| one.definition() == other.definition();
+    ensure!(
+        node.len() == quickjs.len() && node.iter().zip(quickjs).all(same),
+        "the models have other definitions in QuickJS than in Node. A definition must not depend on the engine, the time or random numbers"
+    );
+    let models = guest::summary(registry);
+    let mut suites = guest::suites(&project.join("cases"))?;
+    if !export.is_empty() {
+        suites.retain(|(path, bytes)| {
+            let bundled = opens(bytes, registry);
+            if !bundled {
+                eprintln!("{} is for other models, so it did not run", path.display());
+            }
+            bundled
+        });
+    }
+    for path in cases {
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        suites.push((path.clone(), bytes));
+    }
+    let mut results = vec![];
+    for (path, bytes) in &suites {
+        let mut result = Value::Null;
+        for (name, _, registry) in &hosts {
+            result = ph_model::cases::verify(registry, bytes)
+                .with_context(|| format!("{} in {name}", path.display()))?;
+        }
+        results.push(result);
+    }
+    if results.is_empty() {
+        eprintln!(
+            "No case ran, so nothing compared the reducers in Node and QuickJS. Add some to the folder cases, or name them with --case"
+        );
+    }
+    std::fs::write(output, &source).with_context(|| format!("write {}", output.display()))?;
+    Ok(json!({"bundle":output,"bytes":source.len(),"models":models,"cases":results}))
 }

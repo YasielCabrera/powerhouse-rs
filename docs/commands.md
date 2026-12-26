@@ -77,7 +77,7 @@ An option that Rust does not have is an error.
 | `stop` | Stop one of them |
 | `bundle` | Package a native app |
 | `worker` | Build the browser worker |
-| `package` | Add, verify, archive and lock packages. `package export-npm` packages a guest that you compiled |
+| `package` | Add, verify, archive and lock packages. `package export-npm` packages a guest that you compiled. `package bundle --models` writes TypeScript models into [one file that runs without Node](packages.md#run-a-typescript-model-without-node) |
 | `registry` | Find packages and pin releases |
 | `identity` | The app key, a local wallet, grants, and a token of the app key |
 | `models` | List the installed models |
