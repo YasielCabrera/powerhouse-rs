@@ -1,7 +1,9 @@
 use crate::{Error, Header, Options, Progress, Service, Status, reference, validate_hash};
 use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
-use ph_http::{Body, Client, Egress, HeaderName, Method, Request, StatusCode, Url, header};
+use ph_http::{
+    Body, Client, Egress, HeaderName, Method, Request, Response, StatusCode, Url, header,
+};
 use ph_sdk::Subject;
 use serde::Deserialize;
 use serde_json::Value;
@@ -10,6 +12,8 @@ use std::time::Duration;
 
 /// The answers without a file are small.
 const MAX_ANSWER: usize = 1024 * 1024;
+/// A larger file is worth one more question, for a way around the server.
+const LARGE: u64 = 4 * 1024 * 1024;
 const STALLED: &str = "attachment transfer stalled";
 
 #[derive(Debug)]
@@ -116,6 +120,47 @@ impl Remote {
             None => request,
         })
     }
+    /// The address in the answer about a direct transfer. It never gets the
+    /// credentials of the caller.
+    fn bucket_url(&self, target: &Value, method: Method) -> Result<Url> {
+        let url = Url::parse(target["url"].as_str().context("invalid transfer target")?)?;
+        let local = |u: &Url| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        ensure!(
+            (url.scheme() == "https"
+                || (url.scheme() == "http" && local(&self.base) && local(&url)))
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && target["method"] == method.as_str(),
+            "invalid direct transfer target"
+        );
+        Ok(url)
+    }
+    /// The same file from the bucket of the server, so that a large file does
+    /// not go through the server. None if the server has no bucket for this.
+    async fn bucket_file(
+        &self,
+        document_id: &str,
+        hash: &str,
+        size: u64,
+    ) -> Result<Option<Response>> {
+        let path = format!("attachments/{hash}/download-target");
+        let mut url = self.base.join(&path)?;
+        url.query_pairs_mut().append_pair("documentId", document_id);
+        let request = self.authorize(Request::get(url))?;
+        let answer = self.within(self.client.send(request)).await?;
+        if answer.status != StatusCode::OK {
+            return Ok(None);
+        }
+        let target: Value = self.within(answer.json(MAX_ANSWER)).await?;
+        let url = self.bucket_url(&target, Method::GET)?;
+        if url.origin() == self.base.origin() {
+            return Ok(None);
+        }
+        let file = self.within(self.client.send(Request::get(url))).await?;
+        let complete = file.content_length().is_none_or(|n| n == size);
+        Ok((file.status == StatusCode::OK && complete).then_some(file))
+    }
     pub async fn pull(
         &self,
         service: &Service,
@@ -132,8 +177,11 @@ impl Remote {
         }
         let mut url = self.base.join(&format!("attachments/{hash}"))?;
         url.query_pairs_mut().append_pair("documentId", document_id);
-        let request = self.authorize(Request::get(url))?;
-        let r = self.within(self.client.send(request)).await?;
+        let ask = async || -> Result<Response> {
+            let request = self.authorize(Request::get(url.clone()))?;
+            self.within(self.client.send(request)).await
+        };
+        let mut r = ask().await?;
         match r.status {
             StatusCode::ACCEPTED => {
                 let delay = r
@@ -171,9 +219,45 @@ impl Remote {
             Options::new(&meta.file_name, &meta.mime_type).hash_first(hash, meta.size_bytes);
         opts.extension = meta.extension;
         opts.document_id = Some(document_id.to_owned());
-        let reservation = service.reserve(subject, opts).await?;
+        let created = &meta.created_at_utc;
+        if meta.size_bytes > LARGE {
+            let direct = match self.bucket_file(document_id, hash, meta.size_bytes).await {
+                Ok(Some(file)) => {
+                    drop(r);
+                    let stored = self.store(service, subject, opts.clone(), created, file);
+                    match stored.await {
+                        Ok(header) => return Ok(Fetch::Stored(header)),
+                        Err(error) => {
+                            r = ask().await?;
+                            let status = r.status;
+                            ensure!(
+                                status == StatusCode::OK,
+                                "attachment fetch failed (HTTP {status})"
+                            );
+                            Err(error)
+                        }
+                    }
+                }
+                other => other.map(|_| ()),
+            };
+            if let Err(error) = direct {
+                tracing::debug!("the file comes through the server: {error:#}");
+            }
+        }
+        let stored = self.store(service, subject, opts, created, r).await?;
+        Ok(Fetch::Stored(stored))
+    }
+    async fn store(
+        &self,
+        service: &Service,
+        subject: &Subject,
+        options: Options,
+        created: &str,
+        file: Response,
+    ) -> Result<Header> {
+        let reservation = service.reserve(subject, options).await?;
         let limit = self.stall;
-        let blocks = r.into_blocks();
+        let blocks = file.into_blocks();
         let stream = futures::stream::try_unfold(blocks, move |mut blocks| async move {
             let next = ph_rt::time::timeout(limit, blocks.try_next()).await;
             let next = next.ok().context(STALLED)??;
@@ -184,13 +268,13 @@ impl Remote {
                 subject,
                 &reservation.reservation_id,
                 stream,
-                Some(meta.created_at_utc),
+                Some(created.to_owned()),
             )
             .await;
         if result.is_err() {
             let _ = service.cancel(subject, &reservation.reservation_id).await;
         }
-        Ok(Fetch::Stored(result?.header))
+        Ok(result?.header)
     }
     /// Transfer a stored object to a remote reservation. Repeating this call
     /// after a lost response is safe because the content address is fixed.
@@ -250,18 +334,7 @@ impl Remote {
         let target = &response["uploadTarget"];
         let direct = target["kind"] == "presigned-put";
         let mut req = if direct {
-            let url = Url::parse(target["url"].as_str().context("invalid upload target")?)?;
-            let local = |u: &Url| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-            ensure!(
-                (url.scheme() == "https"
-                    || (url.scheme() == "http" && local(&self.base) && local(&url)))
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.fragment().is_none()
-                    && target["method"] == "PUT",
-                "invalid direct upload target"
-            );
-            let mut req = Request::new(Method::PUT, url);
+            let mut req = Request::new(Method::PUT, self.bucket_url(target, Method::PUT)?);
             for (k, v) in target["headers"]
                 .as_object()
                 .context("missing upload headers")?
