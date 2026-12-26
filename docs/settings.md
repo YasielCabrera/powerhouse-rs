@@ -561,6 +561,10 @@ The variable with the PostgreSQL URL for the tables of all packages that `extens
 
 The variables of this server that the code of a package can read, by package name. This holds names, never values. Value: list of text by name. See [variables for a package](operations.md#give-variables-to-a-package). In a Worker: No meaning: the code of packages does not run in a Worker yet.
 
+### `extensionNetwork`
+
+The hosts that the code of a package may reach, by package name, such as `api.example.com` or `*.example.com`. An empty list permits none. A package without a list reaches each host that the server can, and in a Worker each public one. A native server refuses the usual requests of Node, but the code can go around this. In a Worker it cannot. Value: list of text by name. See [the network of a package](operations.md#limit-the-network-of-a-package).
+
 ### `strictExtensions`
 
 Stop the start when a package subgraph fails. Without it the server leaves such a subgraph out. Value: `true` or `false`. Default: `false`. In a Worker: No meaning: the code of packages does not run in a Worker yet.

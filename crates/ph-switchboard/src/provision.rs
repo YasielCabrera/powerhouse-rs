@@ -5,7 +5,7 @@ use crate::{
     place::{Code, Place, Variables},
 };
 use anyhow::{Context, Result, bail, ensure};
-use ph_extensions::{Background, NodeOptions, PackageEntry};
+use ph_extensions::{Background, Hosts, NodeOptions, PackageEntry};
 use ph_packages::VerifiedPackage;
 use ph_sdk::Fault;
 use serde::{Deserialize, Serialize};
@@ -118,6 +118,7 @@ type Environment = BTreeMap<OsString, OsString>;
 pub(crate) struct Provision {
     base: NodeOptions,
     environment: BTreeMap<String, Environment>,
+    network: BTreeMap<String, Hosts>,
     analytics: bool,
     databases: BTreeMap<String, String>,
     processor_time: Duration,
@@ -168,6 +169,7 @@ impl Provision {
         Ok(Self {
             base,
             environment,
+            network: network(config)?,
             analytics: config.analytics != Some(false),
             databases: config.extension_databases.clone(),
             processor_time,
@@ -195,7 +197,10 @@ impl Provision {
         package: &Arc<VerifiedPackage>,
         index: usize,
     ) -> Result<(PackageEntry, NodeOptions)> {
-        let entry = PackageEntry::approved(package.clone(), index)?;
+        let mut entry = PackageEntry::approved(package.clone(), index)?;
+        if let Some(hosts) = self.network.get(&package.name) {
+            entry = entry.network(hosts.clone());
+        }
         let options = self.options(&package.name, entry.kind())?;
         let entry = match &self.code {
             Code::Host(host) => entry.on(host.clone()),
@@ -255,16 +260,35 @@ impl Provision {
     /// Report the settings of packages that this server does not have. The
     /// name may have a typing error, and the package then misses a value.
     pub fn check_names(&self, known: impl Fn(&str) -> bool) {
-        for package in self.environment.keys().filter(|name| !known(name)) {
-            tracing::warn!(
-                "extensionEnvironment names {package}, but this server has no such package"
-            );
+        let environment = self.environment.keys().map(|name| ("Environment", name));
+        let network = self.network.keys().map(|name| ("Network", name));
+        for (setting, package) in environment.chain(network) {
+            if !known(package) {
+                tracing::warn!(
+                    "extension{setting} names {package}, but this server has no such package"
+                );
+            }
         }
     }
 }
 
+/// The lists of `extensionNetwork`.
+fn network(config: &Config) -> Result<BTreeMap<String, Hosts>> {
+    let lists = config.extension_network.iter().map(|(package, names)| {
+        ensure!(
+            !package.is_empty(),
+            "extensionNetwork needs the name of a package"
+        );
+        let hosts = Hosts::new(names);
+        let hosts = hosts.with_context(|| format!("extensionNetwork of {package}"))?;
+        Ok((package.clone(), hosts))
+    });
+    lists.collect()
+}
+
 pub(crate) fn validate(config: &Config) -> Result<()> {
     config.extension_limits.validate()?;
+    network(config)?;
     for (package, names) in &config.extension_environment {
         ensure!(
             !package.is_empty(),

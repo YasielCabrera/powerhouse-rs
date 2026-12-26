@@ -404,6 +404,7 @@ function select(source, path) {
   return value;
 }
 async function initialize(req) {
+  if (req.network) limitHosts(req.network);
   const entry = resolveEntry(req.specifier, false);
   modelRuntime = prepareSources(entry, req.approvedSources);
   const module = await import(entry);

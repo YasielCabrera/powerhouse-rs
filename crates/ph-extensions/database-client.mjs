@@ -38,6 +38,7 @@ class DatabaseLink {
   #sequence = 0;
   closed = false;
   constructor({ path, token }) {
+    network.own.add(path);
     const socket = (this.#socket = connectSocket(path));
     let received = [],
       size = 0,

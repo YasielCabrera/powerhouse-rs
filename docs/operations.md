@@ -1053,6 +1053,21 @@ The log has what package code writes to its console, line by line:
 - A process can write 500 lines at once and then 100 lines per second. The log reports once that a part is missing. The package never waits for the log.
 - Output of workflow pieces is not in the log, because a piece has the credentials of a connection.
 
+### Limit the network of a package
+
+A package can reach every host that the server can. Name the hosts that it needs, and the server refuses the others:
+
+```json
+{ "extensionNetwork": { "@team/billing": ["api.example.com", "*.example.org"], "@team/notes": [] } }
+```
+
+- An entry is the name of a host or an address, without a scheme, a port and a path. `*.example.org` permits each name below `example.org`, but not `example.org`. An empty list permits no host.
+- A refused request fails in the package with the code `EGRESS_DENIED`. In a Worker, the error has only a message that begins with `Egress denied`. A redirect to a host that is not in the list fails too.
+- The database that the server gives to the package always stays permitted.
+- The list counts for all exports of the package except its models, which have no network with QuickJS or WebAssembly. A model that runs in Node has no limit.
+- **On a native server this stops mistakes and not an attacker.** The server refuses the connections that code makes with `fetch`, `node:http`, `node:net` and UDP. Code can still get around it, for example with another process or with the lookup of names. Use the firewall of the system against code that you do not trust.
+- In a [Worker](worker.md), code cannot get around it.
+
 ### Limit the code of packages
 
 Package code runs in [Node processes of its package](#processes-of-a-package). TypeScript has no limits for this code. Set the limits in `extensionLimits`, or with a variable:

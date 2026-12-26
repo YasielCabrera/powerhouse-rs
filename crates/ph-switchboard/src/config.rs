@@ -79,6 +79,12 @@ pub struct Config {
     /// The variables of this server that the code of a package can read, by
     /// package name. This holds names, never values.
     pub extension_environment: std::collections::BTreeMap<String, Vec<String>>,
+    /// The hosts that the code of a package may reach, by package name, such as
+    /// `api.example.com` or `*.example.com`. An empty list permits none. A
+    /// package without a list reaches each host that the server can, and in a
+    /// Worker each public one. A native server refuses the usual requests of
+    /// Node, but the code can go around this. In a Worker it cannot.
+    pub extension_network: std::collections::BTreeMap<String, Vec<String>>,
     /// Stop the start when a package subgraph fails. Without it the server
     /// leaves such a subgraph out.
     pub strict_extensions: bool,
@@ -129,6 +135,7 @@ impl Default for Config {
             extension_databases: Default::default(),
             extension_database: None,
             extension_environment: Default::default(),
+            extension_network: Default::default(),
             strict_extensions: false,
             extension_limits: Default::default(),
             workflows: vec![],

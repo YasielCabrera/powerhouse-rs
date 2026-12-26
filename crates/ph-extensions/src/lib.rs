@@ -17,6 +17,7 @@ mod guest;
 mod host;
 pub mod isolate;
 mod link;
+mod network;
 #[cfg(feature = "native")]
 mod node;
 mod plugin;
@@ -30,6 +31,7 @@ pub use host::{
     ByteStream, CallScope, Code, Ended, HttpReply, Node, PackageHost, PieceCall, PieceHost,
     PieceProcess, execute_package, invoke,
 };
+pub use network::Hosts;
 #[cfg(feature = "native")]
 pub use node::SharedProcess;
 use ph_api::RequestContext;

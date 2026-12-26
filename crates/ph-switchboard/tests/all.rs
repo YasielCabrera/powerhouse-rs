@@ -27,6 +27,7 @@ mod package_failures;
 mod package_headers;
 mod package_limits;
 mod package_logs;
+mod package_network;
 mod package_plugin;
 mod package_processes;
 mod package_subscriptions;
