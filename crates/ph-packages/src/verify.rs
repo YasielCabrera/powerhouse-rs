@@ -41,6 +41,9 @@ impl VerifiedPackage {
     pub fn digest(&self) -> Result<String> {
         self.manifest.digest()
     }
+    pub fn manifest(&self) -> &PackageManifest {
+        &self.manifest
+    }
     pub fn directory(&self) -> &Path {
         &self.root
     }

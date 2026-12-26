@@ -13,7 +13,9 @@ use ph_extensions::{
     isolate::StartsLater,
 };
 use ph_identity::AuthorizationPolicy;
-use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
+use ph_packages::{
+    Artifact, ExtensionEntry, Folder, PackageFiles, PackageManifest, StoredFiles, bundle,
+};
 use ph_rt::duty::{Budget, CancellationToken, Next};
 use ph_runtime::{AppKey, Approved, Aside, Claims, Models, Runtime, VerifiedPackage, now};
 use ph_store::MemoryStore;
@@ -23,7 +25,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -52,9 +54,12 @@ fn variables(values: &[(&'static str, String)]) -> Variables {
     Variables::new(move |name| values.get(name).map(Into::into))
 }
 async fn sign_in(services: &Embedded) -> Result<String> {
+    sign_in_as(services, ADMIN).await
+}
+async fn sign_in_as(services: &Embedded, address: &str) -> Result<String> {
     let key = AppKey::generate();
     let account = Claims {
-        address: ADMIN.into(),
+        address: address.into(),
         chain_id: 1,
         network_id: "eip155".into(),
         app_key: key.did().into(),
@@ -64,7 +69,7 @@ async fn sign_in(services: &Embedded) -> Result<String> {
     credentials
         .change(move |all| all.grant(&account, None))
         .await?;
-    Ok(key.bearer(ADMIN, "eip155", 1, now(), 3600, None)?)
+    Ok(key.bearer(address, "eip155", 1, now(), 3600, None)?)
 }
 async fn send(services: &Embedded, request: Request<Body>) -> Result<(StatusCode, String)> {
     let answer = services.router().oneshot(request).await?;
@@ -249,7 +254,10 @@ impl PackageHost for Hosted {
         let description = match entry.kind() {
             "subgraph" => json!({"name":"notes","fields":["Query.notes"],
                 "sdl":"type Query { notes: String! }"}),
-            "job" => json!({"name":"notes/clean"}),
+            "job" => {
+                let package = entry.package().context("no package")?;
+                json!({"name":format!("{}/clean", package.name)})
+            }
             kind => bail!("no code for a {kind}"),
         };
         Ok(Arc::new(Export(self.0.clone(), description)))
@@ -587,4 +595,213 @@ async fn an_operator_reads_what_ended_the_server() -> Result<()> {
     let found = graphql(&services, &token, QUERY).await?;
     assert!(found["inspection"]["crashes"].is_null());
     Ok(())
+}
+
+/// A storage of the host that can be away.
+struct Storage {
+    folder: Folder,
+    away: AtomicBool,
+}
+impl Storage {
+    fn there(&self) -> Result<&Folder> {
+        ensure!(!self.away.load(SeqCst), "the storage is away");
+        Ok(&self.folder)
+    }
+    async fn count(&self) -> Result<usize> {
+        Ok(self.folder.list(None).await?.files.len())
+    }
+}
+#[async_trait::async_trait]
+impl PackageFiles for Storage {
+    async fn read(&self, sha256: &str) -> Result<Option<Vec<u8>>> {
+        self.there()?.read(sha256).await
+    }
+    async fn write(&self, sha256: &str, bytes: Vec<u8>) -> Result<()> {
+        self.there()?.write(sha256, bytes).await
+    }
+    async fn remove(&self, sha256: &str) -> Result<()> {
+        self.there()?.remove(sha256).await
+    }
+    async fn list(&self, after: Option<String>) -> Result<StoredFiles> {
+        self.there()?.list(after).await
+    }
+}
+/// The next start of a server that takes uploads.
+async fn start_with(
+    store: &Arc<MemoryStore>,
+    storage: Option<&Arc<Storage>>,
+) -> Result<(Runtime, Embedded)> {
+    let config = config();
+    let models = Models {
+        aside: Some(vec![]),
+        files: storage.map(|storage| storage.clone() as _),
+        ..Default::default()
+    };
+    let (key, node) = (AppKey::generate(), config.node.clone());
+    let parts = ph_runtime::Parts::with_models(store.clone(), key, None, models, node).await?;
+    let runtime = Runtime::assemble(parts).await?;
+    let mut parts = Parts::new(config, &runtime);
+    parts.packages = Some(Arc::new(Hosted(Default::default())));
+    let services = Services::build(parts).await?;
+    Ok((runtime, services))
+}
+/// The digest and the archive of a package.
+fn packed(name: &str, kinds: &[&str]) -> Result<(String, Vec<u8>)> {
+    let mut archive = vec![];
+    let digest = bundle::write(&stored(name, kinds, json!([]))?, &mut archive)?;
+    Ok((digest, archive))
+}
+async fn upload(
+    services: &Embedded,
+    token: Option<&str>,
+    digest: &str,
+    archive: &[u8],
+) -> Result<(u16, String)> {
+    let mut request = Request::put(format!("/operator/packages/{digest}"));
+    request = request.header("host", "localhost");
+    if let Some(token) = token {
+        request = request.header("authorization", token);
+    }
+    // The bytes come in blocks, as over a network.
+    let blocks: Vec<_> = archive.chunks(700).map(<[u8]>::to_vec).collect();
+    let blocks = futures::stream::iter(blocks.into_iter().map(Ok::<_, std::io::Error>));
+    let (status, text) = send(services, request.body(Body::from_stream(blocks))?).await?;
+    Ok((status.as_u16(), text))
+}
+
+#[tokio::test]
+async fn an_administrator_uploads_a_package() -> Result<()> {
+    const INSTALL: &str = r#"mutation{Packages{installPackage(name:"notes"){package{name}}}}"#;
+    let folder = tempfile::tempdir()?;
+    let storage = Arc::new(Storage {
+        folder: Folder::new(folder.path().join("packages")),
+        away: AtomicBool::new(false),
+    });
+    let store = Arc::new(MemoryStore::default());
+    let (runtime, services) = start_with(&store, Some(&storage)).await?;
+    let token = sign_in(&services).await?;
+    let (digest, archive) = packed("notes", &["subgraph", "job"])?;
+
+    // Nothing of a refused upload stays.
+    let stranger = "0x00000000000000000000000000000000000000bb";
+    let stranger = sign_in_as(&services, stranger).await?;
+    let (hooks, needs_node) = packed("hooks", &["plugin"])?;
+    let mut changed = archive.clone();
+    let last = changed
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .context("byte")?;
+    changed[last] ^= 1;
+    let half = &archive[..archive.len() / 2];
+    for (token, digest, archive, status, reason) in [
+        (None, &digest, &archive[..], 403, "FORBIDDEN"),
+        (Some(&stranger), &digest, &archive, 403, "FORBIDDEN"),
+        (
+            Some(&"Bearer x".into()),
+            &digest,
+            &archive,
+            401,
+            "UNAUTHENTICATED",
+        ),
+        (
+            Some(&token),
+            &digest,
+            &changed,
+            400,
+            "digest mismatch for entry.js",
+        ),
+        (Some(&token), &digest, half, 400, "the archive ended early"),
+        (
+            Some(&token),
+            &hooks,
+            &archive,
+            400,
+            "digest mismatch for powerhouse.json",
+        ),
+        (
+            Some(&token),
+            &hooks,
+            &needs_node,
+            400,
+            "PackageNeedsNodeError",
+        ),
+    ] {
+        let token = token.map(String::as_str);
+        let (found, text) = upload(&services, token, digest, archive).await?;
+        ensure!(found == status && text.contains(reason), "{found}: {text}");
+        assert_eq!(storage.count().await?, 0, "{reason}");
+    }
+    let error = graphql(&services, &token, INSTALL).await.err();
+    let error = error.context("nothing was uploaded")?.to_string();
+    ensure!(
+        error.contains("PackageNotApprovedError: nobody uploaded"),
+        "{error}"
+    );
+
+    let (status, text) = upload(&services, Some(&token), &digest, &archive).await?;
+    ensure!(status == 200 && text.contains(&digest), "{status}: {text}");
+    assert_eq!(storage.count().await?, 2);
+    // An upload starts nothing, and neither does a restart after it.
+    services.close().await?;
+    runtime.close().await?;
+    let (runtime, services) = start_with(&store, Some(&storage)).await?;
+    let token = sign_in(&services).await?;
+    ensure!(graphql(&services, &token, "{notes}").await.is_err());
+    graphql(&services, &token, INSTALL).await?;
+    let answer = graphql(&services, &token, "{notes}").await?;
+    assert_eq!(answer, json!({"notes":"from an isolate"}));
+    let again = graphql(&services, &token, INSTALL).await.err();
+    let again = again.context("it is installed")?.to_string();
+    ensure!(again.contains("PackageAlreadyInstalledError"), "{again}");
+    // Another package, whose files get lost.
+    let (lost, archive) = packed("lost", &["job"])?;
+    let (status, text) = upload(&services, Some(&token), &lost, &archive).await?;
+    assert_eq!(status, 200, "{text}");
+    graphql(&services, &token, &INSTALL.replace("notes", "lost")).await?;
+    storage.remove(&lost).await?;
+    services.close().await?;
+    runtime.close().await?;
+
+    // Without its files the server still starts, and knows the package.
+    let aside = ["lost", "notes"];
+    let aside = aside.map(|name| format!("the package {name} is set aside, see the log"));
+    let (runtime, services) = start_with(&store, None).await?;
+    assert_eq!(ready(&services).await?, aside);
+    let (status, _) = upload(&services, None, &digest, &archive).await?;
+    assert_eq!(status, 404);
+    services.close().await?;
+    runtime.close().await?;
+    storage.away.store(true, SeqCst);
+    let (runtime, services) = start_with(&store, Some(&storage)).await?;
+    let token = sign_in(&services).await?;
+    assert_eq!(ready(&services).await?, aside);
+    let repair = services.duties().into_iter();
+    let mut repair = repair.filter(|duty| duty.name() == "powerhouse/packages/aside");
+    let repair = repair.next().context("the work that tries it again")?;
+    ensure!(repair.pass(&Budget::new(1, 1)).await.is_err());
+    storage.away.store(false, SeqCst);
+    // The lost one does not hold up the others.
+    let error = repair.pass(&Budget::new(1, 1)).await.err();
+    let error = format!("{:#}", error.context("a package is lost")?);
+    ensure!(error.contains("the package lost"), "{error}");
+    assert_eq!(ready(&services).await?, aside[..1]);
+    let remove = r#"mutation{Packages{uninstallPackage(name:"lost")}}"#;
+    graphql(&services, &token, remove).await?;
+    repair.pass(&Budget::new(1, 1)).await?;
+    ensure!(ready(&services).await?.is_empty());
+    let answer = graphql(&services, &token, "{notes}").await?;
+    assert_eq!(answer, json!({"notes":"from an isolate"}));
+
+    // A new version replaces the old one while the server runs.
+    let (next, archive) = packed("notes", &["subgraph"])?;
+    let (status, text) = upload(&services, Some(&token), &next, &archive).await?;
+    assert_eq!(status, 200, "{text}");
+    ensure!(names(&services).contains("notes/clean"));
+    graphql(&services, &token, INSTALL).await?;
+    ensure!(!names(&services).contains("notes/clean"));
+    let remove = r#"mutation{Packages{uninstallPackage(name:"notes")}}"#;
+    graphql(&services, &token, remove).await?;
+    ensure!(graphql(&services, &token, "{notes}").await.is_err());
+    services.close().await?;
+    runtime.close().await
 }

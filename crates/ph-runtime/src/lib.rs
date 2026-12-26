@@ -45,6 +45,8 @@ mod shutdown;
 pub use shutdown::{shutdown_signal, unless_stopped};
 #[cfg(feature = "native")]
 mod storage;
+mod uploads;
+pub use uploads::Uploads;
 mod writer;
 use anyhow::{Result, ensure};
 pub use management::{

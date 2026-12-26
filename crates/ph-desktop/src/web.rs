@@ -43,7 +43,7 @@ pub(crate) fn linux_options(
         parts.any(|item| item.kind == "editor")
     };
     // The person can install these while the window is open.
-    let offered = manager.available().into_iter();
+    let offered = manager.offered().into_iter();
     let mut offered = offered.filter_map(|item| manager.approved(&item.package.name));
     let runs = manager.packages().iter().any(|package| edits(package));
     if runs || x11() && offered.any(|package| edits(&package)) {

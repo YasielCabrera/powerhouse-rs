@@ -1,7 +1,7 @@
 use super::Config;
 use anyhow::{Context, Result, anyhow};
 use ph_model::{Model, Registry};
-use ph_packages::{PackageLoader, Starting, VerifiedPackage, verify_to_start};
+use ph_packages::{PackageFiles, PackageLoader, Starting, VerifiedPackage, verify_to_start};
 use ph_sdk::{ModelReport, reactor::ReadOnlyModel};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,6 +20,10 @@ pub struct Catalog {
     pub starting: Vec<Starting>,
     /// The packages that this start runs without.
     pub aside: Vec<Aside>,
+    /// A package that cannot start joins `aside`, and is not an error.
+    pub lenient: bool,
+    /// Where the server keeps uploaded packages. See [`crate::Models`].
+    pub files: Option<Arc<dyn PackageFiles>>,
 }
 /// A package that was installed, and that this start cannot use. Its documents
 /// are read only.
@@ -152,7 +156,9 @@ pub(crate) fn load(
         registry,
         packages,
         starting,
+        lenient: aside.is_some(),
         aside: aside.unwrap_or_default(),
+        files: None,
     })
 }
 

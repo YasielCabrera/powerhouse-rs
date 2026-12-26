@@ -509,6 +509,47 @@ impl Packages {
             tracing::info!(package, installed, "followed another server");
         }
     }
+    /// Serve the installed packages that this start runs without. As at the
+    /// start, models do not need the code beside them, and a package that
+    /// fails does not stop the others.
+    pub async fn repair(&self) -> Result<()> {
+        let mut failed = Ok(());
+        for name in self.manager().aside() {
+            let packages = self.clone();
+            let wanted = name.clone();
+            let models = self.exclusive(async move { packages.repair_models(&wanted).await });
+            match models.await {
+                Ok(Some(package)) => {
+                    if let Err(error) = Box::pin(self.start_late(&package)).await {
+                        self.set_aside(&name, error);
+                    }
+                    tracing::info!("the package {name} runs again");
+                }
+                Ok(None) => {}
+                // It can also need the models of another one, which comes later.
+                Err(error) => failed = Err(error.context(format!("the package {name}"))),
+            }
+        }
+        failed
+    }
+    async fn repair_models(&self, name: &str) -> Result<Option<Arc<VerifiedPackage>>> {
+        self.open()?;
+        let reactor = &self.0.reactor;
+        let Some(change) = self.manager().repair(reactor, name).await? else {
+            return Ok(None);
+        };
+        if let Some(site) = &self.0.site {
+            site.check(&change.registry)?;
+        }
+        let package = change.new.clone();
+        let schema = self.routes(&change, None)?;
+        let publish = || {
+            schema.publish();
+        };
+        change.commit(reactor, || self.open(), publish).await?;
+        self.0.host.omitted.forget(name);
+        Ok(package)
+    }
     fn open(&self) -> Result<()> {
         ensure!(self.0.running.load(Ordering::Acquire), "server closing");
         Ok(())
@@ -572,7 +613,6 @@ impl Packages {
             site.check(&change.registry)?;
         }
         let name = change.info.name.clone();
-        let replaces = change.old.is_some();
         let next = match &change.new {
             Some(package) => {
                 let failures = self.0.failures.strict();
@@ -592,9 +632,7 @@ impl Packages {
                 }
             })
             .await?;
-        if replaces {
-            self.0.host.omitted.forget(&name);
-        }
+        self.0.host.omitted.forget(&name);
         if let Some(old) = stopped
             && let Err(e) = old.stop(self.0.timeout).await
         {

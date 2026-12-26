@@ -8,7 +8,7 @@ use crate::{
     place::{Code, Parts, Place},
     plugins::{Hook, Pipeline, Plugin},
     provision::{self, Provision},
-    remotes, renown, workflows,
+    remotes, renown, uploads, workflows,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -358,7 +358,7 @@ impl Installation {
                 true
             }
         });
-        let available = runtime.manager.available();
+        let available = runtime.manager.available().await?;
         provision.check_names(|name| {
             available.iter().any(|known| known.package.name == name)
                 || runtime.packages.iter().any(|package| package.name == name)
@@ -613,6 +613,7 @@ impl Installation {
             || !config.node.catalog.is_empty()
             || config.node.development.is_some()
             || (provision.hosted() && !runtime.packages.is_empty())
+            || runtime.manager.uploads().is_some()
         {
             tasks.push(Arc::new(priority.clone()));
             runners = runners
@@ -653,6 +654,13 @@ impl Installation {
         let count = graphs.len();
         graphs.extend(managed.restore().await?);
         tasks.extend(managed.late()?);
+        if let Some(uploads) = runtime.manager.uploads() {
+            tasks.push(Arc::new(Duties::one(uploads.unused(), changes)));
+            if !runtime.manager.aside().is_empty() {
+                let repair = uploads::Repair(managed.clone());
+                tasks.push(Arc::new(Duties::one(repair, changes)));
+            }
+        }
         builder.mount(Arc::new(managed.clone()))?;
         let inspection = inspection::Inspector::new(
             config,
@@ -705,6 +713,9 @@ impl Installation {
         )?);
         if let Some(hooks) = workflow_routes {
             router = router.merge(hooks);
+        }
+        if let Some(uploads) = runtime.manager.uploads() {
+            router = router.merge(uploads::router(host.clone(), uploads.clone()));
         }
         let attachments = if let Some(routes) = attachment_routes {
             let service = routes.service.clone();
@@ -902,7 +913,7 @@ fn plain_too_large(response: &axum::response::Response) -> bool {
             .is_none_or(|kind| kind.as_bytes().starts_with(b"text/plain"))
 }
 fn path_of_upload(path: &str) -> bool {
-    path.starts_with("/attachments/reservations/")
+    path.starts_with("/attachments/reservations/") || path.starts_with(uploads::PATH)
 }
 #[cfg(feature = "native")]
 impl Attachments {
