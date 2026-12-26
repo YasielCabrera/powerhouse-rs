@@ -130,6 +130,9 @@ pub(crate) async fn join(
         let fence = hold(store, &mut batch, now, lease.expires_at_ms).await?;
         match store.commit(batch).await {
             Err(error) if raced(&error) => {}
+            // The batch reached a busy database after the end of this lease,
+            // and changed nothing.
+            Err(StoreError::LeaseLost(lost)) if lost == name => {}
             result => return result.map(|_| Held { lease, fence }),
         }
     }
@@ -647,5 +650,64 @@ impl Turn for Mine {
     }
     async fn give_back(&self) {
         self.1.give_back(&self.0, Commit::default()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ph_store::{Entry, Event, Keys, MemoryStore, Record, Result, Snapshot, Stream, Visitor};
+
+    /// A commit gets here ten seconds after the first look at the clock.
+    #[derive(Default)]
+    struct Busy(MemoryStore, AtomicBool);
+    #[ph_rt::async_trait]
+    impl Store for Busy {
+        async fn now_ms(&self) -> Result<u64> {
+            let late = if self.1.swap(true, SeqCst) { 0 } else { 10_000 };
+            Ok(self.0.now_ms().await? - late)
+        }
+        async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
+            self.0.get(namespace, key).await
+        }
+        async fn commit(&self, batch: Commit) -> Result<Receipt> {
+            self.0.commit(batch).await
+        }
+        async fn scan(&self, _: &str, _: &str, _: Option<&str>, _: u32) -> Result<Vec<Entry>> {
+            unimplemented!()
+        }
+        async fn visit(&self, _: &[Keys<'_>], _: Visitor<'_>) -> Result<()> {
+            unimplemented!()
+        }
+        async fn stream(&self, _: &Stream, _: u64, _: u32) -> Result<Vec<Event>> {
+            unimplemented!()
+        }
+        async fn document(&self, _: &str, _: &str, _: u64, _: u32) -> Result<Vec<Event>> {
+            unimplemented!()
+        }
+        async fn feed(&self, _: u64, _: u32) -> Result<Vec<Event>> {
+            unimplemented!()
+        }
+        async fn head(&self) -> Result<u64> {
+            unimplemented!()
+        }
+        async fn is_purged(&self, _: &str) -> Result<bool> {
+            unimplemented!()
+        }
+        async fn export(&self) -> Result<Snapshot> {
+            unimplemented!()
+        }
+        async fn restore(&self, _: Snapshot) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_instance_starts_on_a_busy_database() -> Result<()> {
+        let store = Busy::default();
+        let ttl = LEASE.as_millis() as u64;
+        let held = join(&store, "a server", ttl, Role::All).await?;
+        assert_eq!(store.0.lease(&held.lease.name).await?, Some(held.lease));
+        Ok(())
     }
 }
