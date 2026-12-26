@@ -22,7 +22,7 @@ pub enum LocalMessage {
         collection_id: String,
         filter: Filter,
         since_ordinal: u64,
-        manifest: Option<Manifest>,
+        manifest: Option<Box<Manifest>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reply: bool,
     },
@@ -108,7 +108,7 @@ impl LocalChannel {
             collection_id: ch.collection_id.clone(),
             filter: ch.filter.clone(),
             since_ordinal: ch.progress.processed,
-            manifest: Some(self.manager.manifest().clone()),
+            manifest: Some(Box::new(self.manager.manifest().clone())),
             reply,
         }
     }
@@ -165,6 +165,7 @@ impl LocalChannel {
                     );
                 }
                 ch.ack(since_ordinal)?;
+                let manifest = manifest.map(|manifest| *manifest);
                 let changed = ch.peer != manifest;
                 ch.negotiate(manifest)?;
                 next.peer = Some(channel_id);

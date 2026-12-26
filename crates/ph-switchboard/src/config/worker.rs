@@ -103,6 +103,10 @@ const MARKS: &[(&str, Mark)] = &[
         NoMeaning("the platform has the connections"),
     ),
     (
+        "server.limits.platform",
+        NoMeaning("a Worker has the limits of its own platform"),
+    ),
+    (
         "authorization.ownerClaim",
         OtherForm(
             "the first stranger who signs in would own the server. Name the administrators in authorization.admins",

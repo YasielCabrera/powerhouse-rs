@@ -450,6 +450,7 @@ if (pg && !ignored) {
     "startup_postgres::",
     "identity_store::",
     "fleet::",
+    "platform::",
   );
   cargo(
     "TypeScript server in PostgreSQL",

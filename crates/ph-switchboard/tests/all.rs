@@ -3,6 +3,8 @@
 mod ai;
 mod anonymous;
 mod attachments;
+#[path = "support/cloud.rs"]
+mod cloud;
 mod drives;
 mod error_reports;
 mod fleet;
@@ -36,6 +38,7 @@ mod package_subscriptions;
 mod package_types;
 mod parts;
 mod peer_failures;
+mod platform;
 mod plugins;
 #[path = "support/probe.rs"]
 mod probe;
