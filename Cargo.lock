@@ -5432,8 +5432,10 @@ dependencies = [
  "flate2",
  "futures",
  "heck",
+ "http-body",
  "hyper",
  "hyper-util",
+ "js-sys",
  "opentelemetry",
  "ph-drive",
  "ph-examples",
@@ -5461,6 +5463,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "uuid",
+ "wasm-bindgen-test",
  "zeroize",
 ]
 
@@ -9306,14 +9309,12 @@ dependencies = [
  "futures-util",
  "http 1.6.0",
  "http-body",
- "http-body-util",
  "pin-project-lite",
  "tokio",
  "tokio-util",
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 

@@ -15,20 +15,17 @@ use ph_sdk::CancellationToken;
 use std::{
     collections::BTreeMap,
     io,
+    net::SocketAddr,
     pin::{Pin, pin},
     sync::{Arc, Mutex, MutexGuard},
     task::{Context as Poller, Poll},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
 };
 use tower::ServiceExt;
-
-/// The address of the other end of the connection.
-#[derive(Clone, Copy)]
-pub(super) struct Peer(pub SocketAddr);
 
 /// Connections without a request, ordered by when they started to wait.
 #[derive(Default)]
@@ -301,7 +298,7 @@ async fn answer(
     }
     let active = Active(turn);
     let mut request = request.map(Body::new);
-    request.extensions_mut().insert(Peer(address));
+    request.extensions_mut().insert(Peer(address.ip()));
     let mut response = router.oneshot(request).await.unwrap_or_else(|e| match e {});
     let upgraded = response.status() == StatusCode::SWITCHING_PROTOCOLS;
     let kind = response.headers().get(header::CONTENT_TYPE);
