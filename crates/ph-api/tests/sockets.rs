@@ -2,7 +2,10 @@
 use anyhow::{Context, Result, ensure};
 use futures::{SinkExt, StreamExt};
 use ph_api::{Api, Host, json, sdk::Reactor, serve};
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -128,5 +131,29 @@ async fn both_protocols_speak_over_a_real_socket() -> Result<()> {
         "{head}"
     );
     drop(stream);
+    server.stop().await
+}
+
+/// The answer and its end are two small messages. The second one must not wait
+/// for the client to confirm the first one.
+#[tokio::test]
+async fn a_second_small_message_follows_at_once() -> Result<()> {
+    let host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    let server = serve(Api::new(host)?, "127.0.0.1:0".parse()?).await?;
+    let (mut socket, _) = open(server.address, &["graphql-transport-ws"]).await?;
+    socket.send(Message::text(INIT)).await?;
+    socket.next().await.context("closed")??;
+    let mut waits = vec![];
+    for _ in 0..41 {
+        let start = r#"{"id":"1","type":"subscribe","payload":{"query":"{__typename}"}}"#;
+        socket.send(Message::text(start)).await?;
+        socket.next().await.context("closed")??;
+        let first = Instant::now();
+        let second = socket.next().await.context("closed")??;
+        ensure!(second.to_text()?.contains("complete"), "{second}");
+        waits.push(first.elapsed());
+    }
+    waits.sort();
+    ensure!(waits[20] < Duration::from_millis(20), "{waits:?}");
     server.stop().await
 }
