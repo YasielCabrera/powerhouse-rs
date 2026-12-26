@@ -163,7 +163,7 @@ struct Wait;
 impl Action for Wait {
     async fn execute(&self, call: Call<'_>) -> Result<Outcome, Failure> {
         if call.input["value"] == "slow" {
-            tokio::time::sleep(Duration::from_millis(3300)).await;
+            ph_rt::time::sleep(Duration::from_millis(3300)).await;
         }
         Ok(Outcome::next(call.input["value"].clone()))
     }

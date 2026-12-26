@@ -9,6 +9,7 @@ use crate::{
     redact::{Known, is_marked, marks, unavailable, was_marked, withhold},
     template::UNAVAILABLE_VALUE,
 };
+use ph_rt::time::Instant;
 use ph_secrets::{RUN_VALUES, Vault};
 use ph_store::{Commit, Store};
 use std::{
@@ -16,7 +17,6 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
-use tokio::time::Instant;
 
 /// `<run>/trigger`, `<run>/step/<index>`, `<run>/resume/<id>`, `<run>/known`
 /// and `<run>/early/<id>`, or `batch/<id>/` for what a trigger found.

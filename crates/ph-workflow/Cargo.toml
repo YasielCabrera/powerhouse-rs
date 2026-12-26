@@ -9,9 +9,9 @@ license.workspace = true
 oauth2 = {version="5.0.0",default-features=false}
 ph-http={path="../ph-http"}
 base64.workspace=true
-hostname = "0.4"
+hostname = { version = "0.4", optional = true }
 ph-secrets={path="../ph-secrets"}
-axum = { workspace = true, features = ["default", "ws"] }
+axum = { workspace = true, features = ["json", "query"] }
 croner="5.1"
 semver = "1"
 chrono-tz="0.10"
@@ -33,12 +33,19 @@ serde.workspace = true
 serde_json.workspace = true
 serde_json_canonicalizer.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["fs", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "sync"] }
 uuid.workspace = true
 zeroize.workspace = true
 tracing.workspace = true
+
+[features]
+default = ["native"]
+# The name of this computer, and the files of OAuth clients.
+native = ["dep:hostname", "tokio/fs"]
+
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+axum = { workspace = true, features = ["http1", "tokio"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }
 reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 tempfile.workspace=true
 ph-store-sqlite = {path="../ph-store-sqlite"}

@@ -4,7 +4,7 @@
 use crate::{Definition, Engine, Policy, Result, Run, Value, Workflow, digest, json};
 use anyhow::{Context, bail, ensure};
 use ph_api::{Host, RequestContext};
-use ph_rt::duty::Changes;
+use ph_rt::{duty::Changes, time::Instant};
 use ph_sdk::{
     Action, Document, DocumentKey, Filter, GLOBAL, Subject,
     reactor::{event_row, is_replay},
@@ -18,7 +18,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::Mutex, time::Instant};
+use tokio::sync::Mutex;
 
 /// As in TypeScript. Nobody vouches for such a version.
 const UNSIGNED: &str = "The workflow was published unsigned or by the Switchboard itself, so it gets no reactor access while auth enforcement is on; publish it signed in";
@@ -231,7 +231,7 @@ impl Documents {
     pub async fn write(&self, id: &str, actions: Vec<Action>) -> Result<()> {
         let key = DocumentKey::main(id);
         let write = self.0.host.reactor.execute(&key, actions);
-        let job = tokio::time::timeout(RECORD, write).await;
+        let job = ph_rt::time::timeout(RECORD, write).await;
         job.context("the document did not take the change in time")??
             .ensure_applied()
     }

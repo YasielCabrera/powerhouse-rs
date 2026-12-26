@@ -526,16 +526,16 @@ impl Engine {
             }
         }
 
-        let deadline = tokio::time::Instant::now() + self.limits.step_timeout;
+        let deadline = ph_rt::time::Instant::now() + self.limits.step_timeout;
         loop {
             if let Some(lease) = self.source_lease(flow).await? {
                 return Ok((lease, Wake(self.sources_wake.clone())));
             }
             ensure!(
-                tokio::time::Instant::now() < deadline,
+                ph_rt::time::Instant::now() < deadline,
                 "the trigger of this workflow is busy"
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            ph_rt::time::sleep(Duration::from_millis(20)).await;
         }
     }
     /// Whether a workflow can be called. A trigger that is not on yet, because

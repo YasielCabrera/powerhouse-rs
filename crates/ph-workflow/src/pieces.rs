@@ -436,7 +436,7 @@ async fn rust(
         done.unwrap_or_else(|_| Err(Failure::new("WorkerError", "the trigger crashed")))
     });
     let value = match timeout {
-        Some(limit) => tokio::time::timeout(limit, work)
+        Some(limit) => ph_rt::time::timeout(limit, work)
             .await
             .unwrap_or_else(|_| Err(Failure::timeout(limit))),
         None => work.await,
@@ -569,7 +569,7 @@ impl Action for Block {
         };
         // The worker's own limit answers first, so a slow piece is stopped
         // rather than left running behind a step that has already failed.
-        let started = std::time::Instant::now();
+        let started = ph_rt::time::Instant::now();
         let reply = self
             .invoke(
                 task,

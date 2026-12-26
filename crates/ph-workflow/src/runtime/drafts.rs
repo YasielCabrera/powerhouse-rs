@@ -270,7 +270,7 @@ impl RuntimeGraph {
         if !self.engine.state(run).await?.status.terminal() {
             return Ok(());
         }
-        let end = tokio::time::Instant::now() + NOTE_LIMIT;
+        let end = ph_rt::time::Instant::now() + NOTE_LIMIT;
         while let Ok(draft) = self.draft(ctx, id).await {
             let noted = draft.tests.get(step).is_some_and(|(noted, _)| noted == run);
             if noted || !self.pause(ctx, end, NOTE_PAUSE).await? {

@@ -288,7 +288,7 @@ impl Publisher {
         ) -> Result<Option<Client>> {
             let Some(path) = path else { return Ok(None) };
             let key = format!("{id}:{kind}");
-            let bytes = match tokio::fs::read(&path).await {
+            let bytes = match read(&path).await {
                 Err(error) if error.kind() == ErrorKind::NotFound && kept.is_some() => {
                     let kept = kept.expect("checked").get(KEPT, &key).await?.value;
                     let kept = kept.context("there is no OAuth client file, and the store has no client of an earlier start")?;
@@ -370,6 +370,17 @@ impl Publisher {
             mode: "RELAY",
         })
     }
+}
+
+/// A host without files has only the clients in its store.
+async fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(feature = "native")]
+    return tokio::fs::read(path).await;
+    #[cfg(not(feature = "native"))]
+    Err(std::io::Error::new(
+        ErrorKind::NotFound,
+        path.display().to_string(),
+    ))
 }
 
 #[cfg(test)]

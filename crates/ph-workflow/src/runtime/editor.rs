@@ -83,7 +83,7 @@ impl Previews {
             let _ = before.answer.send(Err("superseded by a newer test"));
         }
         let seconds = limit.as_secs();
-        tokio::time::timeout(limit, result)
+        ph_rt::time::timeout(limit, result)
             .await
             .with_context(|| format!("No webhook delivery arrived within {seconds}s"))?
             .unwrap_or(Err("cancelled"))
