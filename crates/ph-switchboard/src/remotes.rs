@@ -271,7 +271,7 @@ impl ph_mcp::RemoteDrives for RemoteDrives {
         // Sync goes both ways. A link must not make this server send a drive
         // of its own to whoever answers there.
         let key = DocumentKey::main(&drive);
-        let local = self.client.read().bare(&key, true).await?;
+        let local = self.client.read().outline(&key, true).await?;
         if local.as_ref().is_some_and(|drive| drive.deleted()) {
             return Err(ToolError::new(
                 Code::Conflict,

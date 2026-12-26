@@ -274,7 +274,7 @@ impl Runner {
             let key = DocumentKey::from_storage_key(&name)?;
             let mut drive = Drive::joined(&key, "", at, positions);
             // It skipped a deletion that no filter selected.
-            if view.bare(&key, false).await?.is_none() {
+            if view.outline(&key, false).await?.is_none() {
                 drive.removal = self.deleted_at(&key).await?.filter(|n| *n <= at);
             }
             drives.insert(name, drive);

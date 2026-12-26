@@ -367,7 +367,7 @@ impl Tools {
                     None
                 } else {
                     let parent = target(&args)?;
-                    let found = ctx.require_bare(&parent).await;
+                    let found = ctx.outline(&parent).await;
                     let found = found.map_err(|error| refused(&ctx, &parent, error))?;
                     Some(found.header.id)
                 };

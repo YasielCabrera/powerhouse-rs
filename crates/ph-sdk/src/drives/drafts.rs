@@ -8,7 +8,7 @@ impl Client {
     /// parent happens to be a drive. Drive placements use Drive::add_draft.
     pub async fn create_under(&self, draft: &Value, parent: &DocumentKey) -> Result<WriteSet> {
         let (child, genesis) = self.prepare_document(draft)?;
-        let found = self.read().get_bare(parent).await?;
+        let found = self.read().outline(parent, false).await?;
         let found = found.with_context(|| Fault::not_found(&parent.document_id))?;
         let parent = found.key();
         let edge = Relationship::new(&parent, &child.document_id, "child");
@@ -40,7 +40,7 @@ impl Drive {
         genesis: Vec<Action>,
         changes: Vec<Action>,
     ) -> Result<WriteSet> {
-        let parent = self.client.read().get_bare(&self.key).await?;
+        let parent = self.client.read().outline(&self.key, false).await?;
         let parent = parent.with_context(|| Fault::not_found(&self.key.document_id))?;
         let parent = parent.key();
         ensure!(

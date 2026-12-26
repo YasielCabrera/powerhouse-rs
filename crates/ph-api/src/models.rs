@@ -294,7 +294,7 @@ impl Subgraph for ModelGraph {
             other => {
                 let operation = self.operations.get(other).context("unknown operation")?;
                 let doc_id = id(args, &["documentIdOrSlug", "docId"])?;
-                let doc = ctx.require_bare(&DocumentKey::main(doc_id)).await?;
+                let doc = ctx.outline(&DocumentKey::main(doc_id)).await?;
                 ensure!(doc.header.document_type == kind, mismatch(doc_id, kind));
                 let mut input = args.get("input").cloned().unwrap_or_else(|| json!({}));
                 self.without_placeholders(&operation.input, &mut input);

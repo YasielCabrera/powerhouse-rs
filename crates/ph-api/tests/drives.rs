@@ -444,3 +444,53 @@ async fn a_page_asks_for_permissions_without_the_documents() -> Result<()> {
     assert!(cursor.is_null());
     Ok(())
 }
+
+/// The store keeps the nodes of this drive apart from its state. A caller must
+/// not notice that.
+#[tokio::test]
+async fn every_answer_has_the_nodes_of_a_document_drive() -> Result<()> {
+    use system_models::document_drive;
+    // The other examples have a type with the name of this drive.
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(document_drive::model()?)?;
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let reactor = Reactor::builder(registry).store(store).build()?;
+    let client = Client::new(reactor.clone());
+    let drive = client.create_named(document_drive::ID, "Files").await?;
+    let api = Api::new(Host::open(reactor))?;
+    let id = &drive.header.id;
+    let ask = async |query: &str, actions: Value| {
+        let vars = json!({"id":id,"actions":actions});
+        ask_in("r", &api, &Identity::default(), query, vars).await
+    };
+    let add = json!([{"type":"ADD_FOLDER","scope":"global","input":{"id":"a","name":"Notes"}}]);
+    let expected = json!([{"id":"a","name":"Notes","kind":"folder","parentFolder":null}]);
+    let edit = "mutation($id:String!,$actions:[JSONObject!]!){
+        found:mutateDocument(documentIdentifier:$id,actions:$actions){state}}";
+    let rename =
+        "mutation($id:String!){found:renameDocument(documentIdentifier:$id,name:\"New\"){state}}";
+    let read = "query($id:String!){found:document(identifier:$id){document{state}}}";
+    for (query, actions) in [(edit, add), (rename, json!([])), (read, json!([]))] {
+        let mut found = ask(query, actions).await?["found"].take();
+        if let Some(document) = found.get_mut("document") {
+            found = document.take();
+        }
+        assert_eq!(found["state"]["global"]["nodes"], expected, "{query}");
+    }
+    let search = format!(
+        r#"{{findDocuments(search:{{type:"{}"}}){{items{{state}}}}}}"#,
+        document_drive::ID
+    );
+    let found = ask(&search, json!([])).await?;
+    let state = &found["findDocuments"]["items"][0]["state"];
+    assert_eq!(state["global"]["nodes"], expected);
+    // Only a caller that asks for less gets less.
+    let view = client.read();
+    let bare = view.get_bare(&drive.key()).await?.context("no drive")?;
+    assert_eq!(bare.state["global"]["nodes"], expected);
+    let outline = view.outline(&drive.key(), false).await?;
+    let outline = outline.context("no drive")?;
+    assert!(outline.state["global"].get("nodes").is_none());
+    assert_eq!(outline.header, bare.header);
+    Ok(())
+}

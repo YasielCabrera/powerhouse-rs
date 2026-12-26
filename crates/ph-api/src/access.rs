@@ -781,7 +781,7 @@ impl RequestContext {
     ) -> Result<serde_json::Value> {
         let available = model.is_none_or(|id| self.models().latest(id).is_some());
         let document = match parent {
-            Some(parent) => self.get_bare(&DocumentKey::main(parent)).await?,
+            Some(parent) => self.get_outline(&DocumentKey::main(parent)).await?,
             None => None,
         };
         self.host
@@ -797,7 +797,7 @@ impl RequestContext {
         key: &DocumentKey,
         filter: &ph_sdk::OperationFilter,
     ) -> Result<Vec<ph_sdk::reactor::Row>> {
-        let key = self.require_bare(key).await?.key();
+        let key = self.outline(key).await?.key();
         self.view.operations(&key, filter).await
     }
     pub async fn operation_page(
@@ -807,7 +807,7 @@ impl RequestContext {
         cursor: &str,
         limit: Option<u32>,
     ) -> Result<ph_reactor::OperationPage> {
-        let key = self.require_bare(key).await?.key();
+        let key = self.outline(key).await?.key();
         self.view.operation_page(&key, filter, cursor, limit).await
     }
     pub async fn job(&self, id: &str) -> Result<ph_sdk::Job> {
@@ -920,6 +920,20 @@ impl RequestContext {
         let doc = self.get_bare(key).await?;
         doc.with_context(|| Fault::not_found(&key.document_id))
     }
+    /// Like `get_bare`, for a caller that does not use the content of a drive.
+    /// The state of a document-drive has no `nodes` here.
+    pub async fn get_outline(&self, key: &DocumentKey) -> Result<Option<Document>> {
+        let k = self.host.reactor.resolve(key).await?;
+        self.leased()?;
+        if !self.can_read(&k.document_id) {
+            return Ok(None);
+        }
+        self.view.outline(&k, false).await
+    }
+    pub async fn outline(&self, key: &DocumentKey) -> Result<Document> {
+        let doc = self.get_outline(key).await?;
+        doc.with_context(|| Fault::not_found(&key.document_id))
+    }
     /// The readable relationships to a document, also after its deletion.
     pub async fn sources(&self, key: &DocumentKey) -> Result<Vec<ph_sdk::reactor::Edge>> {
         self.valid()?;
@@ -932,7 +946,7 @@ impl RequestContext {
     pub async fn find(&self, filter: &ph_sdk::Filter) -> Result<Vec<Document>> {
         self.valid()?;
         if let Some(parent) = &filter.parent_id {
-            self.require_bare(&DocumentKey::new(
+            self.outline(&DocumentKey::new(
                 parent,
                 filter.branch.as_deref().unwrap_or("main"),
             ))
@@ -959,7 +973,7 @@ impl RequestContext {
         self.valid()?;
         if let Some(parent) = &filter.parent_id {
             let branch = filter.branch.as_deref().unwrap_or("main");
-            self.require_bare(&DocumentKey::new(parent, branch)).await?;
+            self.outline(&DocumentKey::new(parent, branch)).await?;
         }
         let page = {
             let readable = self.reader();
@@ -1112,7 +1126,7 @@ impl RequestContext {
                 && a.kind != "CREATE_DOCUMENT"),
             Fault::SIGNED_ACTION_REQUIRED
         );
-        if let Some(doc) = self.get_bare(key).await? {
+        if let Some(doc) = self.get_outline(key).await? {
             ensure!(
                 doc.state["auth"]["version"] == 0,
                 Fault::SIGNED_ACTION_REQUIRED
@@ -1131,7 +1145,7 @@ impl RequestContext {
                 .all(|a| a.signer_key().is_none() && a.scope != "auth" && a.write_key(key) == *key),
             Fault::SIGNED_ACTION_REQUIRED
         );
-        let doc = self.get_bare(key).await?;
+        let doc = self.get_outline(key).await?;
         doc.context(Fault::DOCUMENT_NOT_FOUND)?;
         let candidates: Vec<_> = actions
             .iter()

@@ -1,9 +1,9 @@
-use super::{Options, not_a_drive, read, schema, views};
+use super::{Options, not_a_drive, read, refused, schema, views};
 use crate::error::{Code, Failure, ToolError};
 use anyhow::{Context, Result, bail, ensure};
 use ph_api::{RequestContext, is_drive};
 use ph_drive::Kind;
-use ph_sdk::{Action, Creation, Document, DocumentKey, DriveLayout, Fault, Outcome, model::Model};
+use ph_sdk::{Action, Creation, Document, DocumentKey, Fault, Outcome, model::Model};
 use serde_json::{Value, json};
 
 /// Only these actions go through tools of their own.
@@ -36,13 +36,17 @@ pub(crate) async fn new_document(
 
 /// The actions that file a document in a drive. Check them before the
 /// document exists, because the two commit separately.
-fn filing(
+async fn filing(
     ctx: &RequestContext,
-    drive: &Document,
+    drive: &DocumentKey,
     file: (&str, &str, &str),
     folder: Option<&str>,
 ) -> Result<Vec<Action>> {
-    let layout = DriveLayout::read(drive)?;
+    let pages = ctx.drive_pages(drive).await?;
+    let pages = pages.with_context(|| Fault::not_found(&drive.document_id))?;
+    let (id, name, model) = file;
+    // Only these nodes, because the drive can have many others.
+    let layout = pages.layout(&[id], folder).await?;
     if let Some(id) = folder {
         ensure!(
             layout
@@ -52,15 +56,14 @@ fn filing(
             ToolError::not_found(format!("Folder not found: {id}"))
         );
     }
-    let (id, name, model) = file;
     let actions = layout.attach(id, name, model, folder)?;
     ensure!(
         actions
             .iter()
-            .all(|action| ctx.can_change(&drive.header.id, &action.kind)),
+            .all(|action| ctx.can_change(&drive.document_id, &action.kind)),
         ToolError::forbidden(format!(
             "Forbidden: you may not write to {}",
-            drive.header.id
+            drive.document_id
         ))
     );
     Ok(actions)
@@ -72,14 +75,16 @@ pub(crate) async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> 
     let name = args["name"].as_str().unwrap_or_default();
     let folder = args["parentFolder"].as_str();
     let drive = if let Some(id) = args["driveId"].as_str() {
-        let doc = read(ctx, &DocumentKey::main(id)).await?;
+        let key = DocumentKey::main(id);
+        let doc = ctx.outline(&key).await;
+        let doc = doc.map_err(|error| refused(ctx, &key, error))?;
         ensure!(is_drive(&doc.header.document_type), not_a_drive(&doc));
-        filing(ctx, &doc, ("new", "new", ty), folder)?;
+        filing(ctx, &doc.key(), ("new", "new", ty), folder).await?;
         ensure!(
             doc.state["auth"]["version"].as_u64().unwrap_or(0) == 0,
             Fault::SIGNED_ACTION_REQUIRED
         );
-        Some(doc)
+        Some(doc.key())
     } else {
         ensure!(
             folder.is_none(),
@@ -94,13 +99,12 @@ pub(crate) async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> 
     let doc = new_document(ctx, ty, creation).await?;
     let id = &doc.header.id;
     let mut result = json!({"documentId":id,"documentType":ty,"revision":doc.revisions,"name":views::summary(&doc)["name"]});
-    if let Some(drive) = drive {
-        let key = drive.key();
+    if let Some(key) = drive {
         // Name the document, so that an interrupted filing can be retried
         // without a second one.
         let filed = async {
             let shown = if name.trim().is_empty() { id } else { name };
-            let actions = filing(ctx, &drive, (id, shown, ty), folder)?;
+            let actions = filing(ctx, &key, (id, shown, ty), folder).await?;
             let job = ctx.submit(&key, actions).await?.readable().await?;
             job.ensure_applied()
         };

@@ -312,7 +312,7 @@ pub struct Workspace {
 /// deletion, and an exchange would delete the drive on the server too.
 pub(crate) async fn never_deleted(client: &ph_sdk::Client, peer: &Peer) -> Result<()> {
     let drive = DocumentKey::new(&peer.drive, &peer.branch);
-    let known = client.read().bare(&drive, true).await?;
+    let known = client.read().outline(&drive, true).await?;
     if let Some(known) = known.filter(Document::deleted) {
         anyhow::bail!(
             "You deleted the drive \"{}\" on this computer, and a new connection would delete it on the server too. To get it back, clear the storage in the settings, or use another profile",
@@ -553,7 +553,7 @@ impl Workspace {
         let Some(peer) = peers.find(|p| drive.is_some_and(|d| d.document_id == p.drive)) else {
             return Ok(None);
         };
-        let doc = self.runtime.client.read().get_bare(key).await?;
+        let doc = self.runtime.client.read().outline(key, false).await?;
         let doc = doc.with_context(|| ph_wire::Fault::not_found(&key.document_id))?;
         let registry = self.runtime.reactor().registry();
         let model = registry.latest(&doc.header.document_type);
@@ -614,7 +614,7 @@ impl Workspace {
         let protected = matches!(cmd, Command::NewProtected { .. });
         match cmd {
             Command::Select(key) => {
-                let found = c.read().get_bare(&key).await?;
+                let found = c.read().outline(&key, false).await?;
                 found.with_context(|| ph_wire::Fault::not_found(&key.document_id))?;
                 prefs.selected = Some(key);
             }
@@ -631,7 +631,7 @@ impl Workspace {
             }
             Command::Location { drive, folder } => {
                 if let Some(key) = &drive {
-                    let found = c.read().get_bare(key).await?;
+                    let found = c.read().outline(key, false).await?;
                     let d = found.with_context(|| ph_wire::Fault::not_found(&key.document_id))?;
                     // The next snapshot opens the drive itself without the
                     // folder.
