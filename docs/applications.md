@@ -285,8 +285,36 @@ let runtime = ph_runtime::Runtime::assemble(parts).await?;
 - `store` is any open `ph_store::Store`, such as the one of [ph-store-object](../crates/ph-store-object) in a Durable Object. **Nobody else may write to it.** There is no lease here, so the platform must guarantee this.
 - `secret` and `account` are the values of [`PH_RENOWN_PRIVATE_KEY` and `PH_ACCOUNT_CREDENTIAL`](operations.md#keep-the-identity-in-the-store), the second one as parsed JSON. This start reads no environment variable. Without `account`, the account in the store counts. The accepted credentials and the owner are always in the store.
 - `registry` has the models of the application. The settings add the bundled ones and the declared drives, as in a native program. Settings for a database, the lease or `recordCacheMb` have no effect, so each repeated read goes to the store. The files that the settings list, such as `packages`, must be readable.
-- The runtime starts no timer, because a timer keeps a serverless host awake. Call `runtime.reactor().prune_receipts(…)` now and then to [delete old job receipts](operations.md#storage-growth-and-cleanup). A native program does this by itself.
-- Without the feature `native`, no package can run in Node, and there are no sessions that exchange files with a peer. `Peer::sync` exchanges operations.
+- The runtime starts no timer, because a timer keeps a serverless host awake. The host [calls the background work](#call-the-background-work) itself. A native program does this without help.
+- Without the feature `native`, no package can run in Node.
+
+### Call the background work
+
+A server has work that nobody asks for with a request: it deletes old job receipts, asks its peers for changes, and starts a workflow at its time. A host that sleeps between two requests gets this work from `runtime.duties()`. The attachment service, a processor and the workflow engine have `duties()` too, and `Embedded::duties()` has all of a mounted Switchboard. Each [`Duty`](../crates/ph-rt/src/duty.rs) does one limited pass and tells when it is due again:
+
+```rust
+use ph_rt::duty::{Budget, Next};
+
+let duties = runtime.duties();
+for duty in &duties {
+    // At most 100 documents, runs or files, and 2,000 rows of the store.
+    match duty.pass(&Budget::new(100, 2_000)).await? {
+        Next::Now => { /* The budget ended first. Come back soon. */ }
+        Next::At(time) => { /* Set an alarm for this time. */ }
+        Next::Change(time) => { /* After the next commit, or at this time. */ }
+    }
+}
+```
+
+- **Ask for the duties once in each process, and keep them.** They remember where they were, and some have work in progress.
+- **Call each duty once after a start**, and then at its time. The time is a time of the day, so the host can store it under `duty.name()`. A pass can come too early or twice without harm.
+- **A commit is news for each duty that answered `Change`.** The host owns the store, so it knows about each commit. `runtime.reactor().growth()` tells about them inside the process.
+- `duty.woken()` ends when something else made work, such as a new erasure request. Then the duty is due at once.
+- To stop, cancel the token of `Budget::stopped_by`, wait for the pass, and call `duty.close()`. Do not drop a pass that runs.
+- `ph_rt::duty::run_all` is the loop of a native program. It sleeps until a duty is due, and wakes for changes and news.
+- `Embedded::duties()` does not have the work of packages that an operator installed, and of drives that `addRemoteDrive` connected.
+
+A task of an application can also name its duties. Implement `Task::duties`, or make the task with `ph_extensions::Duties`.
 
 ### Follow changes without a gap
 
