@@ -1,12 +1,13 @@
 use crate::{
-    Change, Document, DocumentKey, Event, HEAD, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor,
-    State, SubjectBindings, VIEW,
+    Change, Document, DocumentKey, HEAD, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor, State,
+    SubjectBindings, VIEW,
     admission::check_signature,
     check::{SavedRows, rebuilt_through},
     conflict,
     execution::Head,
     index::Index,
     links::{ChangedEdges, Published, difference},
+    news::Told,
     over_limit,
     protocol::SETTINGS,
     readonly::is_unavailable,
@@ -27,6 +28,53 @@ pub(crate) struct Publication {
     previous: Option<Document>,
     document: Document,
     edges: ChangedEdges,
+}
+impl Publication {
+    /// The events for the subscribers. `edges` says which links started and
+    /// which ones ended.
+    pub(crate) fn told(&self) -> Vec<Told> {
+        let (old, new) = (self.previous.as_ref(), &self.document);
+        let changed = &self.edges;
+        if !new.ready() || (old == Some(new) && changed.is_empty()) {
+            return vec![];
+        }
+        let mut told = vec![];
+        let change = if new.deleted() {
+            Change::Deleted
+        } else if old.is_none_or(|d| !d.ready()) {
+            Change::Created
+        } else {
+            Change::Updated
+        };
+        let edges = changed.len() as u32;
+        for ((id, _), added) in changed {
+            let (child, parent) = match added {
+                true => (Change::ChildAdded, Change::ParentAdded),
+                false => (Change::ChildRemoved, Change::ParentRemoved),
+            };
+            told.push(Told::Document(new.key(), child, Some(id.clone())));
+            let key = DocumentKey::new(id, &new.header.branch);
+            told.push(Told::Document(key, parent, Some(new.header.id.clone())));
+        }
+        // An add/remove already delivered a relationship notification.
+        // Distinguish an edge-only commit from a mixed batch, which also
+        // changes another revision (or edits metadata on an existing edge).
+        let edge_only = edges != 0
+            && change == Change::Updated
+            && old.is_some_and(|prior| {
+                new.revision(ph_wire::DOCUMENT)
+                    .checked_sub(prior.revision(ph_wire::DOCUMENT))
+                    == Some(edges)
+                    && new
+                        .revisions
+                        .iter()
+                        .all(|(scope, n)| scope == ph_wire::DOCUMENT || prior.revision(scope) == *n)
+            });
+        if !edge_only {
+            told.push(Told::Document(new.key(), change, None));
+        }
+        told
+    }
 }
 
 impl Reactor {
@@ -144,6 +192,9 @@ impl Reactor {
         }
         index.finish(&mut batch).await?;
         job.status = JobStatus::ReadReady;
+        if self.shares() {
+            job.told = changes.iter().flat_map(Publication::told).collect();
+        }
         batch
             .guard(JOB, id, rev)
             .put(JOB, id, json!(job))
@@ -208,8 +259,8 @@ impl Reactor {
         changes: Vec<Publication>,
     ) {
         let started = ph_rt::time::Instant::now();
-        for change in changes {
-            self.changes(change.previous.as_ref(), &change.document, change.edges);
+        for event in changes.iter().flat_map(Publication::told) {
+            self.emit(event.into());
         }
         self.observe(crate::Observation::Published {
             id: &job.id,
@@ -219,63 +270,6 @@ impl Reactor {
         });
         job.notify(self);
     }
-    /// Both documents come without their links. `changed` says which ones
-    /// started and which ones ended.
-    fn changes(&self, old: Option<&Document>, new: &Document, changed: ChangedEdges) {
-        if !new.ready() || (old == Some(new) && changed.is_empty()) {
-            return;
-        }
-        let change = if new.deleted() {
-            Change::Deleted
-        } else if old.is_none_or(|d| !d.ready()) {
-            Change::Created
-        } else {
-            Change::Updated
-        };
-        let edges = changed.len() as u32;
-        for ((id, _), added) in changed {
-            self.emit(Event::Document {
-                key: new.key(),
-                change: if added {
-                    Change::ChildAdded
-                } else {
-                    Change::ChildRemoved
-                },
-                related: Some(id.clone()),
-            });
-            self.emit(Event::Document {
-                key: DocumentKey::new(id, &new.header.branch),
-                change: if added {
-                    Change::ParentAdded
-                } else {
-                    Change::ParentRemoved
-                },
-                related: Some(new.header.id.clone()),
-            });
-        }
-        // An add/remove already delivered a relationship notification.
-        // Distinguish an edge-only commit from a mixed batch, which also
-        // changes another revision (or edits metadata on an existing edge).
-        let edge_only = edges != 0
-            && change == Change::Updated
-            && old.is_some_and(|prior| {
-                new.revision(ph_wire::DOCUMENT)
-                    .checked_sub(prior.revision(ph_wire::DOCUMENT))
-                    == Some(edges)
-                    && new
-                        .revisions
-                        .iter()
-                        .all(|(scope, n)| scope == ph_wire::DOCUMENT || prior.revision(scope) == *n)
-            });
-        if !edge_only {
-            self.emit(Event::Document {
-                key: new.key(),
-                change,
-                related: None,
-            });
-        }
-    }
-
     /// This number moves when a stored document changed without a new operation.
     /// A caller that remembers what it read from documents then reads again.
     pub async fn rebuilds(&self) -> Result<u64> {
@@ -361,12 +355,20 @@ impl Reactor {
                 && self
                     .write_members(&key.document_id, &p.membership, false, &mut batch)
                     .await?;
-            match self.commit_heads(batch).await {
+            let change = Publication {
+                previous: previous.map(|(document, _)| document),
+                document: head.document,
+                edges,
+            };
+            let told = change.told();
+            match self.commit_heads(batch, &told).await {
                 Err(e) if e.is_conflict() => continue,
                 Err(e) => return Err(e.into()),
                 Ok(_) => {
                     self.0.states.forget(&key.document_id);
-                    self.changes(previous.as_ref().map(|(old, _)| old), &head.document, edges);
+                    for event in told {
+                        self.emit(event.into());
+                    }
                     if regrouped {
                         self.refresh_later().await;
                     }

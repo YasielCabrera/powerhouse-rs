@@ -2,7 +2,8 @@ use crate::execution::Head;
 use crate::{
     Action, BATCH, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
     Operation, PROJECT, QUEUE, Reactor, State, Subject, admission::Input, conflict, is_outage,
-    over_limit, receipts::Logged, refusal, states::Kept, wait,
+    news::Told, over_limit, readonly::is_unavailable, receipts::Logged, refusal, states::Kept,
+    wait,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_model::ModelError;
@@ -117,6 +118,9 @@ pub struct Job {
     /// The next attempt starts at this time, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) retry_at: Option<i64>,
+    /// What to tell the followers in every process of the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) told: Vec<Told>,
 }
 impl Job {
     pub fn key(&self) -> DocumentKey {
@@ -137,6 +141,7 @@ impl Job {
             meta,
             failed_attempts: vec![],
             retry_at: None,
+            told: vec![],
         }
     }
     pub fn missing(id: &str) -> Self {
@@ -313,7 +318,7 @@ impl WriteHandle {
     }
     pub async fn wait_status(&self, readable: bool) -> Result<Job> {
         let start = Instant::now();
-        let mut events = self.reactor.subscribe();
+        let mut events = self.reactor.0.events.subscribe();
         loop {
             let info = self.info().await?;
             if info.status == JobStatus::Failed
@@ -404,6 +409,7 @@ impl Reactor {
         if !self.complete(&mut job).await? {
             return Ok(None);
         }
+        job.told.clear();
         self.note_running(&mut job);
         if job.meta.batch_job_ids.is_empty() {
             if let Some(meta) = known.filter(|m| m.batch_id == job.meta.batch_id) {
@@ -762,6 +768,9 @@ impl Reactor {
                         batch.guards.extend(views.guards);
                         batch.changes.extend(views.changes);
                         job.status = JobStatus::ReadReady;
+                        if self.shares() {
+                            job.told = change.told();
+                        }
                         published = Some((change, began.elapsed()));
                     }
                     Err(err) if is_outage(&err) || conflict(&err) => return Err(err),
@@ -772,6 +781,8 @@ impl Reactor {
                 }
             }
             Err(err) if is_outage(&err) => return Err(err),
+            // Another process can have the model. The write waits for it.
+            Err(err) if self.shares() && is_unavailable(&err) => return Ok(Turn::Idle),
             Err(err) => {
                 // No partial operations, aliases or derived state survive an
                 // unsuccessful decision. Only the job and FIFO move forward.
@@ -806,6 +817,7 @@ impl Reactor {
             // The result does not fit in the store. The failure always does.
             Err(err) if refusal::is_refused(&err) && job.status != JobStatus::Failed => {
                 self.fail_job(&mut job, err);
+                job.told.clear();
                 made.clear();
                 published = None;
                 self.store_finished(&finished, &job, Commit::default())
@@ -905,7 +917,7 @@ impl Reactor {
                 }
             }
         }
-        let receipt = self.commit_heads(batch).await?;
+        let receipt = self.commit_heads(batch, &[]).await?;
         Ok((wake, receipt.ordinals))
     }
 
@@ -943,7 +955,14 @@ impl Reactor {
     /// projections from a crash between commit and publication. Jobs that wait
     /// for another attempt go on in the background, and so do the documents
     /// that wait for a changed group.
+    ///
+    /// With a shared store, the work can belong to another process that runs
+    /// now. Then [`Reactor::take_over`] does this for a process that ended.
     pub async fn recover(&self) -> Result<usize> {
+        if self.shares() {
+            self.verify_profile().await?;
+            return Ok(0);
+        }
         let (count, later) = self.run_unfinished().await?;
         self.refresh_later().await;
         for key in later {
@@ -954,6 +973,14 @@ impl Reactor {
     /// Run what can run now, and then no more. Jobs that wait for another
     /// attempt stay in the store for the next start.
     pub async fn finish(&self) -> Result<usize> {
+        if self.shares() {
+            // The others go on with the rest.
+            while self.is_busy() && self.store().writable() {
+                wait(10).await;
+            }
+            self.pause_queue();
+            return Ok(0);
+        }
         let (count, _) = self.run_unfinished().await?;
         self.pause_queue();
         Ok(count)

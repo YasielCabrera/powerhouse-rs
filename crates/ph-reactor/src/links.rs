@@ -30,7 +30,7 @@ pub(crate) const TYPES: &str = "reactor.type";
 /// The version of the stored records, beside the replay profile. An earlier
 /// release refuses a version that it does not know.
 pub(crate) const RECORDS: &str = "records";
-pub(crate) const VERSION: u32 = 6;
+pub const VERSION: u32 = 6;
 /// The version before the nodes of a document-drive were apart from its state,
 /// and before an equal name kept the reason for its number. The one before it
 /// had no summaries of the documents in the index of the last changes.

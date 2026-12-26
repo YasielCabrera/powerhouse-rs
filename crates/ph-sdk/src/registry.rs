@@ -221,10 +221,20 @@ pub async fn compare_models(
 /// for missing models and releases the ones whose model returned.
 pub async fn check_models(reactor: &Reactor, policy: &ModelPolicy) -> Result<ModelReport> {
     let store = reactor.store();
-    let (batch, mut report) = compare_models(store.as_ref(), &reactor.registry(), policy).await?;
-    if !batch.changes.is_empty() {
-        store.commit(batch).await?;
-    }
+    let mut report = loop {
+        let (batch, report) = compare_models(store.as_ref(), &reactor.registry(), policy).await?;
+        if batch.changes.is_empty() {
+            break report;
+        }
+        match store.commit(batch).await {
+            // Another server that uses this store starts at the same time.
+            Err(error) if error.is_conflict() => {}
+            result => {
+                result?;
+                break report;
+            }
+        }
+    };
     if !report.missing.is_empty() {
         report.read_only = reactor.count_read_only().await?;
     }

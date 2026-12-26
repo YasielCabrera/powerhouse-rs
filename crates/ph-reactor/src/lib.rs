@@ -34,12 +34,16 @@ mod structure;
 pub use scheduler::WorkerStats;
 pub mod keyframes;
 mod links;
-pub use links::{Followed, LinkPosition};
+pub use links::{Followed, LinkPosition, VERSION as RECORDS_VERSION};
 mod maintenance;
 mod members;
 mod pages;
 pub use pages::Window;
+mod news;
 mod paging;
+mod takeover;
+pub use news::{Guardian, PARENTS, PERMISSIONS};
+pub use takeover::TakeOver;
 mod parents;
 pub use parents::ParentIndex;
 mod protocol;
@@ -211,6 +215,9 @@ pub enum Event {
         /// purge after a soft delete must not emit a second delete.
         applied_deletion: bool,
     },
+    /// Other processes changed more than this one could follow. Whoever keeps
+    /// something reads it again, as after a lag of the channel.
+    Missed,
 }
 
 /// The last part is the state that this handle uses. Only the executor works
@@ -229,6 +236,19 @@ struct LocalAuthor {
     identity: Identity,
     check: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
 }
+/// A reactor that this does not keep alive.
+#[derive(Clone)]
+pub struct WeakReactor(std::sync::Weak<Inner>, Arc<LocalAuthor>);
+impl WeakReactor {
+    pub fn upgrade(&self) -> Option<Reactor> {
+        Some(Reactor(self.0.upgrade()?, self.1.clone(), State::Durable))
+    }
+}
+impl Reactor {
+    pub fn downgrade(&self) -> WeakReactor {
+        WeakReactor(Arc::downgrade(&self.0), self.1.clone())
+    }
+}
 struct Inner {
     store: Arc<dyn Store>,
     /// See `Store::ahead`. Everything about its commits waits in `unsettled`.
@@ -238,7 +258,11 @@ struct Inner {
     model_gate: tokio::sync::RwLock<()>,
     trust: Option<Arc<dyn SignerTrust>>,
     config: Config,
+    /// What this process did, at once.
     events: broadcast::Sender<Event>,
+    /// What every process of the store did, in the order of the log.
+    followed: broadcast::Sender<Event>,
+    place: tokio::sync::Mutex<news::Place>,
     growth: ph_rt::duty::Changes,
     projections: AtomicBool,
     queue_paused: AtomicBool,
@@ -255,6 +279,9 @@ struct Inner {
     states: states::States,
     checked: checked::Checked,
     parents: std::sync::OnceLock<ParentIndex>,
+    guardians: std::sync::Mutex<Vec<Arc<dyn Guardian>>>,
+    /// One at a time applies what other processes did to the parents.
+    following: tokio::sync::Mutex<()>,
     read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
     held: std::sync::RwLock<readonly::Held>,
     /// The nodes of the drives that changed last.
@@ -313,6 +340,8 @@ impl Builder {
                 trust: self.trust,
 
                 events: broadcast::channel(1024).0,
+                followed: broadcast::channel(1024).0,
+                place: Default::default(),
                 growth: Default::default(),
                 projections: AtomicBool::new(true),
                 queue_paused: AtomicBool::new(false),
@@ -324,6 +353,8 @@ impl Builder {
                 refreshing: Default::default(),
                 refresh_waits: AtomicBool::new(false),
                 refresh_retries: AtomicBool::new(false),
+                guardians: Default::default(),
+                following: Default::default(),
                 parents: Default::default(),
                 read_only: Default::default(),
                 held: Default::default(),
@@ -405,8 +436,13 @@ impl Reactor {
         self.view(self.subject())
     }
     /// Carries identifiers only. Re-read through the current caller's View on each delivery.
+    ///
+    /// If other processes share the store, it has the events of all of them.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.0.events.subscribe()
+        match self.shares() {
+            true => self.0.followed.subscribe(),
+            false => self.0.events.subscribe(),
+        }
     }
     pub(crate) fn emit(&self, event: Event) {
         // An event also waits for those before it, to keep the order.
@@ -422,7 +458,7 @@ impl Reactor {
     }
     fn deliver(&self, event: Event) {
         let grew = match &event {
-            Event::SignatureRefused { .. } => false,
+            Event::SignatureRefused { .. } | Event::Missed => false,
             // One that did not run yet, or failed, added nothing.
             Event::Job { status, .. } => status.written(),
             Event::Document { .. } | Event::Purged { .. } => true,
@@ -438,7 +474,11 @@ impl Reactor {
                 id,
                 status: *status,
             }),
-            Event::Document { .. } | Event::Purged { .. } => {}
+            Event::Document { .. } | Event::Purged { .. } | Event::Missed => {}
+        }
+        // The log has no operation for this one, and no other process needs it.
+        if matches!(event, Event::SignatureRefused { .. }) && self.shares() {
+            let _ = self.0.followed.send(event.clone());
         }
         let _ = self.0.events.send(event);
     }

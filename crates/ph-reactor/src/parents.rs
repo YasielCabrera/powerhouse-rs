@@ -1,23 +1,26 @@
 //! Live parent links for hosts that inherit grants through `child`. Derive
 //! from the committed main branch, never from a caller's filtered projection.
 //! Registration is optional. A local-only Reactor pays no indexing cost.
-use crate::{HEAD, MAX_TRIES, Reactor, execution::Head, links};
-use ph_store::{Commit, Receipt, StoreError};
-use serde_json::Value;
+use crate::{DocumentKey, HEAD, MAX_TRIES, PARENTS, Reactor, execution::Head, links, news::Told};
+use ph_store::{Commit, Receipt, StoreError, changes};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock, RwLockWriteGuard},
 };
 
 type Links = BTreeMap<String, BTreeSet<String>>;
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Image {
+    #[serde(skip)]
     revision: u64,
     /// The replay that the targets come from.
     generation: u64,
     id: String,
     /// Only a live document on the main branch passes grants on.
     live: bool,
+    #[serde(skip)]
     targets: BTreeSet<String>,
 }
 impl Image {
@@ -50,10 +53,15 @@ impl Image {
 #[derive(Default)]
 struct State {
     sources: BTreeMap<String, Image>,
+    /// The documents that exist on another branch than `main`.
+    branched: BTreeSet<String>,
     links: Links,
     pending: BTreeMap<String, usize>,
     /// Moves with `links` and `pending`. Most commits change neither.
     version: u64,
+    /// The revision of the topic up to which this has the commits of every
+    /// process. Only with a shared store.
+    followed: Option<u64>,
 }
 impl State {
     fn install(&mut self, key: String, revision: u64, mut next: Image) {
@@ -64,7 +72,12 @@ impl State {
         {
             return;
         }
-        let old = self.sources.remove(&key).unwrap_or_default();
+        let known = self.sources.remove(&key);
+        if known.is_none() && self.followed.is_some() {
+            // Nobody could see it here before, see `ParentIndex::knows`.
+            self.version += 1;
+        }
+        let old = known.unwrap_or_default();
         if !old.children().eq(next.children()) || (old.id != next.id && !next.targets.is_empty()) {
             self.version += 1;
             for child in old.children() {
@@ -76,6 +89,12 @@ impl State {
             }
         }
         next.revision = revision;
+        let document = DocumentKey::from_storage_key(&key);
+        if let Ok(document) = document
+            && document.branch != "main"
+        {
+            self.branched.insert(document.document_id);
+        }
         self.sources.insert(key, next);
     }
     fn unlink(&mut self, child: &str, parent: &str) {
@@ -109,6 +128,23 @@ impl State {
         }
         self.sources.insert(key.to_owned(), image);
         known
+    }
+    /// Apply a commit of any process. False if the head must be read again.
+    fn follow(&mut self, step: Step) -> bool {
+        // Without a guard nobody knows which head this was.
+        let Some(from) = step.from else {
+            return false;
+        };
+        let known = self.sources.get(&step.key).map(|image| image.revision);
+        if known.is_some_and(|known| known > from) {
+            return true;
+        }
+        if from == 0 && step.next.generation == 0 {
+            self.install(step.key.clone(), 1, step.first());
+            return true;
+        }
+        // The commits between the two changed nothing here.
+        known.is_some_and(|known| self.extend(&step.key, known, from + 1, &step))
     }
     fn blocked(&self, id: &str) -> bool {
         if self.pending.is_empty() {
@@ -172,6 +208,19 @@ impl ParentIndex {
         let state = self.0.read().map_err(|_| unavailable())?;
         Ok((!state.blocked(id)).then(|| decision(&state.links)))
     }
+    /// False for a document that this process has not heard of yet, although
+    /// another one can have made it. Nobody may see it here before
+    /// [`Reactor::renew`], because it can have an owner. A process with a store
+    /// of its own knows every document.
+    pub fn knows(&self, id: &str) -> bool {
+        self.0.read().is_ok_and(|state| {
+            state.followed.is_none()
+                || state.branched.contains(id)
+                || state
+                    .sources
+                    .contains_key(&DocumentKey::main(id).storage_key())
+        })
+    }
     /// Whether a document already names this one as its child.
     pub fn has_parents(&self, id: &str) -> anyhow::Result<bool> {
         let state = self.0.read().map_err(|_| unavailable())?;
@@ -204,6 +253,15 @@ impl Reactor {
             return Ok(());
         };
         self.verify_profile().await?;
+        if self.shares() {
+            let revision = self
+                .store()
+                .get(changes::NAMESPACE, PARENTS)
+                .await?
+                .revision;
+            let _turn = self.0.following.lock().await;
+            return self.replace_parents(index, revision).await;
+        }
         let mut after = None;
         loop {
             let rows = self.store().scan(HEAD, "", after.as_deref(), 256).await?;
@@ -219,6 +277,102 @@ impl Reactor {
             }
         }
         Ok(())
+    }
+    /// Read all parents again, at least as of this revision of the topic.
+    async fn replace_parents(&self, index: &ParentIndex, mut revision: u64) -> anyhow::Result<()> {
+        loop {
+            let next = ParentIndex::default();
+            next.edit()?.followed = Some(revision);
+            if self.read_parents(&next, &mut revision).await? {
+                let mut next = std::mem::take(&mut *next.edit()?);
+                let mut state = index.edit()?;
+                next.pending = std::mem::take(&mut state.pending);
+                next.version = state.version + 1;
+                *state = next;
+                return Ok(());
+            }
+        }
+    }
+    /// The heads come in pages, and others write meanwhile. Nobody may see a new
+    /// document from a later page before its parents and its owner, so this
+    /// follows both. False if it fell too far behind.
+    async fn read_parents(&self, next: &ParentIndex, revision: &mut u64) -> anyhow::Result<bool> {
+        let mut after = None;
+        let mut done = false;
+        loop {
+            if !done {
+                let rows = self.store().scan(HEAD, "", after.as_deref(), 256).await?;
+                done = rows.len() < 256;
+                after = rows.last().map(|e| e.key.clone());
+                for row in rows {
+                    let (at, image) = self.parent_image(&row.key, row.revision, row.value).await?;
+                    next.edit()?.install(row.key, at, image);
+                }
+            }
+            let [parents, permissions] = self.news_of_rights().await?;
+            if parents == *revision {
+                if done {
+                    self.ask_guardians(permissions).await?;
+                    return Ok(true);
+                }
+                continue;
+            }
+            let known = std::mem::replace(revision, parents);
+            if !self.catch_up_parents(next, known, parents).await? {
+                return Ok(false);
+            }
+        }
+    }
+    /// Learn what every process did to the parents, up to this revision of the
+    /// topic [`PARENTS`]. Until then a grant that ended can still pass.
+    pub(crate) async fn follow_parents(&self, revision: u64) -> anyhow::Result<()> {
+        let Some(index) = self.0.parents.get() else {
+            return Ok(());
+        };
+        let followed = || anyhow::Ok(index.0.read().map_err(|_| unavailable())?.followed);
+        if followed()?.is_some_and(|known| known >= revision) {
+            return Ok(());
+        }
+        let _turn = self.0.following.lock().await;
+        let caught_up = match followed()? {
+            Some(known) if known >= revision => true,
+            Some(known) => self.catch_up_parents(index, known, revision).await?,
+            None => false,
+        };
+        if !caught_up {
+            self.replace_parents(index, revision).await?;
+        }
+        Ok(())
+    }
+    /// Apply what happened between two revisions of the topic. False if the
+    /// store does not have all of it any more.
+    async fn catch_up_parents(
+        &self,
+        index: &ParentIndex,
+        known: u64,
+        revision: u64,
+    ) -> anyhow::Result<bool> {
+        let missed = changes::since(self.store().as_ref(), PARENTS, revision, known).await?;
+        let steps = missed.and_then(|items| {
+            let items = items.into_iter().map(serde_json::from_value);
+            items.collect::<Result<Vec<Vec<Step>>, _>>().ok()
+        });
+        let Some(steps) = steps else {
+            return Ok(false);
+        };
+        let mut stale = BTreeSet::new();
+        {
+            let mut state = index.edit()?;
+            for step in steps.into_iter().flatten() {
+                let key = step.key.clone();
+                if !state.follow(step) {
+                    stale.insert(key);
+                }
+            }
+        }
+        self.reload_parents(index, stale.iter()).await?;
+        index.edit()?.followed = Some(revision);
+        Ok(true)
     }
     /// The image of a head with its targets. It can be of a later head than
     /// the one that the caller read.
@@ -253,7 +407,11 @@ impl Reactor {
         }
         Err(crate::over_limit())
     }
-    async fn reload_parents(&self, index: &ParentIndex, keys: &[String]) -> anyhow::Result<()> {
+    async fn reload_parents(
+        &self,
+        index: &ParentIndex,
+        keys: impl Iterator<Item = &String>,
+    ) -> anyhow::Result<()> {
         for key in keys {
             let record = self.store().get(HEAD, key).await?;
             let (revision, image) = match record.value {
@@ -277,7 +435,11 @@ impl Reactor {
                     return;
                 };
                 let reactor = Reactor(inner, author.clone(), crate::State::Durable);
-                match reactor.reload_parents(&index, &stale).await {
+                let read = match reactor.shares() {
+                    true => reactor.renew().await,
+                    false => reactor.reload_parents(&index, stale.iter()).await,
+                };
+                match read {
                     Ok(()) => {
                         let _ = index.release(&touched);
                         return;
@@ -288,10 +450,16 @@ impl Reactor {
         };
         ph_rt::spawn(retry);
     }
-    pub(crate) async fn commit_heads(&self, batch: Commit) -> ph_store::Result<Receipt> {
-        let Some(index) = self.0.parents.get().cloned() else {
+    /// `told` are the events of this commit that no job has.
+    pub(crate) async fn commit_heads(
+        &self,
+        batch: Commit,
+        told: &[Told],
+    ) -> ph_store::Result<Receipt> {
+        let index = self.0.parents.get().cloned();
+        if index.is_none() && !self.shares() {
             return self.store().commit(batch).await;
-        };
+        }
         let mut children = links::inherited(&batch);
         let steps = batch
             .changes
@@ -311,14 +479,31 @@ impl Reactor {
             })
             .collect::<Vec<_>>();
         if steps.is_empty() {
-            return self.store().commit(batch).await;
+            return self.commit_told(batch, told, None).await;
         }
+        let Some(index) = index else {
+            return self.commit_told(batch, told, Some(json!(steps))).await;
+        };
         let reactor = self.clone();
+        let told = told.to_vec();
         let apply = async move {
+            let shares = reactor.shares();
+            if shares {
+                // This also has the commit that made each head of the batch, so
+                // the comparison below is right.
+                let latest = reactor.renew().await;
+                latest.map_err(|error| StoreError::Backend(error.to_string()))?;
+            }
+            let mut passed = vec![];
             let touched = {
                 let mut state = index.edit()?;
                 let mut touched = BTreeSet::new();
                 for step in &steps {
+                    let old = state.sources.get(&step.key);
+                    let same = old.is_some_and(|old| step.extends(old));
+                    if !same || !step.changes.is_empty() {
+                        passed.push(step);
+                    }
                     touched.extend(step.changes.keys().cloned());
                     // Every other child can change its parents too.
                     if let Some(old) = state.sources.get(&step.key)
@@ -333,24 +518,34 @@ impl Reactor {
                 }
                 touched
             };
-            let result = reactor.store().commit(batch).await;
+            let passed = (!passed.is_empty()).then(|| json!(passed));
+            let quiet = passed.is_none();
+            let result = reactor.commit_told(batch, &told, passed).await;
             let mut stale = Vec::new();
-            if let Ok(receipt) = &result {
+            if shares {
+                if quiet && result.is_ok() {
+                    index.release(&touched)?;
+                    return result;
+                }
+                // The topic has this commit, in its place among the others.
+                if let Err(error) = reactor.renew().await {
+                    tracing::error!("the parent index is not up to date: {error:#}");
+                    reactor.reload_later(index, stale, touched);
+                    return result;
+                }
+            } else if let Ok(receipt) = &result {
                 let mut state = index.edit()?;
                 for step in steps {
                     let revision = receipt.revisions[step.position];
                     let from = step.from.unwrap_or_default();
                     if from == 0 && step.next.generation == 0 {
-                        let mut image = step.next;
-                        let added = step.changes.into_iter().filter(|(_, present)| *present);
-                        image.targets = added.map(|(child, _)| child).collect();
-                        state.install(step.key, revision, image);
+                        state.install(step.key.clone(), revision, step.first());
                     } else if !state.extend(&step.key, from, revision, &step) {
                         stale.push(step.key);
                     }
                 }
             }
-            if let Err(error) = reactor.reload_parents(&index, &stale).await {
+            if let Err(error) = reactor.reload_parents(&index, stale.iter()).await {
                 tracing::error!("the parent index is not up to date: {error:#}");
                 reactor.reload_later(index, stale, touched);
                 return result;
@@ -365,7 +560,9 @@ impl Reactor {
 }
 
 /// What one commit does to the parents of one head.
+#[derive(Serialize, Deserialize)]
 struct Step {
+    #[serde(skip)]
     position: usize,
     key: String,
     /// The revision of the head that the commit replaces.
@@ -374,6 +571,14 @@ struct Step {
     next: Image,
 }
 impl Step {
+    /// The image of a new document.
+    fn first(self) -> Image {
+        let added = self.changes.into_iter().filter(|(_, present)| *present);
+        Image {
+            targets: added.map(|(child, _)| child).collect(),
+            ..self.next
+        }
+    }
     /// Whether `changes` is all that this commit does to these parents.
     fn extends(&self, old: &Image) -> bool {
         self.next.live

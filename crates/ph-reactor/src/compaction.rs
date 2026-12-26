@@ -85,7 +85,7 @@ impl Reactor {
             batch
                 .guard(HEAD, &slot, revision)
                 .put(HEAD, &slot, json!(head));
-            match self.commit_heads(batch).await {
+            match self.commit_heads(batch, &[]).await {
                 Err(e) if e.is_conflict() => continue,
                 result => result?,
             };

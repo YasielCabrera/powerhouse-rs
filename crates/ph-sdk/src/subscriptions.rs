@@ -48,7 +48,7 @@ pub fn subscribe(view: View, key: Option<DocumentKey>, cancel: CancellationToken
             };
             match message {
                 Err(RecvError::Closed)=>break,
-                Err(RecvError::Lagged(_))=>{seen.clear();yield Update::Resync;},
+                Err(RecvError::Lagged(_))|Ok(Event::Missed)=>{seen.clear();yield Update::Resync;},
                 Ok(Event::Document{key:k,change,related}) if key.as_ref().is_none_or(|wanted|wanted==&k)=>{
                     if let Some(doc)=view.get(&k).await? {
                         let related=match related {

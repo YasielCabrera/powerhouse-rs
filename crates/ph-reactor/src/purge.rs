@@ -6,6 +6,7 @@ use crate::{
     execution::{DISPATCH, Dispatch, Head},
     index::Index,
     links::is_child,
+    news::Told,
     over_limit,
     unnamed::UNNAMED,
 };
@@ -470,7 +471,9 @@ impl Reactor {
             .purge(id)
             .put(PURGED, id, json!(record))
             .delete(ADMISSIONS, id);
-        self.commit_heads(batch).await?;
+        let kind = record.document_type().to_owned();
+        let told = Told::Purged(id.to_owned(), kind, applied_deletion);
+        self.commit_heads(batch, &[told]).await?;
         Ok((record, applied_deletion))
     }
 }
