@@ -5399,9 +5399,9 @@ dependencies = [
  "axum",
  "futures",
  "ph-api",
+ "ph-http",
  "ph-secrets",
  "regex",
- "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -5455,6 +5455,7 @@ dependencies = [
  "opentelemetry",
  "ph-drive",
  "ph-examples",
+ "ph-http",
  "ph-identity",
  "ph-model",
  "ph-policy",
@@ -5478,6 +5479,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -5537,6 +5539,7 @@ dependencies = [
  "ph-attachment-core",
  "ph-attachment-sync",
  "ph-examples",
+ "ph-http",
  "ph-identity",
  "ph-sdk",
  "ph-store",
@@ -5572,6 +5575,7 @@ dependencies = [
  "ph-connect",
  "ph-extensions",
  "ph-host",
+ "ph-http",
  "ph-identity",
  "ph-model",
  "ph-model-js",
@@ -5885,6 +5889,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ph-http"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "axum",
+ "bytes",
+ "futures",
+ "http 1.6.0",
+ "js-sys",
+ "ph-rt",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-streams",
+ "web-sys",
+]
+
+[[package]]
 name = "ph-identity"
 version = "0.1.0"
 dependencies = [
@@ -5900,10 +5928,10 @@ dependencies = [
  "k256",
  "p256",
  "pbkdf2",
+ "ph-http",
  "ph-policy",
  "ph-rt",
  "ph-store",
- "reqwest",
  "rustix 1.1.6",
  "scrypt",
  "serde",
@@ -6541,13 +6569,13 @@ dependencies = [
  "js-sys",
  "ph-api",
  "ph-examples",
+ "ph-http",
  "ph-identity",
  "ph-rt",
  "ph-sdk",
  "ph-store-sqlite",
  "ph-sync",
  "ph-wire",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -6557,9 +6585,6 @@ dependencies = [
  "tracing",
  "url",
  "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-streams",
- "web-sys",
 ]
 
 [[package]]
@@ -6688,6 +6713,7 @@ dependencies = [
  "ph-api",
  "ph-examples",
  "ph-extensions",
+ "ph-http",
  "ph-identity",
  "ph-sdk",
  "ph-secrets",

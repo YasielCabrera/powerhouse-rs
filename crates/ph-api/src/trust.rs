@@ -9,7 +9,7 @@ use axum::{
     middleware::{Next, from_fn},
     response::Response,
 };
-use reqwest::Url;
+use ph_http::Url;
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr},

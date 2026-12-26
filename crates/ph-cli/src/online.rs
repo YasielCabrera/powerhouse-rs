@@ -2,9 +2,9 @@
 //! policy and its key apply, and no local store is open.
 use crate::{Command, Document as Task, Drive, batch, shared::Shared};
 use anyhow::{Context, Result, bail, ensure};
+use ph_http::Url;
 use ph_remote::{Client, Document, DocumentKey, Filter, Graphql, Parent, Propagation, drive};
 use ph_sync_graphql::Refused;
-use reqwest::Url;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
 
@@ -211,10 +211,7 @@ pub async fn run(server: &Server, command: Command, branch: &str) -> Result<Valu
             None => error,
         });
     }
-    if error
-        .downcast_ref::<reqwest::Error>()
-        .is_some_and(|e| e.is_connect())
-    {
+    if let Some(ph_http::Error::Unreachable(..)) = error.downcast_ref() {
         return Err(error.context(format!("no server answers at {}", server.base)));
     }
     Err(error)

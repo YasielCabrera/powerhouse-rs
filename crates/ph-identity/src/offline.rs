@@ -65,6 +65,7 @@ fn key_of(name: &str) -> String {
 }
 
 /// Add the content of a file to a commit.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add(bytes: &[u8], commit: &mut Commit) -> Result<()> {
     let record: Record = serde_json::from_slice(bytes).map_err(|_| IdentityError::Unavailable)?;
     for (binding, credential) in record.credentials {

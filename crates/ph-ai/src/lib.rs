@@ -3,11 +3,11 @@
 mod routes;
 mod upstream;
 use anyhow::{Result, ensure};
+use ph_http::{Client, Egress, HeaderValue, Url};
 use ph_secrets::{Value as Secret, Vault};
-use reqwest::{Client, Url, header::HeaderValue};
 pub use routes::router;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 const KEY: &str = "ai-gateway/openrouter/api-key";
 const MODEL: &str = "ai-gateway/openrouter/model";
@@ -86,17 +86,20 @@ impl Options {
 struct Gateway {
     options: Options,
     keys: Vault,
-    http: Client,
+    http: Arc<dyn Client>,
 }
 impl Gateway {
     fn new(mut options: Options, keys: Vault) -> Result<Self> {
         options.validate()?;
         options.upstream_url = options.upstream_url.trim_end_matches('/').to_owned();
-        let http = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(120))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        // A long answer can take any time while it moves.
+        let http = ph_http::open(ph_http::Options {
+            timeout: None,
+            connect_timeout: Some(Duration::from_secs(15)),
+            idle_timeout: Some(Duration::from_secs(120)),
+            egress: Egress::operator(),
+            direct: false,
+        })?;
         Ok(Self {
             options,
             keys,

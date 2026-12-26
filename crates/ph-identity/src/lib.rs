@@ -8,22 +8,21 @@
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod acl;
-#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+#[cfg(feature = "renown-http")]
 mod authority;
 mod authorization;
 mod bearer;
-#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+#[cfg(feature = "renown-http")]
 mod console;
 mod credentials;
 mod delegation;
 mod directory;
 pub use directory::{Enrollment, ProfileUpdate, RenownAuth, RenownRecord, UserProfile};
-#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+#[cfg(feature = "renown-http")]
 mod http;
-#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+#[cfg(feature = "renown-http")]
 pub use authority::{Authority, RemoteGrant};
 mod key;
-#[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(feature = "renown-http"), allow(dead_code))]
 mod offline;
 #[cfg(not(target_arch = "wasm32"))]
@@ -44,11 +43,11 @@ pub use authorization::{
     local_owner,
 };
 pub use bearer::{Claims, TokenRules, verify_bearer, websocket_authorization};
-#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+#[cfg(feature = "renown-http")]
 pub use console::{CONSOLE_LIMIT, ConsoleError, ConsoleLogin, Person, RENOWN};
 pub use credentials::{Credentials, IssuedCredentials};
 pub use delegation::{Delegation, delegation_binding, verify_delegated_action, verify_delegation};
-#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+#[cfg(feature = "renown-http")]
 pub use http::RenownClient;
 pub use key::AppKey;
 pub use proof::{verify_credential, verify_issued_credential};

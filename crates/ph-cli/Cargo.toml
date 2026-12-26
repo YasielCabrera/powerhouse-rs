@@ -10,6 +10,7 @@ dunce = "1"
 ph-host={path="../ph-host"}
 ph-identity={path="../ph-identity",features=["renown-http"]}
 ph-remote = { path = "../ph-remote" }
+ph-http = { path = "../ph-http" }
 ph-sync-graphql = { path = "../ph-sync-graphql" }
 reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 ph-registry = { path = "../ph-registry" }
