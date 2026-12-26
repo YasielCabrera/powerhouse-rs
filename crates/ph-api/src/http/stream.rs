@@ -46,6 +46,13 @@ impl Live {
 fn problem(message: &'static str) -> Payload {
     Payload::from_errors(vec![crate::weight::refusal(message, message, None)])
 }
+/// Why the caller of a running operation gets no more events.
+fn ended(error: &anyhow::Error) -> Payload {
+    problem(match crate::store_unavailable(error) {
+        Some(_) => crate::STORE_UNAVAILABLE,
+        None => "UNAUTHENTICATED",
+    })
+}
 impl Api {
     /// Subscribe inside the application. Preserve the network host's
     /// per-message checks and stop streams when the hosting session ends.
@@ -130,7 +137,7 @@ fn run(
     ctx.caller = caller;
     let shutdown = api.host.shutdown.clone();
     async_stream::stream!{
-        if signed&&ctx.host.admit(&ctx.identity).await.is_err(){yield problem("UNAUTHENTICATED");return;}
+        if signed&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);return;}
         // A subscription holds its connection's place. Only other operations
         // count as running queries.
         let once=!subscribes(&mut request);
@@ -151,11 +158,11 @@ fn run(
                 _=shutdown.cancelled()=>break,
                 _=&mut deadline,if limit.is_some()=>{yield late(limit);break;}
                 _=check.tick(),if signed=>{
-                    if ctx.host.admit(&ctx.identity).await.is_err(){yield problem("UNAUTHENTICATED");break;}
+                    if let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
                 }
                 next=events.next()=>{
                     let Some(event)=next else{break};
-                    if signed&&ctx.host.admit(&ctx.identity).await.is_err(){yield problem("UNAUTHENTICATED");break;}
+                    if signed&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
                     yield event;
                 }
             }

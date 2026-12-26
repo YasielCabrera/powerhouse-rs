@@ -8,8 +8,9 @@ pub(super) async fn drive(
     headers: HeaderMap,
 ) -> Response {
     let deny = |status, message: &str| (status, Json(json!({"error":message}))).into_response();
-    let Ok(identity) = resolve(&api, &headers).await else {
-        return deny(StatusCode::UNAUTHORIZED, "Authentication required");
+    let identity = match resolve(&api, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => return refused(error),
     };
     if let Err(err) = api.host.admit(&identity).await {
         return refused(err);

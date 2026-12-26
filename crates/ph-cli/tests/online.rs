@@ -607,3 +607,152 @@ fn an_administrator_cleans_up_the_keyframes_of_a_running_server() {
     let text = error(&command(guest.path(), &args).output().unwrap());
     assert!(text.contains("not signed in"), "{text}");
 }
+
+#[test]
+fn the_identity_in_a_store_changes_through_the_running_server() {
+    let temp = tempfile::tempdir().unwrap();
+    let (folder, client) = (temp.path(), tempfile::tempdir().unwrap());
+    let mut settings = private(folder);
+    let admin = settings["authorization"]["admins"][0].clone();
+    settings["node"]["identityStore"] = json!("store");
+    settings["node"]["leaseMs"] = json!(1000);
+    private(client.path());
+    let local = |folder: &Path, args: &[&str]| {
+        let data = ["--data-dir", "data", "identity"];
+        command(folder, &[&data[..], args].concat())
+    };
+    let proof = json(&mut local(client.path(), &["credential"]));
+    let file = client.path().join("client.json");
+    fs::write(&file, proof.to_string()).unwrap();
+    let file = file.to_str().unwrap();
+    let app = proof["credentialSubject"]["id"].as_str().unwrap();
+    let address = proof["issuer"]["ethereumAddress"].as_str().unwrap();
+
+    let server = Server::start(folder, settings);
+    // Without the setting, a command must not use or create other files.
+    let message = error(&local(folder, &["grant", file]).output().unwrap());
+    assert!(message.contains("PH_IDENTITY_STORE"), "{message}");
+    assert!(!folder.join("data/credentials.json").exists());
+
+    let set = ["--switchboard-config", "server.json", "--data-dir", "data"];
+    let own = |args: &[&str]| command(folder, &[&set[..], &["identity"], args].concat());
+    assert_eq!(json(&mut own(&["status"]))["account"]["address"], admin);
+    let message = error(&own(&["revoke", address, app]).output().unwrap());
+    assert!(message.contains("stop the server first"), "{message}");
+    let token = own(&["token", "--expiry", "1h"]).output().unwrap();
+    let token = String::from_utf8(token.stdout).unwrap();
+
+    let online = |args: &[&str]| {
+        let place = ["--url", &server.url, "--token-env", TOKEN];
+        let mut command = command(client.path(), &[&["identity"], args, &place].concat());
+        command.env(TOKEN, token.trim());
+        command
+    };
+    let list = json(&mut online(&["accepted"]));
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    let granted = json(&mut online(&["grant", file]));
+    assert_eq!(granted["granted"]["appKey"], app, "{granted}");
+    let list = json(&mut own(&["accepted"]));
+    assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
+    let revoked = json(&mut online(&["revoke", address, app]));
+    assert_eq!(revoked, json!({"revoked":1}));
+    let revoked = json(&mut online(&["revoke", address, app]));
+    assert_eq!(revoked, json!({"revoked":0}));
+
+    // What the client may not do, and what only its own folder can do.
+    let message = error(&online(&["grant", "--token-env", "OTHER"]).output().unwrap());
+    assert!(!message.contains(token.trim()), "{message}");
+    let foreign = local(client.path(), &["token"]).output().unwrap();
+    let foreign = String::from_utf8(foreign.stdout).unwrap();
+    let message = online(&["accepted"]).env(TOKEN, foreign.trim()).output();
+    let message = error(&message.unwrap());
+    assert!(message.contains("refused the token"), "{message}");
+    drop(server);
+
+    // The file `.env` of the server is enough for a command in its folder.
+    let env = "PH_IDENTITY_STORE=store\nPH_DATA_DIR=data\nPH_SWITCHBOARD_CONFIG=server.json\n";
+    fs::write(folder.join(".env"), env).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    json(&mut command(folder, &["identity", "grant", file]));
+    let list = json(&mut command(folder, &["identity", "accepted"]));
+    assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
+    let status = json(&mut command(folder, &["logout"]));
+    assert_eq!(status["mode"], "device");
+    assert!(!folder.join("data/member.json").exists());
+}
+
+#[test]
+fn a_backup_of_an_identity_in_the_store_opens_under_its_own_and_another_key() {
+    let (first, own, other) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let run = |folder: &Path, store: &str, args: &[&str]| {
+        let mut command = command(folder, &[&["--data-dir", "data"], args].concat());
+        json(command.env("PH_IDENTITY_STORE", store))
+    };
+    private(first.path());
+    let accepted = run(first.path(), "store", &["identity", "accepted"]);
+    // The first change moves the files.
+    run(first.path(), "store", &["identity", "grant"]);
+    assert!(!first.path().join("data/member.json").exists());
+    let backup = own.path().join("snapshot");
+    let backup = backup.to_str().unwrap();
+    run(first.path(), "store", &["backup", backup]);
+
+    // Another key gives another key pair, and no account.
+    run(other.path(), "file", &["identity", "status"]);
+    let restored = run(other.path(), "store", &["restore", backup]);
+    assert_eq!(restored["sameIdentity"], false);
+    let status = run(other.path(), "store", &["identity", "status"]);
+    assert_eq!(status["mode"], "device");
+    run(other.path(), "store", &["doctor"]);
+
+    fs::create_dir(own.path().join("data")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = fs::Permissions::from_mode(0o700);
+        fs::set_permissions(own.path().join("data"), private).unwrap();
+    }
+    let key = "data/app-key.der";
+    fs::copy(first.path().join(key), own.path().join(key)).unwrap();
+    let restored = run(own.path(), "store", &["restore", backup]);
+    assert_eq!(restored["sameIdentity"], true);
+    let status = run(own.path(), "store", &["identity", "status"]);
+    assert_eq!(status["account"]["address"], accepted[0]["address"]);
+    for folder in [own.path(), other.path()] {
+        assert_eq!(run(folder, "store", &["identity", "accepted"]), accepted);
+    }
+}
+
+#[test]
+fn an_account_in_a_variable_stops_a_change_before_it_begins() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    private(folder);
+    let run = |args: &[&str]| command(folder, &[&["--data-dir", "data"], args].concat());
+    let proof = json(&mut run(&["identity", "credential"])).to_string();
+    let key = fs::read(folder.join("data/app-key.der")).unwrap();
+    fs::remove_file(folder.join("data/wallet.json")).unwrap();
+    // Nothing listens there, so a sign-in that began would fail differently.
+    let login = [
+        "login",
+        "--no-browser",
+        "--renown-url",
+        "http://127.0.0.1:1",
+    ];
+    for args in [
+        &["identity", "rotate"][..],
+        &["identity", "create", "--password-stdin"],
+        &login,
+    ] {
+        let output = run(args).env("PH_ACCOUNT_CREDENTIAL", &proof).output();
+        let message = error(&output.unwrap());
+        assert!(message.contains("PH_ACCOUNT_CREDENTIAL"), "{message}");
+        assert!(!message.contains("proofValue"), "{message}");
+    }
+    assert_eq!(fs::read(folder.join("data/app-key.der")).unwrap(), key);
+    assert!(!folder.join("data/wallet.json").exists());
+}

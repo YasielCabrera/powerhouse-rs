@@ -346,7 +346,17 @@ pub fn authorization(headers: &HeaderMap) -> Result<Option<&str>> {
         .map(|h| h.to_str().context("invalid bearer header"))
         .transpose()
 }
+/// The answer while nobody can check a credential, because the store is away.
+/// The credential can still be valid, so the client must keep it.
+fn unchecked(error: &anyhow::Error) -> Option<Response> {
+    let reason = crate::store_unavailable(error)?;
+    let status = StatusCode::SERVICE_UNAVAILABLE;
+    Some(failure(status, crate::STORE_UNAVAILABLE, reason))
+}
 fn refused(error: anyhow::Error) -> Response {
+    if let Some(answer) = unchecked(&error) {
+        return answer;
+    }
     if error.to_string() == crate::gate::NO_LICENCE {
         (
             StatusCode::FORBIDDEN,
@@ -370,9 +380,9 @@ async fn admission(
     route: &str,
     suffix: &str,
 ) -> Result<crate::Identity, Response> {
-    let Ok(identity) = resolve(api, headers).await else {
-        return Err(denial(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"));
-    };
+    let identity = resolve(api, headers).await.map_err(|error| {
+        unchecked(&error).unwrap_or_else(|| denial(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"))
+    })?;
     api.host
         .admit_graphql(&identity, route, suffix)
         .await
@@ -567,8 +577,12 @@ async fn upgrade(
     if api.schema(route).is_err() {
         return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
     };
-    let Ok(identity) = resolve(&api, &headers).await else {
-        return denial(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
+    let identity = match resolve(&api, &headers).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            let refused = || denial(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
+            return unchecked(&error).unwrap_or_else(refused);
+        }
     };
     let largest = api.host.limits.max_message_bytes;
     let schema = stream::Live::new(api, route, client, crate::Headers::new(&headers));

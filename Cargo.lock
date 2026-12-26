@@ -5889,6 +5889,7 @@ name = "ph-identity"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "async-trait",
  "base64 0.22.1",
  "bs58",
  "chrono",
@@ -5901,6 +5902,7 @@ dependencies = [
  "pbkdf2",
  "ph-policy",
  "ph-rt",
+ "ph-store",
  "reqwest",
  "rustix 1.1.6",
  "scrypt",

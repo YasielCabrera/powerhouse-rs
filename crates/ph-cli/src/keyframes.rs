@@ -169,7 +169,7 @@ impl Keyframes {
                 let scheme = token.get(..7).filter(|s| s.eq_ignore_ascii_case("bearer "));
                 format!("Bearer {}", scheme.map_or(token, |_| token[7..].trim()))
             }
-            _ => identity::bearer(settings, true, LIFETIME, None)?,
+            _ => identity::bearer(settings, true, LIFETIME, None).await?,
         };
         let endpoint = server.endpoint("/graphql/inspection-admin");
         let client = Graphql::with_timeout(endpoint.as_str(), Duration::from_secs(60))?;

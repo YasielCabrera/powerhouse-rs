@@ -55,7 +55,7 @@ mod watched;
 mod web;
 mod work;
 pub mod workspace;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 pub use editor::{Draft, Editor, EditorContext};
 pub use ph_runtime::{self as runtime, Config};
 use ph_sdk::CancellationToken;
@@ -350,6 +350,10 @@ impl Desktop {
             size.get_or_insert(4);
         }
         let config = &self.runtime.config;
+        ensure!(
+            !config.stores_identity(),
+            "node.identityStore \"store\" is for servers. The desktop app keeps its identity in files, so remove the setting"
+        );
         let picks = self.picks;
         let opened = self.files.clone();
         let mut instance = if config.memory {

@@ -486,9 +486,8 @@ impl Installation {
             workflows,
             ..
         } = self;
-        let data = &runtime.config.data_dir;
-        let owner = data.join("owner.json");
-        let settings = &config.authorization.with_owner(&owner)?;
+        let records = &runtime.records;
+        let settings = &config.authorization.with_owner(records).await?;
         let reactor = runtime.reactor().clone();
         let mut host = Host::new(
             reactor.clone(),
@@ -498,18 +497,16 @@ impl Installation {
         host.confirm_open = settings.confirm_open;
         host.authority = runtime.authority.clone();
         host.owner_claim = settings.owner_claim.then_some(ph_api::OwnerClaim {
-            file: owner,
+            records: records.clone(),
             bound: config.server.host,
         });
-        let kept = data.join("offline-credentials.json");
         match &runtime.authority {
             Some(authority) if settings.offline_credentials => authority
-                .keep_offline(&kept)
-                .with_context(|| format!("could not read {}", kept.display()))?,
+                .keep_offline(records)
+                .await
+                .context("could not read the credentials that this server kept for an outage")?,
             // This server will not notice revocations for it any more.
-            _ if !runtime.config.memory && kept.exists() => {
-                ph_identity::LockedFile::acquire(&kept)?.remove()?
-            }
+            _ if !runtime.config.memory => records.forget_offline().await?,
             _ => {}
         }
         host.sync = host
@@ -607,6 +604,10 @@ impl Installation {
         let mut builder = api::ApiBuilder::new(host.clone());
         if config.node.renown_directory.is_some() {
             builder.mount(Arc::new(renown::Directory(runtime.credentials.clone())))?;
+        }
+        if config.node.stores_identity() && runtime.authority.is_none() {
+            let credentials = runtime.credentials.clone();
+            builder.mount(Arc::new(inspection::IdentityAdmin(credentials)))?;
         }
         let mut workflow_routes = None;
         let mut workflow_engine = None;
@@ -734,8 +735,10 @@ impl Installation {
             }
             // A connection document can sign in without an app of the server.
             if config.workflow_oauth.is_some() || config.workflow_documents {
+                let mut settings = config.workflow_oauth.clone().unwrap_or_default();
+                settings.keep_clients = config.node.stores_identity();
                 let manager = workflow::oauth::Manager::open(
-                    config.workflow_oauth.clone().unwrap_or_default(),
+                    settings,
                     reactor.store().clone(),
                     vault.clone(),
                     host.trust.public(),

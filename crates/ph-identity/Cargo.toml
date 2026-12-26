@@ -7,10 +7,11 @@ license.workspace = true
 
 [features]
 wallet = ["dep:scrypt","dep:pbkdf2","dep:aes","dep:ctr","dep:subtle"]
-renown-http = ["dep:reqwest","dep:tokio","dep:ph-rt"]
+renown-http = ["dep:reqwest","dep:ph-rt"]
 
 [dependencies]
 ph-policy = { path = "../ph-policy" }
+ph-store = { path = "../ph-store" }
 base64 = "0.22"
 bs58 = "0.5"
 chrono.workspace = true
@@ -25,12 +26,12 @@ sha2 = "0.10"
 sha3 = "0.10"
 tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
 zeroize = "1"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ph-rt = { path = "../ph-rt", optional = true }
-tokio = { version = "1", features = ["sync"], optional = true }
 tracing.workspace = true
 scrypt = { version="0.11",default-features=false,optional=true }
 # The version that scrypt already uses.
@@ -41,7 +42,8 @@ subtle = {version="2.6",optional=true}
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "time"] }
+async-trait = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }

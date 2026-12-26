@@ -274,8 +274,12 @@ pub(super) fn router(
         let layer = from_fn(move |mut req: Request, next: Next| {
             let host = anchor.clone();
             async move {
-                let Ok((ctx, _)) = context(&host, req.headers(), auth).await else {
-                    return StatusCode::UNAUTHORIZED.into_response();
+                let (ctx, _) = match context(&host, req.headers(), auth).await {
+                    Ok(found) => found,
+                    Err(error) if ph_api::store_unavailable(&error).is_some() => {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
                 };
                 req.extensions_mut().insert(ctx);
                 next.run(req).await
@@ -339,12 +343,15 @@ async fn route(
     };
     let spec = endpoint.spec;
     let (parts, stream) = req.into_parts();
-    let Ok((ctx, enabled)) = context(&web.host, &parts.headers, spec.auth).await else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(json!({"error":"Authentication required"})),
-        )
-            .into_response();
+    let (ctx, enabled) = match context(&web.host, &parts.headers, spec.auth).await {
+        Ok(found) => found,
+        Err(error) => {
+            let (status, text) = match ph_api::store_unavailable(&error) {
+                Some(reason) => (StatusCode::SERVICE_UNAVAILABLE, reason),
+                None => (StatusCode::UNAUTHORIZED, "Authentication required"),
+            };
+            return (status, axum::Json(json!({ "error": text }))).into_response();
+        }
     };
     let write = !matches!(method, Method::GET | Method::HEAD);
     let headers = match spec.auth {

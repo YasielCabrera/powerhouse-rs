@@ -338,6 +338,8 @@ if (pg && !ignored) {
     "package_database",
     "--test",
     "startup_postgres",
+    "--test",
+    "identity_store",
     "--",
     "--include-ignored",
   );

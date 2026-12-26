@@ -535,6 +535,11 @@ fn every_typescript_variable_is_mapped_refused_or_reported() {
             assert!(notice.starts_with(name) && !notice.contains("private-value"));
         }
     }
+    let store = ("PH_IDENTITY_STORE", "store");
+    let (config, _) = environment(&[store]).unwrap();
+    assert!(config.node.stores_identity());
+    let error = environment(&[("PH_IDENTITY_STORE", "database")]).err();
+    assert!(format!("{:#}", error.unwrap()).contains("PH_IDENTITY_STORE"));
     let (config, _) = environment(&[
         ("PH_ATTACHMENT_MAX_OPEN_RESERVATIONS", "1"),
         ("PH_ATTACHMENT_ACCOUNT_MAX_BYTES", "2"),

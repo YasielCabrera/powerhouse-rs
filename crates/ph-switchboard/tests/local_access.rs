@@ -2,7 +2,7 @@
 //! becomes its owner, and confirmed credentials outlast an outage of Renown.
 use anyhow::Result;
 use ph_identity::{AuthorizationPolicy, Wallet};
-use ph_runtime::{AppKey, Renown, now};
+use ph_runtime::{AppKey, IdentityStore, Renown, now};
 use ph_switchboard::{Config, Switchboard};
 use serde_json::{Value, json};
 use std::{
@@ -86,8 +86,12 @@ async fn renown(accounts: &[&Account]) -> Result<(Renown, Known)> {
     let service = json!({"source":"rest","url":url,"cacheTtlMs":0});
     Ok((serde_json::from_value(service)?, known))
 }
-fn config(folder: &Path, service: &Renown) -> Config {
+/// Both places of an identity. A store needs a key that is there already.
+const FORMS: [IdentityStore; 2] = [IdentityStore::File, IdentityStore::Store];
+fn config(folder: &Path, service: &Renown, form: IdentityStore) -> Config {
     let mut config = Config::default();
+    AppKey::open_or_create(folder.join("app-key.der")).unwrap();
+    config.node.identity_store = form;
     config.node.data_dir = folder.into();
     config.node.renown = Some(service.clone());
     config.server.port = 0;
@@ -97,15 +101,21 @@ fn config(folder: &Path, service: &Renown) -> Config {
 
 #[tokio::test]
 async fn the_first_verified_account_owns_a_local_server_for_good() -> Result<()> {
+    for form in FORMS {
+        Box::pin(owns_a_server(form)).await?;
+    }
+    Ok(())
+}
+async fn owns_a_server(form: IdentityStore) -> Result<()> {
     let folder = tempfile::tempdir()?;
     let (owner, second, unknown) = (Account::new()?, Account::new()?, Account::new()?);
     let (service, _) = renown(&[&owner, &second]).await?;
     let claimed = || {
-        let mut config = config(folder.path(), &service);
+        let mut config = config(folder.path(), &service, form);
         config.authorization.owner_claim = true;
         config
     };
-    let without = config(folder.path(), &service);
+    let without = config(folder.path(), &service, form);
     let error = Switchboard::start(without).await.err().expect("refusal");
     assert!(error.to_string().contains("administrator"), "{error:#}");
 
@@ -137,10 +147,16 @@ async fn the_first_verified_account_owns_a_local_server_for_good() -> Result<()>
 
 #[tokio::test]
 async fn two_first_accounts_at_the_same_time_give_one_owner() -> Result<()> {
+    for form in FORMS {
+        Box::pin(first_accounts(form)).await?;
+    }
+    Ok(())
+}
+async fn first_accounts(form: IdentityStore) -> Result<()> {
     let folder = tempfile::tempdir()?;
     let (a, b) = (Account::new()?, Account::new()?);
     let (service, _) = renown(&[&a, &b]).await?;
-    let mut config = config(folder.path(), &service);
+    let mut config = config(folder.path(), &service, form);
     config.authorization.owner_claim = true;
     let server = Switchboard::start(config).await?;
     let kind = ph_sdk::system_models::DRIVE;
@@ -154,11 +170,17 @@ async fn two_first_accounts_at_the_same_time_give_one_owner() -> Result<()> {
 
 #[tokio::test]
 async fn a_kept_credential_works_offline_until_the_service_refuses_it() -> Result<()> {
+    for form in FORMS {
+        Box::pin(works_offline(form)).await?;
+    }
+    Ok(())
+}
+async fn works_offline(form: IdentityStore) -> Result<()> {
     let folder = tempfile::tempdir()?;
     let account = Account::new()?;
     let (service, known) = renown(&[&account]).await?;
     let start = |offline: bool| {
-        let mut config = config(folder.path(), &service);
+        let mut config = config(folder.path(), &service, form);
         config.authorization.admins = vec![account.address.clone()];
         config.authorization.offline_credentials = offline;
         Switchboard::start(config)
