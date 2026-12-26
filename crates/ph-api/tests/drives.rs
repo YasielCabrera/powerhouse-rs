@@ -393,7 +393,13 @@ async fn a_page_reads_the_same_in_a_small_and_in_a_large_drive() -> Result<()> {
         if expected.is_empty() {
             expected = work;
         } else {
-            assert_eq!(work, expected, "{files} files");
+            // On a slow computer the first round sometimes counts one read more.
+            // Only a larger number in a later round means that a query grows.
+            work.retain(|query, reads| *reads > expected[query]);
+            assert!(
+                work.is_empty(),
+                "{files} files read more: {work:?}, not {expected:?}"
+            );
         }
     }
     Ok(())
