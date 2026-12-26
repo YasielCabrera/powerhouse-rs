@@ -1,4 +1,6 @@
 //! The assembly of all services, without a listener.
+#[cfg(feature = "native")]
+use crate::requests::{Calls, Requests};
 use crate::{
     Attachments, Config, Scope, background,
     config::AccessMode,
@@ -30,9 +32,13 @@ use ph_extensions::{
 #[cfg(feature = "native")]
 use ph_mcp as mcp;
 use ph_rt::duty::{Changes, Duty};
-use ph_runtime::Runtime;
+use ph_runtime::{Role, Runtime};
 use ph_workflow as workflow;
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::Duration};
+
+/// The variable with the token of `/operator/run-due`.
+#[cfg(feature = "native")]
+const RUN_DUE_TOKEN: &str = "PH_RUN_DUE_TOKEN";
 
 pub(crate) type WorkflowSetup =
     Box<dyn FnOnce(workflow::Builder, &Runtime) -> Result<workflow::Builder> + Send>;
@@ -144,12 +150,18 @@ pub struct Embedded {
     graphs: Vec<NodeGraph>,
     nodes: Vec<Node>,
     pub(crate) tasks: Vec<Arc<dyn Task>>,
+    /// They look after this process, so each server has to run them itself.
+    pub(crate) own_tasks: Vec<Arc<dyn Task>>,
+    #[cfg(feature = "native")]
+    requests: Option<Arc<Requests>>,
     pub(crate) router: Router,
     /// Only `/metrics`, for `server.metricsAddress`.
     pub(crate) scrape_router: Option<Router>,
     /// Absent in a desktop app.
     remotes: Option<Arc<remotes::RemoteDrives>>,
     pub(crate) workers: Supervisor,
+    /// For [`Embedded::own_tasks`].
+    own_workers: Supervisor,
     pub(crate) managed: packages::Packages,
     provision: Provision,
     background: Background,
@@ -333,6 +345,18 @@ impl Installation {
         } else {
             None
         };
+        #[cfg(feature = "native")]
+        let requests = {
+            let passes = place.background.passes();
+            passes.and_then(|passes| Requests::new(runtime, passes))
+        };
+        #[cfg(feature = "native")]
+        if let Some(requests) = requests.clone() {
+            host.notice = Some(Arc::new(move || {
+                let requests = requests.clone();
+                Box::pin(async move { requests.notice().await })
+            }));
+        }
         let mut builder = api::ApiBuilder::new(host.clone());
         if config.node.renown_directory.is_some() {
             builder.mount(Arc::new(renown::Directory(runtime.credentials.clone())))?;
@@ -607,6 +631,20 @@ impl Installation {
             }
         }
         let workers = Supervisor::on(place.background.clone());
+        let mut own_tasks: Vec<Arc<dyn Task>> = vec![];
+        #[cfg(feature = "native")]
+        let own_background = match &requests {
+            Some(requests) => {
+                own_tasks.push(Arc::new(Calls(requests.clone())));
+                Background::Program
+            }
+            None => place.background.clone(),
+        };
+        #[cfg(not(feature = "native"))]
+        let own_background = place.background.clone();
+        let own_workers = Supervisor::on(own_background).reporting_to(workers.monitor());
+        // Nobody asks such a server for anything else than its health.
+        let answers = runtime.config.role != Role::Background;
         let priority = extensions::Priority::default();
         // Later packages can also have processors.
         if !runners.is_empty()
@@ -616,13 +654,17 @@ impl Installation {
             || (provision.hosted() && !runtime.packages.is_empty())
             || runtime.manager.uploads().is_some()
         {
-            tasks.push(Arc::new(priority.clone()));
+            own_tasks.push(Arc::new(priority.clone()));
             runners = runners
                 .into_iter()
                 .map(|r| r.controlled_by(priority.clone()))
                 .collect();
         }
-        let site = if let Some(bundle) = place.site(config).await? {
+        let site = match answers {
+            true => place.site(config).await?,
+            false => None,
+        };
+        let site = if let Some(bundle) = site {
             let bundle = bundle.with_drives(&runtime.drives.ids)?;
             if let Some(catalog) = &bundle.models {
                 if let Some(browser) = &catalog.replay_fingerprint {
@@ -677,8 +719,8 @@ impl Installation {
         }
         let connections = Arc::new(std::sync::OnceLock::new());
         if config.server.inspection_admin {
-            tasks.push(Arc::new(Duties::one(inspection.memory.clone(), changes)));
-            tasks.push(Arc::new(Duties::one(inspection.keyframes.clone(), changes)));
+            own_tasks.push(Arc::new(Duties::one(inspection.memory.clone(), changes)));
+            own_tasks.push(Arc::new(Duties::one(inspection.keyframes.clone(), changes)));
             builder.mount(Arc::new(inspection::SyncAdmin {
                 host: host.clone(),
                 remotes: connections.clone(),
@@ -777,7 +819,7 @@ impl Installation {
             });
             router = router.merge(mcp::router(host.clone(), options, remotes, workflow_tools));
         }
-        tasks.push(Arc::new(background::Resume {
+        own_tasks.push(Arc::new(background::Resume {
             host: host.clone(),
             regained: runtime.regained(),
         }));
@@ -787,6 +829,7 @@ impl Installation {
         let mut names = std::collections::BTreeSet::new();
         for name in tasks
             .iter()
+            .chain(&own_tasks)
             .map(|t| t.name())
             .chain(runners.iter().map(Runner::name))
         {
@@ -796,6 +839,18 @@ impl Installation {
             );
         }
         managed.bind(&api, names.into_iter().map(str::to_owned).collect())?;
+        if !answers {
+            router = ph_api::health(api.clone());
+        }
+        #[cfg(feature = "native")]
+        if let Some(requests) = &requests {
+            let own = config.server.run_due_token_env.as_deref();
+            let token = metrics::Token::named(own, RUN_DUE_TOKEN, &place.variables)?;
+            if let Some(token) = token {
+                let time = Duration::from_secs(config.server.request_seconds);
+                router = router.merge(requests.run_due(&api, token, time));
+            }
+        }
         let mut scrape_router = None;
         if config.server.metrics {
             let sources = metrics::Sources {
@@ -809,6 +864,7 @@ impl Installation {
                 workflows: workflow_engine.clone(),
                 token: metrics::Token::read(&config.server, &place.variables)?,
                 counts: self.metrics,
+                console: answers,
             };
             let (complete, scrape) = metrics::mount(router, sources);
             router = complete;
@@ -879,6 +935,13 @@ impl Installation {
                 result
             }
         }));
+        #[cfg(feature = "native")]
+        if let Some(requests) = &requests {
+            let requests = requests.clone();
+            router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+                requests.clone().answer(req, next)
+            }));
+        }
         router = host.trust.protect(router);
         if !config.server.prefix.is_empty() {
             router = Router::new().nest(&config.server.prefix, router);
@@ -898,6 +961,10 @@ impl Installation {
             nodes,
             processors: runners,
             tasks,
+            own_tasks,
+            #[cfg(feature = "native")]
+            requests,
+            own_workers,
             background: place.background,
             router,
             scrape_router,
@@ -988,7 +1055,8 @@ impl Embedded {
             return passes.duties();
         }
         let processors = self.processors.iter().flat_map(Task::duties);
-        let tasks = self.tasks.iter().flat_map(|task| task.duties());
+        let tasks = self.tasks.iter().chain(&self.own_tasks);
+        let tasks = tasks.flat_map(|task| task.duties());
         processors.chain(tasks).collect()
     }
     /// Tells when [`Embedded::duties`] has others than before, because an
@@ -1014,6 +1082,9 @@ impl Embedded {
         for task in &self.tasks {
             self.workers.mount(task.clone())?;
         }
+        for task in &self.own_tasks {
+            self.own_workers.mount(task.clone())?;
+        }
         if let Some(remotes) = &self.remotes {
             let workers = Supervisor::on(self.background.clone());
             let workers = workers.reporting_to(self.workers.monitor());
@@ -1022,8 +1093,13 @@ impl Embedded {
         self.managed.start();
         let remotes = self.remotes.as_ref();
         if let Some(others) = fleet::Others::new(reactor.store(), &self.managed, remotes) {
-            let others = Duties::one(others, reactor.growth());
-            self.workers.mount(Arc::new(others))?;
+            let others = Arc::new(others);
+            #[cfg(feature = "native")]
+            if let Some(requests) = &self.requests {
+                let _ = requests.others.set(others.clone());
+            }
+            let others = Duties::new(fleet::OTHERS, reactor.growth(), vec![others]);
+            self.own_workers.mount(Arc::new(others))?;
         }
         Ok(())
     }
@@ -1038,6 +1114,7 @@ impl Embedded {
             result = result.and(remotes.stop(self.drain).await);
         }
         result = result.and(self.workers.stop(self.drain).await);
+        result = result.and(self.own_workers.stop(self.drain).await);
         for graph in self.graphs {
             result = result.and(graph.close().await);
         }

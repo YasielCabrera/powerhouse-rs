@@ -138,6 +138,7 @@ With `PH_INSTANCES=many` several copies of the same container share one PostgreS
 - **Keep files in S3** with `PH_ATTACHMENT_STORAGE=s3`. The folder `/data` then has nothing that must survive, so the copies need no volume.
 - **Bring packages with the image.** A package that you install later goes to all copies that run, but a new copy has to load it from its registry.
 - **Use the strategy `RollingUpdate`** with `replicas: 2` or more. For a version that changes how records are stored, set `replicas: 0` first.
+- **On a platform that stops containers without requests**, such as Cloud Run or Fly.io, set `PH_ROLE=requests` on the copies with an address, and run one more copy with `PH_ROLE=background` that always stays. If nothing can always stay, let a timer of the platform [call `/operator/run-due`](operations.md#separate-the-requests-from-the-background-work) each minute.
 - **Count the connections.** Each copy opens up to `REACTOR_DB_POOL_SIZE_HOST` connections, 8 by default. Behind a pooler in transaction mode, add `statement-cache-capacity=0` to the URL.
 
 ## Spread drives over several servers

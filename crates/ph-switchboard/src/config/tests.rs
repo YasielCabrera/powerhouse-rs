@@ -789,6 +789,24 @@ fn several_servers_refuse_what_only_one_can_have() -> Result<()> {
     });
     assert!(error.contains("privacy"), "{error}");
     assert!(environment(&[("PH_INSTANCES", "3")]).is_err());
+
+    let roles = [("PH_ROLE", "requests"), ("PH_ROLE", "background")];
+    for role in roles {
+        let mut config = Config::default();
+        let read = |name: &str| lookup(&base, name).or_else(|| lookup(&[role], name));
+        config.environment(&read)?;
+        assert_eq!(serde_json::to_value(config.node.role)?, role.1);
+        config.node.validate()?;
+        // Only one of several servers can leave work to another one.
+        config.node.instances = Default::default();
+        let error = config.node.validate().unwrap_err().to_string();
+        assert!(error.contains("node.role"), "{error}");
+    }
+    assert!(environment(&[("PH_ROLE", "worker")]).is_err());
+    let mut one = Config::default();
+    one.server.run_due_token_env = Some("TIMER".into());
+    let error = one.check_instances().unwrap_err().to_string();
+    assert!(error.contains("runDueTokenEnv"), "{error}");
     Ok(())
 }
 

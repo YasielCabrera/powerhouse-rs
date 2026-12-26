@@ -51,6 +51,15 @@ pub trait Duty: Send + Sync + 'static {
     async fn woken(&self) {
         std::future::pending().await
     }
+    /// Work can go on after the pass that began it, such as the run of a
+    /// workflow. This waits until some of it ended, so that another pass has
+    /// something to do. After `stop` it waits until all of it is at a place
+    /// where another process can go on. False if nothing goes on any more.
+    ///
+    /// Only a host that can freeze after its last pass needs this.
+    async fn settle(&self, _stop: &CancellationToken) -> bool {
+        false
+    }
     /// The host stops the duty. Another pass can only follow if the host begins
     /// again.
     async fn close(&self) -> Result<()> {

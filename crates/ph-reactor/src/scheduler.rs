@@ -1,6 +1,6 @@
 //! Process-local scheduling. Durable queues and revision guards remain the
 //! authority when a second process takes over or a worker is cancelled.
-use crate::{DocumentKey, Reactor};
+use crate::{DocumentKey, Event, JobStatus, QUEUE, Reactor, jobs::Queue};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,6 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
+    time::Duration,
 };
 use tokio::sync::{Mutex as Gate, MutexGuard, Semaphore};
 
@@ -103,6 +104,13 @@ impl Scheduler {
     pub fn follows(&self, key: &DocumentKey) -> bool {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.contains_key(key)
+    }
+    /// The documents and the jobs that workers of this process have now.
+    fn now(&self) -> (Vec<DocumentKey>, BTreeSet<String>) {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = pending.keys().cloned().collect();
+        drop(pending);
+        (keys, self.jobs_now().clone())
     }
     pub fn conflict(&self) {
         self.conflicts.fetch_add(1, Relaxed);
@@ -206,6 +214,48 @@ impl Reactor {
         !pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             || self.0.refresh_waits.load(Relaxed)
             || self.0.refresh_retries.load(Relaxed)
+    }
+    /// Wait until the writes that this process works on now have ended, at most
+    /// for `limit`. Later ones do not count, so the callers of a busy server do
+    /// not hold each other up forever. False if one of them did not end. It is
+    /// in the store, and any process can go on with it.
+    pub async fn settle_writes(&self, limit: Duration) -> bool {
+        let (keys, mut jobs) = self.0.scheduler.now();
+        if keys.is_empty() && jobs.is_empty() {
+            return true;
+        }
+        let settled = async {
+            let slots: Vec<_> = keys.iter().map(DocumentKey::storage_key).collect();
+            for slots in slots.chunks(256) {
+                let slots: Vec<_> = slots.iter().map(String::as_str).collect();
+                for entry in self.store().lookup(QUEUE, &slots).await? {
+                    // The last one ends after all the others.
+                    let mut queue: Queue = serde_json::from_value(entry.value)?;
+                    jobs.extend(queue.jobs.pop_back());
+                }
+            }
+            let mut events = self.0.events.subscribe();
+            for id in jobs {
+                while let Some(job) = self.job(&id).await? {
+                    let readable = self.projections_enabled();
+                    let done = job.status == JobStatus::Failed
+                        || job.status == JobStatus::ReadReady
+                        || !readable && job.status.written();
+                    // Without a worker, the job waits for something else.
+                    if done || !self.0.scheduler.follows(&job.key()) {
+                        break;
+                    }
+                    crate::wake_on(
+                        &mut events,
+                        true,
+                        |event| matches!(event, Event::Job { id: other, .. } if *other == id),
+                    )
+                    .await;
+                }
+            }
+            anyhow::Ok(())
+        };
+        matches!(ph_rt::time::timeout(limit, settled).await, Ok(Ok(())))
     }
     pub fn worker_stats(&self) -> WorkerStats {
         let pool = &self.0.scheduler;

@@ -7,7 +7,7 @@ use futures::future::{join_all, try_join_all};
 use outage::Outage;
 use ph_reactor::{Event, JobStatus};
 use ph_rt::duty::{self, Budget, CancellationToken, Duty, Next};
-use ph_runtime::{AppKey, Builder, Config, IdentityStore, Instances, Runtime};
+use ph_runtime::{AppKey, Builder, Config, DutyState, IdentityStore, Instances, Role, Runtime};
 use ph_sdk::{Action, Admission};
 use ph_store::{Commit, Store};
 use ph_store_pg::{PgStore, PoolLimits, Source};
@@ -213,6 +213,167 @@ async fn a_duty_runs_in_one_instance_until_that_one_ends() -> Result<()> {
     }
     assert!(!together.load(SeqCst));
     assert!(look.get(DUTIES, "test/count").await?.value.is_none());
+    Ok(())
+}
+
+/// Two servers that only answer requests. A duty runs there only in a call, in
+/// one of them at a time, and never while a server with the work is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_duty_of_a_requests_instance_waits_for_a_call() -> Result<()> {
+    let (pg, dir) = (Cluster::start(), tempfile::tempdir()?);
+    let url = pg.url();
+    let start = async |role: Role| -> Result<Runtime> {
+        let mut config = config(dir.path(), Instances::Many)?;
+        config.role = role;
+        Builder::new(config).store(store(&url).await?).open().await
+    };
+    let nodes = [start(Role::Requests).await?, start(Role::Requests).await?];
+    let crews = nodes.each_ref().map(|node| node.crew().unwrap());
+    let (inside, together) = (Arc::default(), Arc::new(AtomicBool::new(false)));
+    let counts = nodes.each_ref().map(|node| {
+        Arc::new(Count {
+            store: node.store().clone(),
+            inside: Arc::clone(&inside),
+            passes: AtomicUsize::new(0),
+            together: together.clone(),
+        })
+    });
+    let (look, stop) = (store(&url).await?, CancellationToken::new());
+    let call = async |n: usize| {
+        let duties = || vec![counts[n].clone() as Arc<dyn Duty>];
+        crews[n].run_due(duties, LIMIT, &stop).await
+    };
+    assert!(!crews[0].has_worker().await?);
+    assert!(!nodes[0].duties().is_empty());
+
+    for round in 1..=20 {
+        let (a, b) = tokio::try_join!(call(0), call(1))?;
+        let ran = [&a, &b].map(|report| report.duties[0].state == DutyState::Ran);
+        assert!(ran[0] || ran[1], "{round}: {a:?} {b:?}");
+        sleep(Duration::from_millis(10)).await;
+    }
+    let passes: usize = counts.iter().map(|c| c.passes.load(SeqCst)).sum();
+    assert!((20..=40).contains(&passes), "{passes}");
+    assert!(!together.load(SeqCst));
+    assert!(crews[1].has_worker().await?);
+    let record = look.get("test", "count").await?.value;
+    assert_eq!(record, Some(json!(passes)));
+    assert!(look.scan(DUTIES, "", None, 8).await?.is_empty());
+
+    // An error waits for longer than the next call.
+    struct Broken(AtomicUsize);
+    #[ph_rt::async_trait]
+    impl Duty for Broken {
+        fn name(&self) -> &str {
+            "test/broken"
+        }
+        async fn pass(&self, _: &Budget) -> Result<Next> {
+            self.0.fetch_add(1, SeqCst);
+            anyhow::bail!("it does not work")
+        }
+    }
+    let broken = Arc::new(Broken(0.into()));
+    for (n, state) in [(0, DutyState::Ran), (1, DutyState::Waiting)] {
+        let duties = || vec![broken.clone() as Arc<dyn Duty>];
+        let report = crews[n].run_due(duties, LIMIT, &stop).await?;
+        assert_eq!(report.duties[0].state, state);
+        assert!(report.done && report.next.is_some(), "{report:?}");
+    }
+    assert_eq!(broken.0.load(SeqCst), 1);
+
+    // A server that has the duty all the time.
+    let works = start(Role::Background).await?;
+    assert!(works.crew().is_none());
+    let count = Count {
+        store: works.store().clone(),
+        inside: inside.clone(),
+        passes: AtomicUsize::new(0),
+        together: together.clone(),
+    };
+    let count = Arc::new(count);
+    let end = CancellationToken::new();
+    let running = tokio::spawn({
+        let (duty, end) = (count.clone(), end.clone());
+        let changes = works.reactor().growth().clone();
+        async move { duty::run(&*duty, &changes, &end).await }
+    });
+    until("the server has the duty", async || {
+        Ok(count.passes.load(SeqCst) > 0)
+    })
+    .await;
+    assert_eq!(call(0).await?.duties[0].state, DutyState::Elsewhere);
+    assert!(!together.load(SeqCst));
+    end.cancel();
+    running.await??;
+    works.close().await?;
+    // It counts for another minute.
+    assert!(crews[0].has_worker().await?);
+    for node in nodes {
+        node.close().await?;
+    }
+    Ok(())
+}
+
+/// The server of a call loses the database in the middle of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_call_that_fails_leaves_no_pass_and_no_duty_behind() -> Result<()> {
+    let (pg, dir) = (Cluster::start(), tempfile::tempdir()?);
+    let watched = Outage::over(connect(&pg.url()).await?);
+    let start = async |store: Arc<dyn Store>| -> Result<Runtime> {
+        let mut config = config(dir.path(), Instances::Many)?;
+        config.role = Role::Requests;
+        Builder::new(config).store(store).open().await
+    };
+    let fails = start(watched.clone()).await?;
+    let other = start(store(&pg.url()).await?).await?;
+
+    /// Works until its budget ends.
+    struct Long(Arc<AtomicUsize>, bool);
+    #[ph_rt::async_trait]
+    impl Duty for Long {
+        fn name(&self) -> &str {
+            "test/long"
+        }
+        async fn pass(&self, budget: &Budget) -> Result<Next> {
+            self.0.fetch_add(1, SeqCst);
+            if self.1 {
+                budget.stop().cancelled().await;
+                sleep(Duration::from_millis(100)).await;
+            }
+            self.0.fetch_sub(1, SeqCst);
+            Ok(Next::Change(None))
+        }
+    }
+    let inside = Arc::new(AtomicUsize::new(0));
+    let long: Arc<dyn Duty> = Arc::new(Long(inside.clone(), true));
+    let short: Arc<dyn Duty> = Arc::new(Long(Arc::default(), false));
+    let call = tokio::spawn({
+        let crew = fails.crew().unwrap();
+        async move {
+            let stop = CancellationToken::new();
+            crew.run_due(|| vec![long.clone()], LIMIT, &stop).await
+        }
+    });
+    until("the pass begins", async || Ok(inside.load(SeqCst) == 1)).await;
+    let (crew, stop) = (other.crew().unwrap(), CancellationToken::new());
+    let again = async || crew.run_due(|| vec![short.clone()], LIMIT, &stop).await;
+    let report = again().await?;
+    assert_eq!(report.duties[0].state, DutyState::Elsewhere);
+    // The server of the other call can also have ended.
+    assert!(!report.done && report.next.is_some(), "{report:?}");
+
+    watched.down.store(true, SeqCst);
+    assert!(timeout(LIMIT, call).await??.is_err());
+    assert_eq!(inside.load(SeqCst), 0);
+    watched.down.store(false, SeqCst);
+    until("the duty is free again", async || {
+        Ok(again().await?.duties[0].state == DutyState::Ran)
+    })
+    .await;
+    fails.close().await?;
+    other.close().await?;
     Ok(())
 }
 

@@ -297,6 +297,10 @@ pub struct OwnerClaim {
     pub bound: IpAddr,
 }
 
+/// Something that an operator has to know now, in one line.
+pub type Notice =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Option<String>> + Send + Sync>;
+
 /// Common state for request, subscription and attachment authorization.
 #[derive(Clone)]
 pub struct Host {
@@ -332,6 +336,8 @@ pub struct Host {
     subscriptions: crate::limits::Subscriptions,
     /// The subgraphs of packages that this server runs without.
     pub omitted: crate::Omitted,
+    /// More lines for `/ready`. It answers 200 with them.
+    pub notice: Option<Notice>,
     permissions: Permissions,
     policy_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -387,6 +393,7 @@ impl Host {
             callers: Default::default(),
             subscriptions: Default::default(),
             omitted: Default::default(),
+            notice: None,
             permissions,
             policy_lock,
         }

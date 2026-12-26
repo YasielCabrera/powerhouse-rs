@@ -143,6 +143,10 @@ impl Ended {
     fn take(&self) -> Vec<(String, End)> {
         std::mem::take(&mut *self.runs.lock().unwrap_or_else(PoisonError::into_inner))
     }
+    fn count(&self) -> usize {
+        let runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        runs.len()
+    }
 }
 /// One look at everything, which can need several passes.
 struct Round {
@@ -165,6 +169,8 @@ impl Round {
 struct Active {
     /// With the number of wakes before each one started.
     running: BTreeMap<String, u64>,
+    /// Each of them stops after its step when this is cancelled.
+    stops: BTreeMap<String, CancellationToken>,
     wakes: u64,
     /// Nothing to do until this time, or until a slot is freed.
     held: BTreeMap<String, Instant>,
@@ -245,7 +251,9 @@ impl Runs {
                 break;
             }
             active.running.insert(id.clone(), active.wakes);
-            self.start(id, budget.stop());
+            let stop = budget.stop().child_token();
+            active.stops.insert(id.clone(), stop.clone());
+            self.start(id, stop);
             budget.item();
             if budget.spent() {
                 return Ok(None);
@@ -265,9 +273,9 @@ impl Runs {
         }
         Ok(Some(wait))
     }
-    fn start(&self, id: String, stop: &CancellationToken) {
+    fn start(&self, id: String, stop: CancellationToken) {
         let (engine, ended) = (self.engine.clone(), self.ended.clone());
-        let (stop, dropped) = (stop.clone(), self.dropped.clone());
+        let dropped = self.dropped.clone();
         ph_rt::spawn(async move {
             let work = async {
                 let status = engine.drive_until(&id, &stop).await?;
@@ -331,12 +339,40 @@ impl Duty for Runs {
             () = self.ended.news.notified() => {}
         }
     }
+    async fn settle(&self, stop: &CancellationToken) -> bool {
+        let state = self.state.lock().await;
+        let running = state.active.running.len();
+        loop {
+            // It must hear of a run that ends after the count.
+            let mut news = std::pin::pin!(self.ended.news.notified());
+            news.as_mut().enable();
+            let ended = self.ended.count();
+            if stop.is_cancelled() {
+                let stops = state.active.stops.values();
+                stops.for_each(CancellationToken::cancel);
+                if ended >= running {
+                    return false;
+                }
+            } else if running == 0 || ended > 0 {
+                return running > 0;
+            }
+            tokio::select! {
+                () = news => {}
+                () = stop.cancelled(), if !stop.is_cancelled() => {}
+                () = self.engine.wake.notified(), if !stop.is_cancelled() => {
+                    self.woken.store(true, SeqCst);
+                    return true;
+                }
+            }
+        }
+    }
     /// Each run stops after the step it is in.
     async fn close(&self) -> Result<()> {
         let mut state = self.state.lock().await;
         loop {
             for (id, _) in self.ended.take() {
                 state.active.running.remove(&id);
+                state.active.stops.remove(&id);
             }
             if state.active.running.is_empty() {
                 return Ok(());
@@ -393,6 +429,7 @@ impl Active {
     }
     fn finished(&mut self, id: String, result: End) {
         let started = self.running.remove(&id);
+        self.stops.remove(&id);
         match result {
             Ok(Ok((status, rest))) => {
                 self.failing.remove(&id);

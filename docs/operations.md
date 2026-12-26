@@ -629,7 +629,7 @@ Set `node.instances` to `"many"`, or `PH_INSTANCES=many`, on every server. They 
 
 **What each server needs:**
 
-- **PostgreSQL** for the documents. The start is refused with SQLite, Hypercore or `--memory`.
+- **PostgreSQL** for the documents. The start is refused with SQLite, Hypercore or `--memory`. If a server stands still in the middle of a commit, PostgreSQL ends that commit after 3 seconds, so that the others can go on.
 - **The identity in the store**, with `node.identityStore` `"store"`, and the same `PH_RENOWN_PRIVATE_KEY`.
 - **The same settings and the same variables**, such as `PH_WORKFLOWS_SECRETS_MASTER_KEY` and `PH_SWITCHBOARD_PUBLIC_URL`. The servers do not compare their settings.
 - **S3 for attachments.** The start is refused while attachments use the disk. Turn them off if you do not need them.
@@ -653,6 +653,40 @@ The start is also refused with `privacy`, with `authorization.ownerClaim`, with 
 **A pooler such as PgBouncer can be in transaction mode**, because the servers use no `LISTEN`, no lock of a session and no setting of a session. Add `statement-cache-capacity=0` to the URL of the documents, so that no prepared statement has to last. [The tables of packages](#store-the-tables-of-packages) need session mode or a direct URL: name one with `DATABASE_URL`.
 
 **An upgrade can need a stop of all servers.** A version that changes the tables or the stored records cannot work beside an earlier one. After a change of the tables, the earlier servers cannot write any more. With other records, the new server waits until the earlier ones have ended, and so does a change from `"one"` to `"many"` and back. A rolling update between other versions needs no stop. `ph-rs identity` and `ph-rs login` also need a stop of all servers for a change.
+
+#### Separate the requests from the background work
+
+Some platforms give a server time only while it answers a request, and start and stop servers with the load. There, let some servers answer requests and one do the rest. Set `node.role`, `PH_ROLE` or `--role`, together with `node.instances` `"many"`:
+
+| Role | What the server does |
+| --- | --- |
+| `all` | It answers requests and takes its share of the background work. This is the default |
+| `requests` | It answers requests, and leaves the background work to the others |
+| `background` | It does the background work, and answers only `/health`, `/ready` and `/metrics` |
+
+**A server with `requests` can stand still between two requests.** Its next request first gets the lease and the changes of the others, and then its answer. This usually takes some milliseconds. It takes up to 7 seconds if the database is slow or if another server just installed a package, which then starts beside the requests. Permissions are always the current ones. An installed package and a connected drive can be a second late, or 30 seconds after an error. A server can also end between two requests, because the answer comes after its own work:
+
+- **It ends the jobs that it accepted before it answers**, for at most 10 seconds. This is also true for a mutation that only returns the ID of a job. If several requests run, the one that ends last waits for the jobs of all. If it writes to a document that has jobs of a dead server, it ends those, too.
+- **It tells the background server about the rest**, such as a workflow run that the request started. That server begins with it after about a second.
+- **It does nothing else.** What a server leaves behind when it ends in the middle of a job waits for a background server, which goes on with it after 5 to 7 seconds, or for the next call of `run-due`. A task of an application [without duties](applications.md#call-the-background-work) runs only on servers with `all` or `background`.
+
+**Without a server for the background work, call `POST /operator/run-due` each minute**, with the timer of the platform. Put a token of at least 32 characters into `PH_RUN_DUE_TOKEN` on the servers with `requests`, and send it as `Authorization: Bearer <token>`. `GET` works as well, because some platforms call only with that. Without the token in the variable, the route is not there.
+
+```sh
+curl -X POST -H "Authorization: Bearer $PH_RUN_DUE_TOKEN" https://docs.example.org/operator/run-due
+```
+
+One call runs the schedules, workflow runs, processors, links to other servers and cleanup that are due. It ends after 30 seconds, or after half of `server.requestSeconds` if that is shorter. What is left waits for the next call. A step of a workflow that runs at this moment ends first. Two calls at the same time never do the same work twice, and a call takes nothing from a living background server. The answer says what is still due:
+
+```json
+{ "done": true, "next": "2026-12-26T12:01:00.000Z", "duties": [{ "name": "…", "state": "ran", "passes": 1, "due": "…" }] }
+```
+
+- `done` is false if work is due now. You can call again at once.
+- `next` is the time of the next work. It is `null` if all work waits for a change.
+- `state` is `ran`, `waiting` or `elsewhere`, which means that another server or call has it. `error` says why the work failed. It is due again after 10 seconds, and later after up to an hour.
+
+A schedule and a change from another server can then be late by the time between two calls. **`/ready` has a line about it if nobody did the background work for a minute.** It still answers 200, because the server can answer requests.
 
 ### Keep a server running
 

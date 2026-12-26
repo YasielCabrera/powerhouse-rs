@@ -125,6 +125,19 @@ impl Duty for Gate {
             () = self.stop.cancelled() => std::future::pending().await,
         }
     }
+    async fn settle(&self, stop: &CancellationToken) -> bool {
+        let closed = self.closed.lock().await;
+        if *closed {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            () = self.abort.cancelled() => false,
+            // `close` waits for the rest.
+            () = self.stop.cancelled() => false,
+            more = self.duty.settle(stop) => more,
+        }
+    }
     /// Waits for a pass that runs.
     async fn close(&self) -> Result<()> {
         self.stop.cancel();

@@ -60,6 +60,7 @@ const MARKS: &[(&str, Mark)] = &[
     ),
     ("node.leaseMs", NoMeaning("only the object can write")),
     ("node.instances", NoMeaning("one object does all the work")),
+    ("node.role", NoMeaning("one object does all the work")),
     (
         "node.rebuild",
         OtherForm("the object starts again after each sleep, and would do this each time"),
@@ -93,6 +94,10 @@ const MARKS: &[(&str, Mark)] = &[
         NoMeaning("the platform ends the object without a word"),
     ),
     ("server.leaseWaitMs", NoMeaning("only the object can write")),
+    (
+        "server.runDueTokenEnv",
+        NoMeaning("the alarm of the object starts the background work"),
+    ),
     (
         "server.limits.headerSeconds",
         NoMeaning("the platform has the connections"),

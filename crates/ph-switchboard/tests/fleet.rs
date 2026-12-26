@@ -5,17 +5,17 @@ use crate::support;
 use anyhow::{Context, Result, ensure};
 use ph_identity::{Claims, Credentials};
 use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
-use ph_runtime::{AppKey, Approved, now};
+use ph_runtime::{AppKey, Approved, IdentityStore, Instances, Role, now};
 use ph_store::Store;
 use ph_store_pg::PgStore;
-use ph_switchboard::{sdk::Action, workflow::CORE};
+use ph_switchboard::{Builder, Config, Switchboard, sdk::Action, workflow::CORE};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
@@ -31,6 +31,7 @@ use tokio::{
 /// The first start of a package reads many npm modules. On a slow disk that
 /// alone can take a minute.
 const LIMIT: Duration = Duration::from_secs(180);
+const TOKEN: &str = "a-token-for-the-timer-of-a-platform";
 const SPRINT: &str = "lab/sprint";
 const READ: &str = "query($id:String!){document(identifier:$id){document{id state}}}";
 const EDIT: &str = "mutation($id:String!,$actions:[JSONObject!]!){mutateDocumentAsync(documentIdentifier:$id,actions:$actions)}";
@@ -165,8 +166,10 @@ impl Group {
         Ok(command)
     }
     /// A started server, and the address from its first line of output.
-    async fn start(&self, place: &str) -> Result<(Child, String)> {
-        let mut child = self.command(place)?.stdout(Stdio::piped()).spawn()?;
+    async fn start_as(&self, place: &str, role: &str) -> Result<(Child, String)> {
+        let mut command = self.command(place)?;
+        command.env("PH_ROLE", role).env("PH_RUN_DUE_TOKEN", TOKEN);
+        let mut child = command.stdout(Stdio::piped()).spawn()?;
         let mut output = BufReader::new(child.stdout.take().context("stdout")?);
         let mut ready = String::new();
         let started = timeout(LIMIT, output.read_line(&mut ready)).await;
@@ -174,6 +177,33 @@ impl Group {
         let ready: Value = serde_json::from_str(&ready).context("the server did not start")?;
         let url = ready["url"].as_str().context("url")?.to_owned();
         Ok((child, url))
+    }
+    /// A server in this process. All of them have the same folder.
+    async fn inside(&self, role: Role) -> Result<Switchboard> {
+        let folder = self.folder.path().join("inside");
+        let mut config: Config = serde_json::from_value(self.settings.clone())?;
+        config.workflow_documents = false;
+        config.server.port = 0;
+        config.node.data_dir = folder;
+        config.node.instances = Instances::Many;
+        config.node.identity_store = IdentityStore::Store;
+        config.node.role = role;
+        let mut builder = Builder::new(config);
+        builder.runtime = builder.runtime.store(self.store().await?);
+        Box::pin(builder.start()).await
+    }
+    /// Call `/operator/run-due` as the timer of a platform does.
+    async fn run_due(&self, url: &str) -> Result<Value> {
+        let request = self.admin.client.post(format!("{url}/operator/run-due"));
+        let reply = timeout(LIMIT, request.bearer_auth(TOKEN).send()).await??;
+        ensure!(reply.status().is_success(), "{}", reply.text().await?);
+        Ok(reply.json().await?)
+    }
+    /// The answer of `/ready`, which is 200.
+    async fn ready(&self, url: &str) -> Result<String> {
+        let reply = self.admin.client.get(format!("{url}/ready")).send().await?;
+        ensure!(reply.status().is_success(), "{}", reply.text().await?);
+        Ok(reply.text().await?)
     }
 }
 async fn until<F: Future<Output = Result<bool>>>(
@@ -198,16 +228,28 @@ struct Accepted {
     wait: Duration,
 }
 
-/// Three servers, of which one is killed and started again all the time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
 async fn accepted_work_ends_exactly_once_although_servers_are_killed() -> Result<()> {
+    Box::pin(accepted_work([("a", "all"), ("b", "all"), ("c", "all")])).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
+async fn accepted_work_ends_exactly_once_with_one_server_of_each_role() -> Result<()> {
+    let places = [("a", "requests"), ("b", "all"), ("c", "background")];
+    Box::pin(accepted_work(places)).await
+}
+/// Three servers, of which one is killed and started again all the time. The
+/// last one can be the one with the role `background`, which answers nobody.
+async fn accepted_work(places: [(&str, &str); 3]) -> Result<()> {
     const KILLS: usize = 20;
     let group = Group::new().await?;
-    let places = ["a", "b", "c"];
-    let started = futures::future::try_join_all(places.map(|place| group.start(place))).await?;
+    let start = |(place, role)| group.start_as(place, role);
+    let started = futures::future::try_join_all(places.map(start)).await?;
     let (mut servers, urls): (Vec<_>, Vec<_>) = started.into_iter().unzip();
-    let urls = urls.into_iter().map(RwLock::new).collect::<Vec<_>>();
+    let answers = places.iter().filter(|(_, role)| *role != "background");
+    let urls = urls.into_iter().take(answers.count());
+    let urls = urls.map(RwLock::new).collect::<Vec<_>>();
     let url = |n: usize| urls[n % urls.len()].read().unwrap().clone();
     let sprint = group.admin.create(&url(0), SPRINT).await?;
     let flow = pauses(&group.admin, &url(0)).await?;
@@ -274,9 +316,11 @@ async fn accepted_work_ends_exactly_once_although_servers_are_killed() -> Result
             sleep(Duration::from_millis(300)).await;
             let n = n % servers.len();
             servers[n].kill().await?;
-            let (child, url) = group.start(places[n]).await?;
+            let (child, new) = group.start_as(places[n].0, places[n].1).await?;
             servers[n] = child;
-            *urls[n].write().unwrap() = url;
+            if let Some(url) = urls.get(n) {
+                *url.write().unwrap() = new;
+            }
         }
         over.store(true, SeqCst);
         anyhow::Ok(())
@@ -392,8 +436,16 @@ async fn fire(user: &User, url: &str, flow: &str) -> Result<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
 async fn a_permission_that_one_server_removes_ends_on_the_other_at_once() -> Result<()> {
+    Box::pin(permissions("all", 1000)).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
+async fn a_removed_permission_ends_at_once_without_a_background_server() -> Result<()> {
+    Box::pin(permissions("requests", 200)).await
+}
+async fn permissions(role: &str, rounds: usize) -> Result<()> {
     let group = Group::new().await?;
-    let (a, b) = tokio::try_join!(group.start("a"), group.start("b"))?;
+    let (a, b) = tokio::try_join!(group.start_as("a", role), group.start_as("b", role))?;
     let urls = [&a.1, &b.1];
     let (admin, reader) = (&group.admin, &group.reader);
     let id = admin.create(urls[0], SPRINT).await?;
@@ -401,7 +453,7 @@ async fn a_permission_that_one_server_removes_ends_on_the_other_at_once() -> Res
     let grant = "mutation($id:String!,$user:String!){grantDocumentPermission(documentId:$id,userAddress:$user,permission:READ){permission}}";
     let revoke = "mutation($id:String!,$user:String!){revokeDocumentPermission(documentId:$id,userAddress:$user)}";
     ensure!(!reader.reads(urls[1], &id).await?);
-    for n in 0..1000 {
+    for n in 0..rounds {
         let (here, there) = (urls[n % 2], urls[(n + 1) % 2]);
         admin.ask(here, grant, user.clone()).await?;
         let answer = reader.answer(there, READ, json!({"id":id})).await?;
@@ -494,10 +546,23 @@ fn package(folder: &Path, answer: &str) -> Result<(PathBuf, Approved)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
 async fn what_one_server_installs_or_connects_works_on_the_other_without_a_restart() -> Result<()> {
+    Box::pin(installs("all")).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
+async fn what_a_request_installs_or_connects_works_beside_a_background_server() -> Result<()> {
+    Box::pin(installs("requests")).await
+}
+async fn installs(role: &str) -> Result<()> {
     let mut group = Group::new().await?;
     let (_, approved) = package(&group.folder.path().join("notes"), "1")?;
     group.settings["node"]["catalog"] = json!([approved]);
-    let ((mut first, a), (_second, b)) = tokio::try_join!(group.start("a"), group.start("b"))?;
+    let ((mut first, a), (_second, b)) =
+        tokio::try_join!(group.start_as("a", role), group.start_as("b", role))?;
+    let _background = match role {
+        "requests" => Some(group.start_as("c", "background").await?),
+        _ => None,
+    };
     let admin = &group.admin;
     let answers = async |url: &str| -> Result<bool> {
         let answer = admin.answer(url, "{notes}", json!({})).await?;
@@ -524,11 +589,7 @@ async fn what_one_server_installs_or_connects_works_on_the_other_without_a_resta
     .await?;
 
     // A drive that one server connected. The other one goes on with it.
-    let mut office = ph_switchboard::Config::default();
-    office.node.memory = true;
-    office.node.examples = true;
-    office.server.port = 0;
-    let office = ph_switchboard::Switchboard::start(office).await?;
+    let office = office().await?;
     let client = &office.app.runtime.client;
     let drive = ph_switchboard::sdk::system_models::DRIVE;
     let hub = client.create_named(drive, "Hub").await?.key();
@@ -536,11 +597,12 @@ async fn what_one_server_installs_or_connects_works_on_the_other_without_a_resta
         let node = client.drive(&hub).create(SPRINT, name, None).await?;
         Ok(node.key().document_id)
     };
-    let link = format!("{}/d/{}", office.url(), hub.document_id);
-    let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{
-        "name":"addRemoteDrive","arguments":{"url":link}}});
-    let added = admin.post(format!("{a}/mcp"), call).await?;
-    ensure!(added["result"]["isError"] != true, "{added}");
+    connect(
+        admin,
+        &a,
+        &format!("{}/d/{}", office.url(), hub.document_id),
+    )
+    .await?;
     let early = file("Early").await?;
     until("the drive did not arrive", async || {
         admin.reads(&b, &early).await
@@ -553,4 +615,312 @@ async fn what_one_server_installs_or_connects_works_on_the_other_without_a_resta
     })
     .await?;
     office.stop().await
+}
+
+/// A server of somebody else.
+async fn office() -> Result<Switchboard> {
+    let mut office = Config::default();
+    office.node.memory = true;
+    office.node.examples = true;
+    office.server.port = 0;
+    Switchboard::start(office).await
+}
+async fn connect(admin: &User, url: &str, drive: &str) -> Result<()> {
+    let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{
+        "name":"addRemoteDrive","arguments":{"url":drive}}});
+    let added = admin.post(format!("{url}/mcp"), call).await?;
+    ensure!(added["result"]["isError"] != true, "{added}");
+    Ok(())
+}
+
+/// No server does background work here, except in a call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
+async fn calls_run_schedules_and_links_without_a_background_server() -> Result<()> {
+    let group = Group::new().await?;
+    let start = |place| group.start_as(place, "requests");
+    let ((_a, a), (_b, b)) = tokio::try_join!(start("a"), start("b"))?;
+    let (admin, store) = (&group.admin, group.store().await?);
+    let address = format!("{a}/operator/run-due");
+    for (token, status) in [(None, 403), (Some("another-token-of-32-characters-0"), 403)] {
+        let mut request = admin.client.post(&address);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        assert_eq!(request.send().await?.status(), status);
+    }
+    ensure!(group.ready(&a).await?.contains("no background server"));
+
+    let flow = admin.create(&a, "powerhouse/workflow").await?;
+    let edits = [
+        (
+            "SET_TRIGGER",
+            json!({"id":"start","pieceName":CORE,"pieceVersion":"1.0.0","triggerName":"schedule",
+                "config":{"mode":"cron","cron":"* * * * *"}}),
+        ),
+        (
+            "ADD_STEP",
+            json!({"id":"say","key":"say","name":"say","pieceName":CORE,"pieceVersion":"1.0.0",
+                "actionName":"assert","config":{"value":"here"}}),
+        ),
+        (
+            "ADD_EDGE",
+            json!({"id":"say","from":"start","to":"say","port":"next"}),
+        ),
+        (
+            "PUBLISH_WORKFLOW",
+            json!({"publishedAt":"2026-01-01T00:00:00.000Z"}),
+        ),
+        ("SET_WORKFLOW_STATUS", json!({"status":"ENABLED"})),
+    ];
+    let actions = edits.map(|(kind, input)| Action::new(kind, input));
+    let edit = "mutation($id:String!,$actions:[JSONObject!]!){mutateDocument(documentIdentifier:$id,actions:$actions){id}}";
+    admin
+        .ask(&a, edit, json!({"id":flow,"actions":actions}))
+        .await?;
+    let office = office().await?;
+    let client = &office.app.runtime.client;
+    let drive = ph_switchboard::sdk::system_models::DRIVE;
+    let hub = client.create_named(drive, "Hub").await?.key();
+    connect(
+        admin,
+        &a,
+        &format!("{}/d/{}", office.url(), hub.document_id),
+    )
+    .await?;
+    let file = client.drive(&hub).create(SPRINT, "Late", None).await?;
+    let file = file.key().document_id;
+
+    // Longer than a background server needs for all of this.
+    sleep(Duration::from_secs(4)).await;
+    ensure!(!admin.reads(&b, &file).await?);
+    let duties = store.scan("runtime.duties", "", None, 8).await?;
+    ensure!(duties.is_empty(), "{duties:?}");
+
+    // The server with the link is not the one that gets the call.
+    let last = Mutex::new(Value::Null);
+    until("the link has no turn", async || {
+        // A slow computer can miss a lease. The next call tries it again.
+        let called = group.run_due(&b).await;
+        *last.lock().unwrap() = called.unwrap_or_else(|error| json!(error.to_string()));
+        admin.reads(&a, &file).await
+    })
+    .await
+    .with_context(|| last.lock().unwrap().to_string())?;
+    ensure!(group.ready(&a).await? == "OK");
+    let runs = "query($id:String!){workflowRuntime{runs(workflowId:$id){status}}}";
+    until("the schedule has no turn", async || {
+        let calls = tokio::join!(group.run_due(&a), group.run_due(&b));
+        *last.lock().unwrap() = json!(format!("{calls:?}"));
+        let answer = admin.ask(&b, runs, json!({"id":flow})).await?;
+        let runs = answer["workflowRuntime"]["runs"].as_array();
+        let run = runs.and_then(|runs| runs.first());
+        Ok(run.is_some_and(|run| run["status"] == "SUCCEEDED"))
+    })
+    .await
+    .with_context(|| last.lock().unwrap().to_string())?;
+    let duties = store.scan("runtime.duties", "", None, 8).await?;
+    ensure!(duties.is_empty(), "{duties:?}");
+    office.stop().await
+}
+
+/// The platform freezes a server for longer than its lease. Its next request
+/// already sees what the others changed, and can write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
+async fn a_server_that_was_frozen_answers_its_next_request_with_everything_new() -> Result<()> {
+    let group = Arc::new(Group::new().await?);
+    let inside = group.folder.path().join("inside");
+    std::fs::create_dir_all(&inside)?;
+    AppKey::open_or_create(inside.join("app-key.der"))?;
+    let other = group.inside(Role::All).await?;
+    // Its own thread does everything, so that it can stand still.
+    let (freeze, mut frozen) = tokio::sync::mpsc::channel::<std::sync::mpsc::Receiver<()>>(1);
+    let (started, address) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new().stack_size(8 << 20);
+    let thread = thread.spawn({
+        let group = group.clone();
+        move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = { runtime }.enable_all().build()?;
+            runtime.block_on(async move {
+                let server = group.inside(Role::Requests).await?;
+                let _ = started.send(server.url());
+                while let Some(end) = frozen.recv().await {
+                    let _ = end.recv();
+                }
+                server.stop().await
+            })
+        }
+    })?;
+    let (here, there) = (address.await?, other.url());
+    let (admin, reader) = (&group.admin, &group.reader);
+    let id = admin.create(&there, SPRINT).await?;
+    let user = json!({"id":id,"user":reader.address});
+    let grant = "mutation($id:String!,$user:String!){grantDocumentPermission(documentId:$id,userAddress:$user,permission:READ){permission}}";
+    let revoke = "mutation($id:String!,$user:String!){revokeDocumentPermission(documentId:$id,userAddress:$user)}";
+    admin.ask(&there, grant, user.clone()).await?;
+    ensure!(reader.reads(&here, &id).await?);
+
+    let store = group.store().await?;
+    let names = async || -> Result<Vec<String>> {
+        let leases = store.leases("runtime/instance/requests-").await?;
+        Ok(leases.into_iter().map(|lease| lease.name).collect())
+    };
+    let before = names().await?;
+    let (thaw, end) = std::sync::mpsc::channel();
+    freeze.send(end).await.ok().context("the server ended")?;
+    sleep(Duration::from_millis(200)).await;
+    admin.ask(&there, revoke, user).await?;
+    let new = admin.create(&there, SPRINT).await?;
+    until(
+        "the lease of the frozen server is still there",
+        async || {
+            let now = store.now_ms().await?;
+            let leases = store.leases("runtime/instance/requests-").await?;
+            Ok(leases.iter().all(|lease| lease.expires_at_ms < now))
+        },
+    )
+    .await?;
+    let thaw = async {
+        // The requests wait in the socket until the server goes on.
+        sleep(Duration::from_millis(500)).await;
+        thaw.send(())
+    };
+    let edit = Action::new("SET_GOAL", json!({"goal":"back"}));
+    let edit = json!({"id":new,"actions":[edit]});
+    let (_, read, seen, written) = tokio::join!(
+        thaw,
+        reader.reads(&here, &id),
+        admin.reads(&here, &new),
+        admin.ask(&here, EDIT, edit)
+    );
+    ensure!(!read?, "the removed permission still counts");
+    ensure!(seen?, "the new document is missing");
+    written?;
+    let after = names().await?;
+    let new = after.iter().filter(|name| !before.contains(name)).count();
+    ensure!(new == 1, "{before:?} {after:?}");
+
+    drop(freeze);
+    let ended = tokio::task::spawn_blocking(move || thread.join());
+    ended.await?.map_err(|_| anyhow::anyhow!("panic"))??;
+    other.stop().await
+}
+
+/// How many requests this server got so far, with this one.
+async fn requests(admin: &User, url: &str) -> Result<usize> {
+    let bearer = admin
+        .key
+        .bearer(admin.address, "eip155", 1, now(), 3600, None)?;
+    let request = admin.client.get(format!("{url}/metrics"));
+    let request = request.header("authorization", bearer).send();
+    let text = request.await?.error_for_status()?.text().await?;
+    let mut lines = text.lines();
+    let count = lines.find_map(|line| line.strip_prefix("powerhouse_http_requests_total "));
+    Ok(count.context("no count of requests")?.parse()?)
+}
+
+/// The platform can end a server right after its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
+async fn an_answer_comes_after_the_work_of_its_request() -> Result<()> {
+    let group = Group::new().await?;
+    let ((_reads, reads), _background) = tokio::try_join!(
+        group.start_as("reads", "requests"),
+        group.start_as("works", "background")
+    )?;
+    let (admin, store) = (&group.admin, group.store().await?);
+    let sprint = admin.create(&reads, SPRINT).await?;
+    let flow = pauses(admin, &reads).await?;
+    for n in 0..3 {
+        let (mut server, url) = group.start_as("ends", "requests").await?;
+        let goal = json!(n.to_string());
+        let edit = Action::new("SET_GOAL", json!({"goal":goal}));
+        let input = json!({"id":sprint,"actions":[edit]});
+        admin.ask(&url, EDIT, input).await?;
+        server.kill().await?;
+        // Nobody else had the time to do it.
+        let rows = store.feed(0, 1000).await?;
+        let done = rows
+            .iter()
+            .any(|row| row.payload["operation"]["action"]["input"]["goal"] == goal);
+        ensure!(done, "the job of request {n} had not ended");
+
+        let (mut server, url) = group.start_as("ends", "requests").await?;
+        let run = fire(admin, &url, &flow).await?;
+        server.kill().await?;
+        until("nobody heard of the run", async || {
+            let query = "query($run:String!){workflowRuntime{run(id:$run){status}}}";
+            let answer = admin.ask(&reads, query, json!({"run":run})).await?;
+            Ok(answer["workflowRuntime"]["run"]["status"] == "SUCCEEDED")
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// A platform sends SIGTERM and waits for the answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
+async fn a_stop_during_20_requests_loses_none() -> Result<()> {
+    let group = Group::new().await?;
+    let inside = group.folder.path().join("inside");
+    std::fs::create_dir_all(&inside)?;
+    AppKey::open_or_create(inside.join("app-key.der"))?;
+    let server = group.inside(Role::Requests).await?;
+    let (url, admin) = (server.url(), &group.admin);
+    let sprint = admin.create(&url, SPRINT).await?;
+    let bearer = admin
+        .key
+        .bearer(admin.address, "eip155", 1, now(), 3600, None)?;
+    let (go, went) = tokio::sync::watch::channel(false);
+    let asked = (0..20).map(|n| {
+        let edit = Action::new("SET_GOAL", json!({"goal":n.to_string()}));
+        let body = json!({"query":EDIT,"variables":{"id":sprint,"actions":[edit]}}).to_string();
+        let (first, rest) = body.split_at(body.len() / 2);
+        let (first, rest) = (first.to_owned(), rest.to_owned());
+        let mut went = went.clone();
+        let rest = async move {
+            let _ = went.wait_for(|went| *went).await;
+            std::io::Result::Ok(rest)
+        };
+        // The server has the first half when the stop comes.
+        let first = futures::stream::iter([std::io::Result::Ok(first)]);
+        let body = futures::StreamExt::chain(first, futures::stream::once(rest));
+        let request = admin.client.post(format!("{url}/graphql"));
+        let request = request
+            .header("authorization", &bearer)
+            .header("content-type", "application/json");
+        tokio::spawn(request.body(reqwest::Body::wrap_stream(body)).send())
+    });
+    let before = requests(admin, &url).await?;
+    let asked: Vec<_> = asked.collect();
+    let looks = AtomicUsize::new(0);
+    until("the requests did not arrive", async || {
+        let looks = looks.fetch_add(1, SeqCst) + 1;
+        Ok(requests(admin, &url).await? >= before + looks + 20)
+    })
+    .await?;
+    let stop = tokio::spawn(server.stop());
+    sleep(Duration::from_millis(200)).await;
+    go.send(true)?;
+    let mut jobs = vec![];
+    for reply in asked {
+        let answer: Value = reply.await??.json().await?;
+        let job = answer["data"]["mutateDocumentAsync"].as_str();
+        jobs.push(job.with_context(|| answer.to_string())?.to_owned());
+    }
+    stop.await??;
+    // No other server is there that could have ended them.
+    let store = group.store().await?;
+    let mut goals = std::collections::BTreeSet::new();
+    for event in store.feed(0, 1000).await? {
+        let goal = &event.payload["operation"]["action"]["input"]["goal"];
+        goals.extend(goal.as_str().map(str::to_owned));
+    }
+    assert_eq!((jobs.len(), goals.len()), (20, 20));
+    let leases = store.leases("runtime/instance/").await?;
+    ensure!(leases.is_empty(), "{leases:?}");
+    Ok(())
 }

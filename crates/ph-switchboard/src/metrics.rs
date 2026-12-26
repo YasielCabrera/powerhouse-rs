@@ -21,15 +21,16 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
-/// The token of a scraper. It opens only `/metrics`.
+/// The token of a scraper, or of the timer that calls `/operator/run-due`. It
+/// opens nothing else.
 #[derive(Clone)]
 pub(crate) struct Token([u8; 32]);
 impl Token {
     const VARIABLE: &str = "PH_METRICS_TOKEN";
 
-    pub fn read(server: &crate::ServerConfig, variables: &Variables) -> Result<Option<Self>> {
-        let own = server.metrics_token_env.as_deref();
-        let name = own.unwrap_or(Self::VARIABLE);
+    /// The value of the variable `own`, or of `default`, which can be missing.
+    pub fn named(own: Option<&str>, default: &str, variables: &Variables) -> Result<Option<Self>> {
+        let name = own.unwrap_or(default);
         let value = variables.text(name);
         let token = value.as_deref().map(str::trim).map(|text| {
             ensure!(text.len() >= 32, "{name} needs at least 32 characters");
@@ -37,6 +38,12 @@ impl Token {
         });
         let token = token.transpose()?;
         ensure!(token.is_some() || own.is_none(), "{name} is not set");
+        Ok(token)
+    }
+    pub fn read(server: &crate::ServerConfig, variables: &Variables) -> Result<Option<Self>> {
+        let own = server.metrics_token_env.as_deref();
+        let name = own.unwrap_or(Self::VARIABLE);
+        let token = Self::named(own, Self::VARIABLE, variables)?;
         let public = server.metrics_address.filter(|a| !a.ip().is_loopback());
         if let Some(address) = public {
             ensure!(
@@ -46,7 +53,7 @@ impl Token {
         }
         Ok(token)
     }
-    fn allows(&self, headers: &HeaderMap) -> bool {
+    pub fn allows(&self, headers: &HeaderMap) -> bool {
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
         let (Some(value), None) = (values.next(), values.next()) else {
             return false;
@@ -184,6 +191,8 @@ pub(crate) struct Sources<'a> {
     pub token: Option<Token>,
     /// `None` if the Reactor has an observer of its own application.
     pub counts: Option<Counts>,
+    /// Whether the server has the console of the operator.
+    pub console: bool,
 }
 /// Returns the router with the routes of an operator, and a router with
 /// `/metrics` alone for its own listener.
@@ -199,6 +208,7 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
         workflows,
         token,
         counts,
+        console,
     } = sources;
     let mut registry = Registry::default();
     let requests = Counter::default();
@@ -283,32 +293,32 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
     let scrape = Router::new()
         .route("/metrics", get(scrape_route))
         .with_state(metrics.clone());
+    let mut routes = Router::new().route("/metrics", get(metrics_route));
+    if console {
+        routes = routes
+            .route("/operations", get(ops))
+            .route("/admin", get(admin))
+            .route(
+                "/admin.css",
+                get(|| async {
+                    asset(
+                        "text/css; charset=utf-8",
+                        include_str!("../assets/admin.css"),
+                    )
+                }),
+            )
+            .route(
+                "/admin.js",
+                get(|| async {
+                    asset(
+                        "text/javascript; charset=utf-8",
+                        include_str!("../assets/admin.js"),
+                    )
+                }),
+            );
+    }
     let router = router
-        .merge(
-            Router::new()
-                .route("/metrics", get(metrics_route))
-                .route("/operations", get(ops))
-                .route("/admin", get(console))
-                .route(
-                    "/admin.css",
-                    get(|| async {
-                        asset(
-                            "text/css; charset=utf-8",
-                            include_str!("../assets/admin.css"),
-                        )
-                    }),
-                )
-                .route(
-                    "/admin.js",
-                    get(|| async {
-                        asset(
-                            "text/javascript; charset=utf-8",
-                            include_str!("../assets/admin.js"),
-                        )
-                    }),
-                )
-                .with_state(metrics.clone()),
-        )
+        .merge(routes.with_state(metrics.clone()))
         .layer(middleware::from_fn_with_state(metrics, count));
     (router, scrape)
 }
@@ -439,7 +449,7 @@ fn asset(mime: &'static str, body: &'static str) -> Response {
     )
         .into_response()
 }
-async fn console() -> Response {
+async fn admin() -> Response {
     ([(header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
         (header::REFERRER_POLICY,"no-referrer"),(header::CACHE_CONTROL,"no-store")],axum::response::Html(include_str!("../assets/admin.html"))).into_response()
 }

@@ -14,13 +14,17 @@ pub use assemble::{Models, Parts};
 pub mod drives;
 pub use drives::{DriveDeclaration, DriveReport, RemoteDrive, SharingType};
 #[cfg(feature = "native")]
+mod due;
+#[cfg(feature = "native")]
+pub use due::{Crew, DutyReport, DutyState, Report};
+#[cfg(feature = "native")]
 mod fleet;
 mod identity;
 pub use identity::IdentityStore;
 mod limits;
 pub use limits::Limits;
 mod instances;
-pub use instances::Instances;
+pub use instances::{Instances, Role};
 mod management;
 #[cfg(feature = "native")]
 pub use ph_identity::{Profile, Wallet};
@@ -150,6 +154,10 @@ pub struct Config {
     /// servers with the same settings share one PostgreSQL database.
     #[serde(skip_serializing_if = "Instances::is_default")]
     pub instances: Instances,
+    /// What this server does among several ones. `requests` leaves the
+    /// background work to the others, and `background` does only that.
+    #[serde(skip_serializing_if = "Role::is_default")]
+    pub role: Role,
     /// How long the store stays reserved after a process stops without a
     /// release.
     pub lease_ms: u64,
@@ -235,6 +243,7 @@ impl Default for Config {
             chain_id: 1,
             network_id: "eip155".into(),
             instances: Default::default(),
+            role: Default::default(),
             lease_ms: 30_000,
             rebuild: false,
             renown: None,
@@ -413,6 +422,12 @@ impl Runtime {
     /// store alone does not cancel it: see `Store::writable`.
     pub fn lost(&self) -> CancellationToken {
         self.writing.lost.clone()
+    }
+    /// The other servers with the same store. None if the role of this one is
+    /// not [`Role::Requests`], because it then works with them on its own.
+    #[cfg(feature = "native")]
+    pub fn crew(&self) -> Option<Crew> {
+        self.native.as_ref()?.crew()
     }
     /// Changes after each outage that this process survived. A commit without
     /// an answer can have reached the store, so read caches again.

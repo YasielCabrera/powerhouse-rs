@@ -42,12 +42,10 @@ pub struct Peer(pub IpAddr);
 /// sockets of its own calls it with each request, adds the [`Peer`], and opens
 /// WebSockets as [`socket::ByHost`] describes.
 pub fn router(api: Api) -> Router {
-    Router::new()
+    probes()
         .route("/", get(explorer))
         .route("/explorer", get(explorer))
         .route("/explorer/assets/v1/{asset}", get(asset))
-        .route("/health", get(|| async { "OK" }))
-        .route("/ready", get(ready))
         .route("/d/{drive}", get(discovery::drive))
         .route("/d/{drive}/", get(discovery::drive))
         .route("/explorer/{route}", get(graph_explorer))
@@ -68,6 +66,15 @@ pub fn router(api: Api) -> Router {
         .layer(from_fn_with_state(api.clone(), body_limit))
         .layer(from_fn(trace::request))
         .with_state(api)
+}
+/// Only `/health` and `/ready`, for a server that answers nothing else.
+pub fn health(api: Api) -> Router {
+    probes().with_state(api)
+}
+fn probes() -> Router<Api> {
+    Router::new()
+        .route("/health", get(|| async { "OK" }))
+        .route("/ready", get(ready))
 }
 async fn body_limit(
     State(api): State<Api>,
@@ -207,6 +214,11 @@ async fn ready(State(api): State<Api>) -> Response {
     }
     for package in api.host.omitted.waiting() {
         body += &format!("\nthe code of {package} has not started yet");
+    }
+    if let Some(notice) = &api.host.notice
+        && let Ok(Some(notice)) = ph_rt::time::timeout(STORE_ANSWER, notice()).await
+    {
+        body += &format!("\n{notice}");
     }
     (StatusCode::OK, body).into_response()
 }
