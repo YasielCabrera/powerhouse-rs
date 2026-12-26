@@ -170,7 +170,7 @@ impl Database {
         let directory = match &modules {
             Modules::Directory(directory) => directory,
             Modules::Package(package) => {
-                package.recheck()?;
+                crate::node::check(package).await?;
                 package.directory()
             }
         };

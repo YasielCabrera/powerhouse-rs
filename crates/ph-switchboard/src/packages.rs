@@ -1,6 +1,7 @@
 //! Package subgraph. Schema compilation and worker startup are staged. No
 //! processor or scheduled effect runs before the catalog commit succeeds.
 use super::*;
+use crate::exports::Export;
 use ph_api::{FieldRequest, RequestContext, WeakApi, async_trait};
 use ph_packages::VerifiedPackage;
 use ph_wire::Fault;
@@ -175,49 +176,33 @@ impl Packages {
         result
     }
     async fn stage(&self, package: Arc<VerifiedPackage>, failures: &Failures) -> Result<Running> {
-        ensure!(
-            starts_live(&package),
-            Fault::BAD_USER_INPUT.because(format!(
-                "PackageNeedsRestartError: {0} has a workflow piece or a lifecycle plugin, and these start only with the server. Run `ph-rs package add {0} --at-start` on the machine of the server, or list its manifest in node.packages. Then restart the server",
-                package.name
-            ))
-        );
-        self.0.provision.check_analytics(&package);
-        let mut running = Running::default();
+        supports_live(&package)?;
+        let started = exports::start(&self.0.provision, &self.0.host, &package).await?;
+        self.mount(package, started, failures).await
+    }
+    /// Prepare what the started exports of a package do in the server.
+    async fn mount(
+        &self,
+        package: Arc<VerifiedPackage>,
+        started: Vec<Export>,
+        failures: &Failures,
+    ) -> Result<Running> {
         let host = &self.0.host;
-        for (index, extension) in package.extensions.iter().enumerate() {
-            let (entry, options) = self.0.provision.entry(&package, index)?;
-            let part = failures::part(&package.name, extension);
-            match entry.kind() {
-                "subgraph" => {
-                    match NodeGraph::open_with(entry, options, Some(host.clone())).await {
-                        Ok(graph) => running.graphs.push(graph),
-                        Err(e) => failures.leave_out(&package.name, &extension.export, e)?,
-                    }
-                }
-                "processor" => {
-                    let timeout = options.timeout;
-                    let processor = async {
-                        NodeProcessor::open_with(entry, options, Some(host.clone()))
-                            .await?
-                            .with_host(host.clone())
-                            .await
-                    };
-                    let processor = processor.await.context(part)?;
+        let mut running = Running::default();
+        for export in started {
+            match export {
+                Export::Graph(_, Ok(graph)) => running.graphs.push(graph),
+                Export::Graph(export, Err(e)) => failures.leave_out(&package.name, &export, e)?,
+                Export::Processor(processor, timeout) => {
                     running.nodes.push(processor.node());
-                    let mut runner = Runner::new(self.0.reactor.clone(), processor)?
+                    let mut runner = Runner::new(self.0.reactor.clone(), *processor)?
                         .controlled_by(self.0.priority.clone());
                     runner.timeout = timeout;
                     runner.checkpoint().await?;
                     running.add(Arc::new(runner.clone()))?;
                     running.runners.push(runner);
                 }
-                "job" => {
-                    let task = NodeTask::open(entry, options).await.context(part)?;
-                    running.add(Arc::new(task))?;
-                }
-                "editor" | "app" | "function" => {}
-                _ => anyhow::bail!("unsupported extension"),
+                Export::Job(task) => running.add(Arc::new(task))?,
             }
         }
         ensure!(
@@ -252,11 +237,14 @@ impl Packages {
     /// of the returned graphs fit into the schema.
     pub async fn restore(&self) -> Result<Vec<NodeGraph>> {
         let mut graphs = vec![];
-        for p in self.manager().packages() {
-            if !self.manager().replaceable(&p.name) {
-                continue;
-            }
-            let mut running = self.stage(p.clone(), &self.0.failures).await?;
+        let mut packages = self.manager().packages();
+        packages.retain(|p| self.manager().replaceable(&p.name));
+        for p in &packages {
+            supports_live(p)?;
+        }
+        let started = exports::start_all(&self.0.provision, &self.0.host, packages);
+        for (p, started) in Box::pin(started).await? {
+            let mut running = self.mount(p.clone(), started, &self.0.failures).await?;
             graphs.append(&mut running.graphs);
             self.active().insert(p.name.clone(), running);
         }
@@ -488,6 +476,16 @@ fn explained(error: anyhow::Error) -> anyhow::Error {
     } else {
         anyhow::anyhow!("{error:#}")
     }
+}
+fn supports_live(package: &VerifiedPackage) -> Result<()> {
+    ensure!(
+        starts_live(package),
+        Fault::BAD_USER_INPUT.because(format!(
+            "PackageNeedsRestartError: {0} has a workflow piece or a lifecycle plugin, and these start only with the server. Run `ph-rs package add {0} --at-start` on the machine of the server, or list its manifest in node.packages. Then restart the server",
+            package.name
+        ))
+    );
+    Ok(())
 }
 /// The workflow engine and the plugin hooks exist only from the start on.
 pub fn starts_live(package: &VerifiedPackage) -> bool {

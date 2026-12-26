@@ -1,7 +1,7 @@
 use super::Config;
 use anyhow::{Context, Result, ensure};
 use ph_model::{Model, Registry};
-use ph_packages::{PackageLoader, VerifiedPackage, verify};
+use ph_packages::{PackageLoader, Starting, VerifiedPackage, verify_to_start};
 use ph_sdk::{ModelReport, reactor::ReadOnlyModel};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,6 +19,9 @@ pub type Packages = Vec<Arc<VerifiedPackage>>;
 pub struct Catalog {
     pub registry: Registry,
     pub packages: Packages,
+    /// Drop these after all parts of the packages have started. Until then
+    /// they share the check of their files.
+    pub starting: Vec<Starting>,
 }
 /// Resolve dependencies from approved manifests only. Once an implementation
 /// of a model is explicitly requested, never substitute a bundled example.
@@ -27,12 +30,14 @@ pub fn load_packages(
     mut registry: Registry,
     loader: &PackageLoader,
 ) -> Result<Catalog> {
+    let mut starting = vec![];
     let mut remaining = BTreeMap::new();
     let mut owned = BTreeSet::new();
     let development = config.development.iter().map(|d| &d.manifest);
     for path in config.packages.iter().chain(development) {
-        let package =
-            verify(path).with_context(|| format!("could not approve {}", path.display()))?;
+        let (package, checked) = verify_to_start(path)
+            .with_context(|| format!("could not approve {}", path.display()))?;
+        starting.push(checked);
         for pin in package.models() {
             owned.insert(pin.id.clone());
         }
@@ -104,7 +109,11 @@ pub fn load_packages(
             }
         }
     }
-    Ok(Catalog { registry, packages })
+    Ok(Catalog {
+        registry,
+        packages,
+        starting,
+    })
 }
 
 pub(crate) fn log_changes(report: &ModelReport) {

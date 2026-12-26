@@ -167,6 +167,13 @@ pub(crate) fn describe_host(host: &ph_api::Host) -> Result<Value> {
     )
 }
 
+/// Read the files of a package again without stopping the other work of this
+/// thread. A server with one CPU has only one.
+pub(crate) async fn check(package: &Arc<VerifiedPackage>) -> Result<()> {
+    let package = package.clone();
+    Ok(tokio::task::spawn_blocking(move || package.recheck()).await??)
+}
+
 impl Connection {
     async fn start_in_time(
         entry: &PackageEntry,
@@ -186,7 +193,7 @@ impl Connection {
         let mut approved = options.approved_sources.clone();
         let mut cwd = options.project_root.as_path();
         if let Some(package) = &entry.package {
-            package.recheck()?;
+            check(package).await?;
             approved = Some(package.approved_paths());
             cwd = package.directory();
         }

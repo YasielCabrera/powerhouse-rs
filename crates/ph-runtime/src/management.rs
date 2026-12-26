@@ -3,7 +3,7 @@
 //! inject a filesystem path or cause an unreviewed npm install.
 use crate::{Catalog, Config, Packages, Reactor, Registry, Store};
 use anyhow::{Context, Result, bail, ensure};
-use ph_packages::{PackageLoader, VerifiedPackage, verify};
+use ph_packages::{PackageLoader, Starting, VerifiedPackage, verify, verify_to_start};
 use ph_store::Commit;
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
@@ -176,6 +176,8 @@ pub struct PackageChange {
     /// What runs after the commit. A removal has none.
     pub new: Option<Arc<VerifiedPackage>>,
     pub info: Installed,
+    /// The parts of the new package share one check while this change exists.
+    _starting: Option<Starting>,
 }
 
 /// TypeScript logs at each start which parts of a package do not load.
@@ -190,7 +192,8 @@ fn name_missing(package: &VerifiedPackage) {
     }
 }
 
-fn sources(approved: Vec<Approved>, fixed: &BTreeSet<String>) -> Result<Sources> {
+fn sources(approved: Vec<Approved>, fixed: &BTreeSet<String>) -> Result<(Sources, Vec<Starting>)> {
+    let mut starting = vec![];
     let mut sources = Sources::new();
     for source in approved {
         let url = url::Url::parse(&source.registry_url)?;
@@ -203,8 +206,9 @@ fn sources(approved: Vec<Approved>, fixed: &BTreeSet<String>) -> Result<Sources>
                 && url.fragment().is_none(),
             "use a registry label without credentials or query parameters"
         );
-        let package = verify(&source.manifest)
+        let (package, checked) = verify_to_start(&source.manifest)
             .with_context(|| format!("could not approve {}", source.manifest.display()))?;
+        starting.push(checked);
         let package = Arc::new(package);
         let entry = Installed::entry(&package, Some(&source))?;
         ensure!(
@@ -233,7 +237,7 @@ fn sources(approved: Vec<Approved>, fixed: &BTreeSet<String>) -> Result<Sources>
             );
         }
     }
-    Ok(sources)
+    Ok((sources, starting))
 }
 
 fn reopen(
@@ -312,8 +316,9 @@ impl PackageManager {
         let factory = loader.clone();
         let (allowed, catalog, records, changed) = tokio::task::spawn_blocking(move || {
             let fixed = catalog.packages.iter().map(|p| p.name.clone()).collect();
-            let allowed = sources(approved, &fixed)?;
-            let (catalog, records) = reopen(catalog, &allowed, &prior, &factory)?;
+            let (allowed, starting) = sources(approved, &fixed)?;
+            let (mut catalog, records) = reopen(catalog, &allowed, &prior, &factory)?;
+            catalog.starting.extend(starting);
             let changed = records != prior;
             Ok::<_, anyhow::Error>((allowed, catalog, records, changed))
         })
@@ -416,7 +421,7 @@ impl PackageManager {
                 Some(manifest["name"].as_str()?.to_owned())
             });
             let names: BTreeSet<_> = names.collect();
-            Ok::<_, anyhow::Error>((sources(approval.catalog, &fixed)?, names))
+            Ok::<_, anyhow::Error>((sources(approval.catalog, &fixed)?.0, names))
         })
         .await??;
         for name in records.values().filter(|p| p.managed).map(|p| &p.name) {
@@ -545,6 +550,7 @@ impl PackageManager {
                 .filter(|m| !before.contains(&(m.id().to_owned(), m.version())))
                 .cloned(),
         )?;
+        let starting = new.as_ref().map(|package| package.starting());
         if let Some(package) = &new {
             let loader = self.loader.clone();
             let draft = package.clone();
@@ -570,6 +576,7 @@ impl PackageManager {
             new,
             info,
             removing,
+            _starting: starting,
         })
     }
 }

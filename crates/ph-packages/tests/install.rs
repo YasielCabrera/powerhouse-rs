@@ -330,3 +330,57 @@ fn a_stopped_model_never_restarts_from_changed_files() {
     std::thread::sleep(std::time::Duration::from_millis(1100));
     assert_eq!(rename().unwrap().state["name"], "Next");
 }
+
+/// Reading a large `node_modules` takes seconds, so a start does it once.
+#[test]
+fn a_start_reads_the_files_once_and_a_later_one_reads_them_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let library = root.join("node_modules/library.js");
+    fs::create_dir_all(library.parent().unwrap()).unwrap();
+    fs::write(&library, "export default 1").unwrap();
+    let mut manifest = PackageManifest::new("large");
+    manifest.format_version = 2;
+    manifest.node_tree = Some(ph_packages::NodeTree::capture(root).unwrap());
+    for file in ["main.mjs", "package.json", "package-lock.json"] {
+        fs::write(root.join(file), "{}").unwrap();
+        manifest
+            .artifacts
+            .push(Artifact::capture(root, file).unwrap());
+    }
+    manifest.extensions.push(ExtensionEntry {
+        kind: "job".into(),
+        path: "main.mjs".into(),
+        export: "job".into(),
+        options: Value::Null,
+    });
+    let path = save(root, &manifest);
+    let (package, starting) = ph_packages::verify_to_start(&path).unwrap();
+    for _ in 0..6 {
+        package.recheck().unwrap();
+    }
+    assert_eq!(package.checks(), 1);
+
+    // The start is over, so each change counts again.
+    drop(starting);
+    package.recheck().unwrap();
+    package.recheck().unwrap();
+    assert_eq!(package.checks(), 3);
+    fs::write(&library, "export default 2").unwrap();
+    assert!(package.recheck().is_err());
+
+    // A check from before this start does not count for it, and neither does
+    // one that found a change.
+    let starting = package.starting();
+    assert!(package.recheck().is_err());
+    assert!(package.recheck().is_err());
+    fs::write(&library, "export default 1").unwrap();
+    let before = package.checks();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| package.recheck().unwrap());
+        }
+    });
+    assert_eq!(package.checks(), before + 1);
+    drop(starting);
+}

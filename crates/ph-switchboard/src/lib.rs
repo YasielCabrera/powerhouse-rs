@@ -3,6 +3,7 @@
 mod background;
 mod config;
 pub mod dotenv;
+mod exports;
 mod failures;
 mod inspection;
 mod metrics;
@@ -10,6 +11,7 @@ mod package_http;
 mod packages;
 pub mod plugins;
 mod provision;
+use exports::Export;
 use failures::Failures;
 use plugins::{Hook, Pipeline};
 pub use provision::ExtensionLimits;
@@ -38,9 +40,7 @@ use ph_analytics::Analytics;
 pub use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
 use ph_attachments::{DownloadSigner, Progress, Routes, Service};
 pub use ph_extensions::{self as extensions, Processor, Task};
-use ph_extensions::{
-    Crashed, Node, NodeGraph, NodeOptions, NodeProcessor, NodeTask, Runner, Supervisor,
-};
+use ph_extensions::{Crashed, Node, NodeGraph, NodeOptions, Runner, Supervisor};
 pub use ph_mcp as mcp;
 pub use ph_privacy as privacy;
 pub use ph_runtime::{self as runtime, Runtime, shutdown_signal, unless_stopped};
@@ -345,7 +345,7 @@ impl Builder {
     ) -> Result<Box<App>> {
         let waits = self.waits;
         let (builder, config, installation) = self.split();
-        let (runtime, waiting) = if waits {
+        let (mut runtime, waiting) = if waits {
             Box::pin(open_or_wait(builder, &config)).await?
         } else {
             (builder.open().await?, None)
@@ -359,7 +359,11 @@ impl Builder {
         ))
         .await
         {
-            Ok(c) => c,
+            Ok(c) => {
+                // All parts of the packages run now.
+                runtime.starting.clear();
+                c
+            }
             Err(error) => {
                 let _ = pipeline.close().await;
                 let _ = runtime.close().await;
@@ -818,42 +822,23 @@ impl Installation {
             }
             builder.mount(Arc::new(analytics))?;
         }
-        for package in &runtime.packages {
-            if runtime.manager.replaceable(&package.name) {
-                continue;
-            }
-            provision.check_analytics(package);
-            for (index, extension) in package.extensions.iter().enumerate() {
-                let (entry, options) = provision.entry(package, index)?;
-                let part = failures::part(&package.name, extension);
-                match entry.kind() {
-                    "subgraph" => {
-                        match NodeGraph::open_with(entry, options, Some(host.clone())).await {
-                            Ok(graph) => graphs.push(graph),
-                            Err(e) => failures.leave_out(&package.name, &extension.export, e)?,
-                        }
+        let fixed = runtime.packages.iter();
+        let fixed = fixed.filter(|package| !runtime.manager.replaceable(&package.name));
+        let fixed = fixed.cloned().collect();
+        for (package, started) in Box::pin(exports::start_all(&provision, &host, fixed)).await? {
+            for export in started {
+                match export {
+                    Export::Graph(_, Ok(graph)) => graphs.push(graph),
+                    Export::Graph(export, Err(e)) => {
+                        failures.leave_out(&package.name, &export, e)?;
                     }
-                    "processor" => {
-                        let timeout = options.timeout;
-                        let processor = async {
-                            NodeProcessor::open_with(entry, options, Some(host.clone()))
-                                .await?
-                                .with_host(host.clone())
-                                .await
-                        };
-                        let processor = processor.await.context(part)?;
+                    Export::Processor(processor, timeout) => {
                         nodes.push(processor.node());
-                        let mut runner = Runner::new(reactor.clone(), processor)?;
+                        let mut runner = Runner::new(reactor.clone(), *processor)?;
                         runner.timeout = timeout;
                         runners.push(runner);
                     }
-                    "job" => {
-                        let task = NodeTask::open(entry, options).await.context(part)?;
-                        tasks.push(Arc::new(task));
-                    }
-                    // Browser and CLI entrypoints are activated by those hosts.
-                    "editor" | "app" | "function" | "piece" | "plugin" => {}
-                    kind => anyhow::bail!("unsupported extension {kind} in {}", package.name),
+                    Export::Job(task) => tasks.push(Arc::new(task)),
                 }
             }
         }

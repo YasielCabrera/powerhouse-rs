@@ -6,18 +6,20 @@
 //! read-only and pin relevant files (including the lockfile) as artifacts.
 pub mod archive;
 mod capture;
+mod checks;
 mod limits;
 mod manifest;
 mod node_tree;
 pub use node_tree::NodeTree;
 pub mod npm;
 pub use capture::Capture;
+pub use checks::Starting;
 pub use limits::{ModelLimits, PackageLimits};
 mod verify;
 pub use manifest::{
     Artifact, Binding, ExtensionEntry, MissingPart, ModelPin, PackageManifest, sha256,
 };
-pub use verify::{Extension, VerifiedPackage, verify};
+pub use verify::{Extension, VerifiedPackage, verify, verify_to_start};
 
 use ph_model::{Model, ModelError, Registry, Result};
 use ph_model_js::{NodeOptions, Recheck};
@@ -175,8 +177,8 @@ impl PackageLoader {
                 node.project_root = package.root.clone();
                 node.package = Some(package.name.clone());
                 node.approved_sources = Some(package.approved_paths());
-                let approval = package.approval();
-                node.recheck = Some(Recheck::new(move || approval.check()));
+                let checks = package.checks.clone();
+                node.recheck = Some(Recheck::new(move || checks.check()));
                 node.load_with(&format!("./{path}"), export, args)
             }
             Binding::Wasm {
