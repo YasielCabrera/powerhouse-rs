@@ -19,7 +19,9 @@ const LOG: &str = "ph_runtime";
 impl Runtime {
     /// The background work of this runtime in passes. A host that called
     /// [`Runtime::assemble`] runs them, for example with `ph_rt::duty::run_all`
-    /// or from an alarm. Empty after `Builder::open`, which does this itself.
+    /// or from an alarm. Empty after `Builder::open`, which does this itself,
+    /// except with [`Role::Requests`](crate::Role::Requests). Then these wait
+    /// for [`Crew::run_due`](crate::Crew::run_due).
     pub fn duties(&self) -> Vec<Arc<dyn Duty>> {
         self.duties.clone()
     }

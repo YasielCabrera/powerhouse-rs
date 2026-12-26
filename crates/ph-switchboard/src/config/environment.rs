@@ -373,6 +373,9 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
     if let Some(count) = read("PH_INSTANCES") {
         config.node.instances = count.parse().context("PH_INSTANCES is not valid")?;
     }
+    if let Some(role) = read("PH_ROLE") {
+        config.node.role = role.parse().context("PH_ROLE is not valid")?;
+    }
     if let Some(limit) = positive(read, "MAX_SKIP_THRESHOLD")? {
         config.node.max_rewind = Some(limit.try_into()?);
     }

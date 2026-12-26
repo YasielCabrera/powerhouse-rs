@@ -9,6 +9,10 @@ impl Config {
     }
     pub(super) fn check_instances(&self) -> Result<()> {
         if !self.is_one_of_many() {
+            ensure!(
+                self.server.run_due_token_env.is_none(),
+                "server.runDueTokenEnv is for servers with node.role \"requests\". Set node.instances to \"many\", or remove it"
+            );
             return Ok(());
         }
         let attachments = &self.attachments;

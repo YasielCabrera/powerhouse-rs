@@ -1,7 +1,8 @@
 //! The start of a native program: it reads the files, opens the database, takes
 //! the lease, and then assembles the runtime.
 use crate::{
-    CancellationToken, Catalog, Config, Instances, Models, Parts, Registry, Runtime, Store,
+    CancellationToken, Catalog, Config, Crew, Instances, Models, Parts, Registry, Role, Runtime,
+    Store,
     fleet::{Fleet, LEASE, Shared},
     instances, load_packages, management,
     owner::{self, Sharing},
@@ -10,7 +11,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use ph_identity::Records;
 use ph_packages::PackageLoader;
-use ph_rt::duty;
+use ph_rt::duty::{self, Place};
 use ph_sdk::reactor::SignerTrust;
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
@@ -26,6 +27,9 @@ pub(crate) struct Native {
     fleet: Option<Watch>,
 }
 impl Native {
+    pub fn crew(&self) -> Option<Crew> {
+        self.fleet.as_ref()?.crew.clone()
+    }
     /// End the background work, and wait until its last commit is done.
     pub async fn stop(mut self) -> owner::Owner {
         self.background.stop.cancel();
@@ -52,20 +56,28 @@ struct Background {
     stop: CancellationToken,
 }
 /// Looks after the other instances until it is dropped.
-struct Watch(CancellationToken);
+struct Watch {
+    stop: CancellationToken,
+    crew: Option<Crew>,
+}
 impl Watch {
     fn start(runtime: &Runtime, owner: &owner::Owner) -> Self {
         let stop = CancellationToken::new();
         let fleet = Fleet::new(owner.guarded());
-        let changes = runtime.reactor().growth();
-        changes.share(Arc::new(Shared(fleet.clone())));
-        tokio::spawn(fleet.run(runtime.reactor().clone(), stop.clone()));
-        Self(stop)
+        let reactor = runtime.reactor();
+        let crew = (runtime.config.role == Role::Requests)
+            .then(|| Crew::new(fleet.clone(), reactor.clone()));
+        if crew.is_none() {
+            let turns = Shared(fleet.clone());
+            reactor.growth().share(Arc::new(turns));
+        }
+        tokio::spawn(fleet.run(reactor.clone(), crew.is_none(), stop.clone()));
+        Self { stop, crew }
     }
 }
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.stop.cancel();
     }
 }
 impl Background {
@@ -75,7 +87,11 @@ impl Background {
     fn start(runtime: &Runtime) -> Self {
         let stop = CancellationToken::new();
         let changes = runtime.reactor().growth().clone();
-        let runs = runtime.background().into_iter().map(|duty| {
+        let all = runtime.background().into_iter();
+        // Those that wait for a call are in `Runtime::duties`.
+        let own = all
+            .filter(|duty| runtime.config.role != Role::Requests || duty.place() == Place::Process);
+        let runs = own.map(|duty| {
             let (stop, changes) = (stop.clone(), changes.clone());
             async move {
                 let first = tokio::time::sleep(Self::FIRST);
@@ -222,7 +238,10 @@ impl Builder {
         ensure!(!many || backend.takes_many(), instances::POSTGRES);
         let (lease_ms, sharing) = match many {
             // The others go on with the work of this one soon after its end.
-            true => (cfg.lease_ms.min(LEASE.as_millis() as u64), Sharing::Many),
+            true => {
+                let lease_ms = cfg.lease_ms.min(LEASE.as_millis() as u64);
+                (lease_ms, Sharing::Many(cfg.role))
+            }
             false => (cfg.lease_ms, Sharing::One),
         };
         let owner = owner::Owner::acquire(backend, name, lease_ms, records, self.wait, sharing);
@@ -282,7 +301,11 @@ impl Builder {
             }
         };
         runtime.writing = Writing::with(owner.lost(), owner.regained(), owner.state());
-        runtime.duties.clear();
+        let role = runtime.config.role;
+        let waits = |duty: &Arc<dyn duty::Duty>| duty.place() == Place::Store;
+        runtime
+            .duties
+            .retain(|duty| role == Role::Requests && waits(duty));
         // The duties wait for their turn from the first moment.
         let fleet = many.then(|| Watch::start(&runtime, &owner));
         runtime.native = Some(Box::new(Native {

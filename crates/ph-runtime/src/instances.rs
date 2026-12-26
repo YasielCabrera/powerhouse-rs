@@ -29,12 +29,47 @@ impl std::str::FromStr for Instances {
     }
 }
 
+/// What this server does among [`Instances::Many`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// It answers requests, and takes its share of the background work.
+    #[default]
+    All,
+    /// It answers requests, and does background work only when somebody calls
+    /// `/operator/run-due`. The platform can freeze it between two requests.
+    Requests,
+    /// It does background work, and answers only `/health`, `/ready` and
+    /// `/metrics`.
+    Background,
+}
+impl Role {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::All
+    }
+}
+impl std::str::FromStr for Role {
+    type Err = anyhow::Error;
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "all" => Ok(Self::All),
+            "requests" => Ok(Self::Requests),
+            "background" => Ok(Self::Background),
+            _ => anyhow::bail!("expected \"all\", \"requests\" or \"background\""),
+        }
+    }
+}
+
 pub(crate) const POSTGRES: &str = "node.instances \"many\" needs PostgreSQL, because several servers cannot share another store. Name its URL with node.postgresEnv, or set node.instances to \"one\"";
 
 impl Config {
     /// Refuse what is only right for one server.
     pub(crate) fn check_instances(&self) -> Result<()> {
         if self.instances == Instances::One {
+            ensure!(
+                self.role == Role::All,
+                "node.role shares the work between several servers. Set node.instances to \"many\", or remove node.role"
+            );
             return Ok(());
         }
         ensure!(!self.memory && self.hypercore.is_none(), POSTGRES);
@@ -75,9 +110,26 @@ mod tests {
         assert!(error.contains("needs PostgreSQL"), "{error}");
         let error = refused(Config {
             identity_store: IdentityStore::default(),
-            ..several
+            ..several.clone()
         });
         assert!(error.contains("node.identityStore"), "{error}");
+        for (name, role) in [
+            ("requests", Role::Requests),
+            ("background", Role::Background),
+        ] {
+            assert_eq!(name.parse::<Role>()?, role);
+            assert_eq!(serde_json::to_value(role)?, name);
+            let with_role = Config {
+                role,
+                ..several.clone()
+            };
+            with_role.check_instances()?;
+            let error = refused(Config {
+                instances: Instances::One,
+                ..with_role
+            });
+            assert!(error.contains("node.role"), "{error}");
+        }
         Ok(())
     }
     /// The start asks the store itself, because an application can bring one.

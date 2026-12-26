@@ -108,13 +108,17 @@ pub(crate) struct Place {
 impl Place {
     /// A server in a program.
     #[cfg(feature = "native")]
-    pub fn computer() -> Self {
+    pub fn computer(role: ph_runtime::Role) -> Self {
         Self {
             variables: Variables::environment(),
             attachments: None,
             site: None,
             code: Code::Processes,
-            background: Background::Program,
+            background: match role {
+                // Another server does the background work, or `run-due`.
+                ph_runtime::Role::Requests => Background::Host(Default::default()),
+                _ => Background::Program,
+            },
             connects: true,
             files: true,
         }

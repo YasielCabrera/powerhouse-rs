@@ -5,6 +5,7 @@
 //! when to renew it, when to stop asking for commits, and whether the store is
 //! still the same after an outage.
 use crate::{
+    Role,
     fleet::{self, CLAIM},
     records::Records,
     writer::Writer,
@@ -62,8 +63,9 @@ fn label() -> String {
 pub(crate) enum Sharing {
     /// Nobody. The lease of the process is the one of the writer.
     One,
-    /// Other instances. Each has a lease of its own, see [`fleet`].
-    Many,
+    /// Other instances. Each has a lease of its own, see [`fleet`], and this
+    /// one has this role.
+    Many(Role),
 }
 
 /// An uninterrupted time as the writer. An outage ends it, and the next one
@@ -115,7 +117,13 @@ impl Term {
         *self.until.lock().unwrap_or_else(PoisonError::into_inner) = until;
     }
     pub fn valid(&self) -> bool {
-        !self.over.is_cancelled() && Instant::now() < self.until()
+        // An instance can come back under a new name at any time. So it may end
+        // early, when only the time of the day says that it slept.
+        let passed = match self.name == NAME {
+            true => Instant::now() >= self.until(),
+            false => self.end().passed(),
+        };
+        !self.over.is_cancelled() && !passed
     }
     /// The records in memory, while nobody else can change those in the store.
     fn records(&self) -> Option<&Records> {
@@ -146,14 +154,30 @@ impl GuardedStore {
     fn lease(&self) -> &'static str {
         match self.sharing {
             Sharing::One => "writer",
-            Sharing::Many => "instance",
+            Sharing::Many(_) => "instance",
         }
     }
     async fn release(&self, lease: &Lease) -> Result<()> {
         match self.sharing {
             Sharing::One => self.backend.release_lease(lease).await,
-            Sharing::Many => fleet::leave(self.backend.as_ref(), lease).await,
+            Sharing::Many(_) => fleet::leave(self.backend.as_ref(), lease).await,
         }
+    }
+    /// Wait until this process can write, at most for `limit`. A server that
+    /// slept longer than its lease needs a moment for a new one.
+    pub async fn back(&self, limit: Duration) -> bool {
+        if self.writable() {
+            return true;
+        }
+        self.refused.notify_one();
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            sleep(Duration::from_millis(5)).await;
+            if self.writable() {
+                return true;
+            }
+        }
+        false
     }
     fn replace(&self, next: Option<Arc<Term>>) -> Option<Arc<Term>> {
         let mut term = self.term.write().unwrap_or_else(PoisonError::into_inner);
@@ -227,9 +251,9 @@ impl Keeper {
     }
     /// Another instance took over the work of this one when its lease ended.
     /// So this one comes back under a new name.
-    async fn rejoin(&self) -> Result<Option<Held>> {
+    async fn rejoin(&self, role: Role) -> Result<Option<Held>> {
         let backend = self.store.backend.as_ref();
-        let held = fleet::join(backend, &self.owner, self.ttl_ms()).await?;
+        let held = fleet::join(backend, &self.owner, self.ttl_ms(), role).await?;
         // The revision never goes back, except in an older copy of the store.
         Ok(Some(held).filter(|held| held.fence > self.fence))
     }
@@ -244,6 +268,10 @@ impl Keeper {
     /// result.
     async fn renew(&mut self, term: &Term) -> Renewal {
         let until = term.until();
+        let many = self.store.sharing != Sharing::One;
+        if many && !term.valid() {
+            return Renewal::Ended;
+        }
         let Ok(mut lease) = timeout_at(until, term.lease.write()).await else {
             return Renewal::Ended;
         };
@@ -254,7 +282,9 @@ impl Keeper {
             let attempt = async {
                 let backend = self.store.backend.as_ref();
                 match self.store.sharing {
-                    Sharing::Many => fleet::renew(backend, &lease, self.ttl_ms()).await.map(Some),
+                    Sharing::Many(_) => {
+                        fleet::renew(backend, &lease, self.ttl_ms()).await.map(Some)
+                    }
                     Sharing::One if first => {
                         let renewed = backend.renew_lease(&lease, self.ttl_ms()).await;
                         renewed.map(|lease| Some(lease.into()))
@@ -270,6 +300,8 @@ impl Keeper {
                     return Renewal::Kept { retried: !first };
                 }
                 Ok(Ok(None)) => return Renewal::Taken,
+                // The others count this instance as dead, so it needs a new name.
+                Ok(Err(StoreError::LeaseLost(_))) if many => return Renewal::Ended,
                 Ok(Err(error)) => tracing::debug!("the writer lease was not renewed: {error}"),
                 Err(_) => tracing::debug!("the renewal of the writer lease got no answer"),
             }
@@ -289,7 +321,7 @@ impl Keeper {
             let attempt = async {
                 match self.store.sharing {
                     Sharing::One => self.retake().await,
-                    Sharing::Many => self.rejoin().await,
+                    Sharing::Many(role) => self.rejoin(role).await,
                 }
             };
             let reason = match timeout_at(asked + self.ttl / 2, attempt).await {
@@ -326,6 +358,9 @@ impl Keeper {
         }
     }
     async fn run(mut self) {
+        // The platform stops such a server between two requests, so the end of
+        // its lease is no news for the operator.
+        let freezes = self.store.sharing == Sharing::Many(Role::Requests);
         let mut outages = 0;
         loop {
             tokio::select! {
@@ -355,11 +390,14 @@ impl Keeper {
                 }
                 Renewal::Ended if self.cancel.is_cancelled() => return,
                 Renewal::Ended => {
-                    tracing::error!(
-                        "the {} lease of {} ended without a renewal. This process refuses writes until it has a lease again",
-                        self.store.lease(),
-                        self.name
-                    );
+                    let (lease, name) = (self.store.lease(), &self.name);
+                    if freezes {
+                        tracing::debug!("this server slept longer than its lease of {name}");
+                    } else {
+                        tracing::error!(
+                            "the {lease} lease of {name} ended without a renewal. This process refuses writes until it has a lease again"
+                        );
+                    }
                     // Commits that still wait for an answer end now.
                     term.over.cancel();
                     self.state.send_replace(Writer::Waiting);
@@ -378,11 +416,13 @@ impl Keeper {
                 self.cancel.cancel();
                 return;
             }
-            tracing::warn!(
-                "the {} lease of {} is back, so writes continue",
-                self.store.lease(),
-                self.name
-            );
+            if !freezes {
+                tracing::warn!(
+                    "the {} lease of {} is back, so writes continue",
+                    self.store.lease(),
+                    self.name
+                );
+            }
             self.store.uncertain.store(false, Relaxed);
             outages += 1;
             self.regained.send_replace(outages);
@@ -419,7 +459,7 @@ impl Owner {
         let (held, end) = loop {
             let end = End::after(ttl);
             let attempt = match sharing {
-                Sharing::Many => fleet::join(backend.as_ref(), &owner, ttl_ms).await,
+                Sharing::Many(role) => fleet::join(backend.as_ref(), &owner, ttl_ms, role).await,
                 Sharing::One => {
                     let acquired = backend.acquire_lease(NAME, &owner, ttl_ms).await;
                     acquired.map(Held::from)
@@ -569,7 +609,7 @@ impl Store for GuardedStore {
         self.backend.at_once()
     }
     fn shared(&self) -> Option<u64> {
-        (self.sharing == Sharing::Many).then(|| self.terms.load(Relaxed))
+        (self.sharing != Sharing::One).then(|| self.terms.load(Relaxed))
     }
     async fn healthy(&self) -> bool {
         self.backend.healthy().await

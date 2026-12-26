@@ -23,6 +23,7 @@ These are the options of `ph-switchboard`. The options of `ph-rs` are in `ph-rs 
 | `--port` |  | The port to listen on. 0 takes a free one |
 | `--data-dir` |  | The folder of the store, the keys and the attachments |
 | `--memory` |  | Keep all documents in memory. They are gone after a stop |
+| `--role` |  | What this server does among several ones with one store: `all`, `requests` or `background` |
 | `--examples` |  | Serve the example models of the tutorials |
 | `--no-examples` |  | Remove the example models that the settings file enables |
 | `--no-attachments` |  | Do not store or serve files |
@@ -60,6 +61,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `REACTOR_DB_POOL_SIZE_HOST` | `node.postgresConnections` | The most connections to PostgreSQL. 8 when nothing sets it |
 | `REACTOR_DB_ACQUIRE_TIMEOUT_MS` | `node.postgresAcquireTimeoutMs` | The wait for a connection. 30,000 when nothing sets it |
 | `PH_INSTANCES` | `node.instances` | `many` lets [several servers share the store](operations.md#several-servers-with-one-store) |
+| `PH_ROLE` | `node.role` | `requests` or `background` [separates the requests from the background work](operations.md#separate-the-requests-from-the-background-work). The default is `all` |
 | `PH_LEASE_WAIT_MS` | `server.leaseWaitMs` | [The wait for another server](operations.md#one-writer-for-each-store) with the same store |
 | `PH_ALLOW_TYPESCRIPT_DATABASE` | `node.allowTypescriptDatabase` | Use a database that [a TypeScript server](moving.md) used |
 
@@ -199,6 +201,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `LOG_LEVEL` | | One log level, when `RUST_LOG` is not set |
 | `PH_METRICS_ADDRESS` | `server.metricsAddress` | Another address that only serves `/metrics` |
 | `PH_METRICS_TOKEN` | `server.metricsTokenEnv` | Secret. A token that can only read `/metrics` |
+| `PH_RUN_DUE_TOKEN` | `server.runDueTokenEnv` | Secret. The token of [`/operator/run-due`](operations.md#separate-the-requests-from-the-background-work), for a server with `node.role` `requests` |
 | `PH_OTEL_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT` | `telemetry.endpoint` | The collector for metrics and traces. The first name wins |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `TEMPO_ENDPOINT` | `telemetry.tracesEndpoint` | The full URL for traces. The first name wins |
 | `OTEL_METRIC_EXPORT_INTERVAL` | `telemetry.intervalMs` | The time between two exports |
@@ -333,6 +336,7 @@ The store, the identity and the models. `ph-rs --config` and the desktop app rea
 | `node.chainId` | number | `1` | Works | The chain of the accounts, as in `eip155:1`. |
 | `node.networkId` | text | `"eip155"` | Works | The namespace of the chain. |
 | `node.instances` | `one`, `many` |  | No meaning: one object does all the work | How many servers use the store at the same time. With `many`, several servers with the same settings share one PostgreSQL database. |
+| `node.role` | `all`, `requests`, `background` |  | No meaning: one object does all the work | What this server does among several ones. `requests` leaves the background work to the others, and `background` does only that. |
 | `node.leaseMs` | number | `30000` | No meaning: only the object can write | How long the store stays reserved after a process stops without a release. |
 | `node.rebuild` | `true` or `false` | `false` | Refused: the object starts again after each sleep, and would do this each time | Apply the stored operations of every document again at each start. |
 | `node.renown` | object |  | Works | The remote service that confirms credentials. |
@@ -408,6 +412,7 @@ The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-b
 | `server.driveNodes` | `true` or `false` | `false` | Works | Serve drives as paged trees at `/graphql/reactor-drive-nodes`. |
 | `server.metrics` | `true` or `false` | `true` | Works | Serve `/metrics`. |
 | `server.metricsTokenEnv` | text |  | Works | The variable with a token that can read `/metrics` and nothing else. The default is `PH_METRICS_TOKEN`, which can be missing. |
+| `server.runDueTokenEnv` | text |  | No meaning: the alarm of the object starts the background work | The variable with the token of `/operator/run-due`, for a server with `node.role` `requests`. The default is `PH_RUN_DUE_TOKEN`. Without it, the server does not have this route. A server with another role never has it. |
 | `server.metricsAddress` | IP address with port |  | Refused: a Worker has no other address. Use /metrics with server.metricsTokenEnv | Another listener that only serves `/metrics`. |
 | `server.inspection` | `true` or `false` | `true` | Works | Serve the read-only integrity and progress graph. |
 | `server.inspectionAdmin` | `true` or `false` | `false` | Works | Also serve the inspection calls that change something. They need a listed administrator. |

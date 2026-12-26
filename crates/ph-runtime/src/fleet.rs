@@ -12,7 +12,10 @@
 //!
 //! Only the clock of the database decides whether a lease has ended. An
 //! instance stops a little before that by its own timers.
-use crate::owner::{GuardedStore, Held, NAME};
+use crate::{
+    Role,
+    owner::{GuardedStore, Held, NAME},
+};
 use anyhow::Result;
 use ph_reactor::Reactor;
 use ph_rt::duty::{CancellationToken, Pass, Turn, Turns};
@@ -33,10 +36,18 @@ use tokio::{
 
 /// The beginning of the names of the leases.
 pub(crate) const INSTANCES: &str = "runtime/instance/";
+/// The leases of servers that do no background work have this after it.
+const REQUESTS: &str = "requests-";
+/// Until when somebody counts as the one who does the background work, although
+/// no server with a lease does it.
+const WORKERS: &str = "runtime.workers";
+const SEEN: &str = "seen";
+/// How long the background work can do without a server.
+pub(crate) const ABSENT: Duration = Duration::from_secs(60);
 /// The owner of each duty. The key is its name.
 const DUTIES: &str = "runtime.duties";
 /// The beginning of the topics that call a duty of another instance.
-const WAKE: &str = "duty/";
+pub(crate) const WAKE: &str = "duty/";
 /// All instances use this name for the writer lease. A release with other stored
 /// records waits until this group has ended, because it converts them.
 static OWNER: LazyLock<String> = LazyLock::new(|| {
@@ -94,8 +105,17 @@ fn raced(error: &StoreError) -> bool {
 }
 
 /// Become one of the instances, with a new name.
-pub(crate) async fn join(store: &dyn Store, owner: &str, ttl: u64) -> ph_store::Result<Held> {
-    let name = format!("{INSTANCES}{}", uuid::Uuid::new_v4());
+pub(crate) async fn join(
+    store: &dyn Store,
+    owner: &str,
+    ttl: u64,
+    role: Role,
+) -> ph_store::Result<Held> {
+    let kind = match role {
+        Role::Requests => REQUESTS,
+        Role::All | Role::Background => "",
+    };
+    let name = format!("{INSTANCES}{kind}{}", uuid::Uuid::new_v4());
     for _ in 0..TRIES {
         let now = store.now_ms().await?;
         let lease = Lease {
@@ -150,6 +170,9 @@ pub(crate) async fn leave(store: &dyn Store, lease: &Lease) -> ph_store::Result<
     let now = store.now_ms().await?;
     let mut batch = Commit::default();
     batch.release(lease);
+    if works(&lease.name) {
+        note_worker(&mut batch, now, ABSENT);
+    }
     store.commit(batch).await?;
     let others = store.leases(INSTANCES).await?;
     if others.iter().all(|other| other.expires_at_ms <= now)
@@ -159,6 +182,29 @@ pub(crate) async fn leave(store: &dyn Store, lease: &Lease) -> ph_store::Result<
         let _ = store.release_lease(&writer).await;
     }
     Ok(())
+}
+
+/// Whether an instance with this name does background work.
+fn works(name: &str) -> bool {
+    let name = name.strip_prefix(INSTANCES);
+    name.is_some_and(|name| !name.starts_with(REQUESTS))
+}
+/// The background work was in good hands until now, and can wait for `time`.
+pub(crate) fn note_worker(batch: &mut Commit, now: u64, time: Duration) {
+    let until = now + time.as_millis() as u64;
+    batch.put(WORKERS, SEEN, json!({"until":until}));
+}
+/// Whether a server did background work in the last minute.
+pub(crate) async fn has_worker(store: &dyn Store) -> ph_store::Result<bool> {
+    let now = store.now_ms().await?;
+    let leases = store.leases(INSTANCES).await?;
+    let absent = ABSENT.as_millis() as u64;
+    let alive = |lease: &Lease| works(&lease.name) && lease.expires_at_ms + absent > now;
+    if leases.iter().any(alive) {
+        return Ok(true);
+    }
+    let seen = store.get(WORKERS, SEEN).await?.value;
+    Ok(seen.is_some_and(|seen| seen["until"].as_u64() > Some(now)))
 }
 
 /// End a lease whose instance has ended. The name of the instance is the last
@@ -210,6 +256,9 @@ pub(crate) struct Claim {
     used: AtomicBool,
 }
 impl Claim {
+    pub fn is_over(&self) -> bool {
+        self.over.is_cancelled()
+    }
     fn lost(&self) -> StoreError {
         self.over.cancel();
         StoreError::LeaseLost(format!("the duty {}", self.duty))
@@ -237,6 +286,8 @@ struct State {
     /// The duties that wait for their turn here.
     wanted: BTreeMap<String, usize>,
     held: BTreeMap<String, Arc<Claim>>,
+    /// Duties with the revision of a record that still names this instance.
+    left: Vec<(String, u64)>,
     /// The revisions of the topics at the last look.
     topics: BTreeMap<String, u64>,
     head: u64,
@@ -279,6 +330,36 @@ impl Fleet {
             look: Notify::new(),
         })
     }
+    pub fn store(&self) -> &Arc<GuardedStore> {
+        &self.store
+    }
+    /// Take these duties now, except those of a living instance. The caller
+    /// gives each one back, and calls this for one job at a time.
+    pub async fn claim(&self, duties: &[String]) -> Result<BTreeMap<String, Arc<Claim>>> {
+        let _wanted: Vec<_> = duties.iter().map(|duty| Wanted::new(self, duty)).collect();
+        self.look_at_duties().await?;
+        let state = self.state();
+        let held = duties.iter().filter_map(|duty| {
+            let claim = state.held.get(duty)?;
+            claim.used.store(true, SeqCst);
+            Some((duty.clone(), claim.clone()))
+        });
+        Ok(held.collect())
+    }
+    /// When a server that only answers requests stops to block one of these
+    /// duties. It had them in a call, and can have ended in it. None if no such
+    /// server has one of them.
+    pub async fn blocked(&self, duties: &[&str]) -> Result<Option<u64>> {
+        let backend = &self.store.backend;
+        let rows = backend.lookup(DUTIES, duties).await?;
+        let instances = backend.leases(INSTANCES).await?;
+        let ends = rows.iter().filter_map(|row| {
+            let owner = |lease: &&Lease| row.value["instance"] == lease.name;
+            let owner = instances.iter().find(owner)?;
+            (!works(&owner.name)).then_some(owner.expires_at_ms)
+        });
+        Ok(ends.min())
+    }
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -301,19 +382,7 @@ impl Fleet {
             return Ok(next);
         };
         self.drop_claims(|claim| claim.instance != term.name);
-        let (wanted, spare) = {
-            let state = self.state();
-            let wanted: BTreeSet<_> = state.wanted.keys().cloned().collect();
-            let spare = state
-                .held
-                .values()
-                .filter(|claim| !claim.used.load(SeqCst) && !wanted.contains(&claim.duty));
-            let spare: Vec<_> = spare.cloned().collect();
-            (wanted, spare)
-        };
-        for claim in spare {
-            self.give_back(&claim).await;
-        }
+        let wanted: BTreeSet<_> = self.state().wanted.keys().cloned().collect();
         let backend = &self.store.backend;
         // The time before the leases. So one that had ended did end.
         let now = backend.now_ms().await?;
@@ -401,18 +470,42 @@ impl Fleet {
         }
         Ok(next)
     }
-    /// Without an answer the record stays until the lease of this instance ends.
-    async fn give_back(&self, claim: &Claim) {
+    /// Give everything back that nobody here uses or waits for.
+    async fn tidy(&self) {
+        let (spare, left) = {
+            let mut state = self.state();
+            let spare = state.held.values().filter(|claim| {
+                !claim.used.load(SeqCst) && !state.wanted.contains_key(&claim.duty)
+            });
+            let spare: Vec<_> = spare.cloned().collect();
+            (spare, std::mem::take(&mut state.left))
+        };
+        for claim in spare {
+            self.give_back(&claim, Commit::default()).await;
+        }
+        for (duty, revision) in left {
+            self.erase(Commit::default(), duty, revision).await;
+        }
+    }
+    /// Without an answer the record stays, and the next [`Fleet::tidy`] tries it
+    /// again. `last` is what the duty still has to store.
+    pub async fn give_back(&self, claim: &Claim, last: Commit) {
         claim.over.cancel();
         self.state()
             .held
             .retain(|_, held| !std::ptr::eq(&**held, claim));
-        let mut batch = Commit::default();
-        batch
-            .guard(DUTIES, &claim.duty, claim.revision)
-            .delete(DUTIES, &claim.duty);
-        if let Err(error) = self.store.commit(batch).await {
-            tracing::debug!(duty = claim.duty, "the duty was not given back: {error}");
+        self.erase(last, claim.duty.clone(), claim.revision).await;
+    }
+    async fn erase(&self, mut batch: Commit, duty: String, revision: u64) {
+        batch.guard(DUTIES, &duty, revision).delete(DUTIES, &duty);
+        match self.store.commit(batch).await {
+            Ok(_) => {}
+            // Somebody has it now, or an earlier attempt worked.
+            Err(error) if error.is_conflict() => {}
+            Err(error) => {
+                tracing::debug!(duty, "the duty was not given back: {error}");
+                self.state().left.push((duty, revision));
+            }
         }
     }
     /// Look at what the other instances did. True if there was something.
@@ -455,13 +548,17 @@ impl Fleet {
         reactor.report_news(Some(head)).await?;
         Ok(news)
     }
-    /// Look after the duties and the news until `stop`.
-    pub async fn run(self: Arc<Self>, reactor: Reactor, stop: CancellationToken) {
+    /// Look after the news until `stop`, and also after the duties if this
+    /// instance `works` in the background.
+    pub async fn run(self: Arc<Self>, reactor: Reactor, works: bool, stop: CancellationToken) {
         let mut own = reactor.growth().listen();
         let mut duties = Instant::now();
         let mut busy = Instant::now();
         loop {
-            if Instant::now() >= duties {
+            self.tidy().await;
+            if !works {
+                duties = Instant::now() + IDLE;
+            } else if Instant::now() >= duties {
                 duties = Instant::now() + IDLE;
                 match self.look_at_duties().await {
                     Ok(next) => duties = Instant::now() + next,
@@ -547,6 +644,6 @@ impl Turn for Mine {
         self.0.woken.notified().await
     }
     async fn give_back(&self) {
-        self.1.give_back(&self.0).await
+        self.1.give_back(&self.0, Commit::default()).await
     }
 }

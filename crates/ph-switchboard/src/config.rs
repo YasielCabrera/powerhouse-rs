@@ -298,6 +298,12 @@ pub struct ServerConfig {
     /// The default is `PH_METRICS_TOKEN`, which can be missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics_token_env: Option<String>,
+    /// The variable with the token of `/operator/run-due`, for a server with
+    /// `node.role` `requests`. The default is `PH_RUN_DUE_TOKEN`. Without it,
+    /// the server does not have this route. A server with another role never
+    /// has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_due_token_env: Option<String>,
     /// Another listener that only serves `/metrics`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics_address: Option<SocketAddr>,
@@ -338,6 +344,7 @@ impl Default for ServerConfig {
             drive_nodes: false,
             metrics: true,
             metrics_token_env: None,
+            run_due_token_env: None,
             metrics_address: None,
             inspection: true,
             inspection_admin: false,
@@ -1204,6 +1211,10 @@ pub struct Options {
     /// Keep all documents in memory. They are gone after a stop.
     #[arg(long)]
     pub memory: bool,
+    /// What this server does among several ones with one store: `all`,
+    /// `requests` or `background`.
+    #[arg(long)]
+    pub role: Option<ph_runtime::Role>,
     /// Serve the example models of the tutorials.
     #[arg(long)]
     pub examples: bool,
@@ -1252,6 +1263,9 @@ impl Options {
         }
         if let Some(workers) = self.workers {
             cfg.node.workers = Some(workers);
+        }
+        if let Some(role) = self.role {
+            cfg.node.role = role;
         }
         if let Some(value) = self.projection_worker {
             cfg.node.projection_worker = value;

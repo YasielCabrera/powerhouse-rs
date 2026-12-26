@@ -23,6 +23,8 @@ mod provision;
 mod remotes;
 mod renown;
 #[cfg(feature = "native")]
+mod requests;
+#[cfg(feature = "native")]
 mod server;
 mod services;
 mod uploads;
