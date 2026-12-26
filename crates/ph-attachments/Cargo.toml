@@ -10,6 +10,7 @@ async-trait.workspace = true
 ph-attachment-sync = {path="../ph-attachment-sync"}
 ph-attachment-core = { path = "../ph-attachment-core" }
 anyhow.workspace = true
+ph-rt = { path = "../ph-rt" }
 ph-sdk = { path = "../ph-sdk" }
 ph-sync = { path = "../ph-sync" }
 ph-api = { path = "../ph-api" }

@@ -2,6 +2,7 @@
 //! PUT has no Switchboard callback, so reads, retries and the background sweep
 //! settle reservations by validating the bytes before publishing metadata.
 use super::{ACCESS, S3Config, SECRET, required};
+use crate::duty::{Page, earlier};
 use crate::{
     Error, HEADER, Header, Path, Pending, RESERVATION, Reservation, Service, Status, archive,
 };
@@ -241,40 +242,42 @@ impl Service {
 
     // A signed URL can be reused until expiry, including after cancellation
     // or a successful transfer. A durable marker covers any subsequent PUT.
-    pub(crate) async fn cleanup_incoming(&self, now: i64) -> Result<()> {
+    pub(crate) async fn cleanup_incoming(
+        &self,
+        now: i64,
+        after: Option<String>,
+        rows: u32,
+    ) -> Result<Page> {
         let store = self.reactor.store();
-        let mut after = None;
-        loop {
-            let page = store.scan(CLEANUP, "", after.as_deref(), 512).await?;
-            let done = page.len() < 512;
-            for record in page {
-                after = Some(record.key.clone());
-                let expiry = parse_millis(record.value.as_str().ok_or(Error::Invalid)?)?;
-                if now < expiry.saturating_add(60_000) {
-                    continue;
-                }
-                let id = &record.key;
-                if store.get(RESERVATION, id).await?.value.is_some() {
-                    continue;
-                }
-                match self.objects.delete(&incoming(id)).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(_) => anyhow::bail!("could not clean S3 staging area"),
-                }
-                let mut batch = Commit::default();
-                batch
-                    .guard(CLEANUP, id, record.revision)
-                    .delete(CLEANUP, id);
-                if let Err(e) = store.commit(batch).await
-                    && !e.is_conflict()
-                {
-                    return Err(e.into());
-                }
+        let page = store.scan(CLEANUP, "", after.as_deref(), rows).await?;
+        let mut result = Page::of(&page, rows);
+        for record in page {
+            let expiry = parse_millis(record.value.as_str().ok_or(Error::Invalid)?)?;
+            let due = expiry.saturating_add(60_000);
+            if now < due {
+                result.soonest = earlier(result.soonest, Some(due));
+                continue;
             }
-            if done {
-                return Ok(());
+            let id = &record.key;
+            if store.get(RESERVATION, id).await?.value.is_some() {
+                result.soonest = Some(now);
+                continue;
+            }
+            match self.objects.delete(&incoming(id)).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(_) => anyhow::bail!("could not clean S3 staging area"),
+            }
+            let mut batch = Commit::default();
+            batch
+                .guard(CLEANUP, id, record.revision)
+                .delete(CLEANUP, id);
+            if let Err(e) = store.commit(batch).await
+                && !e.is_conflict()
+            {
+                return Err(e.into());
             }
         }
+        Ok(result)
     }
 }
 
