@@ -153,7 +153,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_MCP_ALLOW_WRITES` | `mcp.allowWrites` | Offer the tools that change documents |
 | `PH_PRIVACY_ENABLED` | `privacy` | The graph that erases documents |
 | `PH_PRIVACY_DEPLOYMENT_SECRET` | | Secret. `privacy` needs it |
-| `PH_PRIVACY_INTERVAL_MS` | `privacy.intervalMs` | The time between two looks at open requests |
+| `PH_PRIVACY_INTERVAL_MS` | `privacy.intervalMs` | The time between two steps of an open request |
 | `PH_PRIVACY_DEADLINE_DAYS` | `privacy.deadlineMs` | The time for a request, in days |
 | `PH_PRIVACY_MARKER_GRACE_DAYS` | `privacy.markerGraceMs` | The wait for peers, in days |
 | `PH_PRIVACY_PURGE_TIMEOUT_MINUTES` | `privacy.purgeTimeoutMs` | The time for one document, in minutes |
@@ -467,7 +467,7 @@ The graph that erases documents. It is off without this object, and needs an adm
 | Setting | Value | Default | Purpose |
 | --- | --- | --- | --- |
 | `privacy.maxPurgeOperations` | number | `200000` | The most operations that one purge removes without `allowLarge`. |
-| `privacy.intervalMs` | number | `60000` | The time between two looks at open requests. |
+| `privacy.intervalMs` | number | `60000` | The time between two steps of an open request. |
 | `privacy.markerGraceMs` | number | `604800000` | How long an erasure waits for peers that did not confirm it. |
 | `privacy.deadlineMs` | number | `2592000000` | The time for a request, if the request names none. |
 | `privacy.purgeTimeoutMs` | number | `900000` | The time for the purge of one document. |

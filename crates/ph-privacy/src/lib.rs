@@ -8,13 +8,14 @@ pub use erasure::{ErasureItem, ErasurePlan, ErasureRequest, ItemStatus, PlanItem
 pub use index::{Secret, header_did};
 use ph_api::{FieldRequest, Host, RequestContext, Subgraph};
 use ph_extensions::{Runner, Task};
+use ph_rt::duty::Duty;
 use ph_sdk::{CancellationToken, Reactor};
 use ph_store::Entry;
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 pub const SCHEMA: &str = include_str!("../schema/privacy.graphql");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -22,7 +23,7 @@ pub const SCHEMA: &str = include_str!("../schema/privacy.graphql");
 pub struct Options {
     /// The most operations that one purge removes without `allowLarge`.
     pub max_purge_operations: u64,
-    /// The time between two looks at open requests.
+    /// The time between two steps of an open request.
     pub interval_ms: u64,
     /// How long an erasure waits for peers that did not confirm it.
     pub marker_grace_ms: u64,
@@ -49,6 +50,8 @@ pub struct Privacy {
     secret: Secret,
     index: Runner,
     lock: Arc<Mutex<()>>,
+    /// A new request is there.
+    wake: Arc<Notify>,
     options: Options,
     lease_ms: u64,
 }
@@ -91,6 +94,7 @@ impl Privacy {
             options,
             index,
             lock: Arc::default(),
+            wake: Arc::default(),
             lease_ms: 60_000,
         })
     }
@@ -157,13 +161,9 @@ impl Task for Privacy {
         "privacy.erasure"
     }
     async fn run(&self, stop: CancellationToken) -> Result<()> {
-        while !stop.is_cancelled() {
-            self.tick().await?;
-            tokio::select! {
-                _=stop.cancelled()=>break,
-                _=tokio::time::sleep(Duration::from_millis(self.options.interval_ms))=>{},
-            }
-        }
-        Ok(())
+        ph_rt::duty::run_all(&self.duties(), self.host.reactor.growth(), &stop).await
+    }
+    fn duties(&self) -> Vec<Arc<dyn Duty>> {
+        vec![Arc::new(erasure::Erasure::new(self.clone()))]
     }
 }

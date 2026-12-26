@@ -16,6 +16,7 @@ hex.workspace = true
 ph-api = { path = "../ph-api" }
 ph-extensions = { path = "../ph-extensions" }
 ph-identity = { path = "../ph-identity" }
+ph-rt = { path = "../ph-rt" }
 ph-sdk = { path = "../ph-sdk" }
 ph-store = { path = "../ph-store" }
 ph-sync = { path = "../ph-sync" }
@@ -30,7 +31,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "test-util"] }
 ph-examples = {path="../ph-examples"}
 ph-store-sqlite = {path="../ph-store-sqlite"}
 tempfile.workspace = true

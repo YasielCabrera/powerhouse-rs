@@ -2,8 +2,10 @@
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use ph_api::Host;
+use ph_extensions::Task;
 use ph_identity::{Authorization, AuthorizationPolicy, Credentials};
 use ph_privacy::{ErasureItem, ItemStatus, Options, Privacy, RequestStatus, Secret};
+use ph_rt::duty::{Budget, Next};
 use ph_sdk::{
     Client, Creation, DocumentKey, GLOBAL, Grant, Principal, Propagation, Reactor,
     system_models::GROUP,
@@ -18,6 +20,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+use watched::Watched;
+
 const ADMIN: &str = "0x000000000000000000000000000000000000aaaa";
 
 /// What happens to the commit that purges the document `slow`.
@@ -280,4 +286,99 @@ async fn a_second_host_does_not_start_a_purge_that_outlives_the_lease() -> Resul
     let held: Option<Lease> = b.store.lease("privacy.erasure").await?;
     assert!(held.is_none());
     Ok(())
+}
+
+/// Each item takes one step in a turn, also if each step has a pass of its own.
+#[tokio::test]
+async fn passes_of_one_item_erase_the_same_as_the_loop() -> Result<()> {
+    let mut found = vec![];
+    for small in [false, true] {
+        let b = Bench::new()?;
+        let names = ["a", "b", "c", "broken"];
+        let mut keys = vec![];
+        for name in names {
+            keys.push(b.deleted(name).await?);
+        }
+        b.store.set(&keys[3], Fate::Fails);
+        let first = b.request(&[&keys[0], &keys[3]]).await?;
+        let second = b.request(&[&keys[1], &keys[2]]).await?;
+        let duty = b.service.duties().remove(0);
+        for turn in 0..200 {
+            let purges = b.store.purges.load(SeqCst);
+            if small {
+                let mut passes = 1;
+                while duty.pass(&Budget::new(1, 1)).await? == Next::Now {
+                    passes += 1;
+                    ensure!(passes < 50, "it does not end");
+                }
+                ensure!(turn > 0 || passes > 4, "{passes} passes are no small steps");
+                // The next turn begins after the interval.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            } else {
+                b.service.tick().await?;
+            }
+            assert!(b.store.purges.load(SeqCst) <= purges + 1);
+            if b.service.status(&second).await?.status == RequestStatus::Complete
+                && b.item(&first, &keys[0]).await?.status == ItemStatus::Erased
+            {
+                break;
+            }
+        }
+        // Which of two items is first depends on their random names.
+        let mut events = vec![];
+        for request in [&first, &second] {
+            for entry in b.service.audit(request).await? {
+                events.push((request == &first, entry["event"].to_string()));
+            }
+        }
+        events.sort();
+        let mut ends = vec![];
+        for (key, request) in keys.iter().zip([&first, &second, &second, &first]) {
+            ends.push(b.item(request, key).await?.status);
+        }
+        found.push((ends, events));
+    }
+    let erased = [ItemStatus::Erased; 3];
+    assert_eq!(found[0].0[..3], erased);
+    assert_eq!(found[0], found[1]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_request_nobody_reads_the_store() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let reactor = Reactor::builder(ph_examples::registry()?)
+        .store(store.clone())
+        .build()?;
+    let policy = AuthorizationPolicy::DocumentPermissions;
+    let rights = Authorization::new(policy, [ADMIN.to_owned()], true);
+    let host = Host::new(reactor.clone(), rights, Credentials::default());
+    let client = Client::new(reactor);
+    let service = Bench::service(&host)?;
+    let doc = client.create_named(ph_examples::SPRINT, "Doc").await?.key();
+    let stop = ph_sdk::CancellationToken::new();
+    let task = tokio::spawn({
+        let (service, stop) = (service.clone(), stop.clone());
+        async move { service.run(stop).await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    store.take();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(store.take().read, 0);
+    // A request wakes it.
+    client.delete(&doc, Propagation::Orphan).await?;
+    let ids = vec![doc.document_id];
+    let request = service.request(ids, ADMIN, None, vec![]).await?;
+    let ended = async || -> Result<bool> {
+        let status = service.status(&request.request_id).await?.status;
+        Ok(status == RequestStatus::Complete)
+    };
+    for _ in 0..100 {
+        if !ended().await? {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    assert!(ended().await?);
+    stop.cancel();
+    task.await?
 }
