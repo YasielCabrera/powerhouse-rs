@@ -43,7 +43,11 @@ pub(super) struct Gate {
     duty: Arc<dyn Duty>,
     task: String,
     status: Arc<Mutex<TaskStatus>>,
+    /// Cancelled when the work has to end. Work that outlives its pass, such
+    /// as the run of a workflow, sees this too.
     pub stop: CancellationToken,
+    /// Cancelled when nobody waits for a pass any more.
+    pub abort: CancellationToken,
     /// Held by a pass. Whether the duty was closed.
     closed: tokio::sync::Mutex<bool>,
 }
@@ -56,6 +60,7 @@ impl Gate {
                 task: task.name().to_owned(),
                 status: status.clone(),
                 stop: CancellationToken::new(),
+                abort: CancellationToken::new(),
                 closed: Default::default(),
             })
         };
@@ -81,16 +86,17 @@ impl Duty for Gate {
             status.attempts += u64::from(!status.running);
             status.running = true;
         });
-        let stop = budget.stop().child_token();
+        let stop = self.stop.child_token();
+        let host = budget.stop();
         let budget = budget.ended_by(stop.clone());
         let pass = self.duty.pass(&budget);
         tokio::pin!(pass);
-        let next = tokio::select! {
-            biased;
-            next = &mut pass => next,
-            () = self.stop.cancelled() => {
-                stop.cancel();
-                pass.await
+        let next = loop {
+            tokio::select! {
+                biased;
+                () = self.abort.cancelled() => return Ok(Next::Change(None)),
+                next = &mut pass => break next,
+                () = host.cancelled(), if !stop.is_cancelled() => stop.cancel(),
             }
         };
         match next {

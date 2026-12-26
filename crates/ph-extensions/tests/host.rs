@@ -2,8 +2,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use ph_api::{ApiBuilder, Events, Host, Identity, RequestContext, SubscriptionPlace};
 use ph_extensions::{
-    Background, ByteStream, CallScope, CancellationToken, Code, HttpReply, NodeGraph, NodeOptions,
-    NodeTask, PackageEntry, PackageHost, Passes, Supervisor, Value, async_trait, json,
+    Background, ByteStream, CallScope, CancellationToken, Code, Duties, HttpReply, NodeGraph,
+    NodeOptions, NodeTask, PackageEntry, PackageHost, Passes, Supervisor, Value, async_trait, json,
 };
 use ph_rt::duty::{Budget, Duty, Next};
 use ph_sdk::{Client, Reactor};
@@ -14,7 +14,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::{
+    sync::{Mutex, Semaphore},
+    task::JoinHandle,
+};
 
 /// Code that is a part of the test.
 #[derive(Default)]
@@ -179,6 +182,64 @@ async fn the_end_of_a_package_waits_for_its_pass() -> Result<()> {
     assert_eq!(isolates.closed.load(SeqCst), 1);
     // The host itself did not stop.
     assert!(!stop.is_cancelled());
+    Ok(())
+}
+
+/// Work that goes on after its pass, like the run of a workflow.
+#[derive(Default)]
+struct Runs(Mutex<Option<JoinHandle<()>>>);
+#[ph_rt::async_trait]
+impl Duty for Runs {
+    fn name(&self) -> &str {
+        "runs"
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let stop = budget.stop().clone();
+        let run = tokio::spawn(async move { stop.cancelled().await });
+        *self.0.lock().await = Some(run);
+        Ok(Next::Change(None))
+    }
+    async fn close(&self) -> Result<()> {
+        if let Some(run) = self.0.lock().await.take() {
+            run.await?;
+        }
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn the_end_stops_work_that_goes_on_after_its_pass() -> Result<()> {
+    let passes = Passes::default();
+    let mut tasks = Supervisor::on(Background::Host(passes.clone()));
+    tasks.start(Duties::new(
+        "runs",
+        &Default::default(),
+        vec![Arc::new(Runs::default())],
+    ))?;
+    let duty = passes.duties().pop().context("one duty")?;
+    duty.pass(&Budget::new(10, 10)).await?;
+    tasks.stop(Duration::from_secs(20)).await
+}
+
+#[tokio::test]
+async fn a_pass_that_takes_too_long_does_nothing_after_the_removal() -> Result<()> {
+    let isolates = Arc::new(Isolates {
+        release: Some(Semaphore::new(0)),
+        ..Default::default()
+    });
+    let passes = Passes::default();
+    let mut tasks = Supervisor::on(Background::Host(passes.clone()));
+    tasks.start(NodeTask::open(entry(&isolates, "job"), NodeOptions::default()).await?)?;
+    let duty = passes.duties().pop().context("one duty")?;
+    let pass = tokio::spawn(async move { duty.pass(&Budget::new(10, 10)).await });
+    while !tasks.status()["notes/clean"].running {
+        tokio::task::yield_now().await;
+    }
+    let removed = tasks.remove("notes/clean", Duration::from_millis(50)).await;
+    assert!(removed.is_err());
+    // The code would now go on, and it does not.
+    isolates.release.as_ref().context("a gate")?.add_permits(1);
+    assert_eq!(pass.await??, Next::Change(None));
+    assert_eq!(isolates.ticks.load(SeqCst), 0);
     Ok(())
 }
 
