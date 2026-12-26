@@ -478,10 +478,17 @@ if (profiles.has("versions"))
   );
 if (profiles.has("worker")) {
   lane = BUILD;
+  const built = values["no-build"] ? ["--no-build"] : [];
   js(
     "Store in a Durable Object",
     "crates/ph-store-object/tests/workerd.mjs",
-    ...(values["no-build"] ? ["--no-build"] : []),
+    ...built,
+  );
+  play(
+    "Outgoing requests of a Worker",
+    "fetch-client.mjs",
+    "--workerd",
+    ...built,
   );
 }
 if (profiles.has("browser")) {

@@ -6,15 +6,25 @@ use js_sys::{Reflect, Uint8Array};
 use ph_rt::time::{Instant, timeout};
 use tokio::sync::{mpsc, oneshot};
 use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AbortController, Headers, ReadableStream, RequestCache, RequestCredentials, RequestInit,
-    RequestRedirect, ResponseType,
+    AbortController, AbortSignal, Headers, ReadableStream, RequestCache, RequestCredentials,
+    RequestInit, RequestRedirect, ResponseType, StreamPipeOptions, WritableStream,
 };
 
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(catch, js_name = fetch)]
     async fn global_fetch(url: &str, init: &RequestInit) -> Result<JsValue, JsValue>;
+
+    /// Only the runtime of Cloudflare Workers has this class.
+    type FixedLengthStream;
+    #[wasm_bindgen(constructor, catch)]
+    fn new(length: f64) -> Result<FixedLengthStream, JsValue>;
+    #[wasm_bindgen(method, getter)]
+    fn readable(this: &FixedLengthStream) -> ReadableStream;
+    #[wasm_bindgen(method, getter)]
+    fn writable(this: &FixedLengthStream) -> WritableStream;
 }
 
 pub(crate) struct Fetch(Options);
@@ -125,6 +135,29 @@ fn has_page() -> bool {
     location.is_ok_and(|location| !location.is_undefined())
 }
 
+/// A streamed body has no length in `fetch`, and an S3 address refuses an upload
+/// without one. A Worker announces it with this stream, which also fails if the
+/// blocks have another length together. A browser has no way to do it.
+fn with_length(
+    blocks: ReadableStream,
+    length: u64,
+    signal: &AbortSignal,
+) -> Result<ReadableStream, Error> {
+    let name = "FixedLengthStream".into();
+    if !Reflect::has(&js_sys::global(), &name).unwrap_or_default() {
+        return Ok(blocks);
+    }
+    let fixed = FixedLengthStream::new(length as f64).map_err(invalid)?;
+    // The copy ends with the request, also when nobody reads the rest.
+    let options = StreamPipeOptions::new();
+    options.set_signal(signal);
+    let copied = blocks.pipe_to_with_options(&fixed.writable(), &options);
+    let copied = JsFuture::from(copied);
+    // An error in the blocks also ends the request, which tells about it.
+    ph_rt::spawn(async { drop(copied.await) });
+    Ok(fixed.readable())
+}
+
 /// The head of the answer, and its body.
 async fn ask(
     request: Request,
@@ -142,13 +175,14 @@ async fn ask(
     match request.body {
         Body::Empty => {}
         Body::Bytes(body) => init.set_body(&Uint8Array::from(&body[..])),
-        Body::Stream(blocks, _) => {
+        Body::Stream(blocks, length) => {
             let blocks = blocks.map(|block| match block {
                 Ok(block) => Ok(Uint8Array::from(&block[..]).into()),
                 Err(error) => Err(js_sys::Error::new(&error.to_string()).into()),
             });
             let stream = wasm_streams::ReadableStream::from_stream(blocks);
-            init.set_body(&stream.into_raw());
+            let stream = with_length(stream.into_raw(), length, &control.signal())?;
+            init.set_body(&stream);
             Reflect::set(&init, &"duplex".into(), &"half".into()).map_err(invalid)?;
         }
     }

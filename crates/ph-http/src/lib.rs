@@ -96,7 +96,8 @@ impl Options {
 pub enum Body {
     Empty,
     Bytes(Bytes),
-    /// Blocks with this length together.
+    /// Blocks with this length together. A native host and a Worker of
+    /// Cloudflare announce it, and any other `fetch` does not.
     Stream(Blocks<Cause>, u64),
 }
 

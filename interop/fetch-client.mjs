@@ -1,112 +1,93 @@
-// The WebAssembly form of ph-http against a real server: redirects, limits
-// and addresses. It needs the program wasm-bindgen.
-import assert from "node:assert/strict";
+// The WebAssembly form of ph-http in Node, and with `--workerd` in the runtime
+// of Cloudflare Workers. It needs the program wasm-bindgen.
+//   node interop/fetch-client.mjs [--workerd] [--no-build]
 import { execFileSync } from "node:child_process";
-import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
+import {
+  copyFileSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bindings } from "../crates/ph-connect-worker/js/bindgen.mjs";
+import { check } from "./fetch-cases.mjs";
 
 const wasm32 = ["--target", "wasm32-unknown-unknown"];
-execFileSync(
-  "cargo",
-  ["build", "--quiet", "--locked", "--release", "-p", "ph-http"].concat(
-    ["--example", "fetch_probe"],
-    wasm32,
-  ),
-  { stdio: "inherit" },
-);
-const seen = [];
-let gone = 0;
-const routes = {
-  "/ok": (request, response) =>
-    response.end("hello " + request.headers.authorization),
-  "/moved": (_, response) =>
-    response.writeHead(302, { location: "/target" }).end("over there"),
-  "/target": (_, response) => response.end("followed"),
-  "/failed": (_, response) => response.writeHead(503).end("busy"),
-  // Never an answer.
-  "/silent": () => {},
-  "/stalled": (_, response) => response.write("first"),
-  "/announced": (_, response) => {
-    response.writeHead(200, { "content-length": 1 << 20 });
-    response.write("x");
-  },
-  // A block again and again, without an end and without a length.
-  "/endless": (_, response) => {
-    const timer = setInterval(() => response.write("x".repeat(100)), 20);
-    response.on("close", () => clearInterval(timer));
-  },
-  "/count": async (request, response) => {
-    let size = 0;
-    for await (const block of request) size += block.length;
-    response.end("got " + size);
-  },
-};
-const server = createServer((request, response) => {
-  seen.push(request.url);
-  response.on("close", () => (gone += response.writableFinished ? 0 : 1));
-  routes[request.url](request, response);
-});
-const out = mkdtempSync(join(tmpdir(), "ph-fetch-"));
-try {
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const at = "http://127.0.0.1:" + server.address().port;
-  const target = process.env.CARGO_TARGET_DIR ?? "target";
-  const file = "wasm32-unknown-unknown/release/examples/fetch_probe.wasm";
-  bindings(resolve(target, file), out, "probe");
+if (!process.argv.includes("--no-build"))
+  execFileSync(
+    "cargo",
+    ["build", "--quiet", "--locked", "--release", "-p", "ph-http"].concat(
+      ["--example", "fetch_probe"],
+      wasm32,
+    ),
+    { stdio: "inherit" },
+  );
+
+/** The module runs in this process. */
+async function here(out) {
   const { initSync, Probe } = await import(
     pathToFileURL(join(out, "probe.js")).href
   );
   initSync({ module: readFileSync(join(out, "probe_bg.wasm")) });
+  await check((...limits) => new Probe(...limits), false);
+}
 
-  const plain = new Probe(10_000);
-  assert.equal(await plain.get(at + "/ok", 100), "200 hello Bearer probe");
-  assert.equal(await plain.get(at + "/failed", 100), "503 busy");
-  assert.equal(await plain.get(at + "/moved", 100), "302 over there");
-  assert.ok(!seen.includes("/target"), "a redirect was followed");
-  assert.equal(await plain.put(at + "/count", 5, 70_000), "got 350000");
-  assert.match(
-    await plain.get("http://127.0.0.1:1/?token=hidden", 100),
-    /^the exchange with http:\/\/127\.0\.0\.1:1 failed$/,
-  );
+/** Each call is a request to a Worker, which has the module. */
+const worker = `
+import { initSync, Probe } from "./probe.js";
+import module from "./probe.wasm";
+initSync({ module });
+export default {
+  async fetch(request) {
+    const { limits, name, values } = await request.json();
+    const probe = new Probe(...limits.map((limit) => limit ?? undefined));
+    return Response.json(await probe[name](...values));
+  },
+};
+`;
+async function inWorkerd(out) {
+  const { serve } = await import("./workerd.mjs");
+  copyFileSync(join(out, "probe_bg.wasm"), join(out, "probe.wasm"));
+  writeFileSync(join(out, "worker.js"), worker);
+  const server = await serve(out, {
+    // Without this, a Worker reaches only public addresses.
+    services: ['(name = "computer", network = (allow = ["private"]))'],
+    worker: `modules = [
+    (name = "worker.js", esModule = embed "worker.js"),
+    (name = "probe.js", esModule = embed "probe.js"),
+    (name = "probe.wasm", wasm = embed "probe.wasm"),
+  ],
+  globalOutbound = "computer",`,
+  });
+  const probe = (...limits) => {
+    const call =
+      (name) =>
+      (...values) =>
+        server.ask(name, {
+          method: "POST",
+          body: JSON.stringify({ limits, name, values }),
+        });
+    const names = ["get", "first", "leave", "put"];
+    return Object.fromEntries(names.map((name) => [name, call(name)]));
+  };
+  try {
+    // An S3 address refuses an upload without a length.
+    await check(probe, true);
+  } finally {
+    await server.stop();
+  }
+}
 
-  // A size limit counts an announced length and the blocks.
-  assert.equal(await plain.get(at + "/announced", 1000), "large");
-  assert.equal(await plain.get(at + "/endless", 1000), "large");
-
-  const short = new Probe(300);
-  for (const path of ["/silent", "/stalled", "/endless"])
-    assert.equal(await short.get(at + path, 1 << 20), "late", path);
-  const idle = new Probe(undefined, 300);
-  assert.equal(await idle.get(at + "/silent", 100), "late");
-  assert.equal(await idle.get(at + "/stalled", 100), "late");
-  // An answer that moves can take longer than the idle time.
-  assert.equal(await idle.get(at + "/endless", 5000), "large");
-
-  // Dropping an answer ends the exchange.
-  assert.equal(await plain.first(at + "/stalled"), "first");
-  assert.equal(await plain.leave(at + "/silent", 100), true);
-  const end = Date.now() + 5000;
-  const ended = 2 + 3 + 3 + 2;
-  while (gone < ended && Date.now() < end)
-    await new Promise((done) => setTimeout(done, 20));
-  assert.equal(gone, ended, "an exchange stayed open");
-
-  // A refused address sees no request.
-  const before = seen.length;
-  const guarded = new Probe(300, undefined, "https://api.example.com");
-  const own = at.replace("http:", "https:");
-  for (const url of [own, "https://localhost", "https://10.0.0.1"])
-    assert.equal(await guarded.get(url + "/ok", 100), "refused", url);
-  assert.equal(seen.length, before);
+const out = mkdtempSync(join(tmpdir(), "ph-fetch-"));
+try {
+  const target = process.env.CARGO_TARGET_DIR ?? "target";
+  const file = "wasm32-unknown-unknown/release/examples/fetch_probe.wasm";
+  bindings(resolve(target, file), out, "probe");
+  await (process.argv.includes("--workerd") ? inWorkerd : here)(out);
   console.log("The fetch form keeps every rule");
 } finally {
-  server.closeAllConnections();
-  server.close();
-  rmSync(out, { recursive: true, force: true });
+  rmSync(out, { recursive: true, force: true, maxRetries: 10 });
 }

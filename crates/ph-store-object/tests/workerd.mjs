@@ -2,20 +2,13 @@
 // of Cloudflare Workers. This needs no account and no network.
 //   node crates/ph-store-object/tests/workerd.mjs [--no-build]
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import {
-  copyFileSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { createInterface } from "node:readline";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import runtime from "workerd";
 import { bindings } from "../../ph-connect-worker/js/bindgen.mjs";
+import { serve } from "../../../interop/workerd.mjs";
 
 process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
 const target = resolve("target");
@@ -44,72 +37,20 @@ copyFileSync(
 );
 
 /** Starts workerd with the objects in `disk`. */
-async function start(disk) {
-  const text = JSON.stringify;
-  const config = join(modules, "config.capnp");
-  writeFileSync(
-    config,
-    `using Workerd = import "/workerd/workerd.capnp";
-const config :Workerd.Config = (
-  services = [
-    (name = "main", worker = .main),
-    (name = "disk", disk = (path = ${text(disk)}, writable = true)),
-  ],
-  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "main")],
-);
-const main :Workerd.Worker = (
-  modules = [
+const start = (disk) =>
+  serve(modules, {
+    services: [
+      `(name = "disk", disk = (path = ${JSON.stringify(disk)}, writable = true))`,
+    ],
+    worker: `modules = [
     (name = "worker.js", esModule = embed "worker.js"),
     (name = "store_checks.js", esModule = embed "store_checks.js"),
     (name = "store_checks.wasm", wasm = embed "store_checks.wasm"),
   ],
-  compatibilityDate = "2026-12-01",
   durableObjectNamespaces = [(className = "Store", uniqueKey = "store", enableSql = true)],
   durableObjectStorage = (localDisk = "disk"),
-  bindings = [(name = "STORE", durableObjectNamespace = "Store")],
-);
-`,
-  );
-  const child = spawn(
-    // The path of the program for this system.
-    runtime.default,
-    ["serve", "--experimental", "--control-fd=3", config],
-    { stdio: ["ignore", "pipe", "pipe", "pipe"] },
-  );
-  let log = "";
-  for (const stream of [child.stdout, child.stderr])
-    stream.on("data", (data) => (log += data));
-  const exit = new Promise((done) => child.once("close", done));
-  const port = await Promise.race([
-    new Promise((done) =>
-      createInterface({ input: child.stdio[3] }).on("line", (line) => {
-        const message = JSON.parse(line);
-        if (message.event === "listen") done(message.port);
-      }),
-    ),
-    exit.then((code) => {
-      throw Error(`workerd ended with ${code}: ${log}`);
-    }),
-  ]);
-  return {
-    async ask(path) {
-      try {
-        const answer = await fetch(`http://127.0.0.1:${port}/${path}`, {
-          signal: AbortSignal.timeout(120_000),
-        });
-        const body = await answer.text();
-        assert.equal(answer.status, 200, body);
-        return JSON.parse(body);
-      } catch (error) {
-        throw Error(`${path} failed. workerd wrote: ${log}`, { cause: error });
-      }
-    },
-    async stop() {
-      child.kill("SIGKILL");
-      await exit;
-    },
-  };
-}
+  bindings = [(name = "STORE", durableObjectNamespace = "Store")],`,
+  });
 
 const failures = [];
 /** Each check has a process and a disk of its own. */

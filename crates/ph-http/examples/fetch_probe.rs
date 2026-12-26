@@ -68,11 +68,11 @@ impl Probe {
         let limit = Duration::from_millis(ms.into());
         ph_rt::time::timeout(limit, answer).await.is_err()
     }
-    /// Send a body in blocks.
-    pub async fn put(&self, url: String, blocks: u8, size: usize) -> String {
+    /// Send a body in blocks, and announce `more` bytes than it has.
+    pub async fn put(&self, url: String, blocks: u8, size: usize, more: usize) -> String {
         let answer = async {
             let mut request = Request::new(Method::PUT, Url::parse(&url).unwrap());
-            let length = usize::from(blocks) * size;
+            let length = usize::from(blocks) * size + more;
             let blocks = futures::stream::iter(0..blocks);
             let blocks = blocks.map(move |n| Ok::<_, Cause>(Bytes::from(vec![n; size])));
             request.body = Body::Stream(blocks.boxed(), length as u64);
