@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 ph-attachment-sync = {path="../ph-attachment-sync"}
-ph-analytics = { path = "../ph-analytics" }
+ph-analytics = { path = "../ph-analytics", default-features = false }
 ph-processors = { path = "../ph-processors" }
 ph-rt = { path = "../ph-rt" }
 ph-signing = { path = "../ph-signing" }

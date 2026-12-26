@@ -39,6 +39,16 @@ pub enum Background {
     /// The host, which calls each pass.
     Host(Passes),
 }
+impl Background {
+    /// What the host has to call.
+    pub fn passes(&self) -> Option<&Passes> {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Program => None,
+            Self::Host(passes) => Some(passes),
+        }
+    }
+}
 
 enum Worker {
     #[cfg(feature = "native")]
@@ -254,8 +264,8 @@ impl Supervisor {
             }
             Worker::Passes(passes, gates) => {
                 passes.forget(&gates);
-                let closed =
-                    futures::future::join_all(gates.iter().map(|gate| Duty::close(&**gate)));
+                let closing = gates.iter().map(|gate| Duty::close(&**gate));
+                let closed = ph_rt::sendable(futures::future::join_all(closing));
                 match ph_rt::time::timeout(timeout, closed).await {
                     Ok(ended) => {
                         ended.into_iter().collect::<Result<()>>()?;

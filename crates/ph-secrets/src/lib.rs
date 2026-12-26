@@ -5,7 +5,7 @@ mod files;
 mod key;
 mod rotation;
 #[cfg(not(target_arch = "wasm32"))]
-pub use files::{MASTER_ENV, NEW_MASTER_ENV};
+pub use files::NEW_MASTER_ENV;
 pub use key::{MasterKey, Value};
 pub use rotation::Rotation;
 
@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{from_value, json, to_value};
 use std::sync::Arc;
 
+/// The variable with the master key, as 64 hex characters.
+pub const MASTER_ENV: &str = "PH_WORKFLOWS_SECRETS_MASTER_KEY";
 const RECORDS: &str = "host.secrets.v1.rows";
 const SETTINGS: &str = "host.secrets.v1.settings";
 const CHECK: &str = "host.secrets.v1.check";
