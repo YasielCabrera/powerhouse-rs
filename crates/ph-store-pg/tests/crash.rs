@@ -110,7 +110,7 @@ async fn interrupt(case: &Case) -> Result<()> {
     let input = case.signal.with_extension("json");
     fs::write(&input, serde_json::to_vec(case)?)?;
     let mut writer = Command::new(env::current_exe()?)
-        .args(["--exact", "crash_writer", "--nocapture"])
+        .args(["--exact", "crash::crash_writer", "--nocapture"])
         .env("PH_TEST_WRITER_CASE", input)
         .spawn()?;
     let start = Instant::now();

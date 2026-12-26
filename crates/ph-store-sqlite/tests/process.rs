@@ -57,7 +57,7 @@ async fn child(phase: &str) -> Result<()> {
 fn spawn(path: &Path, phase: &str) -> std::process::Child {
     Command::new(std::env::current_exe().unwrap())
         .current_dir(path)
-        .args(["--exact", "process_recovery", "--nocapture"])
+        .args(["--exact", "process::process_recovery", "--nocapture"])
         .env(PHASE, phase)
         .stdout(std::process::Stdio::null())
         .spawn()
