@@ -150,9 +150,10 @@ async fn a_package_without_memory_is_named_and_starts_again() -> Result<()> {
     let reason = "it used more memory than its workerMemoryMb of 128";
     ensure!(error.contains(reason), "{error}");
     until("the reason is not in the log", || {
+        // The failed request can have its line first, without the package.
         let log = server.log();
-        let line = log.lines().find(|line| line.contains(reason));
-        line.is_some_and(|line| line.contains("@team/probe"))
+        log.lines()
+            .any(|line| line.contains(reason) && line.contains("@team/probe"))
     })
     .await?;
     ensure!(server.ask("probe", "process", "").await? != process);
