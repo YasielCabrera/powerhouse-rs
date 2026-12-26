@@ -169,6 +169,25 @@ Standalone builds use a registry-only npm lockfile version 2 or 3. Workspace lin
 
 Format 2 pins the npm metadata and the full installed dependency tree. The host checks paths and file hashes, refuses links and blocks falling back to a parent project's modules through the host loader. Additional files can change Node resolution and also fail verification. This check detects deployment drift. It cannot sandbox a trusted plugin. The [relocation test](../interop/import.mjs) removes the source package, loads the release on a fresh path and checks that changes block startup.
 
+### The archive of a package
+
+[A server in a Worker](worker.md#install-a-package) has no folders. It takes a package as one archive over HTTP. A native server does not have this route, because package code runs there with the rights of the server.
+
+The archive is a tar file in the `ustar` format, without compression. **There is exactly one correct archive for a digest**, so the server refuses every other byte:
+
+1. The first entry is `powerhouse.json`, in the canonical JSON of [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785). It has `artifacts`, `requires`, `models` and `extensions`, also if they are empty, and each extension has `options`. Its SHA-256 is the digest of the package, which the address of the upload has.
+2. The files of `artifacts` follow in the order of the manifest. Their digests are in the manifest. No other file is allowed.
+3. Each header has the mode `0000644`, and zero for the user, the group and the time. A path longer than 100 bytes begins in the field `prefix`, up to the first `/` after which the rest fits. The checksum has six digits, a zero byte and a space. The fields for names, links and devices are empty.
+4. Each file is filled with zero bytes up to 512, and two empty blocks end the archive.
+
+A manifest with `nodeTree` is refused, because the server does not look for imports in a folder `node_modules`. So every entry must be a bundle with all that it imports. The optional field `bundles` of the manifest tells what the bundler found out about each file:
+
+```json
+{ "bundles": { "mail.js": { "runs": "node", "node": ["child_process"] } } }
+```
+
+`runs` is `isolate` for code that can also run in a Worker, and `node` for code that cannot. `node` lists the modules of Node that the file imports. A server without Node refuses a package if the file of one of its `extensions` has `"runs": "node"`.
+
 ## Generate Rust bindings
 
 ```sh

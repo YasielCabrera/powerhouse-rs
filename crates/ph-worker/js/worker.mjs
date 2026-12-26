@@ -71,6 +71,9 @@ export class Switchboard extends DurableObject {
           runs: (now) => (work = now),
           alarm: alarm ?? undefined,
           files: env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name),
+          uploads:
+            env.PH_ATTACHMENTS &&
+            new Files(env.PH_ATTACHMENTS, name, "packages"),
           ...crashes.get(name),
         };
         crashes.delete(name);
@@ -90,9 +93,9 @@ export class Switchboard extends DurableObject {
   }
 
   /**
-   * The installed packages: each has the bytes of its `powerhouse.json` as
-   * `manifest`, and `file(path)` gives the bytes of a file. Nothing can install
-   * one yet.
+   * The packages that the deployment brings with it, for a class that extends
+   * this one. Each has the bytes of its `powerhouse.json` as `manifest`, and
+   * `file(path)` gives the bytes of a file. Administrators upload the others.
    */
   async packages() {
     return [];

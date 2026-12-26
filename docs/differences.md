@@ -209,7 +209,7 @@ This table has the differences that you can notice first. [Workflows that differ
 
 | Difference | Effect | What to do |
 | --- | --- | --- |
-| A server never downloads a package. TypeScript loads each name of `PH_PACKAGES` and `installPackage` from its registry | `installPackage` fails for a name that is not approved | [Approve it once](packages.md#install-a-package-in-a-project) |
+| A server never downloads a package. TypeScript loads each name of `PH_PACKAGES` and `installPackage` from its registry | `installPackage` fails for a name that is not approved | [Approve it once](packages.md#install-a-package-in-a-project). [Upload it](worker.md#install-a-package) to a server in a Worker |
 | `installPackage` also starts the subgraphs, processors and jobs, and replaces an installed package. TypeScript loads only models, and refuses the second call | The whole package works without a restart | [A piece or a plugin](packages.md#add-a-published-package-to-a-server) still needs a restart |
 | Package code runs in processes of its own. In TypeScript it runs inside the server | It does not see objects of the server, and it has [limits](operations.md#limit-the-code-of-packages) for time, memory and messages | [See what it can use](packages.md#what-package-code-can-use) |
 | The process of a package without processors and jobs ends after 5 minutes without work | Values that a subgraph keeps in variables are lost then, and `onSetup` runs again | [Set `idleSeconds`](operations.md#processes-of-a-package) |

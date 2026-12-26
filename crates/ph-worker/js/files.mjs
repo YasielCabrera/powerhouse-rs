@@ -1,6 +1,7 @@
 // The files of one object in an R2 bucket. The Worker in front moves the bytes
 // of the clients, and the object the ones of other servers. Neither of them
-// holds more than one part of a file.
+// holds more than one part of a file. The files of packages are small, and the
+// object reads and writes them whole.
 
 /** The smallest part that R2 takes, for a file without a known size. */
 const PART = 5 * 1024 * 1024;
@@ -83,10 +84,19 @@ class Upload {
 export class Files {
   #bucket;
   #prefix;
-  /** Several objects can share a bucket, so each has a folder of its own. */
-  constructor(bucket, id) {
+  /** Several objects can share a bucket, so each has folders of its own. */
+  constructor(bucket, id, folder = "files") {
     this.#bucket = bucket;
-    this.#prefix = `files/${id}/`;
+    this.#prefix = `${folder}/${id}/`;
+  }
+  /** Stores a whole file under its digest, which R2 checks. */
+  async put(sha256, bytes) {
+    await this.#bucket.put(this.#prefix + sha256, bytes, { sha256 });
+  }
+  /** The bytes of a file, or null. */
+  async read(name) {
+    const found = await this.#bucket.get(this.#prefix + name);
+    return found && new Uint8Array(await found.arrayBuffer());
   }
   /** R2 refuses a file with another digest than `sha256`. */
   begin(name, size, sha256) {

@@ -2,7 +2,7 @@
 use crate::{
     alarm::{Armed, Timer},
     exchange,
-    files::{Bucket, Files},
+    files::{Bucket, Files, Uploads},
     log, models, packages,
     sockets::Sockets,
     work::{Work, was_cut},
@@ -61,7 +61,7 @@ extern "C" {
     /// Runs the models in JavaScript.
     #[wasm_bindgen(method, getter)]
     fn quickjs(this: &Host) -> models::Engines;
-    /// The installed packages, with their files.
+    /// The packages of the deployment, with their files.
     #[wasm_bindgen(method, getter)]
     fn packages(this: &Host) -> Vec<models::Files>;
     /// Loads the isolates for the code of packages. Without it, a package has
@@ -85,6 +85,9 @@ extern "C" {
     /// The files of the object, if the deployment has a bucket.
     #[wasm_bindgen(method, getter)]
     fn files(this: &Host) -> Option<Files>;
+    /// The files of uploaded packages, in the same bucket.
+    #[wasm_bindgen(method, getter)]
+    fn uploads(this: &Host) -> Option<Files>;
     /// The sockets that are open at the start, as pairs of a name and a socket.
     #[wasm_bindgen(method, getter)]
     pub fn sockets(this: &Host) -> Array;
@@ -419,7 +422,10 @@ async fn open(
         None => Ending::Quiet,
     };
     let node = config.node.clone();
-    let models = models::of(host.quickjs(), host.packages());
+    let mut models = models::of(host.quickjs(), host.packages());
+    models.files = host
+        .uploads()
+        .map(|files| Arc::new(Uploads::new(files)) as _);
     let mut parts =
         ph_runtime::Parts::with_models(store.clone(), key, account, models, node).await?;
     let slept = last == Ending::Quiet;
@@ -432,7 +438,7 @@ async fn open(
     let files = host.files();
     if files.is_none() && config.attachments.enabled {
         tracing::warn!(
-            "the deployment has no R2 bucket with the binding PH_ATTACHMENTS, so this server has no attachments"
+            "the deployment has no R2 bucket with the binding PH_ATTACHMENTS, so this server has no attachments, and nobody can upload a package"
         );
     }
     let lacks_administrator = config.lacks_administrator();
