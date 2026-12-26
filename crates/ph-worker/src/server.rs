@@ -3,7 +3,7 @@ use crate::{
     alarm::{Armed, Timer},
     exchange,
     files::{Bucket, Files},
-    log, models,
+    log, models, packages,
     sockets::Sockets,
     work::{Work, was_cut},
 };
@@ -64,6 +64,13 @@ extern "C" {
     /// The installed packages, with their files.
     #[wasm_bindgen(method, getter)]
     fn packages(this: &Host) -> Vec<models::Files>;
+    /// Loads the isolates for the code of packages. Without it, a package has
+    /// only its models.
+    #[wasm_bindgen(method, getter)]
+    fn isolates(this: &Host) -> Option<packages::Loader>;
+    /// The name of the object, which no other one has.
+    #[wasm_bindgen(method, getter)]
+    fn name(this: &Host) -> String;
     /// When the alarm of the object comes.
     #[wasm_bindgen(method, getter)]
     fn alarm(this: &Host) -> Option<f64>;
@@ -136,8 +143,12 @@ impl Server {
         if let Some(ticket) = request.headers().get(STREAM)? {
             let client = self.sockets.begin(&ticket);
             return match client.map_err(|e| JsError::new(&format!("{e:#}")))? {
-                Some(client) => {
-                    let answer = StatusCode::SWITCHING_PROTOCOLS.into_response();
+                Some((client, holds)) => {
+                    let mut answer = StatusCode::SWITCHING_PROTOCOLS.into_response();
+                    if holds {
+                        let holds = HeaderValue::from_static("holds");
+                        answer.headers_mut().insert(STREAM, holds);
+                    }
                     exchange::upgraded(answer, &client)
                 }
                 None => exchange::outgoing(StatusCode::NOT_FOUND.into_response()).await,
@@ -282,6 +293,12 @@ impl Server {
         .to_string()
     }
 
+    /// Why the code of a package may not send a request to this URL, or nothing.
+    /// `network` comes from its isolate.
+    pub fn refusal(&self, url: &str, network: Option<String>) -> Option<String> {
+        packages::refusal(url, network.as_deref())
+    }
+
     /// Run a file of model cases against the models of this server.
     #[cfg(feature = "examples")]
     pub fn cases(&self, suite: &[u8]) -> Result<String, JsError> {
@@ -402,7 +419,7 @@ async fn open(
         None => Ending::Quiet,
     };
     let node = config.node.clone();
-    let models = models::of(host.quickjs(), host.packages())?;
+    let models = models::of(host.quickjs(), host.packages());
     let mut parts =
         ph_runtime::Parts::with_models(store.clone(), key, account, models, node).await?;
     let slept = last == Ending::Quiet;
@@ -428,6 +445,9 @@ async fn open(
         service.follow_erasures();
         service
     });
+    let isolates = host.isolates();
+    let isolates = isolates.map(|loader| packages::host(loader, host.name(), store.clone()));
+    parts.packages = isolates.clone().map(|isolates| isolates as _);
     let services = Services::build(parts).await?;
     let permissions = &services.api.host;
     ensure!(
@@ -440,6 +460,10 @@ async fn open(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(sockets.clone());
+    // While an object starts, no isolate would get an answer from it.
+    if let Some(isolates) = isolates {
+        isolates.begin();
+    }
     Ok(Server {
         store,
         timer,

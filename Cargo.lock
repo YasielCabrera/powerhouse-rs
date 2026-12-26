@@ -6722,6 +6722,8 @@ dependencies = [
  "js-sys",
  "ph-api",
  "ph-attachments",
+ "ph-extensions",
+ "ph-http",
  "ph-model",
  "ph-model-js",
  "ph-packages",

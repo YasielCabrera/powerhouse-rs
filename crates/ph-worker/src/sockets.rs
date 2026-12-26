@@ -4,7 +4,9 @@
 //! program again for the next message, request or alarm. [`Kept`] has what the
 //! program needs then: who the client is, and the messages of its
 //! subscriptions. A query or a mutation is never kept, because it must not run
-//! twice. The object stays awake until its end instead.
+//! twice. A subscription of a package has a state in the code of the package,
+//! so it cannot begin again either. The object stays awake until the end of
+//! both instead.
 //!
 //! An event stream ends in the Worker in front, which has one socket to the
 //! object for it. The object checks the request first and gives a ticket for
@@ -224,7 +226,7 @@ impl Sockets {
             let events = Events::restore(&self.api, client, request)?;
             let parts = events.listen().await?;
             let ear = self.line(&kept.id, place, events.identity());
-            ph_rt::spawn(self.clone().stream(kept, parts, ear));
+            ph_rt::spawn(self.clone().stream(kept, parts, ear, false));
             return Ok(());
         }
         let (connection, identity) = Connection::restore(&self.api, client)?;
@@ -331,20 +333,25 @@ impl Sockets {
         Some(name)
     }
     /// Open the socket for an event stream. None if nobody knows the ticket.
-    pub fn begin(self: &Arc<Self>, ticket: &str) -> Result<Option<JsValue>> {
+    /// The second value tells that the Worker in front has to send a message,
+    /// whose call then keeps the object awake.
+    pub fn begin(self: &Arc<Self>, ticket: &str) -> Result<Option<(JsValue, bool)>> {
         let Some(ticket) = locked(&self.tickets).remove(ticket) else {
             return Ok(None);
         };
         let Ticket { events, place, .. } = ticket;
         let parts = events.open()?;
         let (client, mut kept) = self.accept();
-        let (saved, request) = events.save();
-        let fits = kept.put(CLIENT, serde_json::to_string(&saved)?)?
-            && kept.put(STREAM, request.to_owned())?;
-        anyhow::ensure!(fits, "the event stream is too large");
+        let holds = events.holds_state();
+        if !holds {
+            let (saved, request) = events.save();
+            let fits = kept.put(CLIENT, serde_json::to_string(&saved)?)?
+                && kept.put(STREAM, request.to_owned())?;
+            anyhow::ensure!(fits, "the event stream is too large");
+        }
         let ear = self.line(&kept.id, place, events.identity());
-        ph_rt::spawn(self.clone().stream(kept, parts, ear));
-        Ok(Some(client))
+        ph_rt::spawn(self.clone().stream(kept, parts, ear, holds));
+        Ok(Some((client, holds)))
     }
 
     /// The client sent this. The end of the wait tells that the object can
@@ -402,16 +409,17 @@ impl Sockets {
 
     /// One event stream. The Worker in front can say that its client is slow.
     /// The object then stays awake, because the events that wait are only in
-    /// memory.
+    /// memory. It also does so if the subscription `holds` a state.
     async fn stream(
         self: Arc<Self>,
         kept: Kept,
         mut parts: BoxStream<'static, axum::body::Bytes>,
         mut ear: Ear,
+        holds: bool,
     ) {
         let (mut slow, mut late) = (false, OptionFuture::default());
         let close = loop {
-            ear.is_busy(slow);
+            ear.is_busy(slow || holds);
             tokio::select! {
                 biased;
                 heard = ear.hear(true) => match heard {
@@ -575,8 +583,10 @@ struct Talk {
 }
 impl Talk {
     /// Run an operation. The answer is there only if the server refuses it.
-    fn begin(&mut self, key: u64, request: ph_api::Request) -> Vec<Output> {
-        let kept = match self.session.take_message(key) {
+    fn begin(&mut self, key: u64, mut request: ph_api::Request) -> Vec<Output> {
+        let holds = self.connection.holds_state(&mut request);
+        let message = self.session.take_message(key);
+        let kept = match message.filter(|_| !holds) {
             Some(message) => self.kept.put(key as i64, message),
             None => {
                 self.unkept.insert(key);

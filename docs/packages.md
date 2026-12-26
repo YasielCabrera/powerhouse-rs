@@ -326,6 +326,8 @@ The Node host implements the shared read, write, job, drive and change-subscript
 
 Package code runs in a Node process of its package, so it does not share objects with the server as in TypeScript. The subgraphs, processors and jobs of a package [share this process](operations.md#processes-of-a-package) and the variables of its modules. The process ends when nobody uses it for some time, so do not keep data only in variables. The host supplies the members below. If a member is not supported, its first use throws an error with its name, for example `graphqlManager is not supported by this host`. A base class can copy such a member, because only its use fails. [A test](../crates/ph-switchboard/tests/package_contract.rs) checks this.
 
+A server [in a Durable Object](worker.md#code-of-packages) runs each part of a package in an isolate instead. The guide lists what does not work there.
+
 A processor has [its own table](#write-a-processor). Jobs and functions receive only their arguments.
 
 A job runs again `intervalMs` after its last run, one minute by default. The first run comes with the first start that has the job. **A restart does not run it again**: the store keeps the next time under the name of the job, also when the package is replaced or installed again. A job with less than 10 seconds between its runs has no stored time, so it also runs at each start. A job that fails, or that the server ended in the middle of its work, runs again soon.

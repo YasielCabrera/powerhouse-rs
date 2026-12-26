@@ -243,18 +243,21 @@ try {
   });
 
   await check("A model that needs Node", without, async (host) => {
+    await host.supply([careless]);
+    const id = await create(host, "test/careless");
     const packed = structuredClone(careless);
     const manifest = JSON.parse(Buffer.from(packed.manifest, "base64"));
     manifest.models[0].runtime = "node";
     packed.manifest = Buffer.from(JSON.stringify(manifest)).toString("base64");
-    await host.supply([packed]);
-    const answer = await host.fetch("/graphql?query={__typename}");
-    assert.equal(answer.status, 503);
-    assert.equal(
-      (await answer.json()).errors[0].extensions.code,
-      "SERVER_NOT_STARTED",
-    );
+    // The server runs without this package, and its documents can be read.
+    await host.supply([packed, ...javascript]);
+    const ready = await host.fetch("/ready");
+    assert.equal(ready.status, 200);
+    assert.match(await ready.text(), /the package test\/careless is set aside/);
     assert.match(host.server.log(), /test\/careless need Node.*QuickJS/);
+    assert.equal((await host.read(id)).text, "");
+    await assert.rejects(send(host, id, action("SET_TEXT", { text: "a" })));
+    await create(host, "lab/sprint");
   });
 } finally {
   rmSync(files, { recursive: true, force: true, maxRetries: 10 });

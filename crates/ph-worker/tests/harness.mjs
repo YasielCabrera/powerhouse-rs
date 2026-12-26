@@ -86,6 +86,7 @@ export class Host {
       worker: "test.js",
       examples: true,
       bindings: this.bindings,
+      ...(this.internet && { internet: this.internet }),
       file: this.file,
       port: this.port,
     });

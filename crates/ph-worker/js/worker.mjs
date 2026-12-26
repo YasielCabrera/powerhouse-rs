@@ -1,6 +1,7 @@
 // The Worker in front, which has no state, and the class of the object, which
 // is one Switchboard. build.mjs puts both into one file.
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { Isolates } from "../../ph-extensions/isolate-host.mjs";
 import { Busy, Files, receive } from "./files.mjs";
 import { instance } from "./instance.js";
 import module from "./ph_worker.wasm";
@@ -63,7 +64,9 @@ export class Switchboard extends DurableObject {
             return [pair[0], pair[1]];
           },
           abort,
+          name,
           quickjs: this.engines,
+          isolates: env.LOADER && new Isolates(env.LOADER, this.#network(name)),
           packages: await this.packages(),
           runs: (now) => (work = now),
           alarm: alarm ?? undefined,
@@ -93,6 +96,18 @@ export class Switchboard extends DurableObject {
    */
   async packages() {
     return [];
+  }
+
+  /** The network of the isolates of this object. */
+  #network(object) {
+    const { Gateway } = this.ctx.exports;
+    return ({ package: name, network }) =>
+      Gateway({ props: { object, package: name, network } });
+  }
+
+  /** `Gateway` asks this. The program has the rules for the addresses. */
+  refusal(url, network) {
+    return this.server.refusal(url, network);
   }
 
   /** The storage for the program. A test puts its own functions around it. */
@@ -126,6 +141,35 @@ export class Switchboard extends DurableObject {
   }
 }
 
+/**
+ * The only way of package code to the network. The platform also calls it again
+ * for each redirect that the code follows.
+ */
+export class Gateway extends WorkerEntrypoint {
+  async fetch(request) {
+    const { object, package: name, network } = this.ctx.props;
+    const objects = this.env.SWITCHBOARD;
+    const server = objects.get(objects.idFromString(object));
+    const refused = await server.refusal(request.url, network);
+    // A path or a query can have a secret.
+    const line = `${name} sent ${request.method} to ${new URL(request.url).host}`;
+    if (refused) {
+      console.warn(`${line}, refused: ${refused}`);
+      throw Error(`Egress denied: ${refused}`);
+    }
+    // The package may not choose how the platform sends the request.
+    const answer = await fetch(
+      new Request(request, { redirect: "manual", cf: {} }),
+    );
+    console.log(`${line}: ${answer.status}`);
+    return answer;
+  }
+  /** A socket shows only an address, and no request. */
+  connect() {
+    throw Error("Egress denied: a package cannot open a socket in a Worker");
+  }
+}
+
 /** A caller can send these headers too, so nobody may believe them. */
 const PROXY = /^(forwarded|x-forwarded-.*|x-real-ip|ph-stream|ph-file)$/;
 
@@ -142,7 +186,7 @@ const FULL = 1024 * 1024;
  * open answer would keep the object awake. A socket does not.
  */
 async function events(object, ticket) {
-  const { webSocket: socket } = await object.fetch("https://object/", {
+  const { webSocket: socket, headers } = await object.fetch("https://object/", {
     headers: { upgrade: "websocket", [STREAM]: ticket },
   });
   if (!socket) throw Error("the object does not know the event stream");
@@ -179,6 +223,8 @@ async function events(object, ticket) {
     end.catch(() => {});
   });
   socket.accept();
+  // The call for this message lasts until the end of the stream.
+  if (headers.has(STREAM)) socket.send("ready");
   return readable;
 }
 

@@ -32,6 +32,8 @@ bytes.workspace = true
 js-sys = "0.3"
 ph-api = { path = "../ph-api", default-features = false }
 ph-attachments = { path = "../ph-attachments", default-features = false, features = ["routes"] }
+ph-extensions = { path = "../ph-extensions", default-features = false }
+ph-http = { path = "../ph-http" }
 ph-model = { path = "../ph-model" }
 ph-model-js = { path = "../ph-model-js", features = ["quickjs"] }
 ph-packages = { path = "../ph-packages", features = ["quickjs"] }

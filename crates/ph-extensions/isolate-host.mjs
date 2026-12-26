@@ -62,7 +62,7 @@ class Isolate {
       mainModule: "main.js",
       modules: Object.fromEntries(code.modules()),
       env: JSON.parse(code.environment),
-      globalOutbound: this.outbound(code.package),
+      globalOutbound: this.outbound(code),
       limits: { cpuMs: code.compute },
     }));
     return worker.getEntrypoint();
@@ -134,7 +134,7 @@ class Isolate {
 }
 
 /** The isolates of one server. `loader` is the binding of the Worker Loader,
- * and `outbound` gives the network of a package. */
+ * and `outbound` gives the network of the package of a code. */
 export class Isolates {
   constructor(loader, outbound) {
     this.loader = loader;
