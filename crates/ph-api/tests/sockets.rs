@@ -1,7 +1,8 @@
 //! Both GraphQL protocols over a real WebSocket of the native server.
+use crate::common;
 use anyhow::{Context, Result, ensure};
 use futures::{SinkExt, StreamExt};
-use ph_api::{Api, Host, json, sdk::Reactor, serve};
+use ph_api::{Api, Host, json, serve};
 use std::{
     net::SocketAddr,
     time::{Duration, Instant},
@@ -58,7 +59,7 @@ async fn talk(address: SocketAddr, offered: &[&str], say: &[&str]) -> Result<Vec
 
 #[tokio::test]
 async fn both_protocols_speak_over_a_real_socket() -> Result<()> {
-    let host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    let host = Host::open(common::memory(ph_examples::registry()?)?);
     let server = serve(Api::new(host)?, "127.0.0.1:0".parse()?).await?;
     let address = server.address;
     const TRANSPORT: &str = "graphql-transport-ws";
@@ -133,7 +134,7 @@ async fn both_protocols_speak_over_a_real_socket() -> Result<()> {
 /// for the client to confirm the first one.
 #[tokio::test]
 async fn a_second_small_message_follows_at_once() -> Result<()> {
-    let host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    let host = Host::open(common::memory(ph_examples::registry()?)?);
     let server = serve(Api::new(host)?, "127.0.0.1:0".parse()?).await?;
     let (mut socket, _) = open(server.address, &["graphql-transport-ws"]).await?;
     socket.send(Message::text(INIT)).await?;

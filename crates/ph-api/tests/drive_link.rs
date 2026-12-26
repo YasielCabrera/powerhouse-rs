@@ -1,11 +1,12 @@
+use crate::common;
 use anyhow::Result;
 use ph_api::{Api, Host, Trust, serve};
-use ph_sdk::{Client, Reactor};
+use ph_sdk::Client;
 use serde_json::Value;
 
 #[tokio::test]
 async fn only_explicit_proxies_can_override_the_discovery_origin() -> Result<()> {
-    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let reactor = common::memory(ph_examples::registry()?)?;
     let client = Client::new(reactor.clone());
     let drive = client.create_named(ph_examples::DRIVE, "Releases").await?;
     client.slug(&drive.key(), "releases").await?;

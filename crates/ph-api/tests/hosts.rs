@@ -1,5 +1,6 @@
 //! The router without a listener. `hosts.mjs` runs these tests as WebAssembly
 //! in Node, where a socket, a thread or the clock of `std` is a panic.
+mod common;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
@@ -10,7 +11,7 @@ use futures::StreamExt;
 use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Limits, ModelGraph, Peer, RequestContext, Response,
     Subgraph, Trust, Value, async_trait, json,
-    sdk::{Reactor, Registry},
+    sdk::Registry,
     socket::{ByHost, Connection, Output, Protocol},
 };
 use std::{net::Ipv4Addr, sync::Arc};
@@ -67,7 +68,7 @@ fn open_api<E: Into<anyhow::Error>>(
     // Two crates with a model cannot be linked into one WebAssembly module.
     let mut models = Registry::new();
     models.register(ph_sprint_example::model()?)?;
-    let reactor = Reactor::memory(models)?;
+    let reactor = common::memory(models)?;
     let mut host = Host::open(reactor.clone());
     host.limits = Arc::new(Limits {
         max_body_bytes: 100_000,

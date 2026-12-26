@@ -48,7 +48,7 @@ impl RequestContext {
         self.valid()?;
         let user = self.subject.address.as_deref();
         ensure!(
-            self.host.read_permissions(|auth| auth.can_create(user))?,
+            self.host.read_settings(|auth| auth.can_create(user))?,
             Fault::FORBIDDEN
         );
         let prepared = Client::new(self.host.reactor.clone()).prepare_document(draft)?;

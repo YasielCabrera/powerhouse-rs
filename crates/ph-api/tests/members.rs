@@ -1,11 +1,12 @@
 //! What two servers with one store show of the documents of each other. The
 //! second one works at an exact moment of a read of the first one.
+use crate::common;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use ph_api::{Host, Identity, Right};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::{Action, Admission, Creation, DOCUMENT, DocumentKey, JobStatus, Plan, Reactor};
+use ph_sdk::{Action, Admission, Creation, DOCUMENT, DocumentKey, JobStatus, Plan};
 use ph_store::{
     Commit, Entry, Event, Keys, MemoryStore, Receipt, Record, Snapshot, Store, Stream, Visitor,
 };
@@ -109,7 +110,7 @@ impl Store for Member {
 }
 
 fn host(store: Arc<Member>, protected: bool) -> Result<Host> {
-    let reactor = Reactor::builder(ph_examples::registry()?).store(store);
+    let reactor = common::builder(ph_examples::registry()?).store(store);
     let auth = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], protected);
     Ok(Host::new(reactor.build()?, auth, Credentials::default()))
 }
@@ -273,7 +274,7 @@ async fn servers_that_start_at_once_agree_on_the_permissions() -> Result<()> {
 async fn a_server_without_the_model_leaves_the_write_to_the_others() -> Result<()> {
     let store = Arc::new(MemoryStore::default());
     let first = host(Member::of(&store), true)?;
-    let second = Reactor::builder(Default::default()).store(Member::of(&store));
+    let second = common::builder(Default::default()).store(Member::of(&store));
     let second = second.build()?;
     let made = first
         .reactor

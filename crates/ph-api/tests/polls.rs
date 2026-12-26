@@ -1,9 +1,10 @@
 //! A channel remembers which documents it exchanges. Each change that can
 //! affect them must take effect on the next poll.
+use crate::common;
 use anyhow::Result;
 use ph_api::{Api, Host, Identity, Request, sdk};
 use ph_identity::{Authorization, AuthorizationPolicy, Credentials, PermissionLevel};
-use ph_reactor::{PurgeOptions, Reactor, Subject};
+use ph_reactor::{PurgeOptions, Subject};
 use ph_store::{MemoryStore, Store};
 use ph_sync::{LocalPeer, Remote, Role, SyncManager};
 use sdk::{
@@ -44,7 +45,7 @@ struct Peers {
 }
 impl Peers {
     async fn open(store: Arc<dyn Store>, policy: AuthorizationPolicy) -> Result<Self> {
-        let reactor = Reactor::builder(models()?).store(store).build()?;
+        let reactor = common::builder(models()?).store(store).build()?;
         let protect = policy != AuthorizationPolicy::Open;
         let settings = Authorization::new(policy, [], protect);
         let host = Host::new(reactor.clone(), settings, Credentials::default());
@@ -53,7 +54,7 @@ impl Peers {
         let drive = server.create_named(ph_examples::DRIVE, "Drive").await?;
         let peers = Self {
             source: host.sync.peer(bob()),
-            peer: SyncManager::new(Reactor::memory(models()?)?),
+            peer: SyncManager::new(common::memory(models()?)?),
             drive: drive.key(),
             host,
             server,
@@ -310,7 +311,7 @@ async fn a_channel_of_an_earlier_version_continues() -> Result<()> {
         .delete("sync.visible", &entry.key);
     store.commit(batch).await?;
 
-    let reactor = Reactor::builder(models()?).store(store.clone()).build()?;
+    let reactor = common::builder(models()?).store(store.clone()).build()?;
     let rules = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true);
     let host = Host::new(reactor.clone(), rules, Credentials::default());
     host.recover().await?;
@@ -392,13 +393,13 @@ async fn the_channels_of_closed_clients_cost_little() -> Result<()> {
     let peers = Peers::open(store.clone(), AuthorizationPolicy::Open).await?;
     let file = peers.file("File").await?;
     for n in 0..CLIENTS {
-        let peer = SyncManager::new(Reactor::memory(models()?)?);
+        let peer = SyncManager::new(common::memory(models()?)?);
         let remote = Remote::drive(&format!("client-{n}"), &peers.drive.document_id);
         peer.sync(&remote, &peers.source, Duration::from_secs(20))
             .await?;
     }
     // The next start of the server.
-    let reactor = Reactor::builder(models()?).store(store.clone()).build()?;
+    let reactor = common::builder(models()?).store(store.clone()).build()?;
     let settings = Authorization::new(AuthorizationPolicy::Open, [], false);
     let host = Host::new(reactor, settings, Credentials::default());
     host.recover().await?;

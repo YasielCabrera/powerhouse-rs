@@ -41,12 +41,14 @@ mod maintenance;
 mod members;
 mod pages;
 pub use pages::Window;
+mod last_used;
 mod news;
 mod paging;
 mod takeover;
 pub use news::{Guardian, PARENTS, PERMISSIONS};
 pub use takeover::TakeOver;
 mod parents;
+pub use last_used::LastUsed;
 pub use parents::ParentIndex;
 mod protocol;
 pub use paging::{Older, OperationPage, Recent, ScopePage};
@@ -149,6 +151,11 @@ pub struct Config {
     /// keeps none, and then each operation costs a keyframe and a replay.
     pub state_cache: usize,
     pub withhold_uninitialized: bool,
+    /// How many documents keep their parents and permissions in memory. The
+    /// others come from the store when somebody asks for them. `None` keeps
+    /// all, and so does a store that other processes write to or that takes
+    /// time to answer. Both parts count each parent and each grant too.
+    pub access_cache: Option<usize>,
     /// How long `prune_receipts` keeps the receipt of a finished job. `None`
     /// keeps every receipt.
     pub job_retention: Option<Duration>,
@@ -175,6 +182,7 @@ impl Default for Config {
                 32 * 1024 * 1024
             },
             withhold_uninitialized: false,
+            access_cache: None,
             job_retention: Some(Duration::from_secs(7 * 24 * 60 * 60)),
         }
     }

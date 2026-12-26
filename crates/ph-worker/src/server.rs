@@ -428,6 +428,7 @@ async fn open(
         .map(|files| Arc::new(Uploads::new(files)) as _);
     let mut parts =
         ph_runtime::Parts::with_models(store.clone(), key, account, models, node).await?;
+    parts.reactor.access_cache = Some(ACCESS);
     let slept = last == Ending::Quiet;
     parts.restarts = Some(Arc::new(Object {
         host: host.clone(),
@@ -455,11 +456,18 @@ async fn open(
     let isolates = isolates.map(|loader| packages::host(loader, host.name(), store.clone()));
     parts.packages = isolates.clone().map(|isolates| isolates as _);
     let services = Services::build(parts).await?;
-    let permissions = &services.api.host;
-    ensure!(
-        !lacks_administrator || permissions.read_permissions(|p| p.has_document_administrator())?,
-        "nobody can be an administrator of this server. Name the accounts in authorization.admins of PH_CONFIG, or set node.renown so that accounts can sign in"
-    );
+    if lacks_administrator {
+        let found = services.api.host.stored_administrator(OWNERLESS).await?;
+        ensure!(
+            found != Some(false),
+            "nobody can be an administrator of this server. Name the accounts in authorization.admins of PH_CONFIG, or set node.renown so that accounts can sign in"
+        );
+        if found.is_none() {
+            tracing::warn!(
+                "the first {OWNERLESS} documents with permissions have no owner and no administrator, so perhaps nobody can administer this server"
+            );
+        }
+    }
     let sockets = Sockets::open(services.api.clone(), host, store.clone(), slept).await?;
     let extra = Extra::default();
     extra
@@ -483,6 +491,12 @@ async fn open(
         runtime,
     })
 }
+/// How many documents keep their parents and permissions in memory, in each of
+/// three caches. A document with one owner needs less than one kilobyte.
+const ACCESS: usize = 4096;
+/// So many documents without an administrator are read to find one that has it.
+const OWNERLESS: usize = 1000;
+
 /// The background work of both. It keeps the services as long as the object
 /// lives, because the platform ends an object without a word.
 async fn work(runtime: &Runtime, services: Embedded, extra: Extra) -> Result<Work> {

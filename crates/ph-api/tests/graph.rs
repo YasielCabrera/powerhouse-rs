@@ -1,3 +1,4 @@
+use crate::common;
 use anyhow::{Result, ensure};
 use async_graphql::Variables;
 use ph_api::{
@@ -5,14 +6,14 @@ use ph_api::{
     Value, async_trait, json,
 };
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::{AUTH, Action, Client, Reactor};
+use ph_sdk::{AUTH, Action, Client};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn api() -> Result<Api> {
     let registry = ph_examples::registry()?;
     let model = ModelGraph::new(registry.latest(ph_examples::SPRINT).unwrap())?;
-    ApiBuilder::new(Host::open(Reactor::memory(registry)?))
+    ApiBuilder::new(Host::open(common::memory(registry)?))
         .graph(model)?
         .build()
 }
@@ -105,7 +106,7 @@ async fn replacement_validates_all_schemas_before_publication() -> Result<()> {
 
 #[tokio::test]
 async fn host_credentials_policy_and_late_revocation() -> Result<()> {
-    let r = Reactor::memory(ph_examples::registry()?)?;
+    let r = common::memory(ph_examples::registry()?)?;
     let credentials = Credentials::default();
     let address = "0x000000000000000000000000000000000000aaaa";
     let app = AppKey::generate();
@@ -162,7 +163,7 @@ async fn rust_http_request_and_serve_round_trip() -> Result<()> {
         .create(ph_examples::SPRINT, "File", None)
         .await?;
     let server = ph_api::serve(api, "127.0.0.1:0".parse()?).await?;
-    let local = Reactor::memory(ph_examples::registry()?)?;
+    let local = common::memory(ph_examples::registry()?)?;
     let mgr = ph_sync::SyncManager::new(local.clone());
     let remote = ph_sync::Remote::drive("live", &drive.header.id);
     let transport = ph_sync_graphql::Graphql::new(&format!("http://{}/graphql/r", server.address))?;
@@ -190,7 +191,7 @@ async fn versioned_code_first_abstracts_defaults_and_introspection() -> Result<(
     let mut registry = ph_examples::registry()?;
     registry.register_all(ph_sprint_example::board::models()?)?;
     let model = ModelGraph::new(registry.latest("lab/board").unwrap())?;
-    let api = ApiBuilder::new(Host::open(Reactor::memory(registry)?))
+    let api = ApiBuilder::new(Host::open(common::memory(registry)?))
         .graph(model)?
         .build()?;
     graphql(
@@ -299,7 +300,7 @@ async fn both_creation_routes_attach_drive_files_and_reject_foreign_or_protected
     let mut registry = ph_examples::registry()?;
     system_models::register(&mut registry)?;
     let graph = ModelGraph::new(registry.latest(ph_examples::SPRINT).unwrap())?;
-    let reactor = Reactor::memory(registry)?;
+    let reactor = common::memory(registry)?;
     let c = Client::new(reactor.clone());
     let api = ApiBuilder::new(Host::open(reactor)).graph(graph)?.build()?;
     let parent = c.create_named(system_models::DRIVE, "Drive").await?;
@@ -307,7 +308,7 @@ async fn both_creation_routes_attach_drive_files_and_reject_foreign_or_protected
     let create = r#"mutation ($parent:String!,$draft:JSONObject!) {
       createDocument(document:$draft,parentIdOrSlug:$parent){id}
     }"#;
-    let foreign = Client::new(Reactor::memory(ph_examples::registry()?)?).new_document(
+    let foreign = Client::new(common::memory(ph_examples::registry()?)?).new_document(
         ph_examples::SPRINT,
         None,
         Creation::default(),

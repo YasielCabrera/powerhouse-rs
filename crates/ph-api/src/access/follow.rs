@@ -94,7 +94,7 @@ impl Follower {
                 .elsewhere
                 .extend(elsewhere.iter().cloned());
             let current = host.stored_permissions(Reach::All).await?.1;
-            *self.permissions.edit()? = current;
+            self.permissions.install(current)?;
             self.permissions.hidden()?.elsewhere = elsewhere;
             return Ok(());
         };

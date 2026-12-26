@@ -1,7 +1,8 @@
 //! Queries that ask for far more work than their size suggests.
+use crate::common;
 use anyhow::{Result, ensure};
 use futures::{SinkExt, StreamExt};
-use ph_api::{Api, Host, Server, Value, json, sdk::Reactor};
+use ph_api::{Api, Host, Server, Value, json};
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use tokio_tungstenite::{
@@ -21,7 +22,7 @@ fn doubling(levels: usize) -> String {
     query + &format!(" fragment f{levels} on Query{{system{{version}}}}")
 }
 async fn open() -> Result<Server> {
-    let api = Api::new(Host::open(Reactor::memory(ph_examples::registry()?)?))?;
+    let api = Api::new(Host::open(common::memory(ph_examples::registry()?)?))?;
     ph_api::serve(api, "127.0.0.1:0".parse()?).await
 }
 async fn websocket(address: &str, query: &str) -> Result<Value> {
@@ -161,7 +162,7 @@ fn nested_text_is_refused_on_every_transport() -> Result<()> {
         }
         server.stop().await?;
         // A call inside the application has the same limit.
-        let api = Api::new(Host::open(Reactor::memory(ph_examples::registry()?)?))?;
+        let api = Api::new(Host::open(common::memory(ph_examples::registry()?)?))?;
         let deep = nested("[", "]", 200);
         let caller = ph_api::Identity::default();
         let answer = api.subscribe("", caller, deep.as_str()).await;
@@ -345,7 +346,7 @@ async fn introspection_costs_no_more_than_plain_fields() -> Result<()> {
 
 #[tokio::test]
 async fn a_connection_has_a_limited_number_of_subscriptions() -> Result<()> {
-    let mut host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    let mut host = Host::open(common::memory(ph_examples::registry()?)?);
     host.limits = std::sync::Arc::new(ph_api::Limits {
         max_subscriptions: 2,
         ..Default::default()

@@ -24,7 +24,7 @@ pub(crate) const LINKS: &str = "reactor.link";
 /// them. The next publication of the document deletes them.
 const REPLACED: &str = "reactor.link-replaced";
 /// `<target>:<hash>`, each relationship by its target.
-const INCOMING: &str = "reactor.link-incoming";
+pub(crate) const INCOMING: &str = "reactor.link-incoming";
 /// `<branch>:<hash of the type>:<document>`, every document by its type.
 pub(crate) const TYPES: &str = "reactor.type";
 /// The version of the stored records, beside the replay profile. An earlier

@@ -1,9 +1,9 @@
 //! Accounts in a file that another process can change at any time.
+use crate::common;
 use anyhow::{Context, Result, ensure};
 use futures::StreamExt;
 use ph_api::{Api, Host, Identity, Value, json, sdk::Client};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_reactor::Reactor;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -26,7 +26,7 @@ fn claims(app: &AppKey) -> Claims {
     }
 }
 fn serve(file: &Path) -> Result<Api> {
-    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let reactor = common::memory(ph_examples::registry()?)?;
     let open = Authorization::new(AuthorizationPolicy::Open, [], false);
     Api::new(Host::new(reactor, open, Credentials::open_or_create(file)?))
 }

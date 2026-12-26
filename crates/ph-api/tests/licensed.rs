@@ -1,3 +1,4 @@
+use crate::common;
 use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
@@ -10,7 +11,6 @@ use ph_api::{
     json, serve, serve_router,
 };
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::Reactor;
 use std::{
     sync::{
         Arc,
@@ -66,7 +66,7 @@ async fn licensed_gate_checks_each_non_admin_once_per_ttl_and_terminates_revoked
         },
     )?);
     let mut host = Host::new(
-        Reactor::memory(ph_examples::registry()?)?,
+        common::memory(ph_examples::registry()?)?,
         Authorization::new(
             AuthorizationPolicy::DocumentPermissions,
             [ADMIN.into()],

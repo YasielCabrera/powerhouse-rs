@@ -280,6 +280,38 @@ if (rust) {
     "--doc",
   );
 }
+// The same tests again, on a host that keeps the permissions of 8 documents in
+// memory. With the features of the step above, nothing has to be built again.
+if (profiles.has("crates"))
+  add(
+    "Few permissions in memory",
+    "cargo",
+    [
+      "test",
+      "--locked",
+      ...tested,
+      "--all-features",
+      "--no-fail-fast",
+      "--test",
+      "all",
+      "--",
+      ...[
+        "accounts",
+        "administration",
+        "composition",
+        "drives",
+        "drive_link",
+        "graph",
+        "licensed",
+        "outages",
+        "permissions",
+        "polls",
+        "sockets",
+        "streams",
+      ].map((name) => name + "::"),
+    ],
+    { PH_TEST_ACCESS_CACHE: "8" },
+  );
 if (hosts) {
   js("TypeScript", "node_modules/typescript/bin/tsc", "--noEmit");
   if (!ignored) {

@@ -72,9 +72,8 @@ async fn scan(reactor: &Reactor, ns: &str, prefix: &str) -> Result<Vec<Entry>> {
 }
 impl Privacy {
     pub fn new(host: Host, secret: Secret, options: Options) -> Result<Self> {
-        let auth = host.authorization()?;
         ensure!(
-            !auth.is_supreme_admin(None),
+            !host.read_settings(|auth| auth.is_supreme_admin(None))?,
             "PrivacySubgraphOpenPolicyError"
         );
         ensure!(
@@ -120,11 +119,9 @@ impl Subgraph for Privacy {
             .context(Fault::FORBIDDEN.because("Admin access required"))?;
         ensure!(
             ctx.is_admin()?
-                && !self.host.authorization()?.is_supreme_admin(None)
-                && self
-                    .host
-                    .authorization()?
-                    .is_supreme_admin(Some(&user.address)),
+                && self.host.read_settings(|auth| {
+                    !auth.is_supreme_admin(None) && auth.is_supreme_admin(Some(&user.address))
+                })?,
             Fault::FORBIDDEN.because("Admin access required")
         );
         let args = &field.arguments;

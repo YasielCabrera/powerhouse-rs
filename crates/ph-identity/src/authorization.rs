@@ -162,6 +162,22 @@ impl Authorization {
         self.default_protection = settings.default_protection;
     }
 
+    /// These settings without the permissions of any document.
+    pub fn rules(&self) -> Self {
+        Self {
+            policy: self.policy,
+            admins: self.admins.clone(),
+            default_protection: self.default_protection,
+            documents: BTreeMap::new(),
+        }
+    }
+
+    /// Whether `opens` depends on the permissions of the documents.
+    pub fn may_open(&self, previous: &Self) -> bool {
+        // Then the previous policy hid also the documents that their owners
+        // opened, and this one shows them.
+        previous.policy == AuthorizationPolicy::AdminOnly && self.policy != previous.policy
+    }
     /// Whether these settings give everyone access to a document that
     /// `previous` refused. `previous` holds the stored permissions.
     pub fn opens(&self, previous: &Self) -> bool {

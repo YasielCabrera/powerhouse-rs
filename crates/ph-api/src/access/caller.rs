@@ -4,9 +4,6 @@
 use super::*;
 use ph_rt::time::{Duration, Instant};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-
-type Links = BTreeMap<String, BTreeSet<String>>;
 
 /// A right on one document, as the TypeScript authorization service names it.
 #[derive(Clone, Copy, Debug)]
@@ -48,11 +45,7 @@ impl Permissions {
         if !self.knows(id) && !matches!(right, Right::Execute("CREATE_DOCUMENT")) {
             return Ok(Some(false));
         }
-        let auth = self.0.read().map_err(unavailable)?;
-        match &self.2 {
-            None => Ok(Some(right.check(&auth, id, user, None))),
-            Some(index) => index.decide(id, |links| right.check(&auth, id, user, Some(links))),
-        }
+        self.judge(id, user, |auth, links| right.check(auth, id, user, links))
     }
 }
 
@@ -85,29 +78,42 @@ impl RequestContext {
     /// but is no document, such as a workflow of the settings. Administrators
     /// have every right. Everyone else needs a grant for this ID.
     pub fn granted(&self, id: &str, right: Right<'_>) -> bool {
-        let Ok(auth) = self.host.permissions.0.read() else {
-            return false;
-        };
         let user = self.subject.address.as_deref();
+        let granted = |auth: &Authorization| {
+            auth.policy() != AuthorizationPolicy::Open
+                && match right {
+                    Right::Read => auth.granted(id, user, PermissionLevel::Read),
+                    Right::Write => auth.granted(id, user, PermissionLevel::Write),
+                    Right::Manage => auth.granted(id, user, PermissionLevel::Admin),
+                    Right::Execute(operation) => auth.granted_operation(id, operation, user),
+                }
+        };
         self.valid().is_ok()
             && self.user().is_some()
-            && auth.policy() != AuthorizationPolicy::Open
-            && match right {
-                Right::Read => auth.granted(id, user, PermissionLevel::Read),
-                Right::Write => auth.granted(id, user, PermissionLevel::Write),
-                Right::Manage => auth.granted(id, user, PermissionLevel::Admin),
-                Right::Execute(operation) => auth.granted_operation(id, operation, user),
-            }
+            && self.host.permissions.of(id, granted).unwrap_or(false)
     }
     /// Whether [`Self::granted`] can be true for any ID.
     pub fn granted_anything(&self) -> bool {
-        let auth = self.host.permissions.0.read();
+        let permissions = &self.host.permissions;
         let user = self.subject.address.as_deref();
-        self.valid().is_ok()
-            && self.user().is_some()
-            && auth.is_ok_and(|auth| {
-                auth.policy() != AuthorizationPolicy::Open && auth.granted_anything(user)
-            })
+        let granted = || {
+            let auth = permissions.0.read().map_err(unavailable)?;
+            if auth.policy() == AuthorizationPolicy::Open {
+                return Ok(false);
+            }
+            let mut found = auth.granted_anything(user);
+            if let Some(rows) = permissions.4.as_ref().filter(|_| !found) {
+                let mut one = auth.rules();
+                rows.visit(|id, row| {
+                    one.set_permissions(id, Some(row));
+                    found = one.granted_anything(user);
+                    one.set_permissions(id, None);
+                    !found
+                })?;
+            }
+            anyhow::Ok(found)
+        };
+        self.valid().is_ok() && self.user().is_some() && granted().unwrap_or(false)
     }
     /// Whether this ID belongs to a document of this server, also to one that
     /// was deleted or that the caller cannot read.
@@ -130,7 +136,8 @@ impl RequestContext {
         let index = self.host.permissions.2.as_ref();
         let ids = index
             .context("the access policy does not decide per document")?
-            .documents()?;
+            .documents()
+            .await?;
         self.permitted(ids, Right::Read).await
     }
     async fn permitted(&self, mut ids: Vec<String>, right: Right<'_>) -> Result<Vec<String>> {

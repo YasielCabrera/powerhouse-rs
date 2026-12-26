@@ -1,7 +1,8 @@
 //! Clients that hold a connection without using it.
+use crate::common;
 use anyhow::{Result, ensure};
 use futures::{SinkExt, StreamExt};
-use ph_api::{Api, Host, Limits, Server, Value, json, sdk::Reactor, serve_with};
+use ph_api::{Api, Host, Limits, Server, Value, json, serve_with};
 use std::{
     net::SocketAddr,
     time::{Duration, Instant},
@@ -20,7 +21,7 @@ const UNFINISHED: &[u8] = b"GET /health HTTP/1.1\r\nhost: localhost\r\n";
 const HEALTH: &[u8] = b"GET /health HTTP/1.1\r\nhost: localhost\r\n\r\n";
 
 async fn open(limits: Limits) -> Result<Server> {
-    let mut host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    let mut host = Host::open(common::memory(ph_examples::registry()?)?);
     host.limits = limits.clone().into();
     serve_with(
         ph_api::router(Api::new(host)?),
@@ -165,7 +166,7 @@ async fn a_slow_reader_gets_its_whole_response() -> Result<()> {
         ..Default::default()
     };
     let large = axum::routing::get(|| async { vec![b'x'; SIZE] });
-    let routes = ph_api::router(Api::new(Host::open(Reactor::memory(
+    let routes = ph_api::router(Api::new(Host::open(common::memory(
         ph_examples::registry()?,
     )?))?);
     let server = serve_with(

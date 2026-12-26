@@ -1,4 +1,5 @@
 //! What callers may see and do after the answer of a commit was lost.
+use crate::common;
 use crate::outage;
 use anyhow::Result;
 use futures::{SinkExt, StreamExt};
@@ -7,7 +8,7 @@ use ph_api::{Host, Identity};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
-use ph_sdk::{Creation, Reactor};
+use ph_sdk::Creation;
 use ph_store::Store;
 use std::{
     sync::{Arc, atomic::Ordering::SeqCst},
@@ -37,7 +38,7 @@ fn login(host: &Host, address: &str) -> Result<Identity> {
     host.authenticate(Some(&app.bearer(address, "eip155", 1, now, 120, None)?))
 }
 fn host(store: &Arc<Outage>, protected: bool) -> Result<Host> {
-    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = common::builder(ph_examples::registry()?).store(store.clone());
     let policy = AuthorizationPolicy::DocumentPermissions;
     let auth = Authorization::new(policy, [], protected);
     Ok(Host::new(reactor.build()?, auth, Credentials::default()))
@@ -129,7 +130,7 @@ async fn an_outage_is_not_an_answer_about_a_credential() -> Result<()> {
     };
     credentials.change(|all| all.grant(&claims, None)).await?;
     let auth = Authorization::new(AuthorizationPolicy::AdminOnly, [OWNER.into()], false);
-    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let reactor = common::memory(ph_examples::registry()?)?;
     let host = Host::new(reactor, auth, credentials.clone());
     let api = ph_api::ApiBuilder::new(host).build()?;
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

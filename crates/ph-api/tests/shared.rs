@@ -1,10 +1,10 @@
 //! The types that a package schema can name without a definition.
+use crate::common;
 use anyhow::Result;
 use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Identity, ModelGraph, RequestContext, Subgraph, Value,
     async_trait, json,
 };
-use ph_reactor::Reactor;
 
 struct Package {
     name: &'static str,
@@ -49,7 +49,7 @@ fn registry() -> Result<ph_model::Registry> {
 }
 fn serve(models: bool, packages: impl IntoIterator<Item = Package>) -> Result<Api> {
     let registry = registry()?;
-    let host = Host::open(Reactor::memory(registry.clone())?);
+    let host = Host::open(common::memory(registry.clone())?);
     let mut api = ApiBuilder::new(host);
     if models {
         api = api.graph(ModelGraph::new(registry.latest("lab/board").unwrap())?)?;

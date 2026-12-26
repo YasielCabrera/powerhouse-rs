@@ -137,15 +137,10 @@ impl Subgraph for AuthGraph {
             let Some(user) = ctx.subject.address.as_deref().map(str::to_ascii_lowercase) else {
                 return Ok(json!([]));
             };
-            let rows = ctx.host.read_permissions(|policy| {
-                policy
-                    .permission_rows()
-                    .filter_map(|(id, row)| {
-                        row.grants
-                            .get(&user)
-                            .map(|level| document(id, row, &user, *level))
-                    })
-                    .collect()
+            let mut rows = vec![];
+            ctx.host.visit_permissions(|id, row| {
+                let level = row.grants.get(&user);
+                rows.extend(level.map(|level| document(id, row, &user, *level)));
             })?;
             return Ok(Value::Array(rows));
         }
@@ -169,7 +164,7 @@ impl Subgraph for AuthGraph {
                 .manage(id, |policy, who| change(policy, who, id, field, args))
                 .await;
         }
-        ctx.host.read_permissions(|policy| {
+        ctx.host.permissions_of(id, |policy| {
         ensure!(policy.can_manage(id, Some(actor)), Fault::FORBIDDEN);
         let empty = DocumentPermissions::default();
         let row = policy.permissions(id).unwrap_or(&empty);

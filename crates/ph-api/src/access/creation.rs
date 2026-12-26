@@ -179,7 +179,7 @@ impl RequestContext {
             Fault::DOCUMENT_ALREADY_EXISTS
                 .because(format!("A document with id \"{id}\" already exists"))
         );
-        let (restricted, known) = self.host.read_permissions(|auth| {
+        let (restricted, known) = self.host.permissions.of(id, |auth| {
             let restricted = auth.policy() == AuthorizationPolicy::DocumentPermissions;
             (restricted, auth.permissions(id).is_some())
         })?;
