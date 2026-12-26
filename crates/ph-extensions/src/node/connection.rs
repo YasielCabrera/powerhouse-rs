@@ -5,6 +5,7 @@ use super::{
     process::{Packet, Process, Route},
     *,
 };
+use crate::calls::Services;
 use ph_model_js::Secrets;
 use ph_processors::HandlerFailed;
 use ph_sdk::CancellationToken;
@@ -36,16 +37,6 @@ const STREAM_METHODS: [&str; 7] = [
 ];
 /// Other calls that one part of a package runs at once.
 const MAX_CALLS: usize = 128;
-
-/// What answers the service calls of one request.
-#[derive(Clone, Copy, Default)]
-struct Services<'a> {
-    context: Option<&'a RequestContext>,
-    caller: Option<&'a RequestContext>,
-    write: bool,
-    listeners: Option<&'a super::streams::Listeners>,
-    piece: Option<&'a dyn PieceHost>,
-}
 
 /// One part of a package in its process.
 pub(super) struct Connection {
@@ -313,36 +304,6 @@ impl Connection {
             _ => {}
         }
     }
-    /// Run a service call with the rights of the request that it belongs to.
-    async fn serve(&self, method: &str, args: &mut Value, scope: Services<'_>) -> Result<Value> {
-        if method == "resource" && args["name"] == "webhooks" {
-            args["input"]["owner"] = json!(self.owner.as_deref().context("unbound route owner")?);
-        }
-        if let Some(method) = method.strip_prefix("piece.") {
-            let host = scope.piece.context("no workflow step is active")?;
-            return host.call(method, args.take()).await;
-        }
-        if let Some(method) = method.strip_prefix("access.") {
-            let caller = scope.caller.context(crate::access::NO_CALLER)?;
-            return crate::access::service(caller, method, args, scope.write).await;
-        }
-        let ctx = scope.context.context("no caller is active")?;
-        if method.starts_with("events.") {
-            let feeds = scope
-                .listeners
-                .context("a live document listener needs a subscription resolver")?;
-            return feeds.update(ctx, method, args);
-        }
-        let value = crate::clients::service(ctx, &json!(method), args, scope.write).await;
-        let Some(host) = scope.piece else {
-            return value;
-        };
-        // An error can quote the document too.
-        let found = value.as_ref().unwrap_or(&Value::Null);
-        let documents = crate::clients::documents(ctx, args, found).await?;
-        host.handed(documents).await?;
-        value
-    }
     /// Send the result of a service call. Returns whether it did fit.
     async fn respond(
         &self,
@@ -397,7 +358,7 @@ impl Connection {
                     write,
                     ..Default::default()
                 };
-                let value = connection.serve(&method, &mut packet["args"], services);
+                let value = services.serve(connection.package(), &method, &mut packet["args"]);
                 let value = value.await;
                 // The process may have ended in the meantime.
                 let _ = connection.respond(id, call, &method, value).await;
@@ -537,7 +498,9 @@ impl Connection {
                         let message = "too many service calls from one resolver";
                         return Err(HandlerFailed(message.into()).into());
                     }
-                    let value = self.serve(&method, &mut result["args"], services).await;
+                    let value = services
+                        .serve(self.package(), &method, &mut result["args"])
+                        .await;
                     oversized |= !self.respond(id, call, &method, value).await?;
                     continue;
                 };

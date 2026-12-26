@@ -7,17 +7,20 @@ pub use ph_processors::{
 mod supervisor;
 pub use supervisor::{Monitor, Supervisor, TaskStatus};
 mod access;
+mod calls;
 mod clients;
 mod database;
+mod entry;
 mod factory;
 mod node;
 mod plugin;
 pub use plugin::{NodePlugin, PluginServices};
 mod subgraph;
 pub use database::{Database, Modules, Storage};
+pub use entry::PackageEntry;
 pub use node::{
-    ByteStream, HttpReply, Node, NodeOptions, Output, PackageEntry, PieceCall, PieceHost,
-    PieceProcess, SharedProcess, execute_package, invoke,
+    ByteStream, HttpReply, Node, NodeOptions, Output, PieceCall, PieceHost, PieceProcess,
+    SharedProcess, execute_package, invoke,
 };
 use ph_api::RequestContext;
 pub use ph_model_js::Crashed;
