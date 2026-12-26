@@ -274,6 +274,11 @@ impl Events {
     pub fn identity(&self) -> &Identity {
         &self.identity
     }
+    /// The same as [`Connection::holds_state`].
+    pub fn holds_state(&self) -> bool {
+        let request = self.request();
+        request.is_ok_and(|mut request| self.connection.holds_state(&mut request))
+    }
     /// What to keep while the host sleeps: the client and the request.
     pub fn save(&self) -> (Saved, &str) {
         (self.connection.save(&self.identity), &self.request)

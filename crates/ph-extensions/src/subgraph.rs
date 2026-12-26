@@ -86,6 +86,9 @@ impl Subgraph for NodeGraph {
     fn custom_field(&self, parent: &str, field: &str) -> bool {
         self.fields.contains(&format!("{parent}.{field}"))
     }
+    fn holds_state(&self) -> bool {
+        true
+    }
     async fn resolve(&self, ctx: &RequestContext, field: FieldRequest) -> Result<Value> {
         let write = field.parent_type == "Mutation";
         let request = json!({"method":"resolve","field":field,"headers":**ctx.headers(),
