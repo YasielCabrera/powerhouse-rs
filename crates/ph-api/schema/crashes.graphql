@@ -1,0 +1,40 @@
+
+"""
+Work that ended the server again and again, so that it does not run any more.
+"""
+type InspectionSetAside {
+  """
+  job or duty. A duty is background work, and is tried again after a pause.
+  """
+  kind: String!
+  """
+  The ID of the job, or the name of the duty.
+  """
+  name: String!
+  documentId: String
+  reason: String!
+  at: String!
+}
+
+type InspectionCrashes {
+  """
+  One job at a time runs now, because the last starts ended during their work.
+  """
+  careful: Boolean!
+  """
+  The starts in a row that found work which was cut off.
+  """
+  starts: Int!
+  """
+  The last ones, the newest first.
+  """
+  setAside: [InspectionSetAside!]!
+}
+
+extend type ReactorInspection {
+  """
+  Null on a server where a crash ends only one task. Needs one of the host's
+  admins.
+  """
+  crashes: InspectionCrashes
+}

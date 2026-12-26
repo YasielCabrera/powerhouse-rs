@@ -1,6 +1,6 @@
 //! The work of a runtime that no request asks for.
 use crate::{Reactor, Runtime};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use ph_identity::Authority;
 use ph_reactor::Pruning;
 use ph_rt::duty::{Budget, Duty, Next};
@@ -38,6 +38,9 @@ impl Runtime {
                 behind: AtomicBool::new(false),
             }),
         ];
+        if reactor.crashes().is_some() {
+            duties.push(Arc::new(Groups(reactor.clone())));
+        }
         if let Some(authority) = &self.authority {
             duties.push(Arc::new(Kept(authority.clone())));
         }
@@ -135,6 +138,26 @@ impl Duty for Jobs {
             // This host has no outages.
             std::future::pending().await
         }
+    }
+}
+
+/// Decides again about the documents that name a changed group. The reactor
+/// does it alone, except for a host whose program can end at any time.
+struct Groups(Reactor);
+#[ph_rt::async_trait]
+impl Duty for Groups {
+    fn name(&self) -> &str {
+        "powerhouse/groups"
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        budget.item();
+        let stopped = || budget.stop().is_cancelled();
+        // The host waits longer after each failure.
+        ensure!(
+            self.0.refresh_waiting(&stopped).await?,
+            "documents wait for a group that changed, and one of them cannot be replayed now"
+        );
+        Ok(Next::Change(None))
     }
 }
 

@@ -197,6 +197,9 @@ async fn ready(State(api): State<Api>) -> Response {
     if held > 0 {
         body += &format!("\naccepted writes that wait for a missing model: {held}");
     }
+    if api.host.reactor.is_careful() {
+        body += "\ncareful: the server ended during its work, so it runs one job at a time";
+    }
     // The other packages work, and a restart may not help either.
     for omission in api.host.omitted.list() {
         // Everybody can read this. The reason can hold paths and addresses.

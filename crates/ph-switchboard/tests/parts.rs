@@ -5,6 +5,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
+use futures::FutureExt;
 use ph_api::{Events, Host, RequestContext, SubscriptionPlace};
 use ph_attachments::Service;
 use ph_extensions::{
@@ -390,4 +391,61 @@ async fn a_connected_drive_arrives_in_passes_of_the_host() -> Result<()> {
     services.close().await?;
     runtime.close().await?;
     office.stop().await
+}
+
+/// A host whose program ended itself.
+struct Ended;
+#[async_trait::async_trait]
+impl ph_sdk::reactor::Restarts for Ended {
+    fn last(&self) -> ph_sdk::reactor::Ending {
+        ph_sdk::reactor::Ending::Crash {
+            reason: "the model panicked".into(),
+            work: Some("duty lab/broken".into()),
+        }
+    }
+    async fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+    fn runs(&self, _: Option<&str>) {}
+}
+#[tokio::test]
+async fn an_operator_reads_what_ended_the_server() -> Result<()> {
+    const QUERY: &str = "{ inspection { crashes {
+        careful starts setAside { kind name documentId reason at }
+    } } }";
+    let store = Arc::new(MemoryStore::default());
+    for start in 1..=4 {
+        let config = config();
+        let (key, node) = (AppKey::generate(), config.node.clone());
+        let parts = ph_runtime::Parts::in_store(store.clone(), key, None, Default::default(), node);
+        let mut parts = parts.await?;
+        parts.restarts = Some(Arc::new(Ended));
+        let runtime = Runtime::assemble(parts).await?;
+        let services = Services::build(Parts::new(config, &runtime)).await?;
+        let (status, ready) = get(&services, "/ready").await?;
+        assert_eq!(status, 200);
+        assert_eq!(ready.contains("one job at a time"), start > 1, "{ready}");
+        let token = sign_in(&services).await?;
+        let found = graphql(&services, &token, QUERY).await?;
+        let crashes = &found["inspection"]["crashes"];
+        assert_eq!(crashes["careful"], start > 1);
+        assert_eq!(crashes["starts"], start);
+        if start == 4 {
+            let aside = &crashes["setAside"][0];
+            assert_eq!(aside["name"], "lab/broken");
+            assert_eq!(aside["reason"], "the model panicked");
+        }
+        // The program ends in the middle of this one.
+        let pass = std::future::pending::<()>();
+        let pass = runtime.reactor().watch_duty("lab/broken", pass);
+        assert!(pass.now_or_never().is_none());
+    }
+    // A crash of a native server ends only one task, so nobody counts.
+    let config = config();
+    let runtime = runtime(&config).await?;
+    let services = Services::build(Parts::new(config, &runtime)).await?;
+    let token = sign_in(&services).await?;
+    let found = graphql(&services, &token, QUERY).await?;
+    assert!(found["inspection"]["crashes"].is_null());
+    Ok(())
 }
