@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ph_drive::{About, Child, Kind, Node, Step, document_drive::NodeChange};
+use ph_drive::{About, Child, Kind, Node, Step, Turn, document_drive::NodeChange};
 use ph_history::{DriveLayout, Edge, EdgeChange, Link, declared_node, record};
 use ph_store::{Commit, StoreError};
 use ph_wire::{AUTH, GLOBAL, parse_millis, validate_name};
@@ -65,6 +65,13 @@ impl Access {
             auth: document.state[AUTH].clone(),
         }
     }
+    /// Whether its readers can be others than those of a document without
+    /// rules.
+    fn guarded(&self) -> bool {
+        self.auth != ph_policy::default_auth()
+            || self.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+            || !self.scopes.iter().any(|scope| scope == GLOBAL)
+    }
     /// A state for the decision about reads, without content.
     pub fn state(&self) -> Value {
         let mut state = json!({});
@@ -112,6 +119,9 @@ pub(crate) struct Card {
     /// `None` until the document arrives.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub child: Option<Child>,
+    /// See [`Access::guarded`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    guarded: bool,
     /// The drives that have rows about it. Each publication changes them too.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     drives: BTreeSet<String>,
@@ -210,6 +220,23 @@ fn full(node: &Node, drive: &str, id: &str, created: i64) -> Node {
     }
 }
 
+/// What one node did in a group of names. An entry has it, so the numbers of a
+/// group need neither the rows nor the documents of its nodes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Turns {
+    /// For a reader who may see the document of this file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub file: Vec<Turn>,
+    /// The document has rules, so the entry does not say who may see it. A
+    /// document without rules had none in the published view either.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub guarded: bool,
+    /// For all others. Only a folder has them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub always: Vec<Turn>,
+}
+
 /// One node with the rows about it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -228,32 +255,51 @@ impl Part {
         let created = self.created.unwrap_or_default();
         Some(full(self.node.as_ref()?, drive, id, created))
     }
-    fn place(&mut self, drive: &str, model: &str, id: &str, child: Option<Child>) -> Result<()> {
-        let (node, names) = if model == ph_drive::document_drive::ID {
+    /// The result has the turns of the node for each group of names.
+    fn place(
+        &mut self,
+        drive: &str,
+        model: &str,
+        id: &str,
+        child: Option<Child>,
+    ) -> Result<BTreeMap<String, Turns>> {
+        let (node, turns) = if model == ph_drive::document_drive::ID {
             let first = self.rows.edges.iter().min_by_key(|(position, _)| *position);
             let edge = first.map(|(_, edge)| edge);
             let record = self.rows.record.as_ref();
             let record = record.map(|record| full(record, drive, id, 0));
             let (record, added) = (record.as_ref(), self.rows.added);
             let node = declared_node(drive, id, record, edge, child.as_ref(), added)?;
-            (node, BTreeSet::new())
+            (node, BTreeMap::new())
         } else {
             let edges = ph_history::edges(model);
-            let placed = ph_drive::placed(drive, edges, id, &self.rows.steps, child);
-            let names = placed.names.iter();
-            let names = names.map(|(folder, name)| group(folder.as_deref(), name));
-            (placed.node, names.collect())
+            let mut turns = BTreeMap::<_, Turns>::new();
+            let mut placed = |child: Option<Child>| {
+                let file = child.is_some();
+                let placed = ph_drive::placed(drive, edges, id, &self.rows.steps, child);
+                for ((folder, name), found) in placed.names {
+                    let turns = turns.entry(group(folder.as_deref(), &name)).or_default();
+                    match file {
+                        true => turns.file = found,
+                        false => turns.always = found,
+                    }
+                }
+                placed.node
+            };
+            let hidden = placed(None);
+            let node = child.map_or(hidden, |child| placed(Some(child)));
+            (node, turns)
         };
         self.created = node.as_ref().map(|node| node.created);
         self.node = node.map(|node| full(&node, "", "", 0));
-        self.names = names;
-        Ok(())
+        self.names = turns.keys().cloned().collect();
+        Ok(turns)
     }
     /// The entries of the two indexes for this node.
     fn entries(&self, part: &str, id: &str) -> BTreeSet<(&'static str, String)> {
         let names = self.names.iter();
         let mut entries: BTreeSet<_> = names
-            .map(|name| (NAME, format!("{part}:{name}:{id}")))
+            .map(|name| (NAME, name_entry(part, name, id)))
             .collect();
         if let (Some(node), Some(created)) = (&self.node, self.created) {
             for folder in [None, Some(node.parent_folder.as_deref())] {
@@ -276,6 +322,9 @@ pub(crate) fn part_of(drive: &str) -> String {
 /// A name in a folder. Names that differ only in their numbers are one group.
 pub(crate) fn group(folder: Option<&str>, name: &str) -> String {
     short(&json!([folder, ph_drive::base(name)]))
+}
+fn name_entry(part: &str, group: &str, id: &str) -> String {
+    format!("{part}:{group}:{id}")
 }
 /// `None` is every folder, and `Some(None)` is the drive itself.
 pub(crate) fn order_prefix(part: &str, folder: Option<Option<&str>>, kind: Kind) -> String {
@@ -368,6 +417,8 @@ pub(crate) struct Index<'a> {
     /// The nodes of each drive.
     parts: BTreeMap<String, Parts>,
     touched: BTreeSet<(String, String)>,
+    /// What the entries of the names have, for each drive.
+    turns: BTreeMap<String, BTreeMap<String, Turns>>,
     repaired: BTreeSet<String>,
 }
 
@@ -379,6 +430,7 @@ impl<'a> Index<'a> {
             drives: BTreeMap::new(),
             parts: BTreeMap::new(),
             touched: BTreeSet::new(),
+            turns: BTreeMap::new(),
             repaired: BTreeSet::new(),
         }
     }
@@ -422,17 +474,21 @@ impl<'a> Index<'a> {
             true => Some(document.child()?),
             false => None,
         };
+        let guarded = child.is_some() && Access::of(document).guarded();
         self.load_cards([name.as_str()].into()).await?;
-        self.change_child(&name, &key.document_id, child);
+        self.change_child(&name, &key.document_id, child, guarded);
         Ok(())
     }
-    fn change_child(&mut self, name: &str, id: &str, child: Option<Child>) {
+    fn change_child(&mut self, name: &str, id: &str, child: Option<Child>, guarded: bool) {
         let Some(staged) = self.cards.get_mut(name) else {
             return;
         };
-        if staged.new.as_ref().and_then(|card| card.child.as_ref()) != child.as_ref() {
+        let known = staged.new.as_ref();
+        let known = known.map(|card| (card.child.as_ref(), card.guarded));
+        if known.unwrap_or_default() != (child.as_ref(), guarded) {
             let card = staged.new.get_or_insert_default();
             card.child = child;
+            card.guarded = guarded;
             let drives = card.drives.iter().cloned();
             self.touched
                 .extend(drives.map(|drive| (drive, id.to_owned())));
@@ -760,7 +816,7 @@ impl<'a> Index<'a> {
             batch.delete(RECENT, recent);
         }
         self.load_cards([name.as_str()].into()).await?;
-        self.change_child(&name, &key.document_id, None);
+        self.change_child(&name, &key.document_id, None, false);
         if is_drive(&document.header.document_type) {
             batch.delete(DRIVE, &name);
             let prefix = format!("{}:", part_of(&name));
@@ -816,17 +872,25 @@ impl<'a> Index<'a> {
                     staged.new = None;
                     continue;
                 }
-                let mut child = None;
+                let (mut child, mut guarded) = (None, false);
                 if let Some(entry) = self
                     .cards
                     .get_mut(&card(&id))
                     .filter(|_| part.rows.is_file())
                 {
                     let known = entry.new.get_or_insert_default();
-                    child = known.child.clone();
+                    (child, guarded) = (known.child.clone(), known.guarded);
                     entry.write |= known.drives.insert(name.clone()) || staged.old.is_none();
                 }
-                part.place(&key.document_id, &model, &id, child)?;
+                let (turns, prefix) = (
+                    part.place(&key.document_id, &model, &id, child)?,
+                    part_of(&name),
+                );
+                let entries = turns.into_iter().map(|(group, mut turns)| {
+                    turns.guarded = guarded && !turns.file.is_empty();
+                    (name_entry(&prefix, &group, &id), turns)
+                });
+                self.turns.entry(name.clone()).or_default().extend(entries);
             }
         }
         Ok(())
@@ -847,19 +911,31 @@ impl<'a> Index<'a> {
                     after.extend(part.entries(&prefix, id));
                 }
             }
+            let mut stored = BTreeMap::new();
             if self.repaired.contains(name) {
                 before.clear();
                 let start = format!("{prefix}:");
                 for namespace in [NAME, ORDER] {
                     let rows = self.reactor.prefixed(namespace, &start).await?;
-                    before.extend(rows.into_iter().map(|row| (namespace, row.key)));
+                    before.extend(rows.iter().map(|row| (namespace, row.key.clone())));
+                    if namespace == NAME {
+                        stored.extend(rows.into_iter().map(|row| (row.key, row.value)));
+                    }
                 }
             }
             for (namespace, key) in before.difference(&after) {
                 batch.delete(*namespace, key);
             }
             for (namespace, key) in after.difference(&before) {
-                batch.put(*namespace, key, json!(true));
+                if *namespace != NAME {
+                    batch.put(*namespace, key, json!(true));
+                }
+            }
+            for (key, turns) in self.turns.get(name).into_iter().flatten() {
+                let turns = json!(turns);
+                if after.contains(&(NAME, key.clone())) && stored.get(key) != Some(&turns) {
+                    batch.put(NAME, key, turns);
+                }
             }
             for (id, staged) in parts {
                 write(batch, NODE, &format!("{prefix}:{id}"), staged);
@@ -916,6 +992,39 @@ impl Reactor {
         if previous.is_none_or(|old| Access::of(&old.document) != access) {
             batch.put(ACCESS, head.document.key().storage_key(), json!(access));
         }
+    }
+
+    /// The entries of the names had no turns in an earlier version. False if
+    /// more nodes than `limit` follow after this one.
+    pub(crate) async fn add_turns(&self, name: &str, after: &mut Option<String>) -> Result<bool> {
+        let prefix = format!("{}:", part_of(name));
+        let store = self.store();
+        let rows = store.scan(NODE, &prefix, after.as_deref(), CHUNK).await?;
+        let Some(last) = rows.last().map(|row| row.key.clone()) else {
+            return Ok(true);
+        };
+        let mut index = Index::new(self);
+        let ids = rows.iter().map(|row| row.key[prefix.len()..].to_owned());
+        index.touched = ids.map(|id| (name.to_owned(), id)).collect();
+        // The cards did not say who has rules.
+        let branch = DocumentKey::from_storage_key(name)?.branch;
+        let ids = index.touched.iter();
+        let files = ids.map(|(_, id)| DocumentKey::new(id, &branch).storage_key());
+        let files: Vec<_> = files.collect();
+        let files = files.iter().map(String::as_str);
+        index.load_cards(files.clone().collect()).await?;
+        let files: Vec<_> = files.collect();
+        let access = self.found::<Access>(ACCESS, &files).await?;
+        for (name, staged) in &mut index.cards {
+            if let Some(card) = staged.new.as_mut().filter(|card| card.child.is_some()) {
+                card.guarded = access.get(name).is_none_or(|(_, access)| access.guarded());
+            }
+        }
+        let mut batch = Commit::default();
+        index.finish(&mut batch).await?;
+        store.commit(batch).await?;
+        *after = Some(last);
+        Ok(false)
     }
 
     /// The documents of an earlier version have no entries yet.

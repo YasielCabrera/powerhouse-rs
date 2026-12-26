@@ -916,3 +916,138 @@ async fn a_store_without_summaries_gets_them_once() -> Result<()> {
     assert_eq!(summaries(&mixed.local()).await?, expected);
     Ok(())
 }
+
+/// The records that the first page and one node read, without the list of the
+/// files that have the name.
+async fn reads_of_names(files: usize, equal: bool) -> Result<[usize; 2]> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open(store.clone())?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let mut links = vec![];
+    for n in 0..files {
+        let name = if equal {
+            "Plan".into()
+        } else {
+            format!("Plan {n}")
+        };
+        let id = create(&r, FILE, &name).await?.document_id;
+        let link = Relationship::new(&drive, id, CHILD);
+        let link = link.metadata(ph_drive::metadata(FILE, None));
+        links.push(link.action("ADD_RELATIONSHIP"));
+    }
+    send(&r, &drive, links).await?;
+    let view = r.local();
+    let pages = view.drive_pages(&drive, |_| true).await?;
+    let pages = pages.context("no drive")?;
+    let page = Page {
+        limit: 20,
+        ..Page::default()
+    };
+    store.take();
+    let (nodes, _) = pages.page(&page).await?;
+    let first = store.take().read;
+    for (n, node) in nodes.iter().enumerate() {
+        let expected = match (equal, n) {
+            (true, 0) => "Plan".into(),
+            (true, n) => format!("Plan ({})", n + 1),
+            (false, n) => format!("Plan {n}"),
+        };
+        assert_eq!(node.name, expected);
+    }
+    store.take();
+    pages.node(&nodes[7].id).await?.context("no node")?;
+    let one = store.take().read;
+    // One read gives the whole list, and it has no document.
+    let list = if equal { files } else { 1 };
+    let lists = if equal { files } else { nodes.len() };
+    Ok([first - lists, one - list])
+}
+
+#[tokio::test]
+async fn equal_names_cost_the_same_as_different_ones() -> Result<()> {
+    let (equal, different) =
+        tokio::try_join!(reads_of_names(300, true), reads_of_names(300, false))?;
+    assert_eq!(equal, different);
+    Ok(())
+}
+
+/// A document with rules can be hidden, also when it gets them later. The
+/// entries of an earlier version did not say which documents have rules.
+#[tokio::test]
+async fn a_hidden_document_leaves_no_trace_in_an_equal_name() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(store.clone())?;
+    let me = r.identity().user().address.clone();
+    let protect = async |file: &DocumentKey| {
+        let own = [DOCUMENT, AUTH, GLOBAL].map(|scope| {
+            json!({"id":scope,"effect":"allow","description":"",
+                "principal":{"address":me},"capability":{"can":"read","scope":scope}})
+        });
+        let rules = json!({"version":1,"grants":own});
+        send(
+            &r,
+            file,
+            vec![Action::scoped(AUTH, "INITIALIZE_AUTH", rules)],
+        )
+        .await
+    };
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let mut files = vec![];
+    for n in 0..4 {
+        let file = create(&r, FILE, "Plan").await?;
+        if n == 1 {
+            protect(&file).await?;
+        }
+        let link = Relationship::new(&drive, &file.document_id, CHILD);
+        let link = link.metadata(ph_drive::metadata(FILE, None));
+        send(&r, &drive, vec![link.action("ADD_RELATIONSHIP")]).await?;
+        files.push(file);
+    }
+    let names = async |view: View| {
+        let pages = view.drive_pages(&drive, |_| true).await?;
+        let pages = pages.context("no drive")?;
+        let page = Page {
+            limit: 3,
+            ..Page::default()
+        };
+        let nodes = walk(&pages, page);
+        let names = nodes.await?.into_iter().map(|node| node.name);
+        anyhow::Ok(names.collect::<Vec<_>>().join(", "))
+    };
+    let guest = Subject::default;
+    let all = "Plan, Plan (2), Plan (3), Plan (4)";
+    assert_eq!(names(r.local()).await?, all);
+    assert_eq!(names(r.view(guest())).await?, "Plan, Plan (2), Plan (3)");
+    protect(&files[0]).await?;
+    assert_eq!(names(r.local()).await?, all);
+    assert_eq!(names(r.view(guest())).await?, "Plan, Plan (2)");
+    r.check().await?.passed()?;
+
+    let image = store.export().await?;
+    let mut earlier = image.clone();
+    for record in &mut earlier.records {
+        let Some(value) = &mut record.value else {
+            continue;
+        };
+        match record.namespace.as_str() {
+            "reactor.drive-name" => *value = json!(true),
+            "reactor.card" => drop(value.as_object_mut().unwrap().remove("guarded")),
+            "reactor.settings" if record.key == "records" => *value = json!(5),
+            _ => {}
+        }
+    }
+    let store = Arc::new(MemoryStore::resume(earlier)?);
+    let r = open(store.clone())?;
+    assert_eq!(names(r.view(guest())).await?, "Plan, Plan (2)");
+    r.check().await?.passed()?;
+    let live = |image: ph_store::Snapshot| -> BTreeMap<_, _> {
+        let live = image
+            .records
+            .into_iter()
+            .filter(|record| record.value.is_some());
+        live.map(|record| ((record.namespace, record.key), record.value))
+            .collect()
+    };
+    assert_eq!(live(store.export().await?), live(image));
+    Ok(())
+}

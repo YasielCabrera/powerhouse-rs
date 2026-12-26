@@ -112,10 +112,26 @@ pub struct Step {
 pub struct Placed {
     /// Its name has no number yet.
     pub node: Option<Node>,
-    /// Each folder that it was ever in, with the name that it asked for there,
-    /// also without a number at the end. Only a node that has one of these in
-    /// common can change the number in its name.
-    pub names: BTreeSet<(Option<String>, String)>,
+    /// What it did in each folder that it was ever in, with the name that it
+    /// asked for there, also without a number at the end. Only a node that has
+    /// one of these in common can change the number in its name.
+    pub names: Asked,
+}
+
+/// The turns of one node for each folder and name.
+type Asked = BTreeMap<(Option<String>, String), Vec<Turn>>;
+
+/// When a node took a name in one folder, or gave it back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    at: i64,
+    /// The position of the row. `None` is a change of the document, which
+    /// comes before the rows of the same time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    row: Option<u32>,
+    /// The name that it asked for. `None` if it gave its name back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 /// Apply only the rows about this node.
@@ -127,27 +143,37 @@ pub fn placed(
     child: Option<Child>,
 ) -> Placed {
     let mut live = Live::empty(drive, edges);
-    live.asked = Some(BTreeSet::new());
-    live.replay(steps.iter(), child.map(|child| (id.to_owned(), child)));
+    live.asked = Some(Asked::new());
+    live.replay(steps, child.map(|child| (id.to_owned(), child)));
     Placed {
         node: live.node(id),
         names: live.asked.take().unwrap_or_default(),
     }
 }
-/// Apply only the rows about these nodes. The numbers in the names are right
-/// for each node whose complete group is here, see [`Placed::names`]. As in
-/// [`Tree::listing`], `children` leaves out the documents that stay hidden.
+/// The names with their numbers that the nodes of one group have now, see
+/// [`Placed::names`]. As in [`Tree::listing`], a document that stays hidden is
+/// not in the group.
 pub fn numbered<'a>(
-    drive: &str,
-    edges: &'static [&'static str],
-    steps: impl IntoIterator<Item = &'a Step>,
-    children: BTreeMap<String, Child>,
-) -> Live {
-    let mut steps: Vec<_> = steps.into_iter().collect();
-    steps.sort_by_key(|step| step.position);
-    let mut live = Live::empty(drive, edges);
-    live.replay(steps, children);
-    live
+    group: impl IntoIterator<Item = (&'a str, &'a [Turn])>,
+) -> BTreeMap<&'a str, String> {
+    let group = group.into_iter();
+    let turns = group.flat_map(|(id, turns)| turns.iter().map(move |turn| (id, turn)));
+    let mut turns: Vec<_> = turns.collect();
+    turns.sort_by_key(|(id, turn)| (turn.at, turn.row, *id));
+    let mut names = Names::default();
+    let mut now = BTreeMap::new();
+    for (id, turn) in turns {
+        match &turn.name {
+            Some(name) => drop(now.insert(id, names.take(&None, &name.as_str().into()))),
+            None => {
+                if let Some(name) = now.remove(id) {
+                    names.free(&None, &name);
+                }
+            }
+        }
+    }
+    let now = now.into_iter();
+    now.map(|(id, name)| (id, name.to_string())).collect()
 }
 
 impl Extend<Row> for Tree {
@@ -282,7 +308,7 @@ impl Tree {
             );
             live.children.insert(id.as_str().into(), Known::new(child));
         }
-        live.advance(events, self.0.iter().map(|row| (row.at, row)));
+        live.advance(events, self.0.iter().map(|row| (row.at, None, row)));
         live.touched.clear();
         live
     }
@@ -346,7 +372,9 @@ pub struct Live {
     files: BTreeMap<Arc<str>, usize>,
     touched: BTreeSet<Arc<str>>,
     /// Collects the names for [`Placed`].
-    asked: Option<BTreeSet<(Option<String>, String)>>,
+    asked: Option<Asked>,
+    /// The time and the row of the change that is applied now.
+    turn: (i64, Option<u32>),
     /// The latest time of a row and of an event.
     row: i64,
     event: i64,
@@ -365,6 +393,7 @@ impl Live {
             files: BTreeMap::new(),
             touched: BTreeSet::new(),
             asked: None,
+            turn: (i64::MIN, None),
             row: i64::MIN,
             event: i64::MIN,
         }
@@ -421,7 +450,7 @@ impl Live {
                 self.children.insert(id.into(), Known::new(child));
             }
         }
-        self.advance(events, rows.iter().map(|row| (row.at, row)));
+        self.advance(events, rows.iter().map(|row| (row.at, None, row)));
         for id in rows.iter().filter_map(Row::file) {
             if let Some(known) = self.children.get_mut(id) {
                 known.child.linked = known.edges != 0;
@@ -441,28 +470,33 @@ impl Live {
             events.extend(new.map(|(at, event)| (at, id.clone(), event)));
             self.children.insert(id.into(), Known::new(child));
         }
-        self.advance(events, steps.into_iter().map(|step| (step.seen, &step.row)));
+        let steps = steps.into_iter();
+        let steps = steps.map(|step| (step.seen, Some(step.position), &step.row));
+        self.advance(events, steps);
         for known in self.children.values_mut() {
             known.child.linked = known.edges != 0;
         }
     }
-    /// Each row comes with the time up to which the events go before it.
+    /// Each row comes with the time up to which the events go before it, and
+    /// with its position if other rows are missing.
     fn advance<'a>(
         &mut self,
         mut events: Vec<(i64, String, Event)>,
-        rows: impl Iterator<Item = (i64, &'a Row)>,
+        rows: impl Iterator<Item = (i64, Option<u32>, &'a Row)>,
     ) {
         events.sort_by_key(|(at, ..)| *at);
         self.event = events
             .last()
             .map_or(self.event, |(at, ..)| self.event.max(*at));
         let mut events = events.into_iter().peekable();
-        let ends = rows.map(|(until, row)| (until, Some(row)));
-        for (until, row) in ends.chain([(i64::MAX, None)]) {
-            while let Some((_, id, event)) = events.next_if(|(at, ..)| *at <= until) {
+        let ends = rows.map(|(until, position, row)| (until, position, Some(row)));
+        for (until, position, row) in ends.chain([(i64::MAX, None, None)]) {
+            while let Some((at, id, event)) = events.next_if(|(at, ..)| *at <= until) {
+                self.turn = (at, None);
                 self.happen(&id, event);
             }
             if let Some(row) = row {
+                self.turn = (until, position);
                 self.row = self.row.max(row.at);
                 self.apply(row);
             }
@@ -543,6 +577,7 @@ impl Live {
     fn remove(&mut self, id: &str) -> Option<Entry> {
         let (id, entry) = self.nodes.remove_entry(id)?;
         self.names.free(&entry.parent, &entry.name);
+        self.log(&entry.parent, &entry.requested, false);
         self.inside.remove(&(entry.parent.clone(), id.clone()));
         self.touched.insert(id);
         if entry.edges != 0 {
@@ -551,17 +586,23 @@ impl Live {
         Some(entry)
     }
 
+    fn log(&mut self, parent: &Option<Arc<str>>, requested: &str, taken: bool) {
+        let Some(asked) = &mut self.asked else { return };
+        let folder = parent.as_deref().map(str::to_owned);
+        let turns = asked.entry((folder, base(requested).into())).or_default();
+        turns.push(Turn {
+            at: self.turn.0,
+            row: self.turn.1,
+            name: taken.then(|| requested.to_owned()),
+        });
+    }
+
     /// Add or replace a node. A replaced node keeps its place in the order.
     fn put(&mut self, at: i64, id: &str, kind: Kind, requested: &str, parent: Option<Arc<str>>) {
         let previous = self.remove(id);
         let requested: Arc<str> = requested.into();
         let name = self.names.take(&parent, &requested);
-        if let Some(asked) = &mut self.asked {
-            asked.insert((
-                parent.as_deref().map(str::to_owned),
-                base(&requested).into(),
-            ));
-        }
+        self.log(&parent, &requested, true);
         let id: Arc<str> = id.into();
         self.inside.insert((parent.clone(), id.clone()));
         self.touched.insert(id.clone());
@@ -828,23 +869,25 @@ mod tests {
                 About::Nothing => {}
             }
         }
-        let child = |id: &str| drive.children.get(id).cloned();
-        let names: BTreeMap<_, _> = parts
-            .iter()
-            .map(|(id, steps)| (id, placed("drive", edges, id, steps, child(id)).names))
-            .collect();
+        let child = |id: &str| drive.children.get(id).filter(|_| id != hidden);
+        let placed = |(id, steps): (&String, &Vec<Step>)| {
+            let placed = placed("drive", edges, id, steps, child(id).cloned());
+            (id.clone(), placed)
+        };
+        let placed: BTreeMap<_, _> = parts.iter().map(placed).collect();
         let mut nodes = BTreeMap::new();
-        for id in parts.keys().filter(|id| *id != hidden) {
-            let group: Vec<_> = names
-                .iter()
-                .filter(|(_, other)| !other.is_disjoint(&names[id]))
-                .map(|(id, _)| *id)
-                .collect();
-            let shown = group.iter().filter(|id| **id != hidden);
-            let children = shown.filter_map(|id| Some(((*id).clone(), child(id)?)));
-            let steps = group.iter().flat_map(|id| &parts[*id]);
-            let live = numbered("drive", edges, steps, children.collect());
-            nodes.extend(live.node(id).map(|node| (id.clone(), node)));
+        for (id, one) in &placed {
+            let Some(mut node) = one.node.clone() else {
+                continue;
+            };
+            let group = (node.parent_folder.clone(), base(&node.name).to_owned());
+            let turns = |(id, one): (&'_ String, &'_ Placed)| {
+                Some((id.clone(), one.names.get(&group)?.clone()))
+            };
+            let members: Vec<_> = placed.iter().filter_map(turns).collect();
+            let members = members.iter().map(|(id, turns)| (&**id, &**turns));
+            node.name = numbered(members).remove(&**id).unwrap();
+            nodes.insert(id.clone(), node);
         }
         nodes
     }

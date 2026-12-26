@@ -62,7 +62,7 @@ The log is the only record that cannot be lost. This table tells what the store 
 | `reactor.card` | The name, the earlier names, the type and the deletion of the document, and the drives that list it | Yes, by `rebuild` |
 | `reactor.recent` | An index: the documents of a type, the last changed one first | Yes, by `rebuild` |
 | `reactor.drive`, `reactor.drive-node` | How far the nodes of a drive are prepared, and one record for each file and folder | Yes, by `rebuild` |
-| `reactor.drive-order`, `reactor.drive-name` | Indexes: the nodes of a drive and of each folder in the order of a page, and the nodes that ever had an equal name | Yes, by `rebuild` |
+| `reactor.drive-order`, `reactor.drive-name` | Indexes: the nodes of a drive and of each folder in the order of a page, and the nodes that ever had an equal name, each with the times when it took a name or gave it back | Yes, by `rebuild` |
 | `reactor.group-members` | The revision of the members of a group. A change of the name does not raise it | Yes, by `rebuild` |
 | `reactor.group-change` | One record for each change of the members: its time and who came or left | Yes, by `rebuild` |
 | `reactor.auth-references`, `reactor.auth-references-apart` | Indexes: the documents that name a group. The second one has the documents on other branches, and groups | Yes, by `rebuild` |
@@ -98,7 +98,7 @@ A checkpoint remembers the revision of each group that it used. It is still good
 **A page of a drive or of a search must not read the rest.** [`DrivePages`](../crates/ph-reactor/src/drives.rs) gives one node, some nodes, a page of a folder or everything below a folder. [`find_page` and `edge_page`](../crates/ph-reactor/src/pages.rs) give a part of a search and of the relationships of a document. They read the indexes above, and no document of a file. The commit that changes the name or the place of a node also changes its entries. So a page needs no tree of the drive in memory, and the memory of the server does not grow with the readers. Four rules hold:
 
 - **A file that the reader may not open leaves no trace:** no gap, no cursor, no count, and no number in another name. A page looks up the permission record of each of its files and reads on until it is full. Two kinds of documents need their head as well: one with a permission that depends on its content (`doc.` in a condition), and a group that the reader can only see as a member.
-- The number of an equal name depends on who reads. A page reads the nodes that ever had this name in this folder and counts the ones that the reader may see.
+- The number of an equal name depends on who reads. A page reads the nodes that ever had this name in this folder and counts the ones that the reader may see. The index entry of each has its times and whether its document has rules, so the page looks up only the permissions of documents with rules.
 - Some drives have rows that change several nodes at once, such as a `MOVE_NODE` of an earlier format in a `powerhouse/reactor-drive`, or more than 1,024 rows for one node. A page of such a drive reads the records of all its nodes, still without the documents.
 - The offset of a search costs reads, because a cursor of a search is a number, as in TypeScript. The cursor of a drive is a place, and a late page costs the same as the first one.
 

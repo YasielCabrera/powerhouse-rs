@@ -10,7 +10,7 @@ mod names;
 mod tree;
 pub use names::base;
 pub use ph_system_models::{DRIVE, document_drive};
-pub use tree::{About, Child, Live, NODE_ACTIONS, Placed, Row, Step, Tree, numbered, placed};
+pub use tree::{About, Child, Live, NODE_ACTIONS, Placed, Row, Step, Tree, Turn, numbered, placed};
 pub const CHILD: &str = "drive/child";
 pub const FOLDER_ACTIONS: [&str; 3] = ["ADD_FOLDER", "UPDATE_FOLDER", "REMOVE_FOLDER"];
 

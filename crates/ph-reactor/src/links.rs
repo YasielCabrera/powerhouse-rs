@@ -31,9 +31,9 @@ pub(crate) const TYPES: &str = "reactor.type";
 /// release refuses a version that it does not know.
 pub(crate) const RECORDS: &str = "records";
 pub(crate) const VERSION: u32 = 6;
-/// The version before the nodes of a document-drive were apart from its state.
-/// The one before it had no summaries of the documents in the index of the last
-/// changes.
+/// The version before the nodes of a document-drive were apart from its state,
+/// and before an equal name kept the reason for its number. The one before it
+/// had no summaries of the documents in the index of the last changes.
 const WITH_SUMMARIES: u32 = 5;
 /// The version before the entries for the pages of a drive. In the ones before
 /// it, an upgrade also changed the order of the permissions.
