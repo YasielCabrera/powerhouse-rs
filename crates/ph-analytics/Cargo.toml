@@ -19,10 +19,14 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 
-[target.'cfg(not(target_arch="wasm32"))'.dependencies]
-ph-rt = { path = "../ph-rt" }
-futures.workspace = true
-ph-api = { path = "../ph-api" }
+ph-rt = { path = "../ph-rt", optional = true }
+futures = { workspace = true, optional = true }
+ph-api = { path = "../ph-api", default-features = false, optional = true }
+
+[features]
+default = ["graph"]
+# The GraphQL graph and the service for packages.
+graph = ["dep:futures", "dep:ph-api", "dep:ph-rt"]
 
 [dev-dependencies]
 ph-store = { path = "../ph-store", features = ["journal"] }

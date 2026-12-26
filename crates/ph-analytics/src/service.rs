@@ -6,13 +6,13 @@ use crate::{
     rows::{Need, has_text},
 };
 use anyhow::{Result, bail, ensure};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "graph")]
 use async_trait::async_trait;
 use ph_sdk::Fault;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "graph")]
 use {
     crate::SourceChange,
     futures::stream::{self, BoxStream, StreamExt},
@@ -49,7 +49,7 @@ struct Clear {
     clean_up_dimensions: bool,
 }
 impl Analytics {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "graph")]
     pub async fn dimensions(&self, ctx: &RequestContext) -> Result<Value> {
         self.dimensions_for(Access::Request(ctx)).await
     }
@@ -111,7 +111,7 @@ impl Analytics {
         ))
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "graph")]
 #[async_trait]
 impl PackageService for Analytics {
     async fn call(

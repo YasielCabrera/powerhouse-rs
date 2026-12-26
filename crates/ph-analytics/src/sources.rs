@@ -3,10 +3,10 @@ use crate::{
     rows::{Additions, Need, Rows, bare, has_text},
 };
 use anyhow::{Result, ensure};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "graph")]
 use ph_api::RequestContext;
 use ph_processors::{Projection, ProjectionRecord};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "graph")]
 use ph_sdk::Fault;
 use ph_sdk::{DOCUMENT, DocumentKey, GLOBAL, Reactor, reactor::Header};
 use serde_json::Value;
@@ -17,14 +17,14 @@ use tokio::sync::broadcast;
 /// Even an administrator's document projections still use the bound view.
 #[derive(Clone, Copy)]
 pub(crate) enum Access<'a> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "graph")]
     Request(&'a RequestContext),
     Owner(&'a Reactor),
 }
 impl Access<'_> {
     pub(crate) fn check(self) -> Result<()> {
         match self {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(feature = "graph")]
             Self::Request(ctx) => {
                 ctx.valid()?;
                 ensure!(ctx.is_server() || ctx.is_admin()?, Fault::FORBIDDEN);
@@ -35,7 +35,7 @@ impl Access<'_> {
     }
     async fn get(self, key: &DocumentKey) -> Result<Option<ph_sdk::Document>> {
         match self {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(feature = "graph")]
             Self::Request(ctx) => ctx.get(key).await,
             Self::Owner(reactor) => reactor.local().get(key).await,
         }
@@ -189,7 +189,7 @@ impl Analytics {
             Calendar::Powerhouse,
         )
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "graph")]
     pub async fn series(&self, ctx: &RequestContext, filter: &Filter) -> Result<Vec<Period>> {
         query(
             &self.load(Access::Request(ctx), &filter.need()?).await?,

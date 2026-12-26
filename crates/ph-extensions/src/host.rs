@@ -61,6 +61,9 @@ pub trait Code: Send + Sync + 'static {
     async fn ended(&self) -> Option<Ended> {
         None
     }
+    /// End the code and wait for that. A server that removes a subgraph drops
+    /// the code instead, after the last request that uses it. So a host that
+    /// keeps something open for the code also needs a `Drop`.
     async fn close(&self) -> Result<()>;
 }
 

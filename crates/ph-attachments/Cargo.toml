@@ -13,7 +13,7 @@ anyhow.workspace = true
 ph-rt = { path = "../ph-rt" }
 ph-sdk = { path = "../ph-sdk" }
 ph-sync = { path = "../ph-sync" }
-ph-api = { path = "../ph-api", optional = true }
+ph-api = { path = "../ph-api", default-features = false, optional = true }
 ph-store = { path = "../ph-store" }
 ph-wire = { path = "../ph-wire" }
 serde.workspace = true

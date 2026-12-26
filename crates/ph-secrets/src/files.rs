@@ -1,7 +1,7 @@
 //! The master key of a host with an operating system: in a variable, or in a
 //! file. During a change of the key, a new file waits beside the current one.
 use crate::{
-    MasterKey, Rotation, Vault,
+    MASTER_ENV, MasterKey, Rotation, Vault,
     key::Value,
     rotation::{RESUMED, check},
 };
@@ -11,7 +11,6 @@ use ph_store::Store;
 use std::{path::Path, sync::Arc};
 use zeroize::Zeroizing;
 
-pub const MASTER_ENV: &str = "PH_WORKFLOWS_SECRETS_MASTER_KEY";
 const FILE: &str = "secrets.key";
 /// The next key of a host that gets its current key from `MASTER_ENV`.
 pub const NEW_MASTER_ENV: &str = "PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY";

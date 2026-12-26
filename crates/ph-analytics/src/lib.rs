@@ -2,7 +2,7 @@
 //! The wire graph matches the Powerhouse analytics subgraph. All arithmetic
 //! uses finite f64 values, mirroring GraphQL Float and JavaScript Number.
 mod calendar;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "graph")]
 mod graph;
 mod path;
 mod query;
