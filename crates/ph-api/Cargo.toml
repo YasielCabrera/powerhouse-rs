@@ -75,3 +75,8 @@ wasm-bindgen-test = "0.3"
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+# It also runs as WebAssembly, where the other tests do not compile.
+[[test]]
+name = "hosts"
+path = "tests/hosts.rs"
