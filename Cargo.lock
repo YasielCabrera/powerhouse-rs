@@ -6008,19 +6008,18 @@ dependencies = [
 name = "ph-model-js"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "chrono",
  "dunce",
- "getrandom 0.4.4",
  "ph-model",
+ "ph-quickjs",
  "ph-sprint-example",
  "ph-wire",
- "rquickjs",
  "serde",
  "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",
- "uuid",
+ "web-time",
  "windows-sys 0.61.2",
 ]
 
@@ -6120,6 +6119,17 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "ph-quickjs"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.4.4",
+ "rquickjs",
+ "sha1",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -6710,6 +6720,9 @@ dependencies = [
  "futures",
  "js-sys",
  "ph-api",
+ "ph-model",
+ "ph-model-js",
+ "ph-packages",
  "ph-rt",
  "ph-runtime",
  "ph-sdk",

@@ -157,7 +157,7 @@ Each link opens the implementation. Internal database keys, service handles, sch
 | --- | --- |
 | [ph-wire](../crates/ph-wire) · [ph-signing](../crates/ph-signing) | Identifiers, action and operation shapes, scope coordinates, canonical bytes, checksums and v2 signature verification. |
 | [ph-model](../crates/ph-model) · [ph-model-derive](../crates/ph-model-derive) | Rust declarations, typed inputs, scalar coercion, validation issues, reductions, versions, model cases and Wasm exports. |
-| [ph-model-js](../crates/ph-model-js) · [ph-model-wasm](../crates/ph-model-wasm) | Trusted Node module host, optional QuickJS execution, Wasmi guest host, and the TypeScript adapter for Rust families. |
+| [ph-model-js](../crates/ph-model-js) · [ph-quickjs](../crates/ph-quickjs) · [ph-model-wasm](../crates/ph-model-wasm) | Trusted Node module host, optional QuickJS execution in the program or as a WebAssembly module, Wasmi guest host, and the TypeScript adapter for Rust families. |
 | [ph-packages](../crates/ph-packages) · [ph-registry](../crates/ph-registry) · [ph-codegen](../crates/ph-codegen) | Artifact and definition pins, verified archives, npm assembly, registry lookup, integrity locks and generated typed Rust clients. |
 | [ph-history](../crates/ph-history) · [ph-policy](../crates/ph-policy) | Deterministic ordering, retractions, replay, authorization evidence, group membership and conditions. |
 | [ph-drive](../crates/ph-drive) · [ph-system-models](../crates/ph-system-models) | Drive nodes and placement, the code-first Reactor Drive and Group families, the workflow and connection documents, and an opt-in implementation of TypeScript's document-drive. |
