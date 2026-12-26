@@ -151,7 +151,7 @@ impl Reactor {
     }
     pub async fn wait_for(&self, token: &ConsistencyToken) -> Result<()> {
         let start = Instant::now();
-        let mut events = self.subscribe();
+        let mut events = self.0.events.subscribe();
         while !self.consistent(token).await? {
             ensure!(
                 start.elapsed() < self.config().read_timeout,
@@ -295,14 +295,18 @@ impl View {
     /// Determine readability from the latest committed state, even while
     /// projections are behind. This prevents a stale view undoing revocation.
     pub async fn access(&self, key: &DocumentKey) -> Result<BTreeSet<String>> {
+        Ok(self.access_now(key).await?.0)
+    }
+    /// Also the links of the document at this moment.
+    async fn access_now(&self, key: &DocumentKey) -> Result<(BTreeSet<String>, Linked)> {
         if !self.permitted(&key.document_id) {
-            return Ok(BTreeSet::new());
+            return Ok(Default::default());
         }
         let (_, head) = self.reactor.head(key).await?;
         let Some(head) = head else {
-            return Ok(BTreeSet::new());
+            return Ok(Default::default());
         };
-        self.access_head(key, &head).await
+        Ok((self.access_head(key, &head).await?, head.links))
     }
     async fn access_head(&self, key: &DocumentKey, head: &Head) -> Result<BTreeSet<String>> {
         let kind = &head.document.header.document_type;
@@ -590,13 +594,27 @@ impl View {
         scopes: Option<&[String]>,
         deleted: bool,
     ) -> Result<Option<(Document, Linked)>> {
+        let read = self.read_now(key, scopes, deleted).await?;
+        Ok(read.map(|(found, _)| found))
+    }
+    /// Like `read`. True if no newer links are stored.
+    pub(crate) async fn read_now(
+        &self,
+        key: &DocumentKey,
+        scopes: Option<&[String]>,
+        deleted: bool,
+    ) -> Result<Option<((Document, Linked), bool)>> {
         let (_, view) = self.reactor.published(&key.storage_key()).await?;
         let Some(view) = view else { return Ok(None) };
         if !view.document.ready() || (!deleted && view.document.deleted()) {
             return Ok(None);
         }
-        let allowed = self.access(key).await?;
-        Ok(Self::filtered(view, &allowed, scopes))
+        let (allowed, newest) = self.access_now(key).await?;
+        let found = Self::filtered(view, &allowed, scopes);
+        Ok(found.map(|found| {
+            let current = found.1 == newest;
+            (found, current)
+        }))
     }
     pub(crate) fn filtered(
         view: Published,

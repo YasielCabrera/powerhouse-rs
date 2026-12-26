@@ -36,12 +36,12 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
         "document" => {
             let key = key(args, &["idOrSlug", "identifier"])?;
             let options = search(args)?;
-            let doc = ctx.read_document(&key, options.scopes.as_deref()).await?;
-            let key = doc.key();
+            let doc = ctx.read_document(&key, options.scopes.as_deref());
             let children = ctx.edge_page(&key, false, Some("child"), true, 0..usize::MAX);
+            let (doc, children) = futures::future::join(doc, children).await;
+            let (doc, children) = (doc?, children?);
             let mut seen = BTreeSet::new();
             let child_ids: Vec<_> = children
-                .await?
                 .0
                 .into_iter()
                 .map(|edge| edge.target_id)
