@@ -7,7 +7,18 @@ export class Bridge extends DurableObject {
   fetch() {
     const { 0: client, 1: socket } = new WebSocketPair();
     socket.accept();
-    const isolates = new Isolates(this.env.LOADER, () => this.env.FILES);
+    // This platform does not stop code that computes for too long, so it only
+    // checks that somebody asks for it.
+    const loader = {
+      get: (name, code) =>
+        this.env.LOADER.get(name, async () => {
+          const all = await code();
+          const { cpuMs } = all.limits;
+          if (!(cpuMs > 0 && cpuMs <= 10_000)) throw Error(`${cpuMs} ms`);
+          return all;
+        }),
+    };
+    const isolates = new Isolates(loader, () => this.env.FILES);
     const open = new Map();
     const reopening = new Map();
     const send = (message) => socket.send(JSON.stringify(message));

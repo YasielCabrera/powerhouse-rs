@@ -157,15 +157,17 @@ const analyticsStore = analyticsAdapter(
 );
 /** Another process changed these sources. */
 async function analyticsChanged(sources) {
-  const { AnalyticsPath } =
-    await import("@powerhousedao/analytics-engine-core");
+  const { AnalyticsPath } = await library(
+    "@powerhousedao/analytics-engine-core",
+  );
   const changed = sources.map((source) => AnalyticsPath.fromString(source));
   analyticsListeners.notify(changed).forEach(listenerFailed);
 }
 
 async function createAttachments() {
-  const { createAttachmentClient, AttachmentAlreadyExists } =
-    await import("@powerhousedao/reactor-attachments/client");
+  const { createAttachmentClient, AttachmentAlreadyExists } = await library(
+    "@powerhousedao/reactor-attachments/client",
+  );
   const request = (method, input) => resource("attachments", method, input);
   return createAttachmentClient(
     streamAttachments(request, AttachmentAlreadyExists, {
