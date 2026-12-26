@@ -198,6 +198,10 @@ const actions: Record<string, (input: string, host: any) => unknown> = {
       await new Promise((resolve) => setImmediate(resolve));
     }
   },
+  /** Node cannot end only its worker for a block of this size. */
+  fillAtOnce() {
+    return Array.from({ length: 3e7 }, (_, i) => i + 0.5).length;
+  },
   /** Keep a page of documents for a later request. */
   async keep(_, { ctx }) {
     const paging = { cursor: "", limit: 1 };

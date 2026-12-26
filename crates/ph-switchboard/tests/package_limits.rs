@@ -145,10 +145,15 @@ async fn a_package_without_memory_is_named_and_starts_again() -> Result<()> {
     let mut probe = probe()?;
     probe.settings["extensionLimits"] = json!({"workerMemoryMb": 128});
     let server = probe.start()?;
-    let process = server.ask("probe", "process", "").await?;
-    let error = refused(&server, "fill", "").await?.to_string();
+    let mut process = server.ask("probe", "process", "").await?;
     let reason = "it used more memory than its workerMemoryMb of 128";
-    ensure!(error.contains(reason), "{error}");
+    for fill in ["fillAtOnce", "fill"] {
+        let error = refused(&server, fill, "").await?.to_string();
+        ensure!(error.contains(reason), "{fill}: {error}");
+        let next = server.ask("probe", "process", "").await?;
+        ensure!(next != process, "{fill}");
+        process = next;
+    }
     until("the reason is not in the log", || {
         // The failed request can have its line first, without the package.
         let log = server.log();
@@ -156,7 +161,6 @@ async fn a_package_without_memory_is_named_and_starts_again() -> Result<()> {
             .any(|line| line.contains(reason) && line.contains("@team/probe"))
     })
     .await?;
-    ensure!(server.ask("probe", "process", "").await? != process);
     server.stop()
 }
 
