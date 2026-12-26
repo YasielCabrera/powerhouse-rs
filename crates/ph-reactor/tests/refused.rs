@@ -11,6 +11,7 @@ use ph_wire::{AUTH, Coordinates, DOCUMENT, GLOBAL};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
+mod idle;
 
 const NEST: &str = "lab/nest";
 /// The levels of the deepest input. Five others are around it in a finished job.
@@ -51,7 +52,9 @@ fn memory() -> Arc<dyn Store> {
 }
 async fn create(reactor: &Reactor, model: &str) -> Result<DocumentKey> {
     let handle = reactor.create(model, Creation::default()).await?;
-    Ok(handle.document().await?.key())
+    let key = handle.document().await?.key();
+    idle::idle(reactor).await;
+    Ok(key)
 }
 fn goal(text: &str) -> Action {
     Action::new("SET_GOAL", json!({ "goal": text }))

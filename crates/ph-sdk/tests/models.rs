@@ -4,6 +4,8 @@ use ph_model::{Model, json};
 use ph_sdk::{
     Action, Admission, Client, GLOBAL, ModelPolicy, Reactor, Registry, check_models, model_set,
 };
+#[path = "../../ph-reactor/tests/idle/mod.rs"]
+mod idle;
 
 /// Open the same store with other models, as a restart does.
 fn restart(client: &Client, models: Vec<Model>) -> Result<Client> {
@@ -34,6 +36,7 @@ async fn documents_of_a_removed_model_are_read_only_until_it_returns() -> Result
         .key();
     let drive = client.create_named(ph_examples::DRIVE, "Hub").await?.key();
     client.apply(&sprint, goal("first")).await?;
+    idle::idle(client.reactor()).await;
     let waiting = client
         .reactor()
         .accept(&sprint, vec![goal("second")], Admission::Local)
@@ -188,6 +191,7 @@ async fn held_writes_run_in_their_accepted_order_and_before_newer_ones() -> Resu
         plan("last", &sprint, "last", &["middle"]),
     ];
     plans.reverse();
+    idle::idle(client.reactor()).await;
     let reactor = client.reactor();
     reactor.accept_batch(plans, Admission::Local).await?;
 
@@ -268,6 +272,7 @@ async fn an_accepted_upgrade_waits_for_its_version() -> Result<()> {
             "fromVersion": 1, "toVersion": 2, "revision": note.revisions
         }),
     );
+    idle::idle(client.reactor()).await;
     let job = client
         .reactor()
         .accept(&key, vec![upgrade], Admission::Local)
@@ -302,6 +307,7 @@ async fn erasure_ignores_held_writes_and_frees_the_model() -> Result<()> {
     check_models(client.reactor(), &policy).await?;
     client.delete(&sprint, ph_sdk::Propagation::Orphan).await?;
     // The deletion is stored, and this write can no longer apply.
+    idle::idle(client.reactor()).await;
     client
         .reactor()
         .accept(&sprint, vec![goal("late")], Admission::Local)
@@ -324,6 +330,7 @@ async fn erasure_ignores_held_writes_and_frees_the_model() -> Result<()> {
     let mut dependent = plan("after", &drive, "", &["held"]);
     dependent.actions = vec![Action::new("SET_NAME", json!({"name": "Late"}))];
     let plans = vec![plan("held", &sprint, "kept", &[]), dependent];
+    idle::idle(client.reactor()).await;
     client
         .reactor()
         .accept_batch(plans, Admission::Local)

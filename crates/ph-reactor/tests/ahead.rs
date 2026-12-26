@@ -16,6 +16,7 @@ use std::{
     },
 };
 use tokio::sync::Semaphore;
+mod idle;
 
 struct Tape {
     data: Mutex<(usize, Delta)>,
@@ -95,7 +96,9 @@ async fn open(tape: &Arc<Tape>) -> Result<Reactor> {
 }
 async fn sprint(r: &Reactor) -> Result<DocumentKey> {
     let job = r.create(ph_examples::SPRINT, Creation::default()).await?;
-    Ok(job.document().await?.key())
+    let key = job.document().await?.key();
+    idle::idle(r).await;
+    Ok(key)
 }
 fn task(n: usize) -> Vec<Action> {
     let input = json!({"id":format!("task-{n}"),"title":format!("Task {n}")});

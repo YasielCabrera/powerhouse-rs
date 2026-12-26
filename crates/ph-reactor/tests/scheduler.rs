@@ -13,6 +13,7 @@ use std::{
     },
     time::Duration,
 };
+mod idle;
 
 fn config() -> Config {
     Config {
@@ -393,6 +394,7 @@ async fn purge_cannot_remove_a_prerequisite_before_the_last_dependent_commits() 
         "DELETE_DOCUMENT",
         json!({"documentId":a.document_id}),
     )];
+    idle::idle(&r).await;
     let batch = r
         .accept_batch(
             vec![

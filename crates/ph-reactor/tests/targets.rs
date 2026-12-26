@@ -6,6 +6,7 @@ use ph_store_sqlite::SqliteStore;
 use ph_wire::DOCUMENT;
 use serde_json::json;
 use std::{path::Path, sync::Arc};
+mod idle;
 
 async fn open(path: &Path) -> Result<Reactor> {
     Reactor::builder(ph_examples::registry()?)
@@ -40,6 +41,7 @@ async fn crash_before_execution_then_before_publishing_keeps_both_streams_consis
             .document()
             .await?
             .key();
+        idle::idle(&r).await;
         let (child, actions) = create(&r, &parent)?;
         let ids: Vec<_> = actions.iter().map(|action| action.id.clone()).collect();
         let h = r
