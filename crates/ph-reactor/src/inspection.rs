@@ -88,11 +88,17 @@ impl Reactor {
             .queue_paused
             .load(std::sync::atomic::Ordering::Acquire)
     }
+    /// Let the queue go on, and run the jobs that waited.
     pub async fn resume_queue(&self) -> Result<usize> {
+        self.release_queue();
+        self.recover().await
+    }
+    /// Let the queue go on with the next job. Only [`Reactor::recover`] runs
+    /// the ones that waited.
+    pub fn release_queue(&self) {
         self.0
             .queue_paused
             .store(false, std::sync::atomic::Ordering::Release);
-        self.recover().await
     }
     pub async fn queue_state(&self) -> Result<QueueState> {
         self.queue_page(usize::MAX).await

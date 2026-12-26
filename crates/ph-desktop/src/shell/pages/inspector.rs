@@ -221,14 +221,10 @@ fn a_stopped_queue_goes_on_when_the_page_ends() -> Result<()> {
             window.shell.on_exit(None);
         } else {
             window.click(leave)?;
+            // Not a moment later: the next step can be the end of the session.
+            assert!(!client.reactor().queue_paused(), "{leave}");
         }
         window.runtime.block_on(task)??;
-        let end = Instant::now() + Duration::from_secs(20);
-        // The end of a session stops the queue itself, after its last job.
-        while leave != "the window" && client.reactor().queue_paused() {
-            assert!(Instant::now() < end, "{leave}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
         window.close()?;
     }
     Ok(())
