@@ -207,6 +207,7 @@ export {
   RequestEnded,
   resolveEntry,
   printer,
+  library,
   track,
   prepareSources,
 };

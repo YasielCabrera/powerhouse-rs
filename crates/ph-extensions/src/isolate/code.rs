@@ -222,6 +222,12 @@ impl IsolateCode {
             let Some(kind) = ModuleKind::of(path).filter(|_| !models.contains(path)) else {
                 continue;
             };
+            // The platform would refuse the whole package for one such file.
+            if matches!(kind, ModuleKind::Json)
+                && serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err()
+            {
+                continue;
+            }
             if let Some(library) = path.strip_prefix(LIBRARY)
                 && let Some((name, _)) = library.rsplit_once('.')
             {

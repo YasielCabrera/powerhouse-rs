@@ -20,6 +20,9 @@ let session;
 let receive;
 /** The functions that end the open calls of the session. */
 const open = new Set();
+/** The code gets this time to clean up after the server ended its call. */
+const GRACE = 500;
+const { setTimeout: later } = globalThis;
 
 const refused = (what, instead) => {
   throw new Error(
@@ -53,7 +56,15 @@ const platform = {
 /** Each file of the package is in this folder. */
 const resolveEntry = (path) => "./package/" + path;
 const prepareSources = () => undefined;
-const printer = async () => (await import("graphql")).print;
+/** A library that this program shares with the package. */
+const library = (name) =>
+  import(name).catch((cause) => {
+    throw new Error(
+      `The package has no file library/${name}.js, and this call needs the library. See the package code in docs/worker.md`,
+      { cause },
+    );
+  });
+const printer = async () => (await library("graphql")).print;
 
 function transmit(packet, line) {
   const own = carrier.getStore();
@@ -95,7 +106,7 @@ export default class extends WorkerEntrypoint {
     const work = [];
     let end;
     const answer = await new Promise((answer) => {
-      end = () => answer(JSON.stringify({ id, error: "The server restarted" }));
+      end = () => answer(JSON.stringify({ id, error: "The call has ended" }));
       carrier.run({ server, answer, work }, async () => {
         if (request.method === "open") {
           // The program of the server started again and knows nothing of the
@@ -115,7 +126,10 @@ export default class extends WorkerEntrypoint {
         open.add(end);
         receive(envelope);
         const cancelled = await server.cancelled().catch(() => false);
-        if (cancelled && open.has(end)) receive({ id, cancel: true });
+        if (!cancelled || !open.has(end)) return;
+        receive({ id, cancel: true });
+        // Its timers and requests end with the call, also if the code goes on.
+        later(end, GRACE);
       });
     });
     open.delete(end);

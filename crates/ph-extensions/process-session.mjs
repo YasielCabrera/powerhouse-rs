@@ -18,6 +18,7 @@ function prepareSources(entry, approvedSources) {
   runtime ??= { path: installSourceLoader(entry, approvedSources) };
   return runtime.path;
 }
+const library = (name) => import(name);
 /** Prints a schema with the library of the package. */
 const printer = async (entry) => createRequire(entry)("graphql").print;
 process.on("unhandledRejection", (error) => {
