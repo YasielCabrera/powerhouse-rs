@@ -38,6 +38,7 @@ const names = [
   "browser",
   "desktop",
   "projects",
+  "worker",
 ];
 // The two halves of core. They let two machines share its work.
 const halves = ["rust", "hosts"];
@@ -111,6 +112,7 @@ const portable = [
   "ph-rt",
   "ph-sdk",
   "ph-store",
+  "ph-store-object",
   "ph-sync",
   "ph-sync-graphql",
   "ph-system-models",
@@ -121,8 +123,10 @@ const rust = profiles.has("core") || profiles.has("rust");
 const hosts = profiles.has("core") || profiles.has("hosts");
 // Cargo runs the ignored tests together only when all of their inputs exist.
 const ignored = rust && pg && source;
-// The Rust tests alone need no guests, bundles or separate executables.
-const onlyRust = profiles.size === 1 && profiles.has("rust");
+// These need no guests, bundles or separate executables of the workspace.
+const onlyRust = [...profiles].every((name) =>
+  ["rust", "worker"].includes(name),
+);
 if (!values["no-build"]) {
   if (!onlyRust)
     cargo(
@@ -466,6 +470,14 @@ if (profiles.has("versions"))
     "versions/matrix.mjs",
     "--reuse",
   );
+if (profiles.has("worker")) {
+  lane = BUILD;
+  js(
+    "Store in a Durable Object",
+    "crates/ph-store-object/tests/workerd.mjs",
+    ...(values["no-build"] ? ["--no-build"] : []),
+  );
+}
 if (profiles.has("browser")) {
   lane = BUILD;
   if (!values["no-build"]) {

@@ -103,6 +103,29 @@ jobs:
           "TEMP=$temp", "TMP=$temp" >> $env:GITHUB_ENV
       - run: npm run verify -- rust --keep-going
 
+  # workerd is the runtime of Cloudflare Workers. It needs no account.
+  worker:
+    name: Store in a Durable Object
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: worker
+          save-cache: true
+      - name: wasm-bindgen version
+        id: bindgen
+        run: |
+          version="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+      - run: npm run verify -- worker
+
   # A new advisory must not stop unrelated work, so the nightly workflow has them.
   dependencies:
     name: Licenses and sources of dependencies
@@ -129,7 +152,7 @@ jobs:
   required:
     name: required
     if: always()
-    needs: [check, dependencies, rust, hosts, macos, windows]
+    needs: [check, dependencies, rust, hosts, macos, windows, worker]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
