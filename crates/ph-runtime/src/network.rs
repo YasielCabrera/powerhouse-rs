@@ -6,10 +6,8 @@ use ph_sync_graphql::Graphql;
 use serde::{Deserialize, Serialize};
 use std::{future::Future, time::Duration};
 
-#[cfg(feature = "native")]
-mod native;
-#[cfg(feature = "native")]
-pub use native::{PeerSession, SyncReport};
+mod session;
+pub use session::{PeerSession, SyncReport};
 
 /// Channel IDs survive restarts. A change of endpoint must allocate a fresh
 /// ID. Authentication secrets never enter the channel or config file.

@@ -1,15 +1,19 @@
 //! Sessions with a peer that also exchange files.
 use super::Peer;
 use crate::Runtime;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_attachments::{Replica, Service, TransferMode, TransferReport};
-use ph_rt::duty::Budget;
+use ph_rt::{
+    JoinHandle,
+    duty::{Budget, CancellationToken},
+    time::{Instant, timeout as ended_within},
+};
 use ph_sync::{Exchange, Remote, SyncManager};
 use ph_sync_graphql::Graphql;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::sync::Mutex;
 
 /// The name in the log, which filters of operators use.
 const LOG: &str = "ph_runtime::network";
@@ -83,10 +87,14 @@ pub struct PeerSession {
     transfers: Arc<Mutex<Option<Transfers>>>,
 }
 /// A large file can take longer than one exchange of operations.
-struct Transfers(JoinHandle<Result<TransferReport>>);
+struct Transfers {
+    /// None after a stop.
+    ended: JoinHandle<Option<Result<TransferReport>>>,
+    stop: CancellationToken,
+}
 impl Drop for Transfers {
     fn drop(&mut self) {
-        self.0.abort();
+        self.stop.cancel();
     }
 }
 
@@ -156,7 +164,7 @@ impl PeerSession {
         files: Duration,
         budget: &Budget,
     ) -> Result<SyncReport> {
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let operations = self
             .manager
             .sync_within(&self.remote, &self.transport, timeout, budget)
@@ -175,15 +183,22 @@ impl PeerSession {
             };
             let running = transfers.get_or_insert_with(|| {
                 let service = service.clone();
-                Transfers(tokio::spawn(
-                    async move { service.reconcile(&channel).await },
-                ))
+                let stop = CancellationToken::new();
+                let stopped = stop.clone();
+                let work = async move {
+                    let work = service.reconcile(&channel);
+                    stopped.run_until_cancelled(work).await
+                };
+                Transfers {
+                    ended: ph_rt::spawn(work),
+                    stop,
+                }
             });
-            let ended = tokio::time::timeout(wait, &mut running.0);
+            let ended = ended_within(wait, &mut running.ended);
             match budget.stop().run_until_cancelled(ended).await {
                 Some(Ok(report)) => {
                     *transfers = None;
-                    report??
+                    report?.context("the transfers were stopped")??
                 }
                 _ => TransferReport {
                     pending: 1,
@@ -204,19 +219,8 @@ impl PeerSession {
     /// End the transfers that still run.
     pub async fn stop(&self) {
         if let Some(mut running) = self.transfers.lock().await.take() {
-            running.0.abort();
-            let _ = (&mut running.0).await;
-        }
-    }
-}
-
-impl Runtime {
-    /// The native desktop and CLI share this per-profile content cache.
-    pub fn attachment_cache(&self) -> Result<Service> {
-        if self.config.memory {
-            Ok(Service::memory(self.reactor().clone()))
-        } else {
-            Service::filesystem(self.reactor().clone(), self.config.attachments())
+            running.stop.cancel();
+            let _ = (&mut running.ended).await;
         }
     }
 }

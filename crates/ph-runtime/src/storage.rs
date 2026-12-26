@@ -1,7 +1,7 @@
 //! Find out what a data directory or a database holds before this port writes
 //! to it. A TypeScript server uses the same settings and other formats, so a
 //! moved server would otherwise start empty beside its own documents.
-use crate::{Config, StoreInUse};
+use crate::{Config, Runtime, StoreInUse, attachments::Service};
 use anyhow::{Context, Result, bail, ensure};
 use ph_identity::private;
 use ph_store::Store;
@@ -297,5 +297,15 @@ impl Config {
             bail!("rebuild with the postgres feature to use {name}");
         }
         Ok(Arc::new(self.open_sqlite().await?))
+    }
+}
+impl Runtime {
+    /// The native desktop and CLI share this per-profile content cache.
+    pub fn attachment_cache(&self) -> Result<Service> {
+        if self.config.memory {
+            Ok(Service::memory(self.reactor().clone()))
+        } else {
+            Service::filesystem(self.reactor().clone(), self.config.attachments())
+        }
     }
 }
