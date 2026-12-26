@@ -15,5 +15,5 @@ ph-wire = { path = "../ph-wire" }
 url="2.5"
 sysinfo = {version="0.39.6",default-features=false,features=["system"]}
 uuid.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tempfile.workspace = true

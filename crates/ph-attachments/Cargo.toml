@@ -17,9 +17,9 @@ ph-store = { path = "../ph-store" }
 ph-wire = { path = "../ph-wire" }
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
-axum.workspace = true
-reqwest.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+axum = { workspace = true, features = ["default", "ws"] }
+reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 futures.workspace = true
 bytes.workspace = true
 sha2.workspace = true
@@ -38,4 +38,4 @@ s3 = ["object_store/aws"]
 [dev-dependencies]
 tempfile.workspace = true
 ph-examples = {path="../ph-examples"}
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

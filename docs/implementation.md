@@ -193,6 +193,7 @@ Each link opens the implementation. Internal database keys, service handles, sch
 
 - **Model behavior** starts with a portable case. Run it on every enabled host. Publish new versions with the migration cases and the existing history chain.
 - **Reactor or store logic** starts with an observable history. Compare cold replay, interrupted jobs and the durable view. Add a storage adapter by satisfying the [store contract](../crates/ph-store/README.md) and its failure tests.
+- **Portable crates** also run as WebAssembly. The step `Portable crates` of [`npm run verify -- rust`](qualification.md#reproduce-the-checks) compiles them, and [its list](../scripts/verify.mjs) names them. Take tasks, timers and the clock from [ph-rt](../crates/ph-rt/src/lib.rs), and ask in the manifest of a crate only for the features that it uses. Put what needs an operating system in a section of the manifest for native targets, or behind a feature `native` that is on by default.
 - **Network changes** need both peer roles and an old peer. Keep tests for missing replies, stale acknowledgements, denial and replay. A change to a wire rule needs a reviewed new contract release.
 - **Application capabilities** belong behind a public client or service boundary. A resolver, processor, editor or assistant tool has only the capabilities its host exposes. Test with denied data as well as an administrator.
 

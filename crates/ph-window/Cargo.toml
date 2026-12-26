@@ -16,8 +16,8 @@ ph-packages = { path = "../ph-packages" }
 ph-host = { path = "../ph-host" }
 ph-connect = { path = "../ph-connect" }
 clap.workspace = true
-tokio.workspace = true
-axum.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+axum = { workspace = true, features = ["default", "ws"] }
 tempfile.workspace = true
 ph-switchboard = { path = "../ph-switchboard", default-features = false }
 
@@ -25,3 +25,6 @@ ph-switchboard = { path = "../ph-switchboard", default-features = false }
 binary = "ph-window"
 productName = "Powerhouse Connect"
 identifier = "dev.powerhouse.connect"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net"] }

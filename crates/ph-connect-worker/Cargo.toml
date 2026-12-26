@@ -51,4 +51,4 @@ hex.workspace=true
 [dev-dependencies]
 ph-store = { path = "../ph-store" }
 ph-examples={path="../ph-examples"}
-tokio.workspace=true
+tokio = { workspace = true, features = ["rt"] }

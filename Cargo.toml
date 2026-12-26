@@ -9,6 +9,8 @@ edition = "2024"
 publish = false
 license = "AGPL-3.0-only"
 
+# Many crates also run as WebAssembly. A feature that needs an operating system,
+# such as `net` of tokio, is therefore not here. A crate asks for what it uses.
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"
@@ -17,7 +19,7 @@ async-graphql-axum = "7.2"
 async-graphql-parser = "7.2"
 async-graphql-value = "7.2"
 async-stream = "0.3"
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", default-features = false }
 base64 = "0.22"
 bs58 = "0.5"
 bytes = "1"
@@ -31,7 +33,7 @@ hmac = "0.12"
 zeroize = "1"
 mimalloc = "0.1.52"
 p256 = { version = "0.13", features = ["ecdsa"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "query"] }
+reqwest = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_json_canonicalizer = "0.3"
@@ -40,8 +42,8 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 toml_edit = "0.25"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal", "fs", "io-util", "process"] }
-tower-http = { version = "0.6", features = ["cors", "trace", "limit"] }
+tokio = "1"
+tower-http = "0.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "v7", "js"] }

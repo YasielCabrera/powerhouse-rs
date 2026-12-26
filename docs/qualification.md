@@ -108,7 +108,7 @@ npm run test:contracts
 | --- | --- |
 | `build` | Compile the workspace, model guests, Rust web editor, QuickJS bundle and definitions. |
 | `core` | Includes model hosts, store contracts, local Reactor, portable cases and intentional failure controls. |
-| `rust`, `hosts` | The two halves of `core`: the Rust workspace tests, and everything else. They let two machines share the work. `hosts` also runs the workflow tests that a plain `cargo test` ignores, because they need the npm packages and the `ph-rs` program. |
+| `rust`, `hosts` | The two halves of `core`: the Rust workspace tests with a check that the portable crates compile for WebAssembly, and everything else. They let two machines share the work. `hosts` also runs the workflow tests that a plain `cargo test` ignores, because they need the npm packages and the `ph-rs` program. |
 | `interop` | Launches loopback peers with isolated stores. Standalone npm imports use the cache populated by `npm ci`. |
 | `source` | Set `PH_TS_SOURCE` to a prepared TypeScript checkout. Include installed dependencies, `packages/host-core/dist` and the built `clis/ph-run/dist` runners. |
 | `postgres` | Put PostgreSQL server tools including `initdb`, `pg_ctl` and `pg_basebackup` on `PATH`. The tests create temporary clusters, on Unix with a socket and on Windows on a free port of `127.0.0.1` with a random password. Run as an unprivileged user. PostgreSQL 18 was used in the rehearsal. |
