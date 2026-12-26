@@ -11,22 +11,25 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+anyhow.workspace = true
 futures.workspace = true
 ph-rt = { path = "../ph-rt" }
+ph-sdk = { path = "../ph-sdk" }
+ph-store = { path = "../ph-store" }
+serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
 tracing.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 js-sys = "0.3"
 ph-api = { path = "../ph-api", default-features = false }
 ph-runtime = { path = "../ph-runtime", default-features = false }
-ph-sdk = { path = "../ph-sdk" }
 ph-store-object = { path = "../ph-store-object" }
 ph-switchboard = { path = "../ph-switchboard", default-features = false }
 send_wrapper = { version = "0.6", features = ["futures"] }
-serde_json.workspace = true
 tower = { version = "0.5", features = ["util"] }
 # The workspace asks for a filter that reads the environment.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
@@ -38,5 +41,4 @@ web-sys = { version = "0.3", features = [
 ] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-anyhow.workspace = true
 tokio = { workspace = true, features = ["rt", "test-util"] }

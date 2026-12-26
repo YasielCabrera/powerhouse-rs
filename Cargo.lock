@@ -6701,6 +6701,7 @@ name = "ph-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "futures",
  "js-sys",
@@ -6708,9 +6709,11 @@ dependencies = [
  "ph-rt",
  "ph-runtime",
  "ph-sdk",
+ "ph-store",
  "ph-store-object",
  "ph-switchboard",
  "send_wrapper",
+ "serde",
  "serde_json",
  "tokio",
  "tower",

@@ -7,32 +7,72 @@ import module from "./ph_worker.wasm";
 /** What the Worker in front gets instead of the reason. */
 const NOT_STARTED = "the server did not start";
 
+/**
+ * Why the last program of an object ended itself, and the work that ran then. The next one starts in the
+ * same isolate and then reads it. A kill, a move and a new version begin an
+ * isolate without it, so they never count as a crash. The database could not
+ * keep it, because the platform undoes the writes of a turn that ends so.
+ */
+const crashes = new Map();
+
 /** One Switchboard. Its store is the SQLite database of the object. */
 export class Switchboard extends DurableObject {
   /** The program and its raw functions, for a class that extends this one. */
   server;
   exports;
+  /** After a start that failed, in milliseconds. */
+  pause = 10 * 60_000;
 
   constructor(ctx, env) {
     super(ctx, env);
+    const name = ctx.id.toString();
+    let work;
     // Waiting requests then fail at once, and the next one starts a new object.
     const abort = (reason) => {
       console.error(`The server ended: ${reason}`);
+      // The errors that follow the first one are only its result.
+      if (!crashes.has(name))
+        crashes.set(name, { crash: String(reason), work });
       ctx.abort(reason);
     };
     ctx.blockConcurrencyWhile(async () => {
+      const alarm = await ctx.storage.getAlarm();
       try {
         // Objects of one class can share an isolate, and a task of one must
         // never use the storage of another. So each has its own instance.
         const { Server, exports } = instance(module, abort);
         this.exports = exports;
         const settings = JSON.stringify(env.PH_CONFIG ?? {});
-        this.server = await Server.open(ctx.storage, settings, env, abort);
+        const host = {
+          abort,
+          runs: (now) => (work = now),
+          alarm: alarm ?? undefined,
+          ...crashes.get(name),
+        };
+        crashes.delete(name);
+        const storage = this.storage(ctx.storage);
+        this.server = await Server.open(storage, settings, env, host);
       } catch (error) {
         console.error(`The server did not start: ${error?.message ?? error}`);
+        // The platform gives up an alarm after some errors. The work must go on
+        // when somebody has corrected the settings.
+        if (alarm !== null) {
+          await ctx.storage.setAlarm(Date.now() + this.pause);
+          await ctx.storage.sync();
+        }
         throw Error(NOT_STARTED);
       }
     });
+  }
+
+  /** The storage for the program. A test puts its own functions around it. */
+  storage(storage) {
+    return storage;
+  }
+
+  /** The platform calls this, also when no request comes. */
+  async alarm() {
+    await this.server.alarm();
   }
 
   async fetch(request) {

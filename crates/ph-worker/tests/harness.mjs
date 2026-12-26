@@ -1,9 +1,16 @@
 // What the tests of the Worker share. Each check has a process of workerd and
 // a disk of its own.
-import { mkdtempSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { globSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { buildAndSignCredential } from "@renown/sdk";
+import { MemoryKeyStorage, RenownCryptoBuilder } from "@renown/sdk/node";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { bundle, out } from "../js/build.mjs";
 import { key, start } from "../js/local.mjs";
 
@@ -14,7 +21,9 @@ export const OPEN = {
   server: { allowPublicOpen: true },
   authorization: { policy: "OPEN" },
 };
-export const CREATE = `mutation { Sprint { createDocument(name: "Release") { id } } }`;
+export const CREATE = `mutation ($parent: String) {
+  Sprint { createDocument(name: "Release", parentIdentifier: $parent) { id } }
+}`;
 export const EDIT = `mutation ($id: String!, $actions: [JSONObject!]!) {
   mutateDocument(documentIdentifier: $id, actions: $actions) { id }
 }`;
@@ -28,6 +37,16 @@ export const rename = (name) => [
   { type: "RENAME_SPRINT", scope: "global", input: { name } },
 ];
 
+/** Looks again and again, until this is true. */
+export async function until(what, condition, seconds = 40) {
+  const end = performance.now() + seconds * 1000;
+  while (!(await condition())) {
+    if (performance.now() > end)
+      throw Error(`Not after ${seconds} seconds: ${what}`);
+    await delay(20);
+  }
+}
+
 /** A Worker that can be killed and started again on the same disk. */
 export class Host {
   constructor(settings, secrets) {
@@ -36,6 +55,8 @@ export class Host {
     this.file = basename(this.disk) + ".capnp";
     this.settings = settings;
     this.secrets = secrets;
+    /** For each request, for example a token. */
+    this.headers = {};
   }
   async start() {
     this.server = await start({
@@ -59,8 +80,31 @@ export class Host {
   fetch(path, { object, headers, ...init } = {}) {
     return fetch(this.server.url + path, {
       signal: AbortSignal.timeout(60_000),
-      headers: { ...headers, ...(object ? { "x-test-object": object } : {}) },
+      headers: {
+        ...this.headers,
+        ...headers,
+        ...(object ? { "x-test-object": object } : {}),
+      },
       ...init,
+    });
+  }
+  async text(path) {
+    return (await this.fetch(path)).text();
+  }
+  /** The jobs on the disk that did not end. The server must not run. */
+  waiting() {
+    const files = globSync("**/*.sqlite", { cwd: this.disk });
+    return files.flatMap((file) => {
+      const database = new DatabaseSync(join(this.disk, file));
+      try {
+        const query = `SELECT entry_key FROM ph_store_kv
+          WHERE namespace = 'reactor.queue' AND payload IS NOT NULL`;
+        const own = `SELECT 1 FROM sqlite_schema WHERE name = 'ph_store_kv'`;
+        if (!database.prepare(own).get()) return [];
+        return database.prepare(query).all();
+      } finally {
+        database.close();
+      }
     });
   }
   async json(path, init) {
@@ -82,8 +126,9 @@ export class Host {
   usage(object) {
     return this.json("/test/usage", { object });
   }
-  async create(init) {
-    return (await this.query(CREATE, {}, init)).Sprint.createDocument.id;
+  async create({ parent, ...init } = {}) {
+    const created = await this.query(CREATE, { parent }, init);
+    return created.Sprint.createDocument.id;
   }
   edit(id, name, init) {
     return this.query(EDIT, { id, actions: rename(name) }, init);
@@ -119,6 +164,42 @@ export class Host {
   }
 }
 
+/** The ID of a new drive. */
+export async function drive(host) {
+  const created = await host.query(
+    `mutation { createEmptyDocument(documentType: "powerhouse/reactor-drive") { id } }`,
+  );
+  return created.createEmptyDocument.id;
+}
+
+/** A service that confirms the credential of one account. */
+export async function renown(run) {
+  const wallet = privateKeyToAccount(generatePrivateKey());
+  const keys = await new RenownCryptoBuilder()
+    .withKeyPairStorage(new MemoryKeyStorage())
+    .build();
+  const credential = await buildAndSignCredential({
+    signTypedData: (args) => wallet.signTypedData(args),
+    address: wallet.address,
+    chainId: 1,
+    app: "Member",
+    appId: keys.did,
+  });
+  const server = createServer((_, answer) => {
+    answer.writeHead(200, { "content-type": "application/json" });
+    answer.end(JSON.stringify({ credential }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const url = `http://127.0.0.1:${server.address().port}`;
+    const token = await keys.getBearerToken(wallet.address, { expiresIn: 300 });
+    await run(url, wallet.address, `Bearer ${token}`);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
 const failures = [];
 export async function check(name, settings, run, secrets = {}) {
   const host = new Host(settings, {
