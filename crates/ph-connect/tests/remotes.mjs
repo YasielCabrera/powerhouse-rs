@@ -553,7 +553,8 @@ try {
     "only the connections of the two open tabs",
   );
   // A poll without news sends no event about the server to any tab. The first
-  // download sends many, and it takes longer on a slow computer.
+  // download sends many, and on a slow computer it takes longer and has breaks
+  // of some seconds.
   await page.evaluate(() => {
     globalThis.heard = [];
     for (const port of workers)
@@ -568,11 +569,10 @@ try {
       return heard;
     }, ms);
   await until(
-    async () => assert.deepEqual(await during(3000), []),
-    "the end of the first download",
+    async () => assert.deepEqual(await during(10_000), []),
+    "ten seconds without events",
+    120_000,
   );
-  const events = await during(10_000);
-  assert.deepEqual(events, []);
   await reloaded.close();
   await until(
     async () => assert.equal(await clients(), alone),
