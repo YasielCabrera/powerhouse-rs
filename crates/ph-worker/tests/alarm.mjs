@@ -100,6 +100,10 @@ const steps = [false, true].map((kill) =>
       await until("the end of the step", () => count(host, "step ended"));
       const time = performance.now() - started;
       assert(time > 4500, `it ended after ${time} ms`);
+      // A kill in the middle of an alarm moves everything to the next one, and
+      // then the step can end first.
+      if (kill)
+        await until("the other duty", () => count(host, "often ran") >= 3);
       // One that always fails holds up nobody, and does not run all the time.
       const [often, broken] = ["often ran", "broken ran"].map((line) =>
         count(host, line),
