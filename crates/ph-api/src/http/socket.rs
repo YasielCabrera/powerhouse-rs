@@ -210,6 +210,11 @@ impl Connection {
     pub fn host(&self) -> &Host {
         &self.api.host
     }
+    /// Whether the host has to stay awake until the end of this subscription,
+    /// because it could not begin again.
+    pub fn holds_state(&self, request: &mut Request) -> bool {
+        self.api.holds_state(request)
+    }
     /// The state of a new connection.
     pub fn session(&self) -> Session {
         Session::new(self.protocol, self.limit())

@@ -8,7 +8,7 @@ use async_graphql::{
     },
 };
 use async_graphql_parser::types::{
-    BaseType, FieldDefinition, InputValueDefinition, Type, TypeDefinition, TypeKind,
+    BaseType, FieldDefinition, InputValueDefinition, Selection, Type, TypeDefinition, TypeKind,
     TypeSystemDefinition,
 };
 use async_graphql_value::{ConstValue, Name};
@@ -62,6 +62,11 @@ pub trait Subgraph: Send + Sync + 'static {
         value["__typename"].as_str().map(str::to_owned)
     }
     fn custom_field(&self, _parent_type: &str, _field: &str) -> bool {
+        false
+    }
+    /// Whether a subscription has a state that only its running code knows. It
+    /// then cannot begin again after the host slept.
+    fn holds_state(&self) -> bool {
         false
     }
     async fn resolve(&self, ctx: &RequestContext, request: FieldRequest) -> Result<Value>;
@@ -227,6 +232,32 @@ impl Api {
             .read()
             .map(|c| c.graphs.keys().cloned().collect())
             .unwrap_or_default()
+    }
+    /// Whether this request may subscribe to a graph that
+    /// [holds a state](Subgraph::holds_state).
+    pub fn holds_state(&self, request: &mut async_graphql::Request) -> bool {
+        let Ok(document) = crate::text::parse(request) else {
+            return false;
+        };
+        let mut names = BTreeSet::new();
+        let operations = document.operations.iter();
+        let mut open: Vec<_> = operations.map(|(_, o)| &o.node.selection_set).collect();
+        let fragments = document.fragments.values();
+        open.extend(fragments.map(|fragment| &fragment.node.selection_set));
+        while let Some(set) = open.pop() {
+            for selection in &set.node.items {
+                match &selection.node {
+                    Selection::Field(field) => {
+                        names.insert(field.node.name.node.as_str());
+                    }
+                    Selection::InlineFragment(inline) => open.push(&inline.node.selection_set),
+                    Selection::FragmentSpread(_) => {}
+                }
+            }
+        }
+        let compiled = self.compiled.read().unwrap_or_else(|e| e.into_inner());
+        let mut graphs = compiled.graphs.values().filter(|graph| graph.holds_state());
+        graphs.any(|graph| names.iter().any(|n| graph.custom_field("Subscription", n)))
     }
     pub fn schema(&self, route: &str) -> Result<gql::Schema> {
         self.compiled
