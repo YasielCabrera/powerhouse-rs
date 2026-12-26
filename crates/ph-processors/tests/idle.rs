@@ -1,4 +1,7 @@
 //! A processor without work costs nothing, also after many purges.
+use crate::every;
+use crate::watched;
+use every::{FILE, Log, client, delete, goal, received, runner};
 use ph_processors::{CancellationToken, Commit, Delivery, Processor, Result, Runner, Value, json};
 use ph_rt::duty::{Budget, Duty, Next};
 use ph_sdk::{Client, DocumentKey, reactor::MemoryStore, system_models::DRIVE};
@@ -6,11 +9,6 @@ use std::{
     sync::{Arc, Mutex, atomic::Ordering::SeqCst},
     time::Duration,
 };
-#[path = "common/every.rs"]
-mod every;
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
-use every::{FILE, Log, client, delete, goal, received, runner};
 use watched::{Watched, Work};
 
 async fn erased(client: &Client) -> Result<DocumentKey> {

@@ -1,6 +1,5 @@
 //! The clean-up in passes of one item, each perhaps in a new process.
-#[macro_use]
-mod store;
+use crate::store::{self, over_all_forms};
 use anyhow::Result;
 use ph_attachments::{Options, Service};
 use ph_rt::{

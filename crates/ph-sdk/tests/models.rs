@@ -1,11 +1,10 @@
 //! Restart a host whose installed models no longer fit its stored documents.
+use crate::idle;
 use anyhow::Result;
 use ph_model::{Model, json};
 use ph_sdk::{
     Action, Admission, Client, GLOBAL, ModelPolicy, Reactor, Registry, check_models, model_set,
 };
-#[path = "../../ph-reactor/tests/idle/mod.rs"]
-mod idle;
 
 /// Open the same store with other models, as a restart does.
 fn restart(client: &Client, models: Vec<Model>) -> Result<Client> {

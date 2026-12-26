@@ -1,6 +1,6 @@
 //! `ph-rs publish`, `ph-rs unpublish` and `ph-rs registry-login` with a
 //! registry on this computer. npm has its own empty configuration here.
-mod registry;
+use crate::registry;
 
 use anyhow::{Context, Result, ensure};
 use ph_packages::{Artifact, ExtensionEntry, PackageManifest};

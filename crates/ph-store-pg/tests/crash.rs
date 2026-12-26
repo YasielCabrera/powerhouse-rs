@@ -1,9 +1,7 @@
 //! Exercise the real SQLite and Postgres transaction paths. The parent
 //! interrupts only a child executing this test binary on an isolated store.
 
-#[path = "support/standby.rs"]
-mod standby;
-mod support;
+use crate::support;
 use anyhow::{Context, Result, bail, ensure};
 use ph_reactor::{
     Action, Admission, Config, Creation, DocumentKey, Job, JobStatus, Reactor, Store,

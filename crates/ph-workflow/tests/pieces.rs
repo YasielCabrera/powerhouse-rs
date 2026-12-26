@@ -1,4 +1,5 @@
 //! The host side of the piece context, with a fixture piece in a real worker.
+use crate::support;
 use anyhow::{Context, Result};
 use ph_extensions::{NodeOptions, PackageEntry};
 use ph_store::Store;
@@ -9,8 +10,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-#[allow(dead_code)]
-mod support;
 use support::*;
 
 const PIECE: &str = "@test/piece";

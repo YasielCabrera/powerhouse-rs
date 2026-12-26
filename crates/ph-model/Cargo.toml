@@ -2,6 +2,7 @@
 name = "ph-model"
 version = "0.1.0"
 edition = "2024"
+autotests = false
 publish = false
 license.workspace = true
 
@@ -23,3 +24,7 @@ thiserror = "2"
 unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", default-features = false, features = ["v5"] }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

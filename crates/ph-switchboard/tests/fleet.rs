@@ -1,6 +1,7 @@
 //! Several processes of the real server with `node.instances` "many" on one
 //! PostgreSQL database. Each has a folder of its own, so they share only the
 //! database, the settings and the key.
+use crate::support;
 use anyhow::{Context, Result, ensure};
 use ph_identity::{Claims, Credentials};
 use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
@@ -19,16 +20,13 @@ use std::{
     },
     time::Duration,
 };
+use support::Cluster;
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     time::{Instant, sleep, timeout},
 };
-#[allow(dead_code, reason = "the other tests use the rest")]
-#[path = "../../ph-store-pg/tests/support/mod.rs"]
-mod support;
-use support::Cluster;
 
 /// The first start of a package reads many npm modules. On a slow disk that
 /// alone can take a minute.

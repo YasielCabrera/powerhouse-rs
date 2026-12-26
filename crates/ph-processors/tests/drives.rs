@@ -1,5 +1,8 @@
 //! A factory has one processor for each drive, and each of them gets the
 //! operations of the whole server that its filter selects.
+use crate::every;
+use crate::watched;
+use every::{FILE, Log, client, delete, goal, link, received, runner, runner_with};
 use ph_processors::{Result, json};
 use ph_sdk::{
     Action, DocumentKey,
@@ -8,11 +11,6 @@ use ph_sdk::{
 };
 use ph_store::Store;
 use std::{sync::Arc, time::Duration};
-#[path = "common/every.rs"]
-mod every;
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
-use every::{FILE, Log, client, delete, goal, link, received, runner, runner_with};
 use watched::Watched;
 
 #[tokio::test]

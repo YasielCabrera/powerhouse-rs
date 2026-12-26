@@ -1,0 +1,29 @@
+//! All integration tests of this crate in one program, which links once.
+
+mod ahead;
+mod check;
+mod crashes;
+mod decided;
+mod groups;
+mod growth;
+mod idle;
+mod imports;
+mod keyframes;
+mod late;
+mod links;
+mod pages;
+mod protocol;
+mod reactor;
+mod receipts;
+mod recent;
+mod refused;
+mod retries;
+mod scheduler;
+mod signatures;
+mod states;
+mod targets;
+mod unnamed;
+mod upgrades;
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+mod workflow_models;

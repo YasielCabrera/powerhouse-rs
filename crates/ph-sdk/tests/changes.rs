@@ -6,8 +6,7 @@ use ph_store::MemoryStore;
 use serde_json::json;
 use std::sync::{Arc, atomic::Ordering::SeqCst};
 
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
+use crate::watched;
 use watched::Watched;
 
 #[tokio::test]

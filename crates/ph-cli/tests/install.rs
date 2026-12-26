@@ -1,6 +1,6 @@
 //! `ph-rs install`, `ph-rs list` and `ph-rs uninstall` against a local
 //! registry, up to a server that has the package and then lacks it.
-mod registry;
+use crate::registry;
 
 use anyhow::{Context, Result, ensure};
 use registry::{Project, Server, registry};

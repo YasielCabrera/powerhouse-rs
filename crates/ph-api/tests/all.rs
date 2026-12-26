@@ -1,0 +1,27 @@
+//! All integration tests of this crate in one program, which links once.
+
+mod accounts;
+mod administration;
+mod answers;
+mod arguments;
+mod composition;
+mod connections;
+mod drive_link;
+mod drives;
+mod graph;
+mod hosts;
+mod licensed;
+mod members;
+#[path = "../../ph-runtime/tests/common/outage.rs"]
+mod outage;
+mod outages;
+mod permissions;
+mod polls;
+mod query_limits;
+mod readiness;
+mod shared;
+mod sockets;
+mod streams;
+mod turns;
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;

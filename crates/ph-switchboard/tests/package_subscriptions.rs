@@ -1,14 +1,12 @@
 //! All subscriptions of a package run in its one process, and none of them can
 //! harm another.
+use crate::probe;
+use crate::socket;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
-use std::{collections::BTreeSet, time::Duration};
-#[path = "support/probe.rs"]
-mod probe;
-#[path = "support/socket.rs"]
-mod socket;
 use probe::{Probe, Server, until};
+use serde_json::{Value, json};
 use socket::Socket;
+use std::{collections::BTreeSet, time::Duration};
 
 fn probe() -> Result<Probe> {
     let mut probe = Probe::new()?;

@@ -1,11 +1,10 @@
 //! A package subgraph that fails is left out by name, and the others run.
+use crate::probe;
 use anyhow::{Context, Result, ensure};
 use ph_runtime::{AppKey, Claims, now};
 use ph_switchboard::{Builder, Config};
-use serde_json::{Value, json};
-#[path = "support/probe.rs"]
-mod probe;
 use probe::{Probe, Server};
+use serde_json::{Value, json};
 
 async fn get(server: &Server, path: &str) -> Result<(u16, String)> {
     let response = reqwest::get(format!("{}{path}", server.url())).await?;

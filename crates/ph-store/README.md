@@ -93,7 +93,7 @@ Pages contain 1 to 10,000 rows. Counters fit a signed 64-bit database integer. J
 cargo test -p ph-store -p ph-store-sqlite
 cargo check -p ph-store --target wasm32-unknown-unknown
 npm run verify -- worker
-cargo test -p ph-store-pg --test postgres -- --include-ignored
+cargo test -p ph-store-pg --test all -- --include-ignored postgres::
 ```
 
 `cargo test -p ph-store` also runs the contract on the embedded store, with a native SQLite that refuses what a Durable Object refuses. `npm run verify -- worker` runs it inside a real Durable Object of the local runtime `workerd`. It needs the [wasm-bindgen CLI](../../docs/qualification.md#reproduce-the-checks), and no account.

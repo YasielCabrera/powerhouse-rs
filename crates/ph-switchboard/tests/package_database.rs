@@ -1,12 +1,9 @@
 //! A package has a database without any setting, and keeps it to itself.
+use crate::probe;
+use crate::support;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
-#[path = "support/probe.rs"]
-mod probe;
 use probe::{Probe, Server, until};
-#[allow(dead_code)]
-#[path = "../../ph-store-pg/tests/support/mod.rs"]
-mod support;
+use serde_json::{Value, json};
 
 const PACKAGES: [&str; 2] = ["@team/probe", "@team/other"];
 

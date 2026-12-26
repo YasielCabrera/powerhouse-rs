@@ -2,6 +2,7 @@
 name = "ph-cli"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -55,3 +56,7 @@ image = { version = "0.25", default-features = false, features = ["ico","png"] }
 [[bin]]
 name = "ph-rs"
 path = "src/main.rs"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

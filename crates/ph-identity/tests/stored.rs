@@ -1,6 +1,8 @@
 //! The credentials of a server, in a file and in its store. Both forms must
 //! give the same answers.
 #![cfg(all(feature = "wallet", not(target_arch = "wasm32")))]
+use crate::outage;
+use outage::Outage;
 use ph_identity::{
     AppKey, Claims, Credentials, Enrollment, IdentityError, ProfileUpdate, Records, RenownAuth,
     Wallet, store_account, stored_account, take_over,
@@ -12,9 +14,6 @@ use std::{
     sync::{Arc, atomic::Ordering::SeqCst},
     time::{SystemTime, UNIX_EPOCH},
 };
-#[path = "../../ph-runtime/tests/common/outage.rs"]
-mod outage;
-use outage::Outage;
 
 type Result<T, E = IdentityError> = std::result::Result<T, E>;
 const NOW: i64 = 1_800_000_000;

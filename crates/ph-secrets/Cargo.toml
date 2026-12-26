@@ -2,6 +2,7 @@
 name = "ph-secrets"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -26,3 +27,7 @@ getrandom = { version = "0.2", features = ["js"] }
 [dev-dependencies]
 tempfile.workspace=true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 #[allow(dead_code)]
-mod support;
+use crate::support;
 use support::{Log, ended, until};
 
 fn step(id: &str, action: &str, config: Value) -> Value {
@@ -1836,8 +1836,7 @@ async fn a_settled_step_is_not_repeated_after_a_rerun_that_did_not_reach_it() ->
     Ok(())
 }
 
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
+use crate::watched;
 use watched::Watched;
 
 /// Each of these changes a row that a run also changes while it is at work.

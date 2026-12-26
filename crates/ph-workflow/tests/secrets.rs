@@ -1,12 +1,11 @@
 //! Steps get the real values of secrets. The history, the answers and the
 //! store do not have them in clear text.
+use crate::support;
 use anyhow::{Context, Result};
 use ph_secrets::{MasterKey, RUN_VALUES, Vault};
 use ph_store::{Commit, MemoryStore, Store};
 use ph_workflow::*;
 use std::sync::{Arc, Mutex};
-#[allow(dead_code)]
-mod support;
 use support::{Log, ended, flow, until};
 
 const PASSWORD: &str = "correct-horse-battery";

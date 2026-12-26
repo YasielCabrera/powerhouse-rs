@@ -1,10 +1,9 @@
 //! A scraper reads the metrics of a protected server, and nothing else.
+use crate::probe;
 use anyhow::{Context, Result, ensure};
+use probe::Probe;
 use serde_json::json;
 use std::collections::BTreeMap;
-#[path = "support/probe.rs"]
-mod probe;
-use probe::Probe;
 
 const ADMIN: &str = "0x000000000000000000000000000000000000afaa";
 const TOKEN: &str = "a-token-that-only-the-scraper-has";

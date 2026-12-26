@@ -2,6 +2,7 @@
 name = "ph-processors"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -24,3 +25,7 @@ tokio = { workspace = true, features = ["macros", "sync"] }
 [dev-dependencies]
 ph-examples = { path = "../ph-examples" }
 tokio = {version="1",features=["test-util"]}
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

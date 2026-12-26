@@ -1,9 +1,8 @@
 //! The log of the server has the output of package code.
+use crate::probe;
 use anyhow::{Context, Result, ensure};
-use serde_json::json;
-#[path = "support/probe.rs"]
-mod probe;
 use probe::{Probe, until};
+use serde_json::json;
 
 const SECRET: &str = "probe-secret-4711";
 

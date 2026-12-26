@@ -1,6 +1,6 @@
 //! Uploads and downloads that a host in front does for the service, and the
 //! files that leave a storage with names of its own.
-mod store;
+use crate::store;
 use anyhow::Result;
 use bytes::Bytes;
 use ph_attachments::*;

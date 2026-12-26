@@ -1,4 +1,5 @@
 //! The check of a store names every damaged document, and only those.
+use crate::watched;
 use anyhow::{Context, Result};
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_reactor::{
@@ -10,8 +11,6 @@ use ph_wire::{AUTH, DOCUMENT, GLOBAL, millis_iso, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering::SeqCst};
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
 use watched::Watched;
 
 const KIND: &str = "lab/mix";

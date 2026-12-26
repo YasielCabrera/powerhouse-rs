@@ -2,6 +2,7 @@
 name = "ph-store-pg"
 version = "0.1.0"
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -31,3 +32,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 serde_json = "1"
 tempfile = "3"
 ph-store-sqlite = { path = "../ph-store-sqlite" }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

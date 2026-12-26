@@ -1,3 +1,4 @@
+use crate::support;
 use anyhow::{Context, Result, ensure};
 use ph_identity::AuthorizationPolicy;
 use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
@@ -5,9 +6,6 @@ use ph_sdk::{Action, Propagation, system_models};
 use ph_switchboard::{Builder, Config, runtime::Runtime};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
-#[allow(dead_code)]
-#[path = "../../ph-store-pg/tests/support/mod.rs"]
-mod support;
 fn package(db: Value, processor: bool) -> Result<(tempfile::TempDir, Config)> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")

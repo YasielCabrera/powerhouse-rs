@@ -1,7 +1,5 @@
 //! A server with its identity in its store.
-#[path = "common/outage.rs"]
-#[allow(dead_code, reason = "the other tests use the rest")]
-mod outage;
+use crate::outage;
 use anyhow::{Result, ensure};
 use outage::Outage;
 use ph_identity::{TokenRules, Wallet, store_account};

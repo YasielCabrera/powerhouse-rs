@@ -1,4 +1,7 @@
 //! Start the real binary with a PostgreSQL database.
+use crate::outage;
+use crate::records;
+use crate::support;
 use anyhow::{Context, Result, ensure};
 use ph_switchboard::{Config, workflow::CORE};
 use serde_json::{Value, json};
@@ -7,19 +10,12 @@ use std::{
     process::{Output, Stdio},
     time::Duration,
 };
+use support::Cluster;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
     time::{Instant, sleep, timeout},
 };
-#[path = "../../ph-runtime/tests/common/outage.rs"]
-mod outage;
-#[path = "../../ph-runtime/tests/common/records.rs"]
-mod records;
-#[allow(dead_code, reason = "the other tests use the rest")]
-#[path = "../../ph-store-pg/tests/support/mod.rs"]
-mod support;
-use support::Cluster;
 
 const CREATE: &str =
     r#"mutation{createEmptyDocument(documentType:"powerhouse/reactor-drive"){id}}"#;

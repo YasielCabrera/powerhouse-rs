@@ -1,14 +1,12 @@
 //! A host plugin adds its subgraph to the graph of the server, and decides by
 //! the authorization settings of the server.
+use crate::probe;
+use crate::socket;
 use anyhow::{Context, Result, ensure};
 use ph_runtime::{AppKey, Claims, now};
 use ph_switchboard::Config;
-use serde_json::{Value, json};
-#[path = "support/probe.rs"]
-mod probe;
-#[path = "support/socket.rs"]
-mod socket;
 use probe::{Probe, Server};
+use serde_json::{Value, json};
 use socket::Socket;
 use std::time::Duration;
 

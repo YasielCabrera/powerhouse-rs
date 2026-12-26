@@ -17,8 +17,7 @@ use std::{
     time::Duration,
 };
 
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
+use crate::watched;
 use watched::Watched;
 
 const TIME: Duration = Duration::from_secs(10);

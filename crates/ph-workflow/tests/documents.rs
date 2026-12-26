@@ -15,19 +15,12 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-#[path = "documents/arrival.rs"]
 mod arrival;
-#[path = "documents/clock.rs"]
 mod clock;
-#[path = "documents/connections.rs"]
 mod connections;
-#[path = "documents/drafts.rs"]
 mod drafts;
-#[path = "documents/sign_in.rs"]
 mod sign_in;
-#[allow(dead_code)]
-mod support;
-#[path = "documents/tools.rs"]
+use crate::support;
 mod tools;
 use support::{ended, flow, until};
 

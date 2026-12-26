@@ -45,5 +45,5 @@ cargo test -p ph-model-js --features quickjs
 To exercise the upstream code-first ledger and invoice fixtures without installing or building their monorepo, set `PH_TS_SOURCE` to the separate TypeScript checkout and run
 
 ```sh
-cargo test -p ph-model-js --test checkout -- --ignored
+cargo test -p ph-model-js --test all -- --ignored checkout::
 ```

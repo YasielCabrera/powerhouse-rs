@@ -1,11 +1,10 @@
 //! What a sender of a core webhook gets, and which deliveries start a run.
+use crate::support;
 use anyhow::{Context, Result};
 use hmac::{Hmac, Mac};
 use ph_store::{Commit, MemoryStore, Store};
 use ph_workflow::*;
 use std::sync::Arc;
-#[allow(dead_code)]
-mod support;
 use support::{ended, flow, serve, until};
 
 const KEY: &str = "fixture-secret-webhook-7";

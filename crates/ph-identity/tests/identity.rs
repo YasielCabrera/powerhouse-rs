@@ -1,5 +1,5 @@
+use crate::common;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-mod common;
 use common::{fixture, payload, statement};
 use p256::ecdsa::{Signature, signature::Signer};
 use ph_identity::{

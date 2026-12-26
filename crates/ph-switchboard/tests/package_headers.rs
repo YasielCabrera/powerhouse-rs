@@ -1,9 +1,12 @@
 //! Package code reads the headers of a request on every transport, but never
 //! the credentials of the caller.
+use crate::probe;
+use crate::socket;
 use anyhow::{Context, Result, ensure};
 use futures::{SinkExt, StreamExt};
 use ph_runtime::{AppKey, Claims, now};
 use ph_switchboard::Config;
+use probe::Probe;
 use serde_json::{Value, json};
 use tokio_tungstenite::{
     connect_async,
@@ -13,12 +16,6 @@ use tokio_tungstenite::{
         http::{HeaderName, HeaderValue},
     },
 };
-#[path = "support/probe.rs"]
-mod probe;
-use probe::Probe;
-#[path = "support/socket.rs"]
-#[allow(dead_code)]
-mod socket;
 
 const ADDRESS: &str = "0x000000000000000000000000000000000000bbbb";
 /// What every request sends next to the token of its caller.

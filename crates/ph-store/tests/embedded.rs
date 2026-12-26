@@ -1,6 +1,6 @@
 //! The embedded store on a native SQLite that refuses what a Durable Object
 //! refuses. `crates/ph-store-object/tests` has the same contract in workerd.
-mod common;
+use crate::common;
 
 use futures::executor::block_on;
 use parking_lot::ReentrantMutex;

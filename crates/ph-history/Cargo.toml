@@ -2,6 +2,7 @@
 name = "ph-history"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -18,3 +19,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 ph-examples = { path = "../ph-examples" }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

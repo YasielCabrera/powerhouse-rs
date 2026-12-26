@@ -1,3 +1,4 @@
+use crate::watched;
 use anyhow::Result;
 use ph_sdk::{
     Action, Client, Creation, Filter, GLOBAL, Grant, Principal, Propagation, Reactor, Registry,
@@ -8,8 +9,6 @@ use ph_sdk::{
 use ph_store::MemoryStore;
 use serde_json::json;
 use std::sync::Arc;
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
 use watched::Watched;
 
 fn client() -> Result<Client> {

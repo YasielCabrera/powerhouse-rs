@@ -1,3 +1,4 @@
+use crate::idle;
 use anyhow::Result;
 use ph_rt::duty::{Budget, Next};
 use ph_runtime::{Config, Parts, Registry, Runtime};
@@ -5,8 +6,6 @@ use ph_sdk::{Action, Admission};
 use ph_store::{Commit, MemoryStore, Store};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-#[path = "../../ph-reactor/tests/idle/mod.rs"]
-mod idle;
 
 #[tokio::test]
 async fn stable_signer_recovery_keep_missing_models_read_only_and_fence_old_writer() -> Result<()> {

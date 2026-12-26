@@ -18,8 +18,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[path = "../../ph-runtime/tests/common/outage.rs"]
-mod outage;
+use crate::outage;
 use outage::Outage;
 
 const DAY: i64 = 24 * 60 * 60;

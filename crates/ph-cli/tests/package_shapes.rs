@@ -1,7 +1,7 @@
 //! `ph-rs package add` for packages with the shapes that authors publish: an
 //! import of the own name, code that cannot load, peers that do not match and
 //! models of the earlier format. The registry is local.
-mod registry;
+use crate::registry;
 
 use anyhow::{Context, Result, ensure};
 use registry::{Project, Server, registry};

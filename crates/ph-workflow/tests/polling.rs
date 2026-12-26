@@ -1,4 +1,5 @@
 //! What a polling trigger does with its position and with the items it finds.
+use crate::support;
 use anyhow::{Context, Result};
 use ph_extensions::{NodeOptions, PackageEntry};
 use ph_store::{Commit, Store};
@@ -8,10 +9,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::Semaphore;
-#[allow(dead_code)]
-mod support;
 use support::*;
+use tokio::sync::Semaphore;
 
 const PIECE: &str = "@test/piece";
 struct Connections;

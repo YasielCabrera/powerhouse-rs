@@ -1,12 +1,11 @@
 //! Published Activepieces packages, unmodified, in real workers.
+use crate::support;
 use anyhow::{Context, Result};
 use ph_extensions::{NodeOptions, PackageEntry};
 use ph_workflow::{pieces::Access, *};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
-use tokio::sync::Semaphore;
-#[allow(dead_code)]
-mod support;
 use support::*;
+use tokio::sync::Semaphore;
 
 /// A step that works until somebody lets it end.
 struct Gate(Arc<Semaphore>);

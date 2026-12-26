@@ -1,4 +1,6 @@
 //! The scheduler in passes of one item, and what it costs without work.
+use crate::support;
+use crate::watched;
 use anyhow::{Context, Result};
 use ph_extensions::Task;
 use ph_rt::duty::{Budget, Duty, Next};
@@ -10,11 +12,7 @@ use std::{
     sync::{Arc, atomic::Ordering::SeqCst},
     time::{Duration, SystemTime},
 };
-#[allow(dead_code)]
-mod support;
 use support::{flow, until};
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
 use watched::Watched;
 
 fn step(id: &str, action: &str) -> Value {

@@ -1,6 +1,5 @@
 //! What callers may see and do after the answer of a commit was lost.
-#[path = "../../ph-runtime/tests/common/outage.rs"]
-mod outage;
+use crate::outage;
 use anyhow::Result;
 use futures::{SinkExt, StreamExt};
 use outage::Outage;

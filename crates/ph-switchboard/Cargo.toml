@@ -2,6 +2,7 @@
 name = "ph-switchboard"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -92,3 +93,7 @@ reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 tempfile.workspace = true
 tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

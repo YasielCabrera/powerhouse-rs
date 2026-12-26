@@ -1,19 +1,18 @@
 //! What an operator reads when the server cannot reach or satisfy a peer.
+use crate::probe;
 use anyhow::{Context, Result, ensure};
 use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use ph_identity::AuthorizationPolicy;
 use ph_runtime::{AppKey, Claims, Peer, now};
 use ph_sdk::system_models::DRIVE;
 use ph_switchboard::{Config, Switchboard};
+use probe::{Probe, until};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
-#[path = "support/probe.rs"]
-mod probe;
-use probe::{Probe, until};
 
 const OPERATOR: &str = "0x0000000000000000000000000000000000001234";
 

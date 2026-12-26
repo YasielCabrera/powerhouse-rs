@@ -1,6 +1,5 @@
 //! What an operator reads when a database does not open.
-#[allow(dead_code, reason = "the other tests use the rest")]
-mod support;
+use crate::support;
 use ph_store::Store;
 use ph_store_pg::{PoolLimits, Source};
 use std::time::Duration;

@@ -13,8 +13,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
+use crate::watched;
 use watched::Watched;
 
 const OWNER: &str = "0x000000000000000000000000000000000000aaaa";

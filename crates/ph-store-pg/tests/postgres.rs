@@ -1,17 +1,13 @@
-#[path = "../../ph-store/tests/common/mod.rs"]
-mod common;
-#[path = "../../ph-store/tests/common/migration.rs"]
-mod migration;
+use crate::common;
+use crate::migration;
 
+use crate::pooler;
+use crate::support;
 use ph_store::{Commit, Result, Store, StoreError, sql::Backend};
 use ph_store_pg::PgStore;
 use ph_store_sqlite::SqliteStore;
 use serde_json::json;
 use std::sync::Arc;
-#[allow(dead_code, reason = "the other tests use the rest")]
-#[path = "support/pooler.rs"]
-mod pooler;
-mod support;
 use support::Cluster;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

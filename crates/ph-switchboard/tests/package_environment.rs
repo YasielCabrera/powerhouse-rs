@@ -1,9 +1,8 @@
 //! Package code reads the variables that the operator lists, and no others.
+use crate::probe;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
-#[path = "support/probe.rs"]
-mod probe;
 use probe::{Probe, lines, until};
+use serde_json::{Value, json};
 
 const SECRET: &str = "probe-secret-4711";
 const OTHER: &str = "other-secret-0815";

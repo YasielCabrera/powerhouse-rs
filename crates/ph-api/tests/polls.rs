@@ -16,8 +16,7 @@ use std::{
     time::Duration,
 };
 
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
+use crate::watched;
 use watched::Watched;
 
 const BOB: &str = "0x000000000000000000000000000000000000bbbb";

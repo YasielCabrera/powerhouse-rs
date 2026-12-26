@@ -1,9 +1,8 @@
 //! The limits of package code, and what is left of a package that meets one.
+use crate::probe;
 use anyhow::{Result, ensure};
-use serde_json::{Value, json};
-#[path = "support/probe.rs"]
-mod probe;
 use probe::{Probe, Server, until};
+use serde_json::{Value, json};
 
 fn probe() -> Result<Probe> {
     let mut probe = Probe::new()?;
