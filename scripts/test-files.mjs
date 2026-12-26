@@ -22,7 +22,10 @@ for (const [folder, files] of folders) {
     continue;
   }
   const text = readFileSync(all, "utf8");
-  for (const file of files.filter((file) => file !== all))
+  const manifest = readFileSync(join(folder, "../Cargo.toml"), "utf8");
+  // A file that is a program of its own has an entry in the manifest.
+  const own = (file) => manifest.includes(`path = "tests/${basename(file)}"`);
+  for (const file of files.filter((file) => !own(file)))
     if (!new RegExp(`^mod ${basename(file, ".rs")};$`, "m").test(text))
       problems.push(`${all} does not name ${file}, so its tests do not run.`);
 }

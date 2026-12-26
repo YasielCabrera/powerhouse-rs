@@ -9,7 +9,6 @@ mod connections;
 mod drive_link;
 mod drives;
 mod graph;
-mod hosts;
 mod licensed;
 mod members;
 #[path = "../../ph-runtime/tests/common/outage.rs"]
