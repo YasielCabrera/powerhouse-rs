@@ -402,7 +402,14 @@ impl Reactor {
                 return Ok(None);
             }
         };
-        if document != replayed.document {
+        let complete = replayed.document.clone().joined()?;
+        if self
+            .readable(document.clone().joined())
+            .await?
+            .ok()
+            .as_ref()
+            != Some(&complete)
+        {
             if self.readable(self.waits_for_group(&head).await).await?? {
                 check.waiting.push(Problem {
                     document: key.clone(),
@@ -431,7 +438,7 @@ impl Reactor {
                 .readable(self.linked_view(&key.storage_key()).await)
                 .await?
             {
-                Ok((_, view)) if view.as_ref() == Some(&replayed.document) => (),
+                Ok((_, Some(view))) if view.clone().joined().is_ok_and(|v| v == complete) => (),
                 Ok(_) => check.add(key, "the read view differs from the replay"),
                 Err(error) => check.add(
                     key,

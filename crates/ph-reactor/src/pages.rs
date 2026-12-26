@@ -221,9 +221,10 @@ impl View {
                 let view = Published::parse(row.value)?;
                 if view.document.ready()
                     && !view.document.deleted()
-                    && let Some((document, _)) = Self::filtered(view, &allowed, scopes)
+                    && let Some((document, links)) = Self::filtered(view, &allowed, scopes)
                 {
-                    found.insert(row.key, document);
+                    let document = self.complete(document, links, scopes).await?;
+                    found.extend(document.map(|document| (row.key, document)));
                 }
             }
             // Two relationships can name the same document.

@@ -6594,6 +6594,7 @@ dependencies = [
  "ph-policy",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
 ]
 
 [[package]]

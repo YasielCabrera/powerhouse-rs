@@ -131,7 +131,7 @@ impl View {
                     key.branch == *branch,
                     "one deletion batch requires one branch"
                 );
-                let key = self.get_bare(key).await?;
+                let key = self.outline(key, false).await?;
                 let key = key.context(Fault::DOCUMENT_NOT_FOUND)?.key();
                 if !ids.contains(&key) {
                     ids.push(key)
@@ -153,7 +153,7 @@ impl View {
                 incoming.retain(|(source, _)| topology.live[source]);
                 for k in std::iter::once(&key).chain(incoming.iter().map(|(k, _)| k)) {
                     if checked.insert(k.clone()) {
-                        self.get_bare(k)
+                        self.outline(k, false)
                             .await?
                             .filter(|d| d.state.get(ph_wire::DOCUMENT).is_some())
                             .context(Fault::DOCUMENT_NOT_FOUND)?;

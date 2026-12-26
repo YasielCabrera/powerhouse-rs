@@ -3,7 +3,8 @@
 //! record on its own must never make a child readable or deletable.
 use crate::{Document, Edge};
 use anyhow::{Context, Result, ensure};
-use ph_drive::{self as drive, CHILD, Child, Kind, Listing, Live, Node, Row, document_drive};
+use ph_drive::document_drive::{self, Record, StoredNode};
+use ph_drive::{self as drive, CHILD, Child, Kind, Listing, Live, Node, Row};
 use ph_wire::{Action, DOCUMENT, DocumentKey, GLOBAL, Relationship, parse_millis};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,6 +100,23 @@ pub fn declared_node(
     Ok(Some(node))
 }
 
+fn declared(drive: &str, record: Record) -> Node {
+    let folder = record.kind == "folder";
+    Node {
+        id: record.id,
+        name: record.name,
+        kind: if folder { Kind::Folder } else { Kind::File },
+        drive_id: drive.into(),
+        parent_folder: record.parent_folder,
+        document_type: record.document_type.filter(|_| !folder),
+        created: 0,
+    }
+}
+/// What this node of a document-drive says about itself.
+pub fn record(drive: &str, node: &StoredNode) -> Result<Node> {
+    Ok(declared(drive, serde_json::from_str(node.json())?))
+}
+
 /// The relationships that place a file in a drive of this model.
 pub fn edges(model: &str) -> &'static [&'static str] {
     if model == drive::DRIVE {
@@ -124,8 +142,14 @@ pub struct DriveLayout {
 
 impl DriveLayout {
     pub fn read(doc: &Document) -> Result<Self> {
-        let mut layout =
-            Self::from_parts(doc.key(), &doc.header.document_type, doc.state.get(GLOBAL))?;
+        let global = doc.state.get(GLOBAL);
+        let inline = global.filter(|_| !doc.is_apart());
+        let mut layout = Self::from_parts(doc.key(), &doc.header.document_type, inline)?;
+        if let Some(contents) = doc.contents().filter(|_| global.is_some()) {
+            let nodes = contents.nodes.iter();
+            let nodes = nodes.map(|node| record(&doc.header.id, node));
+            layout = layout.with_records(nodes.collect::<Result<Vec<_>>>()?);
+        }
         layout.tree = doc.folders.clone();
         let placed: BTreeSet<_> = doc.folders.files();
         for edge in &doc.relationships {
@@ -149,37 +173,33 @@ impl DriveLayout {
     /// The same placement commands can be planned from an authorized
     /// remote snapshot without reconstructing an embedded document.
     pub fn from_parts(key: DocumentKey, model: &str, global: Option<&Value>) -> Result<Self> {
-        let mut records = BTreeMap::new();
-        if model == document_drive::ID
-            && let Some(global) = global
-        {
-            for record in document_drive::records(global)? {
-                let folder = record.kind == "folder";
-                let node = Node {
-                    id: record.id.clone(),
-                    name: record.name,
-                    kind: if folder { Kind::Folder } else { Kind::File },
-                    drive_id: key.document_id.clone(),
-                    parent_folder: record.parent_folder,
-                    document_type: record.document_type.filter(|_| !folder),
-                    created: 0,
-                };
-                records.insert(record.id, node);
-            }
-        }
-        Ok(Self {
+        let records = match global.filter(|_| model == document_drive::ID) {
+            Some(global) => document_drive::records(global)?,
+            None => vec![],
+        };
+        let records = records.into_iter();
+        let records = records.map(|record| declared(&key.document_id, record));
+        let records: Vec<_> = records.collect();
+        let layout = Self {
             key,
             model: model.into(),
             links: BTreeMap::new(),
             tree: drive::Tree::default(),
-            folders: records
-                .values()
-                .filter(|node| node.kind == Kind::Folder)
-                .cloned()
-                .collect(),
-            records,
+            folders: Listing::default(),
+            records: BTreeMap::new(),
             complete: true,
-        })
+        };
+        Ok(layout.with_records(records))
+    }
+    /// What the state of a document-drive declares about its nodes, or about
+    /// the ones that the next commands are about.
+    pub fn with_records(mut self, records: impl IntoIterator<Item = Node>) -> Self {
+        let records = records.into_iter().map(|node| (node.id.clone(), node));
+        self.records = records.collect();
+        let folders = self.records.values();
+        let folders = folders.filter(|node| node.kind == Kind::Folder);
+        self.folders = folders.cloned().collect();
+        self
     }
     fn structured(&self) -> bool {
         self.model == document_drive::ID
@@ -195,10 +215,8 @@ impl DriveLayout {
     /// A layout that knows only these nodes of a drive. It plans commands about
     /// them without the others. A new parent needs its own parents here too.
     pub fn with_nodes(mut self, nodes: impl IntoIterator<Item = Node>) -> Self {
-        if !self.structured() {
-            let folders = nodes.into_iter().filter(|node| node.kind == Kind::Folder);
-            self.folders = folders.collect();
-        }
+        let folders = nodes.into_iter().filter(|node| node.kind == Kind::Folder);
+        self.folders = folders.collect();
         self
     }
 

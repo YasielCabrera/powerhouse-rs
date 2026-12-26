@@ -202,14 +202,16 @@ impl Checkpoint {
         // Earlier versions also covered the links that the document had then.
         agrees(self.seal(doc, targets)) || (doc.has_links() && agrees(self.sum(doc, targets)))
     }
-    /// Keep a valid checkpoint valid when the links leave the document.
+    /// Keep a valid checkpoint valid when the links leave the document, or when
+    /// `next` has its nodes apart.
     pub fn keep_links_apart(
         &mut self,
         doc: &Document,
+        next: &Document,
         targets: &BTreeMap<String, Targets>,
     ) -> Result<()> {
-        if doc.has_links() && self.valid(doc, targets) {
-            self.checksum = self.seal(doc, targets)?;
+        if self.valid(doc, targets) {
+            self.checksum = self.seal(next, targets)?;
         }
         Ok(())
     }
@@ -309,6 +311,7 @@ impl Replay<'_> {
         if !checkpoint.can_append(self.options, actions)
             || !checkpoint.valid(doc, targets)
             || !checkpoint.groups.keys().eq(evidence.groups.keys())
+            || !doc.fits(self.registry)
         {
             return Ok(None);
         }

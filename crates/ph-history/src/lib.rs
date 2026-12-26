@@ -1,5 +1,6 @@
 //! Pure, deterministic operations on v3 history. Stream indexes are local.
 //! Network input provides actions, never the receiver's rewind or verdict.
+mod apart;
 mod checkpoint;
 mod document;
 mod draft;
@@ -7,11 +8,12 @@ mod late;
 mod links;
 mod members;
 mod placement;
+pub use apart::{Apart, Contents, runs_apart};
 pub use checkpoint::{Checkpoint, Suffix};
 pub use late::{Late, LateEdit, Prefix};
 pub use links::{EdgeChange, Link};
 pub use members::{GroupMark, MemberChange, Membership};
-pub use placement::{DriveLayout, declared_node, detach_file, edges};
+pub use placement::{DriveLayout, declared_node, detach_file, edges, record};
 mod replay;
 mod retraction;
 pub use document::{Created, Creation, Document, Edge, Header, ModelUnavailable, model_at};

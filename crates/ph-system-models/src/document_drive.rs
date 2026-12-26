@@ -12,11 +12,15 @@
 //! to create, clone, or erase arbitrary children.
 use super::{Availability, Icon, Name};
 use ph_model::{
-    DomainError, Model, ModelBuilder, ModelType, Result, Signal, Transition, Value, json,
+    DomainError, Model, ModelBuilder, ModelError, ModelType, Result, Signal, Transition, Value,
+    json,
 };
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{cmp::Ordering, sync::OnceLock};
+
+mod nodes;
+use nodes::Asked;
+pub use nodes::{Node as StoredNode, NodeChange, Nodes};
 
 pub const ID: &str = "powerhouse/document-drive";
 
@@ -31,6 +35,17 @@ pub struct Record {
     pub parent_folder: Option<String>,
     pub document_type: Option<String>,
 }
+
+/// The actions that read or change the nodes.
+const NODE_ACTIONS: [&str; 7] = [
+    "ADD_FILE",
+    "ADD_FOLDER",
+    "UPDATE_FILE",
+    "UPDATE_NODE",
+    "MOVE_NODE",
+    "COPY_NODE",
+    "DELETE_NODE",
+];
 
 /// The nodes in a drive's global state.
 pub fn records(global: &Value) -> Result<Vec<Record>> {
@@ -249,24 +264,30 @@ const ORDER: &[u8] =
 /// Compare node ids as `localeCompare` does in an English locale. Generated
 /// ids are ASCII. Other characters sort after ASCII, by code point.
 fn compare_ids(a: &str, b: &str) -> Ordering {
-    let key = |id: &str| -> Vec<usize> {
-        id.chars()
-            .filter_map(|c| match u8::try_from(c) {
-                Ok(byte) if byte.is_ascii() => {
-                    ORDER.iter().position(|o| *o == byte.to_ascii_lowercase())
-                }
-                _ => Some(ORDER.len() + c as usize),
-            })
-            .collect()
-    };
-    let upper = |id: &str| -> Vec<bool> {
+    fn key(id: &str) -> impl Iterator<Item = u32> {
+        id.chars().filter_map(|c| match u8::try_from(c) {
+            Ok(byte) if byte.is_ascii() => RANKS[usize::from(byte)].checked_sub(1).map(u32::from),
+            _ => Some(ORDER.len() as u32 + c as u32),
+        })
+    }
+    fn upper(id: &str) -> impl Iterator<Item = bool> {
         id.chars()
             .filter(|c| !c.is_ascii_control() || c.is_ascii_whitespace() || *c == '\u{b}')
             .map(|c| c.is_ascii_uppercase())
-            .collect()
-    };
-    key(a).cmp(&key(b)).then_with(|| upper(a).cmp(&upper(b)))
+    }
+    key(a).cmp(key(b)).then_with(|| upper(a).cmp(upper(b)))
 }
+/// The place of each ASCII character in `ORDER`, from 1. Zero has none.
+const RANKS: [u8; 128] = {
+    let mut ranks = [0; 128];
+    let mut place = 0;
+    while place < ORDER.len() {
+        ranks[ORDER[place] as usize] = place as u8 + 1;
+        ranks[ORDER[place].to_ascii_uppercase() as usize] = place as u8 + 1;
+        place += 1;
+    }
+    ranks
+};
 
 fn check_name(name: &str) -> Change {
     // JavaScript trims U+FEFF and keeps U+0085.
@@ -294,245 +315,9 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value[key].as_str()
 }
 
-/// `value || null`
-fn folder(value: Option<&str>) -> Value {
-    json!(value.filter(|id| !id.is_empty()))
-}
-
-/// Accepted rows build the new node list here and install it sorted.
-struct Nodes(Vec<Value>);
-
-impl Nodes {
-    fn read(state: &Value) -> Change<Self> {
-        match state["nodes"].as_array() {
-            Some(nodes) => Ok(Self(nodes.clone())),
-            // The local scope has no nodes. This is V8's text for the row.
-            None => refuse(
-                "(intermediate value)(intermediate value)(intermediate value) is not iterable",
-            ),
-        }
-    }
-    fn write(mut self, state: &mut Value) {
-        self.0
-            .sort_by(|a, b| compare_ids(text(a, "id").unwrap_or(""), text(b, "id").unwrap_or("")));
-        state["nodes"] = self.0.into();
-    }
-    fn find(&self, id: &str) -> Option<&Value> {
-        self.0.iter().find(|n| n["id"] == id)
-    }
-    /// The name, or a numbered copy of it when a node of the same kind in the
-    /// target folder has that name. `except` leaves one node out.
-    fn free_name(&self, name: &str, kind: &Value, parent: &Value, except: Option<&str>) -> String {
-        let parent = if *parent == "" { &Value::Null } else { parent };
-        let taken: Vec<_> = self
-            .0
-            .iter()
-            .filter(|n| except.is_none_or(|id| n["id"] != id))
-            .filter(|n| n.get("parentFolder") == Some(parent) && n["kind"] == *kind)
-            .filter_map(|n| text(n, "name"))
-            .collect();
-        if !taken.contains(&name) {
-            return name.to_owned();
-        }
-        let last = taken
-            .iter()
-            .filter_map(|other| copy_number(other, name))
-            .fold(0.0, f64::max);
-        // JavaScript writes 1e21 and larger numbers with an exponent.
-        let number = match last + 1.0 {
-            n if n.is_infinite() => "Infinity".into(),
-            n if n >= 1e21 => format!("{n:e}").replace('e', "e+"),
-            n => n.to_string(),
-        };
-        format!("{name} (copy) {number}")
-    }
-    /// Everything below a node, children before grandchildren. A peer picks
-    /// the depth, so this does not recurse.
-    fn descendants(&self, id: &str) -> Change<Vec<String>> {
-        enum Visit<'a> {
-            Enter(&'a str),
-            Leave(&'a str),
-        }
-        let mut children = BTreeMap::<&str, Vec<&str>>::new();
-        for node in &self.0 {
-            if let (Some(parent), Some(id)) = (text(node, "parentFolder"), text(node, "id")) {
-                children.entry(parent).or_default().push(id);
-            }
-        }
-        let (mut found, mut path) = (vec![], BTreeSet::new());
-        let mut visits = vec![Visit::Enter(id)];
-        while let Some(visit) = visits.pop() {
-            match visit {
-                Visit::Leave(id) => {
-                    path.remove(id);
-                }
-                Visit::Enter(id) => {
-                    if !path.insert(id) {
-                        // TypeScript recurses until the stack of V8 is full.
-                        return refuse("Maximum call stack size exceeded");
-                    }
-                    visits.push(Visit::Leave(id));
-                    let below = children.get(id).map(Vec::as_slice).unwrap_or_default();
-                    found.extend(below.iter().map(|id| (*id).to_owned()));
-                    visits.extend(below.iter().rev().map(|id| Visit::Enter(id)));
-                }
-            }
-        }
-        Ok(found)
-    }
-}
-
 /// Run one row on the state of the scope that the action names.
-fn change(state: &mut Value, kind: &str, input: &Value, signals: &mut Vec<Signal>) -> Change {
-    let get = |key: &str| text(input, key);
-    let id = get("id").unwrap_or_default();
+fn change(state: &mut Value, kind: &str, input: &Value) -> Change {
     match kind {
-        "ADD_FILE" | "ADD_FOLDER" => {
-            let mut nodes = Nodes::read(state)?;
-            if nodes.find(id).is_some() {
-                return refuse(format!("Node with id {id} already exists!"));
-            }
-            let name = get("name").unwrap_or_default();
-            check_name(name)?;
-            let file = kind == "ADD_FILE";
-            let kind = json!(if file { "file" } else { "folder" });
-            // A folder keeps every key of its input.
-            let mut node = if file {
-                json!({"id":id,"documentType":input["documentType"]})
-            } else {
-                input.clone()
-            };
-            node["name"] = nodes
-                .free_name(name, &kind, &folder(get("parentFolder")), None)
-                .into();
-            node["kind"] = kind;
-            node["parentFolder"] = input["parentFolder"].clone();
-            nodes.0.push(node);
-            nodes.write(state);
-            if file {
-                signals.push(Signal::CreateChildDocument {
-                    id: id.into(),
-                    document_type: get("documentType").unwrap_or_default().into(),
-                });
-            }
-        }
-        "DELETE_NODE" => {
-            let mut nodes = Nodes::read(state)?;
-            if nodes.find(id).is_none() {
-                return refuse(format!("Node with id {id} not found"));
-            }
-            let mut removed = vec![id.to_owned()];
-            removed.extend(nodes.descendants(id)?);
-            for id in &removed {
-                if nodes.find(id).is_some_and(|n| n["kind"] == "file") {
-                    signals.push(Signal::DeleteChildDocument { id: id.clone() });
-                }
-            }
-            let removed: BTreeSet<_> = removed.iter().map(String::as_str).collect();
-            nodes
-                .0
-                .retain(|n| !text(n, "id").is_some_and(|id| removed.contains(id)));
-            nodes.write(state);
-        }
-        "UPDATE_FILE" | "UPDATE_NODE" => {
-            if let Some(name) = get("name").filter(|name| !name.is_empty()) {
-                check_name(name)?;
-            }
-            let mut nodes = Nodes::read(state)?;
-            if let Some(index) = nodes.0.iter().position(|n| n["id"] == id) {
-                let mut node = nodes.0[index].clone();
-                let file = kind == "UPDATE_FILE" || node["kind"] == "file";
-                // The parent only selects the folder for the name check.
-                let parent = match &input["parentFolder"] {
-                    Value::Null => &node["parentFolder"],
-                    parent => parent,
-                };
-                node["name"] = nodes
-                    .free_name(
-                        get("name").or(text(&node, "name")).unwrap_or_default(),
-                        &json!(if file { "file" } else { "folder" }),
-                        parent,
-                        Some(id),
-                    )
-                    .into();
-                if kind == "UPDATE_FILE" {
-                    if let Some(document_type) = get("documentType") {
-                        node["documentType"] = document_type.into();
-                    }
-                } else if input.get("parentFolder") == Some(&Value::Null) {
-                    node["parentFolder"] = Value::Null;
-                }
-                nodes.0[index] = node;
-            }
-            nodes.write(state);
-        }
-        "COPY_NODE" => {
-            let mut nodes = Nodes::read(state)?;
-            let (source, target) = (
-                get("srcId").unwrap_or_default(),
-                get("targetId").unwrap_or_default(),
-            );
-            let Some(mut node) = nodes.find(source).cloned() else {
-                return refuse(format!("Node with id {source} not found"));
-            };
-            if nodes.find(target).is_some() {
-                return refuse(format!("Node with id {target} already exists"));
-            }
-            let parent = folder(get("targetParentFolder"));
-            let name = get("targetName").filter(|name| !name.is_empty());
-            node["name"] = nodes
-                .free_name(
-                    name.or(text(&node, "name")).unwrap_or_default(),
-                    &node["kind"],
-                    &parent,
-                    None,
-                )
-                .into();
-            node["id"] = target.into();
-            node["slug"] = target.into();
-            node["parentFolder"] = parent;
-            if node["kind"] == "file" {
-                signals.push(Signal::CopyChildDocument {
-                    id: source.into(),
-                    new_id: target.into(),
-                });
-            }
-            nodes.0.push(node);
-            nodes.write(state);
-        }
-        "MOVE_NODE" => {
-            let source = get("srcFolder").unwrap_or_default();
-            let target = get("targetParentFolder");
-            if target == Some(source) {
-                return refuse(
-                    "Circular Reference Error: Attempting to move a node to its current parent folder",
-                );
-            }
-            let mut nodes = Nodes::read(state)?;
-            let Some(index) = nodes.0.iter().position(|n| n["id"] == source) else {
-                return refuse(format!("Node with id {source} not found"));
-            };
-            let node = &nodes.0[index];
-            let parent = folder(target);
-            // The moved node counts too, so a move to its own folder renames it.
-            let name = nodes.free_name(
-                text(node, "name").unwrap_or_default(),
-                &node["kind"],
-                &parent,
-                None,
-            );
-            if node["kind"] == "folder"
-                && let below = nodes.descendants(source)?
-                && target.is_some_and(|target| below.iter().any(|id| id == target))
-            {
-                return refuse(
-                    "Circular Reference Error: Cannot move a folder to one of its descendants",
-                );
-            }
-            nodes.0[index]["name"] = name.into();
-            nodes.0[index]["parentFolder"] = parent;
-            nodes.write(state);
-        }
         "SET_DRIVE_NAME" => state["name"] = input["name"].clone(),
         "SET_DRIVE_ICON" => state["icon"] = input["icon"].clone(),
         "SET_SHARING_TYPE" => state["sharingType"] = input["type"].clone(),
@@ -588,23 +373,105 @@ fn list<'a>(state: &'a mut Value, key: &str, method: &str) -> Change<&'a mut Vec
     }
 }
 
-fn reduce(declared: &Model, state: &Value, action: &Value) -> Result<Transition> {
-    let mut next = Transition::new(state.clone());
+/// Check an action. `None` is an unknown one, which TypeScript ignores. The
+/// scope of an action can be another one than its operation has.
+fn checked<'a>(declared: &Model, action: &'a Value) -> Result<Option<&'a str>> {
     let kind = text(action, "type").unwrap_or_default();
-    // TypeScript ignores an unknown action and checks the input of the others.
-    // The scope is whatever the action names.
     let Some(operation) = declared.operation(kind) else {
-        return Ok(next);
+        return Ok(None);
     };
     let scope = text(operation, "scope").unwrap_or("global");
     declared.validate_input(scope, kind, &action["input"])?;
+    Ok(Some(kind))
+}
+
+fn reduce(declared: &Model, state: &Value, action: &Value) -> Result<Transition> {
+    let mut next = Transition::new(state.clone());
+    let Some(kind) = checked(declared, action)? else {
+        return Ok(next);
+    };
+    if !NODE_ACTIONS.contains(&kind) {
+        change(&mut next.state, kind, &action["input"])?;
+        return Ok(next);
+    }
+    nodes::check(kind, &action["input"])?;
+    let Some(list) = state["nodes"].as_array() else {
+        // The local scope has no nodes. This is V8's text for the row.
+        refuse("(intermediate value)(intermediate value)(intermediate value) is not iterable")?;
+        return Ok(next);
+    };
+    let mut list = Nodes::new(list)?;
     let mut signals = vec![];
-    change(&mut next.state, kind, &action["input"], &mut signals)?;
+    if let Asked::Changed(change) = nodes::change(&list, kind, &action["input"], &mut signals)? {
+        list.apply(&change);
+        next.state["nodes"] = list
+            .values()
+            .map_err(|e| ModelError::Invalid(e.to_string()))?;
+    }
     next.dispatches = signals.iter().map(|signal| json!(signal)).collect();
     Ok(next)
 }
 
+/// The result of a row on a global state without its nodes.
+#[derive(Debug, Default)]
+pub struct Reduced {
+    pub dispatches: Vec<Value>,
+    /// Whether the row changed the state.
+    pub changed: bool,
+    /// What the row did to the nodes.
+    pub change: Option<NodeChange>,
+}
+/// Run a row of the global scope as [`model`] does, with the nodes apart. The
+/// work and the result are about the nodes that the row changes. After an
+/// error, `rest` and `nodes` are as before.
+pub fn reduce_apart(rest: &mut Value, nodes: &mut Nodes, action: &Value) -> Result<Reduced> {
+    let mut reduced = Reduced::default();
+    let Some(kind) = checked(declared()?, action)? else {
+        return Ok(reduced);
+    };
+    let mut signals = vec![];
+    match nodes::change(nodes, kind, &action["input"], &mut signals)? {
+        Asked::Changed(change) => {
+            reduced.changed = nodes.apply(&change);
+            reduced.change = reduced.changed.then_some(change);
+            reduced.dispatches = signals.iter().map(|signal| json!(signal)).collect();
+        }
+        Asked::Other => {
+            // A refusal comes before the first change.
+            change(rest, kind, &action["input"])?;
+            reduced.changed = true;
+        }
+    }
+    Ok(reduced)
+}
+
+/// Whether this is the model of this module. A package can bring its own model
+/// with the same ID, and then only that one may reduce the drive.
+pub fn is_native(model: &Model) -> bool {
+    MODEL.get().is_some_and(|native| native.runs_as(model))
+}
+
+static DECLARED: OnceLock<Model> = OnceLock::new();
+static MODEL: OnceLock<Model> = OnceLock::new();
+
 pub fn model() -> Result<Model> {
+    if MODEL.get().is_none() {
+        let definition = declared()?.definition().clone();
+        let model = Model::new(definition, 1, |state, action, _| {
+            reduce(declared()?, state, action)
+        })?;
+        // Another thread can be first. Every caller then gets that one.
+        let _ = MODEL.set(model.with_raw_dispatch());
+    }
+    MODEL
+        .get()
+        .cloned()
+        .ok_or_else(|| ModelError::Host("the drive model did not start".into()))
+}
+fn declared() -> Result<&'static Model> {
+    if let Some(declared) = DECLARED.get() {
+        return Ok(declared);
+    }
     let declared = ModelBuilder::new(ID, "DocumentDrive", 1, State::default())
         .author("Powerhouse Inc")
         .website("https://www.powerhouse.inc/")
@@ -632,9 +499,5 @@ pub fn model() -> Result<Model> {
         .local::<AddTrigger>("Drive", "addTrigger", |_, _, _| Ok(()))
         .local::<RemoveTrigger>("Drive", "removeTrigger", |_, _, _| Ok(()))
         .build()?;
-    let definition = declared.definition().clone();
-    let model = Model::new(definition, 1, move |state, action, _| {
-        reduce(&declared, state, action)
-    })?;
-    Ok(model.with_raw_dispatch())
+    Ok(DECLARED.get_or_init(|| declared))
 }

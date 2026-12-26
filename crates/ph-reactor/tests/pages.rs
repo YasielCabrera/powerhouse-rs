@@ -1,6 +1,6 @@
 //! A page of a drive or of a search reads only what it shows. These tests
 //! compare the pages with the complete drive, and count the reads.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ph_drive::{Kind, Listing, Node};
 use ph_reactor::{
     Action, Creation, DocumentKey, DriveLayout, DrivePages, Filter, MemoryStore, Page, Place,
@@ -113,6 +113,8 @@ struct Editor {
     drive: DocumentKey,
     model: &'static str,
     files: Vec<DocumentKey>,
+    /// The edits of a document-drive that a later one can undo.
+    sent: Vec<String>,
 }
 impl Editor {
     fn next(&mut self, end: u64) -> u64 {
@@ -150,6 +152,23 @@ impl Editor {
         let step = self.next(10);
         let drive = self.drive.clone();
         let (key, actions) = match step {
+            _ if declares && !self.sent.is_empty() && self.next(6) == 0 => {
+                let count = self.sent.len() as u64;
+                let target = self.next(count) as usize;
+                let target = self.sent[target].clone();
+                (
+                    drive,
+                    vec![Action::new("RETRACT", json!({"target":target}))],
+                )
+            }
+            3 if declares && self.next(2) == 0 => {
+                let input = json!({"srcFolder":id,"targetParentFolder":folder});
+                (drive, vec![Action::new("MOVE_NODE", input)])
+            }
+            2 if declares && self.next(3) == 0 => {
+                let input = json!({"srcId":"folder-1","targetId":id,"targetParentFolder":folder});
+                (drive, vec![Action::new("COPY_NODE", input)])
+            }
             0 | 1 if declares => {
                 let input = json!({"id":id,"name":name,"parentFolder":folder});
                 (drive, vec![Action::new("ADD_FOLDER", input)])
@@ -188,16 +207,23 @@ impl Editor {
             }
         };
         let actions = actions.into_iter().map(|action| self.stamp(action));
+        let actions = actions.collect::<Result<Vec<_>>>()?;
+        if key == self.drive {
+            let content = actions.iter().filter(|action| action.scope == GLOBAL);
+            self.sent.extend(content.map(|action| action.id.clone()));
+        }
         // An edit of a node that is gone is refused, and changes nothing.
-        let job = r.submit(&key, actions.collect::<Result<_>>()?).await?;
-        job.readable().await?;
+        let undo = actions[0].kind == "RETRACT";
+        let job = r.submit(&key, actions).await?.readable().await;
+        // An edit can be undone only once.
+        ensure!(undo || job.is_ok(), "{:?}", job.err());
         Ok(())
     }
 }
 
 async fn edits_keep_the_pages(model: &'static str, seed: u64) -> Result<()> {
     let store = Arc::new(MemoryStore::default());
-    let r = open(store.clone())?;
+    let mut r = open(store.clone())?;
     let drive = create(&r, model, "Drive").await?;
     let mut files = vec![];
     for name in ["Notes", "Notes", "Plan", "Notes (2)", "Other", "Notes"] {
@@ -209,10 +235,17 @@ async fn edits_keep_the_pages(model: &'static str, seed: u64) -> Result<()> {
         drive: drive.clone(),
         model,
         files: files.clone(),
+        sent: vec![],
     };
     for step in 0..60 {
+        // A server that starts again does not have the nodes in memory.
+        if step == 30 {
+            r = open(store.clone())?;
+        }
         editor.edit(&r).await?;
         if step % 6 == 5 {
+            let replayed = r.replay(&drive).await?.document;
+            assert_eq!(r.local().require(&drive).await?, replayed);
             compare(&r, &drive, "").await?;
             compare(&r, &drive, &files[0].document_id).await?;
         }

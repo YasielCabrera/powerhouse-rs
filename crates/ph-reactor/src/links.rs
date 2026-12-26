@@ -3,8 +3,8 @@
 //! so that one more child adds one entry and rewrites none. Every record here
 //! changes in the commit that also changes the head, whose revision guards it.
 use crate::{
-    Action, Document, DocumentKey, Edge, HEAD, MAX_TRIES, Reactor, VIEW, conflict, execution::Head,
-    over_limit, protocol::SETTINGS,
+    Action, Document, DocumentKey, Edge, HEAD, MAX_TRIES, Reactor, VIEW, conflict,
+    contents::visible, execution::Head, over_limit, protocol::SETTINGS,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::{EdgeChange, Link};
@@ -19,24 +19,25 @@ use std::{
 };
 
 /// `<source>:<position>`, the entries of one document in their order.
-const LINKS: &str = "reactor.link";
+pub(crate) const LINKS: &str = "reactor.link";
 /// `<source>`, the entries that a replay replaced after the read view used
 /// them. The next publication of the document deletes them.
 const REPLACED: &str = "reactor.link-replaced";
 /// `<target>:<hash>`, each relationship by its target.
 const INCOMING: &str = "reactor.link-incoming";
 /// `<branch>:<hash of the type>:<document>`, every document by its type.
-const TYPES: &str = "reactor.type";
+pub(crate) const TYPES: &str = "reactor.type";
 /// The version of the stored records, beside the replay profile. An earlier
 /// release refuses a version that it does not know.
 pub(crate) const RECORDS: &str = "records";
-pub(crate) const VERSION: u32 = 5;
-/// The index of the last changes had no summaries of the documents.
-const WITH_PAGES: u32 = 4;
-/// The version before the entries for the pages of a drive.
+pub(crate) const VERSION: u32 = 6;
+/// The version before the nodes of a document-drive were apart from its state.
+/// The one before it had no summaries of the documents in the index of the last
+/// changes.
+const WITH_SUMMARIES: u32 = 5;
+/// The version before the entries for the pages of a drive. In the ones before
+/// it, an upgrade also changed the order of the permissions.
 const WITH_DECISIONS: u32 = 3;
-/// An upgrade also changed the order of the permissions.
-const WITH_GROUPS: u32 = 2;
 /// The version whose documents have their links apart, but whose groups repeat
 /// the member list for each operation.
 const WITH_LINKS: u32 = 1;
@@ -50,7 +51,7 @@ pub(crate) struct Linked {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Slot {
-    generation: u32,
+    pub generation: u32,
     pub link: Link,
 }
 
@@ -138,18 +139,21 @@ impl Published {
 fn hash(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string()))
 }
-fn slot(document: &str, position: usize) -> String {
+pub(crate) fn slot(document: &str, position: usize) -> String {
     format!("{document}:{position:010}")
 }
 fn incoming_key(source: &DocumentKey, target: &str, kind: &str) -> String {
     let target = DocumentKey::new(target, &source.branch).storage_key();
     format!("{target}:{}", hash(&json!([source.document_id, kind])))
 }
+pub(crate) fn type_hash(document_type: &str) -> String {
+    hash(&json!(document_type))
+}
 fn type_prefix(branch: &str, document_type: Option<&str>) -> String {
     // A storage key starts with its branch.
     let mut prefix = DocumentKey::new("", branch).storage_key();
     if let Some(document_type) = document_type {
-        prefix.push_str(&hash(&json!(document_type)));
+        prefix.push_str(&type_hash(document_type));
         prefix.push(':');
     }
     prefix
@@ -273,16 +277,19 @@ impl Reactor {
         }
         Ok(Some(slots))
     }
-    /// Give a stored document its links. False asks to read it again.
+    /// Give a stored document its links, and the nodes of a document-drive
+    /// apart from its state. False asks to read it again.
     pub(crate) async fn link(&self, document: &mut Document, at: Linked) -> Result<bool> {
-        if at.count == 0 {
+        if at.count == 0 && !document.lacks_nodes() {
             return Ok(true);
         }
         let key = document.key().storage_key();
         // Boxed, because most of the documents that a caller reads have none.
         let slots = Box::pin(self.slots(&key, at)).await?;
         let Some(slots) = slots else { return Ok(false) };
-        document.set_links(slots.into_iter().map(|slot| slot.link));
+        let links = slots.into_iter().map(|slot| slot.link);
+        let links: Vec<_> = links.map(|link| visible(link, document)).collect();
+        document.set_links(links);
         Ok(true)
     }
     /// The links after a position, or `None` to read the document again.
@@ -296,10 +303,13 @@ impl Reactor {
         let seen = seen.filter(|s| s.generation == at.generation && s.count <= at.count);
         let first = seen.map_or(0, |seen| seen.count as usize);
         let key = document.key().storage_key();
-        let slots = self.slots_from(&key, at, first).await?;
-        Ok(slots.map(|slots| Followed {
+        let Some(slots) = self.slots_from(&key, at, first).await? else {
+            return Ok(None);
+        };
+        let links = slots.into_iter().map(|slot| visible(slot.link, &document));
+        Ok(Some(Followed {
+            links: links.collect(),
             document,
-            links: slots.into_iter().map(|slot| slot.link).collect(),
             continued: seen.is_some(),
             position: LinkPosition(at),
         }))
@@ -730,10 +740,10 @@ impl Reactor {
     }
 
     /// Convert the records of a version that kept every link inside its
-    /// document, then those of its groups, and then add the entries for pages.
-    /// Each commit converts complete documents or one part of a drive, so
-    /// another process can do the same work, and the next start continues after
-    /// a stop.
+    /// document, then those of its groups and the nodes of its drives, and then
+    /// add the entries for pages. Each commit converts complete documents or
+    /// one part of a drive, so another process can do the same work, and the
+    /// next start continues after a stop.
     pub(crate) async fn upgrade_records(&self) -> Result<()> {
         if self.0.records_checked.load(Ordering::Acquire) {
             return Ok(());
@@ -741,7 +751,7 @@ impl Reactor {
         let _only = self.0.upgrading.lock().await;
         loop {
             let (revision, version) = self.record::<u32>(SETTINGS, RECORDS).await?;
-            if let Some(old @ (WITH_LINKS | WITH_GROUPS | WITH_DECISIONS | WITH_PAGES)) = version {
+            if let Some(old @ (WITH_LINKS..=WITH_SUMMARIES)) = version {
                 // First the version, so that an earlier release never reads a
                 // group whose record is gone, and never decides again.
                 let mut batch = Commit::default();
@@ -754,7 +764,10 @@ impl Reactor {
                 if old < WITH_DECISIONS {
                     self.begin_upgrades(&mut batch).await?;
                 }
-                self.begin_pages(&mut batch);
+                if old < WITH_SUMMARIES {
+                    self.begin_pages(&mut batch);
+                }
+                self.begin_nodes(&mut batch);
                 match self.store().commit(batch).await {
                     Err(e) if e.is_conflict() => continue,
                     result => result?,
@@ -768,6 +781,7 @@ impl Reactor {
                 );
                 self.upgrade_groups().await?;
                 self.decide_upgrades().await?;
+                Box::pin(self.separate_nodes()).await?;
                 Box::pin(self.prepare_pages()).await?;
                 self.0.records_checked.store(true, Ordering::Release);
                 return Ok(());
@@ -869,7 +883,7 @@ fn earlier(key: &str, mut value: Value) -> Result<(Head, BTreeSet<String>)> {
     let mut head: Head = serde_json::from_value(value)?;
     ensure!(head.document.key().storage_key() == key, "the key differs");
     if let Some(checkpoint) = &mut head.checkpoint {
-        checkpoint.keep_links_apart(&head.document, &head.targets)?;
+        checkpoint.keep_links_apart(&head.document, &head.document, &head.targets)?;
     }
     Ok((head, past))
 }

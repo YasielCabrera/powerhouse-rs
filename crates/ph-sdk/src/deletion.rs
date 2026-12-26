@@ -1,6 +1,6 @@
 use crate::{
-    Action, Batch, Client, DOCUMENT, DocumentKey, DriveLayout, DrivePages, Plan, Propagation,
-    Relationship, View, WriteSet, system_models::document_drive,
+    Action, Batch, Client, DOCUMENT, DocumentKey, DrivePages, Plan, Propagation, Relationship,
+    View, WriteSet, system_models::document_drive,
 };
 use anyhow::{Context, Result, ensure};
 use ph_wire::Fault;
@@ -46,6 +46,7 @@ pub async fn deletion_plan(
     let mut leading: BTreeMap<DocumentKey, Vec<(DocumentKey, Action)>> = BTreeMap::new();
     let mut following: BTreeMap<DocumentKey, Vec<(DocumentKey, Action)>> = BTreeMap::new();
     let mut placements = BTreeSet::new();
+    let mut parents = BTreeMap::new();
     for (index, doc) in order.clone().enumerate() {
         for (source, kind) in &doc.incoming {
             let id = &doc.key.document_id;
@@ -53,10 +54,14 @@ pub async fn deletion_plan(
             if matches!(kind.as_str(), "child" | ph_drive::CHILD)
                 && placements.insert((source.clone(), id.clone()))
             {
-                let parent = view.get_bare(source).await?;
-                let parent = parent.context(Fault::DOCUMENT_NOT_FOUND)?;
-                if parent.header.document_type == document_drive::ID
-                    && let Some(action) = DriveLayout::read(&parent)?.remove(id)
+                if !parents.contains_key(source) {
+                    let parent = view.drive_pages(source, |_| true).await?;
+                    let parent = parent.context(Fault::DOCUMENT_NOT_FOUND)?;
+                    parents.insert(source.clone(), parent);
+                }
+                let parent = &parents[source];
+                if parent.document.header.document_type == document_drive::ID
+                    && let Some(action) = parent.layout(&[id], None).await?.remove(id)
                 {
                     leading
                         .entry(if before {
@@ -116,7 +121,7 @@ pub async fn removal_plan(view: &View, drive: &DrivePages<'_>, id: &str) -> Resu
     };
     let mut files = vec![];
     let mut folders = vec![];
-    let layout = drive.planned(items.iter().cloned())?;
+    let layout = drive.planned(items.iter().cloned()).await?;
     let key = drive.key();
     for n in items.into_iter().rev() {
         match n.kind {

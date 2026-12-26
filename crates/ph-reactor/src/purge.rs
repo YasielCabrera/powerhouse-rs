@@ -366,6 +366,7 @@ impl Reactor {
             head.index_references(&mut batch, true);
             self.purge_keyframes(&doc.key(), &mut batch).await?;
             self.purge_links(doc, &mut batch).await?;
+            self.0.contents.forget(&entry.key);
             index.purge(doc, &mut batch).await?;
             count += doc.revisions.values().map(|n| u64::from(*n)).sum::<u64>();
             let q = self.store().get(QUEUE, &entry.key).await?;

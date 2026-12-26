@@ -1,9 +1,9 @@
 use crate::{
-    Document, GroupMark, History, Link, MemberChange, Membership, Retractions, Targets,
-    genesis_rank, is_header, model_at, targets, upgrades,
+    Apart, Contents, Document, GroupMark, History, Link, MemberChange, Membership, Retractions,
+    Targets, genesis_rank, is_header, model_at, runs_apart, targets, upgrades,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ph_drive::document_drive;
+use ph_drive::document_drive::{self, NodeChange};
 use ph_model::{ModelError, Registry};
 use ph_policy::{Conditions, Groups, PolicyError, Request, Subject, apply_auth, evaluate};
 use ph_wire::Fault;
@@ -12,7 +12,7 @@ use ph_wire::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Persist the verified address at admission. A self-asserted address in a
 /// signature is insufficient evidence of the right to act for that account.
@@ -118,11 +118,19 @@ pub struct Projection {
     /// Whether this document also decides about later operations. After an
     /// upgrade, a decision can depend on what only a replay knows.
     pub(crate) continues: bool,
+    /// The scopes whose hash in the document is the one of their state.
+    pub(crate) hashed: BTreeSet<String>,
 }
 impl Projection {
     fn new(document: Document, targets: BTreeMap<String, Targets>, rows: usize) -> Self {
+        // A document that took an operation before has the hashes of its state.
+        let hashed = match document.revisions.is_empty() {
+            true => BTreeSet::new(),
+            false => document.hashes.keys().cloned().collect(),
+        };
         Self {
             document,
+            hashed,
             rows: Vec::with_capacity(rows),
             targets,
             applied: HashSet::new(),
@@ -132,6 +140,23 @@ impl Projection {
             continues: true,
         }
     }
+    /// The hash of the present state of a scope. Only a change needs a new one.
+    fn hash(&mut self, scope: &str) -> Result<String> {
+        if !self.hashed.contains(scope) || !self.document.hashes.contains_key(scope) {
+            let hash = self.document.scope_hash(scope)?;
+            self.document.hashes.insert(scope.into(), hash);
+            self.hashed.insert(scope.into());
+        }
+        Ok(self.document.hash(scope).to_owned())
+    }
+}
+/// What an accepted row did.
+#[derive(Default)]
+struct Applied {
+    dispatches: Vec<Value>,
+    /// Whether the state of its scope can be another one now.
+    changed: bool,
+    nodes: Option<NodeChange>,
 }
 
 /// What a replay knows before it reduces the first row of an upgraded document.
@@ -170,6 +195,18 @@ impl<'a> Replay<'a> {
     }
 
     pub fn derive(
+        &self,
+        key: &DocumentKey,
+        history: &History,
+        evidence: &Evidence,
+    ) -> Result<Projection> {
+        let mut projection = self.derive_apart(key, history, evidence)?;
+        projection.document.join()?;
+        Ok(projection)
+    }
+    /// `derive` for a store. The nodes of a document-drive stay apart from the
+    /// state, and the links have what each row did to them.
+    pub fn derive_apart(
         &self,
         key: &DocumentKey,
         history: &History,
@@ -228,7 +265,7 @@ impl<'a> Replay<'a> {
             } else if upgrades::is_migration(a) {
                 p.document.adopt_policy(a);
             } else if a.kind == "UPGRADE_DOCUMENT" {
-                p.document.upgrade(a, self.registry)?;
+                self.upgrade(&mut p.document, a)?;
                 edits.seed.get_or_insert_with(|| p.document.clone());
             } else if a.kind == "DELETE_DOCUMENT" {
                 p.document.delete(a)?;
@@ -290,7 +327,11 @@ impl<'a> Replay<'a> {
                             ensure!(p.rows.is_empty(), Fault::DOCUMENT_ALREADY_EXISTS)
                         }
                         "UPGRADE_DOCUMENT" => {
-                            p.document.upgrade(a, self.registry)?;
+                            let again = p.document.ready();
+                            if self.upgrade(&mut p.document, a)? {
+                                p.hashed.clear();
+                                p.links.extend(p.document.listed_nodes(again));
+                            }
                             edits.seed.get_or_insert_with(|| p.document.clone());
                         }
                         "DELETE_DOCUMENT" => p.document.delete(a)?,
@@ -314,7 +355,8 @@ impl<'a> Replay<'a> {
                         ) =>
                         {
                             let version = p.document.version();
-                            dispatched = self.apply_row(&mut p.document, &mut op, version)?;
+                            let applied = self.apply_row(&mut p.document, &mut op, version)?;
+                            dispatched = applied.dispatches;
                             if op.error.is_none() {
                                 let row = p.document.place(&op.action)?;
                                 p.links.extend(Link::of(None, row));
@@ -334,7 +376,10 @@ impl<'a> Replay<'a> {
                         }
                     }
                     AUTH => match change_policy(&p.document, a)? {
-                        Ok(auth) => p.document.state[AUTH] = auth,
+                        Ok(auth) => {
+                            p.document.state[AUTH] = auth;
+                            p.hashed.remove(AUTH);
+                        }
                         Err(error) => {
                             op.error_name = Some(error.name().into());
                             op.error = Some(error.to_string());
@@ -372,7 +417,7 @@ impl<'a> Replay<'a> {
                 // state.header. hashDocumentStateForScope uses the empty string.
                 state_hash(&json!(""))?
             } else {
-                state_hash(&p.document.state[scope])?
+                p.hash(scope)?
             };
             p.document.hashes.insert(scope.clone(), op.hash.clone());
             p.rows.push(op);
@@ -385,9 +430,7 @@ impl<'a> Replay<'a> {
                 p.targets.insert(scope.into(), next);
             }
             if p.document.ready() {
-                p.document
-                    .hashes
-                    .insert(scope.into(), state_hash(&p.document.state[scope])?);
+                p.hash(scope)?;
             }
         }
         Ok(p)
@@ -414,13 +457,35 @@ impl<'a> Replay<'a> {
             return Ok(Vec::new());
         }
         let version = edits.version(op, &p.document);
-        let dispatched = self.apply_row(&mut p.document, op, version)?;
+        let applied = self.apply_row(&mut p.document, op, version)?;
+        if applied.changed {
+            p.hashed.remove(&op.action.scope);
+        }
         if op.error.is_none() {
             p.applied.insert(op.action.id.clone());
             let row = p.document.place(&op.action)?;
-            p.links.extend(Link::of(None, row));
+            let nodes = applied.nodes;
+            if row.is_some() || nodes.is_some() {
+                p.links.push(Link {
+                    edge: None,
+                    row,
+                    nodes,
+                });
+            }
         }
-        Ok(dispatched)
+        Ok(applied.dispatches)
+    }
+
+    /// Run an upgrade, and keep the nodes of a drive apart. Whether it did
+    /// anything.
+    fn upgrade(&self, document: &mut Document, action: &Action) -> Result<bool> {
+        let version = document.version();
+        if action.input["fromVersion"] != action.input["toVersion"] {
+            document.join()?;
+        }
+        document.upgrade(action, self.registry)?;
+        document.split(self.registry)?;
+        Ok(version == 0 || document.version() != version)
     }
 
     fn denied(&self, doc: &Document, op: &Operation, evidence: &Evidence) -> Option<String> {
@@ -432,6 +497,8 @@ impl<'a> Replay<'a> {
         }
         let a = &op.action;
         let groups = self.options.auth_groups.then(|| evidence.groups_at(op));
+        // The path of a condition does not go into a list, so the nodes of a
+        // drive that are apart decide nothing.
         let conditions = self.options.auth_conditions.then_some(Conditions {
             scope_state: &doc.state[&a.scope],
             action_input: Some(&a.input),
@@ -462,7 +529,7 @@ impl<'a> Replay<'a> {
         let mut last_error = None;
         for row in p.rows.iter().chain(std::iter::once(&*op)) {
             if upgrades::is_migration(&row.action) && row.denied_reason.is_none() {
-                document.upgrade(&row.action, self.registry)?;
+                self.upgrade(&mut document, &row.action)?;
             }
             if row.action.scope != scope {
                 continue;
@@ -487,15 +554,19 @@ impl<'a> Replay<'a> {
         }
         op.error = last_error;
         p.document.state[&scope] = document.state[&scope].take();
+        p.hashed.remove(&scope);
+        if scope == GLOBAL
+            && let (Some(before), Some(after)) = (p.document.contents(), document.contents())
+        {
+            let (first, nodes) = (before.first.clone(), after.nodes.clone());
+            let changes = nodes.since(&before.nodes);
+            p.links.extend(changes.into_iter().map(Link::nodes));
+            p.document.set_contents(Contents { nodes, first });
+        }
         Ok(())
     }
 
-    fn apply_row(
-        &self,
-        doc: &mut Document,
-        op: &mut Operation,
-        version: u32,
-    ) -> Result<Vec<Value>> {
+    fn apply_row(&self, doc: &mut Document, op: &mut Operation, version: u32) -> Result<Applied> {
         let a = &op.action;
         if is_header(&a.kind) {
             let name = doc.header.name.clone();
@@ -506,34 +577,64 @@ impl<'a> Replay<'a> {
                 let at = parse_millis(&a.timestamp_utc_ms)?;
                 doc.renames.push((at, name));
             }
-            return Ok(Vec::new());
+            return Ok(Applied::default());
         }
         if matches!(a.kind.as_str(), "NOOP" | "RETRACT") {
-            return Ok(Vec::new());
+            return Ok(Applied::default());
         }
         let model = model_at(self.registry, &doc.header.document_type, version)?;
-        let context = json!({"header":doc.header,"state":doc.state,"operation":op,"initialState":doc.initial_state});
-        match model.reduce(&doc.state[&a.scope], &serde_json::to_value(a)?, &context) {
-            Ok(transition) => {
-                ensure!(
-                    has_levels(&transition.state, MAX_STATE_LEVELS),
-                    Fault::WRITE_REFUSED.because(format!(
-                        "the state has more than {MAX_STATE_LEVELS} levels of lists and objects"
-                    ))
-                );
-                doc.state[&a.scope] = transition.state;
-                Ok(transition.dispatches)
+        let too_deep = || {
+            Fault::WRITE_REFUSED.because(format!(
+                "the state has more than {MAX_STATE_LEVELS} levels of lists and objects"
+            ))
+        };
+        let action = serde_json::to_value(a)?;
+        let reduced = if let (GLOBAL, Apart::Here(contents)) = (a.scope.as_str(), &mut doc.apart) {
+            // A node is at the third level of the state.
+            ensure!(has_levels(&a.input, MAX_STATE_LEVELS - 2), too_deep());
+            let rest = &mut doc.state[GLOBAL];
+            document_drive::reduce_apart(rest, &mut contents.nodes, &action).map(|row| Applied {
+                dispatches: row.dispatches,
+                changed: row.changed,
+                nodes: row.change,
+            })
+        } else {
+            ensure!(
+                a.scope != GLOBAL || !doc.is_apart(),
+                "the nodes of drive {} are missing",
+                doc.header.id
+            );
+            // The reducer of a document-drive reads only its own scope.
+            let context = if runs_apart(self.registry, &doc.header.document_type) {
+                Value::Null
+            } else {
+                json!({"header":doc.header,"state":doc.state,"operation":op,"initialState":doc.initial_state})
+            };
+            match model.reduce(&doc.state[&a.scope], &action, &context) {
+                Ok(transition) => {
+                    ensure!(has_levels(&transition.state, MAX_STATE_LEVELS), too_deep());
+                    doc.state[&a.scope] = transition.state;
+                    Ok(Applied {
+                        dispatches: transition.dispatches,
+                        changed: true,
+                        nodes: None,
+                    })
+                }
+                Err(error) => Err(error),
             }
+        };
+        match reduced {
+            Ok(applied) => Ok(applied),
             Err(ModelError::Domain(error)) => {
                 op.error_code = Some(error.code);
                 op.error_name = Some(error.message.clone());
                 op.error = Some(error.message);
-                Ok(Vec::new())
+                Ok(Applied::default())
             }
             Err(error @ ModelError::Invalid(_)) => {
                 op.error_name = Some("InvalidActionInputError".into());
                 op.error = Some(error.to_string());
-                Ok(Vec::new())
+                Ok(Applied::default())
             }
             Err(error) => Err(error.into()),
         }

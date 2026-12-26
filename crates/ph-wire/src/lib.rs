@@ -11,6 +11,37 @@ pub fn state_hash(global: &Value) -> Result<String> {
     let bytes = serde_json_canonicalizer::to_vec(global)?;
     Ok(STANDARD.encode(Sha1::digest(bytes)))
 }
+/// The `state_hash` of a state whose list `key` is elsewhere, as one canonical
+/// text for each item. It needs no copy of the list.
+pub fn state_hash_with<'a>(
+    rest: &serde_json::Map<String, Value>,
+    key: &str,
+    items: impl IntoIterator<Item = &'a str>,
+) -> Result<String> {
+    let mut items = Some(items);
+    let mut names: Vec<&str> = rest.keys().map(String::as_str).collect();
+    names.retain(|name| *name != key);
+    names.push(key);
+    names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    let mut sum = Sha1::new();
+    for (n, name) in names.into_iter().enumerate() {
+        sum.update(if n == 0 { "{" } else { "," });
+        sum.update(serde_json_canonicalizer::to_vec(&name)?);
+        sum.update(":");
+        if let Some(items) = items.take_if(|_| name == key) {
+            sum.update("[");
+            for (n, item) in items.into_iter().enumerate() {
+                sum.update(if n == 0 { "" } else { "," });
+                sum.update(item);
+            }
+            sum.update("]");
+        } else {
+            sum.update(serde_json_canonicalizer::to_vec(&rest[name])?);
+        }
+    }
+    sum.update("}");
+    Ok(STANDARD.encode(sum.finalize()))
+}
 
 /// Shared's deriveOperationId uses the first 32 hex characters.
 pub fn operation_id(document: &str, scope: &str, branch: &str, action_id: &str) -> String {

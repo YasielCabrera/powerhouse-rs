@@ -501,7 +501,7 @@ impl View {
                 return Ok(None);
             };
             if self.reactor.link(&mut doc, links).await? {
-                return Ok(Some(doc));
+                return doc.joined().map(Some);
             }
         }
         Err(over_limit())
@@ -513,6 +513,47 @@ impl View {
     }
     /// Like `get_bare`. The caller selects whether to see a deleted document.
     pub async fn bare(&self, key: &DocumentKey, deleted: bool) -> Result<Option<Document>> {
+        let key = self.reactor.resolve(key).await?;
+        // Boxed, because callers with a deep stack read documents.
+        Box::pin(self.bare_scopes(&key, None, deleted)).await
+    }
+    pub(crate) async fn bare_scopes(
+        &self,
+        key: &DocumentKey,
+        scopes: Option<&[String]>,
+        deleted: bool,
+    ) -> Result<Option<Document>> {
+        for _ in 0..MAX_TRIES {
+            let Some((mut doc, links)) = self.read(key, scopes, deleted).await? else {
+                return Ok(None);
+            };
+            let hidden = doc.state.get(GLOBAL).is_none();
+            if hidden || self.reactor.fill(&mut doc, links).await? {
+                return doc.joined().map(Some);
+            }
+        }
+        Err(over_limit())
+    }
+    /// Give a document of a list its nodes. It is read again if they changed.
+    pub(crate) async fn complete(
+        &self,
+        mut document: Document,
+        links: Linked,
+        scopes: Option<&[String]>,
+    ) -> Result<Option<Document>> {
+        if !document.is_apart() || document.state.get(GLOBAL).is_none() {
+            return document.joined().map(Some);
+        }
+        let key = document.key();
+        if Box::pin(self.reactor.fill(&mut document, links)).await? {
+            return document.joined().map(Some);
+        }
+        Box::pin(self.bare_scopes(&key, scopes, false)).await
+    }
+    /// Like `bare`, and the state of a document-drive has no `nodes`. For a
+    /// caller that needs the header, the permissions or whether the document
+    /// is there. It does the same work for a small and a large drive.
+    pub async fn outline(&self, key: &DocumentKey, deleted: bool) -> Result<Option<Document>> {
         let key = self.reactor.resolve(key).await?;
         Ok(self.read(&key, None, deleted).await?.map(|(doc, _)| doc))
     }
@@ -573,7 +614,8 @@ impl View {
         // positions remain in the header, except for unauthorized scopes.
         doc.revisions.retain(|s, _| allowed.contains(s));
         doc.hashes.retain(|s, _| keep(s));
-        let links = allowed.contains(DOCUMENT).then_some(view.links);
+        // The links also have the nodes of a drive.
+        let links = (allowed.contains(DOCUMENT) || doc.is_apart()).then_some(view.links);
         Some((doc, links.unwrap_or_default()))
     }
 
@@ -590,8 +632,9 @@ impl View {
             return Ok(None);
         }
         let mut doc = match ordinal {
-            Some(n) => self.reactor.document_through(key, n).await?,
-            None => match self.get_scopes(key, None, true).await? {
+            // Boxed, because callers with a deep stack read documents.
+            Some(n) => Box::pin(self.reactor.document_through(key, n)).await?,
+            None => match Box::pin(self.get_scopes(key, None, true)).await? {
                 Some(doc) => doc,
                 None => return Ok(None),
             },
@@ -606,7 +649,9 @@ impl View {
         Ok(Some(doc))
     }
     /// The same for the state of an operation that a processor gets. It leaves
-    /// out the links, so its cost depends on neither them nor the history.
+    /// out the links, so its cost depends on neither them nor the history. The
+    /// nodes of a drive can be apart from its state. `state_text` has both, and
+    /// `joined` puts them into the state.
     pub async fn processor_state(
         &self,
         key: &DocumentKey,
@@ -625,7 +670,7 @@ impl View {
         {
             return Ok(None);
         }
-        let kept = self.reactor.state_through(key, ordinal).await?;
+        let kept = Box::pin(self.reactor.state_through(key, ordinal)).await?;
         let mut doc = kept.document.clone();
         retain_scopes(&mut doc, &every_scope());
         Ok(Some(doc))
@@ -764,7 +809,7 @@ impl View {
                 continue;
             };
             if self.reactor.link(&mut doc, links).await? {
-                result.push(doc);
+                result.push(doc.joined()?);
             } else if let Some(doc) = self
                 .get_scopes(&key, selected, filter.include_deleted)
                 .await?

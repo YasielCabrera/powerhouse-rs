@@ -187,6 +187,7 @@ impl Reactor {
             let (revision, head) = self.linked_head(&key).await?;
             let head = head.context(Fault::DOCUMENT_NOT_FOUND)?;
             let (view_revision, view) = self.linked_view(&key.storage_key()).await?;
+            let view = view.map(Document::joined).transpose()?;
             let mut report = Validation {
                 document_id: key.document_id.clone(),
                 ..Default::default()
@@ -208,23 +209,33 @@ impl Reactor {
                     }
                     match self.derive(&key, log, &mut dependencies).await {
                         Ok((projection, rebuilt)) => {
+                            let complete = projection.document.joined()?;
+                            // A checkpoint covers the document as it is stored. A
+                            // package can have replaced the model since then.
+                            let comparable =
+                                rebuilt.document.is_apart() || !head.document.is_apart();
+                            let stored = match head.document.is_apart() {
+                                true => rebuilt.document,
+                                false => complete.without_links(),
+                            };
                             if head.targets != rebuilt.targets
-                                || head.checkpoint.as_ref().is_some_and(|cp| {
-                                    rebuilt.checkpoint.as_ref().is_none_or(|next| {
-                                        !cp.agrees_with(next, &rebuilt.document, &rebuilt.targets)
+                                || comparable
+                                    && head.checkpoint.as_ref().is_some_and(|cp| {
+                                        rebuilt.checkpoint.as_ref().is_none_or(|next| {
+                                            !cp.agrees_with(next, &stored, &rebuilt.targets)
+                                        })
                                     })
-                                })
                             {
                                 report
                                     .keyframe_issues
                                     .push(json!({"reason":"checkpoint-differs-from-replay"}));
                             }
-                            if head.document != projection.document {
+                            if head.document.joined()? != complete {
                                 report
                                     .keyframe_issues
                                     .push(json!({"reason":"write-head-differs-from-replay"}));
                             }
-                            if view.as_ref() != Some(&projection.document) {
+                            if view.as_ref() != Some(&complete) {
                                 report
                                     .snapshot_issues
                                     .push(json!({"reason":"read-projection-differs-from-replay"}));

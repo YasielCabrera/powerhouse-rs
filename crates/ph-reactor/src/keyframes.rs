@@ -206,15 +206,21 @@ impl Reactor {
             let tail = self.tail(key, head, at, &from).await?;
             start = tail.map(|tail| (from, tail, false));
         }
+        // The nodes of a drive change with almost every operation, and new places
+        // for their entries need the whole history.
         if start.is_none()
+            && !head.document.is_apart()
             && let Some((at, from)) = self.derive_before(key, head, actions).await?
         {
             let tail = self.tail(key, head, at, &from).await?;
             start = tail.map(|tail| (from, tail, true));
         }
-        let Some((from, (tail, mut accounts), derived)) = start else {
+        let Some((mut from, (tail, mut accounts), derived)) = start else {
             return Ok(None);
         };
+        if !Box::pin(self.fill(&mut from.document, from.links)).await? {
+            return Ok(None);
+        }
         accounts.extend(input.bindings.clone());
         let every = tail.iter().map(|row| &row.action).chain(actions);
         let every: Vec<_> = every.cloned().collect();
@@ -517,7 +523,7 @@ impl Reactor {
     /// must separately apply the caller's current authorization.
     pub async fn document_through(&self, key: &DocumentKey, ordinal: u64) -> Result<Document> {
         if let Some(doc) = self.cached_document(key, ordinal).await? {
-            return Ok(doc);
+            return doc.joined();
         }
         Ok(self.replay_through(key, ordinal).await?.document)
     }
@@ -546,14 +552,17 @@ impl Reactor {
         let mut found = None;
         if let Some((at, kept)) = near
             && self.still_valid(&kept).await?
+            && let Some(kept) = self.with_nodes(kept).await?
         {
             if at == ordinal {
+                states.keep(generation, ordinal, &kept);
                 return Ok(kept);
             }
             found = self.follow_log(&kept, at, ordinal, FOLLOWED).await?;
         }
         if found.is_none()
             && let Some((at, kept, _)) = self.keyframe_through(key, ordinal).await?
+            && let Some(kept) = self.with_nodes(Arc::new(kept)).await?
         {
             found = self.follow_log(&kept, at, ordinal, usize::MAX).await?;
         }
@@ -564,13 +573,23 @@ impl Reactor {
                 let head = head.context(Fault::DOCUMENT_NOT_FOUND)?;
                 let log = self.log_through(key, Some(&head), ordinal).await?;
                 let mut unused = Commit::default();
-                let (_, head) = Box::pin(self.derive(key, log, &mut unused)).await?;
+                let (p, mut head) = Box::pin(self.derive(key, log, &mut unused)).await?;
+                head.document.apart = p.document.apart;
                 Kept::new(head)
             }
         };
         let kept = Arc::new(kept);
         self.0.states.keep(generation, ordinal, &kept);
         Ok(kept)
+    }
+    /// A state with the nodes of its drive, or `None` if their entries changed.
+    async fn with_nodes(&self, kept: Arc<Kept>) -> Result<Option<Arc<Kept>>> {
+        if !kept.document.lacks_nodes() {
+            return Ok(Some(kept));
+        }
+        let mut kept = Arc::unwrap_or_clone(kept);
+        let found = self.fill(&mut kept.document, kept.links).await?;
+        Ok(found.then(|| Arc::new(kept)))
     }
     /// Whether no group changed in a way that decides about this state again.
     async fn still_valid(&self, kept: &Kept) -> Result<bool> {
@@ -638,6 +657,7 @@ impl Reactor {
         }
         let kept = Kept {
             document: doc,
+            links: saved.links.unwrap_or_default(),
             targets: saved.targets,
             checkpoint: Some(cp),
             names_groups: false,
@@ -811,6 +831,7 @@ impl Reactor {
         }
         Ok(Some(Kept {
             document: result.projection.document,
+            links: from.links,
             targets: result.projection.targets,
             checkpoint: Some(result.next),
             names_groups: from.names_groups,

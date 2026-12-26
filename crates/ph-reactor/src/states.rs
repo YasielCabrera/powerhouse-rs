@@ -2,8 +2,8 @@
 //! has the state that its operations made, and a processor that is behind needs
 //! the state of one operation after the other. Both stay here for a moment, up
 //! to a size. Nothing is kept until a processor asks for the first time.
-use crate::{Document, DocumentKey, Targets, execution::Head};
-use ph_history::{Checkpoint, SubjectBindings};
+use crate::{Document, DocumentKey, Targets, execution::Head, links::Linked};
+use ph_history::{Checkpoint, Contents, SubjectBindings};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -11,10 +11,13 @@ use std::{
 };
 
 /// A state that a read can continue from. The document has no links, because
-/// the operation of a processor does not show them.
+/// the operation of a processor does not show them. The nodes of a drive can
+/// be missing until a read needs them.
 #[derive(Clone, Debug)]
 pub(crate) struct Kept {
     pub document: Document,
+    /// The entries that have these nodes.
+    pub links: Linked,
     pub targets: BTreeMap<String, Targets>,
     pub checkpoint: Option<Checkpoint>,
     /// Without a checkpoint nobody knows whether a group changed since.
@@ -24,10 +27,12 @@ pub(crate) struct Kept {
     pub earlier_accounts: Option<Arc<SubjectBindings>>,
 }
 impl Kept {
-    /// The head as the store has it, so without its links.
+    /// The head as the store has it, so without its links. It can have the
+    /// nodes of a drive.
     pub fn new(head: Head) -> Self {
         Self {
             document: head.document,
+            links: head.links,
             targets: head.targets,
             checkpoint: head.checkpoint,
             names_groups: !head.groups.is_empty(),
@@ -36,7 +41,8 @@ impl Kept {
     }
     fn bytes(&self) -> usize {
         let doc = &self.document;
-        2048 + self.targets.len() * 256 + size(&doc.state) + size(&doc.initial_state)
+        let nodes = doc.contents().map_or(0, Contents::bytes);
+        2048 + self.targets.len() * 256 + size(&doc.state) + size(&doc.initial_state) + nodes
     }
 }
 /// About what a value needs in memory.

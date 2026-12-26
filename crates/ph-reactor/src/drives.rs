@@ -10,8 +10,8 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ph_drive::{Kind, Listing, Node, document_drive, numbered};
 use ph_store::Keys;
-use ph_wire::{Fault, GLOBAL};
-use serde_json::{Value, json};
+use ph_wire::{DOCUMENT, Fault, GLOBAL};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The place of a node in the order of TypeScript: when it entered the drive,
@@ -72,8 +72,9 @@ pub struct DrivePages<'a> {
 enum Source {
     /// The hash of the drive in the entries of its nodes.
     Parts(String),
-    /// Some rows of this drive change several nodes.
-    Listed(Listing),
+    /// Some rows of this drive change several nodes. It also has what the
+    /// state of a document-drive declares.
+    Listed(Listing, BTreeMap<String, Node>),
 }
 
 /// The start of the keys that follow all keys with this prefix.
@@ -99,7 +100,8 @@ impl View {
             let name = key.storage_key();
             let (_, drive) = self.reactor.record::<Drive>(DRIVE, &name).await?;
             let declares = document.header.document_type == document_drive::ID;
-            let hidden = declares && document.state.get(GLOBAL).is_none();
+            let shows = |scope| document.state.get(scope).is_some();
+            let hidden = declares && !(shows(GLOBAL) && shows(DOCUMENT));
             let source = match drive.filter(|_| !hidden) {
                 Some(drive) if drive.in_parts(links) => Source::Parts(part_of(&name)),
                 // Another publication came between both reads.
@@ -108,9 +110,9 @@ impl View {
                     if !self.reactor.link(&mut document, links).await? {
                         continue;
                     }
-                    let listing = self.listed(&document, &visible).await?;
-                    document.take_links();
-                    Source::Listed(listing)
+                    let (listing, records) = self.listed(&document, &visible).await?;
+                    document = document.without_links();
+                    Source::Listed(listing, records)
                 }
             };
             return Ok(Some(DrivePages {
@@ -124,11 +126,16 @@ impl View {
     }
 
     /// The nodes from all rows of a drive.
-    async fn listed(&self, document: &Document, visible: &Visible<'_>) -> Result<Listing> {
+    async fn listed(
+        &self,
+        document: &Document,
+        visible: &Visible<'_>,
+    ) -> Result<(Listing, BTreeMap<String, Node>)> {
         let layout = DriveLayout::read(document)?;
         let files = layout.files().into_iter().map(str::to_owned).collect();
         let branch = &document.header.branch;
-        layout.nodes(self.children(files, branch, visible).await?)
+        let listing = layout.nodes(self.children(files, branch, visible).await?)?;
+        Ok((listing, layout.into_records()))
     }
 
     /// What a listing needs from the documents that this reader may see.
@@ -173,11 +180,33 @@ impl DrivePages<'_> {
     pub async fn node(&self, id: &str) -> Result<Option<Node>> {
         Ok(self.nodes([id]).await?.pop())
     }
+    /// What the state of a document-drive declares about a node, also about a
+    /// file without a relationship or without a document.
+    pub async fn declared(&self, id: &str) -> Result<Option<Node>> {
+        Ok(self.records([id.to_owned()].into()).await?.pop())
+    }
+    async fn records(&self, ids: BTreeSet<String>) -> Result<Vec<Node>> {
+        Ok(match &self.source {
+            Source::Listed(_, records) => {
+                let ids = ids.iter().filter_map(|id| records.get(id));
+                ids.cloned().collect()
+            }
+            Source::Parts(part) => {
+                let ids = ids.into_iter();
+                let ids = ids.filter(|id| ph_wire::validate_name(id).is_ok());
+                let parts = self.parts(part, ids).await?.into_iter();
+                let drive = &self.document.header.id;
+                parts
+                    .filter_map(|(id, part)| part.rows.declared(drive, &id))
+                    .collect()
+            }
+        })
+    }
     /// The nodes with these IDs, in the order of their IDs.
     pub async fn nodes(&self, ids: impl IntoIterator<Item = &str>) -> Result<Vec<Node>> {
         let ids: BTreeSet<_> = ids.into_iter().map(str::to_owned).collect();
         match &self.source {
-            Source::Listed(listing) => Ok(ids
+            Source::Listed(listing, _) => Ok(ids
                 .iter()
                 .filter_map(|id| listing.get(id))
                 .cloned()
@@ -306,7 +335,7 @@ impl DrivePages<'_> {
     pub async fn page(&self, page: &Page<'_>) -> Result<(Vec<Node>, Option<Place>)> {
         let part = match &self.source {
             Source::Parts(part) => part,
-            Source::Listed(listing) => {
+            Source::Listed(listing, _) => {
                 let nodes = listing.list(page.folder, page.kind);
                 let mut nodes = nodes
                     .into_iter()
@@ -377,7 +406,7 @@ impl DrivePages<'_> {
     pub async fn descendants(&self, root: &str) -> Result<Vec<Node>> {
         let part = match &self.source {
             Source::Parts(part) => part,
-            Source::Listed(listing) => {
+            Source::Listed(listing, _) => {
                 let mut nodes: Vec<_> = listing.descendants(root).into_iter().cloned().collect();
                 nodes.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
                 return Ok(nodes);
@@ -428,7 +457,7 @@ impl DrivePages<'_> {
     /// All nodes.
     pub async fn listing(self) -> Result<Listing> {
         let part = match self.source {
-            Source::Listed(listing) => return Ok(listing),
+            Source::Listed(listing, _) => return Ok(listing),
             Source::Parts(ref part) => part.clone(),
         };
         let rows = self
@@ -457,13 +486,25 @@ impl DrivePages<'_> {
             next = node.as_ref().and_then(|node| node.parent_folder.clone());
             nodes.extend(node.map(|node| (id, node)));
         }
-        self.planned(nodes.into_values())
+        // The drive can declare a file that no relationship confirms.
+        let ids = ids.iter().map(|id| (*id).to_owned());
+        let ids = ids.chain(nodes.keys().cloned()).collect();
+        self.plan(ids, nodes.into_values()).await
     }
     /// As `layout`, for a caller that has the nodes.
-    pub fn planned(&self, nodes: impl IntoIterator<Item = Node>) -> Result<DriveLayout> {
-        let header = &self.document.header;
-        let global: Option<&Value> = self.document.state.get(GLOBAL);
-        let layout = DriveLayout::from_parts(self.key(), &header.document_type, global)?;
+    pub async fn planned(&self, nodes: impl IntoIterator<Item = Node>) -> Result<DriveLayout> {
+        let nodes: Vec<_> = nodes.into_iter().collect();
+        let ids = nodes.iter().map(|node| node.id.clone()).collect();
+        self.plan(ids, nodes).await
+    }
+    async fn plan(
+        &self,
+        ids: BTreeSet<String>,
+        nodes: impl IntoIterator<Item = Node>,
+    ) -> Result<DriveLayout> {
+        let model = &self.document.header.document_type;
+        let layout = DriveLayout::from_parts(self.key(), model, None)?;
+        let layout = layout.with_records(self.records(ids).await?);
         Ok(layout.with_nodes(nodes))
     }
 }

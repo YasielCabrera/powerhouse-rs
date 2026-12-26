@@ -9,7 +9,7 @@ use ph_history::{Evidence, Replay, SubjectBindings};
 use ph_policy::{GROUP_DOCUMENT_TYPE, mentioned_group_ids, referenced_group_ids};
 use ph_store::{Append, Commit, Event as Stored, Stream};
 use ph_wire::Fault;
-use ph_wire::{AUTH, Coordinate, Coordinates, DOCUMENT, Row, parse_millis, timestamp};
+use ph_wire::{AUTH, Coordinate, Coordinates, DOCUMENT, GLOBAL, Row, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -330,7 +330,7 @@ impl Reactor {
                     registry: &registry,
                     options,
                 };
-                replay.derive(&key, &history, &evidence)
+                replay.derive_apart(&key, &history, &evidence)
             })
             .await?;
         let checkpoint = ph_history::Checkpoint::from_projection(&projection, options, marks)?;
@@ -363,9 +363,10 @@ impl Reactor {
     ) -> Result<Option<Document>> {
         let (revision, head) = self.linked_head(key).await?;
         batch.guard(HEAD, key.storage_key(), revision);
-        Ok(head
-            .map(|h| h.document)
-            .filter(|d| d.ready() && !d.deleted()))
+        head.map(|h| h.document)
+            .filter(|d| d.ready() && !d.deleted())
+            .map(Document::joined)
+            .transpose()
     }
 
     pub async fn replay(&self, key: &DocumentKey) -> Result<Projection> {
@@ -377,7 +378,8 @@ impl Reactor {
         let (_, head) = self.head(key).await?;
         let head = head.context(Fault::DOCUMENT_NOT_FOUND)?;
         let log = self.log_through(key, Some(&head), ordinal).await?;
-        let (projection, _) = self.derive(key, log, &mut Commit::default()).await?;
+        let (mut projection, _) = self.derive(key, log, &mut Commit::default()).await?;
+        projection.document.join()?;
         Ok(projection)
     }
 
@@ -432,6 +434,27 @@ impl Reactor {
         let (id, branch) = (&key.document_id, &key.branch);
         Ok(distinct && !self.store().has_operations(id, branch, &ids).await?)
     }
+    /// The document of a head for these next rows: with the relationships that
+    /// they name, and with its nodes if a row can use them. `None` if only a
+    /// complete replay gives the nodes the right place.
+    async fn append_base(
+        &self,
+        head: &Head,
+        actions: &[ph_wire::Action],
+    ) -> Result<Option<Document>> {
+        if !head.document.fits(&self.registry()) {
+            return Ok(None);
+        }
+        let mut document = head.document.clone();
+        if actions.iter().any(|action| action.scope == GLOBAL)
+            && !self.fill(&mut document, head.links).await?
+        {
+            return Ok(None);
+        }
+        document.relationships = self.named_edges(&document.key(), actions).await?;
+        Ok(Some(document))
+    }
+
     /// The new rows and their result.
     async fn evaluate_input(
         &self,
@@ -454,6 +477,7 @@ impl Reactor {
             } else if let Some(groups) = self
                 .memberships_after(checkpoint, &head.document.state, actions, batch)
                 .await?
+                && let Some(document) = Box::pin(self.append_base(head, actions)).await?
             {
                 let registry = self.registry();
                 let options = self.config().replay;
@@ -463,7 +487,7 @@ impl Reactor {
                 };
                 let mut next = head.clone();
                 next.bindings.clear();
-                next.document.relationships = self.named_edges(key, actions).await?;
+                next.document = document;
                 let suffix = actions.to_vec();
                 if let Some((delta, projection, head)) = self
                     .compute(move || {
@@ -578,7 +602,7 @@ impl Reactor {
             log.history.push(row.clone())?;
         }
         let moved = moved_accounts(&delta, &log.accounts);
-        let (projection, head) = self.derive(key, log, batch).await?;
+        let (projection, head) = Box::pin(self.derive(key, log, batch)).await?;
         if let Some(previous) = previous {
             self.note_reducer(key, previous, &saved, &projection, batch)
                 .await?;
@@ -815,15 +839,14 @@ impl Reactor {
                 None => Err(missing.into()),
             };
         }
+        let result = self.evaluate_input(input, previous.as_ref(), &actions, batch);
         let Evaluated {
             delta,
             mut projection,
             mut head,
             moved,
             appended,
-        } = self
-            .evaluate_input(input, previous.as_ref(), &actions, batch)
-            .await?;
+        } = Box::pin(result).await?;
         self.note_unnamed(input, previous.as_ref(), &head, &delta, batch)
             .await?;
         let mut touched = BTreeMap::new();
@@ -930,6 +953,7 @@ impl Reactor {
                 self.replace_links(previous.as_ref(), &mut head, links, batch)
                     .await?;
             }
+            self.0.contents.keep(&projection.document, head.links);
             self.write_keyframes(previous.as_ref(), &head, touched.keys(), anchor, batch)
                 .await?;
             self.aliases(batch, key, previous.as_ref(), &head).await?;
@@ -964,6 +988,10 @@ impl Reactor {
                     };
                     batch.put(DISPATCH, format!("{id}:{index:08}"), json!(dispatch));
                 }
+            }
+            // The states in memory have the nodes that the store has apart.
+            if let Some(contents) = projection.document.contents() {
+                head.document.set_contents(contents.clone());
             }
             made.push((batch.appends.len() - 1, head));
         }
