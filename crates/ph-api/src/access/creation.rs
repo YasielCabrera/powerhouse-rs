@@ -207,7 +207,7 @@ impl RequestContext {
         let host = self.host.clone();
         // Admission and local permission finalization survive loss of the HTTP
         // request. The ID stays hidden from readers until both commits finish.
-        tokio::spawn(
+        ph_rt::spawn(
             async move {
                 if restricted {
                     ensure!(
@@ -235,11 +235,11 @@ impl RequestContext {
                     // Nobody can see the document before this is done, so
                     // continue after an outage of the store.
                     let handle = handle.clone();
-                    tokio::spawn(async move {
+                    ph_rt::spawn(async move {
                         let pause = std::time::Duration::from_secs(1);
                         while let Some(()) = host
                             .shutdown
-                            .run_until_cancelled(tokio::time::sleep(pause))
+                            .run_until_cancelled(ph_rt::time::sleep(pause))
                             .await
                         {
                             // The owner can be stored already, and readers

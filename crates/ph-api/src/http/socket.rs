@@ -68,11 +68,11 @@ pub(super) async fn serve(
         .serve();
     tokio::pin!(driver);
     let mut finished = false;
-    let mut sweep = tokio::time::interval(Duration::from_secs(1));
-    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let started = tokio::time::Instant::now();
-    let mut keep_alive = tokio::time::interval_at(started + KEEP_ALIVE, KEEP_ALIVE);
-    let init = tokio::time::sleep(Duration::from_secs(10));
+    let mut sweep = ph_rt::time::interval(Duration::from_secs(1));
+    sweep.set_missed_tick_behavior(ph_rt::time::MissedTickBehavior::Skip);
+    let started = ph_rt::time::Instant::now();
+    let mut keep_alive = ph_rt::time::interval_at(started + KEEP_ALIVE, KEEP_ALIVE);
+    let init = ph_rt::time::sleep(Duration::from_secs(10));
     tokio::pin!(init);
     let close = loop {
         let frame = tokio::select! {
@@ -99,7 +99,7 @@ pub(super) async fn serve(
         if let Some(frame) = frame {
             let closing = matches!(frame, Message::Close(_));
             if !matches!(
-                tokio::time::timeout(Duration::from_secs(10), output.send(frame)).await,
+                ph_rt::time::timeout(Duration::from_secs(10), output.send(frame)).await,
                 Ok(Ok(()))
             ) || closing
             {
@@ -111,5 +111,5 @@ pub(super) async fn serve(
         code: close.0,
         reason: close.1.into(),
     }));
-    let _ = tokio::time::timeout(Duration::from_secs(2), output.send(frame)).await;
+    let _ = ph_rt::time::timeout(Duration::from_secs(2), output.send(frame)).await;
 }

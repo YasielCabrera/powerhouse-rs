@@ -21,6 +21,7 @@ axum.workspace = true
 futures.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+ph-rt = { path = "../ph-rt" }
 ph-wire = { path = "../ph-wire" }
 ph-reactor = { path = "../ph-reactor" }
 ph-sdk = { path = "../ph-sdk" }

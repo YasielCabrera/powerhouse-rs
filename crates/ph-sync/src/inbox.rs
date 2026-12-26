@@ -155,8 +155,7 @@ impl Channel {
 
 /// Signature checks take long. Let other tasks run between them.
 async fn pause() {
-    #[cfg(not(target_arch = "wasm32"))]
-    tokio::task::yield_now().await;
+    ph_rt::yield_now().await;
 }
 
 /// The type of a dead letter for a drive whose state differs at the peer.
@@ -725,9 +724,7 @@ impl SyncManager {
             let run = run_rows(&reactor, &channel, &rows).await?;
             anyhow::Ok((rows, run))
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        let run = async { tokio::spawn(run).await? };
-        run.await
+        ph_rt::spawn(run).await?
     }
     fn record(
         &self,

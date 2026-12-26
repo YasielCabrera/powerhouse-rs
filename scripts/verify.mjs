@@ -435,6 +435,7 @@ if (profiles.has("versions"))
 if (profiles.has("browser")) {
   lane = BUILD;
   if (!values["no-build"]) {
+    js("Tasks and timers in WebAssembly", "crates/ph-rt/tests/hosts.mjs");
     js("Rust browser worker", "crates/ph-connect-worker/js/build.mjs");
     js(
       "Rust browser worker with workflows",

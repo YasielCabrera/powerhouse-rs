@@ -24,7 +24,6 @@ fn stripe(key: &str) -> usize {
 pub(crate) struct Scheduler {
     limit: usize,
     pub permits: Semaphore,
-    #[cfg(not(target_arch = "wasm32"))]
     reductions: Arc<Semaphore>,
     projection: Arc<Semaphore>,
     pending: Mutex<BTreeMap<DocumentKey, bool>>,
@@ -71,7 +70,6 @@ impl Scheduler {
         Arc::new(Self {
             limit,
             permits: Semaphore::new(limit),
-            #[cfg(not(target_arch = "wasm32"))]
             reductions: Arc::new(Semaphore::new(limit)),
             pending: Mutex::default(),
             busy: Mutex::default(),
@@ -191,10 +189,9 @@ impl Reactor {
         &self,
         work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if ph_rt::in_runtime() {
             let ticket = self.0.scheduler.reductions.clone().acquire_owned().await?;
-            return tokio::task::spawn_blocking(move || {
+            return ph_rt::spawn_blocking(move || {
                 let _ticket = ticket;
                 work()
             })
@@ -234,10 +231,7 @@ impl Reactor {
             let _writer = writer;
             let _ = tx.send(r.project(&id).await);
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        tokio::spawn(task);
-        #[cfg(target_arch = "wasm32")]
-        wasm_bindgen_futures::spawn_local(task);
+        ph_rt::spawn(task);
         rx.await?
     }
     pub(crate) fn start(&self, key: DocumentKey) {
@@ -255,9 +249,6 @@ impl Reactor {
                 }
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        tokio::spawn(worker);
-        #[cfg(target_arch = "wasm32")]
-        wasm_bindgen_futures::spawn_local(worker);
+        ph_rt::spawn(worker);
     }
 }

@@ -7,16 +7,17 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ph-attachment-core = { path = "../ph-attachment-core" }
 ph-store = { path = "../ph-store" }
 ph-sync = { path = "../ph-sync" }
 ph-sdk = { path = "../ph-sdk" }
+ph-rt = { path = "../ph-rt" }
 ph-wire = { path = "../ph-wire" }
 
 [dev-dependencies]
+async-trait.workspace = true
 ph-api = { path = "../ph-api" }
 ph-attachments = { path = "../ph-attachments" }
 ph-examples = { path = "../ph-examples" }

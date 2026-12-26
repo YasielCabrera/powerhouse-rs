@@ -1,12 +1,12 @@
 //! Reader-visible processor timing. The 60 second window stores aggregate
 //! counters, never effects, document identifiers or input payloads.
 use crate::{Value, json, records::Failure};
+use ph_rt::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
 };
-use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// The window has 12 buckets of 5 seconds, as in TypeScript.
 const BUCKET_MS: u64 = 5_000;

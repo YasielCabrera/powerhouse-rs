@@ -246,7 +246,7 @@ impl Listener {
                 let router = self.router.clone();
                 let serving = connection(socket, address, router, turn, self.header, stop.clone());
                 let open = open.clone();
-                tokio::spawn(async move {
+                ph_rt::spawn(async move {
                     serving.await;
                     drop(open);
                 });
@@ -270,7 +270,7 @@ async fn place(places: &Arc<Semaphore>, queue: &Queue) -> OwnedSemaphorePermit {
         queue.close(1);
         // A busy connection can start to wait at any time. Look again.
         let free = places.clone().acquire_owned();
-        if let Ok(Ok(place)) = tokio::time::timeout(Duration::from_millis(100), free).await {
+        if let Ok(Ok(place)) = ph_rt::time::timeout(Duration::from_millis(100), free).await {
             return place;
         }
     }
@@ -287,7 +287,7 @@ async fn refused(error: &io::Error, queue: &Queue) {
     // make room for this client and for the store.
     tracing::warn!(%error, "cannot accept a connection");
     queue.close(queue.len().div_ceil(2));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    ph_rt::time::sleep(Duration::from_millis(50)).await;
 }
 
 async fn answer(

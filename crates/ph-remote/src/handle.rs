@@ -1,14 +1,8 @@
 use super::{Client, Document, DocumentKey, Job};
 use anyhow::{Result, ensure};
+use ph_rt::time::sleep;
 use std::time::Duration;
 
-async fn sleep(duration: Duration) {
-    #[cfg(not(target_arch = "wasm32"))]
-    tokio::time::sleep(duration).await;
-    #[cfg(target_arch = "wasm32")]
-    gloo_timers::future::TimeoutFuture::new(duration.as_millis().min(i32::MAX as u128) as u32)
-        .await;
-}
 impl Client {
     /// Observation is safe to resume by ID after cancellation. Only the job
     /// query is retried. An uncertain write must never be resubmitted here.

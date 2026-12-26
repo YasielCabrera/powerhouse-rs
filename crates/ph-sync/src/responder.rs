@@ -3,8 +3,8 @@ use crate::{
     quarantine::temporary,
 };
 use anyhow::{Result, ensure};
-use async_trait::async_trait;
 use ph_reactor::Subject;
+use ph_rt::async_trait;
 use ph_store::Commit;
 use ph_wire::Fault;
 use serde_json::json;
@@ -14,8 +14,7 @@ pub struct LocalPeer {
     pub manager: SyncManager,
     pub subject: Subject,
 }
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 impl Transport for LocalPeer {
     async fn touch(&self, input: Touch) -> Result<Touched> {
         self.manager.touch(&self.subject, input).await

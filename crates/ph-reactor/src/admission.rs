@@ -4,12 +4,12 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ph_history::SubjectBindings;
 use ph_identity::IdentityError;
+use ph_rt::time::Instant;
 use ph_signing::{RefusalCode, SignatureError};
 use ph_wire::Fault;
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use web_time::Instant;
 
 /// Implementations look up independent evidence, not an address asserted by
 /// the signer. Failure in strict mode blocks admission before any mutation.

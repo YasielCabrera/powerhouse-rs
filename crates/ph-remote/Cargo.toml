@@ -7,22 +7,18 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-async-trait.workspace = true
 ph-history = { path = "../ph-history" }
 ph-model = { path = "../ph-model" }
 ph-signing = { path = "../ph-signing" }
 uuid.workspace = true
 futures.workspace = true
 ph-sync-graphql = { path = "../ph-sync-graphql" }
+ph-rt = { path = "../ph-rt" }
 ph-wire = { path = "../ph-wire" }
 ph-drive = { path = "../ph-drive" }
 serde.workspace = true
 serde_json.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio.workspace = true
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-gloo-timers = {version="0.3",features=["futures"]}
 [dev-dependencies]
 ph-system-models={path="../ph-system-models"}
 ph-sprint-example={path="../ph-sprint-example"}

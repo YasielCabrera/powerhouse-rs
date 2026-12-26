@@ -22,6 +22,7 @@ use axum::{
     routing::get,
 };
 use futures::StreamExt;
+use ph_rt::JoinHandle;
 use ph_wire::Fault;
 use serde_json::{Value, json};
 use std::{
@@ -31,7 +32,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{net::TcpListener, sync::oneshot};
 use tower::ServiceExt;
 use tower_http::trace::TraceLayer;
 
@@ -158,13 +159,13 @@ async fn ready(State(api): State<Api>) -> Response {
     if !store.writable() {
         return refuse("the server lost its store and waits for it");
     }
-    let head = tokio::time::timeout(STORE_ANSWER, store.head()).await;
+    let head = ph_rt::time::timeout(STORE_ANSWER, store.head()).await;
     if !matches!(head, Ok(Ok(_))) {
         return refuse("the store does not answer");
     }
     // A model that is down can restart its process here, which blocks.
     let registry = api.host.reactor.registry();
-    let down = tokio::task::spawn_blocking(move || {
+    let down = ph_rt::spawn_blocking(move || {
         let down = registry
             .iter()
             .filter(|model| model.unavailable().is_some());
@@ -671,7 +672,7 @@ async fn listen(router: Router, address: SocketAddr, limits: &Limits, any: &str)
         max: limits.max_connections,
         header: Duration::from_secs(limits.header_seconds),
     };
-    let task = tokio::spawn(async move {
+    let task = ph_rt::spawn(async move {
         let stopping = async {
             let _ = rx.await;
             stop_streams.cancel();

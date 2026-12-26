@@ -7,13 +7,13 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+ph-rt = { path = "../ph-rt" }
 ph-wire = { path = "../ph-wire" }
 ph-sync = { path = "../ph-sync" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 futures.workspace = true
-async-trait.workspace = true
 tracing.workspace = true
 http = "1"
 url = "2"

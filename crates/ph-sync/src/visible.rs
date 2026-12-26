@@ -3,6 +3,7 @@
 //! depends on. Anything uncertain finds them again.
 use crate::{Channel, Role, STATE, SyncManager, VISIBLE};
 use anyhow::{Context, Result};
+use ph_rt::time::Instant;
 use ph_store::Commit;
 use ph_wire::Manifest;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use web_time::Instant;
 
 /// The scopes of each document.
 pub(crate) type Visible = BTreeMap<String, BTreeSet<String>>;

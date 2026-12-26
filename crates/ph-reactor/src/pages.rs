@@ -129,14 +129,16 @@ impl View {
         let keys: Vec<_> = keys.iter().map(String::as_str).collect();
         self.reactor.verify_profile().await?;
         let mut found = vec![];
-        for keys in keys.chunks(64) {
+        for (n, keys) in keys.chunks(64).enumerate() {
+            if n > 0 {
+                pause().await;
+            }
             for row in self.reactor.store().lookup(VIEW, keys).await? {
                 let document = Published::parse(row.value)?.document;
                 if document.ready() && !document.deleted() {
                     found.push(Summary::of(&document));
                 }
             }
-            pause().await;
         }
         self.permit(branch, found).await
     }
@@ -235,7 +237,6 @@ impl View {
                     result.push(again);
                 }
             }
-            pause().await;
         }
         Ok(result)
     }

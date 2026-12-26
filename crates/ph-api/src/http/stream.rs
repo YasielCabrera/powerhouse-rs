@@ -135,7 +135,7 @@ fn run(
         // count as running queries.
         let once=!subscribes(&mut request);
         let limit=ctx.host.request_timeout.filter(|_|once);
-        let mut deadline=std::pin::pin!(tokio::time::sleep(limit.unwrap_or_default()));
+        let mut deadline=std::pin::pin!(ph_rt::time::sleep(limit.unwrap_or_default()));
         let _running=match &client{
             Some(client) if once=>tokio::select!{
                 place=client.enter(&ctx.host,&ctx.identity)=>place,
@@ -144,7 +144,7 @@ fn run(
             _=>None,
         };
         let mut events=schema.execute_stream(request.data(ctx.clone()));
-        let mut check=tokio::time::interval_at(tokio::time::Instant::now()+Duration::from_secs(1),Duration::from_secs(1));
+        let mut check=ph_rt::time::interval_at(ph_rt::time::Instant::now()+Duration::from_secs(1),Duration::from_secs(1));
         loop{
             tokio::select!{
                 biased;

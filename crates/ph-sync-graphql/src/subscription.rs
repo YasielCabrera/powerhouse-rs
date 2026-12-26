@@ -78,7 +78,7 @@ impl Graphql {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_BODY))
             .max_frame_size(Some(MAX_BODY));
-        let mut socket=tokio::time::timeout(Duration::from_secs(15), async {
+        let mut socket=ph_rt::time::timeout(Duration::from_secs(15), async {
             let (mut socket,headers)=connect_async_with_config(request,Some(config),false).await.map_err(unopened)?;
             ensure!(headers.headers().get("sec-websocket-protocol").is_some_and(|h|h=="graphql-transport-ws"),"unsupported GraphQL subscription protocol");
             let init=json!({"type":"connection_init","payload":auth.map_or(json!({}),|v|json!({"authorization":v}))});

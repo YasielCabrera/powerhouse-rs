@@ -1,8 +1,9 @@
 //! Per-document materialized views. Each entry is replaced as a unit using
 //! the current committed document, including after edits to earlier history.
 
-use crate::{Commit, Delivery, Processor, Result, Value, async_trait};
+use crate::{Commit, Delivery, Processor, Result, Value};
 use anyhow::ensure;
+use ph_rt::async_trait;
 use ph_sdk::{Document, DocumentKey, Reactor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -122,8 +123,7 @@ impl Projection {
         Ok(())
     }
 }
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 impl Processor for Projection {
     fn name(&self) -> &str {
         &self.name

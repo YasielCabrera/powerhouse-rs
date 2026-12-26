@@ -52,7 +52,7 @@ impl Subgraph for Analytics {
                 let rows = self.load(crate::sources::Access::Request(ctx), &need);
                 let rows = rows.await?;
                 let multi = r.field == "multiCurrencySeries";
-                let data = tokio::task::spawn_blocking(move || {
+                let data = ph_rt::spawn_blocking(move || {
                     if multi {
                         multi_currency(&rows, &filter)
                     } else {

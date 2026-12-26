@@ -1,5 +1,5 @@
 use super::*;
-use async_trait::async_trait;
+use ph_rt::async_trait;
 use ph_sync::{Envelope, Page, Poll, Remote, Role, Touch, Touched, Transport};
 use ph_sync_graphql::Graphql;
 use std::{collections::BTreeMap, future::Future, sync::Mutex, time::Duration};
@@ -52,8 +52,7 @@ impl<T> Stoppable<T> {
         }
     }
 }
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 impl<T: Transport> Transport for Stoppable<T> {
     fn source(&self) -> Option<String> {
         self.inner.source()

@@ -1,7 +1,7 @@
 //! The ordinary GraphQL sync API, used by both desktop and browser clients.
 use anyhow::{Context, Result, bail, ensure};
-use async_trait::async_trait;
 use futures::StreamExt;
+use ph_rt::async_trait;
 use ph_sync::{Envelope, Page, Poll, Touch, Touched, Transport};
 #[cfg(not(target_arch = "wasm32"))]
 use reqwest::Client;
@@ -289,8 +289,7 @@ impl Graphql {
     }
 }
 
-#[cfg_attr(target_arch="wasm32",async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+#[async_trait]
 impl Transport for Graphql {
     fn source(&self) -> Option<String> {
         Some(self.url.to_string())
@@ -338,6 +337,6 @@ pub async fn follow(
             .max(Duration::from_millis(20))
             .saturating_mul(1 << failures.min(8))
             .min(Duration::from_secs(60));
-        tokio::select! {_=cancel.cancelled()=>return,_=tokio::time::sleep(delay)=>()}
+        tokio::select! {_=cancel.cancelled()=>return,_=ph_rt::time::sleep(delay)=>()}
     }
 }

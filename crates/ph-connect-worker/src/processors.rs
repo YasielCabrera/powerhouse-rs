@@ -66,7 +66,7 @@ impl Processors {
             "catchUp.sweepNow" => {
                 let mut results = Vec::new();
                 for runner in runners {
-                    let start = web_time::Instant::now();
+                    let start = ph_rt::time::Instant::now();
                     let before = runner.checkpoint().await?;
                     runner.wake();
                     runner.wait_through(head, Duration::from_secs(2)).await?;

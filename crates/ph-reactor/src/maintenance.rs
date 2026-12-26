@@ -97,7 +97,7 @@ impl Reactor {
         Err(over_limit())
     }
     async fn publish(&self, id: &str) -> Result<()> {
-        let started = web_time::Instant::now();
+        let started = ph_rt::time::Instant::now();
         let (rev, job) = self.record::<Job>(JOB, id).await?;
         let Some(mut job) = job else { return Ok(()) };
         if job.status != JobStatus::WriteReady {
@@ -207,7 +207,7 @@ impl Reactor {
         duration: std::time::Duration,
         changes: Vec<Publication>,
     ) {
-        let started = web_time::Instant::now();
+        let started = ph_rt::time::Instant::now();
         for change in changes {
             self.changes(change.previous.as_ref(), &change.document, change.edges);
         }
