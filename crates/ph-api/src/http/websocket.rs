@@ -1,7 +1,7 @@
 //! The WebSockets of the native server: the socket, its timers and its pings
 //! around a [`Session`].
-use super::socket::{Close, Connection, INIT_TIME, Output};
-use crate::{Identity, Response as Payload};
+use super::socket::{Close, Connection, INIT_TIME, Output, Running};
+use crate::Identity;
 use axum::{
     extract::{
         WebSocketUpgrade,
@@ -9,8 +9,8 @@ use axum::{
     },
     response::Response,
 };
-use futures::{FutureExt, SinkExt, StreamExt, future::OptionFuture, stream::BoxStream};
-use std::{collections::HashMap, future::poll_fn, pin::pin, task::Poll, time::Duration};
+use futures::{FutureExt, SinkExt, StreamExt, future::OptionFuture};
+use std::{pin::pin, time::Duration};
 
 /// Ask a silent client for an answer after this time, as in TypeScript. A
 /// client that disconnects without closing would keep its subscriptions.
@@ -28,24 +28,10 @@ pub(super) fn open(socket: WebSocketUpgrade, name: String, connection: Connectio
         .on_upgrade(move |socket| serve(socket, connection))
 }
 
-type Running = HashMap<u64, BoxStream<'static, Payload>>;
-/// The next answer of any operation. None at the end of the operation.
-async fn next(running: &mut Running) -> (u64, Option<Payload>) {
-    poll_fn(|cx| {
-        for (key, answers) in running.iter_mut() {
-            if let Poll::Ready(answer) = answers.poll_next_unpin(cx) {
-                return Poll::Ready((*key, answer));
-            }
-        }
-        Poll::Pending
-    })
-    .await
-}
-
 async fn serve(socket: WebSocket, connection: Connection) {
     let (mut output, mut input) = socket.split();
     let mut session = connection.session();
-    let mut running = Running::new();
+    let mut running = Running::default();
     let mut identity: Option<Identity> = None;
     let mut check = OptionFuture::default();
     let mut heard = true;
@@ -84,12 +70,7 @@ async fn serve(socket: WebSocket, connection: Connection) {
                     Some(Err(_)) | None => return,
                 }
             }
-            (key, answer) = next(&mut running) => {
-                if answer.is_none() {
-                    running.remove(&key);
-                }
-                Vec::from_iter(session.event(key, answer))
-            }
+            (key, answer) = running.next() => Vec::from_iter(session.event(key, answer)),
         };
         let mut close = None;
         let mut started = false;
@@ -102,11 +83,11 @@ async fn serve(socket: WebSocket, connection: Connection) {
                 }
                 Output::Open { key, request } => {
                     if let Some(identity) = &identity {
-                        running.insert(key, connection.run(identity, *request));
+                        running.begin(key, connection.run(identity, *request));
                     }
                     started = true;
                 }
-                Output::End { key } => drop(running.remove(&key)),
+                Output::End { key } => running.end(key),
                 Output::Close(frame) => close = Some(frame),
             }
         }

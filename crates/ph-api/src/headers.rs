@@ -44,6 +44,10 @@ impl Headers {
             !CREDENTIALS.iter().any(|part| name.contains(part))
         })
     }
+    /// Headers that [`Headers::new`] selected earlier.
+    pub(crate) fn selected(headers: BTreeMap<String, String>) -> Self {
+        Self(Arc::new(headers))
+    }
     /// For a route or webhook that authenticates its callers itself. It also
     /// gets their `authorization` and `cookie`.
     pub fn with_credentials(headers: &HeaderMap) -> Self {

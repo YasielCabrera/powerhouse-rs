@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use async_graphql::http::{GraphiQLSource, graphiql_plugin_explorer};
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{
         DefaultBodyLimit, FromRequestParts, MatchedPath, Path, RawPathParams, State,
         rejection::RawPathParamsRejection,
@@ -24,7 +24,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use ph_wire::Fault;
 use serde_json::{Value, json};
 use socket::Upgrade;

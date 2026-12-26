@@ -151,6 +151,10 @@ impl Stored {
             turn: Mutex::default(),
         })
     }
+    /// The revision in memory.
+    pub fn known(&self) -> u64 {
+        self.loaded().revision
+    }
     fn loaded(&self) -> Arc<Loaded> {
         let loaded = self.loaded.read();
         loaded.unwrap_or_else(PoisonError::into_inner).clone()
