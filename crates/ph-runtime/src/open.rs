@@ -1,7 +1,7 @@
 //! The start of a native program: it reads the files, opens the database, takes
 //! the lease, and then assembles the runtime.
 use crate::{
-    CancellationToken, Catalog, Config, Instances, Parts, Registry, Runtime, Store,
+    CancellationToken, Catalog, Config, Instances, Models, Parts, Registry, Runtime, Store,
     fleet::{Fleet, LEASE, Shared},
     instances, load_packages, management,
     owner::{self, Sharing},
@@ -185,7 +185,11 @@ impl Builder {
             cfg.check_storage().await?;
         }
         cfg.prepare_drives()?;
-        let models = cfg.models(self.registry, vec![], &self.loader).await?;
+        let models = Models {
+            registry: self.registry,
+            ..Default::default()
+        };
+        let models = cfg.models(models, &self.loader).await?;
         let key = cfg.signing_key()?;
         // The other form needs the store, and only its writer may use it.
         let local = if self.trial && cfg.stores_identity() {

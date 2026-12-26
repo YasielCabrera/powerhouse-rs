@@ -2,7 +2,7 @@
 use crate::{
     Attachments, Config, Scope, background,
     config::AccessMode,
-    exports::{self, Export},
+    exports::{self, Export, Started},
     failures::Failures,
     fleet, inspection, metrics, package_http, packages,
     place::{Code, Parts, Place},
@@ -21,7 +21,7 @@ use axum::{
 };
 use ph_ai as ai;
 use ph_analytics::Analytics;
-use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
+use ph_api::{self as api, Api, Host, ModelGraph, Omission, Subgraph};
 use ph_attachments::{DownloadSigner, Progress, Routes, Service};
 use ph_extensions::{
     self as extensions, Background, Duties, Node, NodeGraph, NodeOptions, Passes, Processor,
@@ -370,6 +370,7 @@ impl Installation {
                 if entry.kind == "piece"
                     && config.workflow_runtime != Some(false)
                     && provision.runs_code()
+                    && !provision.hosted()
                 {
                     ensure!(
                         !runtime.manager.replaceable(&package.name),
@@ -558,6 +559,11 @@ impl Installation {
             }
         }
         let failures = Failures::new(config.strict_extensions, host.omitted.clone());
+        for aside in &runtime.aside {
+            // The runtime has written it into the log.
+            let omission = Omission::package(&aside.package, &aside.reason);
+            host.omitted.add(omission);
+        }
         let mut graphs = vec![];
         let mut nodes = workflow_nodes;
         let mut runners = processors
@@ -571,9 +577,15 @@ impl Installation {
             builder.mount(Arc::new(analytics))?;
         }
         let fixed = runtime.packages.iter();
-        let fixed = fixed.filter(|package| !runtime.manager.replaceable(&package.name));
+        // A host without processes can start each package later, like one that an
+        // operator installs.
+        let fixed = fixed
+            .filter(|package| !provision.hosted() && !runtime.manager.replaceable(&package.name));
         let fixed = fixed.cloned().collect();
         for (package, started) in Box::pin(exports::start_all(&provision, &host, fixed)).await? {
+            let Started::Runs(started) = started else {
+                continue;
+            };
             for export in started {
                 match export {
                     Export::Graph(_, Ok(graph)) => graphs.push(graph),
@@ -587,6 +599,9 @@ impl Installation {
                         runners.push(runner);
                     }
                     Export::Job(task) => tasks.push(Arc::new(task)),
+                    Export::Unsupported(kind, export) => {
+                        failures.unsupported(&package.name, &kind, &export)?;
+                    }
                 }
             }
         }
@@ -597,6 +612,7 @@ impl Installation {
             || config.approvals.exist()
             || !config.node.catalog.is_empty()
             || config.node.development.is_some()
+            || (provision.hosted() && !runtime.packages.is_empty())
         {
             tasks.push(Arc::new(priority.clone()));
             runners = runners
@@ -636,6 +652,7 @@ impl Installation {
         managed.reserve_http(fixed.owners(&scopes))?;
         let count = graphs.len();
         graphs.extend(managed.restore().await?);
+        tasks.extend(managed.late());
         builder.mount(Arc::new(managed.clone()))?;
         let inspection = inspection::Inspector::new(
             config,

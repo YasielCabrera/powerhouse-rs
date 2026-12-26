@@ -11,6 +11,7 @@ mod exports;
 mod failures;
 mod fleet;
 mod inspection;
+mod late;
 mod memory;
 pub use memory::Memory;
 mod metrics;

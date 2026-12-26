@@ -2,12 +2,13 @@
 //! processor or scheduled effect runs before the catalog commit succeeds.
 use crate::{
     Approvals, Config,
-    exports::{self, Export},
+    exports::{self, Export, Started},
     failures::Failures,
+    late::Late,
     package_http,
     provision::Provision,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
 use ph_api::{FieldRequest, RequestContext, WeakApi, async_trait};
 use ph_extensions::{self as extensions, Background, Node, NodeGraph, Runner, Supervisor, Task};
@@ -67,6 +68,8 @@ struct State {
     reserved_http: OnceLock<BTreeSet<String>>,
     host: Host,
     active: Mutex<BTreeMap<String, Running>>,
+    /// The packages whose code starts after the server.
+    waiting: Mutex<Vec<Arc<VerifiedPackage>>>,
     permanent: OnceLock<BTreeSet<String>>,
     manager: PackageManager,
     approvals: Approvals,
@@ -104,6 +107,7 @@ impl Packages {
             approved: config.node.catalog.clone(),
             reactor: runtime.reactor().clone(),
             active: Default::default(),
+            waiting: Default::default(),
             permanent: Default::default(),
             timeout: config.drain(),
             models: config.server.model_graphs,
@@ -147,12 +151,19 @@ impl Packages {
         &self.0.manager
     }
     pub fn bind(&self, api: &Api, permanent: BTreeSet<String>) -> Result<()> {
-        ensure!(
-            self.active()
-                .values()
-                .all(|p| p.names.is_disjoint(&permanent)),
-            "duplicate managed worker"
-        );
+        for (name, running) in self.active().iter_mut() {
+            if running.names.is_disjoint(&permanent) {
+                continue;
+            }
+            let error = anyhow!("duplicate managed worker");
+            ensure!(self.0.provision.hosted(), error);
+            self.0.failures.set_aside(name, error)?;
+            *running = Running {
+                http: running.http.clone(),
+                graphs: std::mem::take(&mut running.graphs),
+                ..Running::new(self.0.provision.background.clone())
+            };
+        }
         ensure!(
             self.0.api.set(api.downgrade()).is_ok() && self.0.permanent.set(permanent).is_ok(),
             "package manager already bound"
@@ -203,6 +214,9 @@ impl Packages {
                     running.runners.push(runner);
                 }
                 Export::Job(task) => running.add(Arc::new(task))?,
+                Export::Unsupported(kind, export) => {
+                    failures.unsupported(&package.name, &kind, &export)?;
+                }
             }
         }
         ensure!(
@@ -233,22 +247,103 @@ impl Packages {
         );
         Ok(running)
     }
-    /// Start the packages that an operator installed. The caller decides which
-    /// of the returned graphs fit into the schema.
+    /// Start the packages that an operator installed, and on a host without
+    /// processes all others. The caller decides which of the returned graphs
+    /// fit into the schema.
     pub async fn restore(&self) -> Result<Vec<NodeGraph>> {
         let mut graphs = vec![];
         let mut packages = self.manager().packages();
-        packages.retain(|p| self.manager().replaceable(&p.name));
-        for p in &packages {
-            supports_live(p)?;
+        let hosted = self.0.provision.hosted();
+        if !hosted {
+            packages.retain(|p| self.manager().replaceable(&p.name));
+            for p in &packages {
+                supports_live(p)?;
+            }
         }
+        let failures = &self.0.failures;
         let started = exports::start_all(&self.0.provision, &self.0.host, packages);
         for (p, started) in Box::pin(started).await? {
-            let mut running = self.mount(p.clone(), started, &self.0.failures).await?;
+            let mounted = match started {
+                Started::Runs(started) => self.mount(p.clone(), started, failures).await,
+                Started::Fails(error) => Err(error),
+                Started::Later => {
+                    self.0.host.omitted.wait(&p.name);
+                    self.waiting().push(p);
+                    continue;
+                }
+            };
+            let mut running = match mounted {
+                Ok(running) => running,
+                Err(error) if hosted => {
+                    failures.set_aside(&p.name, error)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             graphs.append(&mut running.graphs);
             self.active().insert(p.name.clone(), running);
         }
         Ok(graphs)
+    }
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Vec<Arc<VerifiedPackage>>> {
+        self.0.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The work that starts the packages of [`Packages::restore`] which wait.
+    pub fn late(&self) -> Vec<Arc<dyn Task>> {
+        let waiting = std::mem::take(&mut *self.waiting());
+        let late = waiting
+            .into_iter()
+            .map(|package| Late::new(self.clone(), package));
+        late.map(|late| Arc::new(late) as Arc<dyn Task>).collect()
+    }
+    /// Start the code of a package that this server had already when it
+    /// started. Nothing happens if somebody has replaced it since then.
+    pub async fn start_late(&self, package: &Arc<VerifiedPackage>) -> Result<()> {
+        let _serial = self.0.changes.lock().await;
+        self.open()?;
+        let state = &self.0;
+        let current = self.manager().packages();
+        if !current.iter().any(|p| Arc::ptr_eq(p, package))
+            || self.active().contains_key(&package.name)
+        {
+            return Ok(());
+        }
+        let started = exports::start(&state.provision, &state.host, package).await?;
+        // This server has the package, so what fails now has a new reason.
+        state.host.omitted.forget(&package.name);
+        let failures = state.failures.running();
+        let mut running = self.mount(package.clone(), started, &failures).await?;
+        let api = self.api()?;
+        let mut fits = vec![];
+        for graph in std::mem::take(&mut running.graphs) {
+            match api.stage(&[], vec![Arc::new(graph.clone())]) {
+                Ok(schema) => {
+                    schema.publish();
+                    fits.push(graph);
+                }
+                Err(error) => failures.close(&graph, error).await?,
+            }
+        }
+        running.graphs = fits;
+        running.http = Arc::new(package_http::Catalog::with_plugins(
+            &running.nodes,
+            &running.graphs,
+            &[],
+            state.host.limits.max_body_bytes,
+        )?);
+        running.service.release();
+        self.active().insert(package.name.clone(), running);
+        Ok(())
+    }
+    /// The code of this package did not start.
+    pub fn set_aside(&self, package: &str, error: anyhow::Error) {
+        self.0.host.omitted.forget(package);
+        // It cannot fail, because the server runs.
+        let _ = self.0.failures.running().set_aside(package, error);
+    }
+    fn api(&self) -> Result<Api> {
+        let api = self.0.api.get().and_then(WeakApi::upgrade);
+        api.context("server closing")
     }
     /// Serve these of the restored graphs and their routes, and no others.
     pub fn serve(&self, graphs: Vec<NodeGraph>) -> Result<()> {
@@ -272,12 +367,7 @@ impl Packages {
         change: &PackageChange,
         running: Option<&Running>,
     ) -> Result<api::GraphChange> {
-        let api = self
-            .0
-            .api
-            .get()
-            .and_then(WeakApi::upgrade)
-            .context("server closing")?;
+        let api = self.api()?;
         let mut remove = vec![];
         let mut insert: Vec<Arc<dyn Subgraph>> = vec![];
         if self.0.models {
@@ -307,9 +397,10 @@ impl Packages {
             }
         }
         if change.old.is_some() {
+            // The code of a package that waits or is set aside does not run.
             let active = self.active();
-            let current = active.get(&change.info.name).context("inactive package")?;
-            remove.extend(current.graphs.iter().map(|g| g.name().to_owned()));
+            let current = active.get(&change.info.name).into_iter();
+            remove.extend(current.flat_map(|p| p.graphs.iter().map(|g| g.name().to_owned())));
         }
         api.stage_with_models(&remove, insert, &change.registry)
     }
@@ -472,6 +563,7 @@ impl Packages {
             site.check(&change.registry)?;
         }
         let name = change.info.name.clone();
+        let replaces = change.old.is_some();
         let next = match &change.new {
             Some(package) => {
                 let failures = self.0.failures.strict();
@@ -491,11 +583,13 @@ impl Packages {
                 }
             })
             .await?;
-        if let Some(old) = stopped {
+        if replaces {
             self.0.host.omitted.forget(&name);
-            if let Err(e) = old.stop(self.0.timeout).await {
-                tracing::warn!(package=name,%e,"removed package required forced stop");
-            }
+        }
+        if let Some(old) = stopped
+            && let Err(e) = old.stop(self.0.timeout).await
+        {
+            tracing::warn!(package=name,%e,"removed package required forced stop");
         }
         // The workers of both builds have the same names and positions, so the
         // new ones wait until the old ones have stopped.

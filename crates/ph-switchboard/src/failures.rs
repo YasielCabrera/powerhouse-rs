@@ -1,8 +1,12 @@
 //! One subgraph of a package that fails must not take the server down. A model,
 //! a processor, a job or a plugin that fails still does, because results
 //! would change without it.
+//!
+//! This is different on a host without processes. Its operator cannot start the
+//! server with another file, so one package must never stop it. There a failed
+//! processor or job sets all code of its package aside.
 use crate::{extensions::PluginServices, package_http::Catalog};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use ph_api::{Omission, Omitted};
 use ph_extensions::{Node, NodeGraph};
 use ph_packages::Extension;
@@ -25,14 +29,37 @@ impl Failures {
     pub fn strict(&self) -> Self {
         Self::new(true, self.omitted.clone())
     }
+    /// No failure is an error, because the server runs already.
+    pub fn running(&self) -> Self {
+        Self::new(false, self.omitted.clone())
+    }
+    fn record(&self, omission: Omission) {
+        tracing::error!("{omission}");
+        self.omitted.add(omission);
+    }
     /// Leave out this subgraph, or stop with an error that names it.
     pub fn leave_out(&self, package: &str, export: &str, error: anyhow::Error) -> Result<()> {
         if self.strict {
             return Err(error.context(format!("subgraph {export} of {package}")));
         }
-        let omission = Omission::new(package, export, &error);
-        tracing::error!("{omission}");
-        self.omitted.add(omission);
+        self.record(Omission::export(package, "subgraph", export, &error));
+        Ok(())
+    }
+    /// This server has nothing that could start the export.
+    pub fn unsupported(&self, package: &str, kind: &str, export: &str) -> Result<()> {
+        let error = anyhow!("a {kind} needs a process of Node, which this server does not have");
+        if self.strict {
+            return Err(error.context(format!("{kind} {export} of {package}")));
+        }
+        self.record(Omission::export(package, kind, export, &error));
+        Ok(())
+    }
+    /// Run without the code of this package.
+    pub fn set_aside(&self, package: &str, error: anyhow::Error) -> Result<()> {
+        if self.strict {
+            return Err(error.context(format!("the code of {package}")));
+        }
+        self.record(Omission::code(package, &error));
         Ok(())
     }
     pub async fn close(&self, graph: &NodeGraph, error: anyhow::Error) -> Result<()> {

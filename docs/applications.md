@@ -331,6 +331,16 @@ Implement [`ph_attachments::Blobs`](../crates/ph-attachments/src/blobs.rs) and g
 
 A native server starts Node processes for the subgraphs, processors, jobs and pieces of a package. Another host implements [`ph_extensions::PackageHost`](../crates/ph-extensions/src/host.rs). Its one method starts an export and gives back a `Code`, which answers the requests of the server. The method is asynchronous, so the host can load the export into an isolate or call another service. When the code calls the server, give the call to `CallScope::services`. It checks the rights of the caller, as for a Node process. [The test](../crates/ph-extensions/tests/host.rs) has a small host.
 
+For a platform that loads isolates, use [`ph_extensions::isolate`](../crates/ph-extensions/src/isolate.rs). It is such a host already and has the messages of the Node processes. You only open an isolate and pass the messages on. [isolate-host.mjs](../crates/ph-extensions/isolate-host.mjs) does this for Cloudflare Workers.
+
+**With such a host, one package never stops the start.** This is different on a native server, where only a [failed subgraph](operations.md#packages-that-fail-at-startup) is left out:
+
+- If a processor or a job does not start, the server sets all code of its package aside. Its models still work.
+- If the host cannot run code before the end of the start, it answers with the error `StartsLater`. The server then has a duty that starts the package. After an error it tries again, five times in all.
+- Set `Models::aside` for `ph_runtime::Parts::with_models`, and the server also runs without a package whose models it cannot use. The documents of these models are then read only. Begin the list with the packages that your host could not read.
+- The log and `omittedSubgraphs` in `/operations` have the reasons. `/ready` names the packages and still answers 200.
+- `strictExtensions` makes each of these errors of the code stop the start again.
+
 ### Call the background work
 
 A server has work that nobody asks for with a request: it deletes old job receipts, asks its peers for changes, and starts a workflow at its time. A host that sleeps between two requests gets this work from `runtime.duties()`. The attachment service, a processor and the workflow engine have `duties()` too, and `Embedded::duties()` has all of a server except the ones of its runtime. Call both. Each [`Duty`](../crates/ph-rt/src/duty.rs) does one limited pass and tells when it is due again:
