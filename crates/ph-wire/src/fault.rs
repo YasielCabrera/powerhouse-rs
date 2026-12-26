@@ -28,6 +28,7 @@ faults! {
     DOCUMENT_NOT_FOUND = "DocumentNotFoundError",
     DOCUMENT_PURGED = "DocumentPurgedError",
     DOWNGRADE_NOT_SUPPORTED = "DowngradeNotSupportedError",
+    EXECUTOR_CRASHED = "EXECUTOR_CRASHED",
     ERASURE_REQUEST_NOT_FOUND = "ErasureRequestNotFoundError",
     EXCESSIVE_RESHUFFLE = "ExcessiveReshuffleError",
     FORBIDDEN = "FORBIDDEN",

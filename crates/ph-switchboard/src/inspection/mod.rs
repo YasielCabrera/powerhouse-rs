@@ -209,6 +209,7 @@ impl Subgraph for Inspector {
         }
         match field {
             "queueState" => Ok(json!(r.queue_state().await?)),
+            "crashes" => Ok(json!(r.crashes())),
             "validateDocument" => {
                 let _slot = self.limit(ctx)?;
                 let key = DocumentKey::new(

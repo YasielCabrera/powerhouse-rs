@@ -221,6 +221,7 @@ impl Builder {
                 historical,
                 trust: self.trust,
                 records,
+                restarts: None,
             })
             .await
         }

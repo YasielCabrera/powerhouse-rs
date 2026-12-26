@@ -101,6 +101,7 @@ Rust reports [the codes of TypeScript](operations.md#refused-signatures), with t
 | An administrator can repair a channel and disconnect a remote drive over GraphQL. TypeScript has these calls only inside its process | More control for the operator | [Repair](operations.md#repair-one-document-of-a-channel) or [disconnect](operations.md#disconnect-a-remote-drive) |
 | The inspector adds `lastError`. `receivingPages` is always false, and `reconnecting` does not occur | A monitor sees `error` instead | [Read the states](operations.md#find-out-why-a-peer-does-not-sync) |
 | The inspector has `failedTransfers`, the attached files that could not be sent or received. TypeScript has no such list | The operator sees the file and the reason | [Read the list](operations.md#failed-file-transfers) |
+| In a Durable Object, a job that ends the whole server again and again fails with `EXECUTOR_CRASHED`, and the inspector lists it in `crashes`. TypeScript has no such host | The other documents take edits again | [Find the job](worker.md#work-that-ends-the-server) |
 | An erasure that `failed` is tried again without a request, and a drive waits for a document that failed | A drive can stay until its last document is erased | [Remove the cause](operations.md#an-erasure-that-does-not-finish) |
 
 ## Connect

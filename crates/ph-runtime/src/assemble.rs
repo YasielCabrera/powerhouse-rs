@@ -41,6 +41,9 @@ pub struct Parts {
     pub trust: Option<Arc<dyn SignerTrust>>,
     /// Where the owner and the kept credentials are.
     pub records: Records,
+    /// For a host where a panic or a full memory ends the whole program. The
+    /// reactor then finds the work that does this, and sets it aside.
+    pub restarts: Option<Arc<dyn ph_reactor::Restarts>>,
     /// The file of the account, if a change of it ends the session.
     pub(crate) member: Option<PathBuf>,
 }
@@ -78,6 +81,7 @@ impl Parts {
             authority,
             historical,
             trust: None,
+            restarts: None,
             member: None,
         })
     }
@@ -183,6 +187,7 @@ async fn assemble(parts: Parts) -> Result<Runtime> {
         trust,
         records,
         member,
+        restarts,
     } = parts;
     let (catalog, manager) = PackageManager::restore(&cfg, models, loader, store.clone()).await?;
     let trust = trust.unwrap_or_else(|| {
@@ -193,12 +198,15 @@ async fn assemble(parts: Parts) -> Result<Runtime> {
             remote: authority.clone(),
         })
     });
-    let reactor = Reactor::builder(catalog.registry)
+    let mut builder = Reactor::builder(catalog.registry)
         .identity(cfg.signing_identity(&key, &claims))
         .config(cfg.reactor(reactor)?)
         .trust(trust)
-        .store(store)
-        .build()?;
+        .store(store);
+    if let Some(host) = restarts {
+        builder = builder.restarts(host);
+    }
+    let reactor = builder.build()?;
     let session = CancellationToken::new();
     let reactor = cfg.session(&reactor, &key, &claims, &session, member);
     let started = resume(&cfg, &reactor, &manager).await;

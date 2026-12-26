@@ -6,6 +6,8 @@
 //! `View` binds the read policy to a subject everywhere it is used.
 mod admission;
 mod ahead;
+mod careful;
+pub use careful::{Crashes, Ending, Restarts, SetAside};
 mod catalog;
 pub use catalog::ModelUpdate;
 mod batch;
@@ -259,6 +261,7 @@ struct Inner {
     held: std::sync::RwLock<readonly::Held>,
     /// The nodes of the drives that changed last.
     contents: contents::Recent,
+    careful: Option<careful::Careful>,
 }
 
 pub struct Builder {
@@ -267,9 +270,16 @@ pub struct Builder {
     identity: Option<Identity>,
     trust: Option<Arc<dyn SignerTrust>>,
     config: Config,
+    restarts: Option<Arc<dyn Restarts>>,
 }
 
 impl Builder {
+    /// Find the work that ends the whole program. A native server does not need
+    /// this, because there a panic ends only one task.
+    pub fn restarts(mut self, host: Arc<dyn Restarts>) -> Self {
+        self.restarts = Some(host);
+        self
+    }
     pub fn store(mut self, store: Arc<dyn Store>) -> Self {
         self.store = store;
         self
@@ -328,6 +338,7 @@ impl Builder {
                 read_only: Default::default(),
                 held: Default::default(),
                 contents: Default::default(),
+                careful: self.restarts.map(careful::Careful::new),
             }),
             Arc::new(LocalAuthor {
                 identity: self.identity.unwrap_or_else(Identity::ephemeral),
@@ -346,6 +357,7 @@ impl Reactor {
             identity: None,
             trust: None,
             config: Config::default(),
+            restarts: None,
         }
     }
     pub fn memory(registry: Registry) -> Result<Self> {

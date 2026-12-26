@@ -643,7 +643,13 @@ impl Reactor {
                 if self.queue_paused() {
                     return Ok((count, None));
                 }
-                self.advance(key, turn, conflicts == 0).await
+                let watched = std::sync::OnceLock::new();
+                let turn = self.advance(key, turn, conflicts == 0, &watched);
+                let turn = self.watch_job(&watched, turn).await;
+                if let Some(job) = watched.into_inner() {
+                    self.leave_job(job).await?;
+                }
+                turn
             };
             match result {
                 Ok(Turn::Idle) => return Ok((count, None)),
@@ -671,6 +677,7 @@ impl Reactor {
         key: &DocumentKey,
         turn: tokio::sync::SemaphorePermit<'_>,
         join: bool,
+        watched: &std::sync::OnceLock<crate::careful::Watched>,
     ) -> Result<Turn> {
         let slot = key.storage_key();
         let (_, queue) = self.record::<Queue>(QUEUE, &slot).await?;
@@ -728,6 +735,9 @@ impl Reactor {
         }
         if let Some(delay) = job.pause() {
             return Ok(Turn::Later(delay));
+        }
+        if let Some(job) = self.enter_job(&id).await? {
+            let _ = watched.set(job);
         }
         let running = self.0.scheduler.run(&id);
         if job.status == JobStatus::Pending {
@@ -847,6 +857,32 @@ impl Reactor {
         Ok(Turn::Done)
     }
 
+    /// Fail a job that did not end, without running it. It is the first of its
+    /// queues, because it began. The answer is whether this ended it.
+    pub(crate) async fn abandon(&self, id: &str, why: Fault) -> Result<bool> {
+        let (revision, job) = self.record::<Job>(JOB, id).await?;
+        let (_, input) = self.record::<Input>(INPUT, id).await?;
+        let (Some(mut job), Some(input)) = (job, input) else {
+            return Ok(false);
+        };
+        if job.status.finished() {
+            return Ok(false);
+        }
+        self.fail_job(&mut job, why.into());
+        let queues = input.queues().into_iter();
+        let queues = queues.map(|key| (key.storage_key(), key)).collect();
+        let finished = Finished {
+            id,
+            revision,
+            key: &job.key(),
+            queues: &queues,
+        };
+        self.store_finished(&finished, &job, Commit::default())
+            .await?;
+        job.notify(self);
+        Ok(true)
+    }
+
     /// End a job without a result. The caller drops everything else of it.
     fn fail_job(&self, job: &mut Job, error: anyhow::Error) {
         if refusal::is_refused(&error) {
@@ -960,6 +996,7 @@ impl Reactor {
     }
     /// A document whose job cannot run keeps its queue, and the others go on.
     async fn run_unfinished(&self) -> Result<(usize, Vec<DocumentKey>)> {
+        self.begin_carefully().await?;
         let mut waiting = vec![];
         let mut blocked = BTreeSet::new();
         self.verify_profile().await?;
