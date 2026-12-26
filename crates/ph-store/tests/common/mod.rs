@@ -103,6 +103,22 @@ async fn forgotten_records_leave_nothing(a: Arc<dyn Store>, b: Arc<dyn Store>) -
     batch.forget("other", "000");
     a.commit(batch).await?;
     assert!(left("done").await?.is_empty());
+
+    // A name that nobody uses again goes away with its fence.
+    let first = a.acquire_lease("instance/1", "one", 60_000).await?;
+    let mut batch = Commit::default();
+    batch.renew(&first, first.expires_at_ms + 1);
+    b.commit(batch).await?;
+    let mut batch = Commit::default();
+    batch.retire(&first);
+    assert!(a.commit(batch).await.is_err(), "somebody renewed it");
+    let mut batch = Commit::default();
+    batch.retire(&a.lease("instance/1").await?.unwrap());
+    a.commit(batch).await?;
+    assert_eq!(b.get("$ph/lease", "instance/1").await?.revision, 0);
+    let mut batch = Commit::default();
+    batch.renew(&first, first.expires_at_ms + 2);
+    assert!(a.commit(batch).await.is_err(), "it began again");
     Ok(())
 }
 

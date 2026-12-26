@@ -27,7 +27,7 @@ use std::{
 use tokio::{
     sync::{Notify, RwLock, watch},
     task::JoinHandle,
-    time::{Instant, sleep, timeout_at},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 pub(crate) const NAME: &str = "runtime/writer";
@@ -555,6 +555,17 @@ impl Owner {
             let _ = renewal.await;
         }
         let term = self.store.replace(None);
+        if self.store.sharing != Sharing::One {
+            // Nobody waits for the lease of an instance. If it ended already,
+            // the others went on, and only its record is left.
+            if let Some(term) = term
+                && let Ok(lease) = timeout(RELEASE, term.lease.write()).await
+                && let Err(error) = self.store.release(&lease).await
+            {
+                tracing::debug!("the lease of this server stays until its end: {error}");
+            }
+            return self.store.backend.close().await;
+        }
         let released = match term.filter(|term| term.valid()) {
             // A commit without an answer can hold the lock until the end.
             Some(term) => match timeout_at(term.until(), term.lease.write()).await {
@@ -566,6 +577,8 @@ impl Owner {
         released.and(self.store.backend.close().await)
     }
 }
+/// How long the end of an instance waits for a commit without an answer.
+const RELEASE: Duration = Duration::from_secs(5);
 impl Drop for Owner {
     fn drop(&mut self) {
         self.cancel.cancel();

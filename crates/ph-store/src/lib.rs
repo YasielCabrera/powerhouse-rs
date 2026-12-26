@@ -250,13 +250,16 @@ impl Commit {
         self.guard(lease::NAMESPACE, &lease.name, lease.fence - 1)
             .put(lease::NAMESPACE, &lease.name, serde_json::json!(lease))
     }
-    /// Remove a lease that has ended, unless somebody changed it since.
-    pub fn remove_ended(&mut self, lease: &Lease) -> &mut Self {
-        self.unchanged(lease).delete(lease::NAMESPACE, &lease.name)
-    }
     /// Give a lease back as a part of this batch.
     pub fn release(&mut self, lease: &Lease) -> &mut Self {
         self.fence(lease).delete(lease::NAMESPACE, &lease.name)
+    }
+    /// Give a lease back, or remove one that has ended, together with its
+    /// fence. It fails if somebody changed the lease since. This is only right
+    /// for a name that nobody uses again: the next lease with it would begin
+    /// with fence 1.
+    pub fn retire(&mut self, lease: &Lease) -> &mut Self {
+        self.unchanged(lease).forget(lease::NAMESPACE, &lease.name)
     }
 }
 

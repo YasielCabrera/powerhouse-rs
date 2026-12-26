@@ -194,9 +194,14 @@ impl Commit {
         }
         for (ns, k) in &self.forgotten {
             key(ns, k)?;
-            // The revision of a lease is its fence.
-            if ns == NAMESPACE {
-                return Err(invalid("a lease cannot be forgotten"));
+            // The revision of a lease is its fence. See `Commit::retire`.
+            let known = self.fences.iter().any(|fence| fence.name == *k)
+                || self
+                    .guards
+                    .iter()
+                    .any(|(at, name, _)| (at, name) == (ns, k));
+            if ns == NAMESPACE && !known {
+                return Err(invalid("only a known lease can be forgotten"));
             }
             // So far only the changes are in it.
             if input.records.contains_key(&(ns.as_str(), k.as_str())) {
