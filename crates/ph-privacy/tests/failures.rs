@@ -362,9 +362,9 @@ async fn without_a_request_nobody_reads_the_store() -> Result<()> {
         async move { service.run(stop).await }
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
-    store.take();
+    store.take_reads();
     tokio::time::sleep(Duration::from_secs(600)).await;
-    assert_eq!(store.take().read, 0);
+    assert_eq!(store.take_reads(), 0);
     // A request wakes it.
     client.delete(&doc, Propagation::Orphan).await?;
     let ids = vec![doc.document_id];

@@ -141,10 +141,10 @@ async fn a_scheduler_without_work_leaves_the_store_alone() -> Result<()> {
     })
     .await?;
     tokio::time::sleep(Duration::from_secs(3)).await;
-    store.take();
+    store.take_reads();
     store.commits.store(0, SeqCst);
     tokio::time::sleep(Duration::from_secs(10)).await;
-    assert_eq!(store.take().read, 0);
+    assert_eq!(store.take_reads(), 0);
     store.commits.store(usize::MAX, SeqCst);
     // It still reacts at once.
     let before = tokio::time::Instant::now();

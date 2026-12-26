@@ -14,6 +14,8 @@ pub struct Watched {
     inner: Arc<dyn Store>,
     /// Every record and event that a read returned.
     read: AtomicUsize,
+    /// How often a caller asked for records or events, also without a result.
+    asked: AtomicUsize,
     /// The keys of the documents whose state a read returned.
     documents: Mutex<Vec<String>>,
     /// The keys of the heads that a read returned. They have the state too.
@@ -71,6 +73,7 @@ impl Watched {
         Arc::new(Self {
             inner,
             read: AtomicUsize::new(0),
+            asked: AtomicUsize::new(0),
             documents: Mutex::default(),
             heads: Mutex::default(),
             pause: Mutex::default(),
@@ -97,6 +100,13 @@ impl Watched {
             written: self.written.swap(0, SeqCst),
             bytes: self.bytes.swap(0, SeqCst),
         }
+    }
+    /// The reads since the last call, also those that found nothing.
+    pub fn take_reads(&self) -> usize {
+        self.asked.swap(0, SeqCst)
+    }
+    fn ask(&self) {
+        self.asked.fetch_add(1, SeqCst);
     }
     /// The documents whose state was read since the last call.
     pub fn take_documents(&self) -> Vec<String> {
@@ -136,6 +146,7 @@ impl Watched {
 #[async_trait]
 impl Store for Watched {
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
+        self.ask();
         if self.slow.load(SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -147,6 +158,7 @@ impl Store for Watched {
         self.inner.get(namespace, key).await
     }
     async fn lookup(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
+        self.ask();
         Ok(self.entries(namespace, self.inner.lookup(namespace, keys).await?))
     }
     async fn scan(
@@ -156,6 +168,7 @@ impl Store for Watched {
         after: Option<&str>,
         limit: u32,
     ) -> Result<Vec<Entry>> {
+        self.ask();
         tokio::task::yield_now().await;
         let limit = limit.min(self.page.load(SeqCst));
         let rows = self.inner.scan(namespace, prefix, after, limit).await?;
@@ -172,6 +185,7 @@ impl Store for Watched {
         ranges: &[ph_store::Keys<'_>],
         each: ph_store::Visitor<'_>,
     ) -> Result<()> {
+        self.ask();
         let mut counted = |index: usize, entry: Entry| {
             self.read.fetch_add(1, SeqCst);
             self.note(ranges[index].namespace, &entry.key);
@@ -180,15 +194,19 @@ impl Store for Watched {
         self.inner.visit(ranges, &mut counted).await
     }
     async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
+        self.ask();
         self.events(self.inner.stream(stream, from, limit).await?)
     }
     async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Result<Vec<Event>> {
+        self.ask();
         self.events(self.inner.document(id, branch, after, limit).await?)
     }
     async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {
+        self.ask();
         self.inner.has_operations(id, branch, ids).await
     }
     async fn feed(&self, after: u64, limit: u32) -> Result<Vec<Event>> {
+        self.ask();
         self.events(self.inner.feed(after, limit).await?)
     }
     async fn collection(
@@ -199,6 +217,7 @@ impl Store for Watched {
         through: u64,
         limit: u32,
     ) -> Result<Vec<Event>> {
+        self.ask();
         if self.slow.load(SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -206,9 +225,11 @@ impl Store for Watched {
         Ok(self.rows(rows.await?))
     }
     async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
+        self.ask();
         Ok(self.rows(self.inner.events_at(ordinals).await?))
     }
     async fn head(&self) -> Result<u64> {
+        self.ask();
         let head = self.inner.head().await?;
         if self.slow.load(SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -216,6 +237,7 @@ impl Store for Watched {
         Ok(head)
     }
     async fn is_purged(&self, document_id: &str) -> Result<bool> {
+        self.ask();
         self.inner.is_purged(document_id).await
     }
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
