@@ -217,6 +217,24 @@ impl Store for MemoryStore {
         entries(found)
     }
 
+    async fn deleted(&self, ns: &str, after: Option<&str>, limit: u32) -> Result<Deleted> {
+        validation::scan(ns, "", after, limit)?;
+        let data = self.read()?;
+        let mut found = Deleted::default();
+        let Some(keys) = data.records.get(ns) else {
+            return Ok(found);
+        };
+        let range = (Excluded(after.unwrap_or("")), Unbounded);
+        let mut rows = keys.range::<str, _>(range);
+        for (key, cell) in rows.by_ref().take(limit as usize) {
+            if cell.value.is_none() {
+                found.keys.push((key.clone(), cell.revision));
+            }
+            found.next = Some(key.clone());
+        }
+        found.next = found.next.filter(|_| rows.next().is_some());
+        Ok(found)
+    }
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
         validation::ranges(ranges)?;
         let mut found = Vec::new();
@@ -476,6 +494,15 @@ fn apply(data: &mut Data, change: &Change) {
             .or_default()
             .insert(key.clone(), record.clone());
     }
+    for (ns, key) in &change.forgotten {
+        if let Some(keys) = data.records.get_mut(ns) {
+            keys.remove(key);
+            // A store without records counts as empty.
+            if keys.is_empty() {
+                data.records.remove(ns);
+            }
+        }
+    }
     for row in &change.events {
         data.append(row.clone());
     }
@@ -489,6 +516,7 @@ fn apply(data: &mut Data, change: &Change) {
 pub(crate) struct Change {
     pub head: u64,
     pub records: Vec<(String, String, Arc<Cell>)>,
+    pub forgotten: Vec<(String, String)>,
     pub events: Vec<Arc<Row>>,
     pub purged: Vec<String>,
     /// Deadline of the earliest lease used by the decision. A durable
@@ -522,6 +550,7 @@ impl Change {
             events: events
                 .map(|(row, &ordinal)| Ok(Arc::new(Row::new(row.at(ordinal))?)))
                 .collect::<Result<_>>()?,
+            forgotten: batch.forgotten,
             purged: batch.purges,
             valid_until,
         })

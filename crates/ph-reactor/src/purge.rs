@@ -323,10 +323,10 @@ impl Reactor {
             }
             batch
                 .guard(JOB, &entry.key, entry.revision)
-                .delete(JOB, &entry.key)
-                .delete(INPUT, &entry.key)
+                .forget(JOB, &entry.key)
+                .forget(INPUT, &entry.key)
                 .delete(HELD, &entry.key)
-                .delete(PROJECT, &entry.key);
+                .forget(PROJECT, &entry.key);
         }
         ensure!(
             erased.is_disjoint(&needed),

@@ -358,6 +358,10 @@ impl Journal for Tape {
             all.records
                 .push(serde_json::from_value(body(&record)).expect("a record"));
         }
+        for (namespace, key) in changes.forgotten {
+            all.records
+                .retain(|r| (&r.namespace, &r.key) != (&namespace, &key));
+        }
         for (_, _, event) in changes.events {
             all.events
                 .push(serde_json::from_value(body(&event)).expect("an event"));

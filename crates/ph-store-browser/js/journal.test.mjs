@@ -25,6 +25,7 @@ test("PGlite commits are atomic, fenced and durable on reopen", async () => {
       head: "1",
       records: [["ns", "key", body]],
       events: [["1", "d", body]],
+      forgotten: [],
       purged: [],
       validUntil: null,
     };
@@ -39,7 +40,8 @@ test("PGlite commits are atomic, fenced and durable on reopen", async () => {
       /duplicate key/,
     );
     const saved = await load(session);
-    assert.deepEqual(saved.data, delta);
+    // A load only has what is left.
+    assert.deepEqual({ ...saved.data, forgotten: [] }, delta);
     const binary = {
       method: "store",
       hash: "test",
@@ -81,6 +83,7 @@ test("PGlite commits are atomic, fenced and durable on reopen", async () => {
       ...delta,
       events: [],
       records: [],
+      forgotten: [],
       purged: ["d"],
     });
     const after = await load(replacement);
@@ -139,6 +142,7 @@ test("the journal waits for the backing filesystem after SQL commit", async () =
     head: "0",
     records: [["n", "key", "value"]],
     events: [],
+    forgotten: [],
     purged: [],
   };
   const commit = session.commit("0", delta).then((position) => {
@@ -178,6 +182,7 @@ test("replaced copies of a record do not make its file grow", async () => {
         head: String(i + 1),
         records: [["ns", "key", JSON.stringify({ i, text })]],
         events: [],
+        forgotten: [],
         purged: [],
         validUntil: null,
       });
@@ -190,6 +195,49 @@ test("replaced copies of a record do not make its file grow", async () => {
     await session.close();
   }
 });
+test("a forgotten record leaves no row", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "ph-pglite-"));
+  let session;
+  try {
+    session = await openJournal({ directory: join(temp, "db"), lock: false });
+    await session.load();
+    const names = [
+      ["job", "a"],
+      ["job", "b"],
+      ["other", "a"],
+    ];
+    const delta = {
+      head: "0",
+      records: names.map((name) => [...name, "{}"]),
+      forgotten: [],
+      events: [],
+      purged: [],
+      validUntil: null,
+    };
+    await session.commit("0", delta);
+    await session.commit("1", {
+      ...delta,
+      records: [["job", "c", "{}"]],
+      forgotten: [
+        ["job", "a"],
+        ["job", "missing"],
+      ],
+    });
+    const { data } = await load(session);
+    assert.deepEqual(
+      data.records.map(([namespace, key]) => [namespace, key]),
+      [
+        ["job", "b"],
+        ["job", "c"],
+        ["other", "a"],
+      ],
+    );
+  } finally {
+    await session?.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
 test("records and history come in pages of a limited size", async () => {
   const session = await openJournal({ directory: "memory://", lock: false });
   try {
@@ -209,6 +257,7 @@ test("records and history come in pages of a limited size", async () => {
       head: String(events.length),
       records,
       events,
+      forgotten: [],
       purged: [],
       validUntil: null,
     });

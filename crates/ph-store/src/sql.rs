@@ -5,8 +5,8 @@
 
 pub use crate::engine::{Dialect, Migration, SQLITE_MIGRATIONS};
 use crate::{
-    Commit, Entry, Event, Keys, Receipt, Record, Result, Snapshot, Store, StoreError, Stream,
-    Visitor,
+    Commit, Deleted, Entry, Event, Keys, Receipt, Record, Result, Snapshot, Store, StoreError,
+    Stream, Visitor,
     engine::{self, Param, Session, Statement},
     validation,
 };
@@ -378,6 +378,9 @@ where
         limit: u32,
     ) -> Result<Vec<Entry>> {
         engine::scan(&mut Pooled::new(self), ns, prefix, after, limit).await
+    }
+    async fn deleted(&self, ns: &str, after: Option<&str>, limit: u32) -> Result<Deleted> {
+        engine::deleted(&mut Pooled::new(self), ns, after, limit).await
     }
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
         validation::ranges(ranges)?;

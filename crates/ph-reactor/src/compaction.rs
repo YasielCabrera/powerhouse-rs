@@ -3,7 +3,8 @@
 //! store, so the work can stop at any point and start again later.
 use crate::{
     BATCH, DocumentKey, HEAD, INPUT, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor,
-    SubjectBindings, conflict, execution::Head, jobs::BatchIndex, over_limit,
+    SubjectBindings, conflict, execution::Head, index::RECENT, jobs::BatchIndex, over_limit,
+    protocol::SETTINGS,
 };
 use anyhow::Result;
 use ph_store::{Commit, StoreError};
@@ -22,6 +23,31 @@ pub struct Compaction {
     /// Keyframes of an earlier version that no read could use.
     pub keyframes_removed: usize,
     pub receipts: usize,
+    /// Keys without a value that finished jobs of an earlier version left.
+    pub markers: usize,
+}
+
+/// The records that this version removes together with their revisions. Nobody
+/// writes the ID of a job again, and no commit guards the revision of a place
+/// in the list of recent documents. All other deleted records keep their keys,
+/// because a guard can still ask for the revision.
+const FORGOTTEN: [&str; 4] = [INPUT, PROJECT, JOB, RECENT];
+/// Set when the keys that an earlier version left there are gone.
+const SWEPT: &str = "swept";
+
+/// Where [`Reactor::sweep_page`] goes on.
+#[derive(Clone, Debug, Default)]
+pub struct Sweep {
+    started: bool,
+    /// A position in [`FORGOTTEN`].
+    namespace: usize,
+    after: Option<String>,
+}
+impl Sweep {
+    /// Whether nothing is left to look at. The store remembers this too.
+    pub fn is_done(&self) -> bool {
+        self.namespace >= FORGOTTEN.len()
+    }
 }
 
 /// Where [`Reactor::prune_page`] goes on.
@@ -67,7 +93,15 @@ impl Reactor {
                 total.keyframes_removed += frames.removed;
             }
         }
-        total.receipts = self.prune_receipts(stop).await?;
+        total.receipts = self.prune_receipts(&stop).await?;
+        // An earlier version can have run in between, so look in any case.
+        let mut place = Sweep {
+            started: true,
+            ..Sweep::default()
+        };
+        while !stop() && !place.is_done() {
+            total.markers += self.sweep_page(&mut place, 256).await?;
+        }
         Ok(total)
     }
 
@@ -155,7 +189,7 @@ impl Reactor {
                 }
                 batch
                     .guard(JOB, &row.key, row.revision)
-                    .delete(JOB, &row.key);
+                    .forget(JOB, &row.key);
                 count += 1;
             }
             if count > 0 {
@@ -177,6 +211,54 @@ impl Reactor {
             place.after = last;
             return Ok(count);
         }
+    }
+
+    /// Remove the keys that finished jobs of an earlier version left in the
+    /// store, among the next records of this number. `place` is where the next
+    /// call goes on. This is done once for each store.
+    pub async fn sweep_page(&self, place: &mut Sweep, rows: u32) -> Result<usize> {
+        if !place.started {
+            if self.swept().await? {
+                place.namespace = FORGOTTEN.len();
+            }
+            place.started = true;
+        }
+        let Some(&namespace) = FORGOTTEN.get(place.namespace) else {
+            return Ok(0);
+        };
+        for _ in 0..MAX_TRIES {
+            let after = place.after.as_deref();
+            let page = self.store().deleted(namespace, after, rows).await?;
+            let count = page.keys.len();
+            let mut batch = Commit::default();
+            for (key, revision) in page.keys {
+                // A document can get its earlier place in the list again.
+                batch
+                    .guard(namespace, &key, revision)
+                    .forget(namespace, key);
+            }
+            let last = page.next.is_none() && place.namespace + 1 == FORGOTTEN.len();
+            let mark = last && !self.swept().await?;
+            if mark {
+                batch.put(SETTINGS, SWEPT, json!(true));
+            }
+            if count > 0 || mark {
+                match self.store().commit(batch).await {
+                    Err(e) if e.is_conflict() => continue,
+                    result => result?,
+                };
+            }
+            if page.next.is_none() {
+                place.namespace += 1;
+            }
+            place.after = page.next;
+            return Ok(count);
+        }
+        Err(over_limit())
+    }
+
+    async fn swept(&self) -> Result<bool> {
+        Ok(self.store().get(SETTINGS, SWEPT).await?.value.is_some())
     }
 
     async fn unfinished_batches(&self) -> Result<BTreeSet<String>> {
