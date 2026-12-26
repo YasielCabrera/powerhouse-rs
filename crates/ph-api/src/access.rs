@@ -323,6 +323,9 @@ pub struct Host {
     pub owner_claim: Option<OwnerClaim>,
     pub shutdown: ph_sdk::CancellationToken,
     pub prefix: String,
+    /// Another address for the sync of the same documents, without a slash at
+    /// its end. Drive links name it.
+    pub sync_url: Option<String>,
     pub trust: crate::Trust,
     pub limits: Arc<crate::Limits>,
     /// Ends a query or mutation on a WebSocket or an event stream. The HTTP
@@ -386,6 +389,7 @@ impl Host {
             owner_claim: None,
             shutdown: ph_sdk::CancellationToken::new(),
             prefix: String::new(),
+            sync_url: None,
             trust: Default::default(),
             limits: Default::default(),
             request_timeout: None,

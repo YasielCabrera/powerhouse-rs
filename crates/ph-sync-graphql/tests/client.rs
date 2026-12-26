@@ -366,3 +366,19 @@ async fn a_failed_subscription_tells_the_code_of_the_server() -> Result<()> {
     assert!(error.downcast_ref::<Refused>().is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_link_with_a_second_address_keeps_this_client_at_its_own() -> Result<()> {
+    let mut host = Host::open(Reactor::memory(models()?)?);
+    let origin = Client::new(host.reactor.clone());
+    let hub = origin.create_named(system_models::DRIVE, "Hub").await?;
+    host.sync_url = Some("https://sync.example.org/team".into());
+    let api = ApiBuilder::new(host).build()?;
+    let server = ph_api::serve(api, "127.0.0.1:0".parse()?).await?;
+    let link = format!("http://{}/d/{}", server.address, hub.header.id);
+    // The token of this client is only for the origin of the link.
+    let (peer, info) = Graphql::new(&link)?.discover_drive().await?;
+    let own = format!("http://{}/graphql/r", server.address);
+    assert_eq!((peer.endpoint(), &info.graphql_endpoint), (&*own, &own));
+    server.stop().await
+}
