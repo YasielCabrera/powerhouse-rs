@@ -290,7 +290,7 @@ let runtime = ph_runtime::Runtime::assemble(parts).await?;
 
 ### Serve requests without a listener
 
-`Services::build` of [ph-switchboard](../crates/ph-switchboard) makes the GraphQL server and all its services on such a runtime. The native server uses the same assembly, so both have the same routes and schemas. Leave out the default features of `ph-switchboard` for WebAssembly.
+`Services::build` of [ph-switchboard](../crates/ph-switchboard) makes the GraphQL server and all its services on such a runtime. The native server uses the same assembly, so both have the same routes and schemas. Leave out the default features of `ph-switchboard` for WebAssembly. [ph-worker](worker.md) is such a host for a Durable Object.
 
 ```rust
 use ph_switchboard::{Parts, Services, Variables};

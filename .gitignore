@@ -5,6 +5,7 @@
 # Local Reactor profiles and signing material
 .powerhouse/
 .powerhouse-desktop/
+.powerhouse-worker/
 .ph/
 .tracker/
 .server/

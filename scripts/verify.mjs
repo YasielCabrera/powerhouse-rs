@@ -130,6 +130,7 @@ const portable = [
   "ph-sync-graphql",
   "ph-system-models",
   "ph-telemetry",
+  "ph-worker",
   "ph-workflow",
 ];
 const pg = profiles.has("postgres");
@@ -505,6 +506,10 @@ if (profiles.has("worker")) {
   );
   if (!values["no-build"])
     js("Routes in WebAssembly", "crates/ph-rt/tests/hosts.mjs", "ph-api");
+  js("Worker with a Switchboard", "crates/ph-worker/js/build.mjs", ...built);
+  js("Edits in the Worker", "crates/ph-worker/tests/edit.mjs");
+  js("Crash of the Worker", "crates/ph-worker/tests/crash.mjs");
+  js("Host of the Worker", "crates/ph-worker/tests/host.mjs");
 }
 if (profiles.has("browser")) {
   lane = BUILD;

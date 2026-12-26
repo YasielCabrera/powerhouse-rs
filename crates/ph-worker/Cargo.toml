@@ -1,0 +1,42 @@
+[package]
+name = "ph-worker"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+# Cargo would build it without LTO if it were also an rlib. The module is then
+# larger, and the example models, which export equal names, do not link.
+crate-type = ["cdylib"]
+
+[dependencies]
+futures.workspace = true
+ph-rt = { path = "../ph-rt" }
+tokio = { workspace = true, features = ["macros", "sync"] }
+tracing.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+anyhow.workspace = true
+axum.workspace = true
+js-sys = "0.3"
+ph-api = { path = "../ph-api", default-features = false }
+ph-runtime = { path = "../ph-runtime", default-features = false }
+ph-sdk = { path = "../ph-sdk" }
+ph-store-object = { path = "../ph-store-object" }
+ph-switchboard = { path = "../ph-switchboard", default-features = false }
+send_wrapper = { version = "0.6", features = ["futures"] }
+serde_json.workspace = true
+tower = { version = "0.5", features = ["util"] }
+# The workspace asks for a filter that reads the environment.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+wasm-streams = "0.5"
+web-sys = { version = "0.3", features = [
+    "console", "Headers", "ReadableStream", "Request", "Response", "ResponseInit"
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+anyhow.workspace = true
+tokio = { workspace = true, features = ["rt", "test-util"] }

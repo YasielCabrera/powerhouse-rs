@@ -81,6 +81,13 @@ impl Limits {
         );
         Ok(())
     }
+    /// How many of the connections can be event streams and WebSockets. They
+    /// last for as long as the client likes, so they cannot take the last
+    /// places.
+    pub fn max_streams(&self) -> usize {
+        let max = self.max_connections;
+        max - (max / 8).max(1).min(max - 1)
+    }
     pub(crate) fn body(&self, path: &str) -> usize {
         self.route_body_bytes
             .get(path)

@@ -1,6 +1,6 @@
 # Settings and environment variables
 
-This page lists every option, variable and setting of the server, and every variable of `ph-rs` and the desktop apps. The other guides explain when to use them.
+This page lists every option, variable and setting of the server, every variable of `ph-rs` and the desktop apps, and the bindings of the Worker. The other guides explain when to use them.
 
 - `ph-switchboard`, `ph-rs switchboard`, `ph-rs run` and `ph-rs dev` use the same settings.
 - Settings come from several places, and [each layer wins over the ones before it](operations.md#where-a-server-reads-its-settings): defaults, `powerhouse.config.json`, the `--config` file, `.env`, the shell and the options.
@@ -272,6 +272,16 @@ A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` f
 | --- | --- |
 | `DISPLAY` | The X11 display |
 | `PH_NO_TELEMETRY`, `DO_NOT_TRACK` | A value other than `0` turns error reports off |
+
+## Bindings of the Worker
+
+[A Switchboard in a Durable Object](worker.md) has no environment. It reads these bindings of its deployment, and each secret under the name of its variable above.
+
+| Binding | Purpose |
+| --- | --- |
+| `SWITCHBOARD` | The namespace of the class `Switchboard` |
+| `PH_CONFIG` | The settings as JSON, like the file below |
+| `PH_SWITCHBOARD_NAME` | The name of the object. The default is `switchboard` |
 
 ## Settings file
 

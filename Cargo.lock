@@ -6697,6 +6697,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "ph-worker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures",
+ "js-sys",
+ "ph-api",
+ "ph-rt",
+ "ph-runtime",
+ "ph-sdk",
+ "ph-store-object",
+ "ph-switchboard",
+ "send_wrapper",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-streams",
+ "web-sys",
+]
+
+[[package]]
 name = "ph-workflow"
 version = "0.1.0"
 dependencies = [
@@ -7970,6 +7996,9 @@ name = "send_wrapper"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
+dependencies = [
+ "futures-core",
+]
 
 [[package]]
 name = "sentry"

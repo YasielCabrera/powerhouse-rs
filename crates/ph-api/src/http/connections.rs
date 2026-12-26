@@ -213,14 +213,14 @@ pub(super) struct Listener {
     pub listener: TcpListener,
     pub router: Router,
     pub max: usize,
+    pub streams: usize,
     pub header: Duration,
 }
 impl Listener {
     /// Serve until `stop`, then let running requests finish.
     pub async fn run(self, stop: CancellationToken) {
         let places = Arc::new(Semaphore::new(self.max));
-        let reserved = (self.max / 8).max(1).min(self.max - 1);
-        let streams = Arc::new(Semaphore::new(self.max - reserved));
+        let streams = Arc::new(Semaphore::new(self.streams));
         let queue = Queue::default();
         // Every connection holds a sender, so the channel ends with the last.
         let (open, mut closed) = mpsc::channel::<Infallible>(1);

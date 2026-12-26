@@ -108,6 +108,7 @@ async fn listen(router: Router, address: SocketAddr, limits: &Limits, any: &str)
         listener,
         router,
         max: limits.max_connections,
+        streams: limits.max_streams(),
         header: Duration::from_secs(limits.header_seconds),
     };
     let task = ph_rt::spawn(async move {
