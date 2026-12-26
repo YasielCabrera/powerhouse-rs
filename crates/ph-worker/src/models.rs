@@ -41,7 +41,7 @@ extern "C" {
     #[wasm_bindgen(method)]
     fn close(this: &Engine);
 
-    /// One installed package.
+    /// One package of the deployment.
     pub type Files;
     /// Its `powerhouse.json`.
     #[wasm_bindgen(method, getter)]
@@ -127,6 +127,7 @@ pub fn of(quickjs: Engines, packages: Vec<Files>) -> Models {
         registry: Registry::new(),
         packages: verified,
         aside: Some(aside),
+        files: None,
         loader,
     }
 }

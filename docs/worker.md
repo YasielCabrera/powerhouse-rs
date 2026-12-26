@@ -39,7 +39,7 @@ The Worker reads these bindings:
 | `PH_CONFIG` | JSON | The settings, with the names of a [settings file](settings.md) |
 | `PH_RENOWN_PRIVATE_KEY` | Secret | Required. The signing key, as [for a server with its identity in the store](operations.md#keep-the-identity-in-the-store) |
 | `PH_ACCOUNT_CREDENTIAL` | Secret | Optional. The signed credential of the account of the server, as JSON |
-| `PH_ATTACHMENTS` | R2 bucket | Optional. The bucket for the [attachments](#attachments). Without it, the server has no attachment routes, and its log has a warning |
+| `PH_ATTACHMENTS` | R2 bucket | Optional. The bucket for the [attachments](#attachments) and the [packages](#install-a-package). Without it, the server has no attachment routes and takes no packages, and its log has a warning |
 | `PH_SWITCHBOARD_NAME` | Text | Optional. The name of the object. The default is `switchboard`. **Another name is another, empty server** |
 
 Every other secret has the name of the [environment variable](settings.md#environment-variables) that the settings ask for. A secret in `PH_CONFIG` would be readable for everybody who can see the deployment.
@@ -67,7 +67,7 @@ If a setting or a secret is wrong, each request gets the status 503 with the cod
 
 ### Limits
 
-These are the limits of requests. [Models](#limits-of-a-model) and [code](#limits-of-package-code) of packages have others. An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
+These are the limits of requests. [Uploads](#install-a-package), [models](#limits-of-a-model) and [code](#limits-of-package-code) of packages have others. An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
 
 - **`server.limits.maxBodyBytes` is 4 MiB if you do not set it**, and not 50 MiB. A request needs several times the size of its body. A peer that sends many edits at once can need more. Measure the memory before you raise the limit.
 - `server.limits.maxMessageBytes`, for one message over a WebSocket, is 4 MiB too if you do not set it. A longer message closes the socket with 1009. If all messages that wait have more together, for example during the sign-in, it closes with 1013.
@@ -94,7 +94,7 @@ The bytes of a file are in an R2 bucket, and everything else about it is in the 
 - The attachment client of TypeScript downloads with signed links. As on a native server, these need the secret `PH_ATTACHMENT_URL_SIGNING_SECRET`.
 - **The bytes of a removed file stay for 35 days**, because you can take the database of an object back to any moment of the last 30 days. Then its files are still there. Once a day the server compares the bucket with its database and deletes files that are older than 35 days and that it does not know.
 - **The erasure of a document deletes its files at once**, if no other document uses them. If you take the database back to a moment before the erasure, the document returns without these files.
-- Each object has its own folder in the bucket, `files/<id of the object>/`, so several can share one. Do not write into this folder, and set no lifecycle rule for it.
+- Each object has its own folders in the bucket, `files/<id of the object>/` and `packages/<id of the object>/`, so several can share one. Do not write into these folders, and set no lifecycle rule for them.
 
 ### Subscriptions while the object sleeps
 
@@ -169,6 +169,35 @@ The clock of an object stands still while code runs. So the server counts the wo
 - A call that needs too much fails with the same error as on a native server, and stores nothing. The next call gets a new engine. The object goes on.
 - Each file of models has an engine of its own, with 10 to 15 MB after the first call. Engines that wait keep 24 MB together. The server closes the ones that waited longest, and starts them again when they are needed. That takes about 0.1 seconds.
 
+## Install a package
+
+An administrator uploads the archive of a package, and then installs it as on a native server. This needs no new deployment and no restart:
+
+```sh
+curl --fail-with-body --upload-file boards.tar \
+  --header "Authorization: Bearer $TOKEN" \
+  "https://docs.example.org/operator/packages/$DIGEST"
+```
+
+```graphql
+mutation { Packages { installPackage(name: "@team/boards") { package { name version } } } }
+```
+
+`DIGEST` is the digest of the package, and [the archive](packages.md#the-archive-of-a-package) has a fixed form. No command writes it yet.
+
+- **Only an administrator of the server can upload a package**, as for `installPackage`. A caller without a sign-in or without this right gets status 403. The server checks the right again after the last byte, and when the package starts.
+- **An upload starts nothing.** The package runs after `installPackage`. The answer of the upload is the name, the version, the digest and the types of the package. `reloadPackages` lists the last upload of each name.
+- **The server checks the digest of each file while the bytes arrive.** It refuses a wrong archive with status 400 and the reason, and deletes the files that it stored for it. It checks everything again each time that it reads a package.
+- **A package that needs Node is refused at once**, with the reason: a model that runs only in Node, a workflow piece, a plugin, or a file that its manifest marks for Node.
+- **If the server ends** during the upload or before `installPackage`, the old state stays. Send the archive again.
+- **An update** is another upload and another `installPackage`. The old version runs until then, and also if the new one does not start.
+- **After `uninstallPackage`, the documents of the package are read-only.** A native server refuses this while documents use the models. The last upload stays, so you can install it again, and then edit the documents. `node.strictModels` refuses to remove a package that documents use.
+- **A version that is neither installed nor the last upload of its name is deleted after 7 days**, and so are the files of an upload that ended early. If you take the database back to an earlier time, upload the versions again that it had installed then.
+- `?registryUrl=https://registry.example.org` notes where the package came from. The list of installed packages shows this address, so it can have no password and no parameters. The server never sends a request to it.
+- One archive can have 256 files, 8 MiB for each and 16 MiB together. All installed packages together can have 32 MiB, because they are in the memory of the object.
+
+If the bucket does not answer when the object starts, the server runs without the packages that it cannot read, and `/ready` names them. It tries them again after 10 seconds, and then after pauses that grow up to an hour. Until then their documents are read-only. A document with an edit that the server had accepted and not yet finished stays read-only until the next start of the object.
+
 ## Code of packages
 
 Subgraphs, HTTP routes, webhooks, processors and jobs of a package run in a [Dynamic Worker](https://developers.cloudflare.com/dynamic-workers/), an isolate that the platform loads while the server runs. [The members that code can use](packages.md#what-package-code-can-use) are the ones of a native server, and the same tests check both. The code also has the same rights: a call of the server gets the ones of its request, and work without a request the ones of the package.
@@ -190,14 +219,14 @@ These need Node or a database, and the server leaves them out with the reason:
 
 ### Start of a package
 
-The object never waits for a package. When it meets code for the first time, it starts it right after its own start, and `/ready` names it until then. Requests to this code get the answer of a server without the package. The database keeps what the code offers, so after a restart it starts only with its first call. A subgraph must therefore describe itself in the same way each time.
+The object never waits for the code of a package. When it meets code for the first time, it starts it right after its own start, and `/ready` names it until then. Requests to this code get the answer of a server without the package. The database keeps what the code offers, so after a restart it starts only with its first call. A subgraph must therefore describe itself in the same way each time.
 
 A package that cannot start does not stop the server or other packages. **`/ready` names what is missing and still answers 200**, and the log has the reason:
 
 - A subgraph that fails is left out, and the rest of its package runs. If a processor or a job fails, all code of the package is set aside.
 - A start may take 20 seconds.
 - The database keeps the failure, and the server does not try the code again before a pause is over. This is 5 seconds after the first failure, and it doubles up to half an hour. The next try then comes with the alarm or with a later start of the object. Other files of the package are tried at once.
-- The documents of a package that cannot be read or checked are read-only, as after an uninstall.
+- The documents of a package that cannot be read or checked are read-only, as after an uninstall. [The server tries it again](#install-a-package) by itself.
 - [`strictExtensions`](operations.md#packages-that-fail-at-startup) stops the start of the server for the failures that it knows then. It has no effect on code that starts later.
 
 ### The network of a package
@@ -221,7 +250,8 @@ A package that cannot start does not stop the server or other packages. **`/read
 
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The MCP route, the Connect site, metrics at an address of their own, traces and error reports.
-- The installation of packages, also from a registry. The method `packages()` in [worker.mjs](../crates/ph-worker/js/worker.mjs) gives the packages to the program, and it is empty. The tests fill it.
+- A command of `ph-rs` that bundles, uploads and installs a package. Until then, [the route](#install-a-package) takes an archive that you made yourself.
+- The installation of a package directly from a registry.
 - Code of packages that needs Node or [tables](packages.md#store-tables), workflow pieces, plugins, and models that cannot run in QuickJS.
 - Commands of `ph-rs` that open a data directory, and with them the backup.
 
@@ -231,7 +261,7 @@ A package that cannot start does not stop the server or other packages. **`/read
 
 | Part | Size | With gzip |
 | --- | --- | --- |
-| The program | 19.0 MB | 6.9 MB |
+| The program | 19.6 MB | 7.1 MB |
 | The engine of JavaScript | 1.4 MB | 0.5 MB |
 | `worker.js` | 0.04 MB | 0.01 MB |
 
@@ -276,5 +306,6 @@ The second row grows with the document, because the server hashes the whole stat
 - [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server. It also uses the attachment client of TypeScript, and a TypeScript Reactor that follows a drive with files.
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.
 - [packages.mjs](../crates/ph-worker/tests/packages.mjs) runs the code of 12 packages at once, and packages that cannot start. It checks what a package can reach, with and without `extensionNetwork`, a call that never ends, jobs and processors after a restart, and subscriptions that keep the object awake.
+- [uploads.mjs](../crates/ph-worker/tests/uploads.mjs) uploads, installs and removes a package. It ends the server in the middle of the upload and before the installation, and sends wrong archives.
 
 The [tests of ph-extensions](../crates/ph-extensions/tests) run the same packages in processes of Node and in isolates of `workerd`. They need no build of the Worker.

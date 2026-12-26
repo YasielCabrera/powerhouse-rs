@@ -6,6 +6,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use js_sys::{Array, Reflect, Uint8Array};
 use ph_attachments::{Blobs, Listed, Opened, Writer};
+use ph_packages::{PackageFiles, StoredFiles};
 use send_wrapper::SendWrapper;
 use std::ops::Range;
 use wasm_bindgen::prelude::*;
@@ -30,6 +31,10 @@ extern "C" {
     async fn remove(this: &Files, name: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(method, catch)]
     async fn list(this: &Files, cursor: Option<&str>) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    async fn put(this: &Files, sha256: &str, bytes: Uint8Array) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    async fn read(this: &Files, name: &str) -> Result<JsValue, JsValue>;
 
     type Upload;
     #[wasm_bindgen(method, catch)]
@@ -130,5 +135,33 @@ impl Writer for Part {
     }
     async fn abort(self: Box<Self>) {
         let _ = SendWrapper::new(self.upload.abort()).await;
+    }
+}
+
+/// The files of the packages, in another folder of the bucket.
+pub struct Uploads(Bucket);
+impl Uploads {
+    pub fn new(files: Files) -> Self {
+        Self(Bucket::new(files))
+    }
+}
+#[async_trait::async_trait]
+impl PackageFiles for Uploads {
+    async fn read(&self, sha256: &str) -> Result<Option<Vec<u8>>> {
+        let found = SendWrapper::new(self.0.0.read(sha256)).await;
+        let found = found.map_err(failed)?;
+        Ok(found.dyn_ref::<Uint8Array>().map(Uint8Array::to_vec))
+    }
+    async fn write(&self, sha256: &str, bytes: Vec<u8>) -> Result<()> {
+        let bytes = Uint8Array::from(&bytes[..]);
+        let done = SendWrapper::new(self.0.0.put(sha256, bytes)).await;
+        done.map(drop).map_err(failed)
+    }
+    async fn remove(&self, sha256: &str) -> Result<()> {
+        self.0.delete(sha256).await
+    }
+    async fn list(&self, after: Option<String>) -> Result<StoredFiles> {
+        let Listed { files, after } = Blobs::list(&self.0, after).await?;
+        Ok(StoredFiles { files, after })
     }
 }
