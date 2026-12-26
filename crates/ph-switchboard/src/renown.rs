@@ -59,7 +59,7 @@ impl Subgraph for Directory {
         let caller = ctx.user().cloned();
         if directory.blocks() {
             let answer = move || answer(&directory, &request, caller.as_ref());
-            return tokio::task::spawn_blocking(answer).await?;
+            return ph_rt::spawn_blocking(answer).await?;
         }
         if request.parent_type == "Query" {
             directory.refresh().await?;

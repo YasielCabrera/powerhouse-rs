@@ -125,6 +125,7 @@ const portable = [
   "ph-secrets",
   "ph-store",
   "ph-store-object",
+  "ph-switchboard",
   "ph-sync",
   "ph-sync-graphql",
   "ph-system-models",

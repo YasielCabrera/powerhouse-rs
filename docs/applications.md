@@ -288,9 +288,44 @@ let runtime = ph_runtime::Runtime::assemble(parts).await?;
 - The runtime starts no timer, because a timer keeps a serverless host awake. The host [calls the background work](#call-the-background-work) itself. A native program does this without help.
 - Without the feature `native`, no package can run in Node.
 
+### Serve requests without a listener
+
+`Services::build` of [ph-switchboard](../crates/ph-switchboard) makes the GraphQL server and all its services on such a runtime. The native server uses the same assembly, so both have the same routes and schemas. Leave out the default features of `ph-switchboard` for WebAssembly.
+
+```rust
+use ph_switchboard::{Parts, Services, Variables};
+
+let mut parts = Parts::new(config, &runtime);
+parts.variables = Variables::new(move |name| bindings.get(name).map(Into::into));
+parts.attachments = Some(attachments);
+let server = Services::build(parts).await?;
+
+let answer = server.router().oneshot(request).await?; // For each request.
+let work = runtime.duties().into_iter().chain(server.duties()); // See below.
+server.close().await?;
+```
+
+| Part | Meaning |
+| --- | --- |
+| `config` | The parsed [settings](operations.md). Its section `node` has no effect, because the runtime has its own. |
+| `variables` | The secrets, with the names of the environment variables of the native server. The assembly never reads the environment. |
+| `attachments` | An open `ph_attachments::Service`. Without it, the server has no attachment routes. |
+| `site` | An open Connect bundle. Without it, the server has no browser application. |
+| `packages` | Who runs the [code of packages](#run-the-code-of-packages). Without it, a package has only its models, and the log has a warning about that. |
+| `Parts::setup` | Adds subgraphs, processors, tasks and routes of the application, like `Builder::services`. |
+
+- **The server counts as one with a public address**, because it cannot know who can send a request. So it needs sign-in, or `allowPublicOpen` for the policy `OPEN`, and it gives no rights to callers from the same computer.
+- [Call the work](#call-the-background-work) of `runtime.duties()` and of `server.duties()`. The assembly starts no task and no timer. It refuses settings that need them or a listener: `telemetry`, `errorReports`, `server.metricsAddress`, `server.connect`, `attachments.directory` and `attachments.bucket`.
+- Give each request the address of its caller as the extension `ph_api::Peer`. [A host without a listener](implementation.md#where-to-make-a-change) tells how to answer a WebSocket.
+- In WebAssembly, the MCP route is absent.
+
+### Run the code of packages
+
+A native server starts Node processes for the subgraphs, processors, jobs and pieces of a package. Another host implements [`ph_extensions::PackageHost`](../crates/ph-extensions/src/host.rs). Its one method starts an export and gives back a `Code`, which answers the requests of the server. The method is asynchronous, so the host can load the export into an isolate or call another service. When the code calls the server, give the call to `CallScope::services`. It checks the rights of the caller, as for a Node process. [The test](../crates/ph-extensions/tests/host.rs) has a small host.
+
 ### Call the background work
 
-A server has work that nobody asks for with a request: it deletes old job receipts, asks its peers for changes, and starts a workflow at its time. A host that sleeps between two requests gets this work from `runtime.duties()`. The attachment service, a processor and the workflow engine have `duties()` too, and `Embedded::duties()` has all of a mounted Switchboard. Each [`Duty`](../crates/ph-rt/src/duty.rs) does one limited pass and tells when it is due again:
+A server has work that nobody asks for with a request: it deletes old job receipts, asks its peers for changes, and starts a workflow at its time. A host that sleeps between two requests gets this work from `runtime.duties()`. The attachment service, a processor and the workflow engine have `duties()` too, and `Embedded::duties()` has all of a server except the ones of its runtime. Call both. Each [`Duty`](../crates/ph-rt/src/duty.rs) does one limited pass and tells when it is due again:
 
 ```rust
 use ph_rt::duty::{Budget, Next};
@@ -312,7 +347,8 @@ for duty in &duties {
 - `duty.woken()` ends when something else made work, such as a new erasure request. Then the duty is due at once.
 - To stop, cancel the token of `Budget::stopped_by`, wait for the pass, and call `duty.close()`. Do not drop a pass that runs.
 - `ph_rt::duty::run_all` is the loop of a native program. It sleeps until a duty is due, and wakes for changes and news.
-- `Embedded::duties()` does not have the work of packages that an operator installed, and of drives that `addRemoteDrive` connected.
+- **The list of a server from `Services::build` can change.** An operator installs or removes a package, and `addRemoteDrive` connects a drive. `Embedded::news()` tells about it. Then ask for `Embedded::duties()` again. A duty that is in both lists keeps its place and its work in progress. A removed duty does nothing more. The removal waits for its last pass, at most for `server.drainSeconds`. Then the pass ends where it is.
+- A server that a native program mounts does the work of installed packages and connected drives itself. Its `Embedded::duties()` does not have them.
 
 A task of an application can also name its duties. Implement `Task::duties`, or make the task with `ph_extensions::Duties`.
 

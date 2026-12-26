@@ -293,7 +293,7 @@ impl Service {
             tokio::select! {
                 _=shutdown.cancelled()=>return false,
                 _=cancel.cancelled()=>return false,
-                _=tokio::time::sleep(delay)=>{}
+                _=ph_rt::time::sleep(delay)=>{}
             }
             if !parked {
                 return true;
@@ -359,7 +359,7 @@ impl Service {
             if budget.spent() && !targets.is_empty() && !shutdown.is_cancelled() {
                 return Ok(Cleaned::Later(Next::Now));
             }
-            tokio::task::yield_now().await;
+            ph_rt::yield_now().await;
         }
         Ok(match cancel.is_cancelled() || shutdown.is_cancelled() {
             true => Cleaned::Cancelled,
@@ -369,7 +369,7 @@ impl Service {
     async fn compact(&self) -> Result<Reclaim> {
         let store = self.reactor.store();
         let at = store.head().await?;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        ph_rt::time::sleep(Duration::from_millis(300)).await;
         if at != store.head().await? {
             return Ok(Reclaim::Busy);
         }
@@ -407,7 +407,7 @@ impl Service {
     }
 }
 
-#[async_trait]
+#[ph_rt::async_trait]
 impl Duty for Service {
     fn name(&self) -> &str {
         "switchboard.keyframes"

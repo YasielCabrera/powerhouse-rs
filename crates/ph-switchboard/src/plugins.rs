@@ -1,6 +1,6 @@
 //! Switchboard host plugins share one ordered startup. Only a manifest
 //! approved in the local deployment can introduce executable code.
-use crate::{Config, Host, Runtime, Services, provision::Provision};
+use crate::{Config, Host, Runtime, Services, config, place::Place, provision::Provision};
 use anyhow::{Context, Result, ensure};
 use ph_api::async_trait;
 use ph_extensions::{NodePlugin, PluginServices};
@@ -88,12 +88,23 @@ pub(super) struct Pipeline {
     closed: AtomicBool,
     digests: BTreeMap<String, String>,
 }
+fn project_file() -> Result<std::path::PathBuf> {
+    match std::env::current_dir() {
+        Ok(folder) => Ok(folder.join(config::PROJECT_FILE)),
+        // A host without folders.
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            Ok(config::PROJECT_FILE.into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
 impl Pipeline {
     pub async fn prepare(
         config: &mut Config,
         provision: &Provision,
         plugins: &[Arc<dyn Plugin>],
         embedded: Option<&Runtime>,
+        place: &Place,
     ) -> Result<Arc<Self>> {
         let mut declarations = vec![];
         let mut entries = vec![];
@@ -137,7 +148,7 @@ impl Pipeline {
         let mut defaults = vec![];
         for manifest in &config.node.packages {
             let path = manifest.clone();
-            let (name, digest, package) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (name, digest, package) = ph_rt::spawn_blocking(move || -> Result<_> {
                 let meta = ph_packages::PackageManifest::read(&path)?;
                 let digest = meta.digest()?;
                 let package = if meta.extensions.iter().any(|e| e.kind == "plugin") {
@@ -222,7 +233,7 @@ impl Pipeline {
             metrics: config.server.metrics,
             analytics: config.analytics != Some(false),
             packages: digests.keys().cloned().collect(),
-            config_file: std::env::current_dir()?.join(super::config::PROJECT_FILE),
+            config_file: project_file()?,
         };
         let mut pipeline = Self {
             entries,
@@ -236,7 +247,7 @@ impl Pipeline {
         };
         let result = async {
             pipeline.transform(config, embedded).await?;
-            config.validate()?;
+            config.check(&place.variables)?;
             pipeline.observe(Hook::OnReadModelsRegistering).await
         }
         .await;

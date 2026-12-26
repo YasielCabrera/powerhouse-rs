@@ -5,7 +5,7 @@ use crate::background::Follower;
 use anyhow::{Context, Result, ensure};
 use ph_api::{async_trait, json};
 use ph_attachments::Service;
-use ph_extensions::{Duties, Monitor, Supervisor, Task};
+use ph_extensions::{Duties, Supervisor, Task};
 use ph_mcp::{Code, ToolError};
 use ph_runtime::{Client, Peer};
 use ph_sdk::DocumentKey;
@@ -196,9 +196,9 @@ impl RemoteDrives {
         self.finish(drive).await?;
         Ok(())
     }
-    pub async fn start(&self, monitor: Monitor) -> Result<()> {
+    /// Follow the drives with this supervisor.
+    pub async fn start(&self, mut workers: Supervisor) -> Result<()> {
         let mut state = self.state.lock().await;
-        let mut workers = Supervisor::default().reporting_to(monitor);
         for task in state.waiting.drain(..) {
             workers.mount(task)?;
         }

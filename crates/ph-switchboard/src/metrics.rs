@@ -1,3 +1,4 @@
+use crate::place::Variables;
 use anyhow::{Result, ensure};
 use axum::{
     Router,
@@ -26,10 +27,10 @@ pub(crate) struct Token([u8; 32]);
 impl Token {
     const VARIABLE: &str = "PH_METRICS_TOKEN";
 
-    pub fn read(server: &crate::ServerConfig) -> Result<Option<Self>> {
+    pub fn read(server: &crate::ServerConfig, variables: &Variables) -> Result<Option<Self>> {
         let own = server.metrics_token_env.as_deref();
         let name = own.unwrap_or(Self::VARIABLE);
-        let value = crate::dotenv::variable(name);
+        let value = variables.text(name);
         let token = value.as_deref().map(str::trim).map(|text| {
             ensure!(text.len() >= 32, "{name} needs at least 32 characters");
             Ok(Self(Sha256::digest(text).into()))
@@ -160,7 +161,7 @@ struct Metrics {
     local: bool,
     platform: Arc<serde_json::Value>,
     workers: ph_extensions::Monitor,
-    start: std::time::Instant,
+    start: ph_rt::time::Instant,
 }
 pub(crate) struct Sources<'a> {
     pub api: Api,
@@ -257,7 +258,7 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
         attachments,
         platform,
         workers,
-        start: std::time::Instant::now(),
+        start: ph_rt::time::Instant::now(),
         api,
         requests,
         errors,

@@ -1,6 +1,7 @@
 //! The server as a program: its log, its start, its listener and its stop.
 use crate::{
     Config, Embedded, Scope, Services, metrics,
+    place::Place,
     plugins::{self, Pipeline},
     provision::Provision,
     services::{Installation, Setup, WorkflowSetup},
@@ -178,10 +179,13 @@ impl Builder {
         result
     }
     async fn prepare_reported(mut self: Box<Self>, reporter: Option<Reporter>) -> Result<Box<App>> {
-        let provision = Provision::new(&self.config, self.javascript.clone())?;
-        let pipeline = Pipeline::prepare(&mut self.config, &provision, &self.plugins, None).await?;
+        let place = Place::computer();
+        let provision = Provision::new(&self.config, self.javascript.clone(), &place)?;
+        let pipeline =
+            Pipeline::prepare(&mut self.config, &provision, &self.plugins, None, &place).await?;
         self.runtime.config = self.config.node.clone();
-        let result = Box::pin(self.prepare_with(pipeline.clone(), provision, reporter)).await;
+        let result =
+            Box::pin(self.prepare_with(pipeline.clone(), provision, place, reporter)).await;
         if result.is_err() {
             let _ = pipeline.close().await;
         }
@@ -191,6 +195,7 @@ impl Builder {
         mut self: Box<Self>,
         pipeline: Arc<Pipeline>,
         provision: Provision,
+        place: Place,
         reporter: Option<Reporter>,
     ) -> Result<Box<App>> {
         let mut observers: Vec<Arc<dyn Observer>> = vec![];
@@ -209,7 +214,8 @@ impl Builder {
         if !observers.is_empty() {
             self.runtime.reactor.observer = Some(Arc::new(observers));
         }
-        let mut result = Box::pin(self.assemble(telemetry.clone(), pipeline, provision)).await;
+        let mut result =
+            Box::pin(self.assemble(telemetry.clone(), pipeline, provision, place)).await;
         if let Ok(app) = &mut result {
             app.reporter = reporter;
         } else if let Some(exporter) = telemetry {
@@ -262,29 +268,12 @@ impl Builder {
             "the owning application provides its attachment cache"
         );
         config.node = runtime.config.clone();
-        config.validate()?;
-        let provision = Provision::new(&config, installation.javascript.clone())?;
-        let pipeline = Pipeline::prepare(&mut config, &provision, &plugins, Some(runtime)).await?;
-        let mut embedded = match Box::pin(installation.configure(
-            &config,
-            runtime,
-            Some(cache),
-            pipeline.clone(),
-            provision,
-        ))
-        .await
-        {
-            Ok(services) => services,
-            Err(error) => {
-                let _ = pipeline.close().await;
-                return Err(error);
-            }
+        let place = Place {
+            attachments: Some(cache.clone()),
+            connects: false,
+            ..Place::computer()
         };
-        if let Err(error) = embedded.activate().await {
-            let _ = embedded.close().await;
-            return Err(error);
-        }
-        Ok(embedded)
+        Box::pin(installation.embed(config, runtime, &plugins, place)).await
     }
 
     async fn assemble(
@@ -292,6 +281,7 @@ impl Builder {
         telemetry: Option<ph_telemetry::Telemetry>,
         pipeline: Arc<Pipeline>,
         provision: Provision,
+        place: Place,
     ) -> Result<Box<App>> {
         let waits = self.waits;
         let (builder, config, installation) = self.split();
@@ -303,7 +293,7 @@ impl Builder {
         let mut composition = match Box::pin(installation.configure(
             &config,
             &runtime,
-            None,
+            place,
             pipeline.clone(),
             provision,
         ))

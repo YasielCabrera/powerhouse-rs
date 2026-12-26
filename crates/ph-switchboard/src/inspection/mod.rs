@@ -12,12 +12,13 @@ use ph_api::{FieldRequest, Host, RequestContext, Subgraph, Value, async_trait, j
 use ph_attachments::{Service, TransferMode};
 use ph_extensions::{Monitor, Runner};
 use ph_inspector as report;
+use ph_rt::time::Instant;
 use ph_sdk::DocumentKey;
 use ph_wire::Fault;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::Duration,
 };
 pub(super) use sync_admin::SyncAdmin;
 

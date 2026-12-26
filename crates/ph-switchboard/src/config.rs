@@ -10,6 +10,7 @@
 //!
 //! TypeScript uses the same order for the layers that it has. Conflicting
 //! access policies are refused instead of combined.
+use crate::place::Variables;
 use anyhow::{Context, Result, ensure};
 mod approvals;
 mod environment;
@@ -20,6 +21,7 @@ pub(crate) use project::FILE as PROJECT_FILE;
 mod reference;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "native")]
 use clap::Parser;
 use ph_identity::{Authorization, AuthorizationPolicy, TokenRules};
 use ph_runtime::{Config as NodeConfig, Peer};
@@ -348,6 +350,7 @@ impl ServerConfig {
 
     /// The site to serve. An environment that this server shares with a
     /// Connect container has settings for it and no site.
+    #[cfg(feature = "native")]
     pub(crate) fn site(&self) -> Option<Connect> {
         let site = self.connect.clone()?;
         if site.bundle.as_os_str().is_empty() {
@@ -787,6 +790,10 @@ impl Config {
         )
     }
     pub fn validate(&self) -> Result<()> {
+        self.check(&Variables::environment())
+    }
+    /// `variables` are those of the host.
+    pub(crate) fn check(&self, variables: &Variables) -> Result<()> {
         if let Some(options) = &self.ai {
             options.validate()?;
             ensure!(
@@ -1002,7 +1009,7 @@ impl Config {
         if !s.host.is_loopback()
             && a.enabled
             && a.s3.is_none()
-            && std::env::var_os(&a.signing_secret_env).is_some()
+            && variables.raw(&a.signing_secret_env).is_some()
         {
             ensure!(
                 s.public_url.is_some(),
@@ -1164,6 +1171,7 @@ impl Config {
     }
 }
 
+#[cfg(feature = "native")]
 #[derive(Parser, Debug)]
 #[command(
     version,
@@ -1220,6 +1228,7 @@ pub struct Options {
     #[arg(long)]
     pub check: bool,
 }
+#[cfg(feature = "native")]
 impl Options {
     pub fn resolve(&self) -> Result<Config> {
         let file = self.config.as_deref().map(ConfigFile::read).transpose()?;

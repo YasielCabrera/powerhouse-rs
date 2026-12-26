@@ -19,7 +19,7 @@ ph-identity={path="../ph-identity",features=["renown-http"]}
 anyhow.workspace = true
 ph-runtime = { path = "../ph-runtime" }
 ph-host = { path="../ph-host",optional=true }
-ph-switchboard = {path="../ph-switchboard",default-features=false,optional=true}
+ph-switchboard = {path="../ph-switchboard",default-features=false,features=["native"],optional=true}
 ph-sdk = { path = "../ph-sdk" }
 ph-store = { path = "../ph-store" }
 ph-store-sqlite = { path = "../ph-store-sqlite" }
