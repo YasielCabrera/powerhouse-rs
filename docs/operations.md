@@ -26,7 +26,7 @@ The [example](../examples/switchboard.local.json) listens on `127.0.0.1:4001`, s
 | `/graphql/subscriptions`, `/graphql/stream` | WebSocket and server-sent events. Named graphs have the same suffixes |
 | `/d/{drive}` | Resolve a shared drive link to its canonical ID and GraphQL endpoint |
 | `/attachments/reservations`, `/attachments/{hash}` | Reserve and upload bytes, then fetch via an authorized document reference |
-| `/metrics`, `/operations`, `/admin` | [Metrics](#scrape-the-metrics), JSON status and operator console if enabled. `omittedSubgraphs` in `/operations` lists the package subgraphs that are left out |
+| `/metrics`, `/operations`, `/admin` | [Metrics](#scrape-the-metrics), JSON status and operator console if enabled. `omittedSubgraphs` in `/operations` lists the packages and the parts of them that are left out |
 | `/api/{package}/…`, `/webhooks/{token}` | Registered HTTP handlers and webhook receivers |
 
 `--check` opens the store, loads configured packages and prepares the application without accepting HTTP traffic. It can initialize a new store and execute trusted package code. Use `ph-rs package verify` to check files offline. Stop a running server with Ctrl-C or SIGTERM. Allow the configured drain interval for tasks and requests to finish.

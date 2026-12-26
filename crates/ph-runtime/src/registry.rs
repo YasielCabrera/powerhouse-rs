@@ -1,5 +1,5 @@
 use super::Config;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow};
 use ph_model::{Model, Registry};
 use ph_packages::{PackageLoader, Starting, VerifiedPackage, verify_to_start};
 use ph_sdk::{ModelReport, reactor::ReadOnlyModel};
@@ -18,6 +18,21 @@ pub struct Catalog {
     /// Drop these after all parts of the packages have started. Until then
     /// they share the check of their files.
     pub starting: Vec<Starting>,
+    /// The packages that this start runs without.
+    pub aside: Vec<Aside>,
+}
+/// A package that was installed, and that this start cannot use. Its documents
+/// are read only.
+#[derive(Debug)]
+pub struct Aside {
+    pub package: String,
+    pub reason: anyhow::Error,
+}
+impl std::fmt::Display for Aside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { package, reason } = self;
+        write!(f, "the package {package} is set aside: {reason:#}")
+    }
 }
 /// Resolve dependencies from approved manifests only. Once an implementation
 /// of a model is explicitly requested, never substitute a bundled example.
@@ -26,15 +41,27 @@ pub fn load_packages(
     registry: Registry,
     loader: &PackageLoader,
 ) -> Result<Catalog> {
-    load(config, registry, vec![], loader)
+    load(config, registry, vec![], None, loader)
 }
-/// `packages` are the ones that the host has read already.
+/// `packages` are the ones that the host has read already. A package that does
+/// not fit is an error, or joins `aside` if the host has this list.
 pub(crate) fn load(
     config: &Config,
     mut registry: Registry,
     mut packages: Vec<VerifiedPackage>,
+    mut aside: Option<Vec<Aside>>,
     loader: &PackageLoader,
 ) -> Result<Catalog> {
+    let mut refuse = |package: &str, reason: anyhow::Error| match &mut aside {
+        Some(aside) => {
+            aside.push(Aside {
+                package: package.into(),
+                reason,
+            });
+            Ok(())
+        }
+        None => Err(reason),
+    };
     let mut starting = vec![];
     let mut remaining = BTreeMap::new();
     let mut owned = BTreeSet::new();
@@ -46,14 +73,18 @@ pub(crate) fn load(
         packages.push(package);
     }
     for package in packages {
+        let name = package.name.clone();
+        if remaining.contains_key(&name) {
+            refuse(
+                &name,
+                anyhow!("the packages of this start contain {name} twice"),
+            )?;
+            continue;
+        }
         for pin in package.models() {
             owned.insert(pin.id.clone());
         }
-        let name = package.name.clone();
-        ensure!(
-            remaining.insert(name.clone(), package).is_none(),
-            "the packages of this start contain {name} twice"
-        );
+        remaining.insert(name, package);
     }
     let mut defaults = vec![];
     if config.system_models {
@@ -80,23 +111,27 @@ pub(crate) fn load(
     }
     let mut packages = vec![];
     while !remaining.is_empty() {
-        let key = remaining
-            .iter()
-            .find(|(_, p)| {
-                p.requires()
-                    .iter()
-                    .all(|m| registry.get(&m.id, m.version).is_some())
-            })
-            .map(|(name, _)| name.clone())
-            .with_context(|| {
-                format!(
-                    "unresolved or circular package dependencies: {:?}",
-                    remaining.keys()
-                )
-            })?;
+        let next = remaining.iter().find(|(_, p)| {
+            p.requires()
+                .iter()
+                .all(|m| registry.get(&m.id, m.version).is_some())
+        });
+        let Some(key) = next.map(|(name, _)| name.clone()) else {
+            for name in remaining.keys() {
+                let names = remaining.keys();
+                refuse(
+                    name,
+                    anyhow!("unresolved or circular package dependencies: {names:?}"),
+                )?;
+            }
+            break;
+        };
         let package = remaining.remove(&key).unwrap();
-        loader.install_verified(&mut registry, &package)?;
-        packages.push(Arc::new(package));
+        // The registry stays as it was after an error.
+        match loader.install_verified(&mut registry, &package) {
+            Ok(_) => packages.push(Arc::new(package)),
+            Err(error) => refuse(&key, error.into())?,
+        }
     }
     if config.system_models {
         // Last, so that a package keeps a name which it had before.
@@ -117,6 +152,7 @@ pub(crate) fn load(
         registry,
         packages,
         starting,
+        aside: aside.unwrap_or_default(),
     })
 }
 

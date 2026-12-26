@@ -1,7 +1,7 @@
 //! The part of a start that needs no disk, no process and no lease. A native
 //! program does the rest before it, in `Builder::open`.
 use crate::{
-    AppKey, CancellationToken, Catalog, Claims, Client, Config, Credentials, DriveReport,
+    AppKey, Aside, CancellationToken, Catalog, Claims, Client, Config, Credentials, DriveReport,
     IdentityStore, Instances, Reactor, Registry, Runtime, Store, authority,
     management::PackageManager, registry, writer::Writing,
 };
@@ -55,6 +55,10 @@ pub struct Models {
     pub registry: Registry,
     /// Packages from another storage than a folder.
     pub packages: Vec<VerifiedPackage>,
+    /// Without this list, a package that does not fit stops the start. With
+    /// it, the server runs without such a package, and the host can begin the
+    /// list with the ones that it could not read.
+    pub aside: Option<Vec<Aside>>,
     /// Runs the code of packages. The settings add their limits.
     pub loader: PackageLoader,
 }
@@ -90,9 +94,8 @@ impl Parts {
         settings.identity_store = IdentityStore::Store;
         settings.validate()?;
         settings.prepare_drives()?;
-        let loader = settings.adapt(models.loader);
-        let (registry, packages) = (models.registry, models.packages);
-        let models = settings.models(registry, packages, &loader).await?;
+        let loader = settings.adapt(models.loader.clone());
+        let models = settings.models(models, &loader).await?;
         let (authority, historical) = settings.signers()?;
         let (claims, credentials) = settings.identity_in(&key, store.clone(), account).await?;
         Ok(Self {
@@ -141,14 +144,15 @@ impl Config {
         loader.limits = self.model_limits.clone();
         loader
     }
-    pub(crate) async fn models(
-        &self,
-        registry: Registry,
-        packages: Vec<VerifiedPackage>,
-        loader: &PackageLoader,
-    ) -> Result<Catalog> {
+    pub(crate) async fn models(&self, models: Models, loader: &PackageLoader) -> Result<Catalog> {
         let (settings, loader) = (self.clone(), loader.clone());
-        let load = move || registry::load(&settings, registry, packages, &loader);
+        let Models {
+            registry,
+            packages,
+            aside,
+            loader: _,
+        } = models;
+        let load = move || registry::load(&settings, registry, packages, aside, &loader);
         ph_rt::spawn_blocking(load).await?
     }
     /// Who confirms the signers: the remote service, and the credentials for
@@ -227,6 +231,9 @@ async fn assemble(parts: Parts) -> Result<Runtime> {
         restarts,
     } = parts;
     let (catalog, manager) = PackageManager::restore(&cfg, models, loader, store.clone()).await?;
+    for aside in &catalog.aside {
+        tracing::error!("{aside}");
+    }
     let trust = trust.unwrap_or_else(|| {
         Arc::new(authority::Trust {
             local: cfg.renown_directory.as_ref().map(|_| credentials.clone()),
@@ -253,6 +260,7 @@ async fn assemble(parts: Parts) -> Result<Runtime> {
         drives,
         packages: catalog.packages,
         starting: catalog.starting,
+        aside: catalog.aside,
         manager,
         credentials,
         authority,

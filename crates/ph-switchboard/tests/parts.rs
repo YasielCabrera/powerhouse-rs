@@ -10,11 +10,12 @@ use ph_api::{Events, Host, RequestContext, SubscriptionPlace};
 use ph_attachments::Service;
 use ph_extensions::{
     ByteStream, CallScope, Code, HttpReply, NodeOptions, PackageEntry, PackageHost,
+    isolate::StartsLater,
 };
 use ph_identity::AuthorizationPolicy;
 use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
 use ph_rt::duty::{Budget, Next};
-use ph_runtime::{AppKey, Approved, Claims, Runtime, now};
+use ph_runtime::{AppKey, Approved, Aside, Claims, Models, Runtime, VerifiedPackage, now};
 use ph_store::MemoryStore;
 use ph_switchboard::{AccessMode, Config, Embedded, Parts, Services, Switchboard, Variables};
 use serde_json::{Value, json};
@@ -226,6 +227,9 @@ async fn it_takes_its_secrets_from_the_host() -> Result<()> {
 struct InProcess {
     ticks: AtomicUsize,
     ended: AtomicUsize,
+    /// How many starts still come too early or fail.
+    early: AtomicUsize,
+    failing: AtomicUsize,
 }
 struct Hosted(Arc<InProcess>);
 struct Export(Arc<InProcess>, Value);
@@ -237,6 +241,11 @@ impl PackageHost for Hosted {
         _: &NodeOptions,
         _: Option<&Host>,
     ) -> Result<Arc<dyn Code>> {
+        let left = |count: &AtomicUsize| count.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
+        if left(&self.0.early).is_ok() {
+            return Err(StartsLater(entry.export().into()).into());
+        }
+        ensure!(left(&self.0.failing).is_err(), "the platform is busy");
         let description = match entry.kind() {
             "subgraph" => json!({"name":"notes","fields":["Query.notes"],
                 "sdl":"type Query { notes: String! }"}),
@@ -334,6 +343,128 @@ async fn the_host_learns_about_the_work_of_an_installed_package() -> Result<()> 
     assert_eq!(names(&services), before);
     services.close().await?;
     assert_eq!(code.ended.load(SeqCst), 2);
+    runtime.close().await
+}
+
+/// A package from a storage of the host, with these kinds of exports.
+fn stored(name: &str, kinds: &[&str], requires: Value) -> Result<VerifiedPackage> {
+    const CODE: &[u8] = b"export const Entry = {};";
+    let mut package = PackageManifest::new(name);
+    package.artifacts.push(Artifact {
+        path: "entry.js".into(),
+        sha256: ph_packages::sha256(CODE),
+    });
+    package.extensions = kinds
+        .iter()
+        .map(|kind| ExtensionEntry {
+            kind: (*kind).into(),
+            export: "Entry".into(),
+            path: "entry.js".into(),
+            options: json!({}),
+        })
+        .collect();
+    let mut package = serde_json::to_value(package)?;
+    package["requires"] = requires;
+    let read = |_: &str| Ok(CODE.to_vec());
+    let package = serde_json::to_vec(&package)?;
+    Ok(ph_packages::verify_files(&package, read)?)
+}
+async fn with_packages(config: &Config, models: Models) -> Result<Runtime> {
+    let store = Arc::new(MemoryStore::default());
+    let (key, node) = (AppKey::generate(), config.node.clone());
+    let parts = ph_runtime::Parts::with_models(store, key, None, models, node).await?;
+    Runtime::assemble(parts).await
+}
+async fn ready(services: &Embedded) -> Result<Vec<String>> {
+    let (status, text) = get(services, "/ready").await?;
+    ensure!(status == 200, "{status}: {text}");
+    Ok(text.lines().skip(1).map(str::to_owned).collect())
+}
+
+#[tokio::test]
+async fn code_that_cannot_run_yet_starts_in_a_pass() -> Result<()> {
+    let config = config();
+    let models = Models {
+        packages: vec![stored("notes", &["subgraph", "job"], json!([]))?],
+        ..Default::default()
+    };
+    let runtime = with_packages(&config, models).await?;
+    let code = Arc::new(InProcess::default());
+    code.early.store(1, SeqCst);
+    // Both of its exports.
+    code.failing.store(2, SeqCst);
+    let mut parts = Parts::new(config, &runtime);
+    parts.packages = Some(Arc::new(Hosted(code.clone())));
+    let services = Services::build(parts).await?;
+    let token = sign_in(&services).await?;
+    assert_eq!(
+        ready(&services).await?,
+        ["the code of notes has not started yet"]
+    );
+    let start = services.duties().into_iter();
+    let mut start = start.filter(|duty| duty.name() == "powerhouse/packages/notes");
+    let start = start.next_back().context("the start of the package")?;
+    // The first try fails. The next one is later and not at the next commit.
+    let next = start.pass(&Budget::new(1, 1)).await?;
+    ensure!(matches!(next, Next::At(_)), "{next:?}");
+    assert_eq!(
+        ready(&services).await?,
+        ["the code of notes is set aside, see the log"]
+    );
+    ensure!(graphql(&services, &token, "{notes}").await.is_err());
+    let next = start.pass(&Budget::new(1, 1)).await?;
+    assert_eq!(next, Next::Change(None));
+    ensure!(ready(&services).await?.is_empty());
+    let answer = graphql(&services, &token, "{notes}").await?;
+    assert_eq!(answer, json!({"notes":"from an isolate"}));
+    work(&services).await?;
+    assert_eq!(code.ticks.load(SeqCst), 1);
+    services.close().await?;
+    runtime.close().await
+}
+
+#[tokio::test]
+async fn one_package_that_fails_does_not_stop_the_others() -> Result<()> {
+    let config = config();
+    let unknown = json!([{"id":"test/unknown","version":1,"definitionSha256":"0".repeat(64)}]);
+    let broken = Aside {
+        package: "broken".into(),
+        reason: anyhow::anyhow!("the storage has no file secret.js"),
+    };
+    let models = || -> Result<Models> {
+        Ok(Models {
+            packages: vec![
+                stored("needy", &["job"], unknown.clone())?,
+                stored("notes", &["subgraph", "job"], json!([]))?,
+                // It has no code for a processor.
+                stored("other", &["job", "processor"], json!([]))?,
+                stored("hooks", &["plugin"], json!([]))?,
+            ],
+            ..Default::default()
+        })
+    };
+    // Without the list, the first one stops the start.
+    ensure!(with_packages(&config, models()?).await.is_err());
+    let mut models = models()?;
+    models.aside = Some(vec![broken]);
+    let runtime = with_packages(&config, models).await?;
+    let mut parts = Parts::new(config, &runtime);
+    parts.packages = Some(Arc::new(Hosted(Default::default())));
+    let services = Services::build(parts).await?;
+    let mut lines = ready(&services).await?;
+    lines.sort();
+    let expected = [
+        "plugin Entry of hooks is left out, see the log",
+        "the code of other is set aside, see the log",
+        "the package broken is set aside, see the log",
+        "the package needy is set aside, see the log",
+    ];
+    assert_eq!(lines, expected);
+    let token = sign_in(&services).await?;
+    let answer = graphql(&services, &token, "{notes}").await?;
+    assert_eq!(answer, json!({"notes":"from an isolate"}));
+    ensure!(names(&services).contains("notes/clean"));
+    services.close().await?;
     runtime.close().await
 }
 

@@ -203,8 +203,10 @@ async fn ready(State(api): State<Api>) -> Response {
     // The other packages work, and a restart may not help either.
     for omission in api.host.omitted.list() {
         // Everybody can read this. The reason can hold paths and addresses.
-        let (package, export) = (omission.package, omission.export);
-        body += &format!("\nsubgraph {export} of {package} is left out, see the log");
+        body += &format!("\n{}, see the log", omission.public());
+    }
+    for package in api.host.omitted.waiting() {
+        body += &format!("\nthe code of {package} has not started yet");
     }
     (StatusCode::OK, body).into_response()
 }

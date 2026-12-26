@@ -64,7 +64,7 @@ use ph_rt::{
 pub use ph_sdk::{self as sdk, CancellationToken, Client, Reactor, Registry};
 pub use ph_sdk::{FeatureFlags, Protocol, ReplayOptions};
 pub use ph_store::{Snapshot, Store};
-pub use registry::{Catalog, Packages, load_packages};
+pub use registry::{Aside, Catalog, Packages, load_packages};
 #[cfg(feature = "native")]
 pub use rotation::{Rotation, StoppedStore};
 use serde::{Deserialize, Serialize};
@@ -374,6 +374,8 @@ pub struct Runtime {
     /// Drop these after the other parts of the packages have started. Until
     /// then all of them share the check of their files.
     pub starting: Vec<ph_packages::Starting>,
+    /// The packages that the host set aside. See [`Models::aside`].
+    pub aside: Vec<Aside>,
     pub manager: PackageManager,
     pub credentials: Credentials,
     pub authority: Option<ph_identity::Authority>,

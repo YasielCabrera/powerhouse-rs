@@ -212,6 +212,10 @@ impl Provision {
     pub fn runs_code(&self) -> bool {
         !matches!(self.code, Code::Nobody)
     }
+    /// Whether the code runs in another place than a process of this computer.
+    pub fn hosted(&self) -> bool {
+        matches!(self.code, Code::Host(_))
+    }
     /// The database takes its modules from this build again, because a newer
     /// one did not start.
     pub fn keep(&self, #[allow(unused_variables)] package: &Arc<VerifiedPackage>) {

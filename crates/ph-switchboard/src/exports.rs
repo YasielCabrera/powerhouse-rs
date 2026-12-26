@@ -3,7 +3,7 @@ use crate::{failures, provision::Provision};
 use anyhow::{Context, Result, bail};
 use futures::{StreamExt, TryStreamExt};
 use ph_api::Host;
-use ph_extensions::{NodeGraph, NodeProcessor, NodeTask};
+use ph_extensions::{NodeGraph, NodeProcessor, NodeTask, isolate::StartsLater};
 use ph_packages::VerifiedPackage;
 use std::{sync::Arc, time::Duration};
 
@@ -16,6 +16,17 @@ pub(crate) enum Export {
     /// With the time for one operation.
     Processor(Box<NodeProcessor>, Duration),
     Job(NodeTask),
+    /// The kind and the name of an export that needs a process, on a server
+    /// without them.
+    Unsupported(String, String),
+}
+
+/// What became of the code of a package.
+pub(crate) enum Started {
+    Runs(Vec<Export>),
+    /// The host cannot run code before the server has started.
+    Later,
+    Fails(anyhow::Error),
 }
 
 /// Start one export after the other, because the setup of one can need what
@@ -43,6 +54,11 @@ pub(crate) async fn start(
         started.push(match entry.kind() {
             "subgraph" => {
                 let graph = NodeGraph::open_with(entry, options, Some(host.clone())).await;
+                if let Err(error) = &graph
+                    && error.is::<StartsLater>()
+                {
+                    return graph.map(|_| vec![]);
+                }
                 Export::Graph(extension.export.clone(), graph)
             }
             "processor" => {
@@ -60,6 +76,9 @@ pub(crate) async fn start(
                 let job = job.following(host.reactor.growth());
                 Export::Job(job.kept_in(host.reactor.store().clone()))
             }
+            "piece" | "plugin" if provision.hosted() => {
+                Export::Unsupported(extension.kind.clone(), extension.export.clone())
+            }
             // The browser, the command line, the workflows and the host of
             // the plugins start these.
             "editor" | "app" | "function" | "piece" | "plugin" => continue,
@@ -70,16 +89,21 @@ pub(crate) async fn start(
 }
 
 /// Start several packages at once. The answer has their order, because it
-/// decides a conflict.
+/// decides a conflict. On a computer, a package that fails is an error.
 pub(crate) async fn start_all(
     provision: &Provision,
     host: &Host,
     packages: Vec<Arc<VerifiedPackage>>,
-) -> Result<Vec<(Arc<VerifiedPackage>, Vec<Export>)>> {
+) -> Result<Vec<(Arc<VerifiedPackage>, Started)>> {
     futures::stream::iter(packages)
         .map(|package| {
             Box::pin(async move {
-                let started = start(provision, host, &package).await?;
+                let started = match start(provision, host, &package).await {
+                    Ok(exports) => Started::Runs(exports),
+                    Err(error) if error.is::<StartsLater>() => Started::Later,
+                    Err(error) if provision.hosted() => Started::Fails(error),
+                    Err(error) => return Err(error),
+                };
                 Ok((package, started))
             })
         })
