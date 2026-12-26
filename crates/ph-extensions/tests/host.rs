@@ -181,3 +181,30 @@ async fn the_end_of_a_package_waits_for_its_pass() -> Result<()> {
     assert!(!stop.is_cancelled());
     Ok(())
 }
+
+#[tokio::test]
+async fn held_work_begins_only_after_the_release() -> Result<()> {
+    let isolates = Arc::new(Isolates::default());
+    let open = || NodeTask::open(entry(&isolates, "job"), NodeOptions::default());
+    let limit = Duration::from_secs(20);
+    let passes = Passes::default();
+    let news = passes.changes().listen();
+    let mut tasks = Supervisor::on(Background::Host(passes.clone())).held();
+    tasks.start(open().await?)?;
+    assert_eq!((passes.duties().len(), news.has_changed()?), (0, false));
+    tasks.release();
+    assert_eq!((passes.duties().len(), news.has_changed()?), (1, true));
+    tasks.stop(limit).await?;
+
+    let mut tasks = Supervisor::default().held();
+    tasks.start(open().await?)?;
+    while !tasks.status()["notes/clean"].running {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(isolates.ticks.load(SeqCst), 0);
+    tasks.release();
+    while isolates.ticks.load(SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    tasks.stop(limit).await
+}

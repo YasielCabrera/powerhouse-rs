@@ -1,8 +1,6 @@
 use crate::Task;
 use anyhow::{Result, ensure};
-#[cfg(feature = "native")]
-use ph_rt::duty::CancellationToken;
-use ph_rt::duty::Duty;
+use ph_rt::duty::{CancellationToken, Duty};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -93,7 +91,11 @@ fn spread(millis: u64, random: u128) -> Duration {
 
 /// Run a task until its end, and again after each failure.
 #[cfg(feature = "native")]
-fn run(task: Arc<dyn Task>, view: Arc<Mutex<TaskStatus>>) -> Worker {
+fn run(
+    task: Arc<dyn Task>,
+    view: Arc<Mutex<TaskStatus>>,
+    held: Option<CancellationToken>,
+) -> Worker {
     let stop = CancellationToken::new();
     let notify = stop.clone();
     let handle = tokio::spawn(async move {
@@ -104,10 +106,17 @@ fn run(task: Arc<dyn Task>, view: Arc<Mutex<TaskStatus>>) -> Worker {
                 v.attempts += 1;
             }
             let started = tokio::time::Instant::now();
-            let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                task.run(notify.clone()),
-            ))
-            .await;
+            let work = async {
+                if let Some(released) = &held {
+                    tokio::select! {biased;
+                        _=notify.cancelled()=>return Ok(()),
+                        _=released.cancelled()=>{}
+                    }
+                }
+                task.run(notify.clone()).await
+            };
+            let work = std::panic::AssertUnwindSafe(work);
+            let result = futures::FutureExt::catch_unwind(work).await;
             if let Ok(mut v) = view.lock() {
                 v.running = false;
             }
@@ -148,6 +157,8 @@ pub struct Supervisor {
     workers: BTreeMap<String, Worker>,
     monitor: Monitor,
     background: Background,
+    /// Cancelled when the tasks may begin.
+    held: Option<CancellationToken>,
 }
 #[cfg(feature = "native")]
 impl Default for Supervisor {
@@ -161,6 +172,26 @@ impl Supervisor {
             workers: BTreeMap::new(),
             monitor: Monitor::default(),
             background,
+            held: None,
+        }
+    }
+    /// Its tasks wait for [`Supervisor::release`].
+    #[must_use]
+    pub fn held(mut self) -> Self {
+        self.held = Some(CancellationToken::new());
+        self
+    }
+    pub fn release(&self) {
+        let Some(held) = self.held.as_ref().filter(|held| !held.is_cancelled()) else {
+            return;
+        };
+        held.cancel();
+        for worker in self.workers.values() {
+            match worker {
+                #[cfg(feature = "native")]
+                Worker::Runs { .. } => {}
+                Worker::Passes(passes, gates) => passes.add(gates),
+            }
         }
     }
     /// Its jobs show up in the monitor of another supervisor.
@@ -184,8 +215,14 @@ impl Supervisor {
         let status = Arc::new(Mutex::new(TaskStatus::default()));
         let worker = match &self.background {
             #[cfg(feature = "native")]
-            Background::Program => run(task, status.clone()),
-            Background::Host(passes) => Worker::Passes(passes.clone(), passes.add(&*task, &status)),
+            Background::Program => run(task, status.clone(), self.held.clone()),
+            Background::Host(passes) => {
+                let gates = Gate::all(&*task, &status);
+                if self.held.as_ref().is_none_or(|held| held.is_cancelled()) {
+                    passes.add(&gates);
+                }
+                Worker::Passes(passes.clone(), gates)
+            }
         };
         self.monitor.states().insert(name.clone(), status);
         self.workers.insert(name, worker);
