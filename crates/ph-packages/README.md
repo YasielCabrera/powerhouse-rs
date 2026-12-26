@@ -39,7 +39,7 @@ All manifest paths are relative to the manifest's directory. Use regular files a
 After building the Sprint guest with the [Wasm instructions](../ph-model-wasm/README.md), run the four-host test from the workspace root.
 
 ```sh
-cargo test -p ph-packages --features quickjs --test portability -- --ignored
+cargo test -p ph-packages --features quickjs --test all -- --ignored portability::
 ```
 
 The test approves independent artifacts against the same canonical definition, installs each in a fresh registry and takes one action from each of native Rust, Node, Wasm and QuickJS. Every host replays every action. It compares the state after each row and checks that all four reject the same duplicate.

@@ -2,6 +2,7 @@
 name = "ph-desktop"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -82,3 +83,7 @@ webview = ["dep:wry","dep:gtk","dep:winit","dep:objc2-web-kit","dep:objc2-app-ki
 [dev-dependencies]
 async-trait.workspace = true
 ph-api = { path = "../ph-api" }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

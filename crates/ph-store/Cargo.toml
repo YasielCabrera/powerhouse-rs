@@ -2,6 +2,7 @@
 name = "ph-store"
 version = "0.1.0"
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -32,3 +33,7 @@ parking_lot = "0.12"
 ph-rt = { path = "../ph-rt" }
 sqlx = { version = "0.9", default-features = false, features = ["sqlite-bundled", "runtime-tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

@@ -294,11 +294,7 @@ async fn an_administrator_cancels_a_run_of_a_removed_workflow() -> Result<()> {
     sb.stop().await?;
     Ok(())
 }
-#[path = "workflow_runtime/access.rs"]
 mod access;
-#[path = "workflow_runtime/oauth.rs"]
 mod oauth;
-#[path = "workflow_runtime/requests.rs"]
 mod requests;
-#[path = "workflow_runtime/shared.rs"]
 mod shared;

@@ -1,6 +1,6 @@
 //! `ph-rs package add` against a local registry, up to a server that has the
 //! package. Nothing is downloaded from another computer.
-mod registry;
+use crate::registry;
 
 use anyhow::{Context, Result, ensure};
 use registry::{Project, Registry, Server, TOKEN, WORDS, files, registry};

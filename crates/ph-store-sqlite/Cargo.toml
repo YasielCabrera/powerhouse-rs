@@ -2,6 +2,7 @@
 name = "ph-store-sqlite"
 version = "0.1.0"
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -16,3 +17,7 @@ ph-rt = { path = "../ph-rt" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 serde_json = "1"
 tempfile = "3"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

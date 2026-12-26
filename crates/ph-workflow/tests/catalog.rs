@@ -1,8 +1,7 @@
 //! What the editor learns about the installed pieces.
+use crate::support;
 use anyhow::{Result, ensure};
 use ph_workflow::*;
-#[allow(dead_code)]
-mod support;
 use support::{api, memory};
 
 struct Block(&'static str, &'static str);

@@ -2,6 +2,7 @@
 name = "ph-sdk"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -31,3 +32,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 async-trait.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 ph-examples = { path = "../ph-examples" }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

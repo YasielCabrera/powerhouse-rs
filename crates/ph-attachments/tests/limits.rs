@@ -1,5 +1,4 @@
-#[macro_use]
-mod store;
+use crate::store::{self, over_all_forms};
 use anyhow::Result;
 use bytes::Bytes;
 use futures::{StreamExt, stream};

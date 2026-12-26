@@ -1,4 +1,5 @@
 //! What a server costs while nobody uses it.
+use crate::watched;
 use anyhow::Result;
 use ph_attachments::Service;
 use ph_runtime::{AppKey, Parts, Runtime};
@@ -6,8 +7,6 @@ use ph_store::MemoryStore;
 use ph_switchboard::{Builder, Config};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
 use watched::Watched;
 
 #[tokio::test(start_paused = true)]

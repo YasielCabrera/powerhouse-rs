@@ -1,3 +1,4 @@
+use crate::idle;
 use anyhow::Result;
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_reactor::{Action, Creation, Document, Operation, Reactor, may_send};
@@ -5,7 +6,6 @@ use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-mod idle;
 
 #[derive(Default, Serialize, Deserialize, ModelType)]
 struct Note {

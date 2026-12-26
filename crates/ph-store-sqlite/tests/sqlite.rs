@@ -1,7 +1,5 @@
-#[path = "../../ph-store/tests/common/mod.rs"]
-mod common;
-#[path = "../../ph-store/tests/common/migration.rs"]
-mod migration;
+use crate::common;
+use crate::migration;
 use ph_store::{Commit, Result, Store, StoreError, sql::Backend};
 use ph_store_sqlite::SqliteStore;
 use serde_json::json;

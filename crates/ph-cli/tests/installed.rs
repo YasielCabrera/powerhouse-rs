@@ -1,7 +1,5 @@
 //! Where a program that `cargo install --git` built came from.
-#[allow(dead_code)]
-#[path = "../build.rs"]
-mod build;
+use crate::build;
 
 use std::{fs, path::Path};
 

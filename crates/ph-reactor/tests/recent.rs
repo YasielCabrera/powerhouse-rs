@@ -7,8 +7,7 @@ use ph_wire::GLOBAL;
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
 
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
+use crate::watched;
 use watched::Watched;
 
 fn goal(value: &str) -> Action {

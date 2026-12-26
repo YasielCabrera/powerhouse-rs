@@ -2,6 +2,7 @@
 name = "ph-api"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -70,3 +71,7 @@ tempfile.workspace = true
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 js-sys = "0.3"
 wasm-bindgen-test = "0.3"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

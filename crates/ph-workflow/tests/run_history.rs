@@ -1,4 +1,6 @@
 //! The lists of runs: what they show, and how many rows they read for it.
+use crate::support;
+use crate::watched;
 use anyhow::{Context, Result, ensure};
 use ph_api::{Api, ApiBuilder, Host, Identity};
 use ph_extensions::{CancellationToken, Task};
@@ -15,12 +17,8 @@ use std::{
     sync::{Arc, atomic::Ordering::SeqCst},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use uuid::Uuid;
-#[allow(dead_code)]
-mod support;
 use support::{flow, memory, unlisted, until};
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
+use uuid::Uuid;
 use watched::Watched;
 
 const ADMIN: &str = "0x000000000000000000000000000000000000aaaa";

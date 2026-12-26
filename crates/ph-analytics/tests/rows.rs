@@ -1,6 +1,6 @@
 //! How the rows of a source are stored. What a call reads and writes must not
 //! depend on the number of other rows.
-mod common;
+use crate::common;
 use anyhow::Result;
 use common::{analytics, filter, point, same_answers, watched::Watched};
 use ph_analytics::{Dimension, Granularity, Selection, Series};

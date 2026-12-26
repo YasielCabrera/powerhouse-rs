@@ -1,6 +1,7 @@
 //! The links of a document are stored apart from it and indexed by target.
 //! `fixtures/inline-links.json` was written by the version that kept every
 //! link in the record of the document, and that had no index.
+use crate::watched;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use ph_model::Model;
@@ -22,8 +23,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Mutex;
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
 use watched::{Watched, Work};
 
 const DRIVE: &str = ph_system_models::DRIVE;

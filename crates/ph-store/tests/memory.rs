@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use ph_store::{MemoryStore, Result};
 use std::sync::Arc;
 

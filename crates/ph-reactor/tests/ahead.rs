@@ -1,5 +1,6 @@
 //! A journal that writes several commits at once. The executor works ahead of
 //! it, and nobody may learn about a change that is not in the journal yet.
+use crate::idle;
 use anyhow::Result;
 use async_trait::async_trait;
 use ph_reactor::{Action, Admission, Creation, DocumentKey, Event, Job, JobStatus, Reactor};
@@ -16,7 +17,6 @@ use std::{
     },
 };
 use tokio::sync::Semaphore;
-mod idle;
 
 struct Tape {
     data: Mutex<(usize, Delta)>,

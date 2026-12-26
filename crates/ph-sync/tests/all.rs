@@ -1,0 +1,18 @@
+//! All integration tests of this crate in one program, which links once.
+
+mod late;
+mod local;
+mod log;
+mod owners;
+mod passes;
+mod peers;
+mod purge;
+mod quarantine;
+mod replaced;
+mod since;
+mod status;
+mod together;
+mod unconfirmed;
+mod upgrades;
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;

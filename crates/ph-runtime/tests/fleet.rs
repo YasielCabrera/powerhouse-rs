@@ -1,12 +1,17 @@
 //! Several instances with `node.instances` "many" share one PostgreSQL.
+use crate::outage;
+use crate::pooler;
+use crate::support;
 use anyhow::{Result, ensure};
 use futures::future::{join_all, try_join_all};
+use outage::Outage;
 use ph_reactor::{Event, JobStatus};
 use ph_rt::duty::{self, Budget, CancellationToken, Duty, Next};
 use ph_runtime::{AppKey, Builder, Config, IdentityStore, Instances, Runtime};
 use ph_sdk::{Action, Admission};
 use ph_store::{Commit, Store};
 use ph_store_pg::{PgStore, PoolLimits, Source};
+use pooler::Pooler;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -17,17 +22,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::time::{sleep, timeout};
-#[path = "common/outage.rs"]
-mod outage;
-#[path = "../../ph-store-pg/tests/support/pooler.rs"]
-mod pooler;
-#[allow(dead_code, reason = "the other tests use the rest")]
-#[path = "../../ph-store-pg/tests/support/mod.rs"]
-mod support;
-use outage::Outage;
-use pooler::Pooler;
 use support::Cluster;
+use tokio::time::{sleep, timeout};
 
 const LIMIT: Duration = Duration::from_secs(60);
 const DUTIES: &str = "runtime.duties";

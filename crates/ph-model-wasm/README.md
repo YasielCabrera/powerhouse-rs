@@ -12,11 +12,11 @@ From the repository root, with the npm dependencies installed, run
 rustup target add wasm32-unknown-unknown
 cargo build -p ph-sprint-example --lib --example board_model --features ph-model/guest --release --target wasm32-unknown-unknown --target-dir target
 node --test crates/ph-model-wasm/js/*.test.mjs
-cargo test -p ph-model-wasm --test artifacts -- --ignored native_and_wasm
-cargo test -p ph-model-wasm --test artifacts -- --ignored a_versioned_guest
+cargo test -p ph-model-wasm --test all -- --ignored native_and_wasm
+cargo test -p ph-model-wasm --test all -- --ignored a_versioned_guest
 ```
 
-The complete artifact test also checks the original ledger ABI and its separately materialized Powerhouse definition. Build those using the repository's existing proof commands before running `cargo test -p ph-model-wasm --test artifacts -- --ignored`. Set `PH_GUEST_TARGET` or `PH_LEDGER_TARGET` for Rust artifact directories outside `target`.
+The complete artifact test also checks the original ledger ABI and its separately materialized Powerhouse definition. Build those using the repository's existing proof commands before running `cargo test -p ph-model-wasm --test all -- --ignored`. Set `PH_GUEST_TARGET` or `PH_LEDGER_TARGET` for Rust artifact directories outside `target`.
 
 ## Mount a model
 

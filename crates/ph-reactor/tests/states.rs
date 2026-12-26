@@ -1,6 +1,5 @@
 //! The exact state after an operation, as a processor gets it.
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
+use crate::watched;
 use anyhow::{Context, Result};
 use ph_reactor::{Action, Config, Creation, DocumentKey, Reactor, Subject};
 use ph_store::MemoryStore;

@@ -1,5 +1,6 @@
 //! The pages of a drive, in the Reactor graph and in the optional subgraph, and
 //! the pages of a search.
+use crate::watched;
 use anyhow::{Context, Result, ensure};
 use async_graphql::Variables;
 use ph_api::{Api, ApiBuilder, DriveGraph, Host, Identity, ModelGraph, Request, Value, json};
@@ -11,8 +12,6 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
 use watched::Watched;
 
 const OWNER: &str = "0x000000000000000000000000000000000000aaaa";

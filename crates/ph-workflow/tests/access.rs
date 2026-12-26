@@ -1,4 +1,5 @@
 //! What a caller learns about documents through the runs of a workflow.
+use crate::support;
 use anyhow::{Context, Result, ensure};
 use ph_api::{Api, ApiBuilder, Host, Identity};
 use ph_extensions::{CancellationToken, NodeOptions, PackageEntry, Runner, Task};
@@ -18,8 +19,6 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-#[allow(dead_code)]
-mod support;
 use support::{ended, flow, unlisted, until};
 
 const PIECE: &str = "@activepieces/piece-subflows";

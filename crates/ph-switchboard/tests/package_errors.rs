@@ -1,12 +1,10 @@
 //! A client gets the message, the code and the other fields of an error that a
 //! package throws, on every transport.
+use crate::probe;
+use crate::socket;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
-#[path = "support/probe.rs"]
-mod probe;
-#[path = "support/socket.rs"]
-mod socket;
 use probe::Probe;
+use serde_json::{Value, json};
 use socket::{Socket, events};
 
 fn error(answer: &Value) -> Result<(String, Value)> {

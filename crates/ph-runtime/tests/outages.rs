@@ -1,8 +1,6 @@
 //! What a writer does after the connection to its store breaks.
-#[path = "common/outage.rs"]
-mod outage;
-#[path = "common/records.rs"]
-mod records;
+use crate::outage;
+use crate::records;
 use anyhow::Result;
 use outage::{Outage, WRITER};
 use ph_runtime::{Builder, Config, Runtime, Writer};

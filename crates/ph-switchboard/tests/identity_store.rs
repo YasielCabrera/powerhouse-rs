@@ -1,5 +1,6 @@
 //! A server that keeps its account, its owner and the accepted credentials in
 //! its store, as on a host without a disk.
+use crate::support;
 use anyhow::{Context, Result, ensure};
 use ph_api::Host;
 use ph_identity::{Authorization, AuthorizationPolicy, Claims, Credentials, Wallet};
@@ -18,9 +19,6 @@ use tokio::{
     process::{Child, Command},
     time::timeout,
 };
-#[allow(dead_code, reason = "the other tests use the rest")]
-#[path = "../../ph-store-pg/tests/support/mod.rs"]
-mod support;
 
 /// The names of all files that belong to an identity.
 const FILES: [&str; 5] = [

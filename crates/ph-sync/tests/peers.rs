@@ -11,8 +11,7 @@ use std::{
     time::Duration,
 };
 
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
+use crate::watched;
 
 const TIME: Duration = Duration::from_secs(5);
 fn app() -> Result<(Client, SyncManager)> {

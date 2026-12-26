@@ -1,5 +1,8 @@
 //! A store of the version that delivered to a drive only its own documents. No
 //! processor may lose, repeat or reorder an operation at the upgrade.
+use crate::every;
+use crate::watched;
+use every::{FILE, Log, client, delete, goal, link, received, runner, runner_with};
 use ph_processors::{Result, Value, json};
 use ph_sdk::{Client, DocumentKey, reactor::MemoryStore, system_models::DRIVE};
 use ph_store::{Commit, Store};
@@ -8,11 +11,6 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::Ordering::SeqCst},
 };
-#[path = "common/every.rs"]
-mod every;
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
-use every::{FILE, Log, client, delete, goal, link, received, runner, runner_with};
 use watched::Watched;
 
 struct Earlier {

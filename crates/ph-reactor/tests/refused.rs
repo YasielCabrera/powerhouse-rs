@@ -1,5 +1,6 @@
 //! What a store refuses for good fails its own job. The document takes the next
 //! write, the other documents go on, and the store opens again.
+use crate::idle;
 use anyhow::{Context, Result};
 use ph_model::{Model, ModelBuilder, ModelType, Registry, Value};
 use ph_reactor::{
@@ -11,7 +12,6 @@ use ph_wire::{AUTH, Coordinates, DOCUMENT, GLOBAL};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
-mod idle;
 
 const NEST: &str = "lab/nest";
 /// The levels of the deepest input. Five others are around it in a finished job.

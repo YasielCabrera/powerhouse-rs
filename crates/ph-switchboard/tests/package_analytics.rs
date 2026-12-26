@@ -1,10 +1,9 @@
 //! Packages use the analytics of the server, which are on by default.
+use crate::probe;
 use anyhow::{Result, bail, ensure};
+use probe::{Probe, Server, lines, until};
 use serde_json::{Value, json};
 use std::time::Duration;
-#[path = "support/probe.rs"]
-mod probe;
-use probe::{Probe, Server, lines, until};
 
 const SOURCE: &str = include_str!("fixtures/analytics.ts");
 const SERIES: &str = r#"{analytics{series(filter:{start:"2024-01-01",end:"2025-01-01",metrics:["Count"],dimensions:[{name:"team",select:"ops",lod:1}]}){rows{value}}}}"#;

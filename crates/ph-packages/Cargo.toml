@@ -2,6 +2,7 @@
 name = "ph-packages"
 version = "0.1.0"
 edition = "2024"
+autotests = false
 publish = false
 license.workspace = true
 
@@ -27,3 +28,7 @@ web-time = "1"
 [dev-dependencies]
 wat = "1"
 ph-sprint-example = { path = "../ph-sprint-example" }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

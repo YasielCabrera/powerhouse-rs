@@ -1,4 +1,5 @@
 //! A purge that fails or takes long concerns only its own document.
+use crate::watched;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use ph_api::Host;
@@ -20,8 +21,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
 use watched::Watched;
 
 const ADMIN: &str = "0x000000000000000000000000000000000000aaaa";

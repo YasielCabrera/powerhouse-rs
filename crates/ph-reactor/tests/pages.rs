@@ -1,5 +1,6 @@
 //! A page of a drive or of a search reads only what it shows. These tests
 //! compare the pages with the complete drive, and count the reads.
+use crate::watched;
 use anyhow::{Context, Result, ensure};
 use ph_drive::{Kind, Listing, Node};
 use ph_reactor::{
@@ -12,8 +13,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering::SeqCst},
 };
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
 use watched::{Pause, Watched};
 
 const DRIVE: &str = ph_system_models::DRIVE;

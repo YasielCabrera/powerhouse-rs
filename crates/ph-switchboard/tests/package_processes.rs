@@ -1,13 +1,12 @@
 //! The processes of packages: when they start, what they share and when they
 //! end.
+use crate::probe;
 use anyhow::Result;
 use ph_packages::{Artifact, ExtensionEntry, NodeTree, PackageManifest};
 use ph_switchboard::{Config, Switchboard};
+use probe::{Probe, lines, until};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-#[path = "support/probe.rs"]
-mod probe;
-use probe::{Probe, lines, until};
 
 const EXPORTS: usize = 6;
 

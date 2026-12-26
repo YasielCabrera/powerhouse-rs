@@ -1,7 +1,6 @@
 //! The rows of analytics sources in PostgreSQL.
-#[path = "../../ph-analytics/tests/common/mod.rs"]
-mod common;
-mod support;
+use crate::analytics_common as common;
+use crate::support;
 use anyhow::Result;
 use ph_store_pg::PgStore;
 use std::sync::Arc;

@@ -1,7 +1,6 @@
 //! How a server starts beside another one, and what it answers while its store
 //! is away.
-#[path = "../../ph-runtime/tests/common/outage.rs"]
-mod outage;
+use crate::outage;
 use anyhow::{Context, Result, ensure};
 use outage::{Outage, WRITER};
 use ph_switchboard::{Builder, Config};

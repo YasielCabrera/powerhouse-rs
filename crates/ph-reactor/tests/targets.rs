@@ -1,12 +1,12 @@
 //! A RemoteReactorClient creates a file with one job on the child which
 //! includes an ADD_RELATIONSHIP signed against the parent.
+use crate::idle;
 use anyhow::Result;
 use ph_reactor::{Action, Admission, Creation, DocumentKey, JobStatus, Reactor};
 use ph_store_sqlite::SqliteStore;
 use ph_wire::DOCUMENT;
 use serde_json::json;
 use std::{path::Path, sync::Arc};
-mod idle;
 
 async fn open(path: &Path) -> Result<Reactor> {
     Reactor::builder(ph_examples::registry()?)

@@ -1,12 +1,11 @@
 //! A local collector stands in for a service with the Sentry protocol.
+use crate::probe;
 use anyhow::{Context, Result, ensure};
 use axum::{Router, extract::State, routing::post};
 use ph_switchboard::{Config, Switchboard};
+use probe::{Probe, until};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-#[path = "support/probe.rs"]
-mod probe;
-use probe::{Probe, until};
 
 const SECRET: &str = "s3cret-of-the-package";
 

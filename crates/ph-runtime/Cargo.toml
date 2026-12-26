@@ -2,6 +2,7 @@
 name = "ph-runtime"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -67,5 +68,5 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [[test]]
-name = "fleet"
-required-features = ["postgres"]
+name = "all"
+path = "tests/all.rs"

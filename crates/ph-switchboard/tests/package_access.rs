@@ -1,5 +1,7 @@
 //! A package decides about its data with the services of the host, for the
 //! caller of each request.
+use crate::socket;
+use crate::support;
 use anyhow::{Context, Result, ensure};
 use futures::StreamExt;
 use ph_identity::{AuthorizationPolicy, PermissionLevel};
@@ -8,13 +10,8 @@ use ph_runtime::{AppKey, Claims, now};
 use ph_sdk::system_models;
 use ph_switchboard::{Builder, Config, Switchboard, api};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
-#[path = "support/socket.rs"]
-mod socket;
-#[allow(dead_code)]
-#[path = "../../ph-store-pg/tests/support/mod.rs"]
-mod support;
 use socket::Socket;
+use std::{path::PathBuf, time::Duration};
 
 const ADMIN: &str = "0x000000000000000000000000000000000000AAaa";
 const READER: &str = "0x000000000000000000000000000000000000bbbb";

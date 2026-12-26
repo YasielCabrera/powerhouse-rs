@@ -1,11 +1,10 @@
 //! Loops, and what the store and the API have of a run with many steps.
+use crate::support;
 use anyhow::{Context, Result, ensure};
 use ph_store::{Commit, Store};
 use ph_store_sqlite::SqliteStore;
 use ph_workflow::*;
 use std::{sync::Arc, time::Instant};
-#[allow(dead_code)]
-mod support;
 use support::{api, memory};
 
 fn step(id: &str, action: &str, config: Value) -> Value {

@@ -1,3 +1,4 @@
+use crate::idle;
 use anyhow::Result;
 use ph_model::{Model, Registry};
 use ph_reactor::{
@@ -13,7 +14,6 @@ use std::{
     },
     time::Duration,
 };
-mod idle;
 
 fn config() -> Config {
     Config {

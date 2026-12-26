@@ -2,6 +2,7 @@
 name = "ph-attachments"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -48,3 +49,7 @@ tempfile.workspace = true
 ph-api = { path = "../ph-api" }
 ph-examples = {path="../ph-examples"}
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

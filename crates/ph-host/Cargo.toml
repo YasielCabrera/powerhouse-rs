@@ -2,6 +2,7 @@
 name = "ph-host"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -22,3 +23,7 @@ sysinfo = {version="0.39.6",default-features=false,features=["system"]}
 uuid.workspace = true
 tokio = { workspace = true, features = ["time"] }
 tempfile.workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

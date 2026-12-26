@@ -2,6 +2,7 @@
 name = "ph-router"
 version.workspace = true
 edition.workspace = true
+autotests = false
 publish.workspace = true
 license.workspace = true
 
@@ -29,3 +30,7 @@ ph-identity={path="../ph-identity"}
 reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 axum = { workspace = true, features = ["default", "ws"] }
 ph-sync={path="../ph-sync"}
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
