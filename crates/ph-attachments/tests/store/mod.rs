@@ -22,8 +22,10 @@ impl TestStore {
     }
     /// Set the clock forward.
     pub fn pass_days(&self, days: u64) {
-        let time = days * 24 * 60 * 60 * 1000;
-        self.ahead.fetch_add(time, Ordering::Relaxed);
+        self.pass_seconds(days * 24 * 60 * 60);
+    }
+    pub fn pass_seconds(&self, seconds: u64) {
+        self.ahead.fetch_add(seconds * 1000, Ordering::Relaxed);
     }
     /// The same store after the leases of its servers ended.
     pub async fn restart(&self) -> Stored<Arc<Self>> {
@@ -102,4 +104,42 @@ impl Store for TestStore {
         let ahead = self.ahead.load(Ordering::Relaxed);
         Ok(self.inner.now_ms().await? + ahead)
     }
+}
+
+/// A form of the storage.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub enum Form {
+    /// Each file has a name of its own, as in a Worker.
+    Names,
+    /// Files are found by their content, as in a folder or a bucket.
+    Contents,
+}
+#[allow(dead_code)]
+impl Form {
+    pub fn open(self, reactor: ph_sdk::Reactor) -> ph_attachments::Service {
+        use ph_attachments::{Service, object_store::memory::InMemory};
+        match self {
+            Self::Names => Service::memory(reactor),
+            Self::Contents => Service::new(reactor, Arc::new(InMemory::new())),
+        }
+    }
+}
+/// Run each of these tests over all forms.
+#[allow(unused_macros)]
+macro_rules! over_all_forms {
+    ($($test:ident),* $(,)?) => {
+        mod names {
+            $(#[tokio::test]
+            async fn $test() -> anyhow::Result<()> {
+                super::$test($crate::store::Form::Names).await
+            })*
+        }
+        mod contents {
+            $(#[tokio::test]
+            async fn $test() -> anyhow::Result<()> {
+                super::$test($crate::store::Form::Contents).await
+            })*
+        }
+    };
 }

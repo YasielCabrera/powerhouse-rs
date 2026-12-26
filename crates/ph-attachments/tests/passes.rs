@@ -1,4 +1,5 @@
 //! The clean-up in passes of one item, each perhaps in a new process.
+#[macro_use]
 mod store;
 use anyhow::Result;
 use ph_attachments::{Options, Service};
@@ -9,7 +10,7 @@ use ph_rt::{
 use ph_sdk::{Reactor, Registry, Subject};
 use ph_store::Store;
 use std::sync::Arc;
-use store::TestStore;
+use store::{Form, TestStore};
 
 fn user() -> Subject {
     Subject {
@@ -17,11 +18,11 @@ fn user() -> Subject {
         key: None,
     }
 }
-fn service(store: &Arc<TestStore>) -> Result<Service> {
+fn service(store: &Arc<TestStore>, form: Form) -> Result<Service> {
     let reactor = Reactor::builder(Registry::new())
         .store(store.clone())
         .build()?;
-    Ok(Service::memory(reactor))
+    Ok(form.open(reactor))
 }
 fn duty(service: &Service, name: &str) -> Arc<dyn Duty> {
     let mut duties = service.duties().into_iter();
@@ -52,11 +53,10 @@ async fn rows(store: &TestStore, namespaces: &[&str]) -> Result<Vec<String>> {
     Ok(found)
 }
 
-#[tokio::test]
-async fn expired_reservations_end_in_small_passes() -> Result<()> {
+async fn expired_reservations_end_in_small_passes(form: Form) -> Result<()> {
     const ALL: &[&str] = &["attachments.reservations", "attachments.claims"];
     let store = Arc::new(TestStore::default());
-    let mut service = service(&store)?;
+    let mut service = service(&store, form)?;
     let plain = || Options::new("note.txt", "text/plain");
     let kept = service.reserve(&user(), plain()).await?;
     let before = rows(&store, ALL).await?;
@@ -84,10 +84,9 @@ async fn expired_reservations_end_in_small_passes() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn unused_files_go_in_small_passes() -> Result<()> {
+async fn unused_files_go_in_small_passes(form: Form) -> Result<()> {
     let store = Arc::new(TestStore::default());
-    let mut service = service(&store)?;
+    let mut service = service(&store, form)?;
     service.unused_days = 1;
     let unused = "powerhouse/attachments/unused";
     let mut hashes = vec![];
@@ -116,3 +115,8 @@ async fn unused_files_go_in_small_passes() -> Result<()> {
     assert_eq!(service.remove_unused().await?, Some(0));
     Ok(())
 }
+
+over_all_forms!(
+    expired_reservations_end_in_small_passes,
+    unused_files_go_in_small_passes,
+);

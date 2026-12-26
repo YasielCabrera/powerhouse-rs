@@ -1,15 +1,13 @@
 //! Offline logical backup. Copy bytes only. Metadata belongs to the database
 //! snapshot and reads must not advance access timestamps or the event feed.
 //! `adopt` also writes metadata, because its file comes from another server.
-use super::{Header, Service, Status, validate_hash};
-use anyhow::{Result, ensure};
+use super::{Header, Opened, Service, Status, Writer, validate_hash};
+use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
-use object_store::{GetResult, ObjectStoreExt, buffered::BufWriter, path::Path};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
 
 #[derive(Debug)]
-pub(super) struct IntegrityError(&'static str);
+pub(super) struct IntegrityError(pub &'static str);
 impl std::fmt::Display for IntegrityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)
@@ -19,19 +17,15 @@ impl std::error::Error for IntegrityError {}
 /// The file does not exist, or it does not have the contents of its hash.
 pub fn is_unusable(error: &anyhow::Error) -> bool {
     error.is::<IntegrityError>()
-        || matches!(
-            error.downcast_ref(),
-            Some(object_store::Error::NotFound { .. })
-        )
 }
 
 pub(super) async fn stream(
-    object: GetResult,
+    object: Opened,
     header: &Header,
-    mut writer: Option<&mut BufWriter>,
+    mut writer: Option<&mut dyn Writer>,
 ) -> Result<()> {
     ensure!(
-        object.meta.size == header.size_bytes,
+        object.size == header.size_bytes,
         IntegrityError("attachment length mismatch")
     );
     let mut digest = Sha256::new();
@@ -47,7 +41,7 @@ pub(super) async fn stream(
         );
         digest.update(&chunk);
         if let Some(out) = writer.as_mut() {
-            out.put(chunk).await?;
+            out.append(chunk).await?;
         }
     }
     ensure!(
@@ -60,52 +54,60 @@ pub(super) async fn stream(
     );
     Ok(())
 }
-pub(super) fn key(service: &Service, header: &Header) -> Result<Path> {
+/// The place of a file whose metadata is not in the store of the service yet.
+pub(super) fn key(service: &Service, header: &Header) -> Result<String> {
+    check(header)?;
+    let place = service.blobs.place(&header.hash);
+    place.context("this storage does not find a file by its content")
+}
+fn check(header: &Header) -> Result<()> {
     validate_hash(&header.hash)?;
     ensure!(
         header.status == Status::Available,
         "attachment is not available"
     );
-    Ok(service.location(&header.hash))
+    Ok(())
 }
 
 impl Service {
     /// Privileged maintenance operation. It does not authorize document reads.
     pub async fn verify_object(&self, header: &Header) -> Result<()> {
-        stream(self.objects.get(&key(self, header)?).await?, header, None).await
+        stream(self.source(header).await?, header, None).await
+    }
+    async fn source(&self, header: &Header) -> Result<Opened> {
+        check(header)?;
+        let found = match self.place(&header.hash).await {
+            Ok(name) => self.blobs.open(&name, None).await?,
+            Err(error) if matches!(error.downcast_ref(), Some(crate::Error::Missing)) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(found.ok_or(IntegrityError("the attachment has no bytes"))?)
     }
     /// Stream between content stores, staging a copy before publishing its
     /// digest. Refuse conflicting objects and keep successful retries idempotent.
     pub async fn copy_object_to(&self, header: &Header, destination: &Self) -> Result<()> {
         let target = key(destination, header)?;
-        match destination.objects.get(&target).await {
-            Ok(found) => {
-                stream(found, header, None).await?;
-                return self.verify_object(header).await;
-            }
-            Err(object_store::Error::NotFound { .. }) => {}
-            Err(error) => return Err(error.into()),
+        if let Some(found) = destination.blobs.open(&target, None).await? {
+            stream(found, header, None).await?;
+            return self.verify_object(header).await;
         }
-        let source = self.objects.get(&key(self, header)?).await?;
-        destination.store_verified(header, source).await
+        let source = self.source(header).await?;
+        destination.store_verified(header, source).await?;
+        Ok(())
     }
-    pub(super) async fn store_verified(&self, header: &Header, source: GetResult) -> Result<()> {
-        let target = key(self, header)?;
-        let staged = self.stage();
-        let temporary = &staged.path;
-        let mut writer = self.writer(&staged);
-        let result = async {
-            stream(source, header, Some(&mut writer)).await?;
-            writer.shutdown().await?;
-            self.objects.rename(temporary, &target).await?;
-            self.verify_object(header).await
+    /// Copy the bytes and check them. Returns the name of the copy.
+    pub(super) async fn store_verified(&self, header: &Header, source: Opened) -> Result<String> {
+        check(header)?;
+        let mut writer = self.blobs.begin(Some(header.size_bytes)).await?;
+        if let Err(error) = stream(source, header, Some(&mut *writer)).await {
+            writer.abort().await;
+            return Err(error);
         }
-        .await;
-        if result.is_err() {
-            let _ = writer.abort().await;
-            let _ = self.objects.delete(temporary).await;
-        }
-        result
+        let name = writer.finish(&header.hash).await?;
+        let stored = self.blobs.open(&name, None).await?;
+        let stored = stored.ok_or(IntegrityError("the attachment has no bytes"))?;
+        stream(stored, header, None).await?;
+        Ok(name)
     }
 }
 
@@ -114,15 +116,18 @@ mod tests {
     use super::*;
     use crate::Options;
     use bytes::Bytes;
+    use object_store::memory::InMemory;
     use ph_sdk::{Reactor, Subject};
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn content_backup_crosses_backends_without_changing_revisions() -> Result<()> {
         let r = Reactor::memory(ph_examples::registry()?)?;
         let source = Service::memory(r.clone());
+        let memory = || Service::new(r.clone(), Arc::new(InMemory::new()));
         let dir = tempfile::tempdir()?;
         let backup = Service::filesystem(r.clone(), dir.path())?;
-        let restored = Service::memory(r.clone());
+        let restored = memory();
         let subject = Subject {
             address: None,
             key: Some("owner".into()),
@@ -139,19 +144,17 @@ mod tests {
         source.copy_object_to(&header, &backup).await?;
         backup.copy_object_to(&header, &restored).await?;
         backup.copy_object_to(&header, &restored).await?;
-        let path = restored.location(&hash);
-        assert_eq!(restored.objects.get(&path).await?.bytes().await?, bytes);
+        let path = key(&restored, &header)?;
+        let copy = restored.blobs.open(&path, None).await?.unwrap();
+        assert_eq!(copy.bytes().await?, bytes);
         let mut invalid = header.clone();
         invalid.hash = "../file".into();
         assert!(source.copy_object_to(&invalid, &backup).await.is_err());
-        backup
-            .objects
-            .put(&path, Bytes::from_static(b"other").into())
-            .await?;
+        std::fs::write(dir.path().join(&path), b"other")?;
         assert!(source.copy_object_to(&header, &backup).await.is_err());
-        let empty = Service::memory(r.clone());
+        let empty = memory();
         assert!(backup.copy_object_to(&header, &empty).await.is_err());
-        assert!(empty.objects.get(&path).await.is_err());
+        assert!(!empty.blobs.exists(&path).await?);
         assert_eq!(
             serde_json::to_value(head)?,
             serde_json::to_value(r.store().export().await?)?

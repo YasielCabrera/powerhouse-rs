@@ -50,7 +50,7 @@ impl PackageAttachments {
         ensure!(ttl > 0, Error::Invalid);
         #[cfg(feature = "s3")]
         if let Some(direct) = &r.service.direct {
-            return direct.download(&r.service.location(&hash), ttl).await;
+            return direct.download(&r.service.place(&hash).await?, ttl).await;
         }
         let signer = r
             .signer
@@ -247,10 +247,9 @@ impl Service {
             let offset = input["offset"].as_u64().ok_or(Error::Invalid)?;
             ensure!(offset < header.size_bytes, Error::Invalid);
             let end = offset.saturating_add(BLOCK as u64).min(header.size_bytes);
-            let chunk = self
-                .objects
-                .get_range(&self.location(hash), offset..end)
-                .await?;
+            let name = self.place(hash).await?;
+            let chunk = self.blobs.open(&name, Some(offset..end)).await?;
+            let chunk = chunk.ok_or(Error::Missing)?.bytes().await?;
             ensure!(
                 chunk.len() as u64 == end - offset,
                 "unexpected attachment length"
