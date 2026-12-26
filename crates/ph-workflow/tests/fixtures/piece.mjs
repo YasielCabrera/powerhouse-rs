@@ -1,6 +1,6 @@
 // A workflow piece in the shape Activepieces publishes. Each block exercises
 // one part of the context that the host provides.
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 const text = (required = false, extra = {}) => ({
   type: "SHORT_TEXT",
@@ -267,6 +267,33 @@ const triggers = {
         const next = await store.get("next");
         await store.put("next", next + 1);
         return [{ next, republished: await store.get("republished") }];
+      },
+    },
+  ),
+  // As the polling helper of the published pieces: the position is the time of
+  // the newest item. The file has the items of the provider.
+  mail: trigger(
+    "mail",
+    "POLLING",
+    { file: text(true), folder: text() },
+    {
+      async onEnable({ store, isRepublish, propsValue }) {
+        while (existsSync(`${propsValue.file}.wait`))
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        const known = (await store.get("lastPoll")) !== null;
+        if (!isRepublish || !known) await store.put("lastPoll", Date.now());
+        await store.put("republished", isRepublish);
+      },
+      async run({ store, propsValue }) {
+        const last = await store.get("lastPoll");
+        if (last === null)
+          throw new Error("lastPoll doesn't exist in the store.");
+        const items = JSON.parse(readFileSync(propsValue.file, "utf8"));
+        const times = items.map(({ at }) => (at === null ? NaN : at));
+        await store.put("lastPoll", Math.max(last, ...times));
+        const polls = ((await store.get("polls")) ?? 0) + 1;
+        await store.put("polls", polls);
+        return items.filter(({ at }) => at > last);
       },
     },
   ),

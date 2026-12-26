@@ -72,6 +72,10 @@ pub(crate) struct Source {
     release: bool,
 }
 impl Source {
+    fn polled(&self, batch: &Batch) -> bool {
+        let known = batch.polled;
+        known.unwrap_or(!self.webhook && batch.parent.is_none())
+    }
     fn is_from(&self, version: &str, piece_version: Option<&str>) -> bool {
         let named = &self.trigger.piece_version;
         let own = self.piece_version.as_ref().unwrap_or(named);
@@ -83,6 +87,14 @@ struct Batch {
     id: String,
     items: Vec<Value>,
     parent: Option<Parent>,
+    /// A poll found the items. They wait while a SINGLETON workflow is busy,
+    /// and are not refused as the items of a delivery. An earlier version did
+    /// not store it.
+    #[serde(default)]
+    polled: Option<bool>,
+    /// How many of the items need nothing more.
+    #[serde(default)]
+    fired: usize,
     /// The items in the store are without their secrets.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sealed: bool,
@@ -495,15 +507,33 @@ impl Engine {
         let Some(row) = row else { return Ok(true) };
         let now = self.store.now_ms().await?;
         let version = self.source_version(flow, &t, block)?;
-        Ok(!row.is_from(&version, self.runs(&t).as_deref())
-            || row.batch.is_some()
-            || row.next.is_some_and(|at| at <= now)
+        if !row.is_from(&version, self.runs(&t).as_deref())
             || row.renew_at.is_some_and(|at| at <= now)
             || !self
                 .store
                 .scan(INBOX, &format!("{flow}/"), None, 1)
                 .await?
-                .is_empty())
+                .is_empty()
+        {
+            return Ok(true);
+        }
+        // A workflow can be busy for hours. This look writes nothing.
+        let poll = row.next.is_some_and(|at| at <= now);
+        Ok(match &row.batch {
+            Some(batch) => !row.polled(batch) || !self.poll_held(flow).await?,
+            None if row.status == SourceStatus::Enabled => poll && !self.poll_held(flow).await?,
+            None => poll,
+        })
+    }
+    /// Whether a poll has to wait, as in TypeScript: the workflow cannot take
+    /// another run, and the position of the trigger moves with the poll.
+    async fn poll_held(&self, flow: &str) -> Result<bool> {
+        let places = self.flow(flow).map_or(1, |flow| flow.policy.places());
+        let pool = self.whole_pool().await?.1;
+        let queued = pool.queued(flow);
+        Ok(pool.busy(flow).saturating_add(queued) >= places
+            || queued >= self.limits.max_queued_per_workflow
+            || pool.pending.len() >= self.limits.max_queued)
     }
     /// Whether a source still has to start runs for this batch.
     pub(crate) async fn owes(&self, prefix: &str) -> Result<bool> {
@@ -585,7 +615,7 @@ impl Engine {
         Box::pin(self.deliver_inbox(flow, t, &mut source, lease)).await?;
         if source.next.is_some_and(|at| at <= now)
             && source.batch.is_none()
-            && !self.saturated(flow).await?
+            && !self.poll_held(flow).await?
             && !self.parked().await?.contains(flow)
         {
             Box::pin(self.poll(flow, t, &mut source, lease)).await?;
@@ -816,7 +846,8 @@ impl Engine {
         let now = self.store.now_ms().await?;
         source.last = Some(now);
         match result {
-            Ok((batch, values)) => {
+            Ok((mut batch, values)) => {
+                batch.polled = Some(true);
                 source.failures = 0;
                 source.error = None;
                 source.next = Some(now + source.interval);
@@ -860,6 +891,8 @@ impl Engine {
                         id: Uuid::now_v7().to_string(),
                         items,
                         parent,
+                        polled: Some(false),
+                        fired: 0,
                         sealed: false,
                         known,
                     };
@@ -909,7 +942,8 @@ impl Engine {
     }
     /// Start a run for each item. While the workflow is parked, the batch stays
     /// in `source`, and the next pass goes on with it. Only a call from another
-    /// workflow gets its refusal at once, because somebody waits for it.
+    /// workflow gets its refusal at once, because somebody waits for it. The
+    /// items of a poll also stay while a SINGLETON workflow is busy.
     async fn fire_batch(
         &self,
         flow: &str,
@@ -919,6 +953,7 @@ impl Engine {
         let Some(mut batch) = source.batch.clone() else {
             return Ok(vec![]);
         };
+        let polled = source.polled(&batch);
         let prefix = batch.prefix();
         if let Some(parent) = &batch.parent
             && !self.contains_run(&parent.run_id).await?
@@ -942,7 +977,7 @@ impl Engine {
         }
         let called = self.piece_trigger(flow).is_some_and(|(t, _)| callable(&t));
         let mut runs = vec![];
-        for (index, mut item) in batch.items.into_iter().enumerate() {
+        for (index, mut item) in batch.items.into_iter().enumerate().skip(batch.fired) {
             self.renew(lease).await?;
             if !called && self.parked().await?.contains(flow) {
                 return Ok(runs);
@@ -981,9 +1016,16 @@ impl Engine {
                 tracing::warn!(workflow = flow, size, "a trigger item is too large");
                 Given::too_large(size)
             };
-            let run = self
-                .admit(flow, &id, given, None, None, batch.parent.clone())
-                .await?;
+            let run = if polled {
+                let Some(run) = self.fire_item(flow, &id, given).await? else {
+                    self.note_fired(flow, index, lease).await?;
+                    return Ok(runs);
+                };
+                run
+            } else {
+                self.admit(flow, &id, given, None, None, batch.parent.clone())
+                    .await?
+            };
             if let Some(copy) = copy {
                 self.previews.deliver(flow, copy);
             }
@@ -994,6 +1036,17 @@ impl Engine {
         self.forget_values(&prefix).await?;
         self.forget_seen(flow).await?;
         Ok(runs)
+    }
+    /// The next pass goes on with this item. `source` can have the secrets of
+    /// the items, so this changes only the row in the store.
+    async fn note_fired(&self, flow: &str, index: usize, lease: &Lease) -> Result<()> {
+        if let Some(mut source) = self.source(flow).await?
+            && let Some(batch) = source.batch.as_mut().filter(|batch| batch.fired < index)
+        {
+            batch.fired = index;
+            self.put_source(flow, &source, lease).await?;
+        }
+        Ok(())
     }
     async fn forget_seen(&self, flow: &str) -> Result<()> {
         let now = self.store.now_ms().await?;
@@ -1154,6 +1207,8 @@ impl Engine {
                 .filter(|s| s.status == SourceStatus::Enabled)
                 .context("the called workflow is not enabled")?;
             self.fire_batch(flow, &mut source, &mut lease).await?;
+            // Items of a former trigger that still wait for this workflow.
+            ensure!(source.batch.is_none(), "the called workflow is busy");
             let (mut batch, values) = self
                 .run_hook(flow, &t, &source, given.payload, parent, &mut lease)
                 .await?
@@ -1180,7 +1235,13 @@ impl Engine {
             let mut source = self.source(flow).await?.context("trigger not enabled")?;
             if source.status == SourceStatus::Enabled {
                 ensure!(!self.parked().await?.contains(flow), "workflow parked");
-                self.poll(flow, &t, &mut source, &mut lease).await?;
+                if source.batch.is_some() || self.poll_held(flow).await? {
+                    // As in TypeScript, it polls as soon as it can.
+                    source.next = Some(self.store.now_ms().await?);
+                    self.put_source(flow, &source, &lease).await?;
+                } else {
+                    self.poll(flow, &t, &mut source, &mut lease).await?;
+                }
             }
             match source.error {
                 Some(error) => bail!("{error}"),
