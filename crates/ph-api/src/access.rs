@@ -389,10 +389,17 @@ impl Host {
     /// Authenticate the bearer first. Admission additionally checks an
     /// operator's caller requirement and the currently configured gate.
     pub async fn admit(&self, identity: &Identity) -> Result<()> {
-        let Some(c) = identity.claims() else {
+        let Some(claims) = identity.claims().cloned() else {
             ensure!(!self.requires_identity(), Fault::UNAUTHENTICATED);
             return Ok(());
         };
+        // All checks of an account share locks. A connection can leave the check
+        // of a subscription without a poll while it waits for a second one, so
+        // the owner of a lock must be a task of its own.
+        let (host, identity) = (self.clone(), identity.clone());
+        ph_rt::spawn(async move { host.admit_claims(&identity, &claims).await }).await?
+    }
+    async fn admit_claims(&self, identity: &Identity, c: &Claims) -> Result<()> {
         if let (Some(authority), Some(grant)) = (&self.authority, &identity.remote) {
             grant.refresh(authority, c, seconds()).await?;
         } else {
