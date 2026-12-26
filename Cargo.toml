@@ -119,5 +119,8 @@ strip = "debuginfo"
 [profile.release.package.ph-tracker-web]
 strip = "debuginfo"
 
+[profile.release.package.ph-worker]
+strip = "debuginfo"
+
 [features]
 embedded = ["dep:rquickjs"]

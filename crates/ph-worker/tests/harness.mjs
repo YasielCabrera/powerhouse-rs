@@ -1,0 +1,149 @@
+// What the tests of the Worker share. Each check has a process of workerd and
+// a disk of its own.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { bundle, out } from "../js/build.mjs";
+import { key, start } from "../js/local.mjs";
+
+await bundle(fileURLToPath(new URL("entry.mjs", import.meta.url)), "test.js");
+
+export const OPEN = {
+  node: { examples: true },
+  server: { allowPublicOpen: true },
+  authorization: { policy: "OPEN" },
+};
+export const CREATE = `mutation { Sprint { createDocument(name: "Release") { id } } }`;
+export const EDIT = `mutation ($id: String!, $actions: [JSONObject!]!) {
+  mutateDocument(documentIdentifier: $id, actions: $actions) { id }
+}`;
+export const LATER = `mutation ($id: String!, $actions: [JSONObject!]!) {
+  mutateDocumentAsync(documentIdentifier: $id, actions: $actions)
+}`;
+const READ = `query ($id: String!) {
+  document(identifier: $id) { document { state } }
+}`;
+export const rename = (name) => [
+  { type: "RENAME_SPRINT", scope: "global", input: { name } },
+];
+
+/** A Worker that can be killed and started again on the same disk. */
+export class Host {
+  constructor(settings, secrets) {
+    this.disk = mkdtempSync(join(tmpdir(), "ph-worker-"));
+    // Several checks can run at once.
+    this.file = basename(this.disk) + ".capnp";
+    this.settings = settings;
+    this.secrets = secrets;
+  }
+  async start() {
+    this.server = await start({
+      data: this.disk,
+      settings: this.settings,
+      secrets: this.secrets,
+      worker: "test.js",
+      file: this.file,
+    });
+  }
+  async restart() {
+    await this.server.stop();
+    await this.start();
+  }
+  async close() {
+    await this.server?.stop();
+    rmSync(join(out, this.file), { force: true });
+    rmSync(this.disk, { recursive: true, force: true, maxRetries: 10 });
+  }
+  /** A request to the object with this name, or to the one of the settings. */
+  fetch(path, { object, headers, ...init } = {}) {
+    return fetch(this.server.url + path, {
+      signal: AbortSignal.timeout(60_000),
+      headers: { ...headers, ...(object ? { "x-test-object": object } : {}) },
+      ...init,
+    });
+  }
+  async json(path, init) {
+    const answer = await this.fetch(path, init);
+    const text = await answer.text();
+    if (answer.status !== 200) throw Error(`${path}: ${answer.status} ${text}`);
+    return JSON.parse(text);
+  }
+  async query(query, variables = {}, { headers, ...init } = {}) {
+    const answer = await this.json("/graphql", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ query, variables }),
+      ...init,
+    });
+    if (answer.errors) throw Error(JSON.stringify(answer.errors));
+    return answer.data;
+  }
+  usage(object) {
+    return this.json("/test/usage", { object });
+  }
+  async create(init) {
+    return (await this.query(CREATE, {}, init)).Sprint.createDocument.id;
+  }
+  edit(id, name, init) {
+    return this.query(EDIT, { id, actions: rename(name) }, init);
+  }
+  /** The state of the Sprint. */
+  async read(id, init) {
+    const { document } = await this.query(READ, { id }, init);
+    return document.document.state.global;
+  }
+  /** The names that this document had, without the edits that were undone. */
+  async names(id, init) {
+    const query = `query ($id: String!, $after: String) {
+      documentOperations(filter: { documentId: $id, scopes: ["global"] },
+        paging: { limit: 100, cursor: $after }) {
+        items { index skip action { input } } cursor hasNextPage
+      }
+    }`;
+    const all = new Map();
+    for (let after = null, more = true; more;) {
+      const page = (await this.query(query, { id, after }, init))
+        .documentOperations;
+      for (const item of page.items) all.set(item.index, item);
+      [after, more] = [page.cursor, page.hasNextPage];
+    }
+    const names = [];
+    for (let index = Math.max(...all.keys()); index >= 0;) {
+      const operation = all.get(index);
+      if (!operation) throw Error(`Operation ${index} is missing`);
+      names.unshift(operation.action.input.name);
+      index -= operation.skip + 1;
+    }
+    return names;
+  }
+}
+
+const failures = [];
+export async function check(name, settings, run, secrets = {}) {
+  const host = new Host(settings, {
+    PH_RENOWN_PRIVATE_KEY: key(),
+    ...secrets,
+  });
+  const started = performance.now();
+  try {
+    await host.start();
+    const note = await run(host);
+    const time = Math.round(performance.now() - started);
+    console.log(`ok   ${name} (${time} ms)${note ? ": " + note : ""}`);
+  } catch (error) {
+    failures.push(name);
+    const log = host.server?.log().slice(-4000);
+    console.log(`FAIL ${name}`, error, `\nworkerd wrote: ${log}`);
+  } finally {
+    await host.close();
+  }
+}
+export function finish() {
+  if (failures.length) throw Error(`Failed: ${failures.join(", ")}`);
+}
+/** The number below which this part of the numbers is. */
+export function part(numbers, share) {
+  const sorted = numbers.toSorted((a, b) => a - b);
+  return sorted[Math.floor((sorted.length - 1) * share)];
+}
