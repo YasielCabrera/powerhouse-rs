@@ -4,10 +4,16 @@
 //! A record is never older than the store: a commit takes its records away
 //! before it starts, and they come back when the store has answered. While a
 //! commit is on its way, everybody reads them from the store.
+//!
+//! A record that somebody only reads gets in with its second use. A walk over
+//! all documents would otherwise fill the memory with records that nobody needs
+//! again. A record that changed gets in at once, because its writer reads it
+//! next, for example the job of an edit.
 use ph_store::{Commit, Entry, Receipt, Record};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::RandomState},
+    hash::BuildHasher,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -20,20 +26,60 @@ const INTERNAL: &str = "$ph/";
 /// more of them, nothing is kept until the next lease.
 const MAX_UNCERTAIN: usize = 4096;
 
-type Name = (String, String);
+/// The namespace and the key.
+type Name = Arc<str>;
+fn name(namespace: &str, key: &str) -> Name {
+    format!("{namespace}\0{key}").into()
+}
+/// About what the maps and the allocator need for one record.
+const OVERHEAD: usize = 280;
 
+/// The JSON text needs a third of the memory of a parsed value or less, and its
+/// size is known.
+#[derive(Clone)]
+struct Packed {
+    revision: u64,
+    json: Option<Arc<[u8]>>,
+}
+impl Packed {
+    /// `None` keeps the record out.
+    fn new(revision: u64, value: Option<&Value>) -> Option<Self> {
+        let json = value.map(serde_json::to_vec).transpose().ok()?;
+        let json = json.map(Into::into);
+        Some(Self { revision, json })
+    }
+    fn value(&self) -> Result<Option<Value>, serde_json::Error> {
+        let json = self.json.as_deref();
+        json.map(serde_json::from_slice).transpose()
+    }
+}
 struct Kept {
-    record: Arc<Record>,
+    record: Packed,
     bytes: usize,
     order: u64,
     used: Instant,
 }
-/// A record with its size. Nothing large is measured or copied under the lock.
-struct Weighed(Arc<Record>, usize);
-impl Weighed {
-    fn new(revision: u64, value: Option<Value>) -> Self {
-        let bytes = value.as_ref().map_or(0, size);
-        Self(Arc::new(Record { revision, value }), bytes)
+/// The names that came last without getting in, as numbers.
+#[derive(Default)]
+struct Seen {
+    hasher: RandomState,
+    names: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+impl Seen {
+    /// Whether this name was here. It leaves then.
+    fn again(&mut self, limit: usize, name: &Name) -> bool {
+        let id = self.hasher.hash_one(name);
+        if self.names.remove(&id) {
+            return true;
+        }
+        self.names.insert(id);
+        self.order.push_back(id);
+        while self.order.len() > limit {
+            let oldest = self.order.pop_front();
+            oldest.map(|id| self.names.remove(&id));
+        }
+        false
     }
 }
 /// The commits on their way that change one record.
@@ -63,6 +109,7 @@ struct Shelf {
     uncertain: usize,
     /// The namespaces that somebody reads by key. A commit keeps no others.
     namespaces: HashSet<String>,
+    seen: Seen,
 }
 impl Shelf {
     fn remove(&mut self, name: &Name) {
@@ -74,7 +121,7 @@ impl Shelf {
     fn oldest(&self) -> Option<Name> {
         self.order.first_key_value().map(|(_, name)| name.clone())
     }
-    fn get(&mut self, name: &Name) -> Option<Arc<Record>> {
+    fn get(&mut self, name: &Name) -> Option<Packed> {
         let kept = self.entries.get_mut(name)?;
         self.clock += 1;
         self.order.remove(&kept.order);
@@ -83,9 +130,9 @@ impl Shelf {
         self.order.insert(kept.order, name.clone());
         Some(kept.record.clone())
     }
-    fn put(&mut self, limit: usize, name: Name, Weighed(record, bytes): Weighed) {
+    fn put(&mut self, limit: usize, name: Name, record: Packed) {
         self.remove(&name);
-        let bytes = 256 + name.0.len() + 2 * name.1.len() + bytes;
+        let bytes = OVERHEAD + name.len() + record.json.as_ref().map_or(0, |json| json.len());
         // One very large record must not push out all others.
         if bytes > limit / 4 || self.uncertain > MAX_UNCERTAIN {
             return;
@@ -107,16 +154,6 @@ impl Shelf {
         self.entries.insert(name, kept);
     }
 }
-/// About what a value needs in memory.
-fn size(value: &Value) -> usize {
-    32 + match value {
-        Value::String(text) => text.len(),
-        Value::Array(items) => items.iter().map(size).sum(),
-        Value::Object(fields) => fields.iter().map(|(k, v)| 48 + k.len() + size(v)).sum(),
-        _ => 0,
-    }
-}
-
 pub(crate) struct Records {
     limit: usize,
     shelf: Mutex<Shelf>,
@@ -132,13 +169,16 @@ impl Records {
     fn shelf(&self) -> MutexGuard<'_, Shelf> {
         self.shelf.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// The records that are here, and a ticket to bring the others.
-    fn ask(&self, names: Vec<Name>) -> (Vec<Option<Arc<Record>>>, Reading<'_>) {
+    /// How many names to remember. Records are seldom smaller than this.
+    fn names(&self) -> usize {
+        (self.limit / 4096).max(64)
+    }
+    /// The records that are here, and a ticket to bring the others. The names
+    /// are in their order.
+    fn ask(&self, namespace: &str, names: Vec<Name>) -> (Vec<Option<Packed>>, Reading<'_>) {
         let mut shelf = self.shelf();
-        if let Some((namespace, _)) = names.first()
-            && !shelf.namespaces.contains(namespace)
-        {
-            shelf.namespaces.insert(namespace.clone());
+        if !shelf.namespaces.contains(namespace) {
+            shelf.namespaces.insert(namespace.to_owned());
         }
         let found = names.iter().map(|name| shelf.get(name)).collect();
         for name in &names {
@@ -147,8 +187,12 @@ impl Records {
             asked.readers += 1;
             asked.changed |= changed;
         }
-        let records = self;
-        (found, Reading { records, names })
+        let reading = Reading {
+            records: self,
+            prefix: namespace.len() + 1,
+            names,
+        };
+        (found, reading)
     }
     /// `read` asks the store if the record is not here.
     pub async fn get<E>(
@@ -160,12 +204,15 @@ impl Records {
         if namespace.starts_with(INTERNAL) {
             return read.await;
         }
-        let (mut found, reading) = self.ask(vec![(namespace.into(), key.into())]);
-        if let Some(record) = found.pop().flatten() {
-            return Ok(Record::clone(&record));
+        let (mut found, reading) = self.ask(namespace, vec![name(namespace, key)]);
+        if let Some(packed) = found.pop().flatten()
+            && let Ok(value) = packed.value()
+        {
+            let revision = packed.revision;
+            return Ok(Record { revision, value });
         }
         let record = read.await?;
-        reading.keep([(key, record.revision, record.value.clone())].into_iter());
+        reading.keep([(key, record.revision, record.value.as_ref())].into_iter());
         Ok(record)
     }
     pub async fn is_purged<E>(
@@ -193,21 +240,24 @@ impl Records {
             return read(all()).await;
         }
         let keys: std::collections::BTreeSet<&str> = keys.iter().copied().collect();
-        let names = keys.iter().map(|key| (namespace.into(), (*key).into()));
-        let (found, reading) = self.ask(names.collect());
+        let names = keys.iter().map(|key| name(namespace, key));
+        let (found, reading) = self.ask(namespace, names.collect());
         let mut missing = vec![];
         let mut entries = BTreeMap::new();
         let mut here = false;
         for (key, record) in keys.iter().zip(found) {
-            let Some(record) = record else {
+            let Some((revision, value)) = record.and_then(|packed| {
+                let value = packed.value().ok()?;
+                Some((packed.revision, value))
+            }) else {
                 missing.push((*key).to_owned());
                 continue;
             };
             here = true;
-            if let Some(value) = record.value.clone() {
+            if let Some(value) = value {
                 let entry = Entry {
                     key: (*key).to_owned(),
-                    revision: record.revision,
+                    revision,
                     value,
                 };
                 entries.insert(entry.key.clone(), entry);
@@ -222,37 +272,47 @@ impl Records {
             return read(all()).await;
         }
         let new = rows.iter();
-        reading.keep(new.map(|row| (&*row.key, row.revision, Some(row.value.clone()))));
+        reading.keep(new.map(|row| (&*row.key, row.revision, Some(&row.value))));
         entries.extend(rows.into_iter().map(|row| (row.key.clone(), row)));
         Ok(entries.into_values().collect())
     }
     /// Call this before the commit goes to the store.
     pub fn write(&self, batch: &Commit) -> Writing<'_> {
-        let known = self.shelf().namespaces.clone();
-        let mut changes = HashMap::new();
+        let mut last = HashMap::new();
         for (position, (namespace, key, value)) in batch.changes.iter().enumerate() {
-            if namespace.starts_with(INTERNAL) {
-                continue;
+            if !namespace.starts_with(INTERNAL) {
+                let change = Some((position, namespace, value));
+                last.insert(name(namespace, key), change);
             }
-            let value = known.contains(namespace).then(|| value.clone());
-            changes.insert((namespace.clone(), key.clone()), Some((position, value)));
         }
         for id in &batch.purges {
-            changes.insert((PURGED.into(), id.clone()), None);
+            last.insert(name(PURGED, id), None);
         }
+        let mut kept = Vec::with_capacity(last.len());
         let mut shelf = self.shelf();
-        for name in changes.keys() {
-            shelf.remove(name);
+        for (name, change) in last {
+            let change = change.filter(|(_, namespace, _)| shelf.namespaces.contains(*namespace));
+            shelf.remove(&name);
             let changing = shelf.writing.entry(name.clone()).or_default();
             changing.commits += 1;
             changing.several |= changing.commits > 1;
-            if let Some(asked) = shelf.reading.get_mut(name) {
+            if let Some(asked) = shelf.reading.get_mut(&name) {
                 asked.changed = true;
             }
+            kept.push((name, change));
         }
+        drop(shelf);
+        // Nobody finds these records now, so this can take its time.
+        let changes = kept.into_iter().map(|(name, change)| {
+            let new = change.and_then(|(position, _, value)| {
+                // The answer of the store has the revision.
+                Some((position, Packed::new(0, value.as_ref())?))
+            });
+            (name, new)
+        });
         Writing {
             records: self,
-            changes,
+            changes: changes.collect(),
         }
     }
     /// Give back the memory of the records that nobody used for this time.
@@ -265,6 +325,7 @@ impl Records {
         }
         if shelf.entries.is_empty() {
             shelf.entries.shrink_to_fit();
+            shelf.seen = Seen::default();
         }
     }
 }
@@ -273,6 +334,8 @@ impl Records {
 /// in the meantime.
 struct Reading<'a> {
     records: &'a Records,
+    /// The length of the namespace in each name.
+    prefix: usize,
     names: Vec<Name>,
 }
 impl Reading<'_> {
@@ -281,17 +344,30 @@ impl Reading<'_> {
         let changed = |name| shelf.reading.get(name).is_none_or(|asked| asked.changed);
         self.names.iter().any(changed)
     }
-    fn keep<'b>(&self, records: impl Iterator<Item = (&'b str, u64, Option<Value>)>) {
-        let records = records.map(|(key, revision, value)| (key, Weighed::new(revision, value)));
-        let records: Vec<_> = records.collect();
+    fn keep<'b>(&self, records: impl Iterator<Item = (&'b str, u64, Option<&'b Value>)>) {
+        let limit = self.records.names();
+        let mut wanted = vec![];
         let mut shelf = self.records.shelf();
-        for (key, record) in records {
-            let name = self
+        for (key, revision, value) in records {
+            let at = self
                 .names
-                .binary_search_by(|(_, name)| name.as_str().cmp(key));
-            let Some(name) = name.ok().map(|at| &self.names[at]) else {
+                .binary_search_by(|name| name[self.prefix..].cmp(key));
+            let Some(name) = at.ok().map(|at| &self.names[at]) else {
                 continue;
             };
+            let unchanged = shelf.reading.get(name).is_some_and(|asked| !asked.changed);
+            if unchanged && shelf.seen.again(limit, name) {
+                wanted.push((name, revision, value));
+            }
+        }
+        drop(shelf);
+        let packed = wanted
+            .into_iter()
+            .filter_map(|(name, revision, value)| Some((name, Packed::new(revision, value)?)));
+        let packed: Vec<_> = packed.collect();
+        let mut shelf = self.records.shelf();
+        for (name, record) in packed {
+            // A commit can have started since then.
             if shelf.reading.get(name).is_some_and(|asked| !asked.changed) {
                 shelf.put(self.records.limit, name.clone(), record);
             }
@@ -312,12 +388,12 @@ impl Drop for Reading<'_> {
     }
 }
 
-type Changed = Option<(usize, Option<Option<Value>>)>;
 /// A commit on its way. Without an answer of the store its records stay out of
 /// the memory, because the store can still make this commit later.
 pub(crate) struct Writing<'a> {
     records: &'a Records,
-    changes: HashMap<Name, Changed>,
+    /// The position in the commit of each record that stays here.
+    changes: Vec<(Name, Option<(usize, Packed)>)>,
 }
 impl Writing<'_> {
     pub fn done(mut self, receipt: &Receipt) {
@@ -332,9 +408,9 @@ impl Writing<'_> {
         let changes = changes.map(|(name, change)| {
             let new = change
                 .zip(receipt)
-                .and_then(|((position, value), receipt)| {
+                .and_then(|((position, packed), receipt)| {
                     let revision = *receipt.revisions.get(position)?;
-                    Some(Weighed::new(revision, value?))
+                    Some(Packed { revision, ..packed })
                 });
             (name, new)
         });
@@ -481,40 +557,121 @@ mod tests {
         }
     }
 
+    async fn ask(records: &Records, key: &str, value: &Value) {
+        let read = async {
+            Ok::<_, StoreError>(Record {
+                revision: 1,
+                value: Some(value.clone()),
+            })
+        };
+        records.get("test", key, read).await.unwrap();
+    }
+    fn keys(records: &Records) -> Vec<String> {
+        let shelf = records.shelf();
+        let keys = shelf.order.values().map(|name| name.split_once('\0'));
+        keys.map(|parts| parts.unwrap().1.to_owned()).collect()
+    }
+
     #[tokio::test]
     async fn the_memory_has_a_limit_and_gets_empty() {
         let records = Records::new(100_000).unwrap();
         let large = json!("x".repeat(9_000));
-        let read = |value: Value| async {
-            Ok::<_, StoreError>(Record {
-                revision: 1,
-                value: Some(value),
-            })
-        };
         for n in 0..50 {
-            let key = n.to_string();
-            records
-                .get("test", &key, read(large.clone()))
-                .await
-                .unwrap();
+            for _ in 0..2 {
+                ask(&records, &n.to_string(), &large).await;
+            }
         }
         assert!((90_000..=100_000).contains(&records.shelf().bytes));
         // The oldest ones left first.
-        let first: Vec<_> = records.shelf().order.values().cloned().collect();
-        assert_eq!(first.first().map(|name| &*name.1), Some("40"));
+        assert_eq!(keys(&records)[0], "40");
         // One record cannot take a large part.
         let huge = json!("x".repeat(30_000));
-        records.get("test", "huge", read(huge)).await.unwrap();
-        assert!(
-            !records
-                .shelf()
-                .entries
-                .contains_key(&("test".into(), "huge".into()))
-        );
+        for _ in 0..3 {
+            ask(&records, "huge", &huge).await;
+        }
+        assert!(!keys(&records).contains(&"huge".to_owned()));
         records.forget_unused(Duration::from_secs(60));
         assert!(!records.shelf().entries.is_empty());
         records.forget_unused(Duration::ZERO);
         let shelf = records.shelf();
         assert!(shelf.entries.is_empty() && shelf.order.is_empty() && shelf.bytes == 0);
+    }
+
+    /// A window that lists all documents at its start reads each one once.
+    #[tokio::test]
+    async fn a_walk_over_many_records_leaves_the_used_ones() {
+        let records = Records::new(100_000).unwrap();
+        let value = json!({"name":"x".repeat(500)});
+        for _ in 0..2 {
+            ask(&records, "used", &value).await;
+        }
+        for _ in 0..2 {
+            for n in 0..10_000 {
+                ask(&records, &n.to_string(), &value).await;
+            }
+        }
+        assert_eq!(keys(&records), ["used"]);
+        assert!(records.shelf().seen.order.len() <= records.names());
+        // A change gets in at once.
+        let store = MemoryStore::default();
+        for n in 0..2 {
+            let mut batch = Commit::default();
+            batch.put("test", "new", json!(n));
+            let writing = records.write(&batch);
+            writing.done(&store.commit(batch).await.unwrap());
+        }
+        assert_eq!(keys(&records), ["used", "new"]);
+        let never = async { Err::<Record, _>("it is not in memory") };
+        let record = records.get("test", "new", never).await.unwrap();
+        assert_eq!((record.revision, record.value), (2, Some(json!(1))));
+    }
+
+    /// What this thread has on the heap. Other tests run at the same time.
+    struct Counted;
+    thread_local! {
+        static HEAP: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+    fn count(bytes: isize) {
+        let _ = HEAP.try_with(|heap| heap.set(heap.get() + bytes));
+    }
+    // SAFETY: the allocator of the system does all the work.
+    unsafe impl std::alloc::GlobalAlloc for Counted {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count(layout.size() as isize);
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, memory: *mut u8, layout: std::alloc::Layout) {
+            count(-(layout.size() as isize));
+            unsafe { std::alloc::System.dealloc(memory, layout) }
+        }
+    }
+    #[global_allocator]
+    static COUNTED: Counted = Counted;
+
+    /// The limit is about the memory that is really in use, for small records
+    /// and for large ones.
+    #[test]
+    fn the_size_of_the_records_is_the_one_on_the_heap() {
+        let small = json!({"id":"1","at":5});
+        let nested = json!({"header":{"id":"a","name":"b","revision":{"global":1}},
+            "state":{"global":{"items":(0..20).map(|n| json!({"id":n})).collect::<Vec<_>>()}}});
+        for value in [small, nested, json!("x".repeat(20_000))] {
+            let before = HEAP.get();
+            let records = Records::new(1 << 20).unwrap();
+            let mut shelf = records.shelf();
+            for n in 0..20_000 {
+                let key = format!("{n:036}:main");
+                let record = Packed::new(1, Some(&value)).unwrap();
+                shelf.put(records.limit, name("reactor.view", &key), record);
+            }
+            let counted = shelf.bytes as f64;
+            assert!(counted > 0.9 * f64::from(1 << 20));
+            drop(shelf);
+            let real = (HEAP.get() - before) as f64;
+            assert!(
+                (0.7..1.1).contains(&(real / counted)),
+                "{real} of {counted}"
+            );
+        }
     }
 }

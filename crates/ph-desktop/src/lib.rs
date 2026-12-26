@@ -344,6 +344,11 @@ impl Desktop {
         prepare: impl AsyncFnOnce(&mut Workspace) -> Result<()>,
         create: impl FnOnce(&eframe::CreationContext<'_>, Session) -> Result<Box<dyn eframe::App>>,
     ) -> Result<()> {
+        if !self.has_services() {
+            // One person reads and edits, and the store is a local file.
+            let size = &mut self.runtime.config.record_cache_mb;
+            size.get_or_insert(4);
+        }
         let config = &self.runtime.config;
         let picks = self.picks;
         let opened = self.files.clone();
