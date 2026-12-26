@@ -170,12 +170,13 @@ async fn a_server_that_lost_its_data_gets_the_drive_again() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let origin = origin(dir.path()).await?;
     let drive = origin.app.runtime.drives.ids["projects"].clone();
-    let config = follower(&origin, dir.path().join("copy"));
-    for _ in 0..2 {
-        let copy = Switchboard::start(config.clone()).await?;
+    // The same configuration with an empty folder. On Windows, the first folder
+    // cannot be deleted at once.
+    for data in ["copy", "empty"] {
+        let config = follower(&origin, dir.path().join(data));
+        let copy = Switchboard::start(config).await?;
         has_files(&copy, &drive, FILES).await?;
         copy.stop().await?;
-        std::fs::remove_dir_all(&config.node.data_dir)?;
     }
     origin.stop().await
 }
