@@ -54,7 +54,7 @@ pub use engine::{
 pub use headers::Headers;
 pub use http::{
     Server, Waiting, authorization, failure, router, rpc_failure, serve, serve_metrics,
-    serve_router, serve_with, too_slow, within_limit,
+    serve_router, serve_with, socket, too_slow, within_limit,
 };
 pub use limits::{Limits, SubscriptionPlace};
 pub use models::ModelGraph;

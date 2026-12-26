@@ -2,6 +2,7 @@
 #[path = "../../ph-runtime/tests/common/outage.rs"]
 mod outage;
 use anyhow::Result;
+use futures::{SinkExt, StreamExt};
 use outage::Outage;
 use ph_api::{Host, Identity};
 use ph_identity::{
@@ -12,6 +13,10 @@ use ph_store::Store;
 use std::{
     sync::{Arc, atomic::Ordering::SeqCst},
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{self, Message, client::IntoClientRequest},
 };
 
 const OWNER: &str = "0x000000000000000000000000000000000000aaaa";
@@ -140,10 +145,37 @@ async fn an_outage_is_not_an_answer_about_a_credential() -> Result<()> {
         Ok((answer.status().as_u16(), answer.text().await?))
     };
     assert_eq!(ask().await?.0, 200);
+    let connect = async || {
+        let url = url.replacen("http", "ws", 1) + "/subscriptions";
+        let mut request = url.into_client_request()?;
+        let headers = request.headers_mut();
+        headers.insert("sec-websocket-protocol", "graphql-ws".parse()?);
+        headers.insert("authorization", token.parse()?);
+        anyhow::Ok(connect_async(request).await)
+    };
+    let (mut before, _) = connect().await??;
+    let (mut early, _) = connect().await??;
+    let init = || Message::text(r#"{"type":"connection_init"}"#);
+    before.send(init()).await?;
+    let ack = before.next().await.transpose()?;
+    assert_eq!(ack, Some(Message::text(r#"{"type":"connection_ack"}"#)));
     store.down.store(true, SeqCst);
     let (status, body) = ask().await?;
     assert_eq!(status, 503, "{body}");
     assert!(body.contains("STORE_UNAVAILABLE"), "{body}");
+    match connect().await? {
+        Err(tungstenite::Error::Http(answer)) => assert_eq!(answer.status(), 503),
+        other => panic!("{other:?}"),
+    }
+    early.send(init()).await?;
+    for mut socket in [before, early] {
+        let end = tokio::time::timeout(Duration::from_secs(20), socket.next()).await?;
+        let Some(Ok(Message::Close(Some(frame)))) = end else {
+            panic!("{end:?}");
+        };
+        let end = (u16::from(frame.code), frame.reason.as_str());
+        assert_eq!(end, (1013, "store-unavailable"));
+    }
     store.down.store(false, SeqCst);
     assert_eq!(ask().await?.0, 200);
     credentials.change(|all| all.revoke(&claims)).await?;

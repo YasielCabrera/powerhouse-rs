@@ -1,132 +1,168 @@
-//! Keep GraphQL framing in async-graphql. Powerhouse clients use close
-//! code 4403 and the reason to distinguish authentication from transport loss.
-use super::*;
-use crate::{Host, Identity};
-use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use futures::{SinkExt, StreamExt, channel::mpsc};
-use std::{
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+//! GraphQL over WebSocket on every host. The router checks the request, a
+//! [`Session`] speaks the protocol, and a [`Connection`] knows the client and
+//! runs its operations. Only the socket itself belongs to the host.
+pub use super::session::{Close, INIT_TIME, Operation, Output, Protocol, Session};
+use super::{Client, denial, resolve, stream, unauthenticated};
+use crate::{Api, Host, Identity, Request};
+use axum::{
+    extract::{FromRequestParts, WebSocketUpgrade},
+    http::{HeaderMap, StatusCode, header, request::Parts},
+    response::Response,
 };
+use futures::stream::BoxStream;
+use serde_json::Value;
+use std::sync::Arc;
 
 const REQUIRED: &str = "authentication-required";
 const REJECTED: &str = "bearer-rejected";
 const REVOKED: &str = "credential-revoked";
-/// Nobody can check the credential now, so the client must keep it and connect
-/// again. Clients take the code 4403 as the end of a session.
-const UNCHECKED: &str = "store-unavailable";
+/// Powerhouse clients use this code and the reason to distinguish
+/// authentication from transport loss.
+const UNAUTHENTICATED: u16 = 4403;
+/// Nobody can check the credential now, because the store is away. So the
+/// client must keep it and connect again.
 const TRY_AGAIN: u16 = 1013;
-/// The reason of a refusal, unless the store is away.
-fn reason(error: &anyhow::Error, refused: &'static str) -> &'static str {
+
+fn refuse(reason: &'static str) -> Close {
+    Close::new(UNAUTHENTICATED, reason)
+}
+/// The refusal after a check that failed.
+fn failed(error: &anyhow::Error, reason: &'static str) -> Close {
     match crate::store_unavailable(error) {
-        Some(_) => UNCHECKED,
-        None => refused,
+        Some(_) => Close::new(TRY_AGAIN, "store-unavailable"),
+        None => refuse(reason),
     }
 }
-fn ending(reason: &'static str) -> (u16, &'static str) {
-    let code = if reason == UNCHECKED { TRY_AGAIN } else { 4403 };
-    (code, reason)
-}
-/// Ask a silent client for an answer after this time, as in TypeScript. A
-/// client that disconnects without closing would keep its subscriptions.
-const KEEP_ALIVE: Duration = Duration::from_secs(12);
 
-async fn verify(host: &Host, header: Identity, params: Value) -> Result<Identity, &'static str> {
-    let params = host
-        .authenticate_request(ph_identity::websocket_authorization(&params).map_err(|_| REJECTED)?)
-        .await
-        .map_err(|error| reason(&error, REJECTED))?;
-    if header.claims().is_some()
-        && params.claims().is_some()
-        && header.subject() != params.subject()
-    {
-        return Err(REJECTED);
+pub(super) async fn open(
+    api: Api,
+    route: &str,
+    client: Client,
+    headers: HeaderMap,
+    Offer { protocol, name }: Offer,
+    socket: WebSocketUpgrade,
+) -> Response {
+    if !api.host.trust.allows_page(&headers) {
+        return denial(StatusCode::FORBIDDEN, "FORBIDDEN");
     }
-    let actor = if params.claims().is_some() {
-        params
-    } else {
-        header
+    if api.schema(route).is_err() {
+        return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
     };
-    if actor.claims().is_none() && host.requires_identity() {
-        return Err(REQUIRED);
+    let header = match resolve(&api, &headers).await {
+        Ok(header) => header,
+        Err(error) => return unauthenticated(&error),
+    };
+    let connection = Connection {
+        api,
+        route: route.to_owned(),
+        protocol,
+        client: Arc::new(client),
+        headers: crate::Headers::new(&headers),
+        header,
+    };
+    super::websocket::open(socket, name, connection)
+}
+/// The selected protocol, and its name as the client wrote it.
+pub(super) struct Offer {
+    protocol: Protocol,
+    name: String,
+}
+impl<S: Send + Sync> FromRequestParts<S> for Offer {
+    type Rejection = StatusCode;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, StatusCode> {
+        // A client can offer them in several header lines.
+        let offered = parts.headers.get_all(header::SEC_WEBSOCKET_PROTOCOL);
+        let offered: Vec<_> = offered
+            .iter()
+            .filter_map(|line| line.to_str().ok())
+            .collect();
+        Protocol::select(&offered.join(","))
+            .map(|(protocol, name)| Self {
+                protocol,
+                name: name.to_owned(),
+            })
+            .ok_or(StatusCode::BAD_REQUEST)
     }
-    let admitted = host.admit(&actor).await;
-    admitted.map_err(|error| reason(&error, REJECTED))?;
-    Ok(actor)
 }
 
-pub(super) async fn serve(
-    ws: WebSocket,
-    schema: stream::Live,
-    protocol: GraphQLProtocol,
+/// The client of an accepted WebSocket.
+#[derive(Clone)]
+pub struct Connection {
+    api: Api,
+    route: String,
+    protocol: Protocol,
+    client: Arc<Client>,
+    /// Of the request that opened the connection.
+    headers: crate::Headers,
+    /// Who that request came from.
     header: Identity,
-) {
-    let (mut output, input) = ws.split();
-    let heard = Arc::new(AtomicBool::new(true));
-    let hears = heard.clone();
-    let input = input.inspect(move |_| hears.store(true, Ordering::Relaxed));
-    let (sink, mut frames) = mpsc::channel(1);
-    let host = schema.api.host.clone();
-    let verifier = host.clone();
-    let actor = Arc::new(OnceLock::new());
-    let session = actor.clone();
-    let driver = GraphQLWebSocket::new_with_pair(sink, input, schema, protocol)
-        .on_connection_init(move |params: Value| async move {
-            let result = verify(&verifier, header, params).await;
-            let _ = session.set(result.clone());
-            let mut data = Data::default();
-            data.insert(result.map_err(async_graphql::Error::new)?);
-            Ok(data)
-        })
-        .serve();
-    tokio::pin!(driver);
-    let mut finished = false;
-    let mut sweep = ph_rt::time::interval(Duration::from_secs(1));
-    sweep.set_missed_tick_behavior(ph_rt::time::MissedTickBehavior::Skip);
-    let started = ph_rt::time::Instant::now();
-    let mut keep_alive = ph_rt::time::interval_at(started + KEEP_ALIVE, KEEP_ALIVE);
-    let init = ph_rt::time::sleep(Duration::from_secs(10));
-    tokio::pin!(init);
-    let close = loop {
-        let frame = tokio::select! {
-            biased;
-            _=host.shutdown.cancelled()=>break (1001,"shutdown"),
-            _=&mut init,if actor.get().is_none()=>break (4408,"Connection initialisation timeout"),
-            _=sweep.tick()=>None,
-            _=keep_alive.tick()=>{
-                if !heard.swap(false,Ordering::Relaxed){return}
-                Some(Message::Ping(Default::default()))
-            }
-            next=frames.next()=>match next{Some(v)=>Some(v),None=>return},
-            _=&mut driver,if !finished=>{finished=true;continue}
+}
+impl Connection {
+    pub fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+    pub fn host(&self) -> &Host {
+        &self.api.host
+    }
+    /// The state of a new connection.
+    pub fn session(&self) -> Session {
+        Session::new(self.protocol, self.limit())
+    }
+    /// The state of a connection whose subscriptions the host saved. See
+    /// [`Session::resume`].
+    pub fn resume<T: AsRef<str>>(
+        &self,
+        messages: impl IntoIterator<Item = T>,
+    ) -> (Session, Vec<Output>) {
+        Session::resume(self.protocol, self.limit(), messages)
+    }
+    fn limit(&self) -> usize {
+        self.host().limits.max_subscriptions
+    }
+
+    /// Who the client is, for [`Output::Verify`].
+    pub async fn verify(&self, params: Value) -> Result<Identity, Close> {
+        let bearer = ph_identity::websocket_authorization(&params).map_err(|_| refuse(REJECTED))?;
+        let params = self.host().authenticate_request(bearer).await;
+        let params = params.map_err(|error| failed(&error, REJECTED))?;
+        let header = &self.header;
+        if header.claims().is_some()
+            && params.claims().is_some()
+            && header.subject() != params.subject()
+        {
+            return Err(refuse(REJECTED));
+        }
+        let actor = if params.claims().is_some() {
+            params
+        } else {
+            header.clone()
         };
-        match actor.get() {
-            Some(Err(reason)) => break ending(reason),
-            Some(Ok(identity))
-                if identity.claims().is_some()
-                    && let Err(error) = host.admit(identity).await =>
-            {
-                break ending(reason(&error, REVOKED));
-            }
-            _ => {}
+        if actor.claims().is_none() && self.host().requires_identity() {
+            return Err(refuse(REQUIRED));
         }
-        if let Some(frame) = frame {
-            let closing = matches!(frame, Message::Close(_));
-            if !matches!(
-                ph_rt::time::timeout(Duration::from_secs(10), output.send(frame)).await,
-                Ok(Ok(()))
-            ) || closing
-            {
-                return;
-            }
+        let admitted = self.host().admit(&actor).await;
+        admitted.map_err(|error| failed(&error, REJECTED))?;
+        Ok(actor)
+    }
+    /// Whether the client may still use the connection. Ask before each message
+    /// to a client that signed in, and from time to time without one.
+    pub async fn admit(&self, identity: &Identity) -> Result<(), Close> {
+        if identity.claims().is_none() {
+            return Ok(());
         }
-    };
-    let frame = Message::Close(Some(CloseFrame {
-        code: close.0,
-        reason: close.1.into(),
-    }));
-    let _ = ph_rt::time::timeout(Duration::from_secs(2), output.send(frame)).await;
+        let admitted = self.host().admit(identity).await;
+        admitted.map_err(|error| failed(&error, REVOKED))
+    }
+    /// The answers to one operation, for [`Output::Open`]. A connection may
+    /// survive a package change, so each operation takes its own schema and
+    /// model snapshot.
+    pub fn run(
+        &self,
+        identity: &Identity,
+        request: Request,
+    ) -> BoxStream<'static, crate::Response> {
+        let request = request.data(self.headers.clone());
+        let client = self.client.clone();
+        stream::operation(&self.api, &self.route, client, identity.clone(), request)
+    }
 }
