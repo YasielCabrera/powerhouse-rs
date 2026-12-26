@@ -4,7 +4,6 @@ import {
   registerHooks,
   stripTypeScriptTypes,
 } from "node:module";
-import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isAbsolute, join, sep, relative } from "node:path";
 import {

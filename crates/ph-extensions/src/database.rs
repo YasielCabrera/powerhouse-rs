@@ -198,7 +198,11 @@ impl Database {
                 }
             }
         }
-        let source = include_str!("../database.mjs");
+        let source = concat!(
+            include_str!("../../ph-model-js/lines.mjs"),
+            "\n",
+            include_str!("../database.mjs")
+        );
         let modules = {
             let modules = self.modules.lock();
             modules.unwrap_or_else(|e| e.into_inner()).clone()
@@ -355,6 +359,15 @@ mod tests {
         let next = open(folder.path());
         next.address().await?;
         next.close().await
+    }
+
+    /// This character ends a line for `node:readline`.
+    #[tokio::test]
+    async fn a_directory_can_have_a_line_separator_in_its_name() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let database = open(&folder.path().join("one\u{2028}two"));
+        database.address().await?;
+        database.close().await
     }
 
     #[tokio::test]

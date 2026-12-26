@@ -192,9 +192,7 @@ function serve(load) {
       if (request.method === "open" && parentPort) collectSoon();
     }
   }
-  const input = parentPort ?? createInterface({ input: process.stdin });
-  input.on(parentPort ? "message" : "line", (packet) => {
-    const envelope = parentPort ? packet : JSON.parse(packet);
+  const receive = (envelope) => {
     const { id, call } = envelope;
     if (envelope.cancel) {
       const scope = active.get(id);
@@ -255,9 +253,13 @@ function serve(load) {
       } catch (error) {
         finish(scope, describeError(error));
       }
-      if (envelope.request.method === "close" && !parts.size) input.close();
+      if (envelope.request.method === "close" && !parts.size) stop();
     });
-  });
+  };
+  const stop = parentPort
+    ? () => parentPort.close()
+    : readLines(process.stdin, (line) => receive(JSON.parse(line)));
+  parentPort?.on("message", receive);
 }
 export {
   serve,

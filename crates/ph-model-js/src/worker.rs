@@ -15,6 +15,8 @@ const SCRIPT: &str = concat!(
     "\n",
     include_str!("../loader.mjs"),
     "\n",
+    include_str!("../lines.mjs"),
+    "\n",
     include_str!("../host.mjs")
 );
 type Packet = (Vec<u8>, Sender<std::result::Result<Vec<u8>, Fault>>);

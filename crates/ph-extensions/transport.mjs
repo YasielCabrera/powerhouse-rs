@@ -1,7 +1,6 @@
 // Keep stdio in the parent. A synchronous document-model reducer can then
 // wait on its own reply without blocking the pipes or consuming other replies.
 import { Worker, MessageChannel } from "node:worker_threads";
-import { createInterface } from "node:readline";
 import { writeSync } from "node:fs";
 import { inspect } from "node:util";
 // Opening the stream makes writes to it fail instead of wait. The code of the
@@ -30,7 +29,6 @@ function run(source, modules) {
     workerData: { shared, replies: port2, modules },
     transferList: [port2],
   });
-  const input = createInterface({ input: process.stdin });
   worker.on("message", (packet) => {
     const { id, call } = packet;
     if (call === undefined) requests.delete(id);
@@ -41,7 +39,7 @@ function run(source, modules) {
     if (packet.sync) pending.set(call, id);
     process.stdout.write(packet.line);
   });
-  input.on("line", (line) => {
+  const read = (line) => {
     const packet = JSON.parse(line);
     if (packet.call !== undefined && pending.has(packet.call))
       return reply(packet);
@@ -53,8 +51,8 @@ function run(source, modules) {
     request.cancelled = true;
     for (const [call, id] of pending)
       if (id === packet.id) reply({ id, call, cancelled: true });
-  });
-  input.on("close", () => worker.terminate());
+  };
+  const stopReading = readLines(process.stdin, read, () => worker.terminate());
   let outOfMemory = false;
   worker.on("error", (error) => {
     outOfMemory = error?.code === "ERR_WORKER_OUT_OF_MEMORY";
@@ -65,7 +63,7 @@ function run(source, modules) {
   });
   worker.on("exit", (code) => {
     port1.close();
-    input.close();
+    stopReading();
     process.exitCode = outOfMemory ? 134 : code;
   });
 }
