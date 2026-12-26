@@ -132,5 +132,14 @@ strip = "debuginfo"
 [profile.release.package.ph-worker]
 strip = "debuginfo"
 
+# The Worker must be small, because the platform limits its size.
+[profile.worker]
+inherits = "dist"
+strip = "debuginfo"
+
+# QuickJS runs the models of packages. For speed it may be a bit larger.
+[profile.worker.package.rquickjs-sys]
+opt-level = 2
+
 [features]
 embedded = ["dep:rquickjs"]

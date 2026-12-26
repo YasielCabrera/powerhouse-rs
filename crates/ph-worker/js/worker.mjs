@@ -3,6 +3,8 @@
 import { DurableObject } from "cloudflare:workers";
 import { instance } from "./instance.js";
 import module from "./ph_worker.wasm";
+import quickjs from "./quickjs.wasm";
+import { Engines } from "./quickjs.mjs";
 
 /** What the Worker in front gets instead of the reason. */
 const NOT_STARTED = "the server did not start";
@@ -20,6 +22,8 @@ export class Switchboard extends DurableObject {
   /** The program and its raw functions, for a class that extends this one. */
   server;
   exports;
+  /** Runs the models in JavaScript. */
+  engines = new Engines(quickjs);
   /** After a start that failed, in milliseconds. */
   pause = 10 * 60_000;
 
@@ -58,6 +62,8 @@ export class Switchboard extends DurableObject {
             return [pair[0], pair[1]];
           },
           abort,
+          quickjs: this.engines,
+          packages: await this.packages(),
           runs: (now) => (work = now),
           alarm: alarm ?? undefined,
           ...crashes.get(name),
@@ -76,6 +82,15 @@ export class Switchboard extends DurableObject {
         throw Error(NOT_STARTED);
       }
     });
+  }
+
+  /**
+   * The installed packages: each has the bytes of its `powerhouse.json` as
+   * `manifest`, and `file(path)` gives the bytes of a file. Nothing can install
+   * one yet.
+   */
+  async packages() {
+    return [];
   }
 
   /** The storage for the program. A test puts its own functions around it. */

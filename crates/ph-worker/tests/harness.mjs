@@ -1,7 +1,13 @@
 // What the tests of the Worker share. Each check has a process of workerd and
 // a disk of its own.
 import { once } from "node:events";
-import { globSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  globSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -11,10 +17,15 @@ import { fileURLToPath } from "node:url";
 import { buildAndSignCredential } from "@renown/sdk";
 import { MemoryKeyStorage, RenownCryptoBuilder } from "@renown/sdk/node";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { bundle, out } from "../js/build.mjs";
+import { bundle, folder } from "../js/build.mjs";
 import { key, start } from "../js/local.mjs";
 
-await bundle(fileURLToPath(new URL("entry.mjs", import.meta.url)), "test.js");
+const out = folder(true);
+await bundle(
+  out,
+  fileURLToPath(new URL("entry.mjs", import.meta.url)),
+  "test.js",
+);
 
 export const OPEN = {
   node: { examples: true },
@@ -57,6 +68,7 @@ export class Host {
     this.secrets = secrets;
     /** For each request, for example a token. */
     this.headers = {};
+    this.bindings = [];
   }
   async start() {
     this.server = await start({
@@ -64,8 +76,19 @@ export class Host {
       settings: this.settings,
       secrets: this.secrets,
       worker: "test.js",
+      examples: true,
+      bindings: this.bindings,
       file: this.file,
     });
+  }
+  /** Starts again with these packages. */
+  async supply(packages) {
+    const file = this.file + ".packages.json";
+    writeFileSync(join(out, file), JSON.stringify(packages));
+    this.bindings = [
+      `(name = "TEST_PACKAGES", json = embed ${JSON.stringify(file)})`,
+    ];
+    await this.restart();
   }
   async restart() {
     await this.server.stop();
@@ -73,7 +96,8 @@ export class Host {
   }
   async close() {
     await this.server?.stop();
-    rmSync(join(out, this.file), { force: true });
+    for (const end of ["", ".packages.json"])
+      rmSync(join(out, this.file + end), { force: true });
     rmSync(this.disk, { recursive: true, force: true, maxRetries: 10 });
   }
   /** A request to the object with this name, or to the one of the settings. */

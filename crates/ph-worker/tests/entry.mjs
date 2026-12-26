@@ -83,6 +83,14 @@ export class Switchboard extends Base {
   number = ++started;
   begun = false;
   pause = 2000;
+  /** The models that a test gives in place of a storage. */
+  async packages() {
+    const bytes = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+    return (this.env.TEST_PACKAGES ?? []).map(({ manifest, files }) => ({
+      manifest: bytes(manifest),
+      file: (path) => files[path] && bytes(files[path]),
+    }));
+  }
   /** Called before the program starts. */
   storage(storage) {
     console.log("start");
@@ -143,6 +151,7 @@ export class Switchboard extends Base {
         held: this.ctx.getWebSockets().length,
         alarm: await this.ctx.storage.getAlarm(),
         isolate,
+        engines: this.engines.size,
         instance: this.instance(),
       });
     if (pathname === "/test/body") {
@@ -154,6 +163,10 @@ export class Switchboard extends Base {
         object: this.ctx.id.toString(),
         headers: Object.fromEntries(request.headers),
       });
+    if (pathname === "/test/cases") {
+      const suite = new Uint8Array(await request.arrayBuffer());
+      return new Response(this.server.cases(suite));
+    }
     if (pathname === "/test/panic") return this.server.panic();
     if (pathname === "/test/invalidate") {
       await this.server.invalidate(await request.text());

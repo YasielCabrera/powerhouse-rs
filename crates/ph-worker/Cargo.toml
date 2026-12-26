@@ -7,8 +7,12 @@ license.workspace = true
 
 [lib]
 # Cargo would build it without LTO if it were also an rlib. The module is then
-# larger, and the example models, which export equal names, do not link.
+# larger.
 crate-type = ["cdylib"]
+
+[features]
+# The example models, for the tests.
+examples = ["ph-runtime/examples"]
 
 [dependencies]
 anyhow.workspace = true
@@ -26,6 +30,9 @@ async-trait.workspace = true
 axum.workspace = true
 js-sys = "0.3"
 ph-api = { path = "../ph-api", default-features = false }
+ph-model = { path = "../ph-model" }
+ph-model-js = { path = "../ph-model-js", features = ["quickjs"] }
+ph-packages = { path = "../ph-packages", features = ["quickjs"] }
 ph-runtime = { path = "../ph-runtime", default-features = false }
 ph-store-object = { path = "../ph-store-object" }
 ph-switchboard = { path = "../ph-switchboard", default-features = false }
