@@ -19,9 +19,11 @@ struct Stopped {
 }
 impl Drop for Stopped {
     fn drop(&mut self) {
+        // At once, so that a window that closes now can still end its jobs.
+        self.reactor.release_queue();
         let reactor = self.reactor.clone();
         self.executor.spawn(async move {
-            if let Err(error) = reactor.resume_queue().await {
+            if let Err(error) = reactor.recover().await {
                 tracing::warn!(%error, "the queue starts again with the next job");
             }
         });
