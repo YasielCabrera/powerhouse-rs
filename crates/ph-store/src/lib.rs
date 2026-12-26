@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+mod engine;
 #[cfg(feature = "journal")]
 pub mod journal;
 mod lease;

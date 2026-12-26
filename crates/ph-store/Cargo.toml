@@ -12,6 +12,7 @@ test-hooks = ["sql"]
 
 [dependencies]
 futures={workspace=true,optional=true}
+tokio = { workspace = true, optional = true, features = ["sync"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
@@ -20,7 +21,7 @@ web-time = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sqlx = { version = "0.9", default-features = false, optional = true, features = ["runtime-tokio"] }
-tokio = { version = "1", optional = true, features = ["sync"] }
 
 [dev-dependencies]
+ph-rt = { path = "../ph-rt" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

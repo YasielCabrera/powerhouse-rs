@@ -307,7 +307,7 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     b.release_lease(&next).await?;
     assert!(a.renew_lease(&next, 60_000).await.is_err());
     let lease = b.acquire_lease("projector", "b", 200).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+    ph_rt::time::sleep(std::time::Duration::from_millis(220)).await;
     let mut stale = Commit::default();
     stale
         .fence(&lease)
@@ -333,7 +333,7 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
             .is_conflict()
     );
     let lease = b.renew_lease(&resumed, 200).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+    ph_rt::time::sleep(std::time::Duration::from_millis(220)).await;
     let replacement = a.acquire_lease("projector", "a", 60_000).await?;
     assert!(replacement.fence > lease.fence);
     a.release_lease(&replacement).await?;
@@ -385,7 +385,7 @@ async fn race(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     let mut attempts = Vec::new();
     for (i, db) in [a.clone(), b.clone()].into_iter().enumerate() {
         let gate = gate.clone();
-        attempts.push(tokio::spawn(async move {
+        attempts.push(ph_rt::spawn(async move {
             let row = db.get("pointer", "root").await?;
             let mut job = Commit::default();
             job.guard("pointer", "root", row.revision)
@@ -413,7 +413,7 @@ async fn race(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     let mut workers = vec![];
     for i in 0..12 {
         let db = if i % 2 == 0 { a.clone() } else { b.clone() };
-        workers.push(tokio::spawn(async move {
+        workers.push(ph_rt::spawn(async move {
             for j in 0..4 {
                 let mut batch = Commit::default();
                 batch.append(append(&format!("writer-{i}"), "main", "global", j));
@@ -470,7 +470,7 @@ async fn fenced_races(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
 async fn consistent_snapshots(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     let gate = Arc::new(Barrier::new(2));
     let writer = gate.clone();
-    let task = tokio::spawn(async move {
+    let task = ph_rt::spawn(async move {
         writer.wait().await;
         for index in 0..16 {
             let mut change = Commit::default();
@@ -479,7 +479,7 @@ async fn consistent_snapshots(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()
                 .put("snapshot", "count", json!(index + 1))
                 .append(append("snapshot-doc", "main", "global", index));
             a.commit(change).await?;
-            tokio::task::yield_now().await;
+            ph_rt::yield_now().await;
         }
         Result::Ok(())
     });
@@ -500,7 +500,7 @@ async fn consistent_snapshots(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()
         if let Some(record) = record {
             assert_eq!(record.value, Some(json!(count)));
         }
-        tokio::task::yield_now().await;
+        ph_rt::yield_now().await;
     }
     task.await.unwrap()?;
     assert_eq!(b.get("snapshot", "count").await?.revision, 16);
@@ -594,7 +594,7 @@ async fn visit_shows_one_commit(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<
     let ranges = [range("a"), range("b"), range("c")];
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = done.clone();
-    let writer = tokio::spawn(async move {
+    let writer = ph_rt::spawn(async move {
         let mut sides = ["a/value", "c/value"];
         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
             let mut change = Commit::default();
@@ -603,7 +603,7 @@ async fn visit_shows_one_commit(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<
                 .put("moves", sides[1], json!(1));
             a.commit(change).await?;
             sides.reverse();
-            tokio::task::yield_now().await;
+            ph_rt::yield_now().await;
         }
         Result::Ok(())
     });

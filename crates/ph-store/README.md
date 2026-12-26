@@ -8,6 +8,8 @@
 | `ph_store_sqlite::SqliteStore` | `SqliteStore::open(path).await?` | A UTF-8 SQLite file in WAL mode with full synchronization. `memory().await?` opens a temporary store. |
 | `ph_store_pg::PgStore` | `PgStore::connect(url).await?` | A UTF-8 PostgreSQL database. `from_pool(pool)` accepts a SQLx pool with a consistent search path. |
 
+The SQL stores share one source for their statements, their guards and the order of their steps, in [engine.rs](src/engine.rs). An adapter adds connections, locks and transactions.
+
 The native adapters use Tokio and run migrations when they open. Give the application its own database or PostgreSQL schema. Use `sslmode=verify-full` with trusted roots for remote PostgreSQL connections.
 
 ## Commit a job

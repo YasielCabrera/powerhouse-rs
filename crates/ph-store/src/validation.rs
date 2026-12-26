@@ -147,10 +147,14 @@ impl Stream {
     }
 }
 
+pub(crate) fn operation_id(id: &str) -> Result<()> {
+    field(id, "operation ID", 768)
+}
+
 fn operation(stream: &Stream, index: u64, id: &str, source: Option<&str>) -> Result<()> {
     stream.validate()?;
     increment(index)?;
-    field(id, "operation ID", 768)?;
+    operation_id(id)?;
     if let Some(peer) = source {
         field(peer, "source peer", 2048)?;
     }

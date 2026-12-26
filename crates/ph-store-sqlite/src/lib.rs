@@ -125,21 +125,7 @@ impl SqliteStore {
 impl Backend for SqliteStore {
     type Db = Sqlite;
     const DIALECT: Dialect = Dialect::Sqlite;
-    const MIGRATIONS: &'static [Migration] = &[
-        Migration::new("0001_store", include_str!("../migrations/0001_store.sql")),
-        Migration::new(
-            "0002_operation_lookup",
-            include_str!("../migrations/0002_operation_lookup.sql"),
-        ),
-        Migration::new(
-            "0003_links_apart",
-            include_str!("../migrations/0003_links_apart.sql"),
-        ),
-        Migration::new(
-            "0004_analytics_rows",
-            include_str!("../migrations/0004_analytics_rows.sql"),
-        ),
-    ];
+    const MIGRATIONS: &'static [Migration] = sql::SQLITE_MIGRATIONS;
     fn pool(&self) -> &SqlitePool {
         &self.pool
     }
