@@ -69,7 +69,7 @@ const INSTALLED: Option<(&str, &str)> = match (
 
 /// The checkout that built this program. Cargo keeps the one of
 /// `cargo install --git` in its home, and can remove it after some months.
-fn built() -> PathBuf {
+pub fn built() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 

@@ -13,7 +13,7 @@ export PATH="$PWD/target/debug:$PATH"
 
 | Package author | Consumer | How it runs |
 | --- | --- | --- |
-| TypeScript | Rust | A trusted Node worker imports the package. A compatible self-contained model can instead run inside QuickJS. |
+| TypeScript | Rust | A trusted Node worker imports the package. A model can instead [run in QuickJS](#run-a-typescript-model-without-node), also on a server without Node. |
 | Rust | TypeScript | A generated ESM package materializes the Rust declaration with `document-model` and calls the Wasm reducer. |
 | Rust | Rust | Register the model directly or load a reviewed Wasm package with Wasmi. |
 | Another port | Any | Supply an equivalent executable and compare the model cases and signed traces with the [shared contracts](../contracts/README.md). |
@@ -203,14 +203,14 @@ A binding checks the document type, version and digest of its particular specifi
 
 ```sh
 cargo build --locked -p ph-sprint-example --example board_model \
-  --release --target wasm32-unknown-unknown
+  --features ph-model/guest --release --target wasm32-unknown-unknown
 ph-rs package export-npm target/wasm32-unknown-unknown/release/examples/board_model.wasm \
   target/team-board --name @team/board --version 1.2.0
 ph-rs package verify target/team-board/powerhouse.json
 npm pack ./target/team-board --pack-destination target
 ```
 
-`ph-rs package export-npm` takes a self-describing guest created with `ph_model::export_model!` or `export_models!`. Add `--case FILE` for each checked behavior suite to ship. An invalid case prevents the export. The package version identifies this npm release. The model versions are independent and remain embedded in the guest. [`ph-rs publish`](#publish-a-package) uploads it.
+`ph-rs package export-npm` takes a self-describing guest created with `ph_model::export_model!` or `export_models!`. The guest exports its functions only with the feature `guest` of `ph-model`. `ph-rs build` sets it. Add `--case FILE` for each checked behavior suite to ship. An invalid case prevents the export. The package version identifies this npm release. The model versions are independent and remain embedded in the guest. [`ph-rs publish`](#publish-a-package) uploads it.
 
 In the consuming npm project, install the archive with the declared runtime peers. The reference build uses `document-model@6.3.0-dev.30` and `zod@4.6.7`. Provide both model sources and upgrade manifests when building the Reactor.
 
@@ -569,12 +569,36 @@ ph-rs package run typescript --bin tsc -- --version
 
 Use `invoke` for a trusted exported function with JSON-compatible inputs and output. Use `run` for a program or installed npm bin with its own terminal, environment and process exit status. The CLI uses `tsx` for TypeScript entry points when it is installed. No package name from synchronized data can launch a process. Direct invocation and inspection execute code. `ph-rs package verify` checks the artifact files without executing them.
 
-A self-contained synchronous model can run without Node at application runtime. To prepare the Sprint bundle, use the CLI built with QuickJS support.
+## Run a TypeScript model without Node
+
+`ph-rs package bundle` writes the models of a package into one JavaScript file. The file runs in QuickJS, which is a part of the server. A server without Node needs it, for example [a Worker](worker.md#models-of-packages). Building the file still needs Node, and `esbuild` in the project.
 
 ```sh
-node crates/ph-model-js/bundle.mjs ./interop/sprint.ts Sprint target/sprint.quick.js
+ph-rs package bundle ./interop/sprint.ts --models --select Sprint --case contracts/models/sprint.json --output target/sprint.quick.js
 ph-rs package lock @team/sprint-embedded quickjs sprint.quick.js --root target --output embedded.json
 ph-rs --no-examples --package target/embedded.json cases contracts/models/sprint.json
 ```
 
-QuickJS has no general Node or DOM environment. Use the [Node host](../crates/ph-model-js/README.md) for server dependencies, the desktop bridge for a browser editor and the [Wasm host](../crates/ph-model-wasm/README.md) for compatible Rust guests. A process boundary, a content digest and a declaration each serve a different purpose. None makes unknown npm code safe to execute.
+The first argument is a file or an installed npm package. Without `--select` the file has all its models. The command loads the models in Node and in QuickJS, compares their definitions, and runs the cases in both. It takes the suites in the folder `cases` of the project, and each `--case FILE`. With `--select`, it leaves out the ones in the folder that open another model. If anything differs, it writes no file. **It can only compare what a case does**, so add cases for all your reducers.
+
+**The command and the lock run the code of the package.** Bundle only packages that you trust.
+
+A model in QuickJS has what a reducer needs, and nothing of the server:
+
+| A model uses | In QuickJS |
+| --- | --- |
+| `createHash` and `hash` of `node:crypto` | SHA-1, SHA-256, SHA-384 and SHA-512, but not MD5 |
+| `randomUUID`, `randomBytes` and `getRandomValues` | Work, but a reducer with random numbers gives another state on each peer |
+| `Buffer` | Text to bytes and back in all encodings of Node, and the functions to search, compare, copy, join and fill. The ones for numbers, such as `readUInt32BE`, are missing |
+| `TextEncoder`, `TextDecoder` | `encode` and `decode`, only for UTF-8 |
+| `structuredClone` | Only for plain objects and lists, and not for a `Date` or a `Map` |
+| `Date` | The clock stands at the time of the action. While the module loads, it stands at 1970. When the server checks an input before there is an action, it is the present time. In Node it is always the present time |
+| Hours and days of a `Date` in the local time zone | A Worker has UTC, and another server its own time zone, as in Node. Use `getUTCHours` and the like |
+| `localeCompare`, `toLocaleString` | Know no languages, so they sort and write differently than Node. Compare with `<` instead |
+| `Intl`, `URL`, `fetch`, timers, `process` and an exported `async` function | Missing. A model must be synchronous |
+| Another module of Node | The command refuses the package, and names the file and the module |
+| Another function of `node:crypto` or `Buffer` | The command refuses it if the import names it, also as `import * as crypto`. With `import crypto from "node:crypto"` it cannot see this. Then the job fails and stores nothing |
+
+Such a model can still run in the [Node host](../crates/ph-model-js/README.md) of a server.
+
+A bundle contains a part of this SDK, so build it again after an update. A process boundary, a content digest and a declaration each serve a different purpose. None makes unknown npm code safe to execute.
