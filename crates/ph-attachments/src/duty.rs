@@ -2,6 +2,7 @@
 //! uploads left behind, and the files that no document uses.
 use crate::{
     Pending, RESERVATION, Service,
+    places::Strays,
     unused::{Removal, Start},
 };
 use anyhow::Result;
@@ -11,7 +12,10 @@ use ph_wire::parse_millis;
 use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicI64, Ordering::SeqCst},
+        atomic::{
+            AtomicI64,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
     time::Duration,
 };
@@ -22,6 +26,8 @@ const SHORTEST: i64 = 60_000;
 /// Uploads that lost their reservation are found without a time of their own.
 const LONGEST: i64 = 60 * 60_000;
 const PAGE: u32 = 512;
+/// The clocks of two servers, or of a server and its storage, can differ.
+const MARGIN: Duration = Duration::from_secs(60);
 
 /// When the next sweep is due, by the clock of the store.
 #[derive(Clone, Default)]
@@ -33,6 +39,10 @@ impl Due {
         if self.0.0.fetch_min(at, SeqCst) > at {
             self.0.1.notify_one();
         }
+    }
+    pub fn at_once(&self) {
+        self.0.0.store(0, SeqCst);
+        self.0.1.notify_one();
     }
 }
 
@@ -51,6 +61,8 @@ enum Step {
     Reservations,
     Claims,
     Incoming,
+    Orders,
+    Leaving,
     Staging,
     Done,
 }
@@ -82,9 +94,18 @@ impl Service {
                 let page = self.sweep_claims(now, after, rows).await?;
                 (page, Step::Incoming)
             }
-            Step::Incoming => (self.sweep_incoming(now, after, rows).await?, Step::Staging),
+            Step::Incoming => {
+                let page = self.sweep_incoming(now, after, rows).await?;
+                let next = match self.own_names {
+                    true => Step::Orders,
+                    false => Step::Staging,
+                };
+                (page, next)
+            }
+            Step::Orders => (self.sweep_orders(after, rows).await?, Step::Leaving),
+            Step::Leaving => (self.sweep_leaving(now, after, rows).await?, Step::Staging),
             Step::Staging | Step::Done => {
-                let next = self.sweep_staging().await;
+                let next = self.sweep_unfinished().await;
                 let next = next.and_then(|next| i64::try_from(next.as_millis()).ok());
                 let page = Page {
                     soonest: next.map(|next| now.saturating_add(next)),
@@ -99,6 +120,28 @@ impl Service {
             after => sweep.after = after,
         }
         Ok(())
+    }
+    /// Remove what no upload has written to for longer than a reservation
+    /// lasts. Returns the time until the next of them has to go. A failure is no
+    /// reason to stop other maintenance.
+    async fn sweep_unfinished(&self) -> Option<Duration> {
+        let age = Duration::from_secs(self.ttl_seconds.into()) + MARGIN;
+        match self.blobs.remove_unfinished(age).await {
+            Ok(removed) => {
+                if removed.files > 0 {
+                    tracing::info!(files = removed.files, "removed unfinished uploads");
+                }
+                return removed.next;
+            }
+            Err(error) if !self.staging_failed.swap(true, Relaxed) => {
+                tracing::warn!(
+                    "unfinished uploads were not removed: {}",
+                    ph_wire::reason(&error)
+                );
+            }
+            Err(_) => {}
+        }
+        None
     }
     async fn sweep_incoming(&self, now: i64, after: Option<String>, rows: u32) -> Result<Page> {
         #[cfg(feature = "s3")]
@@ -149,7 +192,7 @@ impl Service {
     }
     /// The clean-up, for the background of a server.
     pub fn duties(&self) -> Vec<Arc<dyn Duty>> {
-        vec![
+        let mut duties: Vec<Arc<dyn Duty>> = vec![
             Arc::new(Sweeper {
                 service: self.clone(),
                 sweep: Mutex::default(),
@@ -158,7 +201,11 @@ impl Service {
                 service: self.clone(),
                 removal: Mutex::default(),
             }),
-        ]
+        ];
+        if self.own_names {
+            duties.push(Arc::new(Strays::new(self.clone())));
+        }
+        duties
     }
 }
 
@@ -290,6 +337,9 @@ impl Duty for Unused {
             tracing::warn!("unused attachments were not removed: {reason}");
             Ok(Next::after(Self::INTERVAL))
         })
+    }
+    async fn woken(&self) {
+        self.service.erased.notified().await
     }
     async fn close(&self) -> Result<()> {
         let removal = lock(&self.removal).take();

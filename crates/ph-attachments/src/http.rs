@@ -1,7 +1,7 @@
-use crate::{DownloadSigner, Error, Options, Service, Status, validate_hash};
+use crate::{DownloadSigner, Error, Options, Report, Service, Status, validate_hash};
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, Method, StatusCode, header},
@@ -13,6 +13,7 @@ use ph_api::{Host, Identity, RequestContext};
 use ph_sdk::{DocumentKey, Fault, Subject};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::Duration;
 use url::Url;
 
 /// Leave public_url unset only for development on loopback, or behind a proxy
@@ -266,8 +267,12 @@ async fn upload(
     State(c): State<Routes>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    report: Option<Extension<Report>>,
     body: Body,
 ) -> Reply {
+    if let Some(Extension(report)) = report {
+        return reported(&c, &id, &headers, report).await;
+    }
     let user = c.contributor(&headers).await?;
     if c.service.uses_direct_uploads() {
         return Err(Error::Invalid.into());
@@ -277,6 +282,36 @@ async fn upload(
         .upload(&user, &id, body.into_data_stream().map_err(Into::into))
         .await?;
     Ok(Json(result).into_response())
+}
+/// An upload whose bytes stay with the host in front. Only its first report
+/// needs the account, which can lose its credential before the last byte. The
+/// others have the name of the order.
+async fn reported(c: &Routes, id: &str, headers: &HeaderMap, report: Report) -> Reply {
+    match report {
+        Report::Ask { length } => {
+            let user = c.contributor(headers).await?;
+            let stall = c.host.request_timeout.unwrap_or(Duration::from_secs(60));
+            let order = c.service.order_upload(&user, id, length, stall).await?;
+            Ok((Extension(order), StatusCode::ACCEPTED).into_response())
+        }
+        Report::Moves { name } => {
+            c.service.keep_order(id, &name).await?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        Report::Failed { name } => {
+            c.service.drop_order(id, &name).await?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        Report::Done {
+            name,
+            size,
+            hash,
+            stored,
+        } => {
+            let upload = c.service.settle_order(id, &name, size, &hash, stored);
+            Ok(Json(upload.await?).into_response())
+        }
+    }
 }
 async fn reservation(State(c): State<Routes>, Path(id): Path<String>, headers: HeaderMap) -> Reply {
     Ok(Json(
@@ -332,6 +367,7 @@ async fn download(
     headers: HeaderMap,
     params: Parameters,
     method: Method,
+    report: Option<Extension<Report>>,
 ) -> Reply {
     let hash = hash.to_ascii_lowercase();
     c.grant(&headers, &hash, params.map_err(|_| Error::Missing)?.0, true)
@@ -353,7 +389,12 @@ async fn download(
     if meta.status != Status::Available {
         return Err(Error::Missing.into());
     }
+    let mut order = None;
     let (meta, body) = if method == Method::HEAD {
+        (meta, Body::empty())
+    } else if report.is_some() {
+        let (meta, send) = c.service.order_download(&hash).await?;
+        order = Some(send);
         (meta, Body::empty())
     } else {
         let (meta, bytes) = c.service.get(&hash).await?;
@@ -363,9 +404,13 @@ async fn download(
         json!({"mimeType":meta.mime_type,"fileName":meta.file_name,"sizeBytes":meta.size_bytes,
         "extension":meta.extension,"createdAtUtc":meta.created_at_utc,"lastAccessedAtUtc":meta.last_accessed_at_utc}),
     );
+    let builder = match order {
+        // The host in front knows the length of the body that it sends.
+        Some(order) => builder.extension(order),
+        None => builder.header(header::CONTENT_LENGTH, meta.size_bytes),
+    };
     Ok(builder
         .header(header::CONTENT_TYPE, meta.mime_type)
-        .header(header::CONTENT_LENGTH, meta.size_bytes)
         .header(header::CONTENT_DISPOSITION, disposition(&meta.file_name))
         .header("Attachment-Metadata", description)
         .body(body)?)
@@ -394,7 +439,7 @@ async fn target(
     #[cfg(feature = "s3")]
     if let Some(direct) = &c.service.direct {
         let value = direct
-            .download(&c.service.location(&hash), ttl.into())
+            .download(&c.service.place(&hash).await?, ttl.into())
             .await?;
         return Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response());
     }

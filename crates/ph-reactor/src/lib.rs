@@ -82,7 +82,9 @@ use ph_store::{Entry, StoreError};
 pub use ph_store::{MemoryStore, Store};
 use ph_wire::Fault;
 pub use ph_wire::{Action, ConsistencyToken, DocumentKey, Operation, Row};
-pub use purge::{PURGE_ACTION, PurgeCandidate, PurgeOptions, PurgeRecord, validate_marker};
+pub use purge::{
+    Erasure, PURGE_ACTION, PurgeCandidate, PurgeOptions, PurgeRecord, validate_marker,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::{
     Arc,
@@ -289,6 +291,7 @@ struct Inner {
     /// The nodes of the drives that changed last.
     contents: contents::Recent,
     careful: Option<careful::Careful>,
+    erasure: std::sync::OnceLock<Arc<dyn Erasure>>,
 }
 
 pub struct Builder {
@@ -370,6 +373,7 @@ impl Builder {
                 held: Default::default(),
                 contents: Default::default(),
                 careful: self.restarts.map(careful::Careful::new),
+                erasure: Default::default(),
             }),
             Arc::new(LocalAuthor {
                 identity: self.identity.unwrap_or_else(Identity::ephemeral),

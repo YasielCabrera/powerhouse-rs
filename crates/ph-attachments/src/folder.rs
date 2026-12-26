@@ -1,11 +1,12 @@
 //! Attachments in a folder of this computer.
 use crate::{
     HEADER, Header, Service,
-    archive::{key, stream},
-    staging::{FOLDER, Removed, rest},
+    archive::{IntegrityError, key, stream},
+    blobs::{Blobs, Removed},
+    objects::{FOLDER, Objects, rest},
 };
-use anyhow::Result;
-use object_store::{ObjectStoreExt, local::LocalFileSystem};
+use anyhow::{Result, ensure};
+use object_store::local::LocalFileSystem;
 use ph_identity::private;
 use ph_sdk::Reactor;
 use ph_store::Commit;
@@ -46,10 +47,9 @@ impl Service {
         let directory = directory.as_ref();
         private::create_folder(directory)?;
         private::warn_exposed(directory, "the attachments");
-        let objects = Arc::new(LocalFileSystem::new_with_prefix(directory)?);
-        let mut service = Self::new(reactor, objects);
-        service.folder = Some(Folder(directory.join(FOLDER)));
-        Ok(service)
+        let mut objects = Objects::new(Arc::new(LocalFileSystem::new_with_prefix(directory)?));
+        objects.folder = Some(Folder(directory.join(FOLDER)));
+        Ok(Self::over(reactor, Arc::new(objects)))
     }
     /// Take a file with its metadata from the store of another server. Returns
     /// false when this store has the attachment already.
@@ -60,18 +60,18 @@ impl Service {
         if current.value.is_some_and(|v| v["status"] == "available") {
             return Ok(false);
         }
-        match self.objects.get(&target).await {
+        match self.blobs.open(&target, None).await? {
             // An earlier call stopped before it wrote the metadata.
-            Ok(found) => stream(found, header, None).await?,
-            Err(object_store::Error::NotFound { .. }) => {
-                let source = LocalFileSystem::new()
-                    .get(&object_store::path::Path::from_absolute_path(file)?)
-                    .await?;
+            Some(found) => stream(found, header, None).await?,
+            None => {
+                let files = Objects::new(Arc::new(LocalFileSystem::new()));
+                let file = object_store::path::Path::from_absolute_path(file)?;
+                let source = files.open(file.as_ref(), None).await?;
+                let source = source.ok_or(IntegrityError("the file does not exist"))?;
                 self.store_verified(header, source).await?;
             }
-            Err(error) => return Err(error.into()),
         }
-        self.ensure_stored(&header.hash).await?;
+        ensure!(self.blobs.exists(&target).await?, "attachment store busy");
         let mut commit = Commit::default();
         self.recover(&mut commit, header).await?;
         self.start_again(&mut commit, &header.hash).await?;

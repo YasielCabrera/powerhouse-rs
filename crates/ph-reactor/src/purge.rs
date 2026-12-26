@@ -109,7 +109,21 @@ pub fn validate_marker(id: &str, operation: &Operation) -> Result<()> {
     Ok(())
 }
 
+/// Somebody with data that belongs to a document, outside of the reactor.
+#[async_trait::async_trait]
+pub trait Erasure: Send + Sync {
+    /// The operations of the document go with this commit. Add to it what must
+    /// not be forgotten. After a conflict the reactor calls this again.
+    async fn erase(&self, id: &str, branches: &[String], batch: &mut Commit) -> Result<()>;
+    /// The commit is done.
+    fn erased(&self);
+}
+
 impl Reactor {
+    /// Tell `watcher` about each erasure. Only the first one counts.
+    pub fn watch_erasures(&self, watcher: std::sync::Arc<dyn Erasure>) {
+        let _ = self.0.erasure.set(watcher);
+    }
     /// Trusted administrative metadata, independent of the caller's read view.
     pub async fn purge_inventory(&self) -> Result<BTreeMap<String, PurgeCandidate>> {
         let mut entries = BTreeMap::<String, PurgeCandidate>::new();
@@ -252,6 +266,9 @@ impl Reactor {
                 Ok((record, applied_deletion)) => {
                     self.0.states.forget(id);
                     self.erased_held(id).await?;
+                    if let Some(watcher) = self.0.erasure.get() {
+                        watcher.erased();
+                    }
                     self.emit(Event::Purged {
                         id: id.to_owned(),
                         document_type: record.document_type().to_owned(),
@@ -342,6 +359,7 @@ impl Reactor {
         let mut live = BTreeSet::new();
         let mut historical = BTreeMap::<String, BTreeSet<String>>::new();
         let mut index = Index::new(self);
+        let mut branches = vec![];
         for entry in self.entries(HEAD).await? {
             let head: Head = serde_json::from_value(entry.value)?;
             let doc = &head.document;
@@ -369,6 +387,7 @@ impl Reactor {
             self.purge_links(doc, &mut batch).await?;
             self.0.contents.forget(&entry.key);
             index.purge(doc, &mut batch).await?;
+            branches.push(doc.header.branch.clone());
             count += doc.revisions.values().map(|n| u64::from(*n)).sum::<u64>();
             let q = self.store().get(QUEUE, &entry.key).await?;
             ensure!(q.value.is_none(), "PurgeBusyError: pending writes");
@@ -464,6 +483,9 @@ impl Reactor {
                 source_peer: None,
             }
         };
+        if let Some(watcher) = self.0.erasure.get() {
+            watcher.erase(id, &branches, &mut batch).await?;
+        }
         let head = self.store().head().await?;
         record.ordinal = head.checked_add(1).context("ordinal overflow")?;
         batch
