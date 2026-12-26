@@ -23,22 +23,11 @@ impl Passes {
     pub fn changes(&self) -> &Changes {
         &self.changes
     }
-    pub(super) fn add(&self, task: &dyn Task, status: &Arc<Mutex<TaskStatus>>) -> Vec<Arc<Gate>> {
-        let gate = |duty| {
-            Arc::new(Gate {
-                duty,
-                task: task.name().to_owned(),
-                status: status.clone(),
-                stop: CancellationToken::new(),
-                closed: Default::default(),
-            })
-        };
-        let gates: Vec<_> = task.duties().into_iter().map(gate).collect();
-        if !gates.is_empty() {
-            self.gates().extend(gates.iter().cloned());
+    pub(super) fn add(&self, new: &[Arc<Gate>]) {
+        if !new.is_empty() {
+            self.gates().extend(new.iter().cloned());
             self.changes.tell();
         }
-        gates
     }
     pub(super) fn forget(&self, gone: &[Arc<Gate>]) {
         if !gone.is_empty() {
@@ -48,7 +37,6 @@ impl Passes {
         }
     }
 }
-
 /// A duty that somebody can take away while the host still has it. A pass that
 /// comes later does nothing.
 pub(super) struct Gate {
@@ -60,6 +48,19 @@ pub(super) struct Gate {
     closed: tokio::sync::Mutex<bool>,
 }
 impl Gate {
+    /// The duties of a task.
+    pub fn all(task: &dyn Task, status: &Arc<Mutex<TaskStatus>>) -> Vec<Arc<Self>> {
+        let gate = |duty| {
+            Arc::new(Self {
+                duty,
+                task: task.name().to_owned(),
+                status: status.clone(),
+                stop: CancellationToken::new(),
+                closed: Default::default(),
+            })
+        };
+        task.duties().into_iter().map(gate).collect()
+    }
     fn status(&self, change: impl FnOnce(&mut TaskStatus)) {
         change(&mut self.status.lock().unwrap_or_else(PoisonError::into_inner));
     }
