@@ -1,6 +1,6 @@
 //! Switchboard host plugins share one ordered startup. Only a manifest
 //! approved in the local deployment can introduce executable code.
-use super::{Config, Host, Provision, Runtime, Services};
+use crate::{Config, Host, Runtime, Services, provision::Provision};
 use anyhow::{Context, Result, ensure};
 use ph_api::async_trait;
 use ph_extensions::{NodePlugin, PluginServices};

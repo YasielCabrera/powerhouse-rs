@@ -198,7 +198,7 @@ impl RemoteDrives {
     }
     pub async fn start(&self, monitor: Monitor) -> Result<()> {
         let mut state = self.state.lock().await;
-        let mut workers = Supervisor::reporting_to(monitor);
+        let mut workers = Supervisor::default().reporting_to(monitor);
         for task in state.waiting.drain(..) {
             workers.mount(task)?;
         }
