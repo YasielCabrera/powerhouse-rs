@@ -1,5 +1,5 @@
 //! Native adapter for the shared per-drive processor runtime.
-use crate::{Node, RequestContext, Result, Value, async_trait, json};
+use crate::{Ended, Node, RequestContext, Result, Value, json};
 use anyhow::{Context, ensure};
 use ph_api::Host;
 use ph_processors::{DriveFactory, FactoryHost, HandlerFailed};
@@ -16,13 +16,13 @@ struct Native<'a> {
     factory: &'a Factory,
     host: &'a Host,
 }
-#[async_trait]
+#[ph_rt::async_trait]
 impl FactoryHost for Native<'_> {
     fn factory(&self) -> &DriveFactory {
         &self.factory.driver
     }
     fn describe(&self) -> Result<Value> {
-        crate::node::describe_host(self.host)
+        crate::host::describe_host(self.host)
     }
     fn timeout(&self) -> Duration {
         self.worker.timeout()
@@ -38,21 +38,18 @@ impl FactoryHost for Native<'_> {
         // The caller already enforces the limit.
         let limit = limit.saturating_add(Duration::from_secs(1));
         for attempt in 0.. {
-            match self
-                .worker
-                .run(payload.clone(), &self.ctx, write, limit)
-                .await
-            {
-                // Another export ended the process. The runner sends the batch
-                // again, with all of its time.
-                Err(error) if self.worker.lost_to_another().await => return Err(error),
+            let answer = self.worker.run(payload.clone(), &self.ctx, write, limit);
+            let error = match answer.await {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            match self.worker.ended().await {
+                // The runner sends the batch again, with all of its time.
+                Some(Ended::ByAnother) | None => return Err(error),
                 // The process may have died for another reason. A handler
                 // that stops it again is at fault.
-                Err(_) if attempt == 0 && self.worker.lost().await => self.ready().await?,
-                Err(error) if self.worker.lost().await => {
-                    return Err(HandlerFailed(error.to_string()).into());
-                }
-                result => return result,
+                Some(Ended::ByItself) if attempt == 0 => self.ready().await?,
+                Some(Ended::ByItself) => return Err(HandlerFailed(error.to_string()).into()),
             }
         }
         unreachable!("the second attempt always answers")

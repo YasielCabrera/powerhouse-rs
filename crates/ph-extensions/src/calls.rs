@@ -6,17 +6,60 @@ use ph_sdk::{ChangeFeed, ChangeSearch, DocumentChange};
 use std::{pin::Pin, sync::Mutex, task::Poll};
 use tokio_stream::StreamMap;
 
-/// What answers the service calls of one request.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Services<'a> {
-    pub context: Option<&'a RequestContext>,
-    pub caller: Option<&'a RequestContext>,
-    pub write: bool,
-    pub listeners: Option<&'a Listeners>,
-    pub piece: Option<&'a dyn PieceHost>,
+/// The requests that run for the caller in their context.
+const CALLER_METHODS: [&str; 8] = [
+    "resolve",
+    "subscribe",
+    "live",
+    "next",
+    "notify",
+    "http",
+    "webhook",
+    "webhookPolicy",
+];
+/// Whether this request runs for a caller, who also reads its errors.
+pub(crate) fn has_caller(request: &Value) -> bool {
+    CALLER_METHODS.contains(&request["method"].as_str().unwrap_or_default())
 }
 
-impl Services<'_> {
+/// What answers the service calls of one request.
+#[derive(Clone, Copy, Default)]
+pub struct Services<'a> {
+    pub(crate) context: Option<&'a RequestContext>,
+    pub(crate) caller: Option<&'a RequestContext>,
+    write: bool,
+    listeners: Option<&'a Listeners>,
+    piece: Option<&'a dyn PieceHost>,
+}
+
+impl<'a> Services<'a> {
+    /// Setup, lifecycle hooks and processors run for nobody. They learn the
+    /// settings of the host, but they get no answer about a caller.
+    pub fn new(request: &Value, context: Option<&'a RequestContext>, write: bool) -> Self {
+        Self {
+            context,
+            caller: context.filter(|_| has_caller(request)),
+            write,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn step(mut self, piece: Option<&'a dyn PieceHost>) -> Self {
+        self.piece = piece;
+        self
+    }
+    /// For the resolver of a subscription, which can wait for documents.
+    pub fn listeners(mut self, listeners: Option<&'a Listeners>) -> Self {
+        self.listeners = listeners;
+        self
+    }
+    /// The settings of the host, and what the caller may do.
+    pub fn access(&self) -> Result<Value> {
+        let Some(ctx) = self.context else {
+            return Ok(Value::Null);
+        };
+        let caller = self.caller.map(RequestContext::caller_access).transpose()?;
+        Ok(json!({"settings":ctx.access_settings()?,"caller":caller}))
+    }
     /// Run a service call with the rights of the request that it belongs to.
     pub async fn serve(
         &self,
@@ -54,8 +97,9 @@ impl Services<'_> {
     }
 }
 
+/// The changes of documents that one open subscription waits for.
 #[derive(Default)]
-pub(crate) struct Listeners {
+pub struct Listeners {
     feeds: Mutex<StreamMap<u64, ChangeFeed>>,
     waiting: AtomicWaker,
 }
@@ -81,6 +125,7 @@ impl Listeners {
         self.waiting.wake();
         Ok(Value::Null)
     }
+    /// The next change, with the number that the code gave its listener.
     pub async fn next(&self) -> Result<(u64, DocumentChange)> {
         poll_fn(|cx| {
             self.waiting.register(cx.waker());

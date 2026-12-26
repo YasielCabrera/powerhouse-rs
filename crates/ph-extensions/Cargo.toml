@@ -5,13 +5,22 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = ["native"]
+# Processes of Node for the code of packages, their database, and tasks that
+# run all the time.
+native = [
+    "dep:dunce", "dep:tempfile", "ph-api/native",
+    "tokio/io-util", "tokio/process", "tokio/rt", "tokio/time",
+]
+
 [dependencies]
-dunce = "1"
+dunce = { version = "1", optional = true }
 ph-processors = {path = "../ph-processors"}
 base64.workspace=true
 bytes.workspace=true
 anyhow.workspace = true
-ph-api = { path = "../ph-api" }
+ph-api = { path = "../ph-api", default-features = false }
 ph-identity = { path = "../ph-identity" }
 ph-drive = { path = "../ph-drive" }
 ph-rt = { path = "../ph-rt" }
@@ -25,12 +34,12 @@ async-stream.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "sync"] }
 tokio-stream = "0.1"
 tracing.workspace = true
 uuid.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
+tempfile = { workspace = true, optional = true }
 hex.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }

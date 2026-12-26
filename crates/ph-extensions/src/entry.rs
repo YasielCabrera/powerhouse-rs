@@ -1,8 +1,10 @@
 //! One export of a package that the operator approved.
-use crate::{Database, Result, Value, json, node::SharedProcess};
+#[cfg(feature = "native")]
+use crate::{Database, node::SharedProcess};
+use crate::{PackageHost, Result, Value, json};
 use anyhow::{Context, ensure};
 use ph_packages::VerifiedPackage;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 /// An operator-approved entrypoint. Reverify immutable artifacts before
 /// every cold worker start, including restarts caused by a trapped extension.
@@ -13,7 +15,11 @@ pub struct PackageEntry {
     pub(crate) kind: String,
     pub(crate) options: Value,
     pub(crate) package: Option<Arc<VerifiedPackage>>,
+    /// Without one, a native server starts a process.
+    pub(crate) host: Option<Arc<dyn PackageHost>>,
+    #[cfg(feature = "native")]
     pub(crate) database: Option<Arc<Database>>,
+    #[cfg(feature = "native")]
     pub(crate) shared: Option<Arc<SharedProcess>>,
 }
 impl PackageEntry {
@@ -32,7 +38,10 @@ impl PackageEntry {
             kind: entry.kind.clone(),
             options: entry.options.clone(),
             package: Some(package),
+            host: None,
+            #[cfg(feature = "native")]
             database: None,
+            #[cfg(feature = "native")]
             shared: None,
         })
     }
@@ -44,15 +53,26 @@ impl PackageEntry {
         self.options[name] = value;
         self
     }
+    /// Run on this host.
+    pub fn on(mut self, host: Arc<dyn PackageHost>) -> Self {
+        self.host = Some(host);
+        self
+    }
     /// The default database, for an entry that has no other one.
+    #[cfg(feature = "native")]
     pub fn database(mut self, database: Arc<Database>) -> Self {
         self.database = Some(database);
         self
     }
     /// Run in one process with the other exports of the package.
+    #[cfg(feature = "native")]
     pub fn shared(mut self, process: Arc<SharedProcess>) -> Self {
         self.shared = Some(process);
         self
+    }
+    /// The approved package. An entry for development has none.
+    pub fn package(&self) -> Option<&Arc<VerifiedPackage>> {
+        self.package.as_ref()
     }
     /// Explicit development use only. No path in a received document is
     /// ever passed here. Importing JavaScript executes trusted application code.
@@ -63,7 +83,10 @@ impl PackageEntry {
             kind: kind.to_owned(),
             options,
             package: None,
+            host: None,
+            #[cfg(feature = "native")]
             database: None,
+            #[cfg(feature = "native")]
             shared: None,
         }
     }
@@ -94,7 +117,8 @@ impl PackageEntry {
     pub(crate) fn owner(&self) -> &str {
         self.package.as_ref().map_or(&self.specifier, |p| &p.name)
     }
-    pub(crate) fn overdue(&self, action: &str, limit: Duration) -> anyhow::Error {
+    #[cfg(feature = "native")]
+    pub(crate) fn overdue(&self, action: &str, limit: std::time::Duration) -> anyhow::Error {
         let (package, extension) = (self.owner(), self.export());
         let seconds = limit.as_secs_f64();
         let message = format!("{package} did not {action} in {seconds} seconds");

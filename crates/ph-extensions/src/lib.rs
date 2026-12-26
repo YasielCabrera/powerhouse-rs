@@ -5,23 +5,30 @@ pub use ph_processors::{
     ProjectionRecord, Result, Runner, Settings, Task, Value, async_trait, inspect_processors, json,
 };
 mod supervisor;
-pub use supervisor::{Monitor, Supervisor, TaskStatus};
+pub use supervisor::{Background, Monitor, Passes, Supervisor, TaskStatus};
 mod access;
 mod calls;
 mod clients;
+#[cfg(feature = "native")]
 mod database;
 mod entry;
 mod factory;
+mod host;
+#[cfg(feature = "native")]
 mod node;
 mod plugin;
 pub use plugin::{NodePlugin, PluginServices};
 mod subgraph;
+pub use calls::{Listeners, Services};
+#[cfg(feature = "native")]
 pub use database::{Database, Modules, Storage};
 pub use entry::PackageEntry;
-pub use node::{
-    ByteStream, HttpReply, Node, NodeOptions, Output, PieceCall, PieceHost, PieceProcess,
-    SharedProcess, execute_package, invoke,
+pub use host::{
+    ByteStream, CallScope, Code, Ended, HttpReply, Node, PackageHost, PieceCall, PieceHost,
+    PieceProcess, execute_package, invoke,
 };
+#[cfg(feature = "native")]
+pub use node::SharedProcess;
 use ph_api::RequestContext;
-pub use ph_model_js::Crashed;
+pub use ph_model_js::{Crashed, NodeOptions, Output};
 pub use subgraph::{NodeGraph, NodeProcessor, NodeTask};

@@ -5,23 +5,11 @@ use super::{
     process::{Packet, Process, Route},
     *,
 };
-use crate::calls::Services;
+use crate::calls::{Services, has_caller};
 use ph_model_js::Secrets;
 use ph_processors::HandlerFailed;
 use ph_sdk::CancellationToken;
 use tokio::sync::{Semaphore, mpsc};
-
-/// The requests that run for the caller in their context.
-const CALLER_METHODS: [&str; 8] = [
-    "resolve",
-    "subscribe",
-    "live",
-    "next",
-    "notify",
-    "http",
-    "webhook",
-    "webhookPolicy",
-];
 
 /// The requests of open subscriptions. The server limits the subscriptions,
 /// and they must not take the places of other calls while they wait.
@@ -353,11 +341,8 @@ impl Connection {
                 };
                 let call = packet["call"].as_u64().unwrap_or_default();
                 let method = packet["method"].as_str().unwrap_or_default().to_owned();
-                let services = Services {
-                    context: Some(&context),
-                    write,
-                    ..Default::default()
-                };
+                // It names no request, so it has no caller.
+                let services = Services::new(&Value::Null, Some(&context), write);
                 let value = services.serve(connection.package(), &method, &mut packet["args"]);
                 let value = value.await;
                 // The process may have ended in the meantime.
@@ -401,24 +386,10 @@ impl Connection {
         let text = |value: &Value| value.as_str().map_or(0, str::len);
         let limit =
             self.process.limit + text(&request["body"]) + 6 * text(&request["input"]["raw"]);
-        // Setup, lifecycle hooks and processors run for nobody. They learn the
-        // settings of the host, but they get no answer about a caller.
-        let caller = context.filter(|_| {
-            let method = request["method"].as_str().unwrap_or_default();
-            CALLER_METHODS.contains(&method)
-        });
-        let services = Services {
-            context,
-            caller,
-            write,
-            listeners,
-            piece,
-        };
-        let access = match context {
-            Some(ctx) => json!({"settings":ctx.access_settings()?,
-                "caller":caller.map(RequestContext::caller_access).transpose()?}),
-            None => Value::Null,
-        };
+        let services = Services::new(&request, context, write)
+            .step(piece)
+            .listeners(listeners);
+        let access = services.access()?;
         let mut frame = serde_json::to_vec(
             &json!({"id":id,"part":self.part,"request":request,"user":subject,"write":write,"access":access}),
         )?;
@@ -518,7 +489,7 @@ impl Connection {
                     if let Some(code) = result["server"].as_str() {
                         return Err(ph_api::Refusal::returned(e, code).into());
                     }
-                    if !CALLER_METHODS.contains(&method) {
+                    if !has_caller(&request) {
                         let name = self
                             .secrets
                             .redact(result["name"].as_str().unwrap_or("Error"));

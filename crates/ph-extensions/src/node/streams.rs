@@ -24,7 +24,7 @@ impl Demand {
 
 /// One open subscription. It ends with the process that it started in.
 struct Subscription {
-    node: super::Node,
+    node: super::Local,
     connection: Lease,
     ctx: RequestContext,
     id: u64,
@@ -42,7 +42,7 @@ impl Subscription {
         self.connection.exchange_in(request, scope).await
     }
     async fn ask_in_time(&self, request: Value) -> Result<Value> {
-        tokio::time::timeout(self.node.timeout(), self.ask(request))
+        tokio::time::timeout(self.node.0.options.timeout, self.ask(request))
             .await
             .map_err(|_| self.node.overdue("answer"))?
     }
@@ -87,7 +87,7 @@ impl Subscription {
     }
     /// An event can take hours. Check the caller and the process meanwhile.
     async fn watch(&self) -> Result<()> {
-        let limit = self.node.timeout();
+        let limit = self.node.0.options.timeout;
         let every = limit.min(Duration::from_secs(2));
         loop {
             tokio::time::sleep(every).await;
@@ -127,15 +127,14 @@ impl Subscription {
     }
 }
 
-impl super::Node {
-    pub(crate) async fn subscribe(
+impl super::Local {
+    pub(super) async fn open_stream(
         &self,
-        mut request: Value,
+        request: Value,
         ctx: RequestContext,
         place: ph_api::SubscriptionPlace,
     ) -> Result<Events> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        request["method"] = json!("subscribe");
         let stream = Subscription {
             node: self.clone(),
             connection: self.connection().await?,
