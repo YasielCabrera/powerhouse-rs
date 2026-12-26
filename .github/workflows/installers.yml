@@ -60,7 +60,8 @@ jobs:
           node crates/ph-connect-worker/js/build.mjs --runtime-only
           node crates/ph-connect-worker/js/build.mjs --runtime-only --workflows
           cargo build --locked --release --target wasm32-unknown-unknown \
-            -p ph-field-notes -p ph-system-models -p ledger --lib --examples
+            -p ph-field-notes -p ph-system-models -p ledger --lib --examples \
+            --features ph-model/guest,ledger/guest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: connect

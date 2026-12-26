@@ -163,8 +163,16 @@ try {
     "wasm32-unknown-unknown",
     "--no-default-features",
   ];
-  invoke("cargo", [...wasm, "-p", "ledger", "-p", "ph-tracker"]);
-  invoke("cargo", [...wasm, "-p", "ph-system-models", "--examples"]);
+  invoke("cargo", [
+    ...wasm,
+    ...["-p", "ledger", "-p", "ph-tracker"],
+    ...["--features", "ledger/guest,ph-model/guest"],
+  ]);
+  invoke("cargo", [
+    ...wasm,
+    ...["-p", "ph-system-models", "--examples"],
+    ...["--features", "ph-model/guest"],
+  ]);
   const tracker = await bundle(
     "crates/ph-tracker",
     "tracker",

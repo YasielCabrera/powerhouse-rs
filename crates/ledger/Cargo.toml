@@ -8,6 +8,11 @@ license.workspace = true
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+# Export the functions for a WebAssembly host. A program with another model has
+# their names already.
+guest = []
+
 [dependencies]
 schemars = "1"
 serde.workspace = true

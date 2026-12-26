@@ -6,6 +6,8 @@ publish = false
 license.workspace = true
 
 [features]
+# A model exports its functions for a WebAssembly host. See `export_models!`.
+guest = []
 binding = ["dep:hex", "dep:sha2", "dep:serde_json_canonicalizer"]
 
 [dependencies]

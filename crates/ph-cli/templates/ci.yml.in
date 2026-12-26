@@ -28,5 +28,5 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace --all-features
       # The models for TypeScript hosts, and the editors for Connect.
-      - run: cargo build --locked --lib --no-default-features --target wasm32-unknown-unknown
+      - run: cargo build --locked --lib --no-default-features --features ph-model/guest --target wasm32-unknown-unknown
       - run: cargo build --locked --package @PROJECT@-web --target wasm32-unknown-unknown

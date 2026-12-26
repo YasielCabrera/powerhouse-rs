@@ -10,7 +10,7 @@ Run the commands of `.github/workflows/ci.yml` before you finish. They are:
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
-cargo build --locked --lib --no-default-features --target wasm32-unknown-unknown
+cargo build --locked --lib --no-default-features --features ph-model/guest --target wasm32-unknown-unknown
 cargo build --locked --package @PROJECT@-web --target wasm32-unknown-unknown
 ```
 

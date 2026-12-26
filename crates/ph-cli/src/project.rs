@@ -70,6 +70,25 @@ pub fn compile(package: &Value, binary: &str, command: &mut Command) -> Result<P
     bail!("Cargo returned no executable for {binary}")
 }
 
+/// What Cargo knows about a crate that this project uses.
+pub fn dependency(root: &Path, name: &str) -> Result<Option<Value>> {
+    let output = Command::new("cargo")
+        .current_dir(root)
+        .args(["metadata", "--locked", "--format-version", "1"])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut info: Value = serde_json::from_slice(&output.stdout)?;
+    let packages = info["packages"].as_array_mut();
+    Ok(packages.and_then(|all| {
+        let found = all.iter().position(|package| package["name"] == name)?;
+        Some(all.swap_remove(found))
+    }))
+}
+
 pub fn package(root: &Path, locked: bool) -> Result<(Value, PathBuf)> {
     let mut command = Command::new("cargo");
     command

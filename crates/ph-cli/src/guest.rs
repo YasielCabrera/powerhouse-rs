@@ -41,7 +41,7 @@ impl Guest {
         };
         connect::wasm_target(models)?;
         project::lock(models)?;
-        let path = connect::project_wasm(models, false)?;
+        let path = connect::model_wasm(models, false)?;
         let wasm = fs::read(path)?;
         let mut registry = Registry::new();
         registry.register_all(ph_model_wasm::load_all(&wasm)?)?;
@@ -66,19 +66,23 @@ impl Guest {
     }
     /// The behavior cases of the project, sorted by name.
     pub fn cases(&self) -> Result<Vec<(PathBuf, Vec<u8>)>> {
-        let folder = self.root.join("cases");
-        if !folder.is_dir() {
-            return Ok(vec![]);
-        }
-        let files = fs::read_dir(&folder)?.collect::<std::io::Result<Vec<_>>>()?;
-        let files = files.into_iter().map(|entry| entry.path());
-        let mut files: Vec<_> = files
-            .filter(|path| path.extension().is_some_and(|end| end == "json"))
-            .collect();
-        files.sort();
-        let read = |path: PathBuf| Ok((path.clone(), fs::read(path)?));
-        files.into_iter().map(read).collect()
+        suites(&self.root.join("cases"))
     }
+}
+
+/// The files of cases in this folder, sorted by name. It need not exist.
+pub fn suites(folder: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    if !folder.is_dir() {
+        return Ok(vec![]);
+    }
+    let files = fs::read_dir(folder)?.collect::<std::io::Result<Vec<_>>>()?;
+    let files = files.into_iter().map(|entry| entry.path());
+    let mut files: Vec<_> = files
+        .filter(|path| path.extension().is_some_and(|end| end == "json"))
+        .collect();
+    files.sort();
+    let read = |path: PathBuf| Ok((path.clone(), fs::read(path)?));
+    files.into_iter().map(read).collect()
 }
 
 /// The Rust project that contains this folder.
