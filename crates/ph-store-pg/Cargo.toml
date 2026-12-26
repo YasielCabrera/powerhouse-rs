@@ -13,6 +13,7 @@ tracing.workspace = true
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "tls-rustls-ring-webpki", "runtime-tokio"] }
 
 [dev-dependencies]
+ph-rt = { path = "../ph-rt" }
 async-trait.workspace = true
 chrono.workspace = true
 hex.workspace = true

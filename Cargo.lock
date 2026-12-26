@@ -6335,6 +6335,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "ph-rt",
  "serde",
  "serde_json",
  "sqlx",
@@ -6388,6 +6389,7 @@ dependencies = [
  "ph-analytics",
  "ph-examples",
  "ph-reactor",
+ "ph-rt",
  "ph-sdk",
  "ph-signing",
  "ph-store",
@@ -6407,6 +6409,7 @@ name = "ph-store-sqlite"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "ph-rt",
  "ph-store",
  "serde_json",
  "sqlx",
