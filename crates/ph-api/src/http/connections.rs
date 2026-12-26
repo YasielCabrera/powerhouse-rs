@@ -233,6 +233,9 @@ impl Listener {
                         continue;
                     }
                 };
+                // Else a small message waits until the client confirmed the one
+                // before, which takes about 40 ms. A failure costs only this.
+                let _ = stream.set_nodelay(true);
                 let place = place(&places, &queue).await;
                 let turn = Arc::new(Turn::new(&queue, &streams));
                 let socket = Socket {
