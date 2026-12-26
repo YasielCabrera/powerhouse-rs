@@ -25,8 +25,10 @@ use Mark::*;
 
 const OBJECT: &str = "the documents are in the database of the object";
 const ONE_THREAD: &str = "an object has one thread";
-const NO_CODE: &str = "the code of packages does not run in a Worker yet";
-const NO_FILES: &str = "a Worker has no files, and it cannot install a package yet";
+const NO_NODE: &str = "it needs a process of Node, which a Worker does not have";
+const NO_PIECES: &str = "workflow pieces need Node, which a Worker does not have";
+const NO_TABLES: &str = "the code of packages has no database for tables in a Worker yet";
+const NO_FILES: &str = "a Worker has no files. Upload the package to the server instead";
 const BUCKET: &str = "the files are in the R2 bucket with the binding PH_ATTACHMENTS";
 const NO_EXPORT: &str = "a Worker sends none yet. Read its log on the platform";
 
@@ -95,7 +97,6 @@ const MARKS: &[(&str, Mark)] = &[
         "server.limits.headerSeconds",
         NoMeaning("the platform has the connections"),
     ),
-    ("server.limits.maxPackageSubscriptions", NoMeaning(NO_CODE)),
     (
         "authorization.ownerClaim",
         OtherForm(
@@ -120,18 +121,23 @@ const MARKS: &[(&str, Mark)] = &[
     ),
     ("telemetry", OtherForm(NO_EXPORT)),
     ("errorReports", OtherForm(NO_EXPORT)),
-    ("hostPlugins", OtherForm(NO_CODE)),
-    ("extensionDatabases", NoMeaning(NO_CODE)),
-    ("extensionDatabase", NoMeaning(NO_CODE)),
-    ("extensionEnvironment", NoMeaning(NO_CODE)),
-    ("strictExtensions", NoMeaning(NO_CODE)),
-    ("extensionLimits", NoMeaning(NO_CODE)),
+    ("hostPlugins", OtherForm(NO_NODE)),
+    ("extensionDatabases", NoMeaning(NO_TABLES)),
+    ("extensionDatabase", NoMeaning(NO_TABLES)),
+    (
+        "extensionLimits.workerMemoryMb",
+        NoMeaning("the platform gives 128 MB to each part of a package"),
+    ),
+    (
+        "extensionLimits.idleSeconds",
+        NoMeaning("the platform ends an idle part of a package"),
+    ),
     (
         "workflowOauth.apps[].clients",
         OtherForm("a Worker has no files. Use a relay, or a connection document"),
     ),
-    ("workflowAccess", NoMeaning(NO_CODE)),
-    ("workflowLimits.workerMemoryMb", NoMeaning(NO_CODE)),
+    ("workflowAccess", NoMeaning(NO_PIECES)),
+    ("workflowLimits.workerMemoryMb", NoMeaning(NO_PIECES)),
 ];
 
 fn exact(name: &str) -> Option<Mark> {

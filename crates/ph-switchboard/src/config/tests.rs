@@ -805,13 +805,13 @@ fn a_worker_tells_which_settings_have_no_effect() -> Result<()> {
         "node": {"dataDir": "/var/lib/powerhouse", "workers": 4, "appName": "Team",
             "memory": false, "hypercore": null, "packages": []},
         "server": {"host": "127.0.0.1", "port": 80, "drainSeconds": 5, "modelGraphs": false},
-        "extensionLimits": {"callSeconds": 5},
+        "extensionLimits": {"callSeconds": 5, "idleSeconds": 9},
         "mcp": false,
     }))?;
     let names = settings.warnings.iter();
     let names: Vec<_> = names.filter_map(|w| w.split(' ').next()).collect();
     let expected = [
-        "extensionLimits",
+        "extensionLimits.idleSeconds",
         "node.dataDir",
         "node.workers",
         "server.drainSeconds",
@@ -819,6 +819,7 @@ fn a_worker_tells_which_settings_have_no_effect() -> Result<()> {
     ];
     assert_eq!(names, expected);
     assert_eq!(settings.config.node.app_name, "Team");
+    assert_eq!(settings.config.extension_limits.call_seconds, Some(5));
     assert!(!settings.config.server.model_graphs);
     Ok(())
 }
