@@ -4,8 +4,13 @@ mod archive;
 pub use archive::is_unusable;
 mod claims;
 mod duty;
+#[cfg(feature = "native")]
+mod folder;
+#[cfg(feature = "routes")]
 mod http;
+#[cfg(feature = "routes")]
 mod packages;
+#[cfg(feature = "routes")]
 pub use packages::{PackageAttachments, Streams};
 mod progress;
 pub use progress::Progress;
@@ -21,12 +26,11 @@ mod usage;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
+#[cfg(feature = "routes")]
 pub use http::{Routes, router};
 pub use object_store;
-use object_store::{
-    ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path,
-};
-use ph_identity::private;
+use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
+use ph_rt::time::Instant;
 use ph_sdk::{Reactor, Subject};
 use ph_store::Commit;
 use ph_wire::{millis_iso, parse_millis, timestamp};
@@ -34,10 +38,7 @@ pub use references::DownloadSigner;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
 pub use transfer::{Fetch, Remote};
 
@@ -75,7 +76,8 @@ pub struct Service {
     reactor: Reactor,
     objects: Arc<dyn ObjectStore>,
     /// The folder of `objects`, if they are files.
-    root: Option<std::path::PathBuf>,
+    #[cfg(feature = "native")]
+    folder: Option<folder::Folder>,
     staging_failed: Arc<std::sync::atomic::AtomicBool>,
     due: duty::Due,
     #[cfg(feature = "s3")]
@@ -117,7 +119,8 @@ impl Service {
         Self {
             reactor,
             objects,
-            root: None,
+            #[cfg(feature = "native")]
+            folder: None,
             staging_failed: Default::default(),
             due: Default::default(),
             #[cfg(feature = "s3")]
@@ -139,15 +142,6 @@ impl Service {
     }
     pub fn memory(reactor: Reactor) -> Self {
         Self::new(reactor, Arc::new(InMemory::new()))
-    }
-    pub fn filesystem(reactor: Reactor, directory: impl AsRef<std::path::Path>) -> Result<Self> {
-        let directory = directory.as_ref();
-        private::create_folder(directory)?;
-        private::warn_exposed(directory, "the attachments");
-        let objects = Arc::new(LocalFileSystem::new_with_prefix(directory)?);
-        let mut service = Self::new(reactor, objects);
-        service.root = Some(directory.to_owned());
-        Ok(service)
     }
     #[cfg(feature = "s3")]
     pub fn s3(reactor: Reactor, bucket: &str) -> Result<Self> {

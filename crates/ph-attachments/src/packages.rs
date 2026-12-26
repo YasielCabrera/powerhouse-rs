@@ -5,12 +5,10 @@ use super::*;
 use anyhow::Context;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ph_api::{PackageService, RequestContext, Value, async_trait};
+use ph_rt::{JoinHandle, time::timeout};
 use ph_sdk::DocumentKey;
 use std::{collections::BTreeMap, time::Duration};
-use tokio::{
-    sync::{Mutex, mpsc},
-    task::JoinHandle,
-};
+use tokio::sync::{Mutex, mpsc};
 
 const BLOCK: usize = 256 * 1024;
 struct Sink {
@@ -136,11 +134,11 @@ impl Streams {
         let (sender, rx) = mpsc::channel::<Option<Bytes>>(2);
         let owner = subject.clone();
         let reservation = id.to_string();
-        let result = tokio::spawn(async move {
+        let result = ph_rt::spawn(async move {
             // Only an explicit finish can commit bytes. Losing the worker,
             // cancelling or stalling never turns a prefix into a valid file.
             let stream = futures::stream::unfold(rx, |mut rx| async move {
-                match tokio::time::timeout(Duration::from_secs(30), rx.recv()).await {
+                match timeout(Duration::from_secs(30), rx.recv()).await {
                     Ok(Some(Some(block))) => Some((Ok(block), rx)),
                     Ok(Some(None)) => None,
                     _ => Some((Err(anyhow::anyhow!("attachment transfer interrupted")), rx)),

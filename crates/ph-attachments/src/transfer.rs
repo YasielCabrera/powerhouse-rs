@@ -175,7 +175,7 @@ impl Remote {
         let limit = self.stall;
         let blocks = r.into_blocks();
         let stream = futures::stream::try_unfold(blocks, move |mut blocks| async move {
-            let next = tokio::time::timeout(limit, blocks.try_next()).await;
+            let next = ph_rt::time::timeout(limit, blocks.try_next()).await;
             let next = next.ok().context(STALLED)??;
             anyhow::Ok(next.map(|block| (block, blocks)))
         });

@@ -21,6 +21,12 @@ impl std::error::Error for JoinError {}
 /// Waits for the result of a task. The task goes on without it.
 #[derive(Debug)]
 pub struct JoinHandle<T>(oneshot::Receiver<T>);
+impl<T> JoinHandle<T> {
+    /// Whether the result is there, or was taken.
+    pub fn is_finished(&self) -> bool {
+        !self.0.is_empty() || self.0.is_terminated()
+    }
+}
 impl<T> Future for JoinHandle<T> {
     type Output = Result<T, JoinError>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {

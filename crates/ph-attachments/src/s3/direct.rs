@@ -7,7 +7,6 @@ use crate::{
     Error, HEADER, Header, Path, Pending, RESERVATION, Reservation, Service, Status, archive,
 };
 use anyhow::{Context, Result, ensure};
-use axum::http::{Method, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use object_store::{
@@ -17,6 +16,7 @@ use object_store::{
     signer::Signer,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use ph_http::{Method, header};
 use ph_store::Commit;
 use ph_wire::{millis_iso, parse_millis, timestamp};
 use serde_json::{Value, json};

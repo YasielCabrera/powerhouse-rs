@@ -1,14 +1,10 @@
 //! Offline logical backup. Copy bytes only. Metadata belongs to the database
 //! snapshot and reads must not advance access timestamps or the event feed.
 //! `adopt` also writes metadata, because its file comes from another server.
-use super::{HEADER, Header, Service, Status, validate_hash};
+use super::{Header, Service, Status, validate_hash};
 use anyhow::{Result, ensure};
 use futures::TryStreamExt;
-use object_store::{
-    GetResult, ObjectStoreExt, buffered::BufWriter, local::LocalFileSystem, path::Path,
-};
-use ph_store::Commit;
-use serde_json::json;
+use object_store::{GetResult, ObjectStoreExt, buffered::BufWriter, path::Path};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
@@ -29,7 +25,7 @@ pub fn is_unusable(error: &anyhow::Error) -> bool {
         )
 }
 
-async fn stream(
+pub(super) async fn stream(
     object: GetResult,
     header: &Header,
     mut writer: Option<&mut BufWriter>,
@@ -64,7 +60,7 @@ async fn stream(
     );
     Ok(())
 }
-fn key(service: &Service, header: &Header) -> Result<Path> {
+pub(super) fn key(service: &Service, header: &Header) -> Result<Path> {
     validate_hash(&header.hash)?;
     ensure!(
         header.status == Status::Available,
@@ -92,38 +88,6 @@ impl Service {
         }
         let source = self.objects.get(&key(self, header)?).await?;
         destination.store_verified(header, source).await
-    }
-    /// Take a file with its metadata from the store of another server. Returns
-    /// false when this store has the attachment already.
-    pub async fn adopt(&self, header: &Header, file: &std::path::Path) -> Result<bool> {
-        let target = key(self, header)?;
-        let store = self.reactor.store();
-        let current = store.get(HEADER, &header.hash).await?;
-        if current.value.is_some_and(|v| v["status"] == "available") {
-            return Ok(false);
-        }
-        match self.objects.get(&target).await {
-            // An earlier call stopped before it wrote the metadata.
-            Ok(found) => stream(found, header, None).await?,
-            Err(object_store::Error::NotFound { .. }) => {
-                let source = LocalFileSystem::new()
-                    .get(&Path::from_absolute_path(file)?)
-                    .await?;
-                self.store_verified(header, source).await?;
-            }
-            Err(error) => return Err(error.into()),
-        }
-        self.ensure_stored(&header.hash).await?;
-        let mut commit = Commit::default();
-        self.recover(&mut commit, header).await?;
-        self.start_again(&mut commit, &header.hash).await?;
-        commit.guard(HEADER, &header.hash, current.revision).put(
-            HEADER,
-            &header.hash,
-            json!(header),
-        );
-        store.commit(commit).await?;
-        Ok(true)
     }
     pub(super) async fn store_verified(&self, header: &Header, source: GetResult) -> Result<()> {
         let target = key(self, header)?;

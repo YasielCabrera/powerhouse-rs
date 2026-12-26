@@ -84,8 +84,13 @@ impl Service {
             }
             Step::Incoming => (self.sweep_incoming(now, after, rows).await?, Step::Staging),
             Step::Staging | Step::Done => {
-                self.sweep_staging().await;
-                (Page::LAST, Step::Done)
+                let next = self.sweep_staging().await;
+                let next = next.and_then(|next| i64::try_from(next.as_millis()).ok());
+                let page = Page {
+                    soonest: next.map(|next| now.saturating_add(next)),
+                    ..Page::LAST
+                };
+                (page, Step::Done)
             }
         };
         sweep.soonest = earlier(sweep.soonest, page.soonest);
