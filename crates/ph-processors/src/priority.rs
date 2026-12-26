@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -133,7 +133,7 @@ impl State {
 #[derive(Clone, Default)]
 pub struct Priority {
     state: Arc<Mutex<State>>,
-    changed: Arc<Notify>,
+    changed: Arc<watch::Sender<()>>,
 }
 
 pub(crate) struct Slot {
@@ -143,7 +143,7 @@ pub(crate) struct Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         self.controller.state().active -= 1;
-        self.controller.changed.notify_waiters();
+        self.controller.changed.send_replace(());
     }
 }
 impl Priority {
@@ -165,7 +165,7 @@ impl Priority {
             ..Default::default()
         };
         drop(state);
-        self.changed.notify_waiters();
+        self.changed.send_replace(());
         Ok(())
     }
     pub fn status(&self) -> Value {
@@ -175,7 +175,7 @@ impl Priority {
     }
     pub fn tick(&self, sample: Load) {
         self.state().observe(sample);
-        self.changed.notify_waiters();
+        self.changed.send_replace(());
     }
     pub fn request(&self, elapsed: Duration) {
         let mut state = self.state();
@@ -218,26 +218,32 @@ impl Priority {
             idle_for_ms,
         }
     }
-    /// A permit covers a single page and is acquired before the store lease.
-    /// Waiting while paused must never strand a fenced writer on shutdown.
-    pub(crate) async fn acquire(&self) -> Slot {
-        loop {
-            let wake = self.changed.notified();
-            {
-                let mut state = self.state();
-                let settings = Settings::at(state.level).expect("checked level");
-                if state.active < settings.slots {
-                    state.active += 1;
-                    return Slot {
-                        settings,
-                        controller: self.clone(),
-                    };
-                }
-            }
-            wake.await;
+    /// A permit covers a single page and is taken before the store lease. None
+    /// if no slot is free. `changes` then tells when to ask again.
+    pub(crate) fn slot(&self) -> Option<Slot> {
+        let mut state = self.state();
+        let settings = Settings::at(state.level).expect("checked level");
+        if state.active >= settings.slots {
+            return None;
         }
+        state.active += 1;
+        Some(Slot {
+            settings,
+            controller: self.clone(),
+        })
+    }
+    pub(crate) fn has_slot(&self) -> bool {
+        let state = self.state();
+        state.active < Settings::at(state.level).expect("checked level").slots
+    }
+    /// Sees each slot that gets free and each new level from now on.
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
     }
 }
+/// No duty, because this work is only good for a native server: it measures how
+/// late the timers of the process are, and nothing of it is due in a server
+/// without requests.
 #[async_trait]
 impl Task for Priority {
     fn name(&self) -> &str {
