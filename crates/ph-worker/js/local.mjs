@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { bucket } from "../../../interop/r2.mjs";
 import { serve } from "../../../interop/workerd.mjs";
 import { folder } from "./build.mjs";
 
@@ -23,13 +24,15 @@ export function key() {
 
 /**
  * Starts the Worker with these settings. The objects are in the folder `data`,
- * and `secrets` has their values by name. `examples` takes the build with the
- * example models.
+ * and `secrets` has their values by name. The files are in the folder `files`,
+ * or the Worker has no bucket. `examples` takes the build with the example
+ * models.
  */
-export function start({
+export async function start({
   data,
   settings,
   secrets,
+  files,
   worker = "worker.js",
   examples = false,
   bindings = [],
@@ -40,12 +43,14 @@ export function start({
   const names = Object.keys(secrets).map(
     (name) => `(name = ${text(name)}, fromEnvironment = ${text(name)})`,
   );
-  return serve(folder(examples), {
+  const stored = files && (await bucket(files, "files"));
+  const server = await serve(folder(examples), {
     ...rest,
     env: secrets,
     services: [
       `(name = "disk", disk = (path = ${text(resolve(data))}, writable = true))`,
       // Peers and sign-in services, also on this computer.
+      ...(stored ? [stored.service] : []),
       `(name = "internet", network = (allow = ["public", "private"], tlsOptions = (trustBrowserCas = true)))`,
     ],
     worker: `modules = [
@@ -57,10 +62,22 @@ export function start({
   durableObjectStorage = (localDisk = "disk"),
   bindings = [
     (name = "SWITCHBOARD", durableObjectNamespace = "Switchboard"),
+    ${stored ? `(name = "PH_ATTACHMENTS", r2Bucket = "files"),` : ""}
     (name = "PH_CONFIG", json = ${text(text(settings))}),
     ${names.concat(bindings).join(",\n    ")}
   ],`,
+  }).catch((error) => {
+    stored?.close();
+    throw error;
   });
+  return {
+    ...server,
+    bucket: stored?.objects,
+    async stop() {
+      await server.stop();
+      stored?.close();
+    },
+  };
 }
 
 /** The key of the environment, or one that stays in the folder of the data. */
@@ -99,6 +116,7 @@ async function main() {
   }
   const server = await start({
     data: join(values.data, "objects"),
+    files: join(values.data, "files"),
     settings: JSON.parse(readFileSync(values.config, "utf8")),
     secrets,
     examples,

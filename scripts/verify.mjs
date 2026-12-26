@@ -155,6 +155,9 @@ if (!values["no-build"]) {
       "--examples",
       "--bins",
     );
+  // The Worker exchanges files with a native server.
+  else if (profiles.has("worker"))
+    cargo("Native server", "build", "-p", "ph-switchboard");
   // Link the test binaries now. A later cargo test must not replace an
   // executable that another lane is starting.
   if (rust)
@@ -166,8 +169,10 @@ if (!values["no-build"]) {
       "--no-run",
     );
 }
-if (!values["no-build"] && !onlyRust) {
+// The TypeScript Reactor that follows a drive of the Worker loads it too.
+if (!values["no-build"] && (!onlyRust || profiles.has("worker")))
   cargo("Ledger", "build", "-p", "ledger", "--features", "guest", ...wasm);
+if (!values["no-build"] && !onlyRust) {
   cargo(
     "Code-first models",
     "build",
@@ -537,6 +542,7 @@ if (profiles.has("worker")) {
   js("Alarm of the Worker", "crates/ph-worker/tests/alarm.mjs");
   js("Crash loop in the Worker", "crates/ph-worker/tests/loop.mjs");
   js("Host of the Worker", "crates/ph-worker/tests/host.mjs");
+  js("Files of the Worker", "crates/ph-worker/tests/files.mjs");
   js("Subscriptions of the Worker", "crates/ph-worker/tests/sockets.mjs");
 }
 if (profiles.has("browser")) {

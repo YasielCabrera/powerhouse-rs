@@ -1,6 +1,7 @@
 // The Worker in front, which has no state, and the class of the object, which
 // is one Switchboard. build.mjs puts both into one file.
 import { DurableObject } from "cloudflare:workers";
+import { Busy, Files, receive } from "./files.mjs";
 import { instance } from "./instance.js";
 import module from "./ph_worker.wasm";
 import quickjs from "./quickjs.wasm";
@@ -66,6 +67,7 @@ export class Switchboard extends DurableObject {
           packages: await this.packages(),
           runs: (now) => (work = now),
           alarm: alarm ?? undefined,
+          files: env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name),
           ...crashes.get(name),
         };
         crashes.delete(name);
@@ -125,7 +127,7 @@ export class Switchboard extends DurableObject {
 }
 
 /** A caller can send these headers too, so nobody may believe them. */
-const PROXY = /^(forwarded|x-forwarded-.*|x-real-ip|ph-stream)$/;
+const PROXY = /^(forwarded|x-forwarded-.*|x-real-ip|ph-stream|ph-file)$/;
 
 /** The object gives the ticket of an event stream in this header. */
 const STREAM = "ph-stream";
@@ -180,8 +182,84 @@ async function events(object, ticket) {
   return readable;
 }
 
+/** The Worker in front asks for an order about a file in this header and gets
+ * it there, and it tells about the upload with it. */
+const FILE = "ph-file";
+/** The routes whose bytes go between the client and the bucket. */
+const FILES = {
+  PUT: /\/attachments\/reservations\/[^/]+$/,
+  GET: /\/attachments\/[^/]+$/,
+};
+
+/** Asks the object about a file, and moves the bytes as it says. */
+async function file(objects, id, request, headers, files) {
+  const { url, method } = request;
+  const upload = method === "PUT";
+  const length = Number(headers.get("content-length") ?? NaN);
+  if (upload)
+    for (const name of ["content-length", "transfer-encoding", "expect"])
+      headers.delete(name);
+  const ask = (report) => {
+    headers.set(FILE, JSON.stringify(report));
+    return objects.get(id).fetch(new Request(url, { method, headers }));
+  };
+  /** The object can end while the bytes move. The next one knows the order. */
+  const tell = async (report) => {
+    for (let n = 1; ; n++) {
+      try {
+        const answer = await ask(report);
+        if (answer.status !== 503 || n === 4) return answer;
+        await answer.body?.cancel();
+      } catch (error) {
+        if (n === 4) throw error;
+      }
+      await new Promise((go) => setTimeout(go, n * 500));
+    }
+  };
+  const answer = await ask({
+    kind: "ask",
+    length: upload && Number.isSafeInteger(length) ? length : null,
+  });
+  const order = JSON.parse(answer.headers.get(FILE));
+  if (!order) return answer;
+  if (upload) {
+    const { name } = order;
+    let done;
+    try {
+      done = await receive(files, request.body, order, async () => {
+        const { status } = await tell({ kind: "moves", name });
+        if (status === 404) throw Error("the reservation ended");
+      });
+    } catch (error) {
+      console.error(`An upload ended early: ${error?.message ?? error}`);
+      await tell({ kind: "failed", name });
+      const [status, message] =
+        error instanceof Busy
+          ? [503, "Too many uploads without a size. Announce it, or wait"]
+          : [408, "The upload ended early"];
+      return Response.json(
+        { error: message },
+        { status, headers: { "cache-control": "no-store" } },
+      );
+    }
+    return tell({ kind: "done", name, ...done });
+  }
+  const found = await files.open(order.name);
+  if (found?.size !== order.size) {
+    console.error(`The bucket does not have the file ${order.name}`);
+    await found?.body.cancel();
+    return Response.json(
+      { error: "Internal error" },
+      { status: 500, headers: { "cache-control": "no-store" } },
+    );
+  }
+  const own = new Headers(answer.headers);
+  own.delete(FILE);
+  return new Response(found.body, { headers: own });
+}
+
 /** Gives the request to the object with this name. */
-export async function forward(request, env, name) {
+export async function forward(request, env, name, ctx) {
   const url = new URL(request.url);
   const headers = new Headers(request.headers);
   for (const name of [...headers.keys()])
@@ -193,7 +271,16 @@ export async function forward(request, env, name) {
   headers.set("x-forwarded-proto", url.protocol.slice(0, -1));
   const objects = env.SWITCHBOARD;
   try {
-    const object = objects.get(objects.idFromName(name));
+    const id = objects.idFromName(name);
+    const object = objects.get(id);
+    const bucket = env.PH_ATTACHMENTS;
+    if (bucket && FILES[request.method]?.test(url.pathname)) {
+      const files = new Files(bucket, id.toString());
+      const answer = file(objects, id, request, headers, files);
+      // The object also has to know it if the client left.
+      ctx.waitUntil(answer.catch(() => {}));
+      return await answer;
+    }
     // The bodies are streams in both directions.
     const answer = await object.fetch(new Request(request, { headers }));
     const ticket = answer.headers.get(STREAM);
@@ -225,6 +312,6 @@ export async function forward(request, env, name) {
 
 export default {
   /** The name comes from the deployment, and never from a caller. */
-  fetch: (request, env) =>
-    forward(request, env, env.PH_SWITCHBOARD_NAME || "switchboard"),
+  fetch: (request, env, ctx) =>
+    forward(request, env, env.PH_SWITCHBOARD_NAME || "switchboard", ctx),
 };

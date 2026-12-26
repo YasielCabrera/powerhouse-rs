@@ -1,7 +1,9 @@
 //! The server of one object.
 use crate::{
     alarm::{Armed, Timer},
-    exchange, log, models,
+    exchange,
+    files::{Bucket, Files},
+    log, models,
     sockets::Sockets,
     work::{Work, was_cut},
 };
@@ -15,6 +17,7 @@ use axum::{
 use futures::{StreamExt, future::join_all};
 use js_sys::{Array, Function, Reflect};
 use ph_api::socket::{ByHost, Connection, Events};
+use ph_attachments::{Order, Report, Service};
 use ph_rt::duty::{Budget, Changes, Duty, Next};
 use ph_runtime::{AppKey, Runtime};
 use ph_sdk::reactor::{Ending, Restarts};
@@ -38,6 +41,12 @@ const ACCOUNT: &str = "PH_ACCOUNT_CREDENTIAL";
 /// The Worker in front gets the ticket of an event stream in this header, and
 /// sends it back to open the socket for it. It removes the header of a caller.
 const STREAM: &str = "ph-stream";
+/// The Worker in front asks for an order about a file in this header, and gets
+/// the order in it. It removes the header of a caller too.
+const FILE: &str = "ph-file";
+/// Bytes of a removed file stay for this time, because the platform can take
+/// the database back to any moment of the last 30 days.
+const KEPT_DAYS: u32 = 35;
 
 #[wasm_bindgen]
 extern "C" {
@@ -66,6 +75,9 @@ extern "C" {
     /// The work that ran at that moment.
     #[wasm_bindgen(method, getter)]
     fn work(this: &Host) -> Option<String>;
+    /// The files of the object, if the deployment has a bucket.
+    #[wasm_bindgen(method, getter)]
+    fn files(this: &Host) -> Option<Files>;
     /// The sockets that are open at the start, as pairs of a name and a socket.
     #[wasm_bindgen(method, getter)]
     pub fn sockets(this: &Host) -> Array;
@@ -134,10 +146,26 @@ impl Server {
         let mut answer = match exchange::incoming(&request) {
             Ok(mut request) => {
                 request.extensions_mut().insert(ByHost);
-                match self.router.clone().oneshot(request).await {
+                if let Some(report) = request.headers_mut().remove(FILE) {
+                    let report = serde_json::from_slice::<Report>(report.as_bytes());
+                    let report = report.map_err(|e| JsError::new(&e.to_string()))?;
+                    request.extensions_mut().insert(report);
+                }
+                let mut answer = match self.router.clone().oneshot(request).await {
                     Ok(answer) => answer,
                     Err(never) => match never {},
+                };
+                // The Worker in front obeys these two, so no route may set them.
+                let order = answer.extensions_mut().remove::<Order>();
+                let headers = answer.headers_mut();
+                headers.remove(STREAM);
+                headers.remove(FILE);
+                if let Some(order) = order {
+                    let order = serde_json::to_string(&order).unwrap_or_default();
+                    let order = HeaderValue::from_str(&order);
+                    headers.insert(FILE, order.map_err(|e| JsError::new(&e.to_string()))?);
                 }
+                answer
             }
             Err(status) => status.into_response(),
         };
@@ -384,9 +412,22 @@ async fn open(
         timer: timer.clone(),
     }));
     let runtime = Runtime::assemble(parts).await?;
+    let files = host.files();
+    if files.is_none() && config.attachments.enabled {
+        tracing::warn!(
+            "the deployment has no R2 bucket with the binding PH_ATTACHMENTS, so this server has no attachments"
+        );
+    }
     let lacks_administrator = config.lacks_administrator();
     let mut parts = Parts::new(config, &runtime);
     parts.variables = Variables::new(move |name| read(name).map(Into::into));
+    parts.attachments = files.map(|files| {
+        let files = Arc::new(Bucket::new(files));
+        let mut service = Service::over(runtime.reactor().clone(), files);
+        service.kept_days = KEPT_DAYS;
+        service.follow_erasures();
+        service
+    });
     let services = Services::build(parts).await?;
     let permissions = &services.api.host;
     ensure!(

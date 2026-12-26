@@ -283,6 +283,7 @@ A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` f
 | --- | --- |
 | `SWITCHBOARD` | The namespace of the class `Switchboard` |
 | `PH_CONFIG` | The settings as JSON, like the file below |
+| `PH_ATTACHMENTS` | The R2 bucket for the attachments |
 | `PH_SWITCHBOARD_NAME` | The name of the object. The default is `switchboard` |
 
 ## Settings file
@@ -452,26 +453,26 @@ Who can use the server. See [choose the trust boundary](operations.md#choose-the
 
 ### `attachments`
 
-The files of documents. See [attachment limits](operations.md#attachment-limits) and [direct S3 uploads](operations.md#direct-s3-uploads). In a Worker: No meaning: a Worker does not store files yet.
+The files of documents. See [attachment limits](operations.md#attachment-limits) and [direct S3 uploads](operations.md#direct-s3-uploads).
 
 | Setting | Value | Default | In a Worker | Purpose |
 | --- | --- | --- | --- | --- |
-| `attachments.enabled` | `true` or `false` | `true` | No meaning: a Worker does not store files yet | Store and serve files. |
-| `attachments.bucket` | text |  | No meaning: a Worker does not store files yet | The S3 bucket for the files. |
-| `attachments.s3` | object |  | No meaning: a Worker does not store files yet | Let clients upload to S3 directly. |
-| `attachments.s3.endpoint` | text | Required | No meaning: a Worker does not store files yet | The address of the S3 service. |
-| `attachments.s3.region` | text | Required | No meaning: a Worker does not store files yet | The region of the bucket. |
-| `attachments.s3.prefix` | text | `"attachments"` | No meaning: a Worker does not store files yet | The start of each object name. |
-| `attachments.s3.forcePathStyle` | `true` or `false` | `false` | No meaning: a Worker does not store files yet | Put the bucket in the path and not in the host name. |
-| `attachments.directory` | path |  | No meaning: a Worker does not store files yet | The folder for the files. The default is `attachments` in `node.dataDir`. |
-| `attachments.maxBytes` | number | `268435456` | No meaning: a Worker does not store files yet | The largest file. |
-| `attachments.signingSecretEnv` | text | `"PH_ATTACHMENT_URL_SIGNING_SECRET"` | No meaning: a Worker does not store files yet | The variable with the secret that signs download links, at least 32 characters. |
-| `attachments.downloadTtlSeconds` | number | `3600` | No meaning: a Worker does not store files yet | How long a download link works. |
-| `attachments.reservationTtlSeconds` | number | `3600` | No meaning: a Worker does not store files yet | How long an upload can take to start or, with S3, to finish. |
-| `attachments.maxOpenReservations` | number | `1000` | No meaning: a Worker does not store files yet | Reservations that one account can have open. 0 turns the limit off. |
-| `attachments.maxAccountBytes` | number | `0` | No meaning: a Worker does not store files yet | Bytes that one account can store. 0 turns the limit off. |
-| `attachments.maxTotalBytes` | number | `0` | No meaning: a Worker does not store files yet | Bytes of all files together. 0 turns the limit off. |
-| `attachments.unusedDays` | number | `0` | No meaning: a Worker does not store files yet | Remove a file after this many days without a document that uses it. 0 keeps every file. |
+| `attachments.enabled` | `true` or `false` | `true` | Works | Store and serve files. |
+| `attachments.bucket` | text |  | Refused: the files are in the R2 bucket with the binding PH_ATTACHMENTS | The S3 bucket for the files. |
+| `attachments.s3` | object |  | Refused: the files are in the R2 bucket with the binding PH_ATTACHMENTS | Let clients upload to S3 directly. |
+| `attachments.s3.endpoint` | text | Required | Refused: the files are in the R2 bucket with the binding PH_ATTACHMENTS | The address of the S3 service. |
+| `attachments.s3.region` | text | Required | Refused: the files are in the R2 bucket with the binding PH_ATTACHMENTS | The region of the bucket. |
+| `attachments.s3.prefix` | text | `"attachments"` | Refused: the files are in the R2 bucket with the binding PH_ATTACHMENTS | The start of each object name. |
+| `attachments.s3.forcePathStyle` | `true` or `false` | `false` | Refused: the files are in the R2 bucket with the binding PH_ATTACHMENTS | Put the bucket in the path and not in the host name. |
+| `attachments.directory` | path |  | Refused: the files are in the R2 bucket with the binding PH_ATTACHMENTS | The folder for the files. The default is `attachments` in `node.dataDir`. |
+| `attachments.maxBytes` | number | `268435456` | Works | The largest file. |
+| `attachments.signingSecretEnv` | text | `"PH_ATTACHMENT_URL_SIGNING_SECRET"` | Works | The variable with the secret that signs download links, at least 32 characters. |
+| `attachments.downloadTtlSeconds` | number | `3600` | Works | How long a download link works. |
+| `attachments.reservationTtlSeconds` | number | `3600` | Works | How long an upload can take to start or, with S3, to finish. |
+| `attachments.maxOpenReservations` | number | `1000` | Works | Reservations that one account can have open. 0 turns the limit off. |
+| `attachments.maxAccountBytes` | number | `0` | Works | Bytes that one account can store. 0 turns the limit off. |
+| `attachments.maxTotalBytes` | number | `0` | Works | Bytes of all files together. 0 turns the limit off. |
+| `attachments.unusedDays` | number | `0` | Works | Remove a file after this many days without a document that uses it. 0 keeps every file. |
 
 ### `privacy`
 
