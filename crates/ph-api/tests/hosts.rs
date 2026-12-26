@@ -308,6 +308,60 @@ async fn a_host_can_open_the_sockets_itself() -> Result<()> {
     Ok(())
 }
 
+/// The first check stops in the middle, as the one of a subscription does while
+/// its connection waits for another check.
+#[test]
+async fn a_check_that_nobody_polls_holds_up_no_other() -> Result<()> {
+    use ph_api::gate::{AccessGate, Source, Verdict};
+    use ph_rt::time::{Duration, SystemTime, UNIX_EPOCH, timeout};
+    use tokio::sync::{Mutex, Notify, Semaphore};
+    struct Gate {
+        turn: Mutex<()>,
+        begun: Notify,
+        answers: Semaphore,
+    }
+    #[async_trait]
+    impl AccessGate for Gate {
+        async fn check(&self, _: &str) -> Verdict {
+            let _turn = self.turn.lock().await;
+            self.begun.notify_one();
+            let _answer = self.answers.acquire().await;
+            Verdict {
+                allowed: true,
+                source: Source::Gate,
+            }
+        }
+    }
+    const ACCOUNT: &str = "0x000000000000000000000000000000000000aaaa";
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let token = ph_identity::AppKey::generate().bearer(ACCOUNT, "eip155", 1, now, 120, None)?;
+    let claims = ph_identity::verify_bearer(&token, now, &Default::default())?;
+    let gate = Arc::new(Gate {
+        turn: Mutex::default(),
+        begun: Notify::new(),
+        answers: Semaphore::new(0),
+    });
+    let mut api = None;
+    let _router = open_api(
+        |host| {
+            host.access_gate = Some(gate.clone());
+            host.credentials.grant(&claims, None).map(drop)
+        },
+        &mut api,
+    )?;
+    let host = api.context("no API")?.host;
+    let identity = host.authenticate(Some(&token))?;
+    let mut first = Box::pin(host.admit(&identity));
+    tokio::select! {
+        done = &mut first => anyhow::bail!("nobody answered: {done:?}"),
+        () = gate.begun.notified() => {}
+    }
+    gate.answers.add_permits(1);
+    let second = timeout(Duration::from_secs(20), host.admit(&identity)).await;
+    second.context("the second check hangs")??;
+    first.await
+}
+
 /// A client with a token, whose credential ends while the host sleeps.
 #[test]
 async fn a_revoked_client_gets_no_event_after_a_sleep() -> Result<()> {
