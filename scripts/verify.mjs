@@ -43,7 +43,7 @@ const names = [
 // The parts of core, rust and worker. They let several machines share the work.
 const parts = {
   core: ["rust", "hosts"],
-  rust: ["servers", "crates"],
+  rust: ["servers", "apps", "crates"],
   worker: ["bundle", "cell"],
 };
 const partial = Object.values(parts).flat();
@@ -148,19 +148,36 @@ const source = profiles.has("source");
 const hosts = profiles.has("hosts");
 const packed = profiles.has("bundle");
 const cell = profiles.has("cell");
-// The tests of these two take as long as those of all other crates.
-const servers = ["ph-cli", "ph-switchboard"];
-const rust = profiles.has("servers") || profiles.has("crates");
-const tested = !profiles.has("crates")
-  ? servers.flatMap((name) => ["-p", name])
-  : profiles.has("servers")
-    ? ["--workspace"]
-    : ["--workspace", ...servers.flatMap((name) => ["--exclude", name])];
+// Each part takes about as long as the others. `crates` needs none of the crates
+// in the other two, which need most of each other.
+const rustParts = {
+  servers: ["ph-cli", "ph-switchboard"],
+  apps: [
+    "ph-desktop",
+    "ph-extensions",
+    "ph-privacy",
+    "ph-telemetry",
+    "ph-tracker",
+    "ph-window",
+    "ph-workflow",
+  ],
+};
+const rust = parts.rust.some((name) => profiles.has(name));
+const packages = (flag, wanted) =>
+  Object.entries(rustParts)
+    .filter(([name]) => profiles.has(name) === wanted)
+    .flatMap(([, names]) => names.flatMap((name) => [flag, name]));
+const tested = profiles.has("crates")
+  ? ["--workspace", ...packages("--exclude", false)]
+  : packages("-p", true);
+// Without `--tests`, Cargo also builds the examples, which take a tenth of the
+// time. Clippy checks them, and `hosts` builds and runs them.
+const everyTest = ["--all-features", "--tests"];
 // Cargo runs the ignored tests together only when all of their inputs exist.
 const ignored = rust && pg && source;
 // These need no guests, bundles or separate executables of the workspace.
 const onlyRust = [...profiles].every((name) =>
-  ["servers", "crates", "rust", "worker", "bundle", "cell"].includes(name),
+  ["rust", ...parts.rust, "worker", ...parts.worker].includes(name),
 );
 if (!values["no-build"]) {
   if (!onlyRust)
@@ -177,7 +194,7 @@ if (!values["no-build"]) {
   // Link the test binaries now. A later cargo test must not replace an
   // executable that another lane is starting.
   if (rust)
-    cargo("Workspace tests", "test", ...tested, "--all-features", "--no-run");
+    cargo("Workspace tests", "test", ...tested, ...everyTest, "--no-run");
 }
 // The TypeScript Reactor that follows a drive of the Worker loads it too.
 if (!values["no-build"] && (!onlyRust || cell))
@@ -246,15 +263,23 @@ if (profiles.has("crates") && process.platform !== "win32")
     ...portable.flatMap((name) => ["-p", name]),
   );
 lane = "rust";
-if (rust)
+if (rust) {
   cargo(
     "Rust workspace",
     "test",
     ...tested,
-    "--all-features",
+    ...everyTest,
     "--no-fail-fast",
     ...(ignored ? ["--", "--include-ignored"] : []),
   );
+  cargo(
+    "Examples in the documentation",
+    "test",
+    ...tested,
+    "--all-features",
+    "--doc",
+  );
+}
 if (hosts) {
   js("TypeScript", "node_modules/typescript/bin/tsc", "--noEmit");
   if (!ignored) {
