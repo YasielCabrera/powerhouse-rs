@@ -3,7 +3,7 @@
 use anyhow::{Result, bail};
 use ph_rt::{
     async_trait,
-    duty::{Budget, CancellationToken, Changes, Duty, Next, run},
+    duty::{Budget, CancellationToken, Changes, Duty, Next, Pass, Place, Turn, Turns, run},
     spawn,
     time::{Duration, Instant, SystemTime, sleep, timeout},
 };
@@ -195,4 +195,123 @@ async fn the_earlier_of_two_times_wins() {
     assert_eq!(change(Some(two)).or(change(Some(one))), change(Some(one)));
     assert_eq!(change(None).or(change(None)).at(), None);
     assert!(matches!(Next::after(Duration::MAX), Next::At(at) if at > two));
+}
+
+/// One process at a time has the turn. `now` is the one of this test.
+#[derive(Default)]
+struct Row {
+    now: Mutex<Option<Arc<Mine>>>,
+    free: Notify,
+    called: Mutex<Vec<String>>,
+}
+#[derive(Default)]
+struct Mine {
+    over: CancellationToken,
+    woken: Notify,
+    passes: AtomicUsize,
+    returned: AtomicBool,
+}
+#[async_trait]
+impl Turns for Row {
+    async fn take(&self, _: &str) -> Arc<dyn Turn> {
+        loop {
+            if let Some(turn) = self.now.lock().unwrap().take() {
+                return turn;
+            }
+            self.free.notified().await;
+        }
+    }
+    async fn wake(&self, duty: &str) {
+        self.called.lock().unwrap().push(duty.into());
+    }
+}
+#[async_trait]
+impl Turn for Mine {
+    fn over(&self) -> CancellationToken {
+        self.over.clone()
+    }
+    fn pass<'a>(&'a self, work: Pass<'a>) -> Pass<'a> {
+        self.passes.fetch_add(1, SeqCst);
+        work
+    }
+    async fn woken(&self) {
+        self.woken.notified().await
+    }
+    async fn give_back(&self) {
+        self.returned.store(true, SeqCst);
+    }
+}
+impl Row {
+    fn next(&self) -> Arc<Mine> {
+        let turn = Arc::new(Mine::default());
+        *self.now.lock().unwrap() = Some(turn.clone());
+        self.free.notify_one();
+        turn
+    }
+}
+
+#[test]
+async fn a_duty_of_the_store_runs_only_in_its_turn() {
+    let (duty, row) = (Arc::new(Script::default()), Arc::new(Row::default()));
+    let (changes, stop) = (Changes::default(), CancellationToken::new());
+    changes.share(row.clone());
+    let running = spawn({
+        let (duty, stop) = (duty.clone(), stop.clone());
+        let changes = changes.clone();
+        async move { run(&*duty, &changes, &stop).await }
+    });
+    // Work that arises here belongs to the process that has the turn.
+    duty.wake.notify_one();
+    timeout(SOON, async {
+        while row.called.lock().unwrap().is_empty() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*row.called.lock().unwrap(), ["script"]);
+    changes.tell();
+    assert_eq!(duty.passes.load(SeqCst), 0);
+
+    let first = row.next();
+    duty.reaches(1).await;
+    first.woken.notify_one();
+    duty.reaches(2).await;
+    assert_eq!(first.passes.load(SeqCst), 2);
+    first.over.cancel();
+    let second = row.next();
+    duty.reaches(3).await;
+    assert_eq!(second.passes.load(SeqCst), 1);
+    assert!(!duty.closed.load(SeqCst));
+
+    stop.cancel();
+    timeout(SOON, running).await.unwrap().unwrap().unwrap();
+    assert!(duty.closed.load(SeqCst));
+    // The other process had taken the first one.
+    assert!(!first.returned.load(SeqCst));
+    assert!(second.returned.load(SeqCst));
+}
+
+#[test]
+async fn a_duty_of_the_process_asks_for_no_turn() {
+    struct Here(AtomicBool);
+    #[async_trait]
+    impl Duty for Here {
+        fn name(&self) -> &str {
+            "here"
+        }
+        fn place(&self) -> Place {
+            Place::Process
+        }
+        async fn pass(&self, _: &Budget) -> Result<Next> {
+            self.0.store(true, SeqCst);
+            bail!("enough")
+        }
+    }
+    let changes = Changes::default();
+    changes.share(Arc::new(Row::default()));
+    let duty = Here(AtomicBool::new(false));
+    let ended = timeout(SOON, run(&duty, &changes, &CancellationToken::new())).await;
+    assert!(ended.unwrap().is_err());
+    assert!(duty.0.load(SeqCst));
 }

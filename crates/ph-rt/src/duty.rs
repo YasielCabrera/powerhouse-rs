@@ -20,6 +20,9 @@
 //!   [`Budget::stop`]. The pass then ends at the next good place, never inside
 //!   a commit.
 //! - A pass can come too early, too late or twice.
+//! - Several processes can share one store. Then only one of them runs the
+//!   duty at a time, see [`Turns`]. A duty that looks after the process itself
+//!   says so with [`Duty::place`].
 use crate::{
     async_trait,
     time::{Duration, Instant, SystemTime, sleep},
@@ -27,7 +30,7 @@ use crate::{
 };
 use anyhow::Result;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicU64, Ordering::Relaxed},
 };
 use tokio::sync::watch;
@@ -53,6 +56,48 @@ pub trait Duty: Send + Sync + 'static {
     async fn close(&self) -> Result<()> {
         Ok(())
     }
+    /// Where the duty runs when several processes share one store.
+    fn place(&self) -> Place {
+        Place::Store
+    }
+}
+
+/// Which processes run a duty, see [`Duty::place`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// One process for all of them, because the work is in the store.
+    Store,
+    /// Each process, because the work is in its memory or on its disk.
+    Process,
+}
+
+/// Decides which process runs a duty when several of them share one store.
+#[async_trait]
+pub trait Turns: Send + Sync + 'static {
+    /// Waits until it is the turn of this process, and gives up when nobody
+    /// waits any more.
+    async fn take(&self, duty: &str) -> Arc<dyn Turn>;
+    /// Something here made work for a duty that another process runs.
+    async fn wake(&self, duty: &str);
+}
+/// What a pass is on this platform.
+#[cfg(not(target_arch = "wasm32"))]
+pub type Pass<'a> = futures::future::BoxFuture<'a, Result<Next>>;
+/// What a pass is on this platform. In a browser it stays on one thread.
+#[cfg(target_arch = "wasm32")]
+pub type Pass<'a> = futures::future::LocalBoxFuture<'a, Result<Next>>;
+/// The time in which this process runs one duty.
+#[async_trait]
+pub trait Turn: Send + Sync + 'static {
+    /// Cancelled when another process can have the duty. A pass that still runs
+    /// then can commit nothing more.
+    fn over(&self) -> CancellationToken;
+    /// Runs one pass, so that its commits count only during this turn.
+    fn pass<'a>(&'a self, work: Pass<'a>) -> Pass<'a>;
+    /// Ends when another process called [`Turns::wake`] for the duty.
+    async fn woken(&self);
+    /// Another process can have the duty at once.
+    async fn give_back(&self);
 }
 
 /// When a duty is due again. [`Duty::woken`] can always be earlier.
@@ -256,16 +301,30 @@ pub async fn run_all(
 
 /// Tells the duties of this process that the log of the store grew. All clones
 /// are the same.
-#[derive(Clone, Debug, Default)]
-pub struct Changes(watch::Sender<()>);
+#[derive(Clone, Default)]
+pub struct Changes {
+    news: watch::Sender<()>,
+    turns: Arc<OnceLock<Arc<dyn Turns>>>,
+}
+impl std::fmt::Debug for Changes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shared = self.turns.get().is_some();
+        f.debug_struct("Changes").field("shared", &shared).finish()
+    }
+}
 impl Changes {
     /// Call this after each commit that adds to the log.
     pub fn tell(&self) {
-        self.0.send_replace(());
+        self.news.send_replace(());
     }
     /// Sees each change from now on. Several of them count as one.
     pub fn listen(&self) -> watch::Receiver<()> {
-        self.0.subscribe()
+        self.news.subscribe()
+    }
+    /// Other processes work with the same store, and `turns` decides who runs a
+    /// duty. Call this before the first duty runs. Only the first call counts.
+    pub fn share(&self, turns: Arc<dyn Turns>) {
+        let _ = self.turns.set(turns);
     }
 }
 
@@ -286,11 +345,66 @@ pub async fn settle(duty: &dyn Duty, budget: impl Fn() -> Budget) -> Result<Next
 ///
 /// A program with an open store and nothing else to pay for runs each duty like
 /// this, in a task of its own. So a long pass holds up no other duty.
+///
+/// If other processes share the store, this waits for the turn of this one.
 pub async fn run(duty: &dyn Duty, changes: &Changes, stop: &CancellationToken) -> Result<()> {
+    let shared = changes.turns.get();
+    match shared.filter(|_| duty.place() == Place::Store) {
+        Some(turns) => run_in_turn(duty, changes, stop, &**turns).await?,
+        None => run_here(duty, changes, stop, None).await?,
+    }
+    duty.close().await
+}
+async fn run_in_turn(
+    duty: &dyn Duty,
+    changes: &Changes,
+    stop: &CancellationToken,
+    turns: &dyn Turns,
+) -> Result<()> {
+    while !stop.is_cancelled() {
+        let turn = tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            turn = turns.take(duty.name()) => turn,
+            () = duty.woken() => {
+                turns.wake(duty.name()).await;
+                continue;
+            }
+        };
+        let (over, end) = (turn.over(), stop.child_token());
+        let work = run_here(duty, changes, &end, Some(&*turn));
+        tokio::pin!(work);
+        let ended = tokio::select! {
+            biased;
+            ended = &mut work => ended,
+            () = over.cancelled() => {
+                end.cancel();
+                work.await
+            }
+        };
+        // Without the turn the store refuses what the pass still had to write.
+        // The next turn does it.
+        if !over.is_cancelled() {
+            turn.give_back().await;
+            return ended;
+        }
+    }
+    Ok(())
+}
+async fn run_here(
+    duty: &dyn Duty,
+    changes: &Changes,
+    stop: &CancellationToken,
+    turn: Option<&dyn Turn>,
+) -> Result<()> {
     let mut news = changes.listen();
     while !stop.is_cancelled() {
         let budget = Budget::unlimited().stopped_by(stop.clone());
-        let next = match duty.pass(&budget).await {
+        let pass = match turn {
+            Some(turn) => turn.pass(duty.pass(&budget)).await,
+            None => duty.pass(&budget).await,
+        };
+        let next = match pass {
             Err(_) if stop.is_cancelled() => break,
             next => next?,
         };
@@ -299,10 +413,17 @@ pub async fn run(duty: &dyn Duty, changes: &Changes, stop: &CancellationToken) -
             continue;
         }
         let at = next.at();
+        let called = async {
+            match turn {
+                Some(turn) => turn.woken().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             () = stop.cancelled() => {}
             () = duty.woken() => {}
+            () = called => {}
             Ok(()) = news.changed(), if matches!(next, Next::Change(_)) => {}
             () = due(at.unwrap_or(SystemTime::UNIX_EPOCH)), if at.is_some() => {}
         }
@@ -310,7 +431,7 @@ pub async fn run(duty: &dyn Duty, changes: &Changes, stop: &CancellationToken) -
         // not reached, because a pass goes on with what the last one read.
         news.mark_unchanged();
     }
-    duty.close().await
+    Ok(())
 }
 
 #[cfg(test)]
