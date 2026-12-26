@@ -28,8 +28,10 @@ tracing.workspace = true
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 async-trait.workspace = true
 axum.workspace = true
+bytes.workspace = true
 js-sys = "0.3"
 ph-api = { path = "../ph-api", default-features = false }
+ph-attachments = { path = "../ph-attachments", default-features = false, features = ["routes"] }
 ph-model = { path = "../ph-model" }
 ph-model-js = { path = "../ph-model-js", features = ["quickjs"] }
 ph-packages = { path = "../ph-packages", features = ["quickjs"] }

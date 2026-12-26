@@ -11,11 +11,18 @@ import {
 import { createAttachmentClient } from "@powerhousedao/reactor-attachments/client";
 import type { AttachmentHash } from "@powerhousedao/reactor";
 
-const peer = spawn(
-  process.env.PH_ATTACHMENT_SERVER ?? "target/debug/examples/attachment_server",
-  [],
-  { stdio: ["pipe", "pipe", "inherit"] },
-);
+/** A server that runs already prints this line itself. */
+const running = process.argv[2];
+const peer = running
+  ? spawn("sh", ["-c", 'echo "$0"; read _', running], {
+      stdio: ["pipe", "pipe", "inherit"],
+    })
+  : spawn(
+      process.env.PH_ATTACHMENT_SERVER ??
+        "target/debug/examples/attachment_server",
+      [],
+      { stdio: ["pipe", "pipe", "inherit"] },
+    );
 const lines = createInterface({ input: peer.stdout });
 const exit = once(peer, "exit");
 try {

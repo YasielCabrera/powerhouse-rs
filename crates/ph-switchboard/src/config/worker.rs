@@ -27,6 +27,7 @@ const OBJECT: &str = "the documents are in the database of the object";
 const ONE_THREAD: &str = "an object has one thread";
 const NO_CODE: &str = "the code of packages does not run in a Worker yet";
 const NO_FILES: &str = "a Worker has no files, and it cannot install a package yet";
+const BUCKET: &str = "the files are in the R2 bucket with the binding PH_ATTACHMENTS";
 const NO_EXPORT: &str = "a Worker sends none yet. Read its log on the platform";
 
 /// Every setting that does not work, with the names of `docs/settings.md`. A
@@ -105,10 +106,9 @@ const MARKS: &[(&str, Mark)] = &[
         "authorization.offlineCredentials",
         OtherForm("it needs a server that only this computer reaches"),
     ),
-    (
-        "attachments",
-        NoMeaning("a Worker does not store files yet"),
-    ),
+    ("attachments.bucket", OtherForm(BUCKET)),
+    ("attachments.s3", OtherForm(BUCKET)),
+    ("attachments.directory", OtherForm(BUCKET)),
     ("mcp", NoMeaning("a Worker does not have the MCP tools yet")),
     (
         "ai.allowWithoutAuth",

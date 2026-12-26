@@ -198,7 +198,6 @@ await check(
     assert.deepEqual(
       [...warnings].map(([, name]) => name),
       [
-        "attachments",
         "extensionDatabase",
         "extensionDatabases",
         "extensionEnvironment",

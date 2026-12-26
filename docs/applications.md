@@ -309,7 +309,7 @@ server.close().await?;
 | --- | --- |
 | `config` | The parsed [settings](operations.md). Its section `node` has no effect, because the runtime has its own. |
 | `variables` | The secrets, with the names of the environment variables of the native server. The assembly never reads the environment. |
-| `attachments` | An open `ph_attachments::Service`. Without it, the server has no attachment routes. |
+| `attachments` | An open `ph_attachments::Service`. `Service::over` makes one for [another storage](#store-attachments-in-another-storage). Without it, the server has no attachment routes. |
 | `site` | An open Connect bundle. Without it, the server has no browser application. |
 | `packages` | Who runs the [code of packages](#run-the-code-of-packages). Without it, a package has only its models, and the log has a warning about that. |
 | `Parts::setup` | Adds subgraphs, processors, tasks and routes of the application, like `Builder::services`. |
@@ -318,6 +318,14 @@ server.close().await?;
 - [Call the work](#call-the-background-work) of `runtime.duties()` and of `server.duties()`. The assembly starts no task and no timer. It refuses settings that need them or a listener: `telemetry`, `errorReports`, `server.metricsAddress`, `server.connect`, `attachments.directory` and `attachments.bucket`.
 - Give each request the address of its caller as the extension `ph_api::Peer`. [A host without a listener](implementation.md#where-to-make-a-change) tells how to answer a WebSocket.
 - In WebAssembly, the MCP route is absent.
+
+### Store attachments in another storage
+
+Implement [`ph_attachments::Blobs`](../crates/ph-attachments/src/blobs.rs) and give it to `Service::over`. The service gives each upload a new name, keeps the names in the store of the Reactor, and never writes a name twice. So the storage needs no way to rename a file. `ph_attachments::Memory` is a complete example.
+
+- Set `kept_days` if somebody can take the database back to an earlier time. The bytes of a removed file then stay for this many days.
+- Call `follow_erasures` to delete the files of an erased document at once.
+- **A program in front of the server can move the bytes itself**, as the [Worker](worker.md#attachments) does. It adds `Report::Ask` to a request for a file as an extension. If the request is allowed, the answer has the extension `Order`, with the name and the size, and for an upload also the digest and the limits. After an upload, send the same request again with `Report::Done`, or with `Report::Failed`. **The server believes the size and the digest of a report.** So take a `Report` only from your own code, and never let a caller of the server write one.
 
 ### Run the code of packages
 

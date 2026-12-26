@@ -1,0 +1,134 @@
+//! The files of the server in the R2 bucket of the platform. Only the bytes
+//! that the server itself moves come through here, for example the ones of a
+//! peer. The Worker in front does the rest.
+use anyhow::{Result, anyhow};
+use bytes::Bytes;
+use futures::StreamExt;
+use js_sys::{Array, Reflect, Uint8Array};
+use ph_attachments::{Blobs, Listed, Opened, Writer};
+use send_wrapper::SendWrapper;
+use std::ops::Range;
+use wasm_bindgen::prelude::*;
+use web_sys::ReadableStream;
+
+#[wasm_bindgen]
+extern "C" {
+    /// `Files` of js/files.mjs.
+    pub type Files;
+    #[wasm_bindgen(method, catch)]
+    fn begin(this: &Files, name: &str, size: Option<f64>) -> Result<Upload, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    async fn open(
+        this: &Files,
+        name: &str,
+        offset: Option<f64>,
+        length: Option<f64>,
+    ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    async fn has(this: &Files, name: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    async fn remove(this: &Files, name: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    async fn list(this: &Files, cursor: Option<&str>) -> Result<JsValue, JsValue>;
+
+    type Upload;
+    #[wasm_bindgen(method, catch)]
+    async fn write(this: &Upload, block: Uint8Array) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    async fn end(this: &Upload) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    async fn abort(this: &Upload) -> Result<JsValue, JsValue>;
+}
+
+fn failed(error: JsValue) -> anyhow::Error {
+    let text = error.dyn_ref::<js_sys::Error>().map(|e| e.message());
+    let text = text.map_or_else(|| format!("{error:?}"), String::from);
+    anyhow!("the bucket failed: {text}")
+}
+fn field(value: &JsValue, name: &str) -> Result<JsValue> {
+    Reflect::get(value, &name.into()).map_err(failed)
+}
+
+pub struct Bucket(SendWrapper<Files>);
+impl Bucket {
+    pub fn new(files: Files) -> Self {
+        Self(SendWrapper::new(files))
+    }
+}
+#[async_trait::async_trait]
+impl Blobs for Bucket {
+    async fn begin(&self, size: Option<u64>) -> Result<Box<dyn Writer>> {
+        let name = uuid::Uuid::new_v4().to_string();
+        let upload = self.0.begin(&name, size.map(|size| size as f64));
+        Ok(Box::new(Part {
+            upload: SendWrapper::new(upload.map_err(failed)?),
+            name,
+        }))
+    }
+    async fn open(&self, name: &str, range: Option<Range<u64>>) -> Result<Option<Opened>> {
+        let offset = range.as_ref().map(|range| range.start as f64);
+        let length = range.map(|range| (range.end - range.start) as f64);
+        let found = SendWrapper::new(self.0.open(name, offset, length)).await;
+        let found = found.map_err(failed)?;
+        if found.is_null() {
+            return Ok(None);
+        }
+        let size = field(&found, "size")?.as_f64().unwrap_or_default() as u64;
+        let body: ReadableStream = field(&found, "body")?.unchecked_into();
+        let blocks = wasm_streams::ReadableStream::from_raw(body).into_stream();
+        let blocks = blocks.map(|block| {
+            let block = block.and_then(|block| block.dyn_into::<Uint8Array>());
+            Ok(Bytes::from(block.map_err(failed)?.to_vec()))
+        });
+        Ok(Some(Opened::new(size, SendWrapper::new(blocks))))
+    }
+    async fn exists(&self, name: &str) -> Result<bool> {
+        let found = SendWrapper::new(self.0.has(name)).await;
+        Ok(found.map_err(failed)?.is_truthy())
+    }
+    async fn delete(&self, name: &str) -> Result<()> {
+        let done = SendWrapper::new(self.0.remove(name)).await;
+        done.map(drop).map_err(failed)
+    }
+    async fn list(&self, after: Option<String>) -> Result<Listed> {
+        let page = SendWrapper::new(self.0.list(after.as_deref())).await;
+        let page = SendWrapper::new(page.map_err(failed)?);
+        let files = Array::from(&field(&page, "files")?);
+        let files = files.iter().map(|file| {
+            let file = Array::from(&file);
+            let (name, time) = (file.get(0).as_string(), file.get(1).as_f64());
+            Some((name?, time? as u64))
+        });
+        let files: Option<Vec<_>> = files.collect();
+        Ok(Listed {
+            files: files.ok_or_else(|| anyhow!("the bucket has a strange list"))?,
+            after: field(&page, "cursor")?.as_string(),
+        })
+    }
+}
+
+struct Part {
+    upload: SendWrapper<Upload>,
+    name: String,
+}
+#[async_trait::async_trait]
+impl Writer for Part {
+    async fn append(&mut self, block: Bytes) -> Result<()> {
+        let block = Uint8Array::from(&block[..]);
+        let done = SendWrapper::new(self.upload.write(block)).await;
+        done.map(drop).map_err(failed)
+    }
+    /// The service checked the digest of the blocks. The length is right too,
+    /// or R2 refuses the file.
+    async fn finish(self: Box<Self>, _hash: &str) -> Result<String> {
+        let done = SendWrapper::new(self.upload.end()).await;
+        if let Err(error) = done {
+            self.abort().await;
+            return Err(failed(error));
+        }
+        Ok(self.name)
+    }
+    async fn abort(self: Box<Self>) {
+        let _ = SendWrapper::new(self.upload.abort()).await;
+    }
+}
