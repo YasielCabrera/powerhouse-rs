@@ -5,11 +5,13 @@ const round = (value) => Number(value.toFixed(1));
 
 /**
  * Whether memory still grows late in a run. Caches fill at the start, so only
- * the second half counts, with the line that fits its samples best. A slow leak
- * passes a short run, because it adds too little there.
+ * the second half counts. Requests that wait for a slow disk need memory for a
+ * moment, so the line goes through the lowest sample of each fifth of it. A slow
+ * leak passes a short run, because it adds too little there.
  * @param {[number, number | undefined][]} samples seconds and MB
+ * @param {number} noise MB that a healthy run can add
  */
-export function growth(samples) {
+export function growth(samples, noise = 16) {
   const known = samples.filter(([, value]) => value !== undefined);
   if (known.length < 8) return undefined;
   const part = (from, to) =>
@@ -19,18 +21,23 @@ export function growth(samples) {
   const before = median(part(0.5, 0.75));
   const last = median(part(0.75, 1));
   const half = known.slice(known.length / 2);
-  const mean = (at) => half.reduce((sum, v) => sum + v[at], 0) / half.length;
+  const fifth = (i) => Math.floor((half.length * i) / 5);
+  const low = [0, 1, 2, 3, 4]
+    .map((i) => half.slice(fifth(i), fifth(i + 1)))
+    .filter((part) => part.length)
+    .map((part) => part.reduce((a, b) => (b[1] < a[1] ? b : a)));
+  const mean = (at) => low.reduce((sum, v) => sum + v[at], 0) / low.length;
   const [time, value] = [mean(0), mean(1)];
   const slope =
-    half.reduce((sum, [t, v]) => sum + (t - time) * (v - value), 0) /
-    half.reduce((sum, [t]) => sum + (t - time) ** 2, 0);
+    low.reduce((sum, [t, v]) => sum + (t - time) * (v - value), 0) /
+    low.reduce((sum, [t]) => sum + (t - time) ** 2, 0);
   const added = slope * (half.at(-1)[0] - half[0][0]);
   return {
     peakMb: round(Math.max(...known.map(([, value]) => value))),
     thirdQuarterMb: round(before),
     lastQuarterMb: round(last),
     mbPerHour: round(slope * 3600),
-    grows: added > before * 0.1 + 16,
+    grows: added > before * 0.1 + noise,
   };
 }
 
@@ -83,10 +90,10 @@ export function failures({
     found.push(
       `the server logged ${server.errorLines.length} errors, such as ${server.errorLines[0]}`,
     );
-  for (const name of ["server", "postgres", "clients"])
+  for (const name of ["used", "server", "postgres", "clients"])
     if (memory?.[name]?.grows)
       found.push(
-        `the memory of the ${name} grows: ${memory[name].thirdQuarterMb} MB, then ${memory[name].lastQuarterMb} MB, ${memory[name].mbPerHour} MB per hour`,
+        `the memory ${name === "used" ? "in use of the server" : `of the ${name}`} grows: ${memory[name].thirdQuarterMb} MB, then ${memory[name].lastQuarterMb} MB, ${memory[name].mbPerHour} MB per hour`,
       );
   return found;
 }
