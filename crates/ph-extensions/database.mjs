@@ -2,8 +2,6 @@
 // processes of a package can share a PGlite directory that allows one owner.
 // `database.rs` writes the settings to stdin. The process ends with stdin.
 import { createServer } from "node:net";
-import { createInterface } from "node:readline";
-import { once } from "node:events";
 import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -23,18 +21,19 @@ process.on("exit", () => {
   if (process.platform !== "win32" && config)
     rmSync(dirname(config.path), { recursive: true, force: true });
 });
-const lines = createInterface({ input: process.stdin });
 let config, database;
 let closing = false;
-// The host can go while the storage still opens. Nobody else would end this
-// process then, and it would keep the directory.
-lines.on("close", () => {
-  closing = true;
-  setTimeout(() => process.exit(1), CLOSE_MS).unref();
-  if (database) close();
-});
-const [first] = await once(lines, "line");
-config = JSON.parse(first);
+config = JSON.parse(
+  await new Promise((first) =>
+    // The host can go while the storage still opens. Nobody else would end this
+    // process then, and it would keep the directory.
+    readLines(process.stdin, first, () => {
+      closing = true;
+      setTimeout(() => process.exit(1), CLOSE_MS).unref();
+      if (database) close();
+    }),
+  ),
+);
 
 /** The package may only have the library through the Reactor packages. */
 async function load(name) {

@@ -100,6 +100,33 @@ async fn typescript_subgraph_processor_and_subscription_use_public_package_entry
     );
     Ok(())
 }
+/// These end a line for `node:readline`, and JSON can contain them as they are.
+#[tokio::test]
+async fn a_text_with_the_line_separators_of_unicode_arrives() -> Result<()> {
+    let text = "one\u{2028}two\u{2029}three\r";
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("package.mjs");
+    std::fs::write(
+        &path,
+        "export const same = (value) => value;
+        export const Echo = { name: 'echo', typeDefs: 'type Query { same(text: String!): String! }',
+          resolvers: { Query: { same: (_, { text }) => text } } };",
+    )?;
+    let path = path.to_str().unwrap();
+    let answer = execute_package(path, "same", vec![json!(text)], opts()).await?;
+    assert_eq!(answer, text);
+    let entry = PackageEntry::trusted(path, "Echo", "subgraph", Value::Null);
+    let graph = NodeGraph::open(entry, opts()).await?;
+    let api = ApiBuilder::new(Host::open(Reactor::memory(ph_examples::registry()?)?))
+        .graph(graph.clone())?
+        .build()?;
+    let query = Request::new("query ($text: String!) { same(text: $text) }")
+        .variables(async_graphql::Variables::from_json(json!({ "text": text })));
+    let answer = api.execute("echo", Identity::default(), query).await?;
+    ensure!(answer.errors.is_empty(), "{:?}", answer.errors);
+    assert_eq!(answer.data.into_json()?, json!({ "same": text }));
+    graph.close().await
+}
 #[tokio::test]
 async fn arbitrary_typescript_and_installed_npm_exports_and_limits() -> Result<()> {
     assert_eq!(

@@ -1,6 +1,8 @@
 //! The JavaScript of a process.
 use crate::Result;
 
+/// How a process reads its messages.
+const LINES: &str = include_str!("../../../ph-model-js/lines.mjs");
 /// What the parts of a package share, once per process.
 const SESSION: &str = concat!(
     include_str!("../../../ph-model-js/loader.mjs"),
@@ -48,11 +50,13 @@ const PART: &str = concat!(
 /// else runs in a worker, which can wait for an answer of the host.
 pub(super) fn source(kind: &str) -> Result<String> {
     if kind == "function" {
-        return Ok(format!("{SESSION}\n{PART}\nserve(async () => dispatch);"));
+        return Ok(format!(
+            "{LINES}\n{SESSION}\n{PART}\nserve(async () => dispatch);"
+        ));
     }
     let modules = serde_json::json!({"session": SESSION, "part": format!("{IMPORTS}{PART}")});
     Ok(format!(
-        "{}\nrun({}, {modules});",
+        "{LINES}\n{}\nrun({}, {modules});",
         include_str!("../../transport.mjs"),
         serde_json::to_string(include_str!("../../worker.mjs"))?,
     ))
