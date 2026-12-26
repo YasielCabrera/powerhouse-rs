@@ -1,0 +1,44 @@
+name: Release build
+
+# Builds the programs of a release and prints their sizes. It only builds:
+# nothing is published, and no file is kept.
+on:
+  schedule:
+    - cron: "11 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    # The last step of each program uses one processor for minutes.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Linux x64, runner: ubuntu-26.04 }
+          - { system: Linux arm64, runner: ubuntu-24.04-arm }
+          - { system: macOS arm64, runner: macos-26 }
+          - { system: Windows x64, runner: windows-2025 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+      - run: node scripts/release-build.mjs
