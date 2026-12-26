@@ -11,8 +11,8 @@ This repository is an unofficial Rust port of [Powerhouse](https://github.com/po
 ## Make a change
 
 1. Create a branch from `main`.
-2. Add a test that fails without your change.
-3. Test the crates you changed with `cargo test --locked -p <crate>`. A plain `cargo test` covers only the root demo package.
+2. Add a test that fails without your change. First look for a test that you can extend, and do not check the same behavior twice. The files in `tests/` of a crate are modules of one program. Name a new file in `tests/all.rs`.
+3. Test the crates you changed with `cargo test --locked -p <crate>`. For the tests of one file add `--test all <file>::`. A plain `cargo test` covers only the root demo package.
 4. Run `npm run format` and `npm run check`.
 5. If you changed the wire format, sync, signing, policy, replay or GraphQL, also run `npm run verify -- core interop`.
 6. Update the guide in `docs/` when behavior, a setting or a public API changes. The [settings reference](docs/settings.md) comes from the doc comments in the source, and a test fails until you generate it again. The page names the command.
@@ -28,9 +28,10 @@ Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml).
 | Licenses and sources of dependencies | `npm run dependencies -- policy` |
 | Rust tests | `npm run verify -- rust` |
 | Model hosts and contracts | `npm run verify -- hosts` |
-| Switchboard in a Durable Object | `npm run verify -- worker` |
+| Switchboard in a Durable Object | `npm run verify -- cell` |
+| Size of the Worker | `npm run verify -- bundle` |
 | Build on macOS arm64 | `cargo build --locked --workspace --all-features --bins --examples` |
-| Build and test on Windows x64 | The same command and `npm run verify -- rust` on Windows |
+| Build and test on Windows x64 | `npm run verify -- rust` on Windows |
 
 A pull request that changes the container image also starts the [container workflow](.github/workflows/container.yml). It is not part of `required`. Run `node scripts/container.mjs` for the same check. It needs Docker.
 

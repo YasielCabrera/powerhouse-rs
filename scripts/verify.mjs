@@ -40,8 +40,8 @@ const names = [
   "projects",
   "worker",
 ];
-// The two halves of core. They let two machines share its work.
-const halves = ["rust", "hosts"];
+// The halves of core and of worker. They let two machines share the work.
+const halves = ["rust", "hosts", "bundle", "cell"];
 if (values.help) {
   console.log(
     "Usage: node scripts/verify.mjs [" +
@@ -139,11 +139,13 @@ const pg = profiles.has("postgres");
 const source = profiles.has("source");
 const rust = profiles.has("core") || profiles.has("rust");
 const hosts = profiles.has("core") || profiles.has("hosts");
+const packed = profiles.has("worker") || profiles.has("bundle");
+const cell = profiles.has("worker") || profiles.has("cell");
 // Cargo runs the ignored tests together only when all of their inputs exist.
 const ignored = rust && pg && source;
 // These need no guests, bundles or separate executables of the workspace.
 const onlyRust = [...profiles].every((name) =>
-  ["rust", "worker"].includes(name),
+  ["rust", "worker", "bundle", "cell"].includes(name),
 );
 if (!values["no-build"]) {
   if (!onlyRust)
@@ -156,8 +158,7 @@ if (!values["no-build"]) {
       "--bins",
     );
   // The Worker exchanges files with a native server.
-  else if (profiles.has("worker"))
-    cargo("Native server", "build", "-p", "ph-switchboard");
+  else if (cell) cargo("Native server", "build", "-p", "ph-switchboard");
   // Link the test binaries now. A later cargo test must not replace an
   // executable that another lane is starting.
   if (rust)
@@ -170,7 +171,7 @@ if (!values["no-build"]) {
     );
 }
 // The TypeScript Reactor that follows a drive of the Worker loads it too.
-if (!values["no-build"] && (!onlyRust || profiles.has("worker")))
+if (!values["no-build"] && (!onlyRust || cell))
   cargo("Ledger", "build", "-p", "ledger", "--features", "guest", ...wasm);
 if (!values["no-build"] && !onlyRust) {
   cargo(
@@ -222,8 +223,9 @@ if (source && !ignored)
     "--ignored",
   );
 // One Cargo call, so that the crates share their dependencies. A check needs no
-// matching artifacts, so it also runs with --no-build.
-if (rust)
+// matching artifacts, so it also runs with --no-build. The answer is the same on
+// each system, and CI asks on Linux.
+if (rust && process.platform !== "win32")
   cargo(
     "Portable crates",
     "check",
@@ -253,9 +255,10 @@ if (hosts) {
       "-p",
       "ph-model-wasm",
       "--test",
-      "artifacts",
+      "all",
       "--",
       "--ignored",
+      "artifacts::",
     );
     cargo(
       "Host portability",
@@ -265,9 +268,10 @@ if (hosts) {
       "--features",
       "quickjs",
       "--test",
-      "portability",
+      "all",
       "--",
       "--ignored",
+      "portability::",
     );
     // With the features of the workspace build, Cargo compiles only the tests.
     cargo(
@@ -276,11 +280,11 @@ if (hosts) {
       "--workspace",
       "--all-features",
       "--test",
-      "activepieces",
-      "--test",
-      "workflow_pieces",
+      "all",
       "--",
       "--ignored",
+      "activepieces::",
+      "workflow_pieces::",
     );
   }
   play("Workflow client of the TypeScript editor", "workflow-client.mjs");
@@ -360,9 +364,10 @@ if (pg && !ignored) {
     "--features",
     "postgres",
     "--test",
-    "fleet",
+    "all",
     "--",
     "--include-ignored",
+    "fleet::",
   );
   cargo(
     "Extension databases",
@@ -370,19 +375,15 @@ if (pg && !ignored) {
     "-p",
     "ph-switchboard",
     "--test",
-    "relational",
-    "--test",
-    "package_access",
-    "--test",
-    "package_database",
-    "--test",
-    "startup_postgres",
-    "--test",
-    "identity_store",
-    "--test",
-    "fleet",
+    "all",
     "--",
     "--include-ignored",
+    "relational::",
+    "package_access::",
+    "package_database::",
+    "startup_postgres::",
+    "identity_store::",
+    "fleet::",
   );
   cargo(
     "TypeScript server in PostgreSQL",
@@ -390,9 +391,10 @@ if (pg && !ignored) {
     "-p",
     "ph-cli",
     "--test",
-    "server_import",
+    "all",
     "--",
     "--include-ignored",
+    "server_import::",
   );
 }
 lane = "peers";
@@ -493,9 +495,10 @@ if (source) {
       "-p",
       "ph-model-js",
       "--test",
-      "checkout",
+      "all",
       "--",
       "--ignored",
+      "checkout::",
     );
   add("Workflow input contract", node, ["interop/piece-props-contract.mjs"]);
   add("Workflow block forms", node, ["interop/block-forms.mjs"]);
@@ -513,9 +516,11 @@ if (profiles.has("versions"))
     "versions/matrix.mjs",
     "--reuse",
   );
-if (profiles.has("worker")) {
-  lane = BUILD;
-  const built = values["no-build"] ? ["--no-build"] : [];
+const built = values["no-build"] ? ["--no-build"] : [];
+lane = BUILD;
+if (packed)
+  js("Worker with a Switchboard", "crates/ph-worker/js/build.mjs", ...built);
+if (cell) {
   js(
     "Store in a Durable Object",
     "crates/ph-store-object/tests/workerd.mjs",
@@ -529,7 +534,6 @@ if (profiles.has("worker")) {
   );
   if (!values["no-build"])
     js("Routes in WebAssembly", "crates/ph-rt/tests/hosts.mjs", "ph-api");
-  js("Worker with a Switchboard", "crates/ph-worker/js/build.mjs", ...built);
   js(
     "Worker with the example models",
     "crates/ph-worker/js/build.mjs",
@@ -537,13 +541,19 @@ if (profiles.has("worker")) {
     ...built,
   );
   js("Edits in the Worker", "crates/ph-worker/tests/edit.mjs");
-  js("Models in the Worker", "crates/ph-worker/tests/models.mjs", ...built);
-  js("Crash of the Worker", "crates/ph-worker/tests/crash.mjs");
-  js("Alarm of the Worker", "crates/ph-worker/tests/alarm.mjs");
-  js("Crash loop in the Worker", "crates/ph-worker/tests/loop.mjs");
-  js("Host of the Worker", "crates/ph-worker/tests/host.mjs");
-  js("Files of the Worker", "crates/ph-worker/tests/files.mjs");
-  js("Subscriptions of the Worker", "crates/ph-worker/tests/sockets.mjs");
+  // Each of these has its own runtime, port and folder.
+  for (const [name, file, ...args] of [
+    ["Models in the Worker", "models", ...built],
+    ["Subscriptions of the Worker", "sockets"],
+    ["Host of the Worker", "host"],
+    ["Files of the Worker", "files"],
+    ["Crash of the Worker", "crash"],
+    ["Alarm of the Worker", "alarm"],
+    ["Crash loop in the Worker", "loop"],
+  ]) {
+    lane = "worker " + file;
+    js(name, `crates/ph-worker/tests/${file}.mjs`, ...args);
+  }
 }
 if (profiles.has("browser")) {
   lane = BUILD;
@@ -878,10 +888,14 @@ for (const signal of ["SIGINT", "SIGTERM"])
   });
 const order = new Map(tests.map((test, index) => [test, index]));
 let failed = false;
-/** The tests that Cargo ran, or nothing if one of its programs had none. */
-function executed(log) {
-  if (/^running 0 tests$/m.test(log)) return [];
-  return [...log.matchAll(/^test (.+) \.\.\. ok$/gm)].map(([, name]) => name);
+/** The tests that Cargo ran, or nothing if a file that was asked for had none. */
+function executed(log, args) {
+  const ran = [...log.matchAll(/^test (.+) \.\.\. ok$/gm)].map(
+    ([, name]) => name,
+  );
+  const files = args.filter((arg) => arg.endsWith("::"));
+  const all = files.every((file) => ran.some((name) => name.startsWith(file)));
+  return all ? ran : [];
 }
 async function runStep(test, overlapped) {
   const { name, bin, args, extra } = test;
@@ -922,7 +936,7 @@ async function runStep(test, overlapped) {
     child.on("exit", (code, signal) => finish(signal ? 128 : (code ?? 1)));
   });
   if (output) closeSync(output);
-  const ran = named && !status ? executed(readFileSync(log, "utf8")) : [];
+  const ran = named && !status ? executed(readFileSync(log, "utf8"), args) : [];
   if (named && !status && !ran.length) {
     console.error("Cargo ran none of the ignored tests of " + name);
     status = 1;
