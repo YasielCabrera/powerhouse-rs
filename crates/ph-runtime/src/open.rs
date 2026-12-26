@@ -185,7 +185,7 @@ impl Builder {
             cfg.check_storage().await?;
         }
         cfg.prepare_drives()?;
-        let models = cfg.models(self.registry, &self.loader).await?;
+        let models = cfg.models(self.registry, vec![], &self.loader).await?;
         let key = cfg.signing_key()?;
         // The other form needs the store, and only its writer may use it.
         let local = if self.trial && cfg.stores_identity() {

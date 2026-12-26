@@ -44,6 +44,11 @@ impl VerifiedPackage {
     pub fn directory(&self) -> &Path {
         &self.root
     }
+    /// Whether the files come from [`verify_files`]. They have no folder, and
+    /// they cannot change any more.
+    pub fn in_memory(&self) -> bool {
+        self.checks.in_memory
+    }
     pub fn approved_paths(&self) -> Vec<PathBuf> {
         self.bytes
             .keys()
@@ -208,6 +213,47 @@ pub fn verify(path: &Path) -> Result<VerifiedPackage> {
 pub fn verify_to_start(path: &Path) -> Result<(VerifiedPackage, Starting)> {
     let begin = Instant::now();
     let manifest = PackageManifest::read(path)?;
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| inaccessible(path, error))?;
+    let root = canonical
+        .parent()
+        .ok_or_else(|| ModelError::Invalid("missing package directory".into()))?;
+    let package = approve(manifest, Some(root), |path, limit| {
+        let path = resolve(root, path)?;
+        Ok((path.clone(), read(&path, limit)?))
+    })?;
+    package.checks.verified(begin);
+    let starting = package.checks.starting(Some(begin));
+    Ok((package, starting))
+}
+
+/// Verify a package whose files are not in a folder. `read` gives the bytes of
+/// a file from the storage that has them. Nothing of the package has run.
+pub fn verify_files(
+    manifest: &[u8],
+    read: impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<VerifiedPackage> {
+    let manifest: PackageManifest = serde_json::from_slice(manifest)
+        .map_err(|e| ModelError::Invalid(format!("invalid package manifest: {e}")))?;
+    approve(manifest, None, |path, limit| {
+        let bytes = read(path)?;
+        if bytes.len() as u64 > limit {
+            return Err(ModelError::Invalid(format!(
+                "file exceeds {limit} bytes: {path}"
+            )));
+        }
+        Ok((path.into(), bytes))
+    })
+}
+
+/// Compare everything with the manifest. `read` gives the place and the bytes
+/// of a file, up to a limit.
+fn approve(
+    manifest: PackageManifest,
+    root: Option<&Path>,
+    read: impl Fn(&str, u64) -> Result<(PathBuf, Vec<u8>)>,
+) -> Result<VerifiedPackage> {
     if !matches!(
         (manifest.format_version, manifest.node_tree.is_some()),
         (1, false) | (2, true)
@@ -224,25 +270,18 @@ pub fn verify_to_start(path: &Path) -> Result<(VerifiedPackage, Starting)> {
             "package needs a name and an entrypoint".into(),
         ));
     }
-    let canonical = path
-        .canonicalize()
-        .map_err(|error| inaccessible(path, error))?;
-    let root = canonical
-        .parent()
-        .ok_or_else(|| ModelError::Invalid("missing package directory".into()))?
-        .to_owned();
     let mut bytes = BTreeMap::new();
     let mut remaining = MAX_PACKAGE;
     let mut files = BTreeSet::new();
     for artifact in &manifest.artifacts {
-        let path = resolve(&root, &artifact.path)?;
-        if !files.insert(path.clone()) || !valid_digest(&artifact.sha256) {
+        let limit = remaining.min(MAX_ARTIFACT);
+        let (path, content) = read(&artifact.path, limit)?;
+        if !files.insert(path) || !valid_digest(&artifact.sha256) {
             return Err(ModelError::Invalid(format!(
                 "invalid or duplicate artifact {}",
                 artifact.path
             )));
         }
-        let content = read(&path, remaining.min(MAX_ARTIFACT))?;
         if sha256(&content) != artifact.sha256 {
             return Err(ModelError::Invalid(format!(
                 "digest mismatch for {}",
@@ -258,8 +297,15 @@ pub fn verify_to_start(path: &Path) -> Result<(VerifiedPackage, Starting)> {
                 "standalone package needs pinned npm project and lockfile".into(),
             ));
         }
-        tree.verify(&root)?;
+        let root = root.ok_or_else(|| {
+            ModelError::Unavailable(format!(
+                "the package {} needs its folder node_modules, and this server has no folders",
+                manifest.name
+            ))
+        })?;
+        tree.verify(root)?;
     }
+    let root = root.map(Path::to_owned).unwrap_or_default();
     let require_file = |file: &str| {
         if bytes.contains_key(file) {
             Ok(())
@@ -336,18 +382,16 @@ pub fn verify_to_start(path: &Path) -> Result<(VerifiedPackage, Starting)> {
         root.clone(),
         manifest.node_tree.clone(),
         manifest.artifacts.clone(),
+        root.as_os_str().is_empty(),
     );
-    checks.verified(begin);
-    let starting = checks.starting(Some(begin));
-    let package = VerifiedPackage {
+    Ok(VerifiedPackage {
         name: manifest.name.clone(),
         root,
         extensions,
         manifest,
         bytes,
         checks,
-    };
-    Ok((package, starting))
+    })
 }
 
 impl crate::Artifact {
