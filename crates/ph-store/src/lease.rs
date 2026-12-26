@@ -94,7 +94,32 @@ pub(crate) async fn read<S: Store + ?Sized>(store: &S, name: &str) -> Result<Opt
         .map_err(|_| StoreError::Invalid("invalid persisted lease".into()))
 }
 
-pub(crate) async fn acquire<S: Store + ?Sized>(
+/// A lease with the revision of its record, which stays after a release.
+pub async fn stored(store: &dyn Store, name: &str) -> Result<(u64, Option<Lease>)> {
+    let record = store.get(NAMESPACE, name).await?;
+    let lease = record.value.map(serde_json::from_value).transpose();
+    let lease = lease.map_err(|_| StoreError::Invalid("invalid persisted lease".into()))?;
+    Ok((record.revision, lease))
+}
+
+pub(crate) async fn scan<S: Store + ?Sized>(store: &S, prefix: &str) -> Result<Vec<Lease>> {
+    let mut leases: Vec<Lease> = vec![];
+    loop {
+        let after = leases.last().map(|lease| lease.name.clone());
+        let page = store.scan(NAMESPACE, prefix, after.as_deref(), 256).await?;
+        let last = page.len() < 256;
+        for entry in page {
+            let lease = serde_json::from_value(entry.value);
+            leases.push(lease.map_err(|_| StoreError::Invalid("invalid persisted lease".into()))?);
+        }
+        if last {
+            return Ok(leases);
+        }
+    }
+}
+
+/// The default of `Store::acquire_lease`, for a store that adds to it.
+pub async fn acquire<S: Store + ?Sized>(
     store: &S,
     name: &str,
     owner: &str,
