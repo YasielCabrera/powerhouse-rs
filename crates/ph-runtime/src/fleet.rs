@@ -67,9 +67,10 @@ const IDLE: Duration = Duration::from_secs(2);
 const MARGIN: Duration = Duration::from_millis(50);
 /// A store without commits for this time is idle.
 const QUIET: Duration = Duration::from_secs(10);
-/// The lease of an instance that was killed stays for this time. A computer
-/// that slept for less goes on as the same instance.
-const KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+/// The lease of an instance that was killed stays for this time. It says that
+/// somebody did the background work, see [`has_worker`]. The instance itself
+/// comes back under a new name.
+const KEPT: Duration = ABSENT.saturating_mul(2);
 /// How often a lease is written again when another instance was faster.
 const TRIES: usize = 64;
 
@@ -169,7 +170,8 @@ pub(crate) async fn leave(store: &dyn Store, lease: &Lease) -> ph_store::Result<
     let (_, writer) = stored_lease(store, NAME).await?;
     let now = store.now_ms().await?;
     let mut batch = Commit::default();
-    batch.release(lease);
+    // A platform starts and stops servers all day.
+    batch.retire(lease);
     if works(&lease.name) {
         note_worker(&mut batch, now, ABSENT);
     }
@@ -408,7 +410,7 @@ impl Fleet {
         for dead in &instances {
             if dead.expires_at_ms.saturating_add(KEPT.as_millis() as u64) < now {
                 let mut batch = Commit::default();
-                match self.store.commit(batch.remove_ended(dead).clone()).await {
+                match self.store.commit(batch.retire(dead).clone()).await {
                     // Another instance did it.
                     Err(error) if error.is_conflict() => {}
                     result => drop(result?),

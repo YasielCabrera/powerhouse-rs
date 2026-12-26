@@ -216,6 +216,51 @@ async fn a_duty_runs_in_one_instance_until_that_one_ends() -> Result<()> {
     Ok(())
 }
 
+/// A platform starts and stops servers all day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_thousand_starts_and_stops_leave_no_records_behind() -> Result<()> {
+    const STARTS: usize = 1000;
+    let (pg, dir) = (Cluster::start(), tempfile::tempdir()?);
+    let database = store(&pg.url()).await?;
+    let start = async |n: usize| -> Result<Runtime> {
+        let mut config = config(dir.path(), Instances::Many)?;
+        config.role = [Role::Requests, Role::All, Role::Background][n % 3];
+        Builder::new(config).store(database.clone()).open().await
+    };
+    let records = async || -> Result<BTreeSet<(String, String)>> {
+        let all = database.export().await?.records;
+        // A stop while a server takes a duty can leave the record of the duty.
+        // Each has only one, and the next server takes it over.
+        Ok(all
+            .into_iter()
+            .filter(|row| row.namespace != DUTIES)
+            .map(|row| (row.namespace, row.key))
+            .collect())
+    };
+    for n in 0..3 {
+        start(n).await?.close().await?;
+    }
+    let before = records().await?;
+    // Several at a time, as during a change of the load.
+    let next = AtomicUsize::new(0);
+    let several = (0..8).map(async |_| {
+        loop {
+            let n = next.fetch_add(1, SeqCst);
+            if n >= STARTS {
+                return anyhow::Ok(());
+            }
+            start(n).await?.close().await?;
+        }
+    });
+    try_join_all(several).await?;
+    let after = records().await?;
+    let new: Vec<_> = after.difference(&before).collect();
+    assert!(new.is_empty(), "{} records: {new:?}", new.len());
+    assert!(database.leases("runtime/instance/").await?.is_empty());
+    Ok(())
+}
+
 /// Two servers that only answer requests. A duty runs there only in a call, in
 /// one of them at a time, and never while a server with the work is there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
