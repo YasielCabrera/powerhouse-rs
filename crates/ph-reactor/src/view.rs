@@ -339,6 +339,13 @@ impl View {
         Ok(scopes)
     }
 
+    /// Whether this reader may see a document that has no rules.
+    pub(crate) async fn reads_unguarded(&self) -> Result<bool> {
+        let state = serde_json::json!({ GLOBAL: {}, AUTH: ph_policy::default_auth() });
+        let any = DocumentKey::main("any");
+        Ok(!self.scopes(&any, "", &state).await?.is_empty())
+    }
+
     /// The documents among these that this subject may see, without their
     /// content. It asks the same as `access`, with a small record of each.
     pub(crate) async fn may_read(&self, keys: &[DocumentKey]) -> Result<Vec<DocumentKey>> {

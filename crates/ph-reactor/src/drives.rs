@@ -2,7 +2,8 @@
 //! its work does not grow with the drive, and no document of a file is read.
 use crate::{
     Document, DocumentKey, DriveLayout, MAX_TRIES, View,
-    index::{CARD, Card, DRIVE, Drive, NAME, NODE, ORDER, Part, group, order_prefix, part_of},
+    index::{CARD, Card, DRIVE, Drive, NAME, NODE, ORDER, Part, Turns},
+    index::{group, order_prefix, part_of},
     index::{place, placed},
     over_limit,
 };
@@ -225,7 +226,7 @@ impl DrivePages<'_> {
                 let readable = self.view.readable(files.clone(), branch, &self.visible);
                 let readable = readable.await?;
                 parts.retain(|id, _| !files.contains(id) || readable.contains(id));
-                self.named(part, parts, readable).await
+                self.named(part, &parts, readable).await
             }
         }
     }
@@ -251,25 +252,18 @@ impl DrivePages<'_> {
     async fn named(
         &self,
         part: &str,
-        mut parts: BTreeMap<String, Part>,
+        parts: &BTreeMap<String, Part>,
         mut readable: BTreeSet<String>,
     ) -> Result<Vec<Node>> {
-        let (drive, branch) = (&self.document.header.id, &self.document.header.branch);
-        let mut nodes: Vec<_> = parts
-            .keys()
-            .filter_map(|id| self.shown(&parts, id))
-            .collect();
-        let model = &self.document.header.document_type;
-        if model == document_drive::ID {
+        let nodes = parts.keys().filter_map(|id| self.shown(parts, id));
+        let mut nodes: Vec<_> = nodes.collect();
+        if self.document.header.document_type == document_drive::ID {
             return Ok(nodes);
         }
-        let groups = nodes.iter().map(|node| {
-            let group = group(node.parent_folder.as_deref(), &node.name);
-            (group, node.id.clone())
-        });
         let mut asked = BTreeMap::<_, Vec<_>>::new();
-        for (group, id) in groups {
-            asked.entry(group).or_default().push(id);
+        for node in &mut nodes {
+            let group = group(node.parent_folder.as_deref(), &node.name);
+            asked.entry(group).or_default().push(node);
         }
         let ranges = asked.keys().map(|group| {
             let start = format!("{part}:{group}:");
@@ -280,50 +274,53 @@ impl DrivePages<'_> {
             }
         });
         let ranges: Vec<_> = ranges.collect();
-        let mut members = vec![BTreeSet::new(); ranges.len()];
+        let mut members = vec![BTreeMap::new(); ranges.len()];
         for (ranges, members) in ranges.chunks(256).zip(members.chunks_mut(256)) {
             let mut each = |index: usize, entry: ph_store::Entry| {
                 let id = entry.key[ranges[index].start.len()..].to_owned();
-                members[index].insert(id);
+                members[index].insert(id, entry.value);
             };
             self.view.reactor.store().visit(ranges, &mut each).await?;
         }
         // A node that never met another one has no number.
         let shared = asked.into_values().zip(members);
-        let shared: Vec<_> = shared.filter(|(_, members)| members.len() > 1).collect();
-        if shared.is_empty() {
-            return Ok(nodes);
-        }
-        let members: BTreeSet<_> = shared.iter().flat_map(|(_, members)| members).collect();
-        let missing = members.iter().filter(|id| !parts.contains_key(**id));
-        let missing: Vec<_> = missing.map(|id| (*id).clone()).collect();
-        parts.extend(self.parts(part, missing.into_iter()).await?);
-        parts.retain(|id, _| members.contains(id));
-        let files = parts.iter().filter(|(_, part)| part.rows.is_file());
-        let files: BTreeSet<_> = files.map(|(id, _)| id.clone()).collect();
-        readable.retain(|id| files.contains(id));
-        let others = files.difference(&readable).cloned().collect();
-        let children = self.view.children(others, branch, &self.visible).await?;
-        let mut children = children;
-        let known = readable
-            .iter()
-            .map(|id| DocumentKey::new(id, branch).storage_key());
-        let known: Vec<_> = known.collect();
-        let known: Vec<_> = known.iter().map(String::as_str).collect();
-        let mut cards = self.view.reactor.found::<Card>(CARD, &known).await?;
-        for (id, key) in readable.iter().zip(known) {
-            if let Some(child) = cards.remove(key).and_then(|(_, card)| card.child) {
-                children.insert(id.clone(), child);
+        let mut shared = shared
+            .filter(|(_, members)| members.len() > 1)
+            .map(|(nodes, members)| {
+                let members = members.into_iter();
+                let members = members.map(|(id, turns)| Ok((id, serde_json::from_value(turns)?)));
+                Ok((nodes, members.collect::<Result<BTreeMap<String, Turns>>>()?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Mostly the files have no rules, and one decision is for all of them.
+        let (mut guarded, mut others) = (BTreeSet::new(), vec![]);
+        for (id, turns) in shared.iter().flat_map(|(_, members)| members) {
+            match turns.guarded {
+                _ if turns.file.is_empty() || readable.contains(id) => {}
+                true => drop(guarded.insert(id.clone())),
+                false => others.push(id.clone()),
             }
         }
-        let steps = parts.values().flat_map(|part| &part.rows.steps);
-        let live = numbered(drive, ph_history::edges(model), steps, children);
-        let ids: BTreeSet<_> = shared.into_iter().flat_map(|(ids, _)| ids).collect();
-        for node in &mut nodes {
-            if ids.contains(&node.id)
-                && let Some(named) = live.node(&node.id)
-            {
-                node.name = named.name;
+        if !guarded.is_empty() {
+            let branch = &self.document.header.branch;
+            let guarded = self.view.readable(guarded, branch, &self.visible);
+            readable.extend(guarded.await?);
+        }
+        if !others.is_empty() && self.view.reads_unguarded().await? {
+            let others = others.into_iter();
+            readable.extend(others.filter(|id| (self.visible)(id) && self.view.permitted(id)));
+        }
+        for (nodes, members) in &mut shared {
+            let members = members.iter().map(|(id, turns)| {
+                let file = !turns.file.is_empty() && readable.contains(id);
+                let turns = if file { &turns.file } else { &turns.always };
+                (id.as_str(), turns.as_slice())
+            });
+            let mut names = numbered(members);
+            for node in nodes {
+                if let Some(name) = names.remove(node.id.as_str()) {
+                    node.name = name;
+                }
             }
         }
         Ok(nodes)

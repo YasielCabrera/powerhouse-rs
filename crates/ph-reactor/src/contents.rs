@@ -127,30 +127,42 @@ impl Reactor {
         Ok(false)
     }
 
-    /// The drives of an earlier version have their nodes in the state.
+    /// The document-drives of an earlier version have their nodes in the state,
+    /// and the names in a reactor-drive do not say how they got their numbers.
     pub(crate) fn begin_nodes(&self, batch: &mut Commit) {
         batch.put(SETTINGS, PREPARED, json!(""));
     }
-    /// Move these nodes to the entries of the links. Each commit is small. A
+    /// Give both types of drive their new entries. Each commit is small. A
     /// start after a stop continues, and other processes can do the same work.
     pub(crate) async fn separate_nodes(&self) -> Result<()> {
         let (_, after) = self.record::<String>(SETTINGS, PREPARED).await?;
         let Some(mut after) = after else {
             return Ok(());
         };
-        let drives = format!(":{}:", type_hash(document_drive::ID));
+        let kind = |id: &str| format!(":{}:", type_hash(id));
+        let (declares, links) = (kind(document_drive::ID), kind(ph_drive::DRIVE));
         loop {
             let start = (!after.is_empty()).then_some(after.as_str());
             let page = self.store().scan(TYPES, "", start, 512).await?;
             let Some(last) = page.last() else { break };
             let next = last.key.clone();
-            for row in page.iter().filter(|row| row.key.contains(&drives)) {
+            for row in page {
+                let declares = row.key.contains(&declares);
+                if !declares && !row.key.contains(&links) {
+                    continue;
+                }
                 let Some(name) = row.value.as_str() else {
                     continue;
                 };
+                let mut last = None;
                 loop {
-                    match self.readable(self.separate(name).await).await? {
-                        Ok(()) => break,
+                    let result = match declares {
+                        true => self.separate(name).await.map(|()| true),
+                        false => self.add_turns(name, &mut last).await,
+                    };
+                    match self.readable(result).await? {
+                        Ok(true) => break,
+                        Ok(false) => {}
                         Err(e) if conflict(&e) => continue,
                         Err(error) => {
                             // It stays as it is, also for its readers.
