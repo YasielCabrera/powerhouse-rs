@@ -2,63 +2,13 @@
 //! number, caller and listener set. Never dispatch callbacks under another
 //! caller's identity.
 use super::*;
-use futures::{Stream, future::poll_fn, task::AtomicWaker};
+use crate::calls::Listeners;
 use ph_api::Events;
-use ph_sdk::{ChangeFeed, ChangeSearch, DocumentChange};
 use std::{
-    pin::Pin,
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     task::Poll,
 };
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_stream::StreamMap;
-
-#[derive(Default)]
-pub(crate) struct Listeners {
-    feeds: Mutex<StreamMap<u64, ChangeFeed>>,
-    waiting: AtomicWaker,
-}
-impl Listeners {
-    pub(super) fn update(&self, ctx: &RequestContext, method: &str, args: &Value) -> Result<Value> {
-        let id = args["listener"].as_u64().context("invalid listener")?;
-        let mut feeds = self
-            .feeds
-            .lock()
-            .map_err(|_| anyhow::anyhow!("listener closed"))?;
-        if method == "events.close" {
-            feeds.remove(&id);
-        } else {
-            ensure!(method == "events.open", "unknown event method");
-            ensure!(
-                feeds.len() < 32 && !feeds.contains_key(&id),
-                "invalid subscription or listener limit exceeded"
-            );
-            let search = ChangeSearch::from_filters(&args["search"], &args["view"])?;
-            feeds.insert(id, ctx.changes(search)?);
-        }
-        drop(feeds);
-        self.waiting.wake();
-        Ok(Value::Null)
-    }
-    async fn next(&self) -> Result<(u64, DocumentChange)> {
-        poll_fn(|cx| {
-            self.waiting.register(cx.waker());
-            let mut feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
-            if feeds.is_empty() {
-                return Poll::Pending;
-            }
-            match Pin::new(&mut *feeds).poll_next(cx) {
-                Poll::Ready(Some((id, event))) => Poll::Ready(event.map(|e| (id, e))),
-                Poll::Ready(None) => Poll::Ready(Err(anyhow::anyhow!("document feed closed"))),
-                Poll::Pending => Poll::Pending,
-            }
-        })
-        .await
-    }
-}
 
 /// How many events the client asked for, and how many it has got.
 #[derive(Default)]
