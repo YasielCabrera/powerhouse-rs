@@ -71,19 +71,23 @@ export class Host {
       server: { publicUrl: PUBLIC, ...settings.server },
     };
     this.secrets = secrets;
+    /** Without it, the Worker has no bucket. */
+    this.files = true;
     /** For each request, for example a token. */
     this.headers = {};
     this.bindings = [];
   }
   async start() {
     this.server = await start({
-      data: this.disk,
+      data: join(this.disk, "objects"),
+      files: this.files && join(this.disk, "files"),
       settings: this.settings,
       secrets: this.secrets,
       worker: "test.js",
       examples: true,
       bindings: this.bindings,
       file: this.file,
+      port: this.port,
     });
   }
   /** Starts again with these packages. */
@@ -127,15 +131,19 @@ export class Host {
   }
   /** The jobs on the disk that did not end. The server must not run. */
   waiting() {
+    return this.rows("reactor.queue");
+  }
+  /** The keys of this namespace on the disk. The server must not run. */
+  rows(namespace) {
     const files = globSync("**/*.sqlite", { cwd: this.disk });
     return files.flatMap((file) => {
       const database = new DatabaseSync(join(this.disk, file));
       try {
         const query = `SELECT entry_key FROM ph_store_kv
-          WHERE namespace = 'reactor.queue' AND payload IS NOT NULL`;
+          WHERE namespace = ? AND payload IS NOT NULL`;
         const own = `SELECT 1 FROM sqlite_schema WHERE name = 'ph_store_kv'`;
         if (!database.prepare(own).get()) return [];
-        return database.prepare(query).all();
+        return database.prepare(query).all(namespace);
       } finally {
         database.close();
       }
@@ -209,8 +217,9 @@ export async function drive(host) {
 /** An account with a credential. Its token names the credential. */
 async function account() {
   const wallet = privateKeyToAccount(generatePrivateKey());
+  const storage = new MemoryKeyStorage();
   const keys = await new RenownCryptoBuilder()
-    .withKeyPairStorage(new MemoryKeyStorage())
+    .withKeyPairStorage(storage)
     .build();
   const credential = await buildAndSignCredential({
     signTypedData: (args) => wallet.signTypedData(args),
@@ -222,7 +231,12 @@ async function account() {
   const { address } = wallet;
   const token = async (expiresIn = 300) =>
     `Bearer ${await keys.getBearerToken(address, { expiresIn })}`;
-  return { address, credential, token };
+  /** The secrets of a server that acts for this account. */
+  const secrets = {
+    PH_RENOWN_PRIVATE_KEY: JSON.stringify(await storage.loadKeyPair()),
+    PH_ACCOUNT_CREDENTIAL: JSON.stringify(credential),
+  };
+  return { address, credential, token, secrets };
 }
 /** A service that confirms the credentials of two accounts. It forgets the
  * first one when `service.revoked` is true. */

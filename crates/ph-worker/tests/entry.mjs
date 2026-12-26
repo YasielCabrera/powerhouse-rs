@@ -188,9 +188,9 @@ export class Switchboard extends Base {
   }
 }
 export default {
-  fetch(request, env) {
+  fetch(request, env, ctx) {
     const name = request.headers.get("x-test-object");
-    if (name) return forward(request, env, name);
-    return worker.fetch(request, env);
+    if (name) return forward(request, env, name, ctx);
+    return worker.fetch(request, env, ctx);
   },
 };

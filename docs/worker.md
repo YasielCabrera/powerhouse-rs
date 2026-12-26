@@ -19,7 +19,7 @@ Open `http://127.0.0.1:4001/explorer`. The server listens only on this computer.
 | Option | Meaning |
 | --- | --- |
 | `--config FILE` | The [settings](settings.md) of a server as JSON |
-| `--data DIR` | The folder for the database and the key. The default is `.powerhouse-worker` |
+| `--data DIR` | The folder for the database, the attachments and the key. The default is `.powerhouse-worker` |
 | `--port NUMBER` | The default is 4001. Then also change the port of `server.publicUrl` in the settings |
 | `--secret NAME` | Gives this environment variable to the server as a secret. Repeat it for more |
 | `--examples` | Runs the build with the example models. First make it with `npm run build:worker -- --examples`, and set `node.examples` to `true` |
@@ -38,6 +38,7 @@ The Worker reads these bindings:
 | `PH_CONFIG` | JSON | The settings, with the names of a [settings file](settings.md) |
 | `PH_RENOWN_PRIVATE_KEY` | Secret | Required. The signing key, as [for a server with its identity in the store](operations.md#keep-the-identity-in-the-store) |
 | `PH_ACCOUNT_CREDENTIAL` | Secret | Optional. The signed credential of the account of the server, as JSON |
+| `PH_ATTACHMENTS` | R2 bucket | Optional. The bucket for the [attachments](#attachments). Without it, the server has no attachment routes, and its log has a warning |
 | `PH_SWITCHBOARD_NAME` | Text | Optional. The name of the object. The default is `switchboard`. **Another name is another, empty server** |
 
 Every other secret has the name of the [environment variable](settings.md#environment-variables) that the settings ask for. A secret in `PH_CONFIG` would be readable for everybody who can see the deployment.
@@ -79,6 +80,20 @@ These are the limits of requests. [Models of packages](#limits-of-a-model) have 
 - **Each object has its own instance of the program.** The platform can put several objects into one isolate, but the storage of one must never serve another.
 - **An error that the program cannot survive ends the object.** The waiting requests get the status 503 with the code `SERVER_RESTARTED`, and the next request starts a new object. An edit that got this answer may be stored. Read the document before you send it again.
 - **Background work needs no request.** It runs after each request and when the [alarm](#the-alarm) of the object comes. It deletes old job receipts, asks peers for changes, continues workflows and brings processors up to date. One round ends after 30 seconds at the latest, and the next alarm does the rest. A peer that does not answer can keep the object awake for this time, but it holds up no other work.
+
+### Attachments
+
+The bytes of a file are in an R2 bucket, and everything else about it is in the database of the object. The routes, the rights and the [settings](operations.md#attachment-limits) are the ones of a native server. `attachments.directory`, `attachments.bucket` and `attachments.s3` are refused, because the binding `PH_ATTACHMENTS` names the bucket.
+
+- **The bytes of a client never go through the object.** The object checks the account, the reservation and the limits, and gives the Worker in front an order for one name, one size and one digest. The Worker in front streams the body into the bucket and reports the end. The object checks this report before it accepts the file. A download works in the same way. Neither of them holds more than 5 MB of a file, and `server.limits.maxBodyBytes` does not count here. If the object ends in the middle, the upload goes on with the next one.
+- **An upload that fails leaves no bytes.** A wrong digest or size gets status 422, and a client that stops gets nothing stored. The reservation stays open until its time ends, as on a native server, so the client can try again. If the Worker in front ends in the middle, background work removes the rest after that time. Until then the upload counts for `maxAccountBytes` and `maxTotalBytes`.
+- **The platform limits the body of a request**, to 100 MB on its smaller plans. A larger upload fails before it reaches the server. A file that the server copies from a [peer](operations.md) does not have this limit, only the one in `attachments.maxBytes`.
+- Announce the size of an upload, in the reservation or as `Content-Length`. The TypeScript client does this. Only 8 uploads without a size can run at once in one isolate, and the next one gets status 503.
+- The server copies files to and from native servers and other Workers, in both directions.
+- The attachment client of TypeScript downloads with signed links. As on a native server, these need the secret `PH_ATTACHMENT_URL_SIGNING_SECRET`.
+- **The bytes of a removed file stay for 35 days**, because you can take the database of an object back to any moment of the last 30 days. Then its files are still there. Once a day the server compares the bucket with its database and deletes files that are older than 35 days and that it does not know.
+- **The erasure of a document deletes its files at once**, if no other document uses them. If you take the database back to a moment before the erasure, the document returns without these files.
+- Each object has its own folder in the bucket, `files/<id of the object>/`, so several can share one. Do not write into this folder, and set no lifecycle rule for it.
 
 ### Subscriptions while the object sleeps
 
@@ -155,7 +170,8 @@ The clock of an object stands still while code runs. So the server counts the wo
 
 ## What does not work yet
 
-- Attachments, the MCP route, the Connect site, metrics at an address of their own, traces and error reports.
+- Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
+- The MCP route, the Connect site, metrics at an address of their own, traces and error reports.
 - Packages from a registry, and code of packages that needs Node: models that cannot run in QuickJS, processors, subgraphs and workflow pieces.
 - Commands of `ph-rs` that open a data directory, and with them the backup.
 
@@ -181,6 +197,8 @@ These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd`
 | Memory of the program | 16.4 MB after a start, 17.4 MB after 1,000 edits |
 | Rows of the database for one edit, with the work after it | 24 written and 51 read, and 2 changes of the alarm |
 | Rows of the database for one open subscription | None, or 1 when it opens and 1 when it ends if it is larger than 16 KB |
+| Upload and download of 90 MB | The memory of the program grows by 0.1 MB |
+| Rows of the database for one file | Reservation: 8 written and 8 read. Upload: 14 and 20. Download: 2 and 16 |
 | Sleep after the last event | Between 9 and 10 seconds later |
 | Growth of the database | About 3 KB for each edit |
 
@@ -205,4 +223,5 @@ The second row grows with the document, because the server hashes the whole stat
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
 - [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, another `Host`, the settings of a native server, a start without a key or an administrator, streams, limits, sign-in, a drive that two Workers keep in sync, and peers that never answer.
+- [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server. It also uses the attachment client of TypeScript, and a TypeScript Reactor that follows a drive with files.
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.
