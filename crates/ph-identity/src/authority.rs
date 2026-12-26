@@ -124,9 +124,10 @@ impl RemoteGrant {
 }
 
 impl Inner {
-    async fn save(&self) {
-        if let Some(keep) = self.keep.get() {
-            keep.save().await;
+    async fn save(&self) -> bool {
+        match self.keep.get() {
+            Some(keep) => keep.save().await,
+            None => true,
         }
     }
     /// Keep what the authority confirmed and drop what it refused. Only while
@@ -192,9 +193,10 @@ impl Authority {
     }
     /// Try once more to write the changes of the kept credentials that the
     /// store does not have yet. A host calls this before it stops, because the
-    /// next start could accept a revoked credential during an outage.
-    pub async fn flush(&self) {
-        self.0.save().await;
+    /// next start could accept a revoked credential during an outage. False if
+    /// the store still does not have all of them.
+    pub async fn flush(&self) -> bool {
+        self.0.save().await
     }
     fn slot(&self, key: &Binding) -> Result<Arc<Slot>> {
         let mut index = self

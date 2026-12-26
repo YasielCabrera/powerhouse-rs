@@ -1,0 +1,155 @@
+//! The work of a runtime that no request asks for.
+use crate::{Reactor, Runtime};
+use anyhow::Result;
+use ph_identity::Authority;
+use ph_reactor::Pruning;
+use ph_rt::duty::{Budget, Duty, Next};
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::sync::watch;
+
+/// The name in the log, which filters of operators use.
+const LOG: &str = "ph_runtime";
+
+impl Runtime {
+    /// The background work of this runtime in passes. A host that called
+    /// [`Runtime::assemble`] runs them, for example with `ph_rt::duty::run_all`
+    /// or from an alarm. Empty after `Builder::open`, which does this itself.
+    pub fn duties(&self) -> Vec<Arc<dyn Duty>> {
+        self.duties.clone()
+    }
+    /// They hold the reactor and not the session, so they go on after a change
+    /// of the account.
+    pub(crate) fn background(&self) -> Vec<Arc<dyn Duty>> {
+        let reactor = self.reactor();
+        let mut duties: Vec<Arc<dyn Duty>> = vec![
+            Arc::new(Receipts {
+                reactor: reactor.clone(),
+                place: Mutex::default(),
+            }),
+            Arc::new(Jobs {
+                reactor: reactor.clone(),
+                regained: Mutex::new(self.regained()),
+                behind: AtomicBool::new(false),
+            }),
+        ];
+        if let Some(authority) = &self.authority {
+            duties.push(Arc::new(Kept(authority.clone())));
+        }
+        duties
+    }
+}
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) const RECEIPTS: &str = "powerhouse/receipts";
+/// Deletes expired job receipts.
+struct Receipts {
+    reactor: Reactor,
+    place: Mutex<(Pruning, usize)>,
+}
+impl Receipts {
+    const INTERVAL: Duration = Duration::from_secs(60 * 60);
+}
+#[ph_rt::async_trait]
+impl Duty for Receipts {
+    fn name(&self) -> &str {
+        RECEIPTS
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let (mut place, mut count) = std::mem::take(&mut *lock(&self.place));
+        loop {
+            let rows = budget.page(256);
+            match self.reactor.prune_page(&mut place, rows).await {
+                Ok(removed) => count += removed,
+                Err(e) => {
+                    tracing::warn!(target: LOG, "expired job receipts were not deleted: {e:#}");
+                    break;
+                }
+            }
+            if place.is_done() {
+                break;
+            }
+            budget.item();
+            budget.rows(rows as usize);
+            if budget.spent() {
+                *lock(&self.place) = (place, count);
+                return Ok(Next::Now);
+            }
+        }
+        if count > 0 {
+            tracing::debug!(target: LOG, count, "deleted expired job receipts");
+        }
+        Ok(Next::after(Self::INTERVAL))
+    }
+}
+
+/// Runs the jobs that an outage of the store interrupted. A start has done this
+/// already, so without an outage it only tells the host to wake up as long as a
+/// job of this process waits for another attempt. A host that ended meanwhile
+/// goes on with the job when it starts.
+struct Jobs {
+    reactor: Reactor,
+    regained: Mutex<watch::Receiver<u64>>,
+    behind: AtomicBool,
+}
+impl Jobs {
+    const RETRY: Duration = Duration::from_secs(1);
+    const LOOK: Duration = Duration::from_secs(5);
+}
+#[ph_rt::async_trait]
+impl Duty for Jobs {
+    fn name(&self) -> &str {
+        "powerhouse/jobs"
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        // In one step, so that no other outage gets lost.
+        let news = lock(&self.regained).borrow_and_update().has_changed();
+        if news || self.behind.swap(false, Relaxed) {
+            budget.item();
+            if let Err(e) = self.reactor.recover().await {
+                tracing::warn!(target: LOG, "accepted writes still wait after the outage: {e:#}");
+                if ph_sdk::reactor::is_outage(&e) {
+                    self.behind.store(true, Relaxed);
+                    return Ok(Next::after(Self::RETRY));
+                }
+            }
+            // A commit without an answer can have reached the store.
+            self.reactor.growth().tell();
+        }
+        Ok(match self.reactor.is_busy() {
+            true => Next::change_within(Self::LOOK),
+            false => Next::Change(None),
+        })
+    }
+    async fn woken(&self) {
+        let mut regained = lock(&self.regained).clone();
+        if regained.changed().await.is_err() {
+            // This host has no outages.
+            std::future::pending().await
+        }
+    }
+}
+
+/// Writes the kept credentials that the store could not take before.
+struct Kept(Authority);
+#[ph_rt::async_trait]
+impl Duty for Kept {
+    fn name(&self) -> &str {
+        "powerhouse/credentials"
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        budget.item();
+        Ok(match self.0.flush().await {
+            true => Next::Change(None),
+            false => Next::after(Duration::from_secs(10)),
+        })
+    }
+}

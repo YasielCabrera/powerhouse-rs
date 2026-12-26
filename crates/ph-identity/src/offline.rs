@@ -226,13 +226,14 @@ impl Keep {
         state.behind = true;
     }
     /// Write the changes to the store. After a failure they wait for the next
-    /// call, because memory still decides correctly.
-    pub async fn save(&self) {
+    /// call, because memory still decides correctly. True if the store has
+    /// everything.
+    pub async fn save(&self) -> bool {
         let Place::Store(store, turn) = &self.place else {
-            return;
+            return true;
         };
         if self.state().waiting.is_empty() {
-            return;
+            return true;
         }
         let _turn = turn.lock().await;
         let mut commit = Commit::default();
@@ -249,7 +250,7 @@ impl Keep {
             commit.changes.push((KEPT.into(), key_of(name), row));
         }
         if names.is_empty() {
-            return;
+            return true;
         }
         let saved = store.commit(commit.clone()).await;
         let mut state = self.state();
@@ -272,6 +273,7 @@ impl Keep {
                 }
             }
         }
+        state.waiting.is_empty()
     }
 
     /// The authority confirmed this credential now.

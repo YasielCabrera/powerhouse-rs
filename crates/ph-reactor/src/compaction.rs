@@ -24,6 +24,22 @@ pub struct Compaction {
     pub receipts: usize,
 }
 
+/// Where [`Reactor::prune_page`] goes on.
+#[derive(Clone, Debug, Default)]
+pub struct Pruning {
+    /// The time before which receipts are old, and the batches that had an
+    /// unfinished job at the start.
+    round: Option<(i64, BTreeSet<String>)>,
+    after: Option<String>,
+    done: bool,
+}
+impl Pruning {
+    /// Whether all receipts were looked at.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
 impl Reactor {
     /// Convert the records of earlier versions, and delete job receipts whose
     /// retention time ended.
@@ -83,21 +99,36 @@ impl Reactor {
     /// action. A batch keeps its receipts until all its jobs finished, because
     /// a waiting job reads the receipts that it depends on.
     pub async fn prune_receipts(&self, stop: impl Fn() -> bool) -> Result<usize> {
-        let Some(retention) = self.config().job_retention else {
+        let mut place = Pruning::default();
+        let mut removed = 0;
+        while !stop() && !place.done {
+            removed += self.prune_page(&mut place, 256).await?;
+        }
+        Ok(removed)
+    }
+    /// As [`Reactor::prune_receipts`], but look at one page of this many
+    /// receipts. `place` is where the next call goes on. A caller that loses it
+    /// begins again, and finds the rest.
+    pub async fn prune_page(&self, place: &mut Pruning, rows: u32) -> Result<usize> {
+        let (Some(retention), false) = (self.config().job_retention, place.done) else {
+            place.done = true;
             return Ok(0);
         };
-        let now = parse_millis(&timestamp())?;
-        let cutoff = now.saturating_sub(i64::try_from(retention.as_millis())?);
-        // Only one admission adds jobs to a batch, so this set cannot grow.
-        let unfinished = self.unfinished_batches().await?;
-        let mut removed = 0;
-        let mut after: Option<String> = None;
+        let (cutoff, unfinished) = match &place.round {
+            Some(round) => round,
+            None => {
+                let now = parse_millis(&timestamp())?;
+                let cutoff = now.saturating_sub(i64::try_from(retention.as_millis())?);
+                // Only one admission adds jobs to a batch, so this set cannot
+                // grow for the jobs before that time.
+                let unfinished = self.unfinished_batches().await?;
+                place.round.insert((cutoff, unfinished))
+            }
+        };
         let mut conflicts = 0;
         loop {
-            if stop() {
-                return Ok(removed);
-            }
-            let page = self.store().scan(JOB, "", after.as_deref(), 256).await?;
+            let after = place.after.as_deref();
+            let page = self.store().scan(JOB, "", after, rows).await?;
             let last = page.last().map(|row| row.key.clone());
             let mut done = last.is_none();
             let mut batch = Commit::default();
@@ -106,7 +137,7 @@ impl Reactor {
             for row in page {
                 let job: Job = serde_json::from_value(row.value)?;
                 // Job ids sort by admission, and no job finishes before that.
-                if parse_millis(&job.created_at)? > cutoff {
+                if parse_millis(&job.created_at)? > *cutoff {
                     done = true;
                     break;
                 }
@@ -114,7 +145,7 @@ impl Reactor {
                     continue;
                 };
                 if !matches!(job.status, JobStatus::ReadReady | JobStatus::Failed)
-                    || parse_millis(completed)? > cutoff
+                    || parse_millis(completed)? > *cutoff
                     || unfinished.contains(&job.meta.batch_id)
                 {
                     continue;
@@ -141,12 +172,10 @@ impl Reactor {
                     }
                     result => result?,
                 }
-                removed += count;
             }
-            if done {
-                return Ok(removed);
-            }
-            after = last;
+            place.done = done;
+            place.after = last;
+            return Ok(count);
         }
     }
 

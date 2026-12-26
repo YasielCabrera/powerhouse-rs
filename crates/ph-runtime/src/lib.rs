@@ -6,6 +6,7 @@
 //! which is also the start of a host without a disk or processes. Such a host
 //! leaves the feature `native` out and makes the [`Parts`] itself.
 mod authority;
+mod background;
 pub use authority::{Renown, Source as RenownSource};
 mod account;
 mod assemble;
@@ -55,7 +56,10 @@ pub use ph_attachments as attachments;
 pub use ph_identity::{AppKey, Claims, Credentials};
 pub use ph_packages::{ModelLimits, PackageLimits};
 pub use ph_reactor::keyframes::Settings as KeyframeSettings;
-use ph_rt::time::{SystemTime, UNIX_EPOCH};
+use ph_rt::{
+    duty::Duty,
+    time::{SystemTime, UNIX_EPOCH},
+};
 pub use ph_sdk::{self as sdk, CancellationToken, Client, Reactor, Registry};
 pub use ph_sdk::{FeatureFlags, Protocol, ReplayOptions};
 pub use ph_store::{Snapshot, Store};
@@ -377,6 +381,7 @@ pub struct Runtime {
     native: Option<Box<open::Native>>,
     writing: writer::Writing,
     session: CancellationToken,
+    duties: Vec<Arc<dyn Duty>>,
 }
 
 /// What a server prints when `Runtime::lost` ends it.

@@ -6264,6 +6264,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "dunce",
+ "futures",
  "hex",
  "ph-attachment-sync",
  "ph-attachments",

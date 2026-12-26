@@ -1,16 +1,16 @@
 //! The start of a native program: it reads the files, opens the database, takes
 //! the lease, and then assembles the runtime.
 use crate::{
-    CancellationToken, Catalog, Config, Parts, Reactor, Registry, Runtime, Store, load_packages,
-    management, owner, writer::Writing,
+    CancellationToken, Catalog, Config, Parts, Registry, Runtime, Store, load_packages, management,
+    owner, writer::Writing,
 };
 use anyhow::{Result, ensure};
 use ph_identity::Records;
 use ph_packages::PackageLoader;
+use ph_rt::duty;
 use ph_sdk::reactor::SignerTrust;
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::watch;
 
 /// The name in the log, which filters of operators use.
 const LOG: &str = "ph_runtime";
@@ -19,12 +19,13 @@ const LOG: &str = "ph_runtime";
 pub(crate) struct Native {
     pub recipe: Recipe,
     owner: owner::Owner,
-    cleanup: Cleanup,
+    background: Background,
 }
 impl Native {
-    /// Wait until the deletion of receipts ended. The session is over.
+    /// End the background work, and wait until its last commit is done.
     pub async fn stop(mut self) -> owner::Owner {
-        let _ = (&mut self.cleanup.task).await;
+        self.background.stop.cancel();
+        let _ = (&mut self.background.task).await;
         self.owner
     }
 }
@@ -38,58 +39,40 @@ pub(crate) struct Recipe {
     pub trust: Option<Arc<dyn SignerTrust>>,
 }
 
-/// Deletes expired job receipts while the runtime is open, and runs the jobs
-/// that an outage of the store interrupted. Dropping it asks the task to stop
-/// before the next commit, never inside one.
-struct Cleanup {
+/// Runs the duties of the runtime while it is open. A stop ends them before the
+/// next commit, never inside one.
+struct Background {
     task: tokio::task::JoinHandle<()>,
     stop: CancellationToken,
 }
-impl Cleanup {
+impl Background {
+    /// A program with a short life leaves the old receipts alone.
     const FIRST: Duration = Duration::from_secs(60);
-    const INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-    fn start(
-        reactor: Reactor,
-        mut regained: watch::Receiver<u64>,
-        session: &CancellationToken,
-    ) -> Self {
-        let stop = session.child_token();
-        let stopped = stop.clone();
-        let task = tokio::spawn(async move {
-            let mut next = tokio::time::Instant::now() + Self::FIRST;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = stopped.cancelled() => return,
-                    _ = tokio::time::sleep_until(next) => {}
-                    Ok(()) = regained.changed() => {
-                        if let Err(e) = reactor.recover().await {
-                            tracing::warn!(target: LOG, "accepted writes still wait after the outage: {e:#}");
-                            if ph_sdk::reactor::is_outage(&e) {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                                regained.mark_changed();
-                            }
-                        }
-                        continue;
-                    }
+    fn start(runtime: &Runtime) -> Self {
+        let stop = CancellationToken::new();
+        let changes = runtime.reactor().growth().clone();
+        let runs = runtime.background().into_iter().map(|duty| {
+            let (stop, changes) = (stop.clone(), changes.clone());
+            async move {
+                let first = tokio::time::sleep(Self::FIRST);
+                let waits = duty.name() == crate::background::RECEIPTS;
+                if waits && stop.run_until_cancelled(first).await.is_none() {
+                    return;
                 }
-                match reactor.prune_receipts(|| stopped.is_cancelled()).await {
-                    Ok(0) => {}
-                    Ok(count) => {
-                        tracing::debug!(target: LOG, count, "deleted expired job receipts")
-                    }
-                    Err(e) => {
-                        tracing::warn!(target: LOG, "expired job receipts were not deleted: {e:#}")
-                    }
+                if let Err(e) = duty::run(&*duty, &changes, &stop).await {
+                    tracing::error!(target: LOG, "{} ended: {e:#}", duty.name());
                 }
-                next = tokio::time::Instant::now() + Self::INTERVAL;
             }
         });
-        Self { task, stop }
+        let task = futures::future::join_all(runs);
+        Self {
+            task: tokio::spawn(async { drop(task.await) }),
+            stop,
+        }
     }
 }
-impl Drop for Cleanup {
+impl Drop for Background {
     fn drop(&mut self) {
         self.stop.cancel();
     }
@@ -250,12 +233,9 @@ impl Builder {
             }
         };
         runtime.writing = Writing::with(owner.lost(), owner.regained(), owner.state());
+        runtime.duties.clear();
         runtime.native = Some(Box::new(Native {
-            cleanup: Cleanup::start(
-                runtime.reactor().clone(),
-                owner.regained(),
-                &runtime.session,
-            ),
+            background: Background::start(&runtime),
             recipe,
             owner,
         }));

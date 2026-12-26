@@ -199,6 +199,14 @@ impl Reactor {
         }
         work()
     }
+    /// Whether this process has accepted work that did not end yet. It also
+    /// counts a job and a changed group that wait for another attempt.
+    pub fn is_busy(&self) -> bool {
+        let pending = &self.0.scheduler.pending;
+        !pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || self.0.refresh_waits.load(Relaxed)
+            || self.0.refresh_retries.load(Relaxed)
+    }
     pub fn worker_stats(&self) -> WorkerStats {
         let pool = &self.0.scheduler;
         WorkerStats {

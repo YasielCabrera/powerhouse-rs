@@ -159,8 +159,8 @@ impl Runtime {
     /// declared drives. After an error the store is still open, and the reactor
     /// begins no other job.
     ///
-    /// This starts no timer, because a timer keeps a serverless host awake. So
-    /// such a host calls [`Reactor::prune_receipts`] now and then. A runtime of
+    /// This starts no background work, because a serverless host sleeps between
+    /// two requests. The host runs [`Runtime::duties`]. A runtime of
     /// `Builder::open` does it by itself.
     pub async fn assemble(parts: Parts) -> Result<Self> {
         // This future is too large for the stack of the caller.
@@ -203,7 +203,7 @@ async fn assemble(parts: Parts) -> Result<Runtime> {
     let reactor = cfg.session(&reactor, &key, &claims, &session, member);
     let started = resume(&cfg, &reactor, &manager).await;
     let (client, drives) = started.inspect_err(|_| reactor.pause_queue())?;
-    Ok(Runtime {
+    let mut runtime = Runtime {
         client,
         drives,
         packages: catalog.packages,
@@ -219,7 +219,10 @@ async fn assemble(parts: Parts) -> Result<Runtime> {
         native: None,
         writing: Writing::alone(),
         session,
-    })
+        duties: vec![],
+    };
+    runtime.duties = runtime.background();
+    Ok(runtime)
 }
 
 /// Go on with what the store has.

@@ -1,9 +1,10 @@
 use anyhow::Result;
-use ph_runtime::{Config, Runtime};
+use ph_rt::duty::{Budget, Next};
+use ph_runtime::{Config, Parts, Registry, Runtime};
 use ph_sdk::{Action, Admission};
-use ph_store::{Commit, Store};
+use ph_store::{Commit, MemoryStore, Store};
 use serde_json::json;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 #[tokio::test]
 async fn stable_signer_recovery_keep_missing_models_read_only_and_fence_old_writer() -> Result<()> {
@@ -90,6 +91,87 @@ async fn profile_is_persistent_in_sqlite_and_mismatch_releases_the_lease() -> Re
     Ok(())
 }
 
+/// Move the receipt of this place four days back, as if its job ran then.
+async fn age(store: &dyn Store, place: usize) -> Result<()> {
+    let row = store.scan("reactor.job", "", None, 99).await?.remove(place);
+    let time = ph_wire::parse_millis(&ph_wire::timestamp())? - 4 * 24 * 60 * 60 * 1000;
+    let mut job = row.value;
+    job["createdAt"] = json!(ph_wire::millis_iso(time)?);
+    job["completedAt"] = job["createdAt"].clone();
+    let mut batch = Commit::default();
+    batch.put("reactor.job", &row.key, job);
+    store.commit(batch).await?;
+    Ok(())
+}
+async fn receipts(store: &dyn Store) -> Result<Vec<String>> {
+    let rows = store.scan("reactor.job", "", None, 99).await?;
+    Ok(rows.into_iter().map(|row| row.key).collect())
+}
+
+/// The deletion does not depend on the account that is signed in.
+#[tokio::test(start_paused = true)]
+async fn receipts_expire_after_a_sign_out_too() -> Result<()> {
+    let mut cfg = Config::in_memory();
+    cfg.job_retention_days = 3;
+    let mut runtime = Runtime::open(cfg).await?;
+    let store = runtime.store().clone();
+    for wait in [Duration::from_secs(65), Duration::from_secs(60 * 60)] {
+        runtime.sign_out()?;
+        let sprint = ph_examples::SPRINT;
+        runtime.client.create_named(sprint, "Old").await?;
+        let old = receipts(&*store).await?.len();
+        for place in 0..old {
+            age(&*store, place).await?;
+        }
+        runtime.client.create_named(sprint, "New").await?;
+        let new = receipts(&*store).await?.split_off(old);
+        assert_eq!(new.len(), 1);
+        tokio::time::sleep(wait).await;
+        assert_eq!(receipts(&*store).await?, new);
+    }
+    runtime.close().await
+}
+
+#[tokio::test]
+async fn a_host_deletes_receipts_in_passes_of_one_row() -> Result<()> {
+    let mut settings = Config::in_memory();
+    settings.job_retention_days = 3;
+    let store = Arc::new(MemoryStore::default());
+    let (key, registry) = (ph_runtime::AppKey::generate(), Registry::new());
+    let parts = Parts::in_store(store.clone(), key, None, registry, settings).await?;
+    let runtime = Runtime::assemble(parts).await?;
+    for n in 0..6 {
+        let name = format!("Sprint {n}");
+        runtime
+            .client
+            .create_named(ph_examples::SPRINT, &name)
+            .await?;
+    }
+    let mut left = receipts(&*store).await?;
+    // The jobs of a server run in this order, so the old ones come first.
+    for n in 0..4 {
+        age(&*store, n).await?;
+    }
+    left.drain(..4);
+    let duties = runtime.duties();
+    let duty = duties.iter().find(|d| d.name() == "powerhouse/receipts");
+    let duty = duty.unwrap();
+    let mut passes = 1;
+    while duty.pass(&Budget::new(1, 1)).await? == Next::Now {
+        passes += 1;
+        assert!(passes < 50, "it does not end");
+    }
+    assert!(passes > 4, "{passes} passes are no small steps");
+    assert_eq!(receipts(&*store).await?, left);
+    // The loop without a budget finds nothing else.
+    assert_eq!(runtime.reactor().prune_receipts(|| false).await?, 0);
+    // The other work has nothing to do, and needs no timer.
+    for duty in duties.iter().filter(|d| d.name() != "powerhouse/receipts") {
+        assert_eq!(duty.pass(&Budget::new(1, 1)).await?, Next::Change(None));
+    }
+    runtime.close().await
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_open_runtime_deletes_expired_job_receipts() -> Result<()> {
     for (days, left) in [(3, 1), (0, 2)] {
@@ -100,16 +182,8 @@ async fn an_open_runtime_deletes_expired_job_receipts() -> Result<()> {
             .client
             .create_named(ph_examples::SPRINT, "Old")
             .await?;
-        // Move the first receipt four days back.
         let store = runtime.store();
-        let row = store.scan("reactor.job", "", None, 1).await?.remove(0);
-        let time = ph_wire::parse_millis(&ph_wire::timestamp())? - 4 * 24 * 60 * 60 * 1000;
-        let mut job = row.value;
-        job["createdAt"] = json!(ph_wire::millis_iso(time)?);
-        job["completedAt"] = job["createdAt"].clone();
-        let mut batch = Commit::default();
-        batch.put("reactor.job", &row.key, job);
-        store.commit(batch).await?;
+        age(&**store, 0).await?;
         runtime
             .client
             .create_named(ph_examples::SPRINT, "New")
