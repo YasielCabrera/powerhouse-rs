@@ -17,10 +17,7 @@ use async_graphql_value::{Name, Value as Input};
 use async_trait::async_trait;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering::SeqCst},
-    },
+    sync::{Arc, OnceLock},
 };
 
 /// Fields, fragments and spreads in one request after expansion.
@@ -250,7 +247,9 @@ fn quoted(text: &[u8], quote: &[u8]) -> usize {
 /// Each hand-over needs one more thread, and the runtime keeps it for as long as
 /// there is work. So a burst of requests must not start a thread for each of
 /// them. More of them than processors would not end earlier either.
+#[cfg(feature = "native")]
 pub(crate) fn aside<T>(work: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use tokio::runtime::{Handle, RuntimeFlavor};
     static AWAY: AtomicUsize = AtomicUsize::new(0);
     struct Away;
@@ -271,6 +270,12 @@ pub(crate) fn aside<T>(work: impl FnOnce() -> T) -> T {
     } else {
         work()
     }
+}
+/// The only thread cannot hand its other tasks over. `MAX_TOKENS` and the
+/// limits of the expanded query bound this work.
+#[cfg(not(feature = "native"))]
+pub(crate) fn aside<T>(work: impl FnOnce() -> T) -> T {
+    work()
 }
 
 pub(crate) fn refusal(message: impl Into<String>, code: &str, pos: Option<Pos>) -> ServerError {
@@ -631,10 +636,13 @@ fn shallow(depth: usize, pos: Pos) -> ServerResult<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+        time::Duration,
+    };
 
     #[test]
     fn a_burst_of_requests_does_not_start_a_thread_for_each() {

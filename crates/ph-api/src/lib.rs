@@ -52,10 +52,9 @@ pub use engine::{
     STORE_UNAVAILABLE, Subgraph, WeakApi, store_unavailable,
 };
 pub use headers::Headers;
-pub use http::{
-    Server, Waiting, authorization, failure, router, rpc_failure, serve, serve_metrics,
-    serve_router, serve_with, socket, too_slow, within_limit,
-};
+#[cfg(feature = "native")]
+pub use http::server::{Server, Waiting, serve, serve_metrics, serve_router, serve_with};
+pub use http::{Peer, authorization, failure, router, rpc_failure, socket, too_slow, within_limit};
 pub use limits::{Limits, SubscriptionPlace};
 pub use models::ModelGraph;
 pub use omitted::{Omission, Omitted};
