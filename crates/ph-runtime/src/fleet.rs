@@ -452,7 +452,7 @@ impl Fleet {
             state.topics = topics;
             state.head = head;
         }
-        reactor.report_news(head).await?;
+        reactor.report_news(Some(head)).await?;
         Ok(news)
     }
     /// Look after the duties and the news until `stop`.
@@ -495,7 +495,7 @@ impl Fleet {
                     _ = own.changed() => {
                         // A commit of this instance. Its subscribers wait for it.
                         busy = Instant::now();
-                        if let Err(error) = reactor.report_news(0).await {
+                        if let Err(error) = reactor.report_news(None).await {
                             tracing::debug!("the log was not read: {error:#}");
                         }
                         if pace == IDLE {

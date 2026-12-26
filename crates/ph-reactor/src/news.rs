@@ -158,20 +158,19 @@ impl Reactor {
         changes::commit(self.store().as_ref(), batch, &topics).await
     }
     /// Report what is new in the log, if other processes share the store and
-    /// somebody follows the events. `head` is a head that the caller just read,
-    /// or 0. The first events for a new follower can be a little older than the
-    /// call of [`Reactor::subscribe`].
-    pub async fn report_news(&self, head: u64) -> Result<()> {
+    /// somebody follows the events. `head` is a head that the caller just read.
+    /// The news begin at the first one, so give it before anybody can follow.
+    /// The first events for a new follower can be a little older than the call
+    /// of [`Reactor::subscribe`].
+    pub async fn report_news(&self, head: Option<u64>) -> Result<()> {
         let mut place = self.0.place.lock().await;
         let place = &mut *place;
         let before = place.seen;
-        if head == 0 && before.is_none() {
-            // Nobody knows yet where the news begins.
+        let Some(head) = head.max(before) else {
+            // Nobody knows yet where the news begin.
             return Ok(());
-        }
-        if head > 0 || before.is_none() {
-            place.seen = Some(before.unwrap_or(head).max(head));
-        }
+        };
+        place.seen = Some(head);
         if !self.shares() || self.0.followed.receiver_count() == 0 {
             place.at = None;
             return Ok(());
