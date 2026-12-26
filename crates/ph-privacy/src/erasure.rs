@@ -527,7 +527,7 @@ impl Privacy {
                 // A lost commit reply is ambiguous. Re-entering purge_with
                 // first checks for a committed marker.
                 let limit = Duration::from_millis(self.options.purge_timeout_ms);
-                let marker = tokio::time::timeout(limit, self.host.reactor.purge_with(id, options))
+                let marker = ph_rt::time::timeout(limit, self.host.reactor.purge_with(id, options))
                     .await
                     .context("PurgeTimeoutError")??;
                 sync.scrub_purged(id).await?;
@@ -631,7 +631,7 @@ impl Privacy {
                 tokio::select! {
                     biased;
                     () = done.notified() => return Ok(()),
-                    () = tokio::time::sleep(Duration::from_millis(self.lease_ms / 3)) => {}
+                    () = ph_rt::time::sleep(Duration::from_millis(self.lease_ms / 3)) => {}
                 }
                 match store.renew_lease(lease, self.lease_ms).await {
                     Ok(next) => *lease = next,

@@ -1,7 +1,7 @@
 //! The three Reactor triggers are fed from committed operations. A trigger
 //! only admits work to the durable journal. No piece runs in the feed reader.
 use crate::{
-    Engine, Result, Trigger, Value, Workflow, async_trait, digest,
+    Engine, Result, Trigger, Value, Workflow, digest,
     erasure::{Erasure, named},
     journal::EVERY_QUEUE_FULL,
     json,
@@ -115,7 +115,7 @@ struct DocumentFeed {
     engine: Engine,
     installed: u64,
 }
-#[async_trait]
+#[ph_rt::async_trait]
 impl Processor for DocumentFeed {
     fn name(&self) -> &str {
         DOCUMENT_FEED
@@ -291,7 +291,7 @@ impl Feed {
         Ok(first.map_or((None, None), |(_, id, folder)| (Some(id), folder)))
     }
 }
-#[async_trait]
+#[ph_rt::async_trait]
 impl Processor for Feed {
     fn name(&self) -> &str {
         &self.name

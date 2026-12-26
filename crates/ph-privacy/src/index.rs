@@ -1,6 +1,5 @@
 use crate::{Privacy, scan};
 use anyhow::{Result, ensure};
-use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use ph_extensions::{Delivery, Processor};
@@ -160,7 +159,7 @@ impl Subjects {
     }
 }
 
-#[async_trait]
+#[ph_rt::async_trait]
 impl Processor for Subjects {
     fn name(&self) -> &str {
         "privacy.subjects"
@@ -331,13 +330,13 @@ impl Privacy {
                 self.host.reactor.store().commit(batch).await?;
             }
         }
-        self.index.catch_up().await?;
+        ph_rt::sendable(self.index.catch_up()).await?;
         Ok(())
     }
     pub async fn disclose(&self, identifier: &str) -> Result<Value> {
         ph_wire::validate_name(identifier)?;
         let _guard = self.lock.lock().await;
-        self.index.catch_up().await?;
+        ph_rt::sendable(self.index.catch_up()).await?;
         let hash = self.secret.subject_hash(identifier);
         let mut documents = vec![];
         for entry in scan(&self.host.reactor, SUBJECTS, &format!("{hash}/")).await? {
