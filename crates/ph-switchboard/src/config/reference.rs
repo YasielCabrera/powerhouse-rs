@@ -5,7 +5,11 @@
 //! ```sh
 //! PH_WRITE_REFERENCE=1 cargo test --locked -p ph-switchboard --lib reference
 //! ```
-use super::{Attachments, Config, Options, environment::IGNORED};
+use super::{
+    Attachments, Config, Options,
+    environment::IGNORED,
+    worker::{Mark, mark, marked},
+};
 use clap::CommandFactory;
 use serde_json::{Value, json};
 use std::{
@@ -472,6 +476,15 @@ impl Settings {
     }
 }
 
+/// What a setting does in a Worker, for a row.
+fn worker(name: &str) -> String {
+    match mark(name) {
+        None => "Works".into(),
+        Some(Mark::NoMeaning(why)) => format!("No meaning: {why}"),
+        Some(Mark::OtherForm(why)) => format!("Refused: {why}"),
+    }
+}
+
 fn settings(names: &mut BTreeSet<String>) -> String {
     let mut settings = Settings::read();
     let of = settings.types["Config"].clone();
@@ -498,12 +511,16 @@ fn settings(names: &mut BTreeSet<String>) -> String {
             if let Some((_, guide)) = GUIDES.iter().find(|(name, _)| *name == top) {
                 text += &format!(" See {guide}.");
             }
+            match worker(&row.name).as_str() {
+                "Works" => {}
+                mark => text += &format!(" In a Worker: {mark}."),
+            }
             text += "\n";
             part = top;
             continue;
         }
         if !text.ends_with("|\n") {
-            text += "\n| Setting | Value | Default | Purpose |\n| --- | --- | --- | --- |\n";
+            text += "\n| Setting | Value | Default | In a Worker | Purpose |\n| --- | --- | --- | --- | --- |\n";
         }
         let Row {
             name,
@@ -511,7 +528,11 @@ fn settings(names: &mut BTreeSet<String>) -> String {
             default,
             purpose,
         } = row;
-        text += &format!("| `{name}` | {value} | {default} | {purpose} |\n");
+        let worker = worker(&name);
+        text += &format!("| `{name}` | {value} | {default} | {worker} | {purpose} |\n");
+    }
+    for name in marked() {
+        assert!(settings.names.contains(name), "{name} is not a setting");
     }
     *names = settings.names;
     text

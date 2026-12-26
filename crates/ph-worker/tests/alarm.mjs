@@ -183,7 +183,8 @@ const hook = renown(async (url, address, authorization) => {
     const { workflowRuntime } = await query(
       `webhookEndpoint(workflowId: "hook") { url }`,
     );
-    const path = workflowRuntime.webhookEndpoint.url;
+    // The link has the public address, and this test asks the server directly.
+    const path = new URL(workflowRuntime.webhookEndpoint.url).pathname;
     const before = () => count(host, "alarm set");
     const [status, alarms] = await slowly(host, path, '{"a":1}', before);
     assert.equal(status, 202);
