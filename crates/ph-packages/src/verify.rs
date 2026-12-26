@@ -11,7 +11,7 @@ use std::{
 };
 use web_time::Instant;
 
-const MAX_MANIFEST: u64 = 1024 * 1024;
+pub(crate) const MAX_MANIFEST: u64 = 1024 * 1024;
 const MAX_ARTIFACT: u64 = 64 * 1024 * 1024;
 const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
 
@@ -160,7 +160,8 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
+/// A path of a manifest stays inside of its package.
+fn relative_path(relative: &str) -> Result<()> {
     if relative.contains(['\\', ':', '\0'])
         || relative
             .split('/')
@@ -170,6 +171,11 @@ fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
             "invalid relative path {relative:?}"
         )));
     }
+    Ok(())
+}
+
+fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
+    relative_path(relative)?;
     let mut path = root.to_owned();
     for segment in relative.split('/') {
         path.push(segment);
@@ -197,14 +203,18 @@ impl PackageManifest {
     /// Read metadata without loading artifacts or approving any code. Use
     /// verify before executing. A digest also binds the selected options.
     pub fn read(path: &Path) -> Result<Self> {
-        serde_json::from_slice(&read(path, MAX_MANIFEST)?)
+        Self::parse(&read(path, MAX_MANIFEST)?)
+    }
+    pub(crate) fn parse(text: &[u8]) -> Result<Self> {
+        serde_json::from_slice(text)
             .map_err(|e| ModelError::Invalid(format!("invalid package manifest: {e}")))
     }
+    /// The text with this digest.
+    pub fn canonical(&self) -> Result<Vec<u8>> {
+        serde_json_canonicalizer::to_vec(self).map_err(|e| ModelError::Invalid(e.to_string()))
+    }
     pub fn digest(&self) -> Result<String> {
-        Ok(sha256(
-            &serde_json_canonicalizer::to_vec(self)
-                .map_err(|e| ModelError::Invalid(e.to_string()))?,
-        ))
+        Ok(sha256(&self.canonical()?))
     }
 }
 
@@ -240,9 +250,9 @@ pub fn verify_files(
     manifest: &[u8],
     read: impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<VerifiedPackage> {
-    let manifest: PackageManifest = serde_json::from_slice(manifest)
-        .map_err(|e| ModelError::Invalid(format!("invalid package manifest: {e}")))?;
+    let manifest = PackageManifest::parse(manifest)?;
     approve(manifest, None, |path, limit| {
+        relative_path(path)?;
         let bytes = read(path)?;
         if bytes.len() as u64 > limit {
             return Err(ModelError::Invalid(format!(
@@ -253,13 +263,7 @@ pub fn verify_files(
     })
 }
 
-/// Compare everything with the manifest. `read` gives the place and the bytes
-/// of a file, up to a limit.
-fn approve(
-    manifest: PackageManifest,
-    root: Option<&Path>,
-    read: impl Fn(&str, u64) -> Result<(PathBuf, Vec<u8>)>,
-) -> Result<VerifiedPackage> {
+fn supported(manifest: &PackageManifest) -> Result<()> {
     if !matches!(
         (manifest.format_version, manifest.node_tree.is_some()),
         (1, false) | (2, true)
@@ -276,44 +280,24 @@ fn approve(
             "package needs a name and an entrypoint".into(),
         ));
     }
-    let mut bytes = BTreeMap::new();
-    let mut remaining = MAX_PACKAGE;
+    Ok(())
+}
+
+/// Check everything in a manifest that needs no file.
+pub(crate) fn structure(manifest: &PackageManifest) -> Result<()> {
+    supported(manifest)?;
     let mut files = BTreeSet::new();
     for artifact in &manifest.artifacts {
-        let limit = remaining.min(MAX_ARTIFACT);
-        let (path, content) = read(&artifact.path, limit)?;
-        if !files.insert(path) || !valid_digest(&artifact.sha256) {
+        relative_path(&artifact.path)?;
+        if !files.insert(artifact.path.as_str()) || !valid_digest(&artifact.sha256) {
             return Err(ModelError::Invalid(format!(
                 "invalid or duplicate artifact {}",
                 artifact.path
             )));
         }
-        if sha256(&content) != artifact.sha256 {
-            return Err(ModelError::Invalid(format!(
-                "digest mismatch for {}",
-                artifact.path
-            )));
-        }
-        remaining -= content.len() as u64;
-        bytes.insert(artifact.path.clone(), content);
     }
-    if let Some(tree) = &manifest.node_tree {
-        if !bytes.contains_key("package.json") || !bytes.contains_key("package-lock.json") {
-            return Err(ModelError::Invalid(
-                "standalone package needs pinned npm project and lockfile".into(),
-            ));
-        }
-        let root = root.ok_or_else(|| {
-            ModelError::Unavailable(format!(
-                "the package {} needs its folder node_modules, and this server has no folders",
-                manifest.name
-            ))
-        })?;
-        tree.verify(root)?;
-    }
-    let root = root.map(Path::to_owned).unwrap_or_default();
     let require_file = |file: &str| {
-        if bytes.contains_key(file) {
+        if files.contains(file) {
             Ok(())
         } else {
             Err(ModelError::Invalid(format!("missing digest for {file}")))
@@ -366,7 +350,6 @@ fn approve(
         }
     }
     let mut seen = BTreeSet::new();
-    let mut extensions = Vec::new();
     for e in &manifest.extensions {
         require_file(&e.path)?;
         if e.kind.trim().is_empty()
@@ -377,13 +360,65 @@ fn approve(
                 "empty or duplicate extension entry".into(),
             ));
         }
-        extensions.push(Extension {
-            kind: e.kind.clone(),
-            path: root.join(&e.path),
-            export: e.export.clone(),
-            options: e.options.clone(),
-        });
     }
+    for path in manifest.bundles.keys() {
+        require_file(path)?;
+    }
+    Ok(())
+}
+
+/// Compare everything with the manifest. `read` gives the place and the bytes
+/// of a file, up to a limit.
+fn approve(
+    manifest: PackageManifest,
+    root: Option<&Path>,
+    read: impl Fn(&str, u64) -> Result<(PathBuf, Vec<u8>)>,
+) -> Result<VerifiedPackage> {
+    supported(&manifest)?;
+    let mut bytes = BTreeMap::new();
+    let mut remaining = MAX_PACKAGE;
+    let mut files = BTreeSet::new();
+    for artifact in &manifest.artifacts {
+        let limit = remaining.min(MAX_ARTIFACT);
+        let (path, content) = read(&artifact.path, limit)?;
+        if !files.insert(path) {
+            return Err(ModelError::Invalid(format!(
+                "duplicate artifact {}",
+                artifact.path
+            )));
+        }
+        if sha256(&content) != artifact.sha256 {
+            return Err(ModelError::Invalid(format!(
+                "digest mismatch for {}",
+                artifact.path
+            )));
+        }
+        remaining -= content.len() as u64;
+        bytes.insert(artifact.path.clone(), content);
+    }
+    if let Some(tree) = &manifest.node_tree {
+        if !bytes.contains_key("package.json") || !bytes.contains_key("package-lock.json") {
+            return Err(ModelError::Invalid(
+                "standalone package needs pinned npm project and lockfile".into(),
+            ));
+        }
+        let root = root.ok_or_else(|| {
+            ModelError::Unavailable(format!(
+                "the package {} needs its folder node_modules, and this server has no folders",
+                manifest.name
+            ))
+        })?;
+        tree.verify(root)?;
+    }
+    structure(&manifest)?;
+    let root = root.map(Path::to_owned).unwrap_or_default();
+    let extensions = manifest.extensions.iter().map(|e| Extension {
+        kind: e.kind.clone(),
+        path: root.join(&e.path),
+        export: e.export.clone(),
+        options: e.options.clone(),
+    });
+    let extensions = extensions.collect();
     let checks = Checks::new(
         root.clone(),
         manifest.node_tree.clone(),

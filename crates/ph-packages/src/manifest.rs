@@ -5,6 +5,7 @@ use ph_model::Value;
 pub(crate) use ph_model::valid_digest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -67,6 +68,26 @@ pub struct ExtensionEntry {
     pub options: Value,
 }
 
+/// Where the code of a bundle can run.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Runs {
+    /// In an isolate of a Worker, and in Node.
+    Isolate,
+    /// Only in Node.
+    Node,
+}
+
+/// What the bundler knows about one file with code.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bundle {
+    pub runs: Runs,
+    /// The modules of Node that the code imports, without `node:`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node: Vec<String>,
+}
+
 /// A part of a published package that its manifest leaves out.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -93,6 +114,9 @@ pub struct PackageManifest {
     pub models: Vec<Binding>,
     #[serde(default)]
     pub extensions: Vec<ExtensionEntry>,
+    /// The files that `ph-rs package bundle` made, by their paths.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bundles: BTreeMap<String, Bundle>,
     /// What the published package also has, and this host could not load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<MissingPart>,
@@ -109,7 +133,31 @@ impl PackageManifest {
             requires: vec![],
             models: vec![],
             extensions: vec![],
+            bundles: BTreeMap::new(),
             missing: vec![],
         }
+    }
+    /// The parts that only a server with Node can run, with the reason. A
+    /// server must still look for itself when it starts the code.
+    pub fn needs_node(&self) -> Vec<String> {
+        let models = self.models.iter().filter_map(|binding| match binding {
+            Binding::Node { path, .. } => Some(format!(
+                "the models in {path} need Node. Bundle them for QuickJS with `ph-rs package bundle --models`"
+            )),
+            _ => None,
+        });
+        let entries = self.extensions.iter().filter_map(|entry| {
+            let part = format!("the {} {}", entry.kind, entry.export);
+            if matches!(entry.kind.as_str(), "piece" | "plugin") {
+                return Some(format!(
+                    "{part} needs a process of Node, like each {}",
+                    entry.kind
+                ));
+            }
+            let bundle = self.bundles.get(&entry.path)?;
+            (bundle.runs == Runs::Node)
+                .then(|| format!("{part} needs Node ({})", bundle.node.join(", ")))
+        });
+        models.chain(entries).collect()
     }
 }

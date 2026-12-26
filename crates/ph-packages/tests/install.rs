@@ -1,7 +1,8 @@
+use futures::executor::block_on;
 use ph_model::{Model, ModelBuilder, ModelError, Registry, Value, json};
 use ph_packages::{
-    Artifact, Binding, ExtensionEntry, ModelPin, PackageLoader, PackageManifest, install, sha256,
-    verify,
+    Artifact, Binding, ExtensionEntry, Folder, ModelPin, PackageFiles, PackageLoader,
+    PackageManifest, VerifiedPackage, install, sha256, verify, verify_stored,
 };
 use std::{
     fs,
@@ -14,6 +15,30 @@ fn save(dir: &Path, manifest: &PackageManifest) -> PathBuf {
     let path = dir.join("package.ph.json");
     fs::write(&path, serde_json::to_vec_pretty(manifest).unwrap()).unwrap();
     path
+}
+
+/// Check the files in the folder, and the same ones in a storage that finds
+/// them by their digests.
+fn verify_both(dir: &Path, manifest: &PackageManifest) -> Result<VerifiedPackage, ModelError> {
+    let storage = Folder::new(dir.join("files"));
+    for artifact in &manifest.artifacts {
+        if let Ok(bytes) = fs::read(dir.join(&artifact.path)) {
+            block_on(storage.write(&artifact.sha256, bytes)).unwrap();
+        }
+    }
+    let text = serde_json::to_vec(manifest).unwrap();
+    let stored = block_on(verify_stored(&text, &storage));
+    let package = verify(&save(dir, manifest));
+    match (&package, stored) {
+        (Ok(one), Ok(other)) => assert!(one.files().eq(other.files())),
+        (Err(one), Err(other)) => {
+            let other = other.downcast_ref::<ModelError>().unwrap();
+            let kinds = [one, other].map(std::mem::discriminant);
+            assert_eq!(kinds[0], kinds[1], "{one}\n{other}");
+        }
+        (one, other) => panic!("{one:?}\n{other:?}"),
+    }
+    package
 }
 
 fn approved_node(dir: &Path) -> PackageManifest {
@@ -86,11 +111,11 @@ fn refuses_unlisted_files_invalid_paths_host_versions_and_changed_contents() {
     let original = approved_node(dir.path());
     let mut package = original.clone();
     package.artifacts.clear();
-    assert!(verify(&save(dir.path(), &package)).is_err());
+    assert!(verify_both(dir.path(), &package).is_err());
     let mut package = original.clone();
     package.host_api = 2;
     assert!(matches!(
-        verify(&save(dir.path(), &package)),
+        verify_both(dir.path(), &package),
         Err(ModelError::Unavailable(_))
     ));
     for invalid in [
@@ -104,10 +129,11 @@ fn refuses_unlisted_files_invalid_paths_host_versions_and_changed_contents() {
         let mut package = original.clone();
         package.artifacts[0].path = invalid.into();
         assert!(matches!(
-            verify(&save(dir.path(), &package)),
+            verify_both(dir.path(), &package),
             Err(ModelError::Invalid(_))
         ));
     }
+    verify_both(dir.path(), &original).unwrap();
     let path = save(dir.path(), &original);
     let approved = verify(&path).unwrap();
     fs::write(

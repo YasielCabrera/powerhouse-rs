@@ -5,8 +5,10 @@
 //! dependencies run as trusted code. Deploy their complete dependency tree
 //! read-only and pin relevant files (including the lockfile) as artifacts.
 pub mod archive;
+pub mod bundle;
 mod capture;
 mod checks;
+mod files;
 mod limits;
 mod manifest;
 mod node_tree;
@@ -14,10 +16,11 @@ pub use node_tree::NodeTree;
 pub mod npm;
 pub use capture::Capture;
 pub use checks::Starting;
+pub use files::{Folder, PackageFiles, StoredFiles, verify_stored};
 pub use limits::{ModelLimits, PackageLimits};
 mod verify;
 pub use manifest::{
-    Artifact, Binding, ExtensionEntry, MissingPart, ModelPin, PackageManifest, sha256,
+    Artifact, Binding, Bundle, ExtensionEntry, MissingPart, ModelPin, PackageManifest, Runs, sha256,
 };
 pub use verify::{Extension, VerifiedPackage, verify, verify_files, verify_to_start};
 

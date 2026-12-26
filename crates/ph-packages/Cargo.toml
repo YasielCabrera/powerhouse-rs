@@ -12,7 +12,9 @@ quickjs = ["ph-model-js/quickjs"]
 [dependencies]
 ph-model = { path = "../ph-model", features=["binding"] }
 anyhow.workspace = true
+async-trait.workspace = true
 base64.workspace = true
+futures.workspace = true
 semver = "1"
 ph-model-js = { path = "../ph-model-js" }
 ph-model-wasm = { path = "../ph-model-wasm" }
