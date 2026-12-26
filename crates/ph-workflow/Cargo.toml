@@ -24,8 +24,8 @@ anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 hex.workspace = true
-ph-api = { path = "../ph-api" }
-ph-extensions = { path = "../ph-extensions" }
+ph-api = { path = "../ph-api", default-features = false }
+ph-extensions = { path = "../ph-extensions", default-features = false }
 ph-rt = { path = "../ph-rt" }
 ph-sdk = { path = "../ph-sdk" }
 ph-store = { path = "../ph-store" }
@@ -40,8 +40,9 @@ tracing.workspace = true
 
 [features]
 default = ["native"]
-# The name of this computer, and the files of OAuth clients.
-native = ["dep:hostname", "tokio/fs"]
+# The name of this computer, the files of OAuth clients, and Node processes for
+# packages.
+native = ["dep:hostname", "ph-api/native", "ph-extensions/native", "tokio/fs"]
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }

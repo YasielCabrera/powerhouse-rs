@@ -5,6 +5,10 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = ["native"]
+native = ["ph-api/native", "ph-extensions/native"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
@@ -13,8 +17,8 @@ bs58.workspace = true
 chrono.workspace = true
 hmac.workspace = true
 hex.workspace = true
-ph-api = { path = "../ph-api" }
-ph-extensions = { path = "../ph-extensions" }
+ph-api = { path = "../ph-api", default-features = false }
+ph-extensions = { path = "../ph-extensions", default-features = false }
 ph-identity = { path = "../ph-identity" }
 ph-rt = { path = "../ph-rt" }
 ph-sdk = { path = "../ph-sdk" }
@@ -25,7 +29,7 @@ ph-wire = { path = "../ph-wire" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "sync"] }
 tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

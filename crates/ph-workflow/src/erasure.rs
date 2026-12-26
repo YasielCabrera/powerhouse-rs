@@ -1,7 +1,7 @@
 //! What a purge takes from the workflows: each run that has data of the
 //! document, and the samples of tests that have some.
 use crate::{
-    Engine, Result, Run, Status, Value, async_trait, digest,
+    Engine, Result, Run, Status, Value, digest,
     history::Listed,
     journal::{CANCEL, RUNS},
     json,
@@ -20,7 +20,7 @@ pub(crate) const ERASED: &str = "The called run was deleted";
 /// Follows the purges for all workflows, also for those of the settings that
 /// have no document trigger.
 pub(crate) struct Erasure(pub Engine);
-#[async_trait]
+#[ph_rt::async_trait]
 impl Processor for Erasure {
     fn name(&self) -> &str {
         "workflow-erasure"

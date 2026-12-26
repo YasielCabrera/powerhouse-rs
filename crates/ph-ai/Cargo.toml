@@ -14,7 +14,7 @@ serde_json.workspace = true
 ph-http = { path = "../ph-http" }
 zeroize.workspace = true
 ph-secrets = { path = "../ph-secrets" }
-ph-api = { path = "../ph-api" }
+ph-api = { path = "../ph-api", default-features = false }
 tokio = { workspace = true, features = ["fs", "io-util"], optional = true }
 async-stream.workspace = true
 regex = "1"
@@ -22,4 +22,4 @@ regex = "1"
 [features]
 default = ["native"]
 # The key of a demo in a file.
-native = ["dep:tokio"]
+native = ["dep:tokio", "ph-api/native"]

@@ -155,7 +155,7 @@ impl Subgraph for Privacy {
         }
     }
 }
-#[async_trait]
+#[ph_rt::async_trait]
 impl Task for Privacy {
     fn name(&self) -> &str {
         "privacy.erasure"

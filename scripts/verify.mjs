@@ -97,6 +97,7 @@ const wasm = ["--release", "--target", "wasm32-unknown-unknown"];
 // is in the list. What needs a system belongs in a section of its manifest for
 // native targets, or behind a feature `native` that is on by default.
 const portable = [
+  "ph-ai",
   "ph-analytics",
   "ph-api",
   "ph-attachment-core",
@@ -104,6 +105,7 @@ const portable = [
   "ph-attachments",
   "ph-connect",
   "ph-drive",
+  "ph-extensions",
   "ph-history",
   "ph-http",
   "ph-identity",
@@ -112,6 +114,7 @@ const portable = [
   "ph-model-wasm",
   "ph-packages",
   "ph-policy",
+  "ph-privacy",
   "ph-processors",
   "ph-reactor",
   "ph-rt",
@@ -123,6 +126,7 @@ const portable = [
   "ph-sync",
   "ph-sync-graphql",
   "ph-system-models",
+  "ph-workflow",
 ];
 const pg = profiles.has("postgres");
 const source = profiles.has("source");
