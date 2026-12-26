@@ -30,6 +30,7 @@ await check("Create, edit and read a document", OPEN, async (host) => {
     rows.push({
       read: after.read - before.read,
       written: after.written - before.written,
+      alarms: after.alarms - before.alarms,
     });
     assert.equal(after.number, start.number);
   }
@@ -50,17 +51,16 @@ await check("Create, edit and read a document", OPEN, async (host) => {
   const [again, document] = await timed(() => host.read(id));
   assert.equal(document.name, `Edit ${EDITS - 1}`);
   const later = await host.usage();
+  const usual = (kind) =>
+    part(
+      rows.map((row) => row[kind]),
+      0.5,
+    );
   for (const line of [
     `first request: ${first.toFixed(0)} ms with an empty store, ${again.toFixed(0)} ms with this one`,
     `edit: ${ms(edits)}`,
     `query: ${ms(queries)}`,
-    `rows of an edit with its background work: ${part(
-      rows.map((row) => row.written),
-      0.5,
-    )} written, ${part(
-      rows.map((row) => row.read),
-      0.5,
-    )} read`,
+    `rows of an edit with its background work: ${usual("written")} written, ${usual("read")} read, and ${usual("alarms")} changes of the alarm`,
     `memory of the module: ${mb(start.memory)} after the start, ${mb(end.memory)} after ${EDITS} edits, ${mb(later.memory)} after the next start`,
     `database: ${Math.round((end.database - start.database) / EDITS)} bytes for each edit`,
   ])

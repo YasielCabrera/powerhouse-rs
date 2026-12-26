@@ -59,12 +59,7 @@ pub type ObjectStore = EmbeddedStore<ObjectDatabase>;
 /// Open the store in `ctx.storage`. This creates its tables or converts those
 /// of an earlier version, and refuses a store of a later version.
 pub fn open(storage: DurableObjectStorage) -> Result<ObjectStore> {
-    EmbeddedStore::open(ObjectDatabase {
-        sql: SendWrapper::new(storage.sql()),
-        storage: SendWrapper::new(storage),
-        read: AtomicU64::new(0),
-        written: AtomicU64::new(0),
-    })
+    EmbeddedStore::open(ObjectDatabase::new(storage))
 }
 
 /// Rows that the platform counted, and that it charges for. Each index of a
@@ -85,6 +80,16 @@ pub struct ObjectDatabase {
     written: AtomicU64,
 }
 impl ObjectDatabase {
+    /// For a type around this one, which sees each statement and transaction.
+    /// [`EmbeddedStore::open`] makes a store from it.
+    pub fn new(storage: DurableObjectStorage) -> Self {
+        Self {
+            sql: SendWrapper::new(storage.sql()),
+            storage: SendWrapper::new(storage),
+            read: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+        }
+    }
     /// All rows since the store was opened.
     pub fn rows(&self) -> Rows {
         Rows {

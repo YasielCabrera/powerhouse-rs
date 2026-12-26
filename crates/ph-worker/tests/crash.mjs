@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { check, EDIT, finish, LATER, OPEN, rename } from "./harness.mjs";
 
-const KILLS = Number(process.argv[2] ?? 5);
+const KILLS = Number(process.argv[2] ?? 20);
 const WRITERS = 8;
 
 await check(`${KILLS} kills under load`, OPEN, async (host) => {
@@ -43,10 +43,13 @@ await check(`${KILLS} kills under load`, OPEN, async (host) => {
     })();
     await Promise.race([enough, writing]);
     killed = true;
+    // A kill is no fault of the job that it cuts off.
+    assert.doesNotMatch(host.server.log(), /set aside|EXECUTOR_CRASHED/);
     await host.server.stop();
     await writing;
     await host.start();
   }
+  assert.doesNotMatch(host.server.log(), /set aside|EXECUTOR_CRASHED/);
   const names = await host.names(id);
   assert.equal(new Set(names).size, names.length, "an edit is there twice");
   assert.deepEqual(

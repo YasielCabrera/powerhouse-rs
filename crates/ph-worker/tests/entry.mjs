@@ -1,5 +1,6 @@
 // The Worker, with a class that also shows its inside and breaks on request.
-// Only the tests have this entry.
+// Only the tests have this entry. A test gives the names of the bindings
+// `TEST_...` to its host.
 import worker, { Switchboard as Base, forward } from "../js/worker.mjs";
 
 // Equal for all objects of one isolate.
@@ -27,8 +28,106 @@ globalThis.clearTimeout = (id) => {
   clearTimeout(id);
 };
 
+/** An edit with this name ends the program each time that it runs. With
+ * `TEST_BUSY` it only fails, and then its job stays on the disk. */
+const POISON = "Ends the program";
+
+/** Work with a pause, as a step of a workflow has. Its state is on the disk. */
+const DUTIES = {
+  /** Ends five seconds after the commit that it sees first. */
+  step(sql) {
+    const row = sql.exec("SELECT at FROM test_steps").toArray()[0];
+    const now = Date.now();
+    if (!row) {
+      sql.exec("INSERT INTO test_steps(at) VALUES (?)", now + 5000);
+      console.log("step began");
+    } else if (row.at === 0) return null;
+    else if (row.at <= now) {
+      sql.exec("UPDATE test_steps SET at = 0");
+      console.log("step ended");
+      return null;
+    }
+    return (row?.at ?? now + 5000) - now;
+  },
+  broken() {
+    console.log("broken ran");
+    throw Error("no luck");
+  },
+  often() {
+    console.log("often ran");
+    return 500;
+  },
+  /** Keeps the first round after each start busy for a while. */
+  async slow() {
+    await new Promise((done) => setTimeout(done, 1000));
+    return null;
+  },
+  /** Needs more memory than there is. */
+  fill(_, object) {
+    console.log("fill ran");
+    for (;;) object.exports.__wbindgen_malloc(2 ** 20, 8);
+  },
+  trap: (sql, object) => {
+    console.log("trap ran");
+    object.trap();
+  },
+};
+
+/** What the log says when a run of a workflow gets this status. */
+const RUN = [
+  ['"WAITING"', "run waits"],
+  ['"SUCCEEDED"', "run ended"],
+];
+
 export class Switchboard extends Base {
   number = ++started;
+  begun = false;
+  pause = 2000;
+  /** Called before the program starts. */
+  storage(storage) {
+    console.log("start");
+    const { sql } = storage;
+    sql.exec("CREATE TABLE IF NOT EXISTS test_steps(at INTEGER)");
+    const soon = Number(this.env.TEST_ALARM ?? Infinity);
+    return {
+      sql: {
+        exec: (text, ...params) => {
+          const has = (part) => params.some((p) => String(p).includes(part));
+          if (text.startsWith("INSERT INTO ph_store_events") && has(POISON)) {
+            if (!this.env.TEST_BUSY) this.trap();
+            throw Error("The disk is busy");
+          }
+          if (has("workflow.runs"))
+            for (const [status, line] of RUN)
+              if (has(status)) console.log(line);
+          return sql.exec(text, ...params);
+        },
+      },
+      transactionSync: (work) => storage.transactionSync(work),
+      sync: () => storage.sync(),
+      // An alarm may come too early, so a test need not wait.
+      setAlarm: (at) => {
+        console.log("alarm set");
+        return storage.setAlarm(Math.min(at, Date.now() + soon));
+      },
+      deleteAlarm: () => storage.deleteAlarm(),
+    };
+  }
+  /** Adds the duties of the test after each start. */
+  begin() {
+    const names = this.begun ? undefined : this.env.TEST_DUTIES;
+    this.begun = true;
+    for (const name of names?.split(" ") ?? [])
+      this.server.duty(`test/${name}`, async () =>
+        DUTIES[name](this.ctx.storage.sql, this),
+      );
+  }
+  async alarm() {
+    console.log("alarm began");
+    this.begin();
+    await super.alarm();
+    console.log("alarm ended");
+  }
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (pathname === "/test/usage")
@@ -37,6 +136,7 @@ export class Switchboard extends Base {
         database: this.ctx.storage.sql.databaseSize,
         number: this.number,
         timers: timers.size,
+        alarm: await this.ctx.storage.getAlarm(),
         isolate,
         instance: this.instance(),
       });
@@ -51,6 +151,7 @@ export class Switchboard extends Base {
       });
     if (pathname === "/test/panic") return this.server.panic();
     if (pathname === "/test/trap") return this.trap();
+    this.begin();
     return super.fetch(request);
   }
   instance() {

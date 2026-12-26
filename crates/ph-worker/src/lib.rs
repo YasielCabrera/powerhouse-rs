@@ -5,6 +5,8 @@
 //! store in the database of the object, and the same services and routes as the
 //! native server. docs/worker.md tells how to run it.
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod alarm;
 #[cfg(target_arch = "wasm32")]
 mod exchange;
 #[cfg(target_arch = "wasm32")]
