@@ -117,7 +117,6 @@ impl PackageEntry {
     pub(crate) fn owner(&self) -> &str {
         self.package.as_ref().map_or(&self.specifier, |p| &p.name)
     }
-    #[cfg(feature = "native")]
     pub(crate) fn overdue(&self, action: &str, limit: std::time::Duration) -> anyhow::Error {
         let (package, extension) = (self.owner(), self.export());
         let seconds = limit.as_secs_f64();

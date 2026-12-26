@@ -2,14 +2,14 @@
 //! The worker owns no Rust service handles.
 use super::{
     changes::Watched,
-    process::{Packet, Process, Route},
+    wire::{Frame, Kind, Packet, Place, Route, Wire},
     *,
 };
 use crate::calls::{Services, has_caller};
 use ph_model_js::Secrets;
 use ph_processors::HandlerFailed;
-use ph_sdk::CancellationToken;
-use tokio::sync::{Semaphore, mpsc};
+use ph_rt::time::Instant;
+use tokio::sync::{Mutex, Semaphore, mpsc};
 
 /// The requests of open subscriptions. The server limits the subscriptions,
 /// and they must not take the places of other calls while they wait.
@@ -26,9 +26,9 @@ const STREAM_METHODS: [&str; 7] = [
 /// Other calls that one part of a package runs at once.
 const MAX_CALLS: usize = 128;
 
-/// One part of a package in its process.
-pub(super) struct Connection {
-    pub(super) process: Arc<Process>,
+/// One part of a package in its place.
+pub(crate) struct Connection {
+    place: Arc<dyn Place>,
     part: u32,
     /// The id of what its listeners ask, which belongs to no request.
     background: u64,
@@ -39,7 +39,7 @@ pub(super) struct Connection {
     /// How long a cancelled request may take to stop.
     grace: Duration,
     /// When the process last gave a sign of life to a subscription.
-    checked: Mutex<Option<tokio::time::Instant>>,
+    checked: Mutex<Option<Instant>>,
     /// The process ended, or this part of it.
     ended: CancellationToken,
 }
@@ -51,28 +51,33 @@ struct Reply<'a> {
 
 impl Drop for Reply<'_> {
     fn drop(&mut self) {
-        let process = &self.transport.process;
-        if !process.routes.lock().contains_key(&self.id) {
+        let place = &self.transport.place;
+        let wire = place.wire();
+        if !wire.routes.lock().contains_key(&self.id) {
             return;
         }
         // A normal terminal reply already removed this slot. Otherwise tell
         // the package to abort its request. Retire unresponsive JS on timeout.
         let id = self.id;
-        let message = format!("{{\"id\":{id},\"cancel\":true}}\n").into_bytes();
+        let message = Frame {
+            request: id,
+            kind: Kind::Cancel,
+            text: format!("{{\"id\":{id},\"cancel\":true}}").into_bytes(),
+        };
         // Many streams can end at once and fill the queue.
-        let waiting = match process.writer.try_send(message) {
+        let waiting = match wire.writer.try_send(message) {
             Ok(()) => None,
             Err(mpsc::error::TrySendError::Full(message)) => Some(message),
-            Err(mpsc::error::TrySendError::Closed(_)) => return process.retire(id),
+            Err(mpsc::error::TrySendError::Closed(_)) => return place.retire(id),
         };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return process.retire(id);
-        };
-        let writer = process.writer.clone();
+        if !ph_rt::in_runtime() {
+            return place.retire(id);
+        }
+        let writer = wire.writer.clone();
         let grace = self.transport.grace;
-        let stop = process.stop.clone();
-        let process = Arc::downgrade(process);
-        runtime.spawn(async move {
+        let stop = wire.stop.clone();
+        let place = Arc::downgrade(place);
+        ph_rt::spawn(async move {
             let send = async {
                 if let Some(message) = waiting {
                     let _ = writer.send(message).await;
@@ -82,10 +87,10 @@ impl Drop for Reply<'_> {
             tokio::select! {
                 _=stop.cancelled()=>{},
                 _=send=>{},
-                _=tokio::time::sleep(grace)=>{
-                    if let Some(process) = process.upgrade()
-                        && process.routes.lock().contains_key(&id) {
-                        process.retire(id)
+                _=ph_rt::time::sleep(grace)=>{
+                    if let Some(place) = place.upgrade()
+                        && place.wire().routes.lock().contains_key(&id) {
+                        place.retire(id)
                     }
                 }
             }
@@ -94,8 +99,8 @@ impl Drop for Reply<'_> {
 }
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.process.routes.lock().remove(&self.background);
-        self.process.left(self.part);
+        self.wire().routes.lock().remove(&self.background);
+        self.place.left(self.part);
         self.ended.cancel();
     }
 }
@@ -106,17 +111,18 @@ fn lost(message: &str) -> anyhow::Error {
 }
 
 impl Connection {
-    pub(super) fn new(
-        process: Arc<Process>,
+    pub(crate) fn new(
+        place: Arc<dyn Place>,
         part: u32,
         entry: &PackageEntry,
         options: &NodeOptions,
         watched: Arc<Watched>,
     ) -> Arc<Self> {
-        let limit = process.limit;
+        let wire = place.wire();
+        let limit = wire.limit;
         Arc::new(Self {
             part,
-            background: process.number(),
+            background: wire.number(),
             owner: entry.package.as_ref().map(|p| p.name.clone()),
             secrets: Secrets::new(&options.environment),
             queued: Arc::new(Semaphore::new((64 * 1024 * 1024).max(limit))),
@@ -130,13 +136,21 @@ impl Connection {
                 _ => Duration::from_millis(750),
             },
             checked: Mutex::new(None),
-            ended: process.ended.child_token(),
-            process,
+            ended: wire.ended.child_token(),
+            place,
         })
     }
 
-    pub(super) fn alive(&self) -> bool {
-        self.process.alive()
+    pub(super) fn wire(&self) -> &Wire {
+        self.place.wire()
+    }
+    pub(crate) fn alive(&self) -> bool {
+        self.wire().alive()
+    }
+    /// Its place has ended.
+    #[cfg(feature = "native")]
+    pub(crate) async fn place_ended(&self) {
+        self.wire().ended.cancelled().await;
     }
     pub(super) fn ended(&self) -> CancellationToken {
         self.ended.clone()
@@ -144,35 +158,37 @@ impl Connection {
     pub(super) fn watched(&self) -> Arc<Watched> {
         self.watched.clone()
     }
-    pub(super) fn package(&self) -> Option<&str> {
+    pub(crate) fn package(&self) -> Option<&str> {
         self.owner.as_deref()
     }
     pub(super) fn background(&self) -> u64 {
         self.background
     }
     /// Whether the process ended, and maybe not because of this part.
-    pub(super) async fn lost_to_another(&self) -> bool {
-        !self.alive() && self.process.ended_by_another(self.part).await
+    pub(crate) async fn lost_to_another(&self) -> bool {
+        !self.alive() && self.place.ended_by_another(self.part).await
     }
     /// Whether it runs and works on nothing.
-    pub(super) fn idle(&self) -> bool {
-        self.alive() && self.process.routes.lock().is_empty()
+    #[cfg(feature = "native")]
+    pub(crate) fn idle(&self) -> bool {
+        self.alive() && self.wire().routes.lock().is_empty()
     }
     /// End the process now. The token says when it has ended.
-    pub(super) fn end(&self) -> CancellationToken {
-        self.process.stop.cancel();
-        self.process.ended.clone()
+    #[cfg(feature = "native")]
+    pub(crate) fn end(&self) -> CancellationToken {
+        self.wire().stop.cancel();
+        self.wire().ended.clone()
     }
     /// Let the code of this part clean up. The last part ends the process.
-    pub(super) async fn close(&self, limit: Duration) -> Result<()> {
-        if !self.process.leaves(self.part) {
-            self.process.ended.cancelled().await;
+    pub(crate) async fn close(&self, limit: Duration) -> Result<()> {
+        if !self.place.leaves(self.part) {
+            self.wire().ended.cancelled().await;
             return Ok(());
         }
         let work = self.exchange(json!({"method":"close"}), None, false, None);
-        let result = tokio::time::timeout(limit, work).await;
-        if self.process.left(self.part) {
-            self.process.ended.cancelled().await;
+        let result = ph_rt::time::timeout(limit, work).await;
+        if self.place.left(self.part) {
+            self.wire().ended.cancelled().await;
         }
         result.context("extension did not drain")??;
         Ok(())
@@ -184,25 +200,30 @@ impl Connection {
         // `json!` would copy the value, which can be a large document.
         packet["value"] = value;
         let mut frame = serde_json::to_vec(&packet)?;
-        let fits = frame.len() < self.process.limit;
+        let fits = frame.len() < self.wire().limit;
         if !fits {
             let error = "service answer too large, read fewer documents or operations";
             frame = serde_json::to_vec(&json!({"id":id,"call":call,"error":error}))?;
         }
-        self.write(frame).await?;
+        self.write(id, call, frame).await?;
         Ok(fits)
     }
-    async fn send(&self, packet: Value) -> Result<()> {
+    async fn send(&self, id: u64, call: u64, packet: Value) -> Result<()> {
         let frame = serde_json::to_vec(&packet)?;
         ensure!(
-            frame.len() < self.process.limit,
+            frame.len() < self.wire().limit,
             "extension request too large"
         );
-        self.write(frame).await
+        self.write(id, call, frame).await
     }
-    async fn write(&self, mut frame: Vec<u8>) -> Result<()> {
-        frame.push(b'\n');
-        if self.process.writer.send(frame).await.is_err() {
+    async fn write(&self, request: u64, call: u64, text: Vec<u8>) -> Result<()> {
+        let kind = Kind::Answer(call);
+        let frame = Frame {
+            request,
+            kind,
+            text,
+        };
+        if self.wire().writer.send(frame).await.is_err() {
             return Err(self.ended_before_the_answer().await);
         }
         Ok(())
@@ -218,10 +239,10 @@ impl Connection {
             .exchange(json!({"method":"ping"}), None, false, None)
             .await?;
         ensure!(pong == true, "invalid subscription heartbeat");
-        *checked = Some(tokio::time::Instant::now());
+        *checked = Some(Instant::now());
         Ok(())
     }
-    pub(super) async fn exchange(
+    pub(crate) async fn exchange(
         &self,
         request: Value,
         context: Option<&RequestContext>,
@@ -313,7 +334,7 @@ impl Connection {
             answer["error"] = json!(refusal.to_string());
             answer["code"] = json!(refusal.code());
         }
-        self.send(answer).await?;
+        self.send(id, call, answer).await?;
         Ok(true)
     }
     /// Answer the calls of listeners, which belong to no request, one after
@@ -321,11 +342,11 @@ impl Connection {
     pub(super) fn serve_background(self: &Arc<Self>, context: RequestContext, write: bool) {
         let (packets, mut calls) = mpsc::unbounded_channel();
         // A process that has listeners is not busy.
-        let route = self.route(packets, true);
+        let route = self.route(packets, true, None);
         let id = self.background;
-        self.process.routes.lock().insert(id, route);
+        self.wire().routes.lock().insert(id, route);
         let connection = Arc::downgrade(self);
-        tokio::spawn(async move {
+        ph_rt::spawn(async move {
             while let Some(packet) = calls.recv().await {
                 let Some(connection) = connection.upgrade() else {
                     return;
@@ -350,15 +371,21 @@ impl Connection {
             }
         });
     }
-    fn route(&self, packets: mpsc::UnboundedSender<Packet>, stream: bool) -> Route {
+    fn route(
+        &self,
+        packets: mpsc::UnboundedSender<Packet>,
+        stream: bool,
+        subscription: Option<u64>,
+    ) -> Route {
         Route {
             packets,
             stream,
+            subscription,
             part: self.part,
             queued: self.queued.clone(),
         }
     }
-    pub(super) async fn exchange_in(&self, request: Value, scope: Scope<'_>) -> Result<Value> {
+    pub(crate) async fn exchange_in(&self, request: Value, scope: Scope<'_>) -> Result<Value> {
         // The other answers are data that the package returns on purpose.
         let method = request["method"].as_str().unwrap_or_default();
         let reports = !matches!(method, "resolve" | "next" | "invoke");
@@ -373,34 +400,32 @@ impl Connection {
         if let Some(ctx) = context {
             ctx.valid()?
         }
-        let id = self.process.number();
+        let id = self.wire().number();
         let (tx, rx) = mpsc::unbounded_channel();
         let stream = STREAM_METHODS.contains(&method);
         // It serves its stream for as long as the client listens.
         let endless = method == "live";
-        let Ok(permit) = self.process.writer.reserve().await else {
+        let Ok(permit) = self.wire().writer.reserve().await else {
             return Err(self.ended_before_the_answer().await);
         };
         // The HTTP route has already limited its own body. A webhook sends it
         // twice, as base64 and parsed, where an escape takes up to six bytes.
         let text = |value: &Value| value.as_str().map_or(0, str::len);
-        let limit =
-            self.process.limit + text(&request["body"]) + 6 * text(&request["input"]["raw"]);
+        let limit = self.wire().limit + text(&request["body"]) + 6 * text(&request["input"]["raw"]);
         let services = Services::new(&request, context, write)
             .step(piece)
             .listeners(listeners);
         let access = services.access()?;
-        let mut frame = serde_json::to_vec(
+        let text = serde_json::to_vec(
             &json!({"id":id,"part":self.part,"request":request,"user":subject,"write":write,"access":access}),
         )?;
-        if frame.len() >= limit {
+        if text.len() >= limit {
             return Err(HandlerFailed("extension request too large".into()).into());
         }
-        frame.push(b'\n');
         // A processor batch has the allowance of its operations.
         let rows = request["rows"].as_array().map_or(1, |r| r.len().max(1));
         let alive = {
-            let mut routes = self.process.routes.lock();
+            let mut routes = self.wire().routes.lock();
             let own = |route: &&Route| !route.stream && route.part == self.part;
             ensure!(
                 stream || routes.values().filter(own).count() < MAX_CALLS,
@@ -408,14 +433,18 @@ impl Connection {
             );
             let alive = self.alive();
             if alive {
-                routes.insert(id, self.route(tx, stream));
+                routes.insert(id, self.route(tx, stream, request["stream"].as_u64()));
             }
             alive
         };
         if !alive {
             return Err(self.ended_before_the_answer().await);
         }
-        permit.send(frame);
+        permit.send(Frame {
+            request: id,
+            kind: Kind::Request,
+            text,
+        });
         let mut reply = Reply {
             transport: self,
             id,
@@ -430,7 +459,8 @@ impl Connection {
                 packet=reply.rx.recv()=>packet,
                 value=async{upload.as_mut().expect("checked upload").next().await},if read_call.is_some()=>{
                     if let Some(ctx)=context{ctx.valid()?}
-                    self.send(json!({"id":id,"call":read_call.take(),"value":value?})).await?;
+                    let call = read_call.take().context("no HTTP read is active")?;
+                    self.send(id, call, json!({"id":id,"call":call,"value":value?})).await?;
                     continue
                 }
             };
@@ -511,12 +541,15 @@ impl Connection {
     /// the operator, because it can name files and values.
     async fn ended_before_the_answer(&self) -> anyhow::Error {
         // Its reason is known then.
-        self.process.ended.cancelled().await;
-        let Some(reason) = self.process.reason.get() else {
-            return lost("the server closed the process of the package before it answered");
+        self.wire().ended.cancelled().await;
+        let place = self.place.noun();
+        let Some(reason) = self.wire().reason.get() else {
+            return lost(&format!(
+                "the server closed the {place} of the package before it answered"
+            ));
         };
-        let message = format!("the process of the package ended: {reason}");
-        match self.process.last_errors.text() {
+        let message = format!("the {place} of the package ended: {reason}");
+        match self.wire().last_errors.text() {
             output if output.is_empty() => lost(&message),
             output => anyhow::anyhow!("its last output was: {output}")
                 .context(ph_api::Consequence(message)),

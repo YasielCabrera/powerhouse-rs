@@ -23,15 +23,15 @@ impl Demand {
 }
 
 /// One open subscription. It ends with the process that it started in.
-struct Subscription {
-    node: super::Local,
-    connection: Lease,
+struct Subscription<E: Export> {
+    node: E,
+    connection: E::Held,
     ctx: RequestContext,
     id: u64,
     feeds: Listeners,
     demand: Arc<watch::Sender<Demand>>,
 }
-impl Subscription {
+impl<E: Export> Subscription<E> {
     async fn ask(&self, mut request: Value) -> Result<Value> {
         request["stream"] = json!(self.id);
         let scope = Scope {
@@ -42,7 +42,7 @@ impl Subscription {
         self.connection.exchange_in(request, scope).await
     }
     async fn ask_in_time(&self, request: Value) -> Result<Value> {
-        tokio::time::timeout(self.node.0.options.timeout, self.ask(request))
+        ph_rt::time::timeout(self.node.options().timeout, self.ask(request))
             .await
             .map_err(|_| self.node.overdue("answer"))?
     }
@@ -87,12 +87,12 @@ impl Subscription {
     }
     /// An event can take hours. Check the caller and the process meanwhile.
     async fn watch(&self) -> Result<()> {
-        let limit = self.node.0.options.timeout;
+        let limit = self.node.options().timeout;
         let every = limit.min(Duration::from_secs(2));
         loop {
-            tokio::time::sleep(every).await;
+            ph_rt::time::sleep(every).await;
             self.ctx.valid()?;
-            tokio::time::timeout(limit, self.connection.check(every))
+            ph_rt::time::timeout(limit, self.connection.check(every))
                 .await
                 .map_err(|_| self.node.overdue("answer"))??;
         }
@@ -109,7 +109,7 @@ impl Subscription {
         tokio::select! {
             biased;
             _=events.closed()=>Ok(()),
-            _=self.node.0.closing.cancelled()=>bail!("extension has retired"),
+            _=self.node.closing().cancelled()=>bail!("extension has retired"),
             // Its scope serves the code that no other request of the stream runs.
             result=self.ask(json!({"method":"live"}))=>result.map(|_|()),
             result=self.pull(request,started,events)=>result,
@@ -119,60 +119,58 @@ impl Subscription {
     }
     /// Let the generator of the package run its cleanup.
     async fn close(&self) {
-        if self.connection.alive() && !self.node.0.closing.is_cancelled() {
+        if self.connection.alive() && !self.node.closing().is_cancelled() {
             let request = json!({"method":"unsubscribe","stream":self.id});
             let answer = self.connection.exchange(request, None, false, None);
-            let _ = tokio::time::timeout(Duration::from_secs(5), answer).await;
+            let _ = ph_rt::time::timeout(Duration::from_secs(5), answer).await;
         }
     }
 }
 
-impl super::Local {
-    pub(super) async fn open_stream(
-        &self,
-        request: Value,
-        ctx: RequestContext,
-        place: ph_api::SubscriptionPlace,
-    ) -> Result<Events> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let stream = Subscription {
-            node: self.clone(),
-            connection: self.connection().await?,
-            ctx,
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            feeds: Default::default(),
-            demand: Default::default(),
-        };
-        let demand = stream.demand.clone();
-        let (events, mut receiver) = mpsc::channel(1);
-        let (started, ready) = oneshot::channel();
-        tokio::spawn(async move {
-            let _place = place;
-            let mut started = Some(started);
-            let result = stream.run(request, &mut started, &events).await;
-            stream.close().await;
-            if let Err(error) = result {
-                match started {
-                    Some(started) => drop(started.send(Err(error))),
-                    None => drop(events.send(Err(error)).await),
-                }
+pub(crate) async fn open(
+    export: &impl Export,
+    request: Value,
+    ctx: RequestContext,
+    place: ph_api::SubscriptionPlace,
+) -> Result<Events> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let stream = Subscription {
+        node: export.clone(),
+        connection: export.connection(true).await?,
+        ctx,
+        id: NEXT.fetch_add(1, Ordering::Relaxed),
+        feeds: Default::default(),
+        demand: Default::default(),
+    };
+    let demand = stream.demand.clone();
+    let (events, mut receiver) = mpsc::channel(1);
+    let (started, ready) = oneshot::channel();
+    ph_rt::spawn(async move {
+        let _place = place;
+        let mut started = Some(started);
+        let result = stream.run(request, &mut started, &events).await;
+        stream.close().await;
+        if let Err(error) = result {
+            match started {
+                Some(started) => drop(started.send(Err(error))),
+                None => drop(events.send(Err(error)).await),
             }
-        });
-        ready.await.context("the subscription stopped")??;
-        let mut taken = 0;
-        Ok(Box::pin(futures::stream::poll_fn(move |cx| {
-            let event = receiver.poll_recv(cx);
-            match event {
-                Poll::Ready(_) => taken += 1,
-                Poll::Pending => {
-                    demand.send_if_modified(|demand| {
-                        let new = demand.asked <= taken;
-                        demand.asked = taken + 1;
-                        new
-                    });
-                }
+        }
+    });
+    ready.await.context("the subscription stopped")??;
+    let mut taken = 0;
+    Ok(Box::pin(futures::stream::poll_fn(move |cx| {
+        let event = receiver.poll_recv(cx);
+        match event {
+            Poll::Ready(_) => taken += 1,
+            Poll::Pending => {
+                demand.send_if_modified(|demand| {
+                    let new = demand.asked <= taken;
+                    demand.asked = taken + 1;
+                    new
+                });
             }
-            event
-        })))
-    }
+        }
+        event
+    })))
 }
