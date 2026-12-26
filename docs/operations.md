@@ -24,7 +24,7 @@ The [example](../examples/switchboard.local.json) listens on `127.0.0.1:4001`, s
 | `/graphql/{name}/schema.graphql` | Schema for a named graph |
 | `/explorer`, `/explorer/{name}` | Open the browser explorer for a specific target |
 | `/graphql/subscriptions`, `/graphql/stream` | WebSocket and server-sent events. Named graphs have the same suffixes |
-| `/d/{drive}` | Resolve a shared drive link to its canonical ID and GraphQL endpoint |
+| `/d/{drive}` | Resolve a shared drive link to its canonical ID and GraphQL endpoint, or to a [second address](#run-on-a-platform-with-small-requests) for sync |
 | `/attachments/reservations`, `/attachments/{hash}` | Reserve and upload bytes, then fetch via an authorized document reference |
 | `/metrics`, `/operations`, `/admin` | [Metrics](#scrape-the-metrics), JSON status and operator console if enabled. `omittedSubgraphs` in `/operations` lists the packages and the parts of them that are left out |
 | `/api/{package}/…`, `/webhooks/{token}` | Registered HTTP handlers and webhook receivers |
@@ -687,6 +687,47 @@ One call runs the schedules, workflow runs, processors, links to other servers a
 - `state` is `ran`, `waiting` or `elsewhere`, which means that another server or call has it. `error` says why the work failed. It is due again after 10 seconds, and later after up to an hour.
 
 A schedule and a change from another server can then be late by the time between two calls. **`/ready` has a line about it if nobody did the background work for a minute.** It still answers 200, because the server can answer requests.
+
+#### Run on a platform with small requests
+
+Some platforms refuse large requests before the server sees them. Vercel takes at most 4.5 MB for a request, and for an answer that is not a stream. Tell the server about it with `server.limits.platform` `"vercel"` or `PH_PLATFORM=vercel`:
+
+- **Requests**: `maxBodyBytes` and `routeBodyBytes` are at most 4.4 MB. A Rust peer hears of this limit and sends its operations in smaller parts.
+- **Answers**: a page of sync ends below 4 MiB, and any larger answer is a stream.
+- **Attachments**: clients upload and download files directly with the bucket. So the server needs [S3 with `PH_ATTACHMENT_STORAGE=s3`](#direct-s3-uploads) and refuses to start with another store. A Rust peer takes files above 4 MiB from the bucket, and a TypeScript peer takes all of them from there. The bucket must accept requests from the origin of your web pages.
+
+**A TypeScript client needs a second address.** It sends everything that it wrote offline in one request, and it does not know the limit. After the refusal it gives up these operations, and they stay only on that computer. Start one more server with the same store in a place without the limit, such as a small container, and set its address on the servers of the platform:
+
+```sh
+# On the platform
+PH_INSTANCES=many
+PH_ROLE=requests
+PH_PLATFORM=vercel
+PH_SWITCHBOARD_PUBLIC_URL=https://docs.example.org
+PH_SYNC_URL=https://sync.example.org
+
+# In the container, with the same store, key and settings
+PH_INSTANCES=many
+PH_ROLE=all
+PH_SWITCHBOARD_PUBLIC_URL=https://sync.example.org
+PH_SWITCHBOARD_ORIGINS=https://docs.example.org
+```
+
+- **Drive links then lead TypeScript clients to the second address**, also Connect in a browser. Without `server.syncUrl`, the server logs a warning when it starts.
+- **A client that has the drive already stays at the first address.** After you set `server.syncUrl`, let it send its changes, and then remove the drive there and add it again.
+- A [Connect site](connect.md#permit-other-servers) with the Rust worker must permit the second address in `connect.drives.allowedOrigins`. For users who sign in, its GraphQL address must also be one of the [peers in `rustRenown`](connect.md#bind-an-account-and-trusted-peers) when you build the site.
+- **A Rust client stays at the address of the link**, because it sends its token to no other origin.
+- A server that you connected with its GraphQL address follows no link. Connect it to the second address yourself.
+- With the role `all`, this server also does the background work, so you need no timer.
+- A token can name an audience. Without `authorization.audience`, each server accepts only its own address there.
+
+| What does not work through the platform | The other way |
+| --- | --- |
+| A TypeScript client that sends more than 4.4 MB at once to the first address | The second address |
+| One operation above 4.4 MB from a Rust peer. Its document gets an error, and this peer sends no more of it | Connect with the second address. A new peer uses its link, such as `https://sync.example.org/d/team`. A server that has the drive needs a new entry in `peers`, with another `id` and the `url` `https://sync.example.org/graphql/r` |
+| A mutation, an MCP call or a package route with a body above 4.4 MB | Send it to the second address, or in parts |
+
+Operations of any size that are already on the server reach every client through both addresses.
 
 ### Keep a server running
 
@@ -1459,6 +1500,7 @@ Raise the setting only when all peers are Rust and have the same value. A TypeSc
 
 | `server.limits` | Default | Applies to |
 | --- | --- | --- |
+| `platform` | None | `"vercel"` keeps requests and answers within the [limits of that platform](#run-on-a-platform-with-small-requests) |
 | `maxBodyBytes` | 50 MiB, as in TypeScript | GraphQL and MCP requests. It is also the most that a package route or webhook can declare as its own `maxBodyBytes`. A route that asks for more stops startup with an error that names this setting. The highest value is 256 MiB |
 | `routeBodyBytes` | None | Another body limit for one GraphQL path without the mount prefix, such as `{"/graphql/r": 104857600}` for sync pushes |
 | `maxPushOperations` | 100,000 | Operations in one sync push. A TypeScript client sends everything that it wrote offline in one push. The server stores a push in parts of at most 512 operations or 4 MiB, so that other writes can run in between. A larger push gets an error that names this setting, and the client keeps it as a dead letter |
@@ -1642,7 +1684,7 @@ These tools change data. Without `allowWrites`, a server does not list them, and
 | `checkConnection`, `fireWorkflow` | See [tools for workflows](#mcp-tools-for-workflows) |
 
 - `addDrive` creates a `powerhouse/reactor-drive`. `deleteDrive` deletes a drive of either type and keeps its documents.
-- `addRemoteDrive` connects a drive of another server by its link, such as `https://example.org/d/team`. The [rules for the address of a peer](#enroll-a-client-and-synchronize-a-private-drive) apply: HTTPS, or plain HTTP on the same computer. The server follows no redirect, and the sync address must have the origin of the link.
+- `addRemoteDrive` connects a drive of another server by its link, such as `https://example.org/d/team`. The [rules for the address of a peer](#enroll-a-client-and-synchronize-a-private-drive) apply: HTTPS, or plain HTTP on the same computer. The server follows no redirect, and the sync address must have the origin of the link. If the other server has a [second address](#run-on-a-platform-with-small-requests), this server stays at the first one.
 - The connection starts at once and uses no token. For a private drive, use `peers` in the settings. The store keeps the connection, so it continues after a restart, also when MCP is off then. A second call for the same drive changes nothing. To end it, [disconnect the drive](#disconnect-a-remote-drive).
 - A link to a drive that this server already has gets `CONFLICT`. Sync goes both ways, so the link could make the server send its own drive to somebody else. Use `peers` to connect such a drive.
 - Deleting a drive does not end its connection, as in TypeScript. The deletion then goes to the other server like every other change. To keep the drive there, [disconnect it](#disconnect-a-remote-drive) first.

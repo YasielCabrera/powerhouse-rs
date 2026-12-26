@@ -1,6 +1,9 @@
 //! Map the public Switchboard environment onto the same typed settings
 //! used by files and builders. Never serialize provider or gate credentials.
-use super::{AccessMode, AuthorizationPolicy as Policy, Config, check_origin, with_scheme};
+use super::{
+    AccessMode, AuthorizationPolicy as Policy, Config, check_origin, platform::check_address,
+    with_scheme,
+};
 use crate::provision::is_postgres;
 use anyhow::{Context, Result, ensure};
 
@@ -513,6 +516,14 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
         let origin = with_scheme(&value);
         check_origin(name, &origin)?;
         config.server.public_url = Some(origin);
+    }
+    if let Some(value) = read("PH_SYNC_URL") {
+        let address = with_scheme(&value);
+        check_address("PH_SYNC_URL", &address)?;
+        config.server.sync_url = Some(address);
+    }
+    if let Some(name) = read("PH_PLATFORM") {
+        config.server.limits.platform = Some(name.parse().context("PH_PLATFORM is not valid")?);
     }
     for (name, list) in [
         ("PH_SWITCHBOARD_ORIGINS", &mut config.server.origins),

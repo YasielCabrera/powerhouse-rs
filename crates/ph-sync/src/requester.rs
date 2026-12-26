@@ -107,6 +107,8 @@ impl Exchange {
     }
 }
 
+const TOO_LARGE: &str = "GraphQL HTTP 413";
+
 /// The peer will refuse these operations each time. Other errors, such as an
 /// expired login or a busy server, are not about them.
 fn is_refusal(error: &anyhow::Error) -> bool {
@@ -114,8 +116,8 @@ fn is_refusal(error: &anyhow::Error) -> bool {
     if message.contains("UNAUTHENTICATED") || message.contains("authentication required") {
         return false;
     }
-    if let Some(status) = message.strip_prefix("GraphQL HTTP ") {
-        return status.starts_with("413");
+    if message.starts_with("GraphQL HTTP ") {
+        return message.starts_with(TOO_LARGE);
     }
     [
         "Forbidden",
@@ -177,10 +179,14 @@ async fn push(
     envelopes: Vec<Envelope>,
     revision: &Option<String>,
 ) -> Result<()> {
-    ensure!(
-        transport.push(envelopes, revision.clone()).await?,
-        "PushRefusedError"
-    );
+    let taken = transport.push(envelopes, revision.clone()).await;
+    let taken = taken.map_err(|error| match format!("{error:#}") {
+        text if text.starts_with(TOO_LARGE) => anyhow::anyhow!(
+            "{TOO_LARGE}: this is more than the server, or a proxy in front of it, accepts in one request. If the server has another address without this limit, connect to that one"
+        ),
+        _ => error,
+    });
+    ensure!(taken?, "PushRefusedError");
     Ok(())
 }
 

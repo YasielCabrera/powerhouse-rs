@@ -15,7 +15,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
-    body::Body,
+    body::{Body, HttpBody as _},
     extract::Request,
     http::{Method, StatusCode, header},
     middleware::{self, Next},
@@ -256,10 +256,18 @@ impl Installation {
             _ if !runtime.config.memory => records.forget_offline().await?,
             _ => {}
         }
+        let limits = config.server.limits.on_platform();
+        if let Some(notice) = config.platform_notice() {
+            tracing::warn!("{notice}");
+        }
+        if let Some(platform) = limits.platform {
+            host.sync = host.sync.with_answer_limit(platform.max_answer());
+        }
         host.sync = host
             .sync
             .with_purge_authorities(settings.purge_authorities.clone())?
-            .with_max_push(config.server.limits.max_push_operations)
+            .with_max_push(limits.max_push_operations)
+            .with_request_limit(limits.body("/graphql/r"))
             .with_channel_cache(std::time::Duration::from_secs(
                 u64::from(runtime.config.channel_cache_minutes) * 60,
             ));
@@ -290,6 +298,7 @@ impl Installation {
         }
         host.trust = config.trust()?;
         host.prefix = config.server.prefix.clone();
+        host.sync_url = config.server.sync_url.clone();
         host.tokens = ph_identity::TokenRules {
             audience: settings.audience.clone(),
             address: host
@@ -298,7 +307,7 @@ impl Installation {
                 .map(|origin| format!("{origin}{}", host.prefix)),
             max_seconds: settings.max_token_seconds,
         };
-        host.limits = Arc::new(config.server.limits.clone());
+        host.limits = Arc::new(limits);
         host.request_timeout = Some(Duration::from_secs(config.server.request_seconds));
         let hooks = package_http::WebhookStore::new(&host);
         host.provide("webhooks", hooks.clone())?;
@@ -946,6 +955,12 @@ impl Installation {
         if !config.server.prefix.is_empty() {
             router = Router::new().nest(&config.server.prefix, router);
         }
+        if let Some(platform) = host.limits.platform {
+            let most = platform.max_answer();
+            router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+                stream_large(req, next, most)
+            }));
+        }
         Ok(Embedded {
             provision,
             plugins,
@@ -971,6 +986,20 @@ impl Installation {
             workflow_engine,
         })
     }
+}
+/// A platform takes an answer above `most` bytes only as a stream, so such an
+/// answer goes without its length.
+async fn stream_large(req: Request, next: Next, most: usize) -> axum::response::Response {
+    let head = req.method() == Method::HEAD;
+    let mut answer = next.run(req).await;
+    let length = answer.headers().get(header::CONTENT_LENGTH);
+    let length = length.and_then(|n| n.to_str().ok()?.parse().ok());
+    let length = length.or(answer.body().size_hint().exact());
+    if head || length.is_none_or(|n: u64| n <= most as u64) {
+        return answer;
+    }
+    answer.headers_mut().remove(header::CONTENT_LENGTH);
+    answer.map(|body| Body::from_stream(body.into_data_stream()))
 }
 /// Axum refuses a large body with a line of text.
 fn plain_too_large(response: &axum::response::Response) -> bool {
@@ -1126,5 +1155,38 @@ impl Embedded {
             result = result.and(closed);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn only_a_large_answer_goes_without_its_length() {
+        let ranged = async || (StatusCode::PARTIAL_CONTENT, "x".repeat(11));
+        let router = Router::new()
+            .route("/small", get(async || "x".repeat(10)))
+            .route("/large", get(ranged))
+            .layer(middleware::from_fn(|req: Request, next: Next| {
+                stream_large(req, next, 10)
+            }));
+        for (method, path, status, length, size) in [
+            (Method::GET, "/small", 200, true, 10),
+            (Method::GET, "/large", 206, false, 11),
+            (Method::HEAD, "/large", 206, true, 0),
+        ] {
+            let request = axum::http::Request::builder().method(method).uri(path);
+            let request = request.body(Body::empty()).unwrap();
+            let answer = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(answer.status().as_u16(), status);
+            let known = answer.headers().contains_key(header::CONTENT_LENGTH)
+                || answer.body().size_hint().exact().is_some_and(|n| n > 0);
+            assert_eq!(known, length, "{path}");
+            let body = axum::body::to_bytes(answer.into_body(), 100).await.unwrap();
+            assert_eq!(body.len(), size, "{path}");
+        }
     }
 }

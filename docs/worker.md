@@ -69,7 +69,7 @@ If a setting or a secret is wrong, each request gets the status 503 with the cod
 
 These are the limits of requests. [Uploads](#install-a-package), [models](#limits-of-a-model) and [code](#limits-of-package-code) of packages have others. An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
 
-- **`server.limits.maxBodyBytes` is 4 MiB if you do not set it**, and not 50 MiB. A request needs several times the size of its body. A peer that sends many edits at once can need more. Measure the memory before you raise the limit.
+- **`server.limits.maxBodyBytes` is 4 MiB if you do not set it**, and not 50 MiB. A request needs several times the size of its body. A Rust peer hears of the limit and sends its edits in smaller parts. A TypeScript peer that sends many edits at once can need more. The limit does not count for files and for [the archive of a package](#install-a-package). Measure the memory before you raise the limit.
 - `server.limits.maxMessageBytes`, for one message over a WebSocket, is 4 MiB too if you do not set it. A longer message closes the socket with 1009. If all messages that wait have more together, for example during the sign-in, it closes with 1013.
 - `server.limits.maxConnections` counts only event streams and WebSockets here, because the platform owns the connections. Seven eighths of the number can be open. The next one gets status 503 with the code `TOO_MANY_STREAMS`.
 - [The subscriptions](#subscriptions-while-the-object-sleeps) of one WebSocket can have 1 MiB together, with their variables. The next one gets the error `PAYLOAD_TOO_LARGE`. An event stream can have 512 KiB, and a larger one gets status 413.

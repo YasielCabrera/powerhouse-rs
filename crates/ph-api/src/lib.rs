@@ -59,7 +59,7 @@ pub use http::server::{Server, Waiting, serve, serve_metrics, serve_router, serv
 pub use http::{
     Peer, authorization, failure, health, router, rpc_failure, socket, too_slow, within_limit,
 };
-pub use limits::{Limits, SubscriptionPlace};
+pub use limits::{Limits, Platform, SubscriptionPlace};
 pub use models::ModelGraph;
 pub use omitted::{Omission, Omitted};
 pub use ph_sdk as sdk;

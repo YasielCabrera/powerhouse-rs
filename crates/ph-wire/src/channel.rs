@@ -17,6 +17,11 @@ pub struct Manifest {
     pub revision: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_key: Option<String>,
+    /// The largest request that this side accepts, if it is smaller than an
+    /// ordinary push. It is not part of the revision, because two addresses of
+    /// one server can differ. A TypeScript peer ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<usize>,
 }
 
 impl Manifest {
@@ -25,6 +30,7 @@ impl Manifest {
             format: 1,
             sequence,
             app_key,
+            max_request_bytes: None,
             revision: String::new(),
             protocols: Supports::from([
                 ("base-reducer".into(), vec![3]),

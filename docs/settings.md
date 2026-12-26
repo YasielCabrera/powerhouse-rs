@@ -52,6 +52,8 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_SWITCHBOARD_PORT`, `PORT` | `server.port` | The port. The first name wins |
 | `BASE_PATH` | `server.prefix` | The path of all routes |
 | `PH_SWITCHBOARD_PUBLIC_URL`, `PUBLIC_URL`, `RENDER_EXTERNAL_URL`, `HEROKU_APP_DEFAULT_DOMAIN_NAME` | `server.publicUrl` | The address that clients use. The first name wins. A domain without a scheme gets `https://` |
+| `PH_SYNC_URL` | `server.syncUrl` | The [second address](operations.md#run-on-a-platform-with-small-requests) for sync, on another server with the same store. A domain without a scheme gets `https://` |
+| `PH_PLATFORM` | `server.limits.platform` | `vercel` keeps requests and answers within the [limits of that platform](operations.md#run-on-a-platform-with-small-requests) |
 | `PH_SWITCHBOARD_ORIGINS` | `server.origins` | The web pages that can use the server |
 | `PH_SWITCHBOARD_ALLOWED_HOSTS` | `server.allowedHosts` | More host names for requests |
 | `PH_ALLOW_PUBLIC_OPEN` | `server.allowPublicOpen` | Accept the policy `OPEN` on a network address |
@@ -405,6 +407,7 @@ The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-b
 | `server.port` | number | `4001` | No meaning: the platform has the address | The port to listen on. 0 takes a free one. |
 | `server.allowPublicOpen` | `true` or `false` | `false` | Works | Accept the policy `OPEN` on a network address. Everybody who reaches it can then read and write. |
 | `server.publicUrl` | text |  | Works | The origin that clients use, such as `https://docs.example.org`. |
+| `server.syncUrl` | text |  | Works | The address of another server with the same store, for sync, such as `https://sync.example.org`. Drive links send TypeScript clients there. A platform with a small limit for requests needs it. |
 | `server.trustForwardedHeaders` | `true` or `false` | `false` | No meaning: the Worker in front always writes these headers itself | Take the client address, host and protocol from the headers of a proxy. |
 | `server.origins` | list of text |  | Works | Origins of the web pages that can use this server, or `*` for all. |
 | `server.allowedHosts` | list of text |  | Works | More host names that requests can use, or `*` for all. |
@@ -421,6 +424,7 @@ The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-b
 | `server.requestSeconds` | number | `60` | Works | The time for a response to start. |
 | `server.leaseWaitMs` | number |  | No meaning: only the object can write | How long a start waits for another server that has the store. 0 does not wait. The default is 5 seconds more than `node.leaseMs`, so that one start after a crash succeeds. |
 | `server.limits` | object |  | Works | What one client can ask for. |
+| `server.limits.platform` | `vercel` |  | No meaning: a Worker has the limits of its own platform | The platform that runs this server. `vercel` accepts requests of at most 4.4 MB, so `maxBodyBytes` and `routeBodyBytes` cannot be higher, and the server streams larger answers. |
 | `server.limits.maxBodyBytes` | number | `52428800` | Works | The largest request body. |
 | `server.limits.routeBodyBytes` | number by name |  | Works | Other body limits by GraphQL path without the mount prefix, for instance `/graphql/r` for sync pushes. |
 | `server.limits.maxPushOperations` | number | `100000` | Works | The most operations in one sync push. |

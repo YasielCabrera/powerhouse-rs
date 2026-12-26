@@ -1,4 +1,7 @@
-use crate::{Channel, Envelope, Hold, Role, Row, SyncManager, state::Pointer, visible::Visible};
+use crate::{
+    Channel, Envelope, Hold, PAGE_BYTES, Role, Row, SyncManager, page_within, state::Pointer,
+    visible::Visible,
+};
 use anyhow::{Context, Result, ensure};
 use ph_reactor::{DocumentKey, event_row, is_replay, may_send};
 use ph_wire::HoldReason;
@@ -232,6 +235,13 @@ impl SyncManager {
         let mut result = Vec::<Row>::new();
         let mut retired = BTreeSet::new();
         let mut bytes = 0;
+        let limit = match ch.role {
+            Role::Serve => self.max_answer,
+            Role::Request => {
+                let accepted = ch.peer.as_ref().and_then(|peer| peer.max_request_bytes);
+                accepted.map_or(PAGE_BYTES, page_within)
+            }
+        };
         let mut pointers = ch.outbox.iter_mut().filter(|p| !p.taken);
         // Fetch exact source positions in bounded groups. Backfill and
         // per-peer ordering mean the ordinals need not be contiguous.
@@ -290,7 +300,7 @@ impl SyncManager {
                     row
                 };
                 let size = serde_json::to_vec(&row)?.len();
-                if !result.is_empty() && bytes + size > 4 * 1024 * 1024 {
+                if !result.is_empty() && bytes + size > limit {
                     break 'page;
                 }
                 bytes += size;

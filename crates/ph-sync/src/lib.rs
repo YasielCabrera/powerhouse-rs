@@ -99,9 +99,20 @@ pub struct SyncManager {
     page_size: usize,
     max_buffered: usize,
     max_push: usize,
+    max_answer: usize,
+    max_request: Option<usize>,
 }
 /// A 50 MiB request, the default limit of a server, holds fewer operations.
 pub const MAX_PUSH_OPERATIONS: usize = 100_000;
+/// The operations of one page as JSON. A larger operation has a page of its
+/// own.
+const PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The operations that fit into a message of this size, with an eighth left for
+/// what is around them.
+fn page_within(message: usize) -> usize {
+    (message - message / 8).min(PAGE_BYTES)
+}
 
 impl SyncManager {
     pub fn new(reactor: Reactor) -> Self {
@@ -123,11 +134,24 @@ impl SyncManager {
             // Every poll writes the queue again. The rest stays in the log.
             max_buffered: 1024,
             max_push: MAX_PUSH_OPERATIONS,
+            max_answer: PAGE_BYTES,
+            max_request: None,
         }
     }
     /// The most operations that one received page can hold.
     pub fn with_max_push(mut self, operations: usize) -> Self {
         self.max_push = operations;
+        self
+    }
+    /// The largest request that reaches this server. If an ordinary push would
+    /// not fit, a peer hears of it and sends smaller ones.
+    pub fn with_request_limit(mut self, bytes: usize) -> Self {
+        self.max_request = (page_within(bytes) < PAGE_BYTES).then_some(bytes);
+        self
+    }
+    /// The largest answer to a poll. Only one operation alone can exceed it.
+    pub fn with_answer_limit(mut self, bytes: usize) -> Self {
+        self.max_answer = page_within(bytes);
         self
     }
     /// How long this process remembers the documents of a channel after its

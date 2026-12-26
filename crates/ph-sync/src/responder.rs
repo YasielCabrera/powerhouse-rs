@@ -96,7 +96,10 @@ impl SyncManager {
         Ok(Touched {
             success: true,
             ack_ordinal: channel.progress.processed,
-            manifest: Some(self.manifest().clone()),
+            manifest: Some(ph_wire::Manifest {
+                max_request_bytes: self.max_request,
+                ..self.manifest().clone()
+            }),
         })
     }
     pub async fn push(
