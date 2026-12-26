@@ -2,15 +2,14 @@
 //! server has its own client. An event says where something failed, never
 //! why: the text of an error can hold a token or a part of a document. The
 //! log has that text beside the ID of the event.
-use anyhow::{Context, Result, ensure};
+use crate::ErrorReports;
+use anyhow::{Context, Result};
 use ph_reactor::{Failure, Observation, Observer};
 use sentry::{
     Client, ClientOptions, Hub, Level,
     protocol::{Event, Uuid},
     transports::DefaultTransportFactory,
-    types::Dsn,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     io::Write,
@@ -24,35 +23,6 @@ use std::{
 const PER_MINUTE: u32 = 60;
 const SAME_PER_MINUTE: u32 = 10;
 const FLUSH: Duration = Duration::from_secs(3);
-
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub struct ErrorReports {
-    /// Where to send events. It has a key, so do not log it.
-    pub dsn: String,
-    /// The environment in each report, such as `production`.
-    pub environment: Option<String>,
-    /// The release in each report.
-    pub release: Option<String>,
-}
-impl std::fmt::Debug for ErrorReports {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ErrorReports")
-            .field("environment", &self.environment)
-            .field("release", &self.release)
-            .finish_non_exhaustive()
-    }
-}
-impl ErrorReports {
-    pub fn validate(&self) -> Result<()> {
-        // The error of the parser can repeat the address with its key.
-        ensure!(
-            self.dsn.parse::<Dsn>().is_ok(),
-            "SENTRY_DSN is not a valid address"
-        );
-        Ok(())
-    }
-}
 
 struct Window {
     since: Instant,

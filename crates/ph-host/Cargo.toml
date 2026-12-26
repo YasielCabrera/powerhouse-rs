@@ -5,12 +5,17 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = ["native"]
+# The files, databases and packages of a runtime that this crate opens.
+native = ["ph-runtime/default"]
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error = "0.1.20"
-ph-runtime = { path = "../ph-runtime" }
+ph-runtime = { path = "../ph-runtime", default-features = false }
 ph-wire = { path = "../ph-wire" }
 url="2.5"
 sysinfo = {version="0.39.6",default-features=false,features=["system"]}

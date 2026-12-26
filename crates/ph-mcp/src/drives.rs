@@ -1,27 +1,11 @@
 //! The tools that manage drives. Each one needs an administrator.
-use crate::{actions::new_document, error::ToolError, not_a_drive, read, target};
+use crate::{Remotes, ToolError, actions::new_document, not_a_drive, read, target};
 use anyhow::{Result, ensure};
-use ph_api::{RequestContext, async_trait, is_drive};
+use ph_api::{RequestContext, is_drive};
 use ph_sdk::{Creation, GLOBAL, LOCAL, seed::SharingType, system_models::DRIVE};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
-
-/// How a server connects to a drive on another server.
-#[async_trait]
-pub trait RemoteDrives: Send + Sync {
-    /// Follow the drive behind this link, also after a restart, and return its
-    /// ID. A failure is a [`ToolError`]. The caller was already checked.
-    async fn connect(&self, url: &str) -> Result<String>;
-}
-#[derive(Clone)]
-pub struct Remotes {
-    pub drives: Arc<dyn RemoteDrives>,
-    /// Whether the server listens on loopback. Otherwise an `OPEN` server
-    /// connects nothing, because everybody is an administrator there and it
-    /// would fetch addresses of its own network for them.
-    pub local: bool,
-}
+use std::collections::BTreeSet;
 
 fn administrator(ctx: &RequestContext, what: &str) -> Result<()> {
     ensure!(

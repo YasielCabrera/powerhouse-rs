@@ -5,22 +5,37 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = ["native"]
+# The server and its program. Without it there are only the settings, and the
+# traits for what a server gives to the tools.
+native = [
+    "dep:axum", "dep:clap", "dep:ph-drive", "dep:ph-identity", "dep:ph-runtime",
+    "dep:rmcp", "dep:serde_json_path", "dep:tokio", "dep:tracing-subscriber",
+    "ph-api/native",
+]
+
+[[bin]]
+name = "ph-mcp"
+path = "src/main.rs"
+required-features = ["native"]
+
 [dependencies]
 anyhow.workspace = true
-axum = { workspace = true, features = ["default", "ws"] }
-clap.workspace = true
-ph-api = { path = "../ph-api" }
-ph-drive = { path = "../ph-drive" }
-ph-identity = { path = "../ph-identity" }
+axum = { workspace = true, features = ["default", "ws"], optional = true }
+clap = { workspace = true, optional = true }
+ph-api = { path = "../ph-api", default-features = false }
+ph-drive = { path = "../ph-drive", optional = true }
+ph-identity = { path = "../ph-identity", optional = true }
 ph-sdk = { path = "../ph-sdk" }
-ph-runtime = { path = "../ph-runtime" }
+ph-runtime = { path = "../ph-runtime", optional = true }
 ph-store = { path = "../ph-store" }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-tracing-subscriber.workspace = true
-rmcp = { version = "3.16", default-features=false, features=["server","transport-io","transport-streamable-http-server"] }
-serde_json_path = "0.7"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"], optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+rmcp = { version = "3.16", default-features=false, features=["server","transport-io","transport-streamable-http-server"], optional = true }
+serde_json_path = { version = "0.7", optional = true }
 [dev-dependencies]
 async-trait.workspace = true
 ph-examples={path="../ph-examples"}

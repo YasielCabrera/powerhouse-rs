@@ -107,8 +107,10 @@ const portable = [
   "ph-drive",
   "ph-extensions",
   "ph-history",
+  "ph-host",
   "ph-http",
   "ph-identity",
+  "ph-mcp",
   "ph-model",
   "ph-model-js",
   "ph-model-wasm",
@@ -126,6 +128,7 @@ const portable = [
   "ph-sync",
   "ph-sync-graphql",
   "ph-system-models",
+  "ph-telemetry",
   "ph-workflow",
 ];
 const pg = profiles.has("postgres");
