@@ -68,12 +68,15 @@ impl std::error::Error for StartsLater {}
 pub struct IsolateHost {
     isolates: Arc<dyn Isolates>,
     places: Arc<Places>,
+    store: Arc<dyn Store>,
     ready: AtomicBool,
 }
 impl IsolateHost {
-    pub fn new(isolates: Arc<dyn Isolates>) -> Arc<Self> {
+    /// `store` keeps the description of each export.
+    pub fn new(isolates: Arc<dyn Isolates>, store: Arc<dyn Store>) -> Arc<Self> {
         Arc::new(Self {
             isolates,
+            store,
             places: Places::new(),
             ready: AtomicBool::new(false),
         })
@@ -96,15 +99,13 @@ impl PackageHost for IsolateHost {
         let mut options = options.clone();
         options.max_frame_bytes = options.max_frame_bytes.min(MESSAGE);
         let code = IsolateCode::new(entry, &options, server)?;
-        let store = server.map(|server| server.reactor.store().clone());
-        let known = match &store {
-            Some(store) => Known::read(store, &code).await?,
-            None => None,
-        };
+        let store = &self.store;
+        let known = Known::read(store, &code).await?;
         let mut running = Running {
             code: Arc::new(code),
             generation: Default::default(),
             isolates: self.isolates.clone(),
+            store: store.clone(),
             usage: Arc::new(Usage::new(self.places.clone())),
             entry: entry.clone(),
             options,
@@ -123,9 +124,7 @@ impl PackageHost for IsolateHost {
         }
         let _stay = running.usage.enter(false).await?;
         let (connection, description) = Box::pin(running.connect()).await?;
-        if let Some(store) = &store {
-            Known::write(store, &running.code, &description).await?;
-        }
+        Known::write(store, &running.code, &description).await?;
         running.description = description;
         running.live = Mutex::new(Some(connection));
         Ok(Arc::new(Local(Arc::new(running))))
@@ -162,6 +161,7 @@ struct Running {
     /// Grows when an isolate must not get another request.
     generation: Arc<AtomicU64>,
     isolates: Arc<dyn Isolates>,
+    store: Arc<dyn Store>,
     usage: Arc<Usage>,
     entry: PackageEntry,
     options: NodeOptions,
@@ -237,9 +237,7 @@ impl Local {
         }
         let (connection, description) = running.connect().await?;
         if description != running.description {
-            if let Some(server) = &running.server {
-                Known::forget(server.reactor.store(), &running.code).await?;
-            }
+            Known::forget(&running.store, &running.code).await?;
             bail!("the package describes itself in another way than before. Restart the server");
         }
         *live = Some(connection.clone());

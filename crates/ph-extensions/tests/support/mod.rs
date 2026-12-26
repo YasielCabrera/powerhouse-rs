@@ -7,6 +7,7 @@ use ph_extensions::{
     json,
 };
 use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
+use ph_store::{MemoryStore, Store};
 use std::{
     collections::{BTreeMap, HashMap},
     io::{BufRead, BufReader, Write},
@@ -62,7 +63,8 @@ impl Place {
         if self == Self::Node {
             return Ok(PackageEntry::trusted(path, export, kind, options));
         }
-        let (entry, isolates) = Self::isolate(path, export, kind, options)?;
+        let store = Arc::new(MemoryStore::default());
+        let (entry, isolates) = Self::isolate(path, export, kind, options, store)?;
         isolates.begin();
         Ok(entry)
     }
@@ -72,10 +74,11 @@ impl Place {
         export: &str,
         kind: &str,
         options: Value,
+        store: Arc<dyn Store>,
     ) -> Result<(PackageEntry, Arc<IsolateHost>)> {
         let bridge = Bridge::get();
         let entry = package(bridge.bundle(path)?, export, kind, options)?;
-        let host = IsolateHost::new(bridge);
+        let host = IsolateHost::new(bridge, store);
         Ok((entry.on(host.clone()), host))
     }
 }

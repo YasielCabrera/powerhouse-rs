@@ -328,6 +328,8 @@ Package code runs in a Node process of its package, so it does not share objects
 
 A processor has [its own table](#write-a-processor). Jobs and functions receive only their arguments.
 
+A job runs again `intervalMs` after its last run, one minute by default. The first run comes with the first start that has the job. **A restart does not run it again**: the store keeps the next time under the name of the job, also when the package is replaced or installed again. A job with less than 10 seconds between its runs has no stored time, so it also runs at each start. A job that fails, or that the server ended in the middle of its work, runs again soon.
+
 | Member | Support |
 | --- | --- |
 | **Subgraph arguments, also the fields of `BaseSubgraph`** | |

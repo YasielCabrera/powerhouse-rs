@@ -136,6 +136,7 @@ async fn a_host_learns_about_the_work_of_a_package_that_comes_and_goes() -> Resu
     assert_eq!(isolates.ticks.load(SeqCst), 0);
     let next = duty.pass(&Budget::new(10, 10)).await?;
     assert!(matches!(next, Next::At(_)), "{next:?}");
+    // The job is not due yet.
     duty.pass(&Budget::new(10, 10)).await?;
     let status = &tasks.status()["notes/clean"];
     assert_eq!((status.running, status.attempts), (true, 1));
@@ -147,7 +148,7 @@ async fn a_host_learns_about_the_work_of_a_package_that_comes_and_goes() -> Resu
     // The host can still have it for a moment.
     assert_eq!(duty.pass(&Budget::new(10, 10)).await?, Next::Change(None));
     duty.close().await?;
-    assert_eq!(isolates.ticks.load(SeqCst), 2);
+    assert_eq!(isolates.ticks.load(SeqCst), 1);
     assert_eq!(isolates.closed.load(SeqCst), 1);
     Ok(())
 }

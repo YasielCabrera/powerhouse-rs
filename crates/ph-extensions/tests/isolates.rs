@@ -5,11 +5,16 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use ph_api::{ApiBuilder, Host, Identity};
 use ph_extensions::{
-    ByteStream, Node, NodeGraph, NodeOptions, PackageEntry, Value,
+    ByteStream, Node, NodeGraph, NodeOptions, NodeTask, PackageEntry, Value,
     isolate::{IsolateCode, IsolateEvents, IsolateHost, IsolatePort, Isolates, StartsLater},
     json,
 };
+use ph_rt::{
+    duty::{Budget, Duty, Next},
+    time::SystemTime,
+};
 use ph_sdk::Reactor;
+use ph_store::MemoryStore;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -18,6 +23,7 @@ use std::{
 on_each_host! {
     routes_stream_in_both_directions,
     a_call_that_never_ends_does_not_stop_the_next_one,
+    a_job_waits_for_its_next_time_also_after_a_restart,
 }
 
 fn write(source: &str) -> Result<(tempfile::TempDir, String)> {
@@ -46,6 +52,53 @@ async fn answer(graph: &NodeGraph, host: &Host, query: &str) -> Result<Value> {
         anyhow::bail!("{}", error.message);
     }
     Ok(answer.data.into_json()?)
+}
+
+/// The second run of a job fails.
+const JOB: &str = r#"
+let runs = 0;
+export const Clean = {
+  name: "clean",
+  run(config) {
+    if (runs++ || config.fails) throw Error("the job ran again");
+  },
+};
+"#;
+
+async fn a_job_waits_for_its_next_time_also_after_a_restart(place: Place) -> Result<()> {
+    let (_folder, path) = write(JOB)?;
+    let hour = 60 * 60 * 1000;
+    let store = Arc::new(MemoryStore::default());
+    let open = async |options: Value| {
+        let entry = place.entry(&path, "Clean", "job", options)?;
+        let job = NodeTask::open(entry, self::options(Duration::from_secs(10))).await?;
+        anyhow::Ok(job.kept_in(store.clone()))
+    };
+    let pass = async |job: &NodeTask| job.pass(&Budget::new(1, 1)).await;
+    let within = |next: Next, millis: u64| -> Result<()> {
+        let at = next.at().context("a time")?;
+        let rest = at.duration_since(SystemTime::now())?;
+        ensure!(rest <= Duration::from_millis(millis), "{rest:?}");
+        ensure!(rest > Duration::from_millis(millis / 2), "{rest:?}");
+        Ok(())
+    };
+    let job = open(json!({"intervalMs":hour})).await?;
+    within(pass(&job).await?, hour)?;
+    // The host can come too early.
+    within(pass(&job).await?, hour)?;
+    job.node().close().await?;
+    let job = open(json!({"intervalMs":hour,"fails":true})).await?;
+    within(pass(&job).await?, hour)?;
+    job.node().close().await?;
+    // A shorter interval counts at once.
+    let job = open(json!({"intervalMs":hour / 4,"fails":true})).await?;
+    within(pass(&job).await?, hour / 4)?;
+    job.node().close().await?;
+    // This one comes back so soon that nobody keeps its time.
+    let job = open(json!({"intervalMs":1000,"fails":true})).await?;
+    let error = pass(&job).await.err().context("the job ran")?.to_string();
+    ensure!(error.contains("the job ran again"), "{error}");
+    job.node().close().await
 }
 
 const ROUTES: &str = r#"
@@ -172,22 +225,26 @@ async fn a_new_isolate_opens_the_export_again() -> Result<()> {
 async fn an_export_starts_from_its_description_before_isolates_can_run() -> Result<()> {
     let (_folder, path) = write(COUNT)?;
     let limit = options(Duration::from_secs(10));
-    let (entry, isolates) = Place::isolate(&path, "Count", "subgraph", json!({}))?;
     let host = host()?;
+    let isolate = |path: &str| {
+        let store = host.reactor.store().clone();
+        Place::isolate(path, "Count", "subgraph", json!({}), store)
+    };
+    let (entry, isolates) = isolate(&path)?;
     let open = |entry: PackageEntry| NodeGraph::open_with(entry, limit.clone(), Some(host.clone()));
     let error = open(entry.clone()).await.err().context("it cannot run")?;
     ensure!(error.is::<StartsLater>(), "{error:#}");
     isolates.begin();
     open(entry).await?.close().await?;
     // Another start of the server has the store, and no isolate yet.
-    let (entry, isolates) = Place::isolate(&path, "Count", "subgraph", json!({}))?;
+    let (entry, isolates) = isolate(&path)?;
     let graph = open(entry).await?;
     isolates.begin();
     answer(&graph, &host, "{count}").await?;
     graph.close().await?;
     // Other code describes itself again.
     let (_folder, path) = write(&COUNT.replace("count: Int!", "count: Int"))?;
-    let (entry, _) = Place::isolate(&path, "Count", "subgraph", json!({}))?;
+    let (entry, _) = isolate(&path)?;
     let error = open(entry).await.err().context("it is unknown")?;
     ensure!(error.is::<StartsLater>(), "{error:#}");
     Ok(())
@@ -264,7 +321,10 @@ async fn a_request_can_only_use_its_own_rights() -> Result<()> {
     let platform = Arc::new(Platform::default());
     let files = [("entry.js".to_owned(), "export {};".to_owned())];
     let entry = package(files.into(), "Test", "subgraph", json!({}))?;
-    let isolates = IsolateHost::new(Arc::new(Shared(platform.clone())));
+    let isolates = IsolateHost::new(
+        Arc::new(Shared(platform.clone())),
+        Arc::new(ph_store::MemoryStore::default()),
+    );
     isolates.begin();
     let graph = NodeGraph::open(entry.on(isolates), options(Duration::from_secs(10))).await?;
     let host = host()?;

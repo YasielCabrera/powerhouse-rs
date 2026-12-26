@@ -57,7 +57,8 @@ pub(crate) async fn start(
             }
             "job" => {
                 let job = NodeTask::open(entry, options).await.context(part)?;
-                Export::Job(job.following(host.reactor.growth()))
+                let job = job.following(host.reactor.growth());
+                Export::Job(job.kept_in(host.reactor.store().clone()))
             }
             // The browser, the command line, the workflows and the host of
             // the plugins start these.
