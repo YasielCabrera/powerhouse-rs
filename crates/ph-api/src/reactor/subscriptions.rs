@@ -20,9 +20,35 @@ impl RequestContext {
     }
 }
 
+/// Another server can run the job, and it tells nobody about a job that waits
+/// or fails. So this looks at the receipt.
+fn job_elsewhere(ctx: RequestContext, id: String) -> Events {
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+    Box::pin(async_stream::try_stream! {
+        let mut last = None;
+        loop {
+            ctx.valid()?;
+            let job = ctx.view.job(&id).await?;
+            let news = job.filter(|job| ctx.can_read(&job.document_id) && last != Some(job.status));
+            if let Some(job) = news {
+                last = Some(job.status);
+                yield json!({"jobId":id,"status":job.status,"error":job.error,"result":job.result});
+                if job.status.finished() {
+                    // The stream stays open, as without other servers.
+                    std::future::pending::<()>().await;
+                }
+            }
+            ph_rt::time::sleep(LOOK).await;
+        }
+    })
+}
+
 pub(super) async fn subscribe(ctx: RequestContext, req: FieldRequest) -> Result<Events> {
     if req.field == "jobChanges" {
         let job_id = id(&req.arguments, &["jobId"])?.to_owned();
+        if ctx.host.reactor.store().shared().is_some() {
+            return Ok(job_elsewhere(ctx, job_id));
+        }
         let mut rx = ctx.host.reactor.subscribe();
         return Ok(Box::pin(async_stream::try_stream! {
             loop {
