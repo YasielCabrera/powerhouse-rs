@@ -6,9 +6,17 @@ use anyhow::{Context, ensure};
 use futures::StreamExt;
 use ph_api::{Events, FieldRequest, Refusal, Subgraph};
 use ph_processors::{FactoryHost, HandlerFailed};
-use ph_rt::duty::{Budget, Changes, Duty, Next};
+use ph_rt::{
+    duty::{Budget, Changes, Duty, Next},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use ph_store::{Commit, Store};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 use tracing::Instrument;
 
 #[derive(Clone)]
@@ -240,6 +248,19 @@ impl Processor for NodeProcessor {
         Ok(())
     }
 }
+/// When each job is due, by its name.
+const JOBS: &str = "extensions.jobs";
+/// A job that comes back sooner than this has its next time only in memory. A
+/// restart then runs it a little too early, and saves many writes.
+const SOON: Duration = Duration::from_secs(10);
+
+/// Where the next time of a job is.
+#[derive(Clone)]
+enum Due {
+    Memory(Arc<Mutex<Option<SystemTime>>>),
+    Store(Arc<dyn Store>),
+}
+
 /// A job of a package, which its process does each time it is due.
 #[derive(Clone)]
 pub struct NodeTask {
@@ -247,12 +268,14 @@ pub struct NodeTask {
     name: String,
     period: Duration,
     changes: Changes,
+    due: Due,
 }
 impl NodeTask {
     pub async fn open(entry: PackageEntry, options: NodeOptions) -> Result<Self> {
         ensure!(entry.kind() == "job", "expected job");
         let millis = entry.options()["intervalMs"].as_u64().unwrap_or(60_000);
         ensure!((50..=86_400_000).contains(&millis), "invalid job interval");
+        let period = Duration::from_millis(millis);
         let worker = Node::open(entry, options).await?;
         let name = worker.description()["name"]
             .as_str()
@@ -261,8 +284,9 @@ impl NodeTask {
         Ok(Self {
             worker,
             name,
-            period: Duration::from_millis(millis),
+            period,
             changes: Changes::default(),
+            due: Due::Memory(Default::default()),
         })
     }
     /// The changes of the store of this server. If several processes share the
@@ -271,6 +295,44 @@ impl NodeTask {
     pub fn following(mut self, changes: &Changes) -> Self {
         self.changes = changes.clone();
         self
+    }
+    /// Keep the next time in this store, so that a restart does not run the job
+    /// before it is due, and no other server with this store does.
+    #[must_use]
+    pub fn kept_in(mut self, store: Arc<dyn Store>) -> Self {
+        if self.period >= SOON {
+            self.due = Due::Store(store);
+        }
+        self
+    }
+    /// The time that is left. Nobody knows one before the first run ever.
+    async fn rest(&self) -> Result<Duration> {
+        let due = match &self.due {
+            Due::Memory(due) => *due.lock().unwrap_or_else(PoisonError::into_inner),
+            Due::Store(store) => {
+                let millis = store.get(JOBS, &self.name).await?.value;
+                let millis = millis.as_ref().and_then(Value::as_u64);
+                millis.map(|millis| UNIX_EPOCH + Duration::from_millis(millis))
+            }
+        };
+        let rest = due.map(|due| due.duration_since(SystemTime::now()).unwrap_or_default());
+        // Somebody can set the clock back, or make the interval shorter.
+        Ok(rest.unwrap_or_default().min(self.period))
+    }
+    async fn ran(&self) -> Result<()> {
+        let next = SystemTime::now() + self.period;
+        match &self.due {
+            Due::Memory(due) => {
+                *due.lock().unwrap_or_else(PoisonError::into_inner) = Some(next);
+            }
+            Due::Store(store) => {
+                let millis = next.duration_since(UNIX_EPOCH).unwrap_or_default();
+                let mut batch = Commit::default();
+                batch.put(JOBS, &self.name, json!(millis.as_millis() as u64));
+                store.commit(batch).await?;
+            }
+        }
+        Ok(())
     }
     pub fn node(&self) -> Node {
         self.worker.clone()
@@ -295,9 +357,14 @@ impl Duty for NodeTask {
     }
     /// The package does its work in one request, so a budget cannot divide it.
     async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let rest = self.rest().await?;
+        if !rest.is_zero() {
+            return Ok(Next::after(rest));
+        }
         let tick = json!({"method":"tick"});
         self.worker.request(tick, None, false).await?;
         budget.item();
+        self.ran().await?;
         Ok(Next::after(self.period))
     }
     async fn close(&self) -> Result<()> {
