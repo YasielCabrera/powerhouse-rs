@@ -197,9 +197,10 @@ async fn an_address_outside_the_rules_gets_no_request() -> Result<(), Error> {
 /// The path and the query of an address can hold a secret.
 #[tokio::test]
 async fn an_error_names_only_the_server() -> Result<(), Error> {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // It keeps its port, but it does not listen.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind(([127, 0, 0, 1], 0).into()).unwrap();
     let port = closed.local_addr().unwrap().port();
-    drop(closed);
     let url = format!("http://127.0.0.1:{port}/hidden-path?signature=hidden-value");
     let request = Request::get(Url::parse(&url).unwrap());
     let error = client().send(request).await.err().expect("answered");
