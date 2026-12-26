@@ -181,11 +181,6 @@ impl Commit {
             ));
         }
         let mut input = Inputs::default();
-        for (ns, k, revision) in &self.guards {
-            key(ns, k)?;
-            counter(*revision)?;
-            input.records.entry((ns, k)).or_default();
-        }
         let mut leases = BTreeSet::new();
         for (ns, k, value) in &self.changes {
             key(ns, k)?;
@@ -195,6 +190,22 @@ impl Commit {
             if let Some(value) = value {
                 json(value, MAX_JSON_DEPTH)?;
             }
+            input.records.entry((ns, k)).or_default();
+        }
+        for (ns, k) in &self.forgotten {
+            key(ns, k)?;
+            // The revision of a lease is its fence.
+            if ns == NAMESPACE {
+                return Err(invalid("a lease cannot be forgotten"));
+            }
+            // So far only the changes are in it.
+            if input.records.contains_key(&(ns.as_str(), k.as_str())) {
+                return Err(invalid("a commit cannot change and forget a record"));
+            }
+        }
+        for (ns, k, revision) in &self.guards {
+            key(ns, k)?;
+            counter(*revision)?;
             input.records.entry((ns, k)).or_default();
         }
         for fence in &self.fences {

@@ -449,7 +449,7 @@ impl<'a> Index<'a> {
         if let Some((old, _)) = &old
             && new.as_ref().is_none_or(|(new, _)| new != old)
         {
-            batch.delete(RECENT, old);
+            batch.forget(RECENT, old);
         }
         if let Some((key, summary)) = new {
             let mut known = old.is_some_and(|old| old.0 == key && old.1 == summary);
@@ -813,7 +813,7 @@ impl<'a> Index<'a> {
         if let (_, Some(view)) = self.reactor.published(&name).await?
             && let Some((recent, _)) = recent(&view.document)
         {
-            batch.delete(RECENT, recent);
+            batch.forget(RECENT, recent);
         }
         self.load_cards([name.as_str()].into()).await?;
         self.change_child(&name, &key.document_id, None, false);

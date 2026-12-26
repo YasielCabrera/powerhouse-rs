@@ -1,6 +1,6 @@
 use ph_store::{
-    Append, Commit, Keys, MAX_JSON_DEPTH, MAX_PAGE, MemoryStore, Record, Result, Snapshot, Store,
-    StoreError, Stream,
+    Append, Commit, Deleted, Keys, MAX_JSON_DEPTH, MAX_PAGE, MemoryStore, Record, Result, Snapshot,
+    Store, StoreError, Stream,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -14,6 +14,96 @@ pub fn append(doc: &str, branch: &str, scope: &str, index: u64) -> Append {
         payload: json!({"order":index, "nul":"\0", "text":"速度⚡"}),
         source_peer: Some("ts/connect".into()),
     }
+}
+
+/// A delete keeps the revision of a record for the guards, and `forget` does
+/// not.
+async fn forgotten_records_leave_nothing(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
+    let left = async |namespace: &str| -> Result<Vec<String>> {
+        let rows = b.export().await?.records.into_iter();
+        let rows = rows.filter(|row| row.namespace == namespace);
+        Ok(rows.map(|row| row.key).collect())
+    };
+    let names: Vec<_> = (0..260).map(|n| format!("{n:03}")).collect();
+    let mut batch = Commit::default();
+    for name in &names {
+        batch.put("done", name, json!("x".repeat(20)));
+    }
+    batch.put("done", "large", json!("x".repeat(1_500_000)));
+    batch
+        .put("done", "live", json!(1))
+        .put("other", "000", json!(1));
+    a.commit(batch).await?;
+    let mut batch = Commit::default();
+    for name in &names[..130] {
+        batch.delete("done", name);
+    }
+    a.commit(batch).await?;
+
+    // Each page looks at a limited number of records, also at live ones.
+    let (mut gone, mut after, mut pages) = (Vec::new(), None, 0);
+    loop {
+        let page = b.deleted("done", after.as_deref(), 50).await?;
+        assert!(page.keys.len() <= 50);
+        gone.extend(page.keys);
+        pages += 1;
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 6);
+    let expected = names[..130].iter().map(|name| (name.clone(), 2));
+    assert!(gone.iter().cloned().eq(expected));
+    assert_eq!(b.deleted("nobody", None, 5).await?, Deleted::default());
+    assert!(b.deleted("done", None, 0).await.is_err());
+
+    // A guard that fails keeps all of them.
+    let mut batch = Commit::default();
+    batch
+        .guard("done", "001", 1)
+        .forget("done", "001")
+        .forget("done", "live");
+    assert!(b.commit(batch).await.unwrap_err().is_conflict());
+    assert_eq!(b.get("done", "001").await?.revision, 2);
+    // Deleted ones, live ones, a missing one and one that is there twice.
+    let mut batch = Commit::default();
+    for name in &names {
+        batch.forget("done", name);
+    }
+    batch
+        .guard("done", "001", 2)
+        .forget("done", "large")
+        .forget("done", "missing")
+        .forget("done", "001")
+        .put("done", "new", json!(1));
+    assert_eq!(a.commit(batch).await?.revisions, [1]);
+    assert_eq!(left("done").await?, ["live", "new"]);
+    assert_eq!(left("other").await?, ["000"]);
+    assert_eq!(b.get("done", "001").await?, Record::default());
+    assert_eq!(b.get("done", "live").await?.value, Some(json!(1)));
+    assert!(b.lookup("done", &["001", "large"]).await?.is_empty());
+    assert_eq!(b.scan("done", "", None, 9).await?.len(), 2);
+    assert_eq!(b.deleted("done", None, 50).await?, Deleted::default());
+
+    // The record begins again, for a guard too.
+    let mut batch = Commit::default();
+    batch.guard("done", "001", 0).put("done", "001", json!(2));
+    assert_eq!(a.commit(batch).await?.revisions, [1]);
+    let mut batch = Commit::default();
+    batch.forget("done", "001").delete("done", "001");
+    assert!(matches!(a.commit(batch).await, Err(StoreError::Invalid(_))));
+    let mut batch = Commit::default();
+    batch.forget("$ph/lease", "projector");
+    assert!(matches!(a.commit(batch).await, Err(StoreError::Invalid(_))));
+    let mut batch = Commit::default();
+    for name in ["001", "live", "new"] {
+        batch.forget("done", name);
+    }
+    batch.forget("other", "000");
+    a.commit(batch).await?;
+    assert!(left("done").await?.is_empty());
+    Ok(())
 }
 
 pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
@@ -223,6 +313,7 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
             .is_err()
     );
     visit_shows_one_commit(a.clone(), b.clone()).await?;
+    forgotten_records_leave_nothing(a.clone(), b.clone()).await?;
     assert!(b.feed(0, MAX_PAGE + 1).await.is_err());
     assert!(a.feed(u64::MAX, 1).await.is_err());
     assert!(b.get("jobs", "bad\0key").await.is_err());

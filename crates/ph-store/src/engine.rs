@@ -5,8 +5,8 @@
 //! means.
 
 use crate::{
-    Commit, Entry, Event, Keys, Receipt, Record, Result, SNAPSHOT_VERSION, Snapshot, StoreError,
-    StoredRecord, Stream, Visitor, validation,
+    Commit, Deleted, Entry, Event, Keys, Receipt, Record, Result, SNAPSHOT_VERSION, Snapshot,
+    StoreError, StoredRecord, Stream, Visitor, validation,
 };
 use serde_json::Value;
 use std::{borrow::Cow, collections::BTreeMap};
@@ -463,6 +463,32 @@ pub(crate) async fn scan<S: Session>(
     s.rows(statement).await?.into_iter().map(entry).collect()
 }
 
+pub(crate) async fn deleted<S: Session>(
+    s: &mut S,
+    ns: &str,
+    after: Option<&str>,
+    limit: u32,
+) -> Result<Deleted> {
+    validation::scan(ns, "", after, limit)?;
+    let statement = Statement::fixed(
+        "SELECT entry_key,revision,CAST(CASE WHEN payload IS NULL THEN 1 ELSE 0 END AS BIGINT)
+         FROM ph_store_kv WHERE namespace=$1 AND entry_key > $2 ORDER BY entry_key LIMIT $3",
+        [ns.into(), after.unwrap_or("").into(), limit.into()],
+    );
+    let rows = s.rows(statement).await?;
+    let full = rows.len() == limit as usize;
+    let (mut found, mut last) = (Deleted::default(), None);
+    for mut row in rows {
+        let key = row.name(0)?;
+        if row.int(2)? == 1 {
+            found.keys.push((key.clone(), row.counter(1)?));
+        }
+        last = Some(key);
+    }
+    found.next = last.filter(|_| full);
+    Ok(found)
+}
+
 /// The caller holds a transaction, so that all pages show the same commit.
 pub(crate) async fn visit<S: Session>(
     s: &mut S,
@@ -764,7 +790,24 @@ pub(crate) async fn write<S: Session>(
         .map(|(a, n)| a.at(*n))
         .collect::<Vec<_>>();
     let new_head = (head != receipt.head).then_some(receipt.head);
-    write_rows(s, &records, &events, &batch.purges, new_head).await
+    write_rows(s, &records, &events, &batch.purges, new_head).await?;
+    // Two parameters for each, and an index looks up every pair.
+    for chunk in batch.forgotten.chunks(S::DIALECT.rows(2)) {
+        let mut q = Statement::new("DELETE FROM ph_store_kv WHERE ");
+        for (n, (namespace, key)) in chunk.iter().enumerate() {
+            q.push(if n > 0 {
+                " OR (namespace="
+            } else {
+                "(namespace="
+            })
+            .bind(namespace.as_str())
+            .push(" AND entry_key=")
+            .bind(key.as_str())
+            .push(")");
+        }
+        s.rows(q).await?;
+    }
+    Ok(())
 }
 
 async fn write_rows<S: Session>(

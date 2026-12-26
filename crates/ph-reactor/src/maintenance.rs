@@ -147,7 +147,7 @@ impl Reactor {
         batch
             .guard(JOB, id, rev)
             .put(JOB, id, json!(job))
-            .delete(PROJECT, id);
+            .forget(PROJECT, id);
         self.store().commit(batch).await?;
         let group = changes
             .iter()

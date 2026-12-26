@@ -15,8 +15,8 @@
 
 pub use crate::engine::Param;
 use crate::{
-    Commit, Entry, Event, Keys, Receipt, Record, Result, Snapshot, Store, StoreError, Stream,
-    Visitor,
+    Commit, Deleted, Entry, Event, Keys, Receipt, Record, Result, Snapshot, Store, StoreError,
+    Stream, Visitor,
     engine::{self, Dialect, Migration, Row, SQLITE_MIGRATIONS, Session, Statement},
     validation,
 };
@@ -64,6 +64,12 @@ CREATE TABLE IF NOT EXISTS ph_store_parts (
     payload TEXT NOT NULL
 ) STRICT;
 CREATE TRIGGER IF NOT EXISTS ph_store_kv_parts AFTER UPDATE ON ph_store_kv
+WHEN substr(old.payload, 1, 1) = '!' BEGIN
+    DELETE FROM ph_store_parts WHERE id
+    BETWEEN CAST(substr(old.payload, 2) AS INTEGER)
+    AND CAST(substr(old.payload, instr(old.payload, '-') + 1) AS INTEGER);
+END;
+CREATE TRIGGER IF NOT EXISTS ph_store_forgotten_parts AFTER DELETE ON ph_store_kv
 WHEN substr(old.payload, 1, 1) = '!' BEGIN
     DELETE FROM ph_store_parts WHERE id
     BETWEEN CAST(substr(old.payload, 2) AS INTEGER)
@@ -281,6 +287,9 @@ impl<S: Sql> Store for EmbeddedStore<S> {
         limit: u32,
     ) -> Result<Vec<Entry>> {
         engine::scan(&mut self.session().await, ns, prefix, after, limit).await
+    }
+    async fn deleted(&self, ns: &str, after: Option<&str>, limit: u32) -> Result<Deleted> {
+        engine::deleted(&mut self.session().await, ns, after, limit).await
     }
     /// All pages belong to one commit, so nobody else gets a turn before the
     /// end. Ask for ranges that are not long.

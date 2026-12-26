@@ -158,6 +158,9 @@ pub struct Commit {
     pub guards: Vec<(String, String, u64)>,
     pub streams: Vec<(Stream, u64)>,
     pub changes: Vec<(String, String, Option<Value>)>,
+    /// Records that go away together with their revisions, see
+    /// [`Commit::forget`].
+    pub forgotten: Vec<(String, String)>,
     pub appends: Vec<Append>,
     pub purges: Vec<String>,
     pub fences: Vec<Lease>,
@@ -183,8 +186,18 @@ impl Commit {
             .push((namespace.into(), key.into(), Some(value)));
         self
     }
+    /// The key and its revision stay, so that a guard with an earlier revision
+    /// fails, also one for a record that was never written.
     pub fn delete(&mut self, namespace: impl Into<String>, key: impl Into<String>) -> &mut Self {
         self.changes.push((namespace.into(), key.into(), None));
+        self
+    }
+    /// Remove the record as if nobody had ever written it: its next revision is
+    /// 1 again. This is only right for a key that nobody writes again, such as
+    /// the ID of a job, or whose revision no commit guards. The receipt has no
+    /// revision for it, and the same commit cannot also change the record.
+    pub fn forget(&mut self, namespace: impl Into<String>, key: impl Into<String>) -> &mut Self {
+        self.forgotten.push((namespace.into(), key.into()));
         self
     }
     pub fn expect_stream(&mut self, stream: Stream, next_index: u64) -> &mut Self {
@@ -266,6 +279,14 @@ pub struct Keys<'a> {
     pub start: String,
     pub end: String,
 }
+/// A part of the keys that deletes left behind, see [`Store::deleted`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Deleted {
+    /// Each key with its last revision, in UTF-8 byte order.
+    pub keys: Vec<(String, u64)>,
+    /// Where the next call goes on. `None` at the end of the namespace.
+    pub next: Option<String>,
+}
 /// Receives the entries of [`Store::visit`].
 pub type Visitor<'a> = &'a mut (dyn FnMut(usize, Entry) + Send);
 
@@ -313,6 +334,17 @@ pub trait Store: Send + Sync {
         after: Option<&str>,
         limit: u32,
     ) -> Result<Vec<Entry>>;
+    /// The deleted records among the next `limit` ones of this namespace after
+    /// this key. The live ones count too, so that a call never reads more. A
+    /// store that does not keep the keys of deleted records has none.
+    async fn deleted(
+        &self,
+        _namespace: &str,
+        _after: Option<&str>,
+        _limit: u32,
+    ) -> Result<Deleted> {
+        Ok(Deleted::default())
+    }
     /// Give `each` the live entries of these key ranges, range by range and in
     /// UTF-8 byte order. It also gets the position of the range. All ranges
     /// show the same commit, also while somebody else writes. `each` must not

@@ -155,6 +155,12 @@ async fn a_host_deletes_receipts_in_passes_of_one_row() -> Result<()> {
         age(&*store, n).await?;
     }
     left.drain(..4);
+    // An earlier version left the keys of its finished jobs.
+    let mut batch = Commit::default();
+    for n in 0..3 {
+        batch.delete("reactor.input", n.to_string());
+    }
+    store.commit(batch).await?;
     let duties = runtime.duties();
     let duty = duties.iter().find(|d| d.name() == "powerhouse/receipts");
     let duty = duty.unwrap();
@@ -165,6 +171,10 @@ async fn a_host_deletes_receipts_in_passes_of_one_row() -> Result<()> {
     }
     assert!(passes > 4, "{passes} passes are no small steps");
     assert_eq!(receipts(&*store).await?, left);
+    let rows = store.export().await?.records;
+    let jobs = rows.iter().filter(|row| row.namespace == "reactor.job");
+    assert!(jobs.map(|row| &row.key).eq(&left));
+    assert!(rows.iter().all(|row| row.namespace != "reactor.input"));
     // The loop without a budget finds nothing else.
     assert_eq!(runtime.reactor().prune_receipts(|| false).await?, 0);
     // The other work has nothing to do, and needs no timer.

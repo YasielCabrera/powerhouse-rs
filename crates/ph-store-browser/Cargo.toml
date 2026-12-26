@@ -18,4 +18,5 @@ js-sys = "0.3"
 wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+ph-rt = { path = "../ph-rt" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
