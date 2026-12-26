@@ -29,5 +29,5 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
 ph-examples = { path = "../ph-examples" }

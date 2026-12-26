@@ -20,4 +20,4 @@ zeroize.workspace = true
 aes-gcm = { version="0.10", features=["zeroize"] }
 [dev-dependencies]
 tempfile.workspace=true
-tokio.workspace=true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }

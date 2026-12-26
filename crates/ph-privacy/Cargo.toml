@@ -24,12 +24,13 @@ ph-wire = { path = "../ph-wire" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }
 ph-examples = {path="../ph-examples"}
 ph-store-sqlite = {path="../ph-store-sqlite"}
 tempfile.workspace = true

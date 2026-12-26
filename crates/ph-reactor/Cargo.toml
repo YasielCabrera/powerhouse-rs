@@ -24,10 +24,10 @@ sha2.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 ph-rt = { path = "../ph-rt" }
-tokio = { version = "1", features = ["sync","macros"] }
+tokio = { workspace = true, features = ["macros", "sync"] }
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 ph-examples = { path = "../ph-examples" }
 ph-store = { path = "../ph-store", features = ["journal"] }
 ph-store-sqlite = { path = "../ph-store-sqlite" }

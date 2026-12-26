@@ -10,12 +10,13 @@ anyhow.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
 ph-store = { path = "../ph-store", features = ["journal"] }
 ph-wire = { path = "../ph-wire" }
 ph-identity = { path = "../ph-identity" }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 tempfile.workspace = true
 ph-reactor = {path="../ph-reactor"}
 ph-examples = {path="../ph-examples"}

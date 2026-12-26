@@ -7,11 +7,11 @@ license.workspace = true
 
 [dependencies]
 oauth2 = {version="5.0.0",default-features=false}
-reqwest.workspace=true
+reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 base64.workspace=true
 hostname = "0.4"
 ph-secrets={path="../ph-secrets"}
-axum.workspace=true
+axum = { workspace = true, features = ["default", "ws"] }
 croner="5.1"
 semver = "1"
 chrono-tz="0.10"
@@ -32,7 +32,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_json_canonicalizer.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt", "sync", "time"] }
 uuid.workspace = true
 zeroize.workspace = true
 tracing.workspace = true

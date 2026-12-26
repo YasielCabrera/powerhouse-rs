@@ -19,7 +19,7 @@ tracing.workspace = true
 hex.workspace = true
 uuid.workspace = true
 ph-rt = { path = "../ph-rt" }
-tokio = {version="1",features=["sync","macros"]}
+tokio = { workspace = true, features = ["macros", "sync"] }
 
 [dev-dependencies]
 ph-examples = { path = "../ph-examples" }

@@ -20,11 +20,12 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
 lru="0.19"
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net", "rt"] }
 ph-examples={path="../ph-examples"}
 ph-identity={path="../ph-identity"}
-reqwest.workspace=true
-axum.workspace=true
+reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
+axum = { workspace = true, features = ["default", "ws"] }
 ph-sync={path="../ph-sync"}

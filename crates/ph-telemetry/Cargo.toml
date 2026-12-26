@@ -9,7 +9,7 @@ license.workspace = true
 http = "1"
 anyhow.workspace = true
 serde.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 tracing.workspace = true
 url = "2.5"
 opentelemetry = {version = "0.33.1", default-features=false, features=["trace","metrics"]}

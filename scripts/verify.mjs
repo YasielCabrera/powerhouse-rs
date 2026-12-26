@@ -92,6 +92,29 @@ const cargo = (name, ...args) =>
   add(name, "cargo", [args.shift(), "--locked", ...args]);
 const play = (name, ...args) => js(name, "interop/" + args.shift(), ...args);
 const wasm = ["--release", "--target", "wasm32-unknown-unknown"];
+// These crates also run without an operating system. A crate stays here once it
+// is in the list. What needs a system belongs in a section of its manifest for
+// native targets, or behind a feature `native` that is on by default.
+const portable = [
+  "ph-analytics",
+  "ph-attachment-core",
+  "ph-connect",
+  "ph-drive",
+  "ph-history",
+  "ph-model",
+  "ph-model-js",
+  "ph-model-wasm",
+  "ph-packages",
+  "ph-policy",
+  "ph-processors",
+  "ph-reactor",
+  "ph-rt",
+  "ph-sdk",
+  "ph-store",
+  "ph-sync",
+  "ph-sync-graphql",
+  "ph-system-models",
+];
 const pg = profiles.has("postgres");
 const source = profiles.has("source");
 const rust = profiles.has("core") || profiles.has("rust");
@@ -168,6 +191,17 @@ if (source && !ignored)
     "ph-rs",
     "--",
     "--ignored",
+  );
+// One Cargo call, so that the crates share their dependencies. A check needs no
+// matching artifacts, so it also runs with --no-build.
+if (rust)
+  cargo(
+    "Portable crates",
+    "check",
+    "--target",
+    "wasm32-unknown-unknown",
+    "--no-default-features",
+    ...portable.flatMap((name) => ["-p", name]),
   );
 lane = "rust";
 if (rust)

@@ -14,9 +14,10 @@ ph-store-sqlite = { path = "../ph-store-sqlite" }
 ph-sync = { path = "../ph-sync" }
 ph-wire = { path = "../ph-wire" }
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["time"] }
 ph-model={path="../ph-model"}
 ph-model-js={path="../ph-model-js"}
 ph-sdk={path="../ph-sdk"}

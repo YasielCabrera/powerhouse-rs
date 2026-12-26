@@ -4,7 +4,6 @@ extern crate self as ph_model;
 mod author;
 #[cfg(feature = "binding")]
 mod binding;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod cases;
 mod compat;
 mod contract;

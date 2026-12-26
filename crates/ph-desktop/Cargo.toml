@@ -37,7 +37,7 @@ ph-attachments = { path = "../ph-attachments" }
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 uuid.workspace = true
 chrono.workspace = true
 tracing.workspace = true
@@ -55,7 +55,7 @@ dirs = "7"
 cargo-packager-resource-resolver = "0.1.2"
 url="2"
 base64.workspace=true
-reqwest.workspace=true
+reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 image={version="0.25",default-features=false,features=["png","jpeg"]}
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]

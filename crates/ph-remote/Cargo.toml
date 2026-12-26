@@ -26,4 +26,4 @@ ph-identity={path="../ph-identity"}
 ph-api={path="../ph-api"}
 ph-examples={path="../ph-examples"}
 ph-reactor={path="../ph-reactor"}
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
