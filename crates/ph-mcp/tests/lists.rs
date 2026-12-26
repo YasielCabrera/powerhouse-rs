@@ -50,3 +50,27 @@ async fn a_long_list_stops_at_500_rows_and_says_so() -> Result<()> {
     assert_eq!(below["note"], "Only the first 500 documents are listed.");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_document_without_a_name_can_be_a_file_of_a_drive() -> Result<()> {
+    use system_models::document_drive;
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(document_drive::model()?)?;
+    registry.register(ph_examples::sprint()?)?;
+    let client: Client = Reactor::memory(registry)?.into();
+    let host = Host::open(client.reactor().clone());
+    let identity = Identity::default();
+    let options = Options {
+        allow_writes: Some(true),
+        ..Options::default()
+    };
+    let tools = Tools::local(host, identity.clone(), options);
+    let drive = client.create_named(document_drive::ID, "Files").await?;
+    let args = json!({"documentType":ph_examples::SPRINT,"driveId":drive.header.id});
+    let made = tools.call(identity, "createDocument", args).await?;
+    assert_eq!(made["name"], "");
+    let id = made["documentId"].as_str().unwrap_or_default();
+    let node = client.drive(&drive.key()).node(id).await?;
+    assert_eq!(node.name, id);
+    Ok(())
+}

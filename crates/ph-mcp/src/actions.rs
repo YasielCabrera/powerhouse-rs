@@ -103,8 +103,7 @@ pub(crate) async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> 
         // Name the document, so that an interrupted filing can be retried
         // without a second one.
         let filed = async {
-            let shown = if name.trim().is_empty() { id } else { name };
-            let actions = filing(ctx, &key, (id, shown, ty), folder).await?;
+            let actions = filing(ctx, &key, (id, name, ty), folder).await?;
             let job = ctx.submit(&key, actions).await?.readable().await?;
             job.ensure_applied()
         };
