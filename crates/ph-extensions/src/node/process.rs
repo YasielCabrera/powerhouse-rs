@@ -273,6 +273,7 @@ impl Process {
         };
         let log = options.forwarder(&package, &entry.export);
         let (last_errors, names) = (log.last_errors(), log.names());
+        let last_words = last_errors.clone();
         let output = child.stderr.take().map(|e| tokio::spawn(forward(e, log)));
         let (writer, rx) = mpsc::channel(32);
         let crashed = options.crashed.clone();
@@ -317,7 +318,7 @@ impl Process {
             let mut unread = true;
             let failure = tokio::select! {
                 _=stop.cancelled()=>None,
-                status=child.wait()=>status.ok().map(|s|describe.end(s)),
+                status=child.wait()=>status.ok().map(|s|describe.end(s, false)),
                 result=&mut reading=>{
                     unread = false;
                     result.err().map(|e|e.to_string())
@@ -332,24 +333,24 @@ impl Process {
                 gone.store(true, Ordering::Relaxed);
                 let _ = tokio::time::timeout(LAST_OUTPUT, &mut reading).await;
             }
-            let mut killed = false;
-            if let Some(failure) = failure.filter(|_| !closing.load(Ordering::Relaxed)) {
+            let failure = failure.filter(|_| !closing.load(Ordering::Relaxed));
+            let mut status = None;
+            if failure.is_some() {
                 // The pipes of a process close a moment before it ends.
-                let status = tokio::time::timeout(LAST_OUTPUT, child.wait()).await;
-                let _ = reason.set(match status {
-                    Ok(Ok(status)) => {
-                        killed = by_the_system(status);
-                        describe.end(status)
-                    }
-                    _ => failure,
-                });
+                let end = tokio::time::timeout(LAST_OUTPUT, child.wait()).await;
+                status = end.ok().and_then(Result::ok);
             }
             let _ = child.kill().await;
-            if reason.get().is_some()
+            if (failure.is_some() || reason.get().is_some())
                 && let Some(output) = output
             {
                 // Its last words explain the reason.
                 let _ = tokio::time::timeout(LAST_OUTPUT, output).await;
+            }
+            let killed = status.is_some_and(by_the_system);
+            if let Some(failure) = failure {
+                let memory = last_words.out_of_memory();
+                let _ = reason.set(status.map_or(failure, |s| describe.end(s, memory)));
             }
             let faulty = {
                 let mut state = state.lock();
@@ -642,20 +643,23 @@ struct Describe {
     parts: u32,
 }
 impl Describe {
-    fn end(&self, status: std::process::ExitStatus) -> String {
-        let heap = self.heap;
+    /// `memory` is whether Node wrote that its memory is full. It then ends with
+    /// a signal, which it also uses for an internal error.
+    fn end(&self, status: std::process::ExitStatus, memory: bool) -> String {
         match status.code() {
-            Some(OUT_OF_MEMORY) if self.parts > 1 => format!(
-                "it used more memory than its workerMemoryMb of {heap} for each of {} exports",
-                self.parts
-            ),
-            Some(OUT_OF_MEMORY) => {
-                format!("it used more memory than its workerMemoryMb of {heap}")
-            }
-            Some(code) => format!("exit code {code}"),
-            // For example a signal, which Node also uses for an internal error.
-            None => status.to_string(),
+            Some(OUT_OF_MEMORY) => {}
+            Some(code) => return format!("exit code {code}"),
+            None if memory => {}
+            None => return status.to_string(),
         }
+        let mut text = format!(
+            "it used more memory than its workerMemoryMb of {}",
+            self.heap
+        );
+        if self.parts > 1 {
+            text += &format!(" for each of {} exports", self.parts);
+        }
+        text
     }
 }
 /// A system without free memory, or a person, ends a process this way. No

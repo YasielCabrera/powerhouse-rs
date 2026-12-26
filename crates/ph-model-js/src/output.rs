@@ -5,7 +5,10 @@ use crate::{NodeOptions, Secrets};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     process::Stdio,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -45,13 +48,16 @@ enum Level {
 
 /// The last errors that a process wrote, for the reason of its end.
 #[derive(Clone, Default)]
-pub struct LastErrors(Arc<Mutex<VecDeque<String>>>);
+pub struct LastErrors {
+    lines: Arc<Mutex<VecDeque<String>>>,
+    memory: Arc<AtomicBool>,
+}
 
 impl LastErrors {
     fn push(&self, text: &str) {
         let mut text = text.to_owned();
         shorten(&mut text, LAST_LINE);
-        let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         if lines.len() == LAST_LINES {
             lines.pop_front();
         }
@@ -59,8 +65,13 @@ impl LastErrors {
     }
     /// Empty if the process wrote none, or if nobody may read its output.
     pub fn text(&self) -> String {
-        let lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         lines.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+    /// Node itself wrote that its memory is full. It writes many more lines
+    /// after this one, so the text need not have it.
+    pub fn out_of_memory(&self) -> bool {
+        self.memory.load(Relaxed)
     }
 }
 
@@ -175,6 +186,9 @@ impl Forwarder {
             None if text.starts_with("(node:") => Level::Warn,
             _ => Level::Error,
         };
+        if marked.is_none() && text.starts_with("FATAL ERROR") && text.contains("out of memory") {
+            self.last.memory.store(true, Relaxed);
+        }
         let mut text = self.secrets.redact(&clean(text));
         if cut {
             // The end may have the start of a value.
