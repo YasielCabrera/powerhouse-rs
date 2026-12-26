@@ -2,157 +2,35 @@
 //! rules are those of the pieces: no private, loopback or link-local address
 //! unless the settings allow it, checked for the address that is used.
 use crate::Result;
-use anyhow::{Context, bail, ensure};
-use oauth2::url::{Host, Url};
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::anyhow;
+use base64::Engine;
+use oauth2::url::Url;
+use ph_http::{Body, Error, Options, Request, header};
+use std::time::Duration;
 
 const ANSWER_TIME: Duration = Duration::from_secs(15);
 const ANSWER_BYTES: usize = 1024 * 1024;
 
-/// What `guardNetwork` of the pieces refuses.
-const INTERNAL_V4: &[(Ipv4Addr, u8)] = &[
-    (Ipv4Addr::new(0, 0, 0, 0), 8),
-    (Ipv4Addr::new(10, 0, 0, 0), 8),
-    (Ipv4Addr::new(100, 64, 0, 0), 10),
-    (Ipv4Addr::new(127, 0, 0, 0), 8),
-    (Ipv4Addr::new(169, 254, 0, 0), 16),
-    (Ipv4Addr::new(172, 16, 0, 0), 12),
-    (Ipv4Addr::new(192, 0, 0, 0), 24),
-    (Ipv4Addr::new(192, 0, 2, 0), 24),
-    (Ipv4Addr::new(192, 88, 99, 0), 24),
-    (Ipv4Addr::new(192, 168, 0, 0), 16),
-    (Ipv4Addr::new(198, 18, 0, 0), 15),
-    (Ipv4Addr::new(198, 51, 100, 0), 24),
-    (Ipv4Addr::new(203, 0, 113, 0), 24),
-    (Ipv4Addr::new(224, 0, 0, 0), 3),
-];
-const UNICAST_V6: (Ipv6Addr, u8) = (Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 3);
-/// Special ranges, and those that contain an IPv4 address.
-const INTERNAL_V6: &[(Ipv6Addr, u8)] = &[
-    (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23),
-    (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32),
-    (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
-    (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
-];
-fn within_v4(ip: Ipv4Addr, (range, bits): (Ipv4Addr, u8)) -> bool {
-    (ip.to_bits() ^ range.to_bits())
-        .checked_shr(32 - u32::from(bits))
-        .unwrap_or(0)
-        == 0
-}
-fn within_v6(ip: Ipv6Addr, (range, bits): (Ipv6Addr, u8)) -> bool {
-    (ip.to_bits() ^ range.to_bits())
-        .checked_shr(128 - u32::from(bits))
-        .unwrap_or(0)
-        == 0
-}
-fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => !INTERNAL_V4.iter().any(|range| within_v4(ip, *range)),
-        IpAddr::V6(ip) => {
-            within_v6(ip, UNICAST_V6) && !INTERNAL_V6.iter().any(|range| within_v6(ip, *range))
-        }
-    }
-}
-
-/// The addresses that a request may reach.
+/// The addresses that a request may reach, with errors about a token URL.
 #[derive(Clone)]
-pub(crate) struct Egress {
-    allowed: Arc<Vec<(IpAddr, u8)>>,
-    /// Also the addresses that are not named.
-    others: Others,
-    /// Whether the proxy of the environment may look up the name instead.
-    proxy: bool,
-}
-#[derive(Clone, Copy, PartialEq)]
-enum Others {
-    None,
-    Public,
-    All,
-}
+pub(crate) struct Egress(ph_http::Egress);
 impl Egress {
-    /// The rule for `url`. An operator chose the URL if it is `trusted`. Plain
-    /// HTTP only reaches the addresses that the settings name.
+    /// See [`ph_http::Egress::new`].
     pub fn new(allowed: &[String], url: &Url, trusted: bool) -> Result<Self> {
-        let others = match url.scheme() {
-            "https" if trusted => Others::All,
-            "https" => Others::Public,
-            "http" => Others::None,
-            _ => bail!("Token URL \"{url}\" is not http(s)"),
-        };
-        let range = |entry: &String| -> Result<(IpAddr, u8)> {
-            let invalid = || format!("Invalid address {entry} in allowAddresses");
-            let (address, bits) = match entry.split_once('/') {
-                Some((address, bits)) => (address, Some(bits)),
-                None => (entry.as_str(), None),
-            };
-            let address: IpAddr = address.parse().ok().with_context(invalid)?;
-            let most = if address.is_ipv4() { 32 } else { 128 };
-            let bits = bits.map_or(Ok(most), str::parse).ok();
-            let bits = bits.filter(|bits| *bits <= most).with_context(invalid)?;
-            Ok((address, bits))
-        };
-        Ok(Self {
-            allowed: Arc::new(allowed.iter().map(range).collect::<Result<_>>()?),
-            others,
-            proxy: false,
-        })
+        match ph_http::Egress::new(allowed, url, trusted) {
+            Err(error @ Error::Scheme(_)) => Err(anyhow!("Token URL {error}")),
+            rule => Ok(Self(rule?)),
+        }
     }
     /// For a URL that an operator wrote in the settings.
     pub fn operator() -> Self {
-        Self {
-            allowed: Default::default(),
-            others: Others::All,
-            proxy: true,
-        }
+        Self(ph_http::Egress::operator())
     }
-    fn permits(&self, ip: IpAddr) -> bool {
-        let ip = ip.to_canonical();
-        let named = self.allowed.iter().any(|range| match (ip, range) {
-            (IpAddr::V4(ip), (IpAddr::V4(range), bits)) => within_v4(ip, (*range, *bits)),
-            (IpAddr::V6(ip), (IpAddr::V6(range), bits)) => within_v6(ip, (*range, *bits)),
-            _ => false,
-        });
-        named
-            || match self.others {
-                Others::None => false,
-                Others::Public => is_public(ip),
-                Others::All => true,
-            }
-    }
-}
-/// The name has no address that the server may use.
-#[derive(Debug)]
-struct Refused(String);
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Token URL host \"{}\" is not reachable from here",
-            self.0
-        )
-    }
-}
-impl std::error::Error for Refused {}
-/// The client connects only to the addresses that this returns, so a name
-/// cannot have another address after the check.
-impl Resolve for Egress {
-    fn resolve(&self, name: Name) -> Resolving {
-        let egress = self.clone();
-        Box::pin(async move {
-            let host = name.as_str().to_owned();
-            let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let usable: Vec<SocketAddr> = found.filter(|a| egress.permits(a.ip())).collect();
-            if usable.is_empty() {
-                return Err(Refused(host).into());
-            }
-            Ok(Box::new(usable.into_iter()) as Addrs)
-        })
+    #[cfg(test)]
+    fn permits(&self, ip: std::net::IpAddr) -> bool {
+        self.0.permits(ip)
     }
 }
 
@@ -169,66 +47,38 @@ pub(crate) async fn post_form(
     form: &[(&str, &str)],
     basic: Option<(&str, &str)>,
 ) -> Result<Answer> {
-    // A literal address never reaches the resolver.
-    let literal = match url.host() {
-        Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
-        Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
-        Some(Host::Domain(_)) => None,
-        None => bail!("Token URL \"{url}\" has no host"),
+    let failed = |error: Error| match error {
+        Error::Refused(host) => {
+            anyhow!("Token URL host \"{host}\" is not reachable from here")
+        }
+        Error::Timeout(_) => anyhow!("Token endpoint timed out"),
+        Error::TooLarge(_) => anyhow!("Token response is too large"),
+        _ => anyhow!("Token endpoint could not be reached"),
     };
-    if let Some(ip) = literal {
-        ensure!(egress.permits(ip), "{}", Refused(ip.to_string()));
-    }
-    let mut client = reqwest::Client::builder();
-    if !egress.proxy {
-        // A proxy would look up the name itself, without the rules.
-        client = client.no_proxy();
-    }
-    let client = client
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(ANSWER_TIME)
-        .dns_resolver(egress)
-        .build()?;
+    let client = ph_http::open(Options {
+        egress: egress.0,
+        ..Options::within(ANSWER_TIME)
+    })?;
     let body = oauth2::url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form)
         .finish();
-    let mut request = client
-        .post(url)
-        .header("accept", "application/json")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(body);
+    let mut request = Request::post(url)
+        .header(header::ACCEPT, "application/json")?
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")?;
+    request.body = Body::Bytes(body.into());
     if let Some((user, password)) = basic {
-        request = request.basic_auth(user, Some(password));
+        let pair = zeroize::Zeroizing::new(format!("{user}:{password}"));
+        let pair = base64::engine::general_purpose::STANDARD.encode(pair.as_bytes());
+        request = request.header(header::AUTHORIZATION, &format!("Basic {pair}"))?;
     }
-    let failed = |error: reqwest::Error| {
-        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-        while let Some(error) = cause {
-            if let Some(refused) = error.downcast_ref::<Refused>() {
-                return anyhow::anyhow!("{refused}");
-            }
-            cause = error.source();
-        }
-        match error.is_timeout() {
-            true => anyhow::anyhow!("Token endpoint timed out"),
-            false => anyhow::anyhow!("Token endpoint could not be reached"),
-        }
-    };
-    let mut reply = request.send().await.map_err(failed)?;
-    let content_type = reply.headers().get("content-type");
+    let reply = client.send(request).await.map_err(failed)?;
+    let content_type = reply.headers.get(header::CONTENT_TYPE);
     let content_type = content_type.and_then(|value| value.to_str().ok());
-    let mut answer = Answer {
-        status: reply.status().as_u16(),
+    Ok(Answer {
+        status: reply.status.as_u16(),
         content_type: content_type.unwrap_or_default().to_owned(),
-        body: Default::default(),
-    };
-    while let Some(part) = reply.chunk().await.map_err(failed)? {
-        ensure!(
-            answer.body.len() + part.len() <= ANSWER_BYTES,
-            "Token response is too large"
-        );
-        answer.body.extend_from_slice(&part);
-    }
-    Ok(answer)
+        body: reply.read(ANSWER_BYTES).await.map_err(failed)?.into(),
+    })
 }
 
 #[cfg(test)]

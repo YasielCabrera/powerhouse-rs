@@ -4,9 +4,9 @@ use crate::{
     Claims, IdentityError, RenownSource, Result, TokenRules, renown::active_credential,
     switchboard_credentials_query, verify_bearer, verify_issued_response,
 };
-use reqwest::{Client, Response, StatusCode, Url, redirect::Policy};
+use ph_http::{Client, Options, Request, Response, StatusCode, Url};
 use serde_json::Value;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,18 +44,18 @@ pub(crate) fn endpoint(address: &str) -> Result<Url> {
     }
     Ok(endpoint)
 }
-pub(crate) fn client(endpoint: &Url) -> Result<Client> {
-    let mut client = Client::builder().redirect(Policy::none()).timeout(TIMEOUT);
-    if is_local(endpoint) {
+pub(crate) fn client(endpoint: &Url) -> Result<Arc<dyn Client>> {
+    let options = Options {
         // A proxy cannot reach a service on this computer.
-        client = client.no_proxy();
-    }
-    client.build().map_err(|_| IdentityError::Unavailable)
+        direct: is_local(endpoint),
+        ..Options::within(TIMEOUT)
+    };
+    ph_http::open(options).map_err(|_| IdentityError::Unavailable)
 }
 
 #[derive(Clone)]
 pub struct RenownClient {
-    client: Client,
+    client: Arc<dyn Client>,
     endpoint: Url,
     source: RenownSource,
 }
@@ -98,18 +98,15 @@ impl RenownClient {
                     .append_pair("chainId", &claims.chain_id.to_string())
                     .append_pair("connectId", &claims.app_key)
                     .append_pair("appId", &claims.app_key);
-                self.client.get(url)
+                Request::get(url)
             }
-            RenownSource::Switchboard => self
-                .client
-                .post(self.endpoint.clone())
-                .json(&switchboard_credentials_query(claims, issued)?),
+            RenownSource::Switchboard => Request::post(self.endpoint.clone())
+                .json(&switchboard_credentials_query(claims, issued)?)
+                .map_err(|_| IdentityError::Unavailable)?,
         };
-        let response = request
-            .send()
-            .await
-            .map_err(|_| IdentityError::Unavailable)?;
-        let status = response.status();
+        let response = self.client.send(request).await;
+        let response = response.map_err(|_| IdentityError::Unavailable)?;
+        let status = response.status;
         let missing = self.source == RenownSource::Rest && status == StatusCode::NOT_FOUND;
         if missing && issued {
             return Err(IdentityError::NotAdmitted);
@@ -182,23 +179,7 @@ impl RenownClient {
     }
 }
 
-pub(crate) async fn read_json(mut response: Response) -> Result<Value> {
-    if response
-        .content_length()
-        .is_some_and(|size| size > MAX_BODY_BYTES as u64)
-    {
-        return Err(IdentityError::Unavailable);
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| IdentityError::Unavailable)?
-    {
-        if chunk.len() > MAX_BODY_BYTES - bytes.len() {
-            return Err(IdentityError::Unavailable);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|_| IdentityError::Unavailable)
+pub(crate) async fn read_json(response: Response) -> Result<Value> {
+    let body = response.json(MAX_BODY_BYTES).await;
+    body.map_err(|_| IdentityError::Unavailable)
 }

@@ -2,12 +2,11 @@
 //! The only data sent to the licence service is the verified account.
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use ph_rt::time::{Duration, Instant};
-use reqwest::{
-    Client, Url,
-    header::{AUTHORIZATION, HeaderMap, HeaderValue},
-    redirect::Policy,
+use ph_http::{
+    Client, Request, Url,
+    header::{AUTHORIZATION, HeaderName},
 };
+use ph_rt::time::{Duration, Instant};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -133,8 +132,9 @@ enum Outcome {
 }
 
 pub struct VetraGate {
-    client: Client,
+    client: Arc<dyn Client>,
     url: Url,
+    authorization: zeroize::Zeroizing<String>,
     limits: Options,
     cache: Mutex<Cache>,
 }
@@ -167,24 +167,16 @@ impl VetraGate {
             !options.timeout.is_zero() && options.max_entries > 0,
             "invalid gate limits"
         );
-        let mut headers = HeaderMap::new();
-        let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))?;
-        auth.set_sensitive(true);
-        headers.insert(AUTHORIZATION, auth);
-        if let Some(app_id) = &options.app_id {
-            headers.insert("x-vetra-app-id", HeaderValue::from_str(app_id)?);
-        }
-        let client = Client::builder()
-            .timeout(options.timeout)
-            .redirect(Policy::none())
-            .default_headers(headers)
-            .build()?;
-        Ok(Self {
-            client,
+        let gate = Self {
+            client: ph_http::open(ph_http::Options::within(options.timeout))?,
             url,
+            authorization: format!("Bearer {token}").into(),
             limits: options,
             cache: Mutex::default(),
-        })
+        };
+        // A wrong token or application must stop the start.
+        gate.request("")?;
+        Ok(gate)
     }
 
     fn entry(&self, address: &str) -> Option<Arc<Lock<Record>>> {
@@ -207,32 +199,28 @@ impl VetraGate {
         Some(cell)
     }
 
+    fn request(&self, address: &str) -> Result<Request, ph_http::Error> {
+        let mut request = Request::post(self.url.clone())
+            .json(&json!({"address": address}))?
+            .header(AUTHORIZATION, &self.authorization)?;
+        if let Some(app_id) = &self.limits.app_id {
+            request = request.header(HeaderName::from_static("x-vetra-app-id"), app_id)?;
+        }
+        Ok(request)
+    }
     async fn ask(&self, address: &str) -> Outcome {
-        let Ok(mut response) = self
-            .client
-            .post(self.url.clone())
-            .json(&json!({"address": address}))
-            .send()
-            .await
-        else {
+        let Ok(request) = self.request(address) else {
             return Outcome::Unavailable;
         };
-        match response.status().as_u16() {
+        let Ok(response) = self.client.send(request).await else {
+            return Outcome::Unavailable;
+        };
+        match response.status.as_u16() {
             400 | 401 => return Outcome::Rejected,
             200 => {}
             _ => return Outcome::Unavailable,
         }
-        let mut bytes = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if chunk.len() + bytes.len() <= 65536 => {
-                    bytes.extend_from_slice(&chunk)
-                }
-                Ok(None) => break,
-                _ => return Outcome::Unavailable,
-            }
-        }
-        let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+        let Ok(body) = response.json::<Value>(65536).await else {
             return Outcome::Unavailable;
         };
         let Some(allowed) = body["allowed"].as_bool() else {

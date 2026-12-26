@@ -4,11 +4,14 @@ use crate::{
     Claims, IdentityError, RenownClient,
     http::{client, endpoint, read_json},
 };
+use ph_http::{Client, Request, Url};
 use ph_rt::time::{Duration, SystemTime, UNIX_EPOCH, sleep, timeout};
-use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use thiserror::Error;
 
 /// The public Renown service.
@@ -42,7 +45,7 @@ pub enum ConsoleError {
 
 /// One attempt to sign in an app key.
 pub struct ConsoleLogin {
-    client: Client,
+    client: Arc<dyn Client>,
     origin: Url,
     page: Url,
     session: Url,
@@ -106,8 +109,8 @@ impl ConsoleLogin {
         }
     }
     async fn get(&self, url: Url) -> Option<Value> {
-        let response = self.client.get(url).send().await.ok()?;
-        if !response.status().is_success() {
+        let response = self.client.send(Request::get(url)).await.ok()?;
+        if !response.status.is_success() {
             return None;
         }
         read_json(response).await.ok()
@@ -174,14 +177,12 @@ impl Person {
     pub async fn find(origin: &str, address: &str) -> crate::Result<Self> {
         let mut url = endpoint(origin)?;
         url.set_path("/api/profile");
-        let request = client(&url)?
-            .post(url)
-            .json(&json!({"ethAddress": address}));
-        let answer = request
-            .send()
-            .await
-            .map_err(|_| IdentityError::Unavailable)?;
-        if !answer.status().is_success() {
+        let http = client(&url)?;
+        let request = Request::post(url).json(&json!({"ethAddress": address}));
+        let request = request.map_err(|_| IdentityError::Unavailable)?;
+        let answer = http.send(request).await;
+        let answer = answer.map_err(|_| IdentityError::Unavailable)?;
+        if !answer.status.is_success() {
             return Err(IdentityError::Unavailable);
         }
         let body = read_json(answer).await?;

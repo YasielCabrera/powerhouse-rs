@@ -83,7 +83,6 @@ impl Records {
     }
     /// Delete the credentials that an earlier start kept for an outage, because
     /// this one will not notice revocations for them any more.
-    #[cfg(not(target_arch = "wasm32"))]
     pub async fn forget_offline(&self) -> Result<()> {
         crate::offline::forget(self).await
     }

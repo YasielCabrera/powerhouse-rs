@@ -1,0 +1,43 @@
+[package]
+name = "ph-http"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+http = "1"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url = "2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { workspace = true, features = ["rustls", "stream"] }
+tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+ph-rt = { path = "../ph-rt" }
+tokio = { workspace = true, features = ["macros", "sync"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+wasm-streams = "0.5"
+web-sys = { version = "0.3", features = [
+    "AbortController", "AbortSignal", "Headers", "ReadableStream",
+    "RequestCache", "RequestCredentials", "RequestInit", "RequestRedirect",
+    "Response", "ResponseType"
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+async-stream.workspace = true
+axum = { workspace = true, features = ["default"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+# interop/fetch-client.mjs runs it in WebAssembly.
+[[example]]
+name = "fetch_probe"
+crate-type = ["cdylib"]

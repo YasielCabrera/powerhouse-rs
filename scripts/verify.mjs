@@ -102,6 +102,8 @@ const portable = [
   "ph-connect",
   "ph-drive",
   "ph-history",
+  "ph-http",
+  "ph-identity",
   "ph-model",
   "ph-model-js",
   "ph-model-wasm",
@@ -205,6 +207,8 @@ if (rust)
     "--target",
     "wasm32-unknown-unknown",
     "--no-default-features",
+    "--features",
+    "ph-identity/renown-http",
     ...portable.flatMap((name) => ["-p", name]),
   );
 lane = "rust";
@@ -482,6 +486,7 @@ if (profiles.has("worker")) {
 }
 if (profiles.has("browser")) {
   lane = BUILD;
+  play("Outgoing requests with fetch", "fetch-client.mjs");
   if (!values["no-build"]) {
     js("Tasks and timers in WebAssembly", "crates/ph-rt/tests/hosts.mjs");
     js("Rust browser worker", "crates/ph-connect-worker/js/build.mjs");

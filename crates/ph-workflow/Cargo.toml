@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 oauth2 = {version="5.0.0",default-features=false}
-reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
+ph-http={path="../ph-http"}
 base64.workspace=true
 hostname = "0.4"
 ph-secrets={path="../ph-secrets"}
@@ -37,6 +37,7 @@ uuid.workspace = true
 zeroize.workspace = true
 tracing.workspace = true
 [dev-dependencies]
+reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 tempfile.workspace=true
 ph-store-sqlite = {path="../ph-store-sqlite"}
 ph-examples = {path="../ph-examples"}
