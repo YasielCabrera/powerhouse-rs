@@ -14,7 +14,7 @@ use ph_rt::{
     time::SystemTime,
 };
 use ph_sdk::Reactor;
-use ph_store::MemoryStore;
+use ph_store::{MemoryStore, Store};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -24,6 +24,7 @@ on_each_host! {
     routes_stream_in_both_directions,
     a_call_that_never_ends_does_not_stop_the_next_one,
     a_job_waits_for_its_next_time_also_after_a_restart,
+    a_job_that_takes_too_long_does_nothing_afterwards,
 }
 
 fn write(source: &str) -> Result<(tempfile::TempDir, String)> {
@@ -98,6 +99,34 @@ async fn a_job_waits_for_its_next_time_also_after_a_restart(place: Place) -> Res
     let job = open(json!({"intervalMs":1000,"fails":true})).await?;
     let error = pass(&job).await.err().context("the job ran")?.to_string();
     ensure!(error.contains("the job ran again"), "{error}");
+    job.node().close().await
+}
+
+const BUSY: &str = r#"
+import { appendFile } from "node:fs/promises";
+export const Busy = {
+  name: "busy",
+  async run({ output }) {
+    for (;;) {
+      await appendFile(output, ".");
+      await new Promise((done) => setTimeout(done, 20));
+    }
+  },
+};
+"#;
+/// Otherwise it would work beside its next try.
+async fn a_job_that_takes_too_long_does_nothing_afterwards(place: Place) -> Result<()> {
+    let (folder, path) = write(BUSY)?;
+    let output = folder.path().join("output");
+    let work = || anyhow::Ok(std::fs::metadata(&output)?.len());
+    let entry = place.entry(&path, "Busy", "job", json!({"output":output}))?;
+    let job = NodeTask::open(entry, options(Duration::from_secs(1))).await?;
+    ensure!(job.pass(&Budget::new(1, 1)).await.is_err());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = work()?;
+    ensure!(before > 1, "{before}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ensure!(work()? == before, "it goes on");
     job.node().close().await
 }
 
@@ -262,6 +291,41 @@ async fn an_export_starts_from_its_description_before_isolates_can_run() -> Resu
     let (_folder, path) = write(&COUNT.replace("count: Int!", "count: Int"))?;
     let (entry, _) = isolate(&path)?;
     let error = open(entry).await.err().context("it is unknown")?;
+    ensure!(error.is::<StartsLater>(), "{error:#}");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn an_export_that_failed_waits_for_its_next_try() -> Result<()> {
+    let limit = options(Duration::from_secs(10));
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (_folder, path) = write(r#"throw Error("no luck");"#)?;
+    let (entry, isolates) = Place::isolate(&path, "Count", "subgraph", json!({}), store.clone())?;
+    isolates.begin();
+    let open = async |entry: PackageEntry| {
+        let error = NodeGraph::open(entry, limit.clone()).await.err();
+        error.context("it cannot run")
+    };
+    ensure!(open(entry).await?.to_string().contains("no luck"));
+    // The next start knows the reason and need not wait for the code.
+    let again = || Place::isolate(&path, "Count", "subgraph", json!({}), store.clone());
+    let error = open(again()?.0).await?.to_string();
+    ensure!(
+        error.contains("no luck") && error.contains("tries it again"),
+        "{error}"
+    );
+    // Then its time has come.
+    let known = "extensions.descriptions";
+    for entry in store.scan(known, "", None, 10).await? {
+        let mut value = entry.value;
+        ensure!(value["known"]["failed"]["failures"] == 1, "{value}");
+        value["known"]["failed"]["until"] = json!(0);
+        let mut batch = ph_store::Commit::default();
+        batch.put(known, &entry.key, value);
+        store.commit(batch).await?;
+    }
+    let error = open(again()?.0).await?;
     ensure!(error.is::<StartsLater>(), "{error:#}");
     Ok(())
 }

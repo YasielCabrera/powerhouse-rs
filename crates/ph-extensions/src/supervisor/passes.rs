@@ -91,6 +91,9 @@ impl Duty for Gate {
         });
         let stop = self.stop.child_token();
         let host = budget.stop();
+        if host.is_cancelled() {
+            stop.cancel();
+        }
         let budget = budget.ended_by(stop.clone());
         let pass = self.duty.pass(&budget);
         tokio::pin!(pass);

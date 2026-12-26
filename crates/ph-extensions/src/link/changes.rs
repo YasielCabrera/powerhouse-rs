@@ -48,6 +48,9 @@ impl Watched {
         };
         Ok(())
     }
+    pub fn paths(&self) -> usize {
+        self.state().paths.len()
+    }
     /// Whether the process listens to anything.
     #[cfg(feature = "native")]
     pub fn any(&self) -> bool {

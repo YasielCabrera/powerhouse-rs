@@ -336,10 +336,10 @@ For a platform that loads isolates, use [`ph_extensions::isolate`](../crates/ph-
 **With such a host, one package never stops the start.** This is different on a native server, where only a [failed subgraph](operations.md#packages-that-fail-at-startup) is left out:
 
 - If a processor or a job does not start, the server sets all code of its package aside. Its models still work.
-- If the host cannot run code before the end of the start, it answers with the error `StartsLater`. The server then has a duty that starts the package. After an error it tries again, five times in all.
+- If the host cannot run code before the end of the start, it answers with the error `StartsLater`. The server then has a duty that starts the package. After an error, the duty fails, and your host calls it again after a pause.
 - Set `Models::aside` for `ph_runtime::Parts::with_models`, and the server also runs without a package whose models it cannot use. The documents of these models are then read only. Begin the list with the packages that your host could not read.
 - The log and `omittedSubgraphs` in `/operations` have the reasons. `/ready` names the packages and still answers 200.
-- `strictExtensions` makes each of these errors of the code stop the start again.
+- `strictExtensions` makes each of these errors of the code stop the start again. It has no effect on code that starts later.
 
 ### Call the background work
 

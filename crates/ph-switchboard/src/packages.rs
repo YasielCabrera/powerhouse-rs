@@ -289,26 +289,35 @@ impl Packages {
         self.0.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// The work that starts the packages of [`Packages::restore`] which wait.
-    pub fn late(&self) -> Vec<Arc<dyn Task>> {
+    pub fn late(&self) -> Result<Vec<Arc<dyn Task>>> {
         let waiting = std::mem::take(&mut *self.waiting());
-        let late = waiting
-            .into_iter()
-            .map(|package| Late::new(self.clone(), package));
-        late.map(|late| Arc::new(late) as Arc<dyn Task>).collect()
+        let late = waiting.into_iter().map(|package| {
+            let late = Late::new(self.clone(), package)?;
+            Ok(Arc::new(late) as Arc<dyn Task>)
+        });
+        late.collect()
+    }
+    /// Whether this server still has the package, and nothing has started it.
+    fn waits(&self, package: &Arc<VerifiedPackage>) -> bool {
+        let current = self.manager().packages();
+        current.iter().any(|p| Arc::ptr_eq(p, package))
+            && !self.active().contains_key(&package.name)
     }
     /// Start the code of a package that this server had already when it
     /// started. Nothing happens if somebody has replaced it since then.
     pub async fn start_late(&self, package: &Arc<VerifiedPackage>) -> Result<()> {
-        let _serial = self.0.changes.lock().await;
         self.open()?;
-        let state = &self.0;
-        let current = self.manager().packages();
-        if !current.iter().any(|p| Arc::ptr_eq(p, package))
-            || self.active().contains_key(&package.name)
-        {
+        if !self.waits(package) {
             return Ok(());
         }
+        let state = &self.0;
+        // Code that hangs must not hold up the other packages.
         let started = exports::start(&state.provision, &state.host, package).await?;
+        let _serial = state.changes.lock().await;
+        self.open()?;
+        if !self.waits(package) {
+            return Ok(());
+        }
         // This server has the package, so what fails now has a new reason.
         state.host.omitted.forget(&package.name);
         let failures = state.failures.running();
