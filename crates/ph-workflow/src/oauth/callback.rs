@@ -33,7 +33,7 @@ async fn callback(
     let outcome = match query {
         // The code is good for one exchange, so it goes on without the browser.
         Ok(Query(q)) => {
-            let done = tokio::spawn(async move {
+            let done = ph_rt::spawn(async move {
                 let manager = engine.oauth.clone().context("no OAuth2 callback")?;
                 manager.complete(&engine, q).await
             });

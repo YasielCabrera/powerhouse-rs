@@ -665,7 +665,7 @@ impl Engine {
         };
         let name = format!("workflow.oauth.refresh/{reference}");
         let actor = uuid::Uuid::new_v4().to_string();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+        let deadline = ph_rt::time::Instant::now() + Duration::from_secs(18);
         loop {
             let Some(grant) = self.grant_of(manager, id, reference).await? else {
                 return Ok(());
@@ -678,8 +678,8 @@ impl Engine {
                 Ok(lease) => lease,
                 // Somebody else gets the new one.
                 Err(StoreError::Conflict(_)) if now < grant.ends => return Ok(()),
-                Err(StoreError::Conflict(_)) if tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                Err(StoreError::Conflict(_)) if ph_rt::time::Instant::now() < deadline => {
+                    ph_rt::time::sleep(Duration::from_millis(80)).await;
                     continue;
                 }
                 Err(error) => return Err(error.into()),

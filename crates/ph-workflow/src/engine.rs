@@ -394,13 +394,13 @@ impl Engine {
         timeout: Duration,
         work: impl Future<Output = T>,
     ) -> Result<Option<T>> {
-        let work = tokio::time::timeout(timeout, work);
+        let work = ph_rt::time::timeout(timeout, work);
         tokio::pin!(work);
         loop {
             tokio::select! {
                 result = &mut work => return Ok(result.ok()),
                 _ = self.ending.cancelled() => bail!("the server stops"),
-                _ = tokio::time::sleep(Duration::from_millis(self.limits.lease_ms / 3)) => {
+                _ = ph_rt::time::sleep(Duration::from_millis(self.limits.lease_ms / 3)) => {
                     self.renew(lease).await?;
                 }
             }
@@ -1221,7 +1221,7 @@ impl Engine {
             // later than this timer did.
             let left = deadline.saturating_sub(self.store.now_ms().await?);
             if left < 1_000 {
-                tokio::time::sleep(Duration::from_millis(left + 1)).await;
+                ph_rt::time::sleep(Duration::from_millis(left + 1)).await;
             }
         }
         let outcome = done.unwrap_or_else(|| Err(Failure::timeout(timeout)));

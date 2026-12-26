@@ -47,18 +47,20 @@ fn text<'a>(a: &'a Value, name: &str) -> Result<&'a str> {
         .filter(|s| !s.trim().is_empty())
         .with_context(|| format!("missing {name}"))
 }
+fn hostname() -> Option<String> {
+    #[cfg(feature = "native")]
+    return hostname::get().ok()?.into_string().ok();
+    #[cfg(not(feature = "native"))]
+    None
+}
 impl RuntimeGraph {
     pub fn new(engine: Engine, vault: Vault, options: RuntimeOptions) -> Self {
-        let hostname = hostname::get()
-            .ok()
-            .and_then(|s| s.into_string().ok())
-            .unwrap_or_else(|| "localhost".into());
         Self {
             pieces: Arc::new(catalog::installed(&engine)),
             engine,
             vault,
             options,
-            hostname,
+            hostname: hostname().unwrap_or_else(|| "localhost".into()),
             started: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         }
     }
@@ -66,7 +68,7 @@ impl RuntimeGraph {
     async fn limit(&self) {
         let time = async {
             match self.options.wait_limit {
-                Some(limit) => tokio::time::sleep(limit).await,
+                Some(limit) => ph_rt::time::sleep(limit).await,
                 None => std::future::pending().await,
             }
         };

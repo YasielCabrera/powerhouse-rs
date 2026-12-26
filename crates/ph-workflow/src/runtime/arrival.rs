@@ -1,7 +1,7 @@
 //! A document that somebody made on another server, and asks about here before
 //! it synchronized.
 use super::*;
-use tokio::time::Instant;
+use ph_rt::time::Instant;
 
 /// As in TypeScript.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -36,7 +36,7 @@ impl RuntimeGraph {
         let next = Instant::now() + pause;
         tokio::select! {
             _ = self.options.shutdown.cancelled() => return Ok(false),
-            _ = tokio::time::sleep_until(next.min(end)) => {}
+            _ = ph_rt::time::sleep_until(next.min(end)) => {}
         }
         // The caller can lose the access to the server in the meantime.
         ctx.valid()?;

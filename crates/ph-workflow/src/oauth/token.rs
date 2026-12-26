@@ -260,7 +260,7 @@ impl Manager {
         grant.secret(c)
     }
     pub(super) async fn credential(&self, c: &Connection) -> Result<Secret> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+        let deadline = ph_rt::time::Instant::now() + Duration::from_secs(18);
         let name = format!("workflow.oauth.refresh/{}", c.id);
         let actor = uuid::Uuid::new_v4().to_string();
         loop {
@@ -273,8 +273,8 @@ impl Manager {
                 Ok(lease) => lease,
                 // Somebody else gets the next one.
                 Err(StoreError::Conflict(_)) if !grant.is_over(now) => return grant.secret(c),
-                Err(StoreError::Conflict(_)) if tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                Err(StoreError::Conflict(_)) if ph_rt::time::Instant::now() < deadline => {
+                    ph_rt::time::sleep(Duration::from_millis(80)).await;
                     continue;
                 }
                 Err(e) => return Err(e.into()),

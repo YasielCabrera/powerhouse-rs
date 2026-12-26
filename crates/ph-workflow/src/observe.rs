@@ -1,7 +1,7 @@
 //! What an operator can measure. The names and labels are those of TypeScript.
 use crate::{Engine, Result, Run, Status, WaitKind};
+use ph_rt::time::{Duration, Instant};
 use ph_sdk::reactor::{Observation, notify};
-use std::time::{Duration, Instant};
 
 /// The runs of this store by what they do now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
