@@ -1,10 +1,18 @@
 //! Native RSS sampling. We deliberately do not report OS memory as a V8 heap.
 use super::*;
-use ph_identity::private;
 use ph_rt::duty::{Budget, Duty, Next};
 use ph_wire::Fault;
 use std::{collections::VecDeque, io::Write, path::PathBuf};
 use tokio::sync::Notify;
+
+/// The resident and the virtual memory of this process in bytes. None on a host
+/// that does not tell it.
+pub(super) fn process_memory() -> Option<(usize, usize)> {
+    #[cfg(feature = "native")]
+    return memory_stats::memory_stats().map(|stats| (stats.physical_mem, stats.virtual_mem));
+    #[cfg(not(feature = "native"))]
+    None
+}
 
 #[derive(Clone)]
 pub struct Memory {
@@ -30,10 +38,14 @@ struct Sink {
 impl Sink {
     fn open(dir: Option<&PathBuf>) -> Result<Self> {
         let dir = dir.context("file telemetry requires a data directory")?;
-        private::create_folder(dir)?;
+        #[cfg(feature = "native")]
+        ph_identity::private::create_folder(dir)?;
         let path = dir.join(format!("rss-{}.jsonl", uuid::Uuid::new_v4()));
         Ok(Self {
-            file: private::create_file(&path)?,
+            #[cfg(feature = "native")]
+            file: ph_identity::private::create_file(&path)?,
+            #[cfg(not(feature = "native"))]
+            file: std::fs::File::create_new(&path)?,
             path,
             bytes: 0,
         })
@@ -156,7 +168,7 @@ impl Memory {
         )
     }
     async fn sample(&self, version: u64) -> Result<()> {
-        let stats = tokio::task::spawn_blocking(memory_stats::memory_stats)
+        let (physical, virtual_mem) = ph_rt::spawn_blocking(process_memory)
             .await?
             .context("native memory unavailable")?;
         let head = self.reactor.store().head().await?;
@@ -172,8 +184,8 @@ impl Memory {
             .map(ph_wire::parse_millis)
             .transpose()?
             .unwrap_or(t);
-        let value = json!({"t":time,"up":(t-up) as f64/1000.0,"runtime":"rust","rss":stats.physical_mem,
-            "virtualMem":stats.virtual_mem,"gauges":{"reactor":{"head":head}},"workers":{}});
+        let value = json!({"t":time,"up":(t-up) as f64/1000.0,"runtime":"rust","rss":physical,
+            "virtualMem":virtual_mem,"gauges":{"reactor":{"head":head}},"workers":{}});
         if s.outputs.iter().any(|v| v == "console") {
             tracing::info!(sample=%value,"memory");
         }
@@ -189,7 +201,7 @@ impl Memory {
         Ok(())
     }
 }
-#[async_trait]
+#[ph_rt::async_trait]
 impl Duty for Memory {
     fn name(&self) -> &str {
         "switchboard.memory"

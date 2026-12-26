@@ -1,19 +1,15 @@
 //! What the operator gives to the processes of package code. A process starts
 //! without any variable of this server, and only the settings add to it.
-use crate::{Config, dotenv};
+use crate::{
+    Config,
+    place::{Code, Place, Variables},
+};
 use anyhow::{Context, Result, bail, ensure};
-use ph_extensions::{Database, Modules, NodeOptions, PackageEntry, SharedProcess, Storage};
+use ph_extensions::{Background, NodeOptions, PackageEntry};
 use ph_packages::VerifiedPackage;
 use ph_sdk::Fault;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    ffi::{OsStr, OsString},
-    path::PathBuf,
-    sync::{Arc, Mutex, Weak},
-    time::Duration,
-};
+use std::{collections::BTreeMap, ffi::OsString, sync::Arc, time::Duration};
 
 /// The host sets these itself, or they change how it starts the process.
 const RESERVED: [&str; 3] = ["PATH", "NODE_OPTIONS", DATABASE_URL];
@@ -94,71 +90,44 @@ impl ph_api::PackageService for NoAnalytics {
     }
 }
 
-type Variables = BTreeMap<OsString, OsString>;
+#[cfg(feature = "native")]
+mod processes;
+#[cfg(feature = "native")]
+use processes::Processes;
+
+/// A server without a host for the code of packages.
+struct Nobody;
+#[ph_api::async_trait]
+impl ph_extensions::PackageHost for Nobody {
+    async fn start(
+        &self,
+        entry: &PackageEntry,
+        _: &NodeOptions,
+        _: Option<&ph_api::Host>,
+    ) -> Result<Arc<dyn ph_extensions::Code>> {
+        bail!(
+            "this server cannot run the code of packages, such as {}",
+            entry.export()
+        )
+    }
+}
+
+type Environment = BTreeMap<OsString, OsString>;
 
 #[derive(Clone)]
 pub(crate) struct Provision {
     base: NodeOptions,
-    environment: BTreeMap<String, Variables>,
+    environment: BTreeMap<String, Environment>,
     analytics: bool,
     databases: BTreeMap<String, String>,
     processor_time: Duration,
-    tables: Tables,
-    /// The databases in use. The processes of a package share one.
-    open: Arc<Mutex<BTreeMap<String, Weak<Database>>>>,
-    /// The process of each package that runs. An update has its own.
-    processes: Arc<Mutex<BTreeMap<String, Build>>>,
-}
-/// One build of a package, with the process of its exports.
-type Build = (Weak<VerifiedPackage>, Arc<SharedProcess>);
-/// Where packages without a database of their own have their tables.
-#[derive(Clone)]
-enum Tables {
-    Memory,
-    /// One PGlite directory per package below this one.
-    Directory(PathBuf),
-    /// One schema per package in the database of this variable.
-    Postgres {
-        variable: String,
-        url: String,
-    },
-}
-impl Tables {
-    /// Follow the Reactor, unless the operator names another database.
-    fn new(config: &Config) -> Result<Self> {
-        let node = &config.node;
-        let shared = config.extension_database.as_ref();
-        if let Some(variable) = shared.or(node.postgres_env.as_ref()) {
-            let url = dotenv::variable(variable).with_context(|| {
-                format!("the tables of packages need {variable}, but it is not set")
-            })?;
-            ensure!(is_postgres(&url), "{variable} must have a PostgreSQL URL");
-            let variable = variable.clone();
-            return Ok(Self::Postgres { variable, url });
-        }
-        if node.memory {
-            return Ok(Self::Memory);
-        }
-        let folder = std::path::absolute(&node.data_dir)?;
-        Ok(Self::Directory(folder.join("package-databases")))
-    }
-    fn storage(&self, package: &str) -> Storage {
-        // Two names can have the same letters, so the hash decides.
-        let letters = package.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
-        let mut letters = letters.trim_matches('_').to_ascii_lowercase();
-        letters.truncate(28);
-        let hash = hex::encode(Sha256::digest(package));
-        let name = format!("{letters}_{}", &hash[..8]);
-        match self {
-            Self::Memory => Storage::Memory,
-            Self::Directory(folder) => Storage::Directory(folder.join(name)),
-            Self::Postgres { variable, url } => Storage::Postgres {
-                variable: variable.clone(),
-                url: url.clone(),
-                schema: format!("package_{name}"),
-            },
-        }
-    }
+    variables: Variables,
+    code: Code,
+    /// Who does the work of the packages.
+    pub background: Background,
+    /// What the processes of this computer share.
+    #[cfg(feature = "native")]
+    processes: Option<Processes>,
 }
 pub(crate) fn is_postgres(url: &str) -> bool {
     url.starts_with("postgres://") || url.starts_with("postgresql://")
@@ -166,7 +135,7 @@ pub(crate) fn is_postgres(url: &str) -> bool {
 impl Provision {
     /// Read the listed variables. A missing one stops the start, because the
     /// package would otherwise fail later or take the wrong branch.
-    pub fn new(config: &Config, mut base: NodeOptions) -> Result<Self> {
+    pub fn new(config: &Config, mut base: NodeOptions, place: &Place) -> Result<Self> {
         if let Some(node) = &config.node.node_binary {
             base.node = node.as_os_str().to_owned();
         }
@@ -187,9 +156,9 @@ impl Provision {
         base.idle = limits.idle();
         let mut environment = BTreeMap::new();
         for (package, names) in &config.extension_environment {
-            let mut variables = Variables::new();
+            let mut variables = Environment::new();
             for name in names {
-                let value = dotenv::variable(name).with_context(|| {
+                let value = place.variables.text(name).with_context(|| {
                     format!("extensionEnvironment gives {name} to {package}, but {name} is not set")
                 })?;
                 variables.insert(name.into(), value.into());
@@ -202,9 +171,14 @@ impl Provision {
             analytics: config.analytics != Some(false),
             databases: config.extension_databases.clone(),
             processor_time,
-            tables: Tables::new(config)?,
-            open: Default::default(),
-            processes: Default::default(),
+            variables: place.variables.clone(),
+            code: place.code.clone(),
+            background: place.background.clone(),
+            #[cfg(feature = "native")]
+            processes: match place.code {
+                Code::Processes => Some(Processes::new(config, &place.variables)?),
+                _ => None,
+            },
         })
     }
     /// Name a package that uses the analytics store while it is off. Its code
@@ -221,50 +195,37 @@ impl Provision {
         package: &Arc<VerifiedPackage>,
         index: usize,
     ) -> Result<(PackageEntry, NodeOptions)> {
-        let mut entry = PackageEntry::approved(package.clone(), index)?;
+        let entry = PackageEntry::approved(package.clone(), index)?;
         let options = self.options(&package.name, entry.kind())?;
-        let own = options.environment.contains_key(OsStr::new(DATABASE_URL))
-            || entry.options()["database"] == "memory";
-        if !own && matches!(entry.kind(), "subgraph" | "processor" | "plugin") {
-            entry = entry.database(self.database(package));
-        }
-        Ok((entry.shared(self.process(package)), options))
+        let entry = match &self.code {
+            Code::Host(host) => entry.on(host.clone()),
+            Code::Nobody => entry.on(Arc::new(Nobody)),
+            #[cfg(feature = "native")]
+            Code::Processes => match &self.processes {
+                Some(processes) => processes.entry(entry, package, &options, &self.base),
+                None => entry,
+            },
+        };
+        Ok((entry, options))
     }
-    fn process(&self, package: &Arc<VerifiedPackage>) -> Arc<SharedProcess> {
-        let mut processes = self.processes.lock().unwrap_or_else(|e| e.into_inner());
-        let build = Arc::downgrade(package);
-        let known = processes.get(&package.name);
-        if let Some((_, process)) = known.filter(|(known, _)| known.ptr_eq(&build)) {
-            return process.clone();
-        }
-        let process = SharedProcess::new(package);
-        processes.insert(package.name.clone(), (build, process.clone()));
-        process
-    }
-    fn database(&self, package: &Arc<VerifiedPackage>) -> Arc<Database> {
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        let modules = Modules::Package(package.clone());
-        if let Some(database) = open.get(&package.name).and_then(Weak::upgrade) {
-            database.update(modules);
-            return database;
-        }
-        let storage = self.tables.storage(&package.name);
-        let database = Database::new(&package.name, modules, storage, self.base.clone());
-        open.insert(package.name.clone(), Arc::downgrade(&database));
-        database
+    /// Whether somebody can run the code of packages.
+    pub fn runs_code(&self) -> bool {
+        !matches!(self.code, Code::Nobody)
     }
     /// The database takes its modules from this build again, because a newer
     /// one did not start.
-    pub fn keep(&self, package: &Arc<VerifiedPackage>) {
-        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(database) = open.get(&package.name).and_then(Weak::upgrade) {
-            database.update(Modules::Package(package.clone()));
+    pub fn keep(&self, #[allow(unused_variables)] package: &Arc<VerifiedPackage>) {
+        #[cfg(feature = "native")]
+        if let Some(processes) = &self.processes {
+            processes.keep(package);
         }
     }
-    /// The databases of all packages that run.
-    pub fn databases(&self) -> Vec<Arc<Database>> {
-        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        open.values().filter_map(Weak::upgrade).collect()
+    /// The databases of all packages that run. Whoever holds them can still
+    /// close them after the packages have stopped.
+    #[cfg(feature = "native")]
+    pub fn databases(&self) -> Vec<Arc<ph_extensions::Database>> {
+        let processes = self.processes.as_ref();
+        processes.map(Processes::databases).unwrap_or_default()
     }
     fn options(&self, package: &str, kind: &str) -> Result<NodeOptions> {
         let mut options = self.base.clone();
@@ -275,7 +236,9 @@ impl Provision {
             options.environment.extend(variables.clone());
         }
         if let Some(variable) = self.databases.get(package) {
-            let dsn = std::env::var(variable)
+            let dsn = self
+                .variables
+                .string(variable)
                 .with_context(|| format!("missing database environment for {package}"))?;
             ensure!(
                 is_postgres(&dsn),

@@ -17,7 +17,7 @@ impl Subgraph for Admin {
         match request.field.as_str() {
             "inspectionAdmin" => Ok(
                 json!({"processors":!s.runners().is_empty(),"catchUpPriority":!s.runners().is_empty(),
-                "memoryTelemetry":memory_stats::memory_stats().is_some(),"keyframes":true}),
+                "memoryTelemetry":memory::process_memory().is_some(),"keyframes":true}),
             ),
             "inspectionSetCatchUpPriority" => {
                 let level = if args["level"].is_null() {
@@ -52,9 +52,9 @@ impl Subgraph for Admin {
                         (0.0..=9007199254740991.0).contains(&from) && from.fract() == 0.0,
                         Fault::BAD_USER_INPUT.because("invalid ordinal")
                     );
-                    runner.rerun(id, from as u64, args["clear"] == true).await?;
+                    ph_rt::sendable(runner.rerun(id, from as u64, args["clear"] == true)).await?;
                 } else {
-                    runner.retry(id).await?;
+                    ph_rt::sendable(runner.retry(id)).await?;
                 }
                 // The supervised runner owns the lease. Timing out only stops
                 // this observer. No transaction or effect is cancelled.

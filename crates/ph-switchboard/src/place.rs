@@ -1,0 +1,172 @@
+//! What the services take from the place that they run in.
+use crate::{Config, services::Setup};
+use anyhow::{Context, Result};
+use ph_attachments::Service;
+use ph_connect::Bundle;
+use ph_extensions::{Background, PackageHost};
+use ph_runtime::Runtime;
+use ph_secrets::{MASTER_ENV, MasterKey, Value, Vault};
+use std::{env::VarError, ffi::OsString, sync::Arc};
+
+/// The variables of the host, which have the secrets of the server.
+#[derive(Clone)]
+pub struct Variables(Arc<Read>);
+type Read = dyn Fn(&str) -> Option<OsString> + Send + Sync;
+impl Variables {
+    /// Ask this for each variable. None is a variable that is not set.
+    pub fn new(read: impl Fn(&str) -> Option<OsString> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+    /// The environment of this program.
+    pub(crate) fn environment() -> Self {
+        Self::new(|name| std::env::var_os(name))
+    }
+    pub(crate) fn raw(&self, name: &str) -> Option<OsString> {
+        (self.0)(name)
+    }
+    pub(crate) fn string(&self, name: &str) -> Result<String, VarError> {
+        let value = self.raw(name).ok_or(VarError::NotPresent)?;
+        value.into_string().map_err(VarError::NotUnicode)
+    }
+    /// An empty variable counts as not set.
+    pub(crate) fn text(&self, name: &str) -> Option<String> {
+        self.string(name).ok().filter(|text| !text.is_empty())
+    }
+}
+/// No variable is set.
+impl Default for Variables {
+    fn default() -> Self {
+        Self::new(|_| None)
+    }
+}
+
+/// Everything that a server is made of, for a host without a listener, files
+/// or processes. See [`Services::build`](crate::Services::build).
+///
+/// A service whose part is absent is not mounted.
+pub struct Parts<'a> {
+    /// The parsed settings. `node` has no effect, because the runtime has its
+    /// own.
+    pub config: Config,
+    pub runtime: &'a Runtime,
+    /// They have the same names as for the native server, such as
+    /// `PH_WORKFLOWS_SECRETS_MASTER_KEY`.
+    pub variables: Variables,
+    /// The files of documents.
+    pub attachments: Option<Service>,
+    /// The browser application.
+    pub site: Option<Bundle>,
+    /// Runs the code of packages. Without it, a package has only its models.
+    pub packages: Option<Arc<dyn PackageHost>>,
+    pub(crate) setup: Vec<Setup>,
+}
+impl<'a> Parts<'a> {
+    pub fn new(config: Config, runtime: &'a Runtime) -> Self {
+        Self {
+            config,
+            runtime,
+            variables: Variables::default(),
+            attachments: None,
+            site: None,
+            packages: None,
+            setup: vec![],
+        }
+    }
+    /// Add subgraphs, processors, tasks and routes of the application.
+    #[must_use]
+    pub fn setup(
+        mut self,
+        configure: impl FnOnce(&Runtime, &mut crate::Services<'_>) -> Result<()> + Send + 'static,
+    ) -> Self {
+        self.setup.push(Box::new(configure));
+        self
+    }
+}
+
+/// Who runs the code of packages.
+#[derive(Clone)]
+pub(crate) enum Code {
+    #[cfg(feature = "native")]
+    Processes,
+    Host(Arc<dyn PackageHost>),
+    Nobody,
+}
+pub(crate) struct Place {
+    pub variables: Variables,
+    pub attachments: Option<Service>,
+    pub site: Option<Bundle>,
+    pub code: Code,
+    pub background: Background,
+    /// Whether the server connects the drives on other servers. A desktop app
+    /// has its own way.
+    pub connects: bool,
+    /// Whether the settings can name files of this computer. What is not there
+    /// yet then opens at its turn.
+    #[cfg(feature = "native")]
+    pub files: bool,
+}
+impl Place {
+    /// A server in a program.
+    #[cfg(feature = "native")]
+    pub fn computer() -> Self {
+        Self {
+            variables: Variables::environment(),
+            attachments: None,
+            site: None,
+            code: Code::Processes,
+            background: Background::Program,
+            connects: true,
+            files: true,
+        }
+    }
+    pub fn attachments(&mut self, config: &Config, runtime: &Runtime) -> Result<Option<Service>> {
+        if !config.attachments.enabled {
+            return Ok(None);
+        }
+        let given = self.attachments.take();
+        #[cfg(feature = "native")]
+        if given.is_none() && self.files {
+            return config.attachments.service(runtime).map(Some);
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = runtime;
+        Ok(given)
+    }
+    pub async fn site(&mut self, config: &Config) -> Result<Option<Bundle>> {
+        #[cfg(feature = "native")]
+        if self.files
+            && let Some(site) = config.server.site()
+        {
+            let opening = ph_rt::spawn_blocking(move || site.open());
+            return opening.await?.map(Some);
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = config;
+        Ok(self.site.take())
+    }
+    fn master_key(&self) -> Result<MasterKey> {
+        let key = self.variables.text(MASTER_ENV).map(Value::new);
+        MasterKey::from_hex(key.with_context(|| format!("set {MASTER_ENV}"))?.expose())
+    }
+    pub fn has_vault(&self, runtime: &Runtime) -> bool {
+        #[cfg(feature = "native")]
+        if self.files {
+            let node = &runtime.config;
+            return MasterKey::load(node.local_keys(), node.memory).is_ok();
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = runtime;
+        self.master_key().is_ok()
+    }
+    /// The store of the credentials, which this variable or a file of this
+    /// computer opens.
+    pub async fn vault(&self, runtime: &Runtime) -> Result<Vault> {
+        let store = runtime.reactor().store().clone();
+        #[cfg(feature = "native")]
+        if self.files {
+            let node = &runtime.config;
+            return Vault::load(store, node.local_keys(), node.memory).await;
+        }
+        Vault::open(store, self.master_key()?).await
+    }
+}

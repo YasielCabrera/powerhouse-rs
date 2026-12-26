@@ -1,0 +1,393 @@
+//! A server that somebody assembles from its parts, without a listener, files
+//! or processes. A serverless host does this.
+use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use ph_api::{Events, Host, RequestContext, SubscriptionPlace};
+use ph_attachments::Service;
+use ph_extensions::{
+    ByteStream, CallScope, Code, HttpReply, NodeOptions, PackageEntry, PackageHost,
+};
+use ph_identity::AuthorizationPolicy;
+use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
+use ph_rt::duty::{Budget, Next};
+use ph_runtime::{AppKey, Approved, Claims, Runtime, now};
+use ph_store::MemoryStore;
+use ph_switchboard::{AccessMode, Config, Embedded, Parts, Services, Switchboard, Variables};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+use tower::ServiceExt;
+
+const ADMIN: &str = "0x00000000000000000000000000000000000000aa";
+const VAULT: &str = "PH_WORKFLOWS_SECRETS_MASTER_KEY";
+
+fn config() -> Config {
+    let mut config = Config::default();
+    config.node.memory = true;
+    config.node.examples = true;
+    config.server.port = 0;
+    config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    config.authorization.admins.push(ADMIN.into());
+    config
+}
+async fn runtime(config: &Config) -> Result<Runtime> {
+    let store = Arc::new(MemoryStore::default());
+    let (key, node) = (AppKey::generate(), config.node.clone());
+    let parts = ph_runtime::Parts::in_store(store, key, None, Default::default(), node).await?;
+    Runtime::assemble(parts).await
+}
+fn variables(values: &[(&'static str, String)]) -> Variables {
+    let values: BTreeMap<_, _> = values.iter().cloned().collect();
+    Variables::new(move |name| values.get(name).map(Into::into))
+}
+async fn sign_in(services: &Embedded) -> Result<String> {
+    let key = AppKey::generate();
+    let account = Claims {
+        address: ADMIN.into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        app_key: key.did().into(),
+        expires_at: None,
+    };
+    let credentials = &services.api.host.credentials;
+    credentials
+        .change(move |all| all.grant(&account, None))
+        .await?;
+    Ok(key.bearer(ADMIN, "eip155", 1, now(), 3600, None)?)
+}
+async fn send(services: &Embedded, request: Request<Body>) -> Result<(StatusCode, String)> {
+    let answer = services.router().oneshot(request).await?;
+    let status = answer.status();
+    let body = to_bytes(answer.into_body(), 1 << 20).await?;
+    Ok((status, String::from_utf8(body.to_vec())?))
+}
+async fn get(services: &Embedded, path: &str) -> Result<(StatusCode, String)> {
+    let request = Request::get(path).header("host", "localhost");
+    send(services, request.body(Body::empty())?).await
+}
+async fn post(services: &Embedded, path: &str, token: &str, body: Value) -> Result<Value> {
+    let request = Request::post(path)
+        .header("host", "localhost")
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .header("authorization", token)
+        .body(Body::from(body.to_string()))?;
+    let (status, text) = send(services, request).await?;
+    ensure!(status == 200, "{status}: {text}");
+    Ok(serde_json::from_str(&text)?)
+}
+async fn graphql(services: &Embedded, token: &str, query: &str) -> Result<Value> {
+    let answer = post(services, "/graphql", token, json!({ "query": query })).await?;
+    ensure!(answer["errors"].is_null(), "{answer}");
+    Ok(answer["data"].clone())
+}
+fn names(services: &Embedded) -> BTreeSet<String> {
+    let duties = services.duties();
+    duties.iter().map(|duty| duty.name().to_owned()).collect()
+}
+/// What a host does after a request: call each duty until it has no more work.
+async fn work(services: &Embedded) -> Result<()> {
+    for duty in services.duties() {
+        for _ in 0..1000 {
+            if duty.pass(&Budget::new(10, 100)).await? != Next::Now {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn it_has_the_schemas_of_the_native_server() -> Result<()> {
+    let mut config = config();
+    config.workflow_runtime = Some(true);
+    config.server.inspection_admin = true;
+    let native = Switchboard::start(config.clone()).await?;
+
+    let runtime = runtime(&config).await?;
+    let mut parts = Parts::new(config, &runtime);
+    parts.variables = variables(&[(VAULT, "7".repeat(64))]);
+    parts.attachments = Some(Service::memory(runtime.reactor().clone()));
+    let services = Services::build(parts).await?;
+
+    let routes = native.app.api.routes();
+    assert_eq!(services.api.routes(), routes);
+    ensure!(routes.iter().any(|route| route == "workflow-runtime"));
+    ensure!(routes.iter().any(|route| route == "sprint"), "{routes:?}");
+    for route in &routes {
+        let schemas = (services.api.source(route)?, native.app.api.source(route)?);
+        assert_eq!(schemas.0, schemas.1, "{route}");
+    }
+    // The routes beside GraphQL need no listener either.
+    for path in ["/health", "/ready", "/metrics", "/graphql/sprint", "/mcp"] {
+        let theirs = reqwest::Client::new().get(format!("{}{path}", native.url()));
+        let theirs = theirs.send().await?.status();
+        let (ours, text) = get(&services, path).await?;
+        assert_eq!(ours.as_u16(), theirs.as_u16(), "{path}: {text}");
+    }
+    services.close().await?;
+    runtime.close().await?;
+    native.stop().await
+}
+
+#[tokio::test]
+async fn a_service_without_its_part_is_not_mounted() -> Result<()> {
+    let config = config();
+    let runtime = runtime(&config).await?;
+    let services = Services::build(Parts::new(config.clone(), &runtime)).await?;
+    ensure!(services.attachments.is_none() && services.connect.is_none());
+    let duties = names(&services);
+    ensure!(
+        !duties.iter().any(|name| name.contains("attachments")),
+        "{duties:?}"
+    );
+    services.close().await?;
+
+    let mut parts = Parts::new(config.clone(), &runtime);
+    parts.attachments = Some(Service::memory(runtime.reactor().clone()));
+    let services = Services::build(parts).await?;
+    let limits = services.attachments.as_ref().context("attachments")?;
+    assert_eq!(limits.max_bytes, config.attachments.max_bytes);
+    let more = names(&services);
+    ensure!(
+        more.is_superset(&duties) && more.len() > duties.len(),
+        "{more:?}"
+    );
+    services.close().await?;
+    runtime.close().await
+}
+
+/// Nobody knows who can send a request to such a host, so it never gets the
+/// rights of a server on a loopback address.
+#[tokio::test]
+async fn it_counts_as_a_server_with_a_public_address() -> Result<()> {
+    let refused = async |config: Config| -> Result<String> {
+        let runtime = runtime(&config).await?;
+        let built = Services::build(Parts::new(config, &runtime)).await;
+        let error = built.err().context("the server must not start")?;
+        runtime.close().await?;
+        Ok(format!("{error:#}"))
+    };
+    let mut open = config();
+    open.authorization.policy = AuthorizationPolicy::Open;
+    open.authorization.admins.clear();
+    ensure!(refused(open).await?.contains("OPEN"));
+
+    let mut licensed = config();
+    licensed.authorization.access.mode = AccessMode::Licensed;
+    licensed.authorization.access.gate_url = Some("https://gate.example".into());
+    // The secrets come from the host and not from the environment, where each
+    // computer has this one.
+    licensed.authorization.access.gate_token_env = "PATH".into();
+    ensure!(
+        refused(licensed)
+            .await?
+            .contains("missing Vetra licence gate token")
+    );
+
+    let mut files = config();
+    files.attachments.directory = Some("files".into());
+    ensure!(refused(files).await?.contains("attachment"));
+    let mut site = config();
+    site.server.connect = Some(Default::default());
+    ensure!(refused(site).await?.contains("web application"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn it_takes_its_secrets_from_the_host() -> Result<()> {
+    let mut config = config();
+    config.privacy = Some(Default::default());
+    let runtime = runtime(&config).await?;
+    let without = Services::build(Parts::new(config.clone(), &runtime)).await;
+    let error = without.err().context("the server must not start")?;
+    ensure!(format!("{error:#}").contains("PH_PRIVACY_DEPLOYMENT_SECRET"));
+
+    let mut parts = Parts::new(config, &runtime);
+    parts.variables = variables(&[("PH_PRIVACY_DEPLOYMENT_SECRET", "7".repeat(64))]);
+    let services = Services::build(parts).await?;
+    ensure!(services.api.routes().iter().any(|route| route == "privacy"));
+    services.close().await?;
+    runtime.close().await
+}
+
+/// The code of a package that is a part of the test.
+#[derive(Default)]
+struct InProcess {
+    ticks: AtomicUsize,
+    ended: AtomicUsize,
+}
+struct Hosted(Arc<InProcess>);
+struct Export(Arc<InProcess>, Value);
+#[ph_api::async_trait]
+impl PackageHost for Hosted {
+    async fn start(
+        &self,
+        entry: &PackageEntry,
+        _: &NodeOptions,
+        _: Option<&Host>,
+    ) -> Result<Arc<dyn Code>> {
+        let description = match entry.kind() {
+            "subgraph" => json!({"name":"notes","fields":["Query.notes"],
+                "sdl":"type Query { notes: String! }"}),
+            "job" => json!({"name":"notes/clean"}),
+            kind => bail!("no code for a {kind}"),
+        };
+        Ok(Arc::new(Export(self.0.clone(), description)))
+    }
+}
+#[ph_api::async_trait]
+impl Code for Export {
+    fn description(&self) -> &Value {
+        &self.1
+    }
+    async fn call(&self, request: Value, _: CallScope<'_>, _: Duration) -> Result<Value> {
+        match request["method"].as_str() {
+            Some("resolve") => Ok(json!("from an isolate")),
+            Some("tick") => {
+                self.0.ticks.fetch_add(1, SeqCst);
+                Ok(Value::Null)
+            }
+            method => bail!("unexpected request {method:?}"),
+        }
+    }
+    async fn http(
+        &self,
+        _: Value,
+        _: RequestContext,
+        _: bool,
+        _: Option<ByteStream>,
+    ) -> Result<HttpReply> {
+        bail!("no route")
+    }
+    async fn subscribe(&self, _: Value, _: RequestContext, _: SubscriptionPlace) -> Result<Events> {
+        bail!("no subscription")
+    }
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
+}
+impl Drop for Export {
+    fn drop(&mut self) {
+        self.0.ended.fetch_add(1, SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn the_host_learns_about_the_work_of_an_installed_package() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    std::fs::write(folder.path().join("entry.js"), "export const Entry = {};")?;
+    let mut package = PackageManifest::new("notes");
+    let file = Artifact::capture(folder.path(), "entry.js")?;
+    package.artifacts.push(file);
+    for kind in ["subgraph", "job"] {
+        package.extensions.push(ExtensionEntry {
+            kind: kind.into(),
+            export: "Entry".into(),
+            path: "entry.js".into(),
+            options: json!({}),
+        });
+    }
+    let manifest = folder.path().join("powerhouse.json");
+    std::fs::write(&manifest, serde_json::to_vec(&package)?)?;
+    let mut approved = Approved::local(&manifest);
+    approved.digest = Some(ph_packages::verify(&manifest)?.digest()?);
+
+    let mut config = config();
+    config.node.catalog.push(approved);
+    let runtime = runtime(&config).await?;
+    let code = Arc::new(InProcess::default());
+    let mut parts = Parts::new(config, &runtime);
+    parts.packages = Some(Arc::new(Hosted(code.clone())));
+    let services = Services::build(parts).await?;
+    let token = sign_in(&services).await?;
+    let before = names(&services);
+    let mut news = services.news().listen();
+    ensure!(!news.has_changed()?);
+
+    let install = r#"mutation{Packages{installPackage(name:"notes"){package{name}}}}"#;
+    graphql(&services, &token, install).await?;
+    ensure!(news.has_changed()?);
+    news.mark_unchanged();
+    let gained: Vec<_> = names(&services).difference(&before).cloned().collect();
+    assert_eq!(gained, ["notes/clean"]);
+    let answer = graphql(&services, &token, "{notes}").await?;
+    assert_eq!(answer, json!({"notes":"from an isolate"}));
+    // Nothing works until the host calls it.
+    assert_eq!(code.ticks.load(SeqCst), 0);
+    work(&services).await?;
+    assert_eq!(code.ticks.load(SeqCst), 1);
+
+    let remove = r#"mutation{Packages{uninstallPackage(name:"notes")}}"#;
+    graphql(&services, &token, remove).await?;
+    ensure!(news.has_changed()?);
+    assert_eq!(names(&services), before);
+    services.close().await?;
+    assert_eq!(code.ended.load(SeqCst), 2);
+    runtime.close().await
+}
+
+#[tokio::test]
+async fn a_connected_drive_arrives_in_passes_of_the_host() -> Result<()> {
+    let mut office = Config::default();
+    office.node.memory = true;
+    office.node.examples = true;
+    office.server.port = 0;
+    let office = Switchboard::start(office).await?;
+    let client = &office.app.runtime.client;
+    let drive = client.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let note = client.drive(&drive);
+    let note = note.create(ph_examples::SPRINT, "First", None).await?.key();
+
+    let mut config = config();
+    config.server.inspection_admin = true;
+    config.mcp = Some(ph_switchboard::mcp::Options {
+        allow_writes: Some(true),
+        ..Default::default()
+    });
+    let runtime = runtime(&config).await?;
+    let services = Services::build(Parts::new(config, &runtime)).await?;
+    let token = sign_in(&services).await?;
+    let before = names(&services);
+    let mut news = services.news().listen();
+    let link = format!("{}/d/{}", office.url(), drive.document_id);
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"addRemoteDrive","arguments":{"url":link}}});
+    let connected = post(&services, "/mcp", &token, call).await?;
+    ensure!(connected["result"]["isError"] != true, "{connected}");
+    ensure!(news.has_changed()?);
+    news.mark_unchanged();
+    assert_eq!(names(&services).len(), before.len() + 1);
+    let read = runtime.client.read();
+    for _ in 0..200 {
+        work(&services).await?;
+        if read.get(&note).await?.is_some() {
+            break;
+        }
+    }
+    let copy = read
+        .get(&note)
+        .await?
+        .context("the document did not arrive")?;
+    assert_eq!(copy.header.name, "First");
+
+    let end = format!(
+        r#"mutation{{syncDisconnectRemoteDrive(driveId:"{}")}}"#,
+        drive.document_id
+    );
+    graphql(&services, &token, &end).await?;
+    ensure!(news.has_changed()?);
+    assert_eq!(names(&services), before);
+    services.close().await?;
+    runtime.close().await?;
+    office.stop().await
+}

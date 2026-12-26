@@ -5,7 +5,8 @@ use crate::{
     exports::{self, Export},
     failures::Failures,
     inspection, metrics, package_http, packages,
-    plugins::{Hook, Pipeline},
+    place::{Code, Parts, Place},
+    plugins::{Hook, Pipeline, Plugin},
     provision::{self, Provision},
     remotes, renown, workflows,
 };
@@ -23,14 +24,15 @@ use ph_analytics::Analytics;
 use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
 use ph_attachments::{DownloadSigner, Progress, Routes, Service};
 use ph_extensions::{
-    self as extensions, Duties, Node, NodeGraph, NodeOptions, Processor, Runner, Supervisor, Task,
+    self as extensions, Background, Duties, Node, NodeGraph, NodeOptions, Passes, Processor,
+    Runner, Supervisor, Task,
 };
+#[cfg(feature = "native")]
 use ph_mcp as mcp;
-use ph_rt::duty::Duty;
+use ph_rt::duty::{Changes, Duty};
 use ph_runtime::Runtime;
-use ph_secrets as secrets;
 use ph_workflow as workflow;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::Duration};
 
 pub(crate) type WorkflowSetup =
     Box<dyn FnOnce(workflow::Builder, &Runtime) -> Result<workflow::Builder> + Send>;
@@ -57,7 +59,67 @@ impl Services<'_> {
     pub fn task(&mut self, task: impl Task) {
         self.tasks.push(Arc::new(task))
     }
+    /// Assemble the services of a server from its parts, for a host such as a
+    /// serverless Worker. It gives the requests to [`Embedded::router`], calls
+    /// the work of [`Embedded::duties`] and [`Runtime::duties`], and ends with
+    /// [`Embedded::close`]. This starts no listener, no timer and no task.
+    ///
+    /// The host counts as one with a public address, so the settings need
+    /// sign-in or an explicit `allowPublicOpen`.
+    pub async fn build(parts: Parts<'_>) -> Result<Embedded> {
+        let Parts {
+            mut config,
+            runtime,
+            variables,
+            mut attachments,
+            site,
+            packages,
+            setup,
+        } = parts;
+        ensure!(
+            config.telemetry.is_none() && config.error_reports.is_none(),
+            "this host cannot send metrics, traces and error reports. Remove telemetry and errorReports from its settings"
+        );
+        ensure!(
+            config.server.metrics_address.is_none(),
+            "a host without a listener has no metrics address of its own"
+        );
+        ensure!(
+            config.attachments.directory.is_none() && config.attachments.bucket.is_none(),
+            "the host gives the attachment store itself, so the settings cannot name one"
+        );
+        ensure!(
+            config.server.connect.is_none(),
+            "the host gives the web application itself, so the settings cannot name one"
+        );
+        config.node = runtime.config.clone();
+        // Rights that depend on a loopback address are not for this host.
+        config.server.host = Ipv4Addr::UNSPECIFIED.into();
+        if let Some(service) = &mut attachments {
+            config.attachments.limit(service);
+        }
+        let place = Place {
+            variables,
+            attachments,
+            site,
+            code: packages.map_or(Code::Nobody, Code::Host),
+            background: Background::Host(Passes::default()),
+            connects: true,
+            #[cfg(feature = "native")]
+            files: false,
+        };
+        let installation = Installation {
+            setup,
+            javascript: NodeOptions {
+                timeout: config.server.answer_time(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Box::pin(installation.embed(config, runtime, &[], place)).await
+    }
 }
+#[derive(Default)]
 pub(crate) struct Installation {
     pub setup: Vec<Setup>,
     pub scopes: Vec<Scope>,
@@ -71,6 +133,7 @@ pub(crate) struct Installation {
 
 /// A running set of Switchboard services without a listener or a second
 /// database owner. The application can execute GraphQL in process.
+#[cfg_attr(not(feature = "native"), allow(dead_code))] // The native server reads all of it.
 pub struct Embedded {
     plugins: Arc<Pipeline>,
     request_timeout: Duration,
@@ -89,15 +152,43 @@ pub struct Embedded {
     pub(crate) workers: Supervisor,
     pub(crate) managed: packages::Packages,
     provision: Provision,
+    background: Background,
     drain: Duration,
     pub(crate) workflow_engine: Option<workflow::Engine>,
 }
 impl Installation {
+    /// Assemble the services beside an application, and start their work.
+    pub async fn embed(
+        self,
+        mut config: Config,
+        runtime: &Runtime,
+        plugins: &[Arc<dyn Plugin>],
+        place: Place,
+    ) -> Result<Embedded> {
+        config.check(&place.variables)?;
+        let provision = Provision::new(&config, self.javascript.clone(), &place)?;
+        let pipeline =
+            Pipeline::prepare(&mut config, &provision, plugins, Some(runtime), &place).await?;
+        let configured =
+            Box::pin(self.configure(&config, runtime, place, pipeline.clone(), provision)).await;
+        let mut embedded = match configured {
+            Ok(services) => services,
+            Err(error) => {
+                let _ = pipeline.close().await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = embedded.activate().await {
+            let _ = embedded.close().await;
+            return Err(error);
+        }
+        Ok(embedded)
+    }
     pub async fn configure(
         mut self,
         config: &Config,
         runtime: &Runtime,
-        desktop: Option<&Service>,
+        mut place: Place,
         plugins: Arc<Pipeline>,
         provision: Provision,
     ) -> Result<Embedded> {
@@ -168,8 +259,10 @@ impl Installation {
             .collect();
         if settings.access.mode == AccessMode::Licensed {
             let cfg = &settings.access;
-            let token =
-                std::env::var(&cfg.gate_token_env).context("missing Vetra licence gate token")?;
+            let token = place
+                .variables
+                .string(&cfg.gate_token_env)
+                .context("missing Vetra licence gate token")?;
             host.access_gate = Some(Arc::new(ph_api::gate::VetraGate::new(
                 cfg.gate_url
                     .as_deref()
@@ -209,17 +302,11 @@ impl Installation {
         } else {
             host.provide("analytics", provision::NoAnalytics)?;
         }
-        let cache = if !config.attachments.enabled {
-            None
-        } else if let Some(service) = desktop {
-            Some(service.clone())
-        } else {
-            Some(config.attachments.service(runtime)?)
-        };
+        let cache = place.attachments(config, runtime)?;
         let attachment_routes = if let Some(service) = &cache {
             let mut routes = Routes::new(host.clone(), service.clone());
             routes.max_ttl_seconds = config.attachments.download_ttl_seconds;
-            let secret = std::env::var_os(&config.attachments.signing_secret_env);
+            let secret = place.variables.raw(&config.attachments.signing_secret_env);
             let signer = if let Some(secret) = secret {
                 let s = secret.to_str().context("invalid signing secret encoding")?;
                 ensure!(
@@ -255,6 +342,7 @@ impl Installation {
         }
         let mut workflow_routes = None;
         let mut workflow_engine = None;
+        #[cfg(feature = "native")]
         let mut workflow_tools = None;
         let piece_access = workflow::pieces::Access::new(
             config.workflow_access.clone(),
@@ -278,7 +366,10 @@ impl Installation {
         for package in &runtime.packages {
             for (i, entry) in package.extensions.iter().enumerate() {
                 // Without the runtime, nothing can call a piece.
-                if entry.kind == "piece" && config.workflow_runtime != Some(false) {
+                if entry.kind == "piece"
+                    && config.workflow_runtime != Some(false)
+                    && provision.runs_code()
+                {
                     ensure!(
                         !runtime.manager.replaceable(&package.name),
                         "workflow pieces require a fixed deployment"
@@ -295,14 +386,12 @@ impl Installation {
         let managed = settings.policy != ph_identity::AuthorizationPolicy::Open
             && !settings.admins.is_empty();
         let mut has_flows = configured || (config.wants_workflows() && managed);
-        let node = &config.node;
-        let local = node.local_keys();
         if !has_flows
             && config.workflow_runtime.is_none()
             && workflow::unfinished_runs(reactor.store().as_ref()).await?
         {
             // Without the runtime, nobody could see or cancel them.
-            has_flows = managed && secrets::MasterKey::load(local, node.memory).is_ok();
+            has_flows = managed && place.has_vault(runtime);
             if !has_flows {
                 tracing::warn!(
                     target: crate::LOG,
@@ -326,8 +415,7 @@ impl Installation {
             "OAuth requires a registered workflow"
         );
         let vault = if has_flows || ai_config.is_some() {
-            let open = secrets::Vault::load(reactor.store().clone(), local, node.memory);
-            Some(Box::pin(open).await?)
+            Some(Box::pin(place.vault(runtime)).await?)
         } else {
             None
         };
@@ -419,8 +507,11 @@ impl Installation {
                     shutdown: host.shutdown.clone(),
                 },
             );
-            let tools = workflows::Tools(graph.clone());
-            workflow_tools = Some(Arc::new(tools) as Arc<dyn mcp::Workflows>);
+            #[cfg(feature = "native")]
+            {
+                let tools = workflows::Tools(graph.clone());
+                workflow_tools = Some(Arc::new(tools) as Arc<dyn mcp::Workflows>);
+            }
             builder.mount(Arc::new(graph))?;
             let routes = workflow::webhooks(engine.clone());
             let callback = workflow::oauth::router(engine.clone());
@@ -429,7 +520,9 @@ impl Installation {
             tasks.push(Arc::new(engine));
         }
         if let Some(options) = &config.privacy {
-            let secret = std::env::var("PH_PRIVACY_DEPLOYMENT_SECRET")
+            let secret = place
+                .variables
+                .string("PH_PRIVACY_DEPLOYMENT_SECRET")
                 .context("privacy requires PH_PRIVACY_DEPLOYMENT_SECRET")?;
             let service = ph_privacy::Privacy::new(
                 host.clone(),
@@ -495,7 +588,7 @@ impl Installation {
                 }
             }
         }
-        let workers = Supervisor::default();
+        let workers = Supervisor::on(place.background.clone());
         let priority = extensions::Priority::default();
         // Later packages can also have processors.
         if !runners.is_empty()
@@ -509,8 +602,7 @@ impl Installation {
                 .map(|r| r.controlled_by(priority.clone()))
                 .collect();
         }
-        let site = if let Some(site) = config.server.site() {
-            let bundle = tokio::task::spawn_blocking(move || site.open()).await??;
+        let site = if let Some(bundle) = place.site(config).await? {
             let bundle = bundle.with_drives(&runtime.drives.ids)?;
             if let Some(catalog) = &bundle.models {
                 if let Some(browser) = &catalog.replay_fingerprint {
@@ -604,7 +696,7 @@ impl Installation {
         } else {
             None
         };
-        let declared = if desktop.is_none() {
+        let declared = if place.connects {
             runtime.declared_peers().await?
         } else {
             vec![]
@@ -626,7 +718,7 @@ impl Installation {
             tasks.push(Arc::new(Duties::one(follower, changes)));
         }
         // A desktop app has its own way to connect a drive.
-        let remotes = if desktop.is_none() {
+        let remotes = if place.connects {
             let peers = config.peers.iter().chain(&declared);
             let whole = peers.filter(|peer| peer.branch == "main" && peer.documents.is_empty());
             let configured = whole.map(|peer| peer.drive.clone()).collect();
@@ -646,6 +738,7 @@ impl Installation {
         } else {
             None
         };
+        #[cfg(feature = "native")]
         if let Some(options) = config.tools() {
             let remotes = remotes.clone().map(|drives| mcp::Remotes {
                 drives,
@@ -683,7 +776,7 @@ impl Installation {
                 managed: managed.clone(),
                 attachments: cache.clone(),
                 workflows: workflow_engine.clone(),
-                token: metrics::Token::read(&config.server)?,
+                token: metrics::Token::read(&config.server, &place.variables)?,
                 counts: self.metrics,
             };
             let (complete, scrape) = metrics::mount(router, sources);
@@ -721,7 +814,7 @@ impl Installation {
                 if writes && !store.writable() {
                     return refuse();
                 }
-                let started = std::time::Instant::now();
+                let started = ph_rt::time::Instant::now();
                 let progress = Progress::default();
                 // An upload may take as long as its bytes keep coming.
                 let uploads = req.method() == Method::PUT && path_of_upload(req.uri().path());
@@ -774,6 +867,7 @@ impl Installation {
             nodes,
             processors: runners,
             tasks,
+            background: place.background,
             router,
             scrape_router,
             workflow_engine,
@@ -791,6 +885,7 @@ fn plain_too_large(response: &axum::response::Response) -> bool {
 fn path_of_upload(path: &str) -> bool {
     path.starts_with("/attachments/reservations/")
 }
+#[cfg(feature = "native")]
 impl Attachments {
     /// Open the same content store for HTTP, peer sync and offline recovery.
     pub fn service(&self, runtime: &Runtime) -> Result<Service> {
@@ -821,13 +916,18 @@ impl Attachments {
                     .unwrap_or_else(|| runtime.config.data_dir.join("attachments")),
             )?
         };
-        service.max_bytes = a.max_bytes;
-        service.ttl_seconds = a.reservation_ttl_seconds;
-        service.max_open_reservations = a.max_open_reservations;
-        service.max_account_bytes = a.max_account_bytes;
-        service.max_total_bytes = a.max_total_bytes;
-        service.unused_days = a.unused_days;
+        a.limit(&mut service);
         Ok(service)
+    }
+}
+impl Attachments {
+    fn limit(&self, service: &mut Service) {
+        service.max_bytes = self.max_bytes;
+        service.ttl_seconds = self.reservation_ttl_seconds;
+        service.max_open_reservations = self.max_open_reservations;
+        service.max_account_bytes = self.max_account_bytes;
+        service.max_total_bytes = self.max_total_bytes;
+        service.unused_days = self.unused_days;
     }
 }
 impl Embedded {
@@ -848,31 +948,49 @@ impl Embedded {
     pub fn monitor(&self) -> extensions::Monitor {
         self.workers.monitor()
     }
-    /// The background work in passes, for a host that calls them itself and
-    /// starts no server. It has no work of packages that an operator installed
-    /// and of drives that `addRemoteDrive` connected.
+    /// The background work in passes, for a host that calls them itself. After
+    /// [`Services::build`] this is all of it now, except the work of the
+    /// [`Runtime`], and [`Embedded::news`] tells when to ask again. After [`Builder::mount`](crate::Builder::mount) the
+    /// server does it all itself. This is then the work that it began with.
     pub fn duties(&self) -> Vec<Arc<dyn Duty>> {
+        if let Some(passes) = self.background.passes() {
+            return passes.duties();
+        }
         let processors = self.processors.iter().flat_map(Task::duties);
         let tasks = self.tasks.iter().flat_map(|task| task.duties());
         processors.chain(tasks).collect()
     }
+    /// Tells when [`Embedded::duties`] has others than before, because an
+    /// operator installed a package or connected a drive, or removed one. The
+    /// duties that stay are the same. One that is gone was closed, and another
+    /// pass of it does nothing.
+    pub fn news(&self) -> Changes {
+        let passes = self.background.passes();
+        passes.map_or_else(Changes::default, |passes| passes.changes().clone())
+    }
     pub(crate) async fn activate(&mut self) -> Result<()> {
         self.plugins.observe(Hook::OnDrivesReady).await?;
         for runner in &self.processors {
-            runner.catch_up().await?;
+            // A host calls this work in steps.
+            if self.background.passes().is_none() {
+                runner.catch_up().await?;
+            }
             self.workers.start(runner.clone())?;
         }
         for task in &self.tasks {
             self.workers.mount(task.clone())?;
         }
         if let Some(remotes) = &self.remotes {
-            remotes.start(self.workers.monitor()).await?;
+            let workers = Supervisor::on(self.background.clone());
+            let workers = workers.reporting_to(self.workers.monitor());
+            remotes.start(workers).await?;
         }
         self.managed.start();
         Ok(())
     }
     pub async fn close(mut self) -> Result<()> {
         // The processes of the packages need these until they end.
+        #[cfg(feature = "native")]
         let databases = self.provision.databases();
         let mut result = self.plugins.close().await;
         self.api.host.shutdown.cancel();
@@ -887,7 +1005,10 @@ impl Embedded {
         for node in self.nodes {
             result = result.and(node.close().await);
         }
-        let closed = futures::future::join_all(databases.iter().map(|d| d.close())).await;
-        result.and(closed.into_iter().collect())
+        #[cfg(feature = "native")]
+        for closed in futures::future::join_all(databases.iter().map(|d| d.close())).await {
+            result = result.and(closed);
+        }
+        result
     }
 }

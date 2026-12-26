@@ -1,5 +1,5 @@
 use anyhow::Result;
-use ph_extensions::{CancellationToken, Task, async_trait};
+use ph_extensions::{CancellationToken, Task};
 use ph_rt::duty::{Budget, Duty, Next};
 use ph_runtime::PeerSession;
 use std::time::Duration;
@@ -10,7 +10,7 @@ pub(crate) struct Resume {
     pub host: ph_api::Host,
     pub regained: watch::Receiver<u64>,
 }
-#[async_trait]
+#[ph_rt::async_trait]
 impl Task for Resume {
     fn name(&self) -> &str {
         "powerhouse/store-outages"
@@ -30,7 +30,7 @@ pub(crate) struct Follower {
     pub session: PeerSession,
     pub interval: Duration,
 }
-#[async_trait]
+#[ph_rt::async_trait]
 impl Duty for Follower {
     fn name(&self) -> &str {
         &self.session.remote.name

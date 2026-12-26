@@ -201,7 +201,7 @@ impl PackageService for WebhookStore {
                 None if method == "revoke" => return Ok(Value::Null),
                 None => {
                     let mut random = [0u8; 16];
-                    getrandom::fill(&mut random)
+                    getrandom::getrandom(&mut random)
                         .map_err(|_| anyhow::anyhow!("failed to generate webhook token"))?;
                     let token = hex::encode(random);
                     let row = json!({"owner":owner,"name":name,"key":key,"token":token,
@@ -421,7 +421,7 @@ async fn deliver(web: &Web, token: &str, uri: axum::http::Uri, req: Request) -> 
         request: json!({"name":name,"input":input}),
     };
     // The sender can hang up. The call still ends, and so does its claim.
-    let Some(result) = tokio::spawn(delivery.run()).await?? else {
+    let Some(result) = ph_rt::spawn(delivery.run()).await?? else {
         return Ok(StatusCode::OK.into_response());
     };
     let mut response_headers = Vec::new();

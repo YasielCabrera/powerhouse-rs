@@ -19,7 +19,7 @@ clap.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 axum = { workspace = true, features = ["default", "ws"] }
 tempfile.workspace = true
-ph-switchboard = { path = "../ph-switchboard", default-features = false }
+ph-switchboard = { path = "../ph-switchboard", default-features = false, features = ["native"] }
 
 [package.metadata.powerhouse.desktop]
 binary = "ph-window"

@@ -10,10 +10,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
 use ph_api::{FieldRequest, RequestContext, WeakApi, async_trait};
-use ph_extensions::{self as extensions, Node, NodeGraph, Runner, Supervisor, Task};
+use ph_extensions::{self as extensions, Background, Node, NodeGraph, Runner, Supervisor, Task};
 use ph_packages::VerifiedPackage;
 use ph_runtime::{self as runtime, Runtime};
-use ph_sdk::{self as sdk, CancellationToken};
+use ph_sdk as sdk;
 use ph_wire::Fault;
 use runtime::{Approval, Approved, PackageChange, PackageManager};
 use serde_json::{Value, json};
@@ -27,41 +27,29 @@ use std::{
     time::Duration,
 };
 
-struct Waiting {
-    task: Arc<dyn Task>,
-    ready: CancellationToken,
-}
-#[async_trait]
-impl Task for Waiting {
-    fn name(&self) -> &str {
-        self.task.name()
-    }
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
-        tokio::select! {biased;
-            _=stop.cancelled()=>return Ok(()),
-            _=self.ready.cancelled()=>{}
-        }
-        self.task.run(stop).await
-    }
-}
-
-#[derive(Default)]
 struct Running {
     http: Arc<package_http::Catalog>,
     service: Supervisor,
-    ready: CancellationToken,
     runners: Vec<Runner>,
     nodes: Vec<Node>,
     graphs: Vec<NodeGraph>,
     names: BTreeSet<String>,
 }
 impl Running {
+    /// The work waits until the package is ready.
+    fn new(background: Background) -> Self {
+        Self {
+            http: Default::default(),
+            service: Supervisor::on(background).held(),
+            runners: vec![],
+            nodes: vec![],
+            graphs: vec![],
+            names: Default::default(),
+        }
+    }
     fn add(&mut self, task: Arc<dyn Task>) -> Result<()> {
         self.names.insert(task.name().into());
-        self.service.start(Waiting {
-            task,
-            ready: self.ready.clone(),
-        })
+        self.service.mount(task)
     }
     async fn stop(mut self, timeout: Duration) -> Result<()> {
         let mut result = self.service.stop(timeout).await;
@@ -174,7 +162,7 @@ impl Packages {
     pub fn start(&self) {
         self.0.running.store(true, Ordering::Release);
         for p in self.active().values() {
-            p.ready.cancel()
+            p.service.release()
         }
     }
     pub async fn stop(&self) -> Result<()> {
@@ -200,7 +188,7 @@ impl Packages {
         failures: &Failures,
     ) -> Result<Running> {
         let host = &self.0.host;
-        let mut running = Running::default();
+        let mut running = Running::new(self.0.provision.background.clone());
         for export in started {
             match export {
                 Export::Graph(_, Ok(graph)) => running.graphs.push(graph),
@@ -332,7 +320,7 @@ impl Packages {
         work: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<T> {
         let serial = self.0.changes.clone().lock_owned().await;
-        tokio::spawn(async move {
+        ph_rt::spawn(async move {
             let _serial = serial;
             work.await
         })
@@ -455,7 +443,6 @@ impl Packages {
             None => None,
         };
         let schema = self.routes(&change, next.as_ref())?;
-        let ready = next.as_ref().map(|running| running.ready.clone());
         let mut stopped = None;
         let info = change
             .commit(&self.0.reactor, authorize, || {
@@ -475,8 +462,8 @@ impl Packages {
         }
         // The workers of both builds have the same names and positions, so the
         // new ones wait until the old ones have stopped.
-        if let Some(ready) = ready {
-            ready.cancel();
+        if let Some(running) = self.active().get(&name) {
+            running.service.release();
         }
         Ok(info)
     }

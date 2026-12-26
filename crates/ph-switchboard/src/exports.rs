@@ -26,6 +26,16 @@ pub(crate) async fn start(
     package: &Arc<VerifiedPackage>,
 ) -> Result<Vec<Export>> {
     provision.check_analytics(package);
+    let runs = |kind: &str| matches!(kind, "subgraph" | "processor" | "job" | "piece" | "plugin");
+    if !provision.runs_code() {
+        if package.extensions.iter().any(|e| runs(&e.kind)) {
+            tracing::warn!(
+                "this server cannot run the code of packages, so {} has only its models here",
+                package.name
+            );
+        }
+        return Ok(vec![]);
+    }
     let mut started = vec![];
     for (index, extension) in package.extensions.iter().enumerate() {
         let (entry, options) = provision.entry(package, index)?;
