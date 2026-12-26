@@ -14,6 +14,7 @@ use crate::place::Variables;
 use anyhow::{Context, Result, ensure};
 mod approvals;
 mod environment;
+mod instances;
 mod project;
 pub use approvals::{Approvals, FOLDER as PACKAGES_FOLDER, project_catalog};
 pub(crate) use project::FILE as PROJECT_FILE;
@@ -893,6 +894,7 @@ impl Config {
             );
         }
         self.node.validate()?;
+        self.check_instances()?;
         let s = &self.server;
         ensure!(
             (1..=3600).contains(&s.drain_seconds) && (1..=3600).contains(&s.request_seconds),

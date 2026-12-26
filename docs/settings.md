@@ -58,6 +58,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `DATABASE_URL` | `extensionDatabase` | The URL of PostgreSQL for [the tables of packages](operations.md#store-the-tables-of-packages) |
 | `REACTOR_DB_POOL_SIZE_HOST` | `node.postgresConnections` | The most connections to PostgreSQL. 8 when nothing sets it |
 | `REACTOR_DB_ACQUIRE_TIMEOUT_MS` | `node.postgresAcquireTimeoutMs` | The wait for a connection. 30,000 when nothing sets it |
+| `PH_INSTANCES` | `node.instances` | `many` lets [several servers share the store](operations.md#several-servers-with-one-store) |
 | `PH_LEASE_WAIT_MS` | `server.leaseWaitMs` | [The wait for another server](operations.md#one-writer-for-each-store) with the same store |
 | `PH_ALLOW_TYPESCRIPT_DATABASE` | `node.allowTypescriptDatabase` | Use a database that [a TypeScript server](moving.md) used |
 
@@ -226,7 +227,7 @@ The start logs a warning for each one that is set.
 | `REACTOR_DB_POOL_SIZE_WORKER`, `REACTOR_DB_POOL_SIZE_PROJECTION` | One pool serves every worker. Size it with REACTOR_DB_POOL_SIZE_HOST |
 | `PH_CATCH_UP_PRIORITY` | Catch-up work shares the execution pool. Size it with REACTOR_WORKERS |
 | `PH_WORKFLOWS_RUN_CONCURRENCY`, `PH_WORKFLOWS_RUN_QUEUE_DEPTH`, `PH_WORKFLOWS_TRIGGER_SLOTS`, `PH_WORKFLOWS_ADMIT_MAX_ELU`, `PH_WORKFLOWS_WORKER_MIN`, `PH_WORKFLOWS_WORKER_MAX_REQUESTS` | Each piece package has one worker that serves its calls concurrently. Limit runs with PH_WORKFLOWS_RUNS_IN_FLIGHT |
-| `PH_WORKFLOWS_SINGLETON_OWNER` | Servers sharing a store lease each run and each trigger |
+| `PH_WORKFLOWS_SINGLETON_OWNER` | Servers that share a store run each background work on one of them. See `node.instances` |
 | `PH_WORKFLOWS_HOST_CALL_TIMEOUT_MS`, `PH_WORKFLOWS_ATTACHMENT_CACHE_BYTES`, `PH_WORKFLOWS_PIECE_INSTALL_TIMEOUT_MS`, `PH_WORKFLOWS_WORKER_COMPILE_CACHE`, `PH_WORKFLOWS_WORKER_CPU_PROF_DIR` | It tunes the TypeScript workflow runtime. workflowLimits holds the limits of this one |
 | `PH_TELEMETRY`, `PH_TELEMETRY_DIR`, `PH_PROCESSOR_TIMING`, `PH_PROCESSOR_TIMING_WINDOW_MS`, `PH_PROCESSOR_TIMING_LOG_MS`, `PH_PROCESSOR_SLOW_BATCH_MS`, `PH_MEMORY_TELEMETRY`, `PH_MEMORY_TELEMETRY_CONSOLE`, `PH_MEMORY_TELEMETRY_CONSOLE_INTERVAL_MS`, `PH_MEMORY_TELEMETRY_FILE`, `PH_MEMORY_TELEMETRY_FILE_KEEP`, `PH_MEMORY_TELEMETRY_FILE_MAX_MB`, `PH_MEMORY_TELEMETRY_INTERVAL_MS`, `PH_MEMORY_TELEMETRY_OUTPUT`, `PH_MEMORY_TELEMETRY_RING`, `PH_MEMORY_TELEMETRY_WINDOW_MIN`, `PH_MEMORY_TELEMETRY_WORKERS`, `PH_HEAP_SNAPSHOT_DIR` | Use /metrics or PH_OTEL_ENDPOINT |
 | `SENTRY_TRACES_SAMPLE_RATE`, `SENTRY_TRACING_ENABLED` | SENTRY_DSN reports errors only. TEMPO_ENDPOINT or PH_OTEL_ENDPOINT exports traces |
@@ -293,7 +294,7 @@ The file of `ph-switchboard --config` is one JSON object. Every part is optional
 
 ### `node`
 
-The store, the identity and the models. `ph-rs --config` and the desktop app read this object alone. See [storage, network and packages](operations.md#storage-network-and-packages), [job and model limits](operations.md#job-and-model-limits), [keyframes](operations.md#clean-up-keyframes) and [credential checks](operations.md#move-the-credential-checks-of-a-typescript-server).
+The store, the identity and the models. `ph-rs --config` and the desktop app read this object alone. See [storage, network and packages](operations.md#storage-network-and-packages), [several servers with one store](operations.md#several-servers-with-one-store), [job and model limits](operations.md#job-and-model-limits), [keyframes](operations.md#clean-up-keyframes) and [credential checks](operations.md#move-the-credential-checks-of-a-typescript-server).
 
 | Setting | Value | Default | Purpose |
 | --- | --- | --- | --- |
@@ -328,6 +329,7 @@ The store, the identity and the models. `ph-rs --config` and the desktop app rea
 | `node.appName` | text | `"Switchboard"` | The name of this program in the credential of a sign-in. |
 | `node.chainId` | number | `1` | The chain of the accounts, as in `eip155:1`. |
 | `node.networkId` | text | `"eip155"` | The namespace of the chain. |
+| `node.instances` | `one`, `many` |  | How many servers use the store at the same time. With `many`, several servers with the same settings share one PostgreSQL database. |
 | `node.leaseMs` | number | `30000` | How long the store stays reserved after a process stops without a release. |
 | `node.rebuild` | `true` or `false` | `false` | Apply the stored operations of every document again at each start. |
 | `node.renown` | object |  | The remote service that confirms credentials. |
@@ -637,7 +639,7 @@ Limits of workflow runs. See [workflow limits](operations.md#workflow-limits-and
 | Setting | Value | Default | Purpose |
 | --- | --- | --- | --- |
 | `workflowLimits.leaseMs` | number | `60000` | How long a run stays reserved after its server stops. |
-| `workflowLimits.maxParallel` | number | `16` | Runs executing at once, over all workflows of the store. Only one server can write to a store, so more servers do not add places. |
+| `workflowLimits.maxParallel` | number | `16` | Runs executing at once, over all workflows of the store. One server executes them, so more servers do not add places. |
 | `workflowLimits.maxQueued` | number | `1024` | Runs in the line, over all workflows. A run that waits for a person, a delay or its next attempt is not in the line. |
 | `workflowLimits.maxQueuedPerWorkflow` | number | `100` | More queued runs of one workflow are recorded as cancelled. |
 | `workflowLimits.inputBytes` | number | `1048576` | The largest input of a run. |

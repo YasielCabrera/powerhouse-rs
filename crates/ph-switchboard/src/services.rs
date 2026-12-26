@@ -4,7 +4,7 @@ use crate::{
     config::AccessMode,
     exports::{self, Export},
     failures::Failures,
-    inspection, metrics, package_http, packages,
+    fleet, inspection, metrics, package_http, packages,
     place::{Code, Parts, Place},
     plugins::{Hook, Pipeline, Plugin},
     provision::{self, Provision},
@@ -314,7 +314,8 @@ impl Installation {
                     "invalid attachment signing secret"
                 );
                 Some(DownloadSigner::new(s)?)
-            } else if config.server.host.is_loopback() {
+            } else if config.server.host.is_loopback() && !config.is_one_of_many() {
+                // Another server could not check the links of this one.
                 Some(DownloadSigner::ephemeral())
             } else {
                 None
@@ -437,6 +438,7 @@ impl Installation {
             let limits = config.workflow_limits.clone();
             let max_bytes = limits.file_bytes as u64;
             let mut setup = workflow::Builder::new(reactor.store().clone())
+                .following(reactor.growth())
                 .secrets(workflow::SharedSecrets::new(
                     vault.clone(),
                     config.workflow_secrets.clone(),
@@ -970,9 +972,12 @@ impl Embedded {
     }
     pub(crate) async fn activate(&mut self) -> Result<()> {
         self.plugins.observe(Hook::OnDrivesReady).await?;
+        let reactor = self.api.host.reactor.clone();
+        let shared = reactor.store().shared().is_some();
         for runner in &self.processors {
-            // A host calls this work in steps.
-            if self.background.passes().is_none() {
+            // A host calls this work in steps. With several servers, only the
+            // one that gets the turn delivers.
+            if self.background.passes().is_none() && !shared {
                 runner.catch_up().await?;
             }
             self.workers.start(runner.clone())?;
@@ -986,6 +991,11 @@ impl Embedded {
             remotes.start(workers).await?;
         }
         self.managed.start();
+        let remotes = self.remotes.as_ref();
+        if let Some(others) = fleet::Others::new(reactor.store(), &self.managed, remotes) {
+            let others = Duties::one(others, reactor.growth());
+            self.workers.mount(Arc::new(others))?;
+        }
         Ok(())
     }
     pub async fn close(mut self) -> Result<()> {

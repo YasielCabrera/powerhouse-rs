@@ -9,6 +9,7 @@ mod config;
 pub mod dotenv;
 mod exports;
 mod failures;
+mod fleet;
 mod inspection;
 mod metrics;
 mod package_http;

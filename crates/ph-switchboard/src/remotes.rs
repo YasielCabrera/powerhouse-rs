@@ -1,7 +1,7 @@
 //! Drives of other servers that an administrator connected with the MCP tool
 //! `addRemoteDrive`. The store keeps them, so a restart connects them again until
 //! somebody ends the connection.
-use crate::background::Follower;
+use crate::{background::Follower, fleet::REMOTES};
 use anyhow::{Context, Result, ensure};
 use ph_api::{async_trait, json};
 use ph_attachments::Service;
@@ -9,7 +9,7 @@ use ph_extensions::{Duties, Supervisor, Task};
 use ph_mcp::{Code, ToolError};
 use ph_runtime::{Client, Peer};
 use ph_sdk::DocumentKey;
-use ph_store::{Commit, Store};
+use ph_store::{Commit, Store, StoreError, changes};
 use ph_sync::{Role, SyncManager, Transport};
 use ph_sync_graphql::{DriveLinkError, Graphql, Refused};
 use ph_wire::Fault;
@@ -38,11 +38,27 @@ pub(crate) struct RemoteDrives {
 }
 struct State {
     /// The drives with a connection. Those of the settings have no worker here.
-    connected: BTreeMap<String, Option<String>>,
+    connected: BTreeMap<String, Option<Worker>>,
     /// Loaded before the server is ready.
     waiting: Vec<Arc<dyn Task>>,
     /// Absent before the start and after the stop.
     workers: Option<Supervisor>,
+}
+struct Worker {
+    name: String,
+    channel: String,
+}
+impl State {
+    async fn unmount(&mut self, drive: &str) -> Option<Worker> {
+        let worker = self.connected.remove(drive).flatten()?;
+        if let Some(workers) = &mut self.workers
+            && let Err(error) = workers.remove(&worker.name, DRAIN).await
+        {
+            // It ended without a chance to finish its last request.
+            tracing::warn!(drive, "{}", ph_wire::reason(&error));
+        }
+        Some(worker)
+    }
 }
 
 impl RemoteDrives {
@@ -77,9 +93,8 @@ impl RemoteDrives {
                     continue;
                 }
                 match remotes.follower(&entry.value, &entry.key).await {
-                    Ok(task) => {
-                        let worker = Some(task.name().to_owned());
-                        state.connected.insert(entry.key.clone(), worker);
+                    Ok((task, worker)) => {
+                        state.connected.insert(entry.key.clone(), Some(worker));
                         state.waiting.push(task);
                     }
                     Err(error) => tracing::warn!(
@@ -102,9 +117,74 @@ impl RemoteDrives {
             };
             after = Some(last.key.clone());
             for entry in &page {
-                self.finish(&entry.key).await?;
+                match self.finish(&entry.key).await {
+                    // Another server finishes it now.
+                    Err(error) if self.shared() && is_conflict(&error) => {}
+                    finished => {
+                        finished?;
+                    }
+                }
             }
         }
+    }
+    fn shared(&self) -> bool {
+        self.store.shared().is_some()
+    }
+    /// Store a change of the connections, and tell the other servers.
+    async fn store(&self, commit: Commit) -> Result<()> {
+        let store = self.store.as_ref();
+        if self.shared() {
+            changes::commit(store, commit, &[(REMOTES, Value::Null)]).await?;
+        } else {
+            store.commit(commit).await?;
+        }
+        Ok(())
+    }
+    /// Take over what other servers with this store connected or disconnected.
+    pub async fn follow(&self) -> Result<()> {
+        if !self.shared() {
+            return Ok(());
+        }
+        let mut state = self.state.lock().await;
+        self.follow_others(&mut state).await
+    }
+    async fn follow_others(&self, state: &mut State) -> Result<()> {
+        if !self.shared() || state.workers.is_none() {
+            return Ok(());
+        }
+        let mut stored = BTreeMap::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.store.scan(NS, "", after.as_deref(), 512).await?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.key.clone());
+            stored.extend(page.into_iter().map(|row| (row.key, row.value)));
+        }
+        let mut ended = vec![];
+        for (drive, worker) in &state.connected {
+            let Some(worker) = worker else { continue };
+            let record = stored.get(drive);
+            let channel = record.map(|record| Self::channel(record, drive));
+            if channel.transpose()?.as_ref() != Some(&worker.channel) {
+                ended.push(drive.clone());
+            }
+        }
+        for drive in ended {
+            if let Some(worker) = state.unmount(&drive).await {
+                // Its last exchange can have stored the channel once more.
+                self.sync.remove(Role::Request, &worker.channel).await?;
+            }
+        }
+        for (drive, record) in stored {
+            if state.connected.contains_key(&drive) {
+                continue;
+            }
+            let (task, worker) = self.follower(&record, &drive).await?;
+            let workers = state.workers.as_mut().context("no workers")?;
+            workers.mount(task)?;
+            state.connected.insert(drive, Some(worker));
+        }
+        Ok(())
     }
     /// The last step of a disconnection. False if nothing was left to do.
     async fn finish(&self, drive: &str) -> Result<bool> {
@@ -132,9 +212,10 @@ impl RemoteDrives {
         let id = ph_wire::digest(&json!([record["url"], drive]))?;
         Ok(format!("remote-drive-{id}"))
     }
-    async fn follower(&self, record: &Value, drive: &str) -> Result<Arc<dyn Task>> {
+    async fn follower(&self, record: &Value, drive: &str) -> Result<(Arc<dyn Task>, Worker)> {
         let endpoint = record["url"].as_str().unwrap_or_default();
-        let peer = Peer::new(&Self::channel(record, drive)?, endpoint, drive);
+        let channel = Self::channel(record, drive)?;
+        let peer = Peer::new(&channel, endpoint, drive);
         let session = peer.anonymous_session(&self.sync, self.attachments.as_ref())?;
         let source = Transport::source(&session.transport);
         self.sync.register(&session.remote, source).await?;
@@ -143,12 +224,15 @@ impl RemoteDrives {
             interval: Duration::from_millis(peer.interval_ms),
         };
         let changes = self.client.reactor().growth();
-        Ok(Arc::new(Duties::one(follower, changes)))
+        let task = Duties::one(follower, changes);
+        let name = task.name().to_owned();
+        Ok((Arc::new(task), Worker { name, channel }))
     }
     /// End the connection of a drive, also after a restart. The drive and its
     /// documents stay here and on the other server.
     pub async fn disconnect(&self, drive: &str) -> Result<()> {
         let mut state = self.state.lock().await;
+        self.follow_others(&mut state).await?;
         if let Some(None) = state.connected.get(drive) {
             return Err(Fault::BAD_USER_INPUT
                 .because(format!(
@@ -185,14 +269,8 @@ impl RemoteDrives {
                 drive,
                 json!({"url":record["url"],"channel":Self::channel(record, drive)?}),
             );
-        self.store.commit(commit).await?;
-        let worker = state.connected.remove(drive).flatten();
-        if let (Some(worker), Some(workers)) = (worker, &mut state.workers)
-            && let Err(error) = workers.remove(&worker, DRAIN).await
-        {
-            // It ended without a chance to finish its last request.
-            tracing::warn!(drive, "{}", ph_wire::reason(&error));
-        }
+        self.store(commit).await?;
+        state.unmount(drive).await;
         self.finish(drive).await?;
         Ok(())
     }
@@ -211,6 +289,11 @@ impl RemoteDrives {
             None => Ok(()),
         }
     }
+}
+
+fn is_conflict(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<StoreError>();
+    error.is_some_and(StoreError::is_conflict)
 }
 
 /// The same rules as for a peer: HTTPS, or plain HTTP on this computer, and
@@ -261,6 +344,7 @@ impl ph_mcp::RemoteDrives for RemoteDrives {
     async fn connect(&self, url: &str) -> Result<String> {
         let (drive, endpoint) = discover(url).await?;
         let mut state = self.state.lock().await;
+        self.follow_others(&mut state).await?;
         if state.connected.contains_key(&drive) {
             return Ok(drive);
         }
@@ -294,15 +378,14 @@ impl ph_mcp::RemoteDrives for RemoteDrives {
             // what changed in the meantime. Each side skips what it has.
             record["channel"] = json!(format!("remote-drive-{}", uuid::Uuid::new_v4()));
         }
-        let task = self.follower(&record, &drive).await?;
+        let (task, worker) = self.follower(&record, &drive).await?;
         let stored = self.store.get(NS, &drive).await?;
         let mut commit = Commit::default();
         commit
             .guard(NS, &drive, stored.revision)
             .put(NS, &drive, record);
-        self.store.commit(commit).await?;
-        let worker = Some(task.name().to_owned());
-        state.connected.insert(drive.clone(), worker);
+        self.store(commit).await?;
+        state.connected.insert(drive.clone(), Some(worker));
         let workers = state.workers.as_mut().context("no workers")?;
         workers.mount(task)?;
         Ok(drive)

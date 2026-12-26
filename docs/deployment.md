@@ -74,7 +74,7 @@ You can also mount them read-only at the same paths. The files must be readable 
 
 ## Restart, replace and upgrade the container
 
-One server at a time writes to a store. [One writer for each store](operations.md#one-writer-for-each-store) has the rules. For containers they mean:
+One server at a time writes to a store, unless you [run several with one store](#run-several-servers-with-one-store). [One writer for each store](operations.md#one-writer-for-each-store) has the rules. For containers they mean:
 
 - **Stop the old container before the new one starts.** `docker compose up` does this when it replaces a container. In Kubernetes, use one replica and the `Recreate` strategy. A rolling update never ends, because the new server gets ready only after the old one has stopped.
 - **Give the server time to stop.** After `SIGTERM` it waits up to `server.drainSeconds` for the open requests, and then as long for background work. The default is 30. Most stops take less than a second. A stop during the start also gives the lease back, so the next start does not wait for it. Docker kills a container after 10 seconds unless you set more. The compose file sets `stop_grace_period: 75s`. Set `terminationGracePeriodSeconds: 75` in Kubernetes.
@@ -130,11 +130,21 @@ switchboard.example.org {
 - Do not publish port 4001 on a public address, so that nobody goes around the proxy.
 - To try it without a public name, use `switchboard.localhost` and `connect.localhost`. Caddy then makes a certificate that your browser does not know.
 
+## Run several servers with one store
+
+With `PH_INSTANCES=many` several copies of the same container share one PostgreSQL database. Each copy answers every request, so any load balancer works, and a rolling update needs no pause. [Several servers with one store](operations.md#several-servers-with-one-store) has the rules. For containers they mean:
+
+- **Give each copy the same variables**: `PH_REACTOR_DATABASE_URL`, `PH_IDENTITY_STORE=store`, `PH_RENOWN_PRIVATE_KEY`, and `PH_WORKFLOWS_SECRETS_MASTER_KEY` if you use workflows.
+- **Keep files in S3** with `PH_ATTACHMENT_STORAGE=s3`. The folder `/data` then has nothing that must survive, so the copies need no volume.
+- **Bring packages with the image.** A package that you install later goes to all copies that run, but a new copy has to load it from its registry.
+- **Use the strategy `RollingUpdate`** with `replicas: 2` or more. For a version that changes how records are stored, set `replicas: 0` first.
+- **Count the connections.** Each copy opens up to `REACTOR_DB_POOL_SIZE_HOST` connections, 8 by default. Behind a pooler in transaction mode, add `statement-cache-capacity=0` to the URL.
+
 ## Spread drives over several servers
 
 One server holds a drive with all its documents. For more capacity, run several servers with a store each, and put the [load balancer of TypeScript](https://github.com/powerhouse-inc/powerhouse/tree/9d50bea2271f1350df2ad9ae87afeef76e9be629/apps/switchboard-lb) in front of them. It works with Rust servers without a change to its code. It selects a server from the `Drive-Id` header, so requests for one drive always reach the same server.
 
-1. Give each server its own database and data directory. Two servers of one store do not share the work: [the second one only waits](operations.md#one-writer-for-each-store).
+1. Give each server its own database and data directory. Two servers of one store do not share the work by default: [the second one only waits](operations.md#one-writer-for-each-store).
 2. List the servers in `conf/upstreams.conf` of the balancer, with `max_fails=0`. The balancer sends the name `switchboards` in the `Host` header. A Rust server accepts it, because it has no dot. Set `server.allowedHosts` if you use another name with a dot.
 3. Set `PH_SWITCHBOARD_PUBLIC_URL` of each server to the address of the balancer, or to an address of its own [if you use webhooks, attachments or drive links](#what-the-balancer-sends-where).
 4. Send `Drive-Id` with every GraphQL request about a drive. To create a drive, choose its ID first and send `createDocument` with that ID in the document and in the header. The balancer then selects the server that keeps the drive. `newDocument()` of the TypeScript client makes the document. For `powerhouse/reactor-drive` it writes `toVersion: 0` in the second operation, and a Rust server refuses that: set it to the version in the state, 1.

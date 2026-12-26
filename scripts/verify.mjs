@@ -344,6 +344,18 @@ if (pg && !ignored) {
     "--include-ignored",
   );
   cargo(
+    "Several servers with one store",
+    "test",
+    "-p",
+    "ph-runtime",
+    "--features",
+    "postgres",
+    "--test",
+    "fleet",
+    "--",
+    "--include-ignored",
+  );
+  cargo(
     "Extension databases",
     "test",
     "-p",
@@ -358,6 +370,8 @@ if (pg && !ignored) {
     "startup_postgres",
     "--test",
     "identity_store",
+    "--test",
+    "fleet",
     "--",
     "--include-ignored",
   );
