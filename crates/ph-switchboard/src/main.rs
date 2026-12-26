@@ -3,9 +3,8 @@ use clap::Parser;
 use ph_switchboard::{Builder, Options, dotenv, runtime::LOST};
 use std::{io::Write, path::Path, pin::pin};
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[global_allocator]
-static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static MEMORY: ph_switchboard::Memory = ph_switchboard::Memory;
 
 fn main() -> Result<()> {
     // SAFETY: the runtime below starts the first threads. The options can

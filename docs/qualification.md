@@ -206,7 +206,8 @@ The run fails when one of these is true:
 - An accepted edit is missing on the server, also after a restart.
 - A replica differs from the server, or a subscriber did not hear of the last edit of a document.
 - The server logs an error.
-- The memory of the server or of the clients still grows in the second half of the run, or is above `--max-memory-mb` or `--max-client-memory-mb`.
+- The memory still grows in the second half of the run. For the server, the test looks at the memory [in use](operations.md#what-holds-memory), which may add about 6 MB in the soak, or 350 bytes for each edit. Its process may add about 80 MB, because the allocator keeps free blocks.
+- The process of the server or the clients have more memory than `--max-memory-mb` or `--max-client-memory-mb`.
 - No token was renewed, no subscriber fell behind or the server did not start again, although the options ask for it.
 
 It also stops at `--max-store-gb` or `--min-free-gb`, and with Ctrl+C. The result is `target/load/result.json`, and `result.samples.jsonl` has a line for each minute of a long run. [Tested load](operations.md#tested-load) has the published numbers, and [results.json](../scripts/load/results.json) their data.

@@ -5553,7 +5553,6 @@ dependencies = [
  "hex",
  "image",
  "indexmap",
- "mimalloc",
  "notify",
  "ph-api",
  "ph-attachments",
