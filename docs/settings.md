@@ -5,6 +5,7 @@ This page lists every option, variable and setting of the server, every variable
 - `ph-switchboard`, `ph-rs switchboard`, `ph-rs run` and `ph-rs dev` use the same settings.
 - Settings come from several places, and [each layer wins over the ones before it](operations.md#where-a-server-reads-its-settings): defaults, `powerhouse.config.json`, the `--config` file, `.env`, the shell and the options.
 - `ph-switchboard --check` tests the settings and exits.
+- The column "In a Worker" tells what a setting does for [a Switchboard in a Durable Object](worker.md#settings-and-secrets): it works, it has no meaning and the log has a warning, or the server refuses to start with it.
 - A settings file holds the name of the variable with a secret, and not the secret itself. The exception is `errorReports.dsn`. Prefer `SENTRY_DSN` for it.
 
 A test compares this page with the source, and fails for a missing setting or variable. To change the text of a setting, change its doc comment in the source. Then run `PH_WRITE_REFERENCE=1 cargo test --locked -p ph-switchboard --lib reference`.
@@ -296,204 +297,204 @@ The file of `ph-switchboard --config` is one JSON object. Every part is optional
 
 The store, the identity and the models. `ph-rs --config` and the desktop app read this object alone. See [storage, network and packages](operations.md#storage-network-and-packages), [several servers with one store](operations.md#several-servers-with-one-store), [job and model limits](operations.md#job-and-model-limits), [keyframes](operations.md#clean-up-keyframes) and [credential checks](operations.md#move-the-credential-checks-of-a-typescript-server).
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `node.dataDir` | path | `".powerhouse"` | The folder of the store, the keys and the attachments. |
-| `node.drives` | list of object |  | Drives that the first start creates. |
-| `node.drives[].slug` | text | Required | The name in the address of the drive. One URL segment. |
-| `node.drives[].id` | text |  | Use the drive with this ID if it exists. A new drive gets another ID. |
-| `node.drives[].projectHash` | object |  | Derive the ID from the project folder. `true` also uses it as the slug, and `"id"` keeps the slug. |
-| `node.drives[].documentType` | text |  | The model of the drive, `powerhouse/reactor-drive` or `powerhouse/document-drive`. |
-| `node.drives[].name` | text |  | The title. The default is the slug. |
-| `node.drives[].icon` | text |  | An image file in the project, or its URL. |
-| `node.drives[].preferredEditor` | text |  | The ID of the editor that opens the drive. |
-| `node.drives[].sharingType` | `public`, `private`, `shared` | `"public"` | Who the drive is for, as Connect shows it. It gives no permission. |
-| `node.drives[].availableOffline` | `true` or `false` | `true` | Tell Connect to keep the drive in the browser. |
-| `node.drives[].remote` | object |  | The `/d/` link of a drive on another server, instead of a new drive. |
-| `node.postgresEnv` | text |  | Name of an environment variable containing a PostgreSQL URL. |
-| `node.allowTypescriptDatabase` | `true` or `false` | `false` | Create the tables of this port in a database that holds a TypeScript reactor. The documents of that reactor stay unread. |
-| `node.hypercore` | path |  | Exclusive append-only Hyperbee directory. Requires the Node reference adapter. |
-| `node.memory` | `true` or `false` | `false` | Keep all documents in memory. They are gone after a stop. |
-| `node.examples` | `true` or `false` | `false` | Offer the `lab/*` example models of the tutorials. |
-| `node.systemModels` | `true` or `false` | `true` | Offer the models of drives and groups. |
-| `node.documentDrive` | `true` or `false` | `false` | Opt in to the drive that TypeScript's `client.drives.create` and Connect make. It takes the GraphQL name of the example drive. |
-| `node.packages` | list of path |  | Manifests of the model packages to load, `powerhouse.json`. |
-| `node.catalog` | list of object |  | Optional, operator-approved manifests that are available on demand. |
-| `node.catalog[].manifest` | path | Required | The `powerhouse.json` of the package. |
-| `node.catalog[].registryUrl` | text | `"ph+local://approved"` | The registry that the package came from. |
-| `node.catalog[].version` | text |  | The version to expect. |
-| `node.catalog[].digest` | text |  | The digest to expect. Another package is refused. |
-| `node.strictModels` | `true` or `false` | `false` | Refuse to start when stored documents need a model that is missing, or that changed in a way that can change stored results. |
-| `node.identityStore` | `file`, `store` |  | Where the server keeps its account, its owner and the credentials that it accepts. Without this setting, they are files in `dataDir`. The signing key and the key of the workflow secrets never get into the store. |
-| `node.actor` | text |  | The account that the application key acts for. Without proof of a sign-in, other peers do not accept it. |
-| `node.appName` | text | `"Switchboard"` | The name of this program in the credential of a sign-in. |
-| `node.chainId` | number | `1` | The chain of the accounts, as in `eip155:1`. |
-| `node.networkId` | text | `"eip155"` | The namespace of the chain. |
-| `node.instances` | `one`, `many` |  | How many servers use the store at the same time. With `many`, several servers with the same settings share one PostgreSQL database. |
-| `node.leaseMs` | number | `30000` | How long the store stays reserved after a process stops without a release. |
-| `node.rebuild` | `true` or `false` | `false` | Apply the stored operations of every document again at each start. |
-| `node.renown` | object |  | The remote service that confirms credentials. |
-| `node.renown.source` | `rest`, `switchboard` | Required | The kind of service: its REST interface, or the graph of a Switchboard. |
-| `node.renown.url` | text | Required | The address of the service. |
-| `node.renown.cacheTtlMs` | number | `60000` | How long an answer counts before the server asks again. |
-| `node.renown.cacheEntries` | number | `10000` | The most answers to keep. The oldest one that nobody uses goes first. Must be above the number of accounts that are connected at once, each counted once per app, because the server refuses further ones. |
-| `node.renownDirectory` | object |  | Opt into hosting the SDK's credential and profile API on this node. |
-| `node.renownDirectory.chainId` | number | Required | The chain of the accounts. |
-| `node.renownDirectory.accounts` | list of text | Required | The addresses that may sign in. |
-| `node.issuedCredentials` | list of path |  | Files with signed credentials, for operations of earlier signers. |
-| `node.requireCredentials` | `true` or `false` | `false` | Refuse an operation without a credential of its signer. |
-| `node.withholdUninitialized` | `true` or `false` | `false` | Hide documents without permissions of their own from readers who are not administrators. |
-| `node.protocol` | object |  | The replay rules. All peers of a drive need the same ones. |
-| `node.protocol.featureFlags` | object |  | Without this object the first four flags are on. In an object, a missing flag is off. |
-| `node.protocol.featureFlags.documentDecisions` | `true` or `false` |  | Decide about each operation from the rules in its document. |
-| `node.protocol.featureFlags.authEnforcement` | `true` or `false` |  | Refuse operations that the permissions of a document do not allow. |
-| `node.protocol.featureFlags.authGroups` | `true` or `false` |  | Use group documents in permissions. |
-| `node.protocol.featureFlags.authConditions` | `true` or `false` |  | Use conditions in permissions. |
-| `node.protocol.featureFlags.undoV3` | `true` or `false` |  | The undo of base reducer 3. Only `true` is supported. |
-| `node.protocol.createSignaturePolicy` | text |  | The signature that a new document needs. Only `v2-required` is supported. |
-| `node.protocol.unsupportedStoredDocuments` | text |  | What to do with stored documents of an older protocol. Only `refuse` is supported. |
-| `node.keyframes` | object |  | How often to keep a snapshot in the history of a document. |
-| `node.keyframes.default` | object |  | The rule for every document type. |
-| `node.keyframes.default.interval` | number |  | Operations between two keyframes. 10 when nothing sets it. |
-| `node.keyframes.default.keep` | number |  | The number of newest keyframes to keep. `null` keeps all. |
-| `node.keyframes.types` | object by name |  | Other rules by document type. |
-| `node.keyframes.types.NAME.interval` | number |  | Operations between two keyframes. 10 when nothing sets it. |
-| `node.keyframes.types.NAME.keep` | number |  | The number of newest keyframes to keep. `null` keeps all. |
-| `node.workers` | number |  | The most reducers at the same time, from 0 to 256. The default follows the number of processors, from 1 to 8. |
-| `node.projectionWorker` | `true` or `false` | `false` | Update the read models in a separate task. |
-| `node.postgresConnections` | number |  | Most PostgreSQL connections this process may hold. |
-| `node.postgresAcquireTimeoutMs` | number |  | Longest wait for a free PostgreSQL connection. |
-| `node.maxRewind` | number |  | Refuse a late edit that would reorder more operations than this. |
-| `node.limits` | object |  | What one job can hold, and how many jobs can wait. |
-| `node.limits.maxActions` | number |  | Actions in one job. |
-| `node.limits.maxJobBytes` | number |  | The actions of one job as JSON. |
-| `node.limits.maxQueuedJobs` | number |  | Jobs that can wait for one document. |
-| `node.limits.maxRetries` | number |  | Runs of a job after a failure that can go away, such as a model process that ended. |
-| `node.limits.readSeconds` | number |  | The wait for a job, or for a write that a read asks for. |
-| `node.modelLimits` | object |  | Limits of the code of model packages. |
-| `node.modelLimits.callSeconds` | number |  | One call of a reducer, a validator or an upgrade. |
-| `node.modelLimits.workerMemoryMb` | number |  | The heap of the model in MiB. |
-| `node.modelLimits.maxMessageBytes` | number |  | One message between the server and the model, in each direction. It holds the state of the document. |
-| `node.modelLimits.packages` | object by name |  | Other limits by package name. |
-| `node.modelLimits.packages.NAME.callSeconds` | number |  | As `callSeconds` above, for this package. |
-| `node.modelLimits.packages.NAME.workerMemoryMb` | number |  | As `workerMemoryMb` above, for this package. |
-| `node.modelLimits.packages.NAME.maxMessageBytes` | number |  | As `maxMessageBytes` above, for this package. |
-| `node.jobRetentionDays` | number | `7` | Days to keep the receipt of a finished job. 0 keeps every receipt. |
-| `node.channelCacheMinutes` | number | `10` | Minutes to remember the documents of a client after its last exchange. Its next exchange after that reads the whole drive once. A smaller number needs less memory when many clients come and go. Only a server uses it. |
-| `node.stateCacheMb` | number | `32` | Megabytes of memory for the document states that wait for the processors of packages. A larger number helps when a processor is slower than the edits of large documents. With 0 the server builds every state from the store. |
-| `node.recordCacheMb` | number |  | Megabytes of memory for the records of the store that this server uses again and again. Only the server that has the writer lease keeps them. With 0 the server reads every record from the store. Without this setting it is 32, or 4 in a desktop app. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `node.dataDir` | path | `".powerhouse"` | No meaning: the documents are in the database of the object | The folder of the store, the keys and the attachments. |
+| `node.drives` | list of object |  | Works | Drives that the first start creates. |
+| `node.drives[].slug` | text | Required | Works | The name in the address of the drive. One URL segment. |
+| `node.drives[].id` | text |  | Works | Use the drive with this ID if it exists. A new drive gets another ID. |
+| `node.drives[].projectHash` | object |  | Works | Derive the ID from the project folder. `true` also uses it as the slug, and `"id"` keeps the slug. |
+| `node.drives[].documentType` | text |  | Works | The model of the drive, `powerhouse/reactor-drive` or `powerhouse/document-drive`. |
+| `node.drives[].name` | text |  | Works | The title. The default is the slug. |
+| `node.drives[].icon` | text |  | Works | An image file in the project, or its URL. |
+| `node.drives[].preferredEditor` | text |  | Works | The ID of the editor that opens the drive. |
+| `node.drives[].sharingType` | `public`, `private`, `shared` | `"public"` | Works | Who the drive is for, as Connect shows it. It gives no permission. |
+| `node.drives[].availableOffline` | `true` or `false` | `true` | Works | Tell Connect to keep the drive in the browser. |
+| `node.drives[].remote` | object |  | Works | The `/d/` link of a drive on another server, instead of a new drive. |
+| `node.postgresEnv` | text |  | Refused: the documents are in the database of the object | Name of an environment variable containing a PostgreSQL URL. |
+| `node.allowTypescriptDatabase` | `true` or `false` | `false` | No meaning: the documents are in the database of the object | Create the tables of this port in a database that holds a TypeScript reactor. The documents of that reactor stay unread. |
+| `node.hypercore` | path |  | Refused: the documents are in the database of the object. Only a native server can keep a Hypercore | Exclusive append-only Hyperbee directory. Requires the Node reference adapter. |
+| `node.memory` | `true` or `false` | `false` | Refused: the object always stores its documents. For a server that you can throw away, set another PH_SWITCHBOARD_NAME | Keep all documents in memory. They are gone after a stop. |
+| `node.examples` | `true` or `false` | `false` | Works | Offer the `lab/*` example models of the tutorials. |
+| `node.systemModels` | `true` or `false` | `true` | Works | Offer the models of drives and groups. |
+| `node.documentDrive` | `true` or `false` | `false` | Works | Opt in to the drive that TypeScript's `client.drives.create` and Connect make. It takes the GraphQL name of the example drive. |
+| `node.packages` | list of path |  | Refused: a Worker has no files, and it cannot install a package yet | Manifests of the model packages to load, `powerhouse.json`. |
+| `node.catalog` | list of object |  | Refused: a Worker has no files, and it cannot install a package yet | Optional, operator-approved manifests that are available on demand. |
+| `node.catalog[].manifest` | path | Required | Refused: a Worker has no files, and it cannot install a package yet | The `powerhouse.json` of the package. |
+| `node.catalog[].registryUrl` | text | `"ph+local://approved"` | Refused: a Worker has no files, and it cannot install a package yet | The registry that the package came from. |
+| `node.catalog[].version` | text |  | Refused: a Worker has no files, and it cannot install a package yet | The version to expect. |
+| `node.catalog[].digest` | text |  | Refused: a Worker has no files, and it cannot install a package yet | The digest to expect. Another package is refused. |
+| `node.strictModels` | `true` or `false` | `false` | Works | Refuse to start when stored documents need a model that is missing, or that changed in a way that can change stored results. |
+| `node.identityStore` | `file`, `store` |  | No meaning: the identity is always in the database of the object | Where the server keeps its account, its owner and the credentials that it accepts. Without this setting, they are files in `dataDir`. The signing key and the key of the workflow secrets never get into the store. |
+| `node.actor` | text |  | Works | The account that the application key acts for. Without proof of a sign-in, other peers do not accept it. |
+| `node.appName` | text | `"Switchboard"` | Works | The name of this program in the credential of a sign-in. |
+| `node.chainId` | number | `1` | Works | The chain of the accounts, as in `eip155:1`. |
+| `node.networkId` | text | `"eip155"` | Works | The namespace of the chain. |
+| `node.instances` | `one`, `many` |  | No meaning: one object does all the work | How many servers use the store at the same time. With `many`, several servers with the same settings share one PostgreSQL database. |
+| `node.leaseMs` | number | `30000` | No meaning: only the object can write | How long the store stays reserved after a process stops without a release. |
+| `node.rebuild` | `true` or `false` | `false` | Refused: the object starts again after each sleep, and would do this each time | Apply the stored operations of every document again at each start. |
+| `node.renown` | object |  | Works | The remote service that confirms credentials. |
+| `node.renown.source` | `rest`, `switchboard` | Required | Works | The kind of service: its REST interface, or the graph of a Switchboard. |
+| `node.renown.url` | text | Required | Works | The address of the service. |
+| `node.renown.cacheTtlMs` | number | `60000` | Works | How long an answer counts before the server asks again. |
+| `node.renown.cacheEntries` | number | `10000` | Works | The most answers to keep. The oldest one that nobody uses goes first. Must be above the number of accounts that are connected at once, each counted once per app, because the server refuses further ones. |
+| `node.renownDirectory` | object |  | Works | Opt into hosting the SDK's credential and profile API on this node. |
+| `node.renownDirectory.chainId` | number | Required | Works | The chain of the accounts. |
+| `node.renownDirectory.accounts` | list of text | Required | Works | The addresses that may sign in. |
+| `node.issuedCredentials` | list of path |  | Refused: a Worker has no files. It takes its own credential from the secret PH_ACCOUNT_CREDENTIAL | Files with signed credentials, for operations of earlier signers. |
+| `node.requireCredentials` | `true` or `false` | `false` | Works | Refuse an operation without a credential of its signer. |
+| `node.withholdUninitialized` | `true` or `false` | `false` | Works | Hide documents without permissions of their own from readers who are not administrators. |
+| `node.protocol` | object |  | Works | The replay rules. All peers of a drive need the same ones. |
+| `node.protocol.featureFlags` | object |  | Works | Without this object the first four flags are on. In an object, a missing flag is off. |
+| `node.protocol.featureFlags.documentDecisions` | `true` or `false` |  | Works | Decide about each operation from the rules in its document. |
+| `node.protocol.featureFlags.authEnforcement` | `true` or `false` |  | Works | Refuse operations that the permissions of a document do not allow. |
+| `node.protocol.featureFlags.authGroups` | `true` or `false` |  | Works | Use group documents in permissions. |
+| `node.protocol.featureFlags.authConditions` | `true` or `false` |  | Works | Use conditions in permissions. |
+| `node.protocol.featureFlags.undoV3` | `true` or `false` |  | Works | The undo of base reducer 3. Only `true` is supported. |
+| `node.protocol.createSignaturePolicy` | text |  | Works | The signature that a new document needs. Only `v2-required` is supported. |
+| `node.protocol.unsupportedStoredDocuments` | text |  | Works | What to do with stored documents of an older protocol. Only `refuse` is supported. |
+| `node.keyframes` | object |  | Works | How often to keep a snapshot in the history of a document. |
+| `node.keyframes.default` | object |  | Works | The rule for every document type. |
+| `node.keyframes.default.interval` | number |  | Works | Operations between two keyframes. 10 when nothing sets it. |
+| `node.keyframes.default.keep` | number |  | Works | The number of newest keyframes to keep. `null` keeps all. |
+| `node.keyframes.types` | object by name |  | Works | Other rules by document type. |
+| `node.keyframes.types.NAME.interval` | number |  | Works | Operations between two keyframes. 10 when nothing sets it. |
+| `node.keyframes.types.NAME.keep` | number |  | Works | The number of newest keyframes to keep. `null` keeps all. |
+| `node.workers` | number |  | No meaning: an object has one thread | The most reducers at the same time, from 0 to 256. The default follows the number of processors, from 1 to 8. |
+| `node.projectionWorker` | `true` or `false` | `false` | No meaning: an object has one thread | Update the read models in a separate task. |
+| `node.postgresConnections` | number |  | No meaning: the documents are in the database of the object | Most PostgreSQL connections this process may hold. |
+| `node.postgresAcquireTimeoutMs` | number |  | No meaning: the documents are in the database of the object | Longest wait for a free PostgreSQL connection. |
+| `node.maxRewind` | number |  | Works | Refuse a late edit that would reorder more operations than this. |
+| `node.limits` | object |  | Works | What one job can hold, and how many jobs can wait. |
+| `node.limits.maxActions` | number |  | Works | Actions in one job. |
+| `node.limits.maxJobBytes` | number |  | Works | The actions of one job as JSON. |
+| `node.limits.maxQueuedJobs` | number |  | Works | Jobs that can wait for one document. |
+| `node.limits.maxRetries` | number |  | Works | Runs of a job after a failure that can go away, such as a model process that ended. |
+| `node.limits.readSeconds` | number |  | Works | The wait for a job, or for a write that a read asks for. |
+| `node.modelLimits` | object |  | Works | Limits of the code of model packages. |
+| `node.modelLimits.callSeconds` | number |  | Works | One call of a reducer, a validator or an upgrade. |
+| `node.modelLimits.workerMemoryMb` | number |  | Works | The heap of the model in MiB. |
+| `node.modelLimits.maxMessageBytes` | number |  | Works | One message between the server and the model, in each direction. It holds the state of the document. |
+| `node.modelLimits.packages` | object by name |  | Works | Other limits by package name. |
+| `node.modelLimits.packages.NAME.callSeconds` | number |  | Works | As `callSeconds` above, for this package. |
+| `node.modelLimits.packages.NAME.workerMemoryMb` | number |  | Works | As `workerMemoryMb` above, for this package. |
+| `node.modelLimits.packages.NAME.maxMessageBytes` | number |  | Works | As `maxMessageBytes` above, for this package. |
+| `node.jobRetentionDays` | number | `7` | Works | Days to keep the receipt of a finished job. 0 keeps every receipt. |
+| `node.channelCacheMinutes` | number | `10` | Works | Minutes to remember the documents of a client after its last exchange. Its next exchange after that reads the whole drive once. A smaller number needs less memory when many clients come and go. Only a server uses it. |
+| `node.stateCacheMb` | number | `32` | Works | Megabytes of memory for the document states that wait for the processors of packages. A larger number helps when a processor is slower than the edits of large documents. With 0 the server builds every state from the store. |
+| `node.recordCacheMb` | number |  | Works | Megabytes of memory for the records of the store that this server uses again and again. Only the server that has the writer lease keeps them. With 0 the server reads every record from the store. Without this setting it is 32, or 4 in a desktop app. |
 
 ### `server`
 
 The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-browsers-and-proxies), [request limits](operations.md#request-limits) and [the settings of a Connect site](connect.md#change-the-settings-of-one-deployment).
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `server.connect` | object |  | A public Connect site. GraphiQL remains available at /explorer. |
-| `server.connect.bundle` | path |  | The ZIP of the site. The command line or the environment can name it for the other settings. |
-| `server.connect.sha256` | text |  | The digest that the ZIP must have. |
-| `server.connect.settings` | JSON |  | Changes to the public `powerhouse.config.json` of the site for this deployment, in the shape of the whole file. |
-| `server.connect.contentSecurityPolicy` | JSON |  | The Content-Security-Policy of the pages. An object adds sources to the default, a text replaces it and `false` turns it off. |
-| `server.host` | IP address | `"127.0.0.1"` | The address to listen on. |
-| `server.port` | number | `4001` | The port to listen on. 0 takes a free one. |
-| `server.allowPublicOpen` | `true` or `false` | `false` | Accept the policy `OPEN` on a network address. Everybody who reaches it can then read and write. |
-| `server.publicUrl` | text |  | The origin that clients use, such as `https://docs.example.org`. |
-| `server.trustForwardedHeaders` | `true` or `false` | `false` | Take the client address, host and protocol from the headers of a proxy. |
-| `server.origins` | list of text |  | Origins of the web pages that can use this server, or `*` for all. |
-| `server.allowedHosts` | list of text |  | More host names that requests can use, or `*` for all. |
-| `server.modelGraphs` | `true` or `false` | `true` | Serve a GraphQL schema for each document model. |
-| `server.driveNodes` | `true` or `false` | `false` | Serve drives as paged trees at `/graphql/reactor-drive-nodes`. |
-| `server.metrics` | `true` or `false` | `true` | Serve `/metrics`. |
-| `server.metricsTokenEnv` | text |  | The variable with a token that can read `/metrics` and nothing else. The default is `PH_METRICS_TOKEN`, which can be missing. |
-| `server.metricsAddress` | IP address with port |  | Another listener that only serves `/metrics`. |
-| `server.inspection` | `true` or `false` | `true` | Serve the read-only integrity and progress graph. |
-| `server.inspectionAdmin` | `true` or `false` | `false` | Also serve the inspection calls that change something. They need a listed administrator. |
-| `server.inspectionCallsPerMinute` | number | `6` | Integrity checks that one caller may start in a minute. Operators have no limit. |
-| `server.drainSeconds` | number | `30` | How long a stop waits for requests in progress. |
-| `server.requestSeconds` | number | `60` | The time for a response to start. |
-| `server.leaseWaitMs` | number |  | How long a start waits for another server that has the store. 0 does not wait. The default is 5 seconds more than `node.leaseMs`, so that one start after a crash succeeds. |
-| `server.limits` | object |  | What one client can ask for. |
-| `server.limits.maxBodyBytes` | number | `52428800` | The largest request body. |
-| `server.limits.routeBodyBytes` | number by name |  | Other body limits by GraphQL path without the mount prefix, for instance `/graphql/r` for sync pushes. |
-| `server.limits.maxPushOperations` | number | `100000` | The most operations in one sync push. |
-| `server.limits.maxMessageBytes` | number | `52428800` | The largest WebSocket message. |
-| `server.limits.maxConnections` | number | `1024` | Open connections, including WebSocket and event streams. |
-| `server.limits.headerSeconds` | number | `60` | How long a connection may wait for a complete request header. |
-| `server.limits.maxSubscriptions` | number | `256` | Running operations on one WebSocket, and open subscriptions of package subgraphs for one caller. |
-| `server.limits.maxPackageSubscriptions` | number | `1024` | Open subscriptions of package subgraphs, for all clients together. |
-| `server.limits.maxRunningQueries` | number | `64` | Running queries and mutations of one caller. Others wait in line. |
-| `server.limits.maxQueryCost` | number | `1000000` | Estimated work in one operation. |
-| `server.prefix` | text |  | The path below which all routes are, such as `/api`. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `server.connect` | object |  | Refused: a Worker does not serve the site yet. Serve it at another address, and name that in server.origins | A public Connect site. GraphiQL remains available at /explorer. |
+| `server.connect.bundle` | path |  | Refused: a Worker does not serve the site yet. Serve it at another address, and name that in server.origins | The ZIP of the site. The command line or the environment can name it for the other settings. |
+| `server.connect.sha256` | text |  | Refused: a Worker does not serve the site yet. Serve it at another address, and name that in server.origins | The digest that the ZIP must have. |
+| `server.connect.settings` | JSON |  | Refused: a Worker does not serve the site yet. Serve it at another address, and name that in server.origins | Changes to the public `powerhouse.config.json` of the site for this deployment, in the shape of the whole file. |
+| `server.connect.contentSecurityPolicy` | JSON |  | Refused: a Worker does not serve the site yet. Serve it at another address, and name that in server.origins | The Content-Security-Policy of the pages. An object adds sources to the default, a text replaces it and `false` turns it off. |
+| `server.host` | IP address | `"127.0.0.1"` | No meaning: the platform has the address | The address to listen on. |
+| `server.port` | number | `4001` | No meaning: the platform has the address | The port to listen on. 0 takes a free one. |
+| `server.allowPublicOpen` | `true` or `false` | `false` | Works | Accept the policy `OPEN` on a network address. Everybody who reaches it can then read and write. |
+| `server.publicUrl` | text |  | Works | The origin that clients use, such as `https://docs.example.org`. |
+| `server.trustForwardedHeaders` | `true` or `false` | `false` | No meaning: the Worker in front always writes these headers itself | Take the client address, host and protocol from the headers of a proxy. |
+| `server.origins` | list of text |  | Works | Origins of the web pages that can use this server, or `*` for all. |
+| `server.allowedHosts` | list of text |  | Works | More host names that requests can use, or `*` for all. |
+| `server.modelGraphs` | `true` or `false` | `true` | Works | Serve a GraphQL schema for each document model. |
+| `server.driveNodes` | `true` or `false` | `false` | Works | Serve drives as paged trees at `/graphql/reactor-drive-nodes`. |
+| `server.metrics` | `true` or `false` | `true` | Works | Serve `/metrics`. |
+| `server.metricsTokenEnv` | text |  | Works | The variable with a token that can read `/metrics` and nothing else. The default is `PH_METRICS_TOKEN`, which can be missing. |
+| `server.metricsAddress` | IP address with port |  | Refused: a Worker has no other address. Use /metrics with server.metricsTokenEnv | Another listener that only serves `/metrics`. |
+| `server.inspection` | `true` or `false` | `true` | Works | Serve the read-only integrity and progress graph. |
+| `server.inspectionAdmin` | `true` or `false` | `false` | Works | Also serve the inspection calls that change something. They need a listed administrator. |
+| `server.inspectionCallsPerMinute` | number | `6` | Works | Integrity checks that one caller may start in a minute. Operators have no limit. |
+| `server.drainSeconds` | number | `30` | No meaning: the platform ends the object without a word | How long a stop waits for requests in progress. |
+| `server.requestSeconds` | number | `60` | Works | The time for a response to start. |
+| `server.leaseWaitMs` | number |  | No meaning: only the object can write | How long a start waits for another server that has the store. 0 does not wait. The default is 5 seconds more than `node.leaseMs`, so that one start after a crash succeeds. |
+| `server.limits` | object |  | Works | What one client can ask for. |
+| `server.limits.maxBodyBytes` | number | `52428800` | Works | The largest request body. |
+| `server.limits.routeBodyBytes` | number by name |  | Works | Other body limits by GraphQL path without the mount prefix, for instance `/graphql/r` for sync pushes. |
+| `server.limits.maxPushOperations` | number | `100000` | Works | The most operations in one sync push. |
+| `server.limits.maxMessageBytes` | number | `52428800` | Works | The largest WebSocket message. |
+| `server.limits.maxConnections` | number | `1024` | Works | Open connections, including WebSocket and event streams. |
+| `server.limits.headerSeconds` | number | `60` | No meaning: the platform has the connections | How long a connection may wait for a complete request header. |
+| `server.limits.maxSubscriptions` | number | `256` | Works | Running operations on one WebSocket, and open subscriptions of package subgraphs for one caller. |
+| `server.limits.maxPackageSubscriptions` | number | `1024` | No meaning: the code of packages does not run in a Worker yet | Open subscriptions of package subgraphs, for all clients together. |
+| `server.limits.maxRunningQueries` | number | `64` | Works | Running queries and mutations of one caller. Others wait in line. |
+| `server.limits.maxQueryCost` | number | `1000000` | Works | Estimated work in one operation. |
+| `server.prefix` | text |  | Works | The path below which all routes are, such as `/api`. |
 
 ### `authorization`
 
 Who can use the server. See [choose the trust boundary](operations.md#choose-the-trust-boundary).
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `authorization.access` | object |  | Ask an external service who can use this server. |
-| `authorization.access.mode` | `open`, `licensed` | `"open"` | `licensed` asks a gate service about each caller. |
-| `authorization.access.gateUrl` | text |  | The address of the gate service. `licensed` needs it. |
-| `authorization.access.gateTokenEnv` | text | `"VETRA_GATE_TOKEN"` | The variable with the token for the gate service. |
-| `authorization.access.appId` | text |  | The ID of this application at the gate service. |
-| `authorization.access.graceMs` | number | `86400000` | How long an earlier answer counts while the gate service does not answer. |
-| `authorization.access.cacheEntries` | number | `10000` | The most answers to keep. The oldest one that nobody uses goes first. Must be above the number of accounts that the server checks at the same moment, because it refuses further ones. |
-| `authorization.requireAuthenticatedCaller` | `true` or `false` | `false` | Refuse every request without a valid token. |
-| `authorization.requireAuthenticatedCallerExemptPaths` | list of text |  | Exact paths that need no token then. |
-| `authorization.purgeAuthorities` | list of text |  | The `did:key` of each server whose purge messages this one follows. A purge cannot be undone. |
-| `authorization.policy` | `OPEN`, `ADMIN_ONLY`, `DOCUMENT_PERMISSIONS` | `"OPEN"` | `OPEN` checks nobody, `ADMIN_ONLY` accepts the administrators, and `DOCUMENT_PERMISSIONS` follows the grants of each document. |
-| `authorization.admins` | list of text |  | The addresses of the administrators. |
-| `authorization.protectedByDefault` | `true` or `false` | `true` | Refuse callers without a grant on documents that have no permissions of their own. |
-| `authorization.audience` | text |  | The name that every token must have as its audience. Without it, a token without an audience is accepted too, because Connect sends none. |
-| `authorization.maxTokenSeconds` | number | `604800` | The longest time that a token can still be valid. |
-| `authorization.ownerClaim` | `true` or `false` | `false` | The first verified account becomes the administrator of a server that has none. Only on a loopback address. |
-| `authorization.offlineCredentials` | `true` or `false` | `false` | Keep credentials that Renown confirmed, and accept them until their own end while it does not answer. Only on a loopback address. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `authorization.access` | object |  | Works | Ask an external service who can use this server. |
+| `authorization.access.mode` | `open`, `licensed` | `"open"` | Works | `licensed` asks a gate service about each caller. |
+| `authorization.access.gateUrl` | text |  | Works | The address of the gate service. `licensed` needs it. |
+| `authorization.access.gateTokenEnv` | text | `"VETRA_GATE_TOKEN"` | Works | The variable with the token for the gate service. |
+| `authorization.access.appId` | text |  | Works | The ID of this application at the gate service. |
+| `authorization.access.graceMs` | number | `86400000` | Works | How long an earlier answer counts while the gate service does not answer. |
+| `authorization.access.cacheEntries` | number | `10000` | Works | The most answers to keep. The oldest one that nobody uses goes first. Must be above the number of accounts that the server checks at the same moment, because it refuses further ones. |
+| `authorization.requireAuthenticatedCaller` | `true` or `false` | `false` | Works | Refuse every request without a valid token. |
+| `authorization.requireAuthenticatedCallerExemptPaths` | list of text |  | Works | Exact paths that need no token then. |
+| `authorization.purgeAuthorities` | list of text |  | Works | The `did:key` of each server whose purge messages this one follows. A purge cannot be undone. |
+| `authorization.policy` | `OPEN`, `ADMIN_ONLY`, `DOCUMENT_PERMISSIONS` | `"OPEN"` | Works | `OPEN` checks nobody, `ADMIN_ONLY` accepts the administrators, and `DOCUMENT_PERMISSIONS` follows the grants of each document. |
+| `authorization.admins` | list of text |  | Works | The addresses of the administrators. |
+| `authorization.protectedByDefault` | `true` or `false` | `true` | Works | Refuse callers without a grant on documents that have no permissions of their own. |
+| `authorization.audience` | text |  | Works | The name that every token must have as its audience. Without it, a token without an audience is accepted too, because Connect sends none. |
+| `authorization.maxTokenSeconds` | number | `604800` | Works | The longest time that a token can still be valid. |
+| `authorization.ownerClaim` | `true` or `false` | `false` | Refused: the first stranger who signs in would own the server. Name the administrators in authorization.admins | The first verified account becomes the administrator of a server that has none. Only on a loopback address. |
+| `authorization.offlineCredentials` | `true` or `false` | `false` | Refused: it needs a server that only this computer reaches | Keep credentials that Renown confirmed, and accept them until their own end while it does not answer. Only on a loopback address. |
 
 ### `attachments`
 
-The files of documents. See [attachment limits](operations.md#attachment-limits) and [direct S3 uploads](operations.md#direct-s3-uploads).
+The files of documents. See [attachment limits](operations.md#attachment-limits) and [direct S3 uploads](operations.md#direct-s3-uploads). In a Worker: No meaning: a Worker does not store files yet.
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `attachments.enabled` | `true` or `false` | `true` | Store and serve files. |
-| `attachments.bucket` | text |  | The S3 bucket for the files. |
-| `attachments.s3` | object |  | Let clients upload to S3 directly. |
-| `attachments.s3.endpoint` | text | Required | The address of the S3 service. |
-| `attachments.s3.region` | text | Required | The region of the bucket. |
-| `attachments.s3.prefix` | text | `"attachments"` | The start of each object name. |
-| `attachments.s3.forcePathStyle` | `true` or `false` | `false` | Put the bucket in the path and not in the host name. |
-| `attachments.directory` | path |  | The folder for the files. The default is `attachments` in `node.dataDir`. |
-| `attachments.maxBytes` | number | `268435456` | The largest file. |
-| `attachments.signingSecretEnv` | text | `"PH_ATTACHMENT_URL_SIGNING_SECRET"` | The variable with the secret that signs download links, at least 32 characters. |
-| `attachments.downloadTtlSeconds` | number | `3600` | How long a download link works. |
-| `attachments.reservationTtlSeconds` | number | `3600` | How long an upload can take to start or, with S3, to finish. |
-| `attachments.maxOpenReservations` | number | `1000` | Reservations that one account can have open. 0 turns the limit off. |
-| `attachments.maxAccountBytes` | number | `0` | Bytes that one account can store. 0 turns the limit off. |
-| `attachments.maxTotalBytes` | number | `0` | Bytes of all files together. 0 turns the limit off. |
-| `attachments.unusedDays` | number | `0` | Remove a file after this many days without a document that uses it. 0 keeps every file. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `attachments.enabled` | `true` or `false` | `true` | No meaning: a Worker does not store files yet | Store and serve files. |
+| `attachments.bucket` | text |  | No meaning: a Worker does not store files yet | The S3 bucket for the files. |
+| `attachments.s3` | object |  | No meaning: a Worker does not store files yet | Let clients upload to S3 directly. |
+| `attachments.s3.endpoint` | text | Required | No meaning: a Worker does not store files yet | The address of the S3 service. |
+| `attachments.s3.region` | text | Required | No meaning: a Worker does not store files yet | The region of the bucket. |
+| `attachments.s3.prefix` | text | `"attachments"` | No meaning: a Worker does not store files yet | The start of each object name. |
+| `attachments.s3.forcePathStyle` | `true` or `false` | `false` | No meaning: a Worker does not store files yet | Put the bucket in the path and not in the host name. |
+| `attachments.directory` | path |  | No meaning: a Worker does not store files yet | The folder for the files. The default is `attachments` in `node.dataDir`. |
+| `attachments.maxBytes` | number | `268435456` | No meaning: a Worker does not store files yet | The largest file. |
+| `attachments.signingSecretEnv` | text | `"PH_ATTACHMENT_URL_SIGNING_SECRET"` | No meaning: a Worker does not store files yet | The variable with the secret that signs download links, at least 32 characters. |
+| `attachments.downloadTtlSeconds` | number | `3600` | No meaning: a Worker does not store files yet | How long a download link works. |
+| `attachments.reservationTtlSeconds` | number | `3600` | No meaning: a Worker does not store files yet | How long an upload can take to start or, with S3, to finish. |
+| `attachments.maxOpenReservations` | number | `1000` | No meaning: a Worker does not store files yet | Reservations that one account can have open. 0 turns the limit off. |
+| `attachments.maxAccountBytes` | number | `0` | No meaning: a Worker does not store files yet | Bytes that one account can store. 0 turns the limit off. |
+| `attachments.maxTotalBytes` | number | `0` | No meaning: a Worker does not store files yet | Bytes of all files together. 0 turns the limit off. |
+| `attachments.unusedDays` | number | `0` | No meaning: a Worker does not store files yet | Remove a file after this many days without a document that uses it. 0 keeps every file. |
 
 ### `privacy`
 
 The graph that erases documents. It is off without this object, and needs an administrator. See [an erasure that does not finish](operations.md#an-erasure-that-does-not-finish).
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `privacy.maxPurgeOperations` | number | `200000` | The most operations that one purge removes without `allowLarge`. |
-| `privacy.intervalMs` | number | `60000` | The time between two steps of an open request. |
-| `privacy.markerGraceMs` | number | `604800000` | How long an erasure waits for peers that did not confirm it. |
-| `privacy.deadlineMs` | number | `2592000000` | The time for a request, if the request names none. |
-| `privacy.purgeTimeoutMs` | number | `900000` | The time for the purge of one document. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `privacy.maxPurgeOperations` | number | `200000` | Works | The most operations that one purge removes without `allowLarge`. |
+| `privacy.intervalMs` | number | `60000` | Works | The time between two steps of an open request. |
+| `privacy.markerGraceMs` | number | `604800000` | Works | How long an erasure waits for peers that did not confirm it. |
+| `privacy.deadlineMs` | number | `2592000000` | Works | The time for a request, if the request names none. |
+| `privacy.purgeTimeoutMs` | number | `900000` | Works | The time for the purge of one document. |
 
 ### `mcp`
 
-The tools for MCP clients at `/mcp`, which a server has unless this is `false`. `true` takes the defaults of an absent setting. See [MCP tools](operations.md#mcp-tools).
+The tools for MCP clients at `/mcp`, which a server has unless this is `false`. `true` takes the defaults of an absent setting. See [MCP tools](operations.md#mcp-tools). In a Worker: No meaning: a Worker does not have the MCP tools yet.
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `mcp.allowWrites` | `true` or `false` |  | Offer the tools that change documents. A server that leaves this out offers them only on a loopback address. |
-| `mcp.allowDelete` | `true` or `false` |  | `false` leaves out the tools that delete. Otherwise they follow `allowWrites`. |
-| `mcp.allowedActionTypes` | list of text |  | Only these action types, if set. |
-| `mcp.allowedHosts` | list of text |  | More host names for `/mcp` alone. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `mcp.allowWrites` | `true` or `false` |  | No meaning: a Worker does not have the MCP tools yet | Offer the tools that change documents. A server that leaves this out offers them only on a loopback address. |
+| `mcp.allowDelete` | `true` or `false` |  | No meaning: a Worker does not have the MCP tools yet | `false` leaves out the tools that delete. Otherwise they follow `allowWrites`. |
+| `mcp.allowedActionTypes` | list of text |  | No meaning: a Worker does not have the MCP tools yet | Only these action types, if set. |
+| `mcp.allowedHosts` | list of text |  | No meaning: a Worker does not have the MCP tools yet | More host names for `/mcp` alone. |
 
 ### `analytics`
 
@@ -503,77 +504,77 @@ The analytics graph and the `analyticsStore` of packages, which a server has unl
 
 The gateway to a language model. It is off without this object. See [additional services](operations.md#additional-services).
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `ai.defaultModel` | text |  | The model for a request that names none. The gateway needs it. |
-| `ai.upstreamUrl` | text | `"https://openrouter.ai/api/v1"` | The address of a service with the interface of OpenRouter. |
-| `ai.appTitle` | text | `"Powerhouse"` | The name of this application for that service. |
-| `ai.appUrl` | text | `"https://powerhouse.inc"` | The site of this application for that service. |
-| `ai.maxOutputTokens` | number | `4096` | The most tokens in one answer. |
-| `ai.allowWithoutAuth` | `true` or `false` | `false` | Offer the gateway on an `OPEN` server too. Everybody who reaches it can then use and change the key, so it needs a loopback address. |
-| `ai.demoKeyFile` | path |  | A file with a key that an operator can take over. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `ai.defaultModel` | text |  | Works | The model for a request that names none. The gateway needs it. |
+| `ai.upstreamUrl` | text | `"https://openrouter.ai/api/v1"` | Works | The address of a service with the interface of OpenRouter. |
+| `ai.appTitle` | text | `"Powerhouse"` | Works | The name of this application for that service. |
+| `ai.appUrl` | text | `"https://powerhouse.inc"` | Works | The site of this application for that service. |
+| `ai.maxOutputTokens` | number | `4096` | Works | The most tokens in one answer. |
+| `ai.allowWithoutAuth` | `true` or `false` | `false` | Refused: it needs a server that only this computer reaches | Offer the gateway on an `OPEN` server too. Everybody who reaches it can then use and change the key, so it needs a loopback address. |
+| `ai.demoKeyFile` | path |  | Refused: a Worker has no files, so it cannot read the key | A file with a key that an operator can take over. |
 
 ### `telemetry`
 
-Send metrics and traces to an OpenTelemetry collector. It is off without this object. See [metrics, traces and error reports](operations.md#metrics-traces-and-error-reports).
+Send metrics and traces to an OpenTelemetry collector. It is off without this object. See [metrics, traces and error reports](operations.md#metrics-traces-and-error-reports). In a Worker: Refused: a Worker sends none yet. Read its log on the platform.
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `telemetry.endpoint` | text | `"http://127.0.0.1:4318"` | Collector base URL. Per-signal OTLP paths are appended here. |
-| `telemetry.tracesEndpoint` | text |  | The full URL for traces, if they go to another collector. |
-| `telemetry.metrics` | `true` or `false` | `true` | False sends traces only. |
-| `telemetry.serviceName` | text | `"powerhouse-rs"` | The name of this server in the exported data. |
-| `telemetry.intervalMs` | number | `15000` | The time between two exports of metrics. |
-| `telemetry.timeoutMs` | number | `3000` | The time for one export. |
-| `telemetry.sampleRatio` | number | `1.0` | The part of the traces to send, from 0 to 1. |
-| `telemetry.attributes` | text by name |  | Describe this server in all exported data, such as `tenant.id`. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `telemetry.endpoint` | text | `"http://127.0.0.1:4318"` | Refused: a Worker sends none yet. Read its log on the platform | Collector base URL. Per-signal OTLP paths are appended here. |
+| `telemetry.tracesEndpoint` | text |  | Refused: a Worker sends none yet. Read its log on the platform | The full URL for traces, if they go to another collector. |
+| `telemetry.metrics` | `true` or `false` | `true` | Refused: a Worker sends none yet. Read its log on the platform | False sends traces only. |
+| `telemetry.serviceName` | text | `"powerhouse-rs"` | Refused: a Worker sends none yet. Read its log on the platform | The name of this server in the exported data. |
+| `telemetry.intervalMs` | number | `15000` | Refused: a Worker sends none yet. Read its log on the platform | The time between two exports of metrics. |
+| `telemetry.timeoutMs` | number | `3000` | Refused: a Worker sends none yet. Read its log on the platform | The time for one export. |
+| `telemetry.sampleRatio` | number | `1.0` | Refused: a Worker sends none yet. Read its log on the platform | The part of the traces to send, from 0 to 1. |
+| `telemetry.attributes` | text by name |  | Refused: a Worker sends none yet. Read its log on the platform | Describe this server in all exported data, such as `tenant.id`. |
 
 ### `errorReports`
 
-Report failures to a service that understands the Sentry protocol. See [metrics, traces and error reports](operations.md#metrics-traces-and-error-reports).
+Report failures to a service that understands the Sentry protocol. See [metrics, traces and error reports](operations.md#metrics-traces-and-error-reports). In a Worker: Refused: a Worker sends none yet. Read its log on the platform.
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `errorReports.dsn` | text |  | Where to send events. It has a key, so do not log it. |
-| `errorReports.environment` | text |  | The environment in each report, such as `production`. |
-| `errorReports.release` | text |  | The release in each report. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `errorReports.dsn` | text |  | Refused: a Worker sends none yet. Read its log on the platform | Where to send events. It has a key, so do not log it. |
+| `errorReports.environment` | text |  | Refused: a Worker sends none yet. Read its log on the platform | The environment in each report, such as `production`. |
+| `errorReports.release` | text |  | Refused: a Worker sends none yet. Read its log on the platform | The release in each report. |
 
 ### `hostPlugins`
 
-The lifecycle plugins to run, in this order. Without a list, all plugins of the packages run. Value: list of object. See [lifecycle plugins](packages.md#mount-a-lifecycle-plugin).
+The lifecycle plugins to run, in this order. Without a list, all plugins of the packages run. Value: list of object. See [lifecycle plugins](packages.md#mount-a-lifecycle-plugin). In a Worker: Refused: the code of packages does not run in a Worker yet.
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `hostPlugins[].module` | text | Required | The name of the plugin module. |
-| `hostPlugins[].config` | object |  | The settings of the plugin. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `hostPlugins[].module` | text | Required | Refused: the code of packages does not run in a Worker yet | The name of the plugin module. |
+| `hostPlugins[].config` | object |  | Refused: the code of packages does not run in a Worker yet | The settings of the plugin. |
 
 ### `extensionDatabases`
 
-The variable with the PostgreSQL URL for the tables of a package, by package name. The code of the package can read this URL. Value: text by name.
+The variable with the PostgreSQL URL for the tables of a package, by package name. The code of the package can read this URL. Value: text by name. In a Worker: No meaning: the code of packages does not run in a Worker yet.
 
 ### `extensionDatabase`
 
-The variable with the PostgreSQL URL for the tables of all packages that `extensionDatabases` does not name. Value: text. See [the tables of packages](operations.md#store-the-tables-of-packages).
+The variable with the PostgreSQL URL for the tables of all packages that `extensionDatabases` does not name. Value: text. See [the tables of packages](operations.md#store-the-tables-of-packages). In a Worker: No meaning: the code of packages does not run in a Worker yet.
 
 ### `extensionEnvironment`
 
-The variables of this server that the code of a package can read, by package name. This holds names, never values. Value: list of text by name. See [variables for a package](operations.md#give-variables-to-a-package).
+The variables of this server that the code of a package can read, by package name. This holds names, never values. Value: list of text by name. See [variables for a package](operations.md#give-variables-to-a-package). In a Worker: No meaning: the code of packages does not run in a Worker yet.
 
 ### `strictExtensions`
 
-Stop the start when a package subgraph fails. Without it the server leaves such a subgraph out. Value: `true` or `false`. Default: `false`.
+Stop the start when a package subgraph fails. Without it the server leaves such a subgraph out. Value: `true` or `false`. Default: `false`. In a Worker: No meaning: the code of packages does not run in a Worker yet.
 
 ### `extensionLimits`
 
-Limits of each process of package code. See [limits of package code](operations.md#limit-the-code-of-packages).
+Limits of each process of package code. See [limits of package code](operations.md#limit-the-code-of-packages). In a Worker: No meaning: the code of packages does not run in a Worker yet.
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `extensionLimits.callSeconds` | number |  | One call of a resolver, a route, a hook or a piece, or one run of a job. |
-| `extensionLimits.processorSeconds` | number |  | One operation in a processor. |
-| `extensionLimits.workerMemoryMb` | number |  | The JavaScript heap for each export of a package in MiB. |
-| `extensionLimits.maxMessageBytes` | number |  | One message between the server and the process, in each direction. |
-| `extensionLimits.idleSeconds` | number |  | How long a process without work stays. 300 by default, and `0` keeps each process. The next call starts it again. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `extensionLimits.callSeconds` | number |  | No meaning: the code of packages does not run in a Worker yet | One call of a resolver, a route, a hook or a piece, or one run of a job. |
+| `extensionLimits.processorSeconds` | number |  | No meaning: the code of packages does not run in a Worker yet | One operation in a processor. |
+| `extensionLimits.workerMemoryMb` | number |  | No meaning: the code of packages does not run in a Worker yet | The JavaScript heap for each export of a package in MiB. |
+| `extensionLimits.maxMessageBytes` | number |  | No meaning: the code of packages does not run in a Worker yet | One message between the server and the process, in each direction. |
+| `extensionLimits.idleSeconds` | number |  | No meaning: the code of packages does not run in a Worker yet | How long a process without work stays. 300 by default, and `0` keeps each process. The next call starts it again. |
 
 ### `workflows`
 
@@ -591,32 +592,32 @@ Also run the published version of each `powerhouse/workflow` document. Otherwise
 
 OAuth applications and connections for workflow pieces. See [the sign-in of a connection document](operations.md#sign-in-with-oauth2).
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `workflowOauth.apps` | list of object | Required | The OAuth applications. |
-| `workflowOauth.apps[].id` | text | Required | The name of the app. Connections use it. |
-| `workflowOauth.apps[].clients` | object |  | The clients of the app at its provider. An app needs one of them or a relay. |
-| `workflowOauth.apps[].clients.desktop` | path |  | The JSON file of the client for a sign-in on this computer. |
-| `workflowOauth.apps[].clients.web` | path |  | The JSON file of the client for any other sign-in. |
-| `workflowOauth.apps[].relay` | object |  | A service that signs in for this app and keeps its secret. |
-| `workflowOauth.apps[].relay.clientId` | text | Required | The ID of the client that the relay has at the provider. |
-| `workflowOauth.apps[].relay.redirectUri` | text | Required | Where the provider sends the browser: an address of the relay, with HTTPS. |
-| `workflowOauth.apps[].relay.tokenUrl` | text | Required | Where the relay gives out and refreshes the tokens, with HTTPS. |
-| `workflowOauth.apps[].tokenHosts` | list of text |  | Where the secret of a client may go for a connection document, as `host` or `host:port`. Somebody who edits such a document can choose another provider, and the provider can take its host from the document. |
-| `workflowOauth.connections` | list of object | Required | The connections that an account can authorize. |
-| `workflowOauth.connections[].id` | text | Required | The ID that a step or trigger has as its `connectionId`. |
-| `workflowOauth.connections[].name` | text | Required | The name that an editor shows. |
-| `workflowOauth.connections[].workflowId` | text | Required | The workflow that may use the connection. |
-| `workflowOauth.connections[].sharedWorkflowIds` | list of text |  | More workflows that may use it, with the same sign-in. |
-| `workflowOauth.connections[].connectorId` | text | Required | The name of the piece that gets the token. |
-| `workflowOauth.connections[].appId` | text | Required | The app that signs in. |
-| `workflowOauth.connections[].authUrl` | text | Required | Where a person signs in. `{shop}` stands for the field `shop` of `config`. |
-| `workflowOauth.connections[].tokenUrl` | text | Required | Where the server gets and refreshes the tokens. It can also have fields of `config`. |
-| `workflowOauth.connections[].config` | object |  | The fields of the connection, such as the name of a shop. The piece gets them as `auth.props`. Do not put a secret here. |
-| `workflowOauth.connections[].scopes` | list of text |  | The scopes to ask for. The provider must grant all of them. |
-| `workflowOauth.connections[].prompt` | text |  | The `prompt` of the sign-in. `omit` sends none. The default is `consent`. |
-| `workflowOauth.connections[].basicAuth` | `true` or `false` | `false` | Send the client ID and its secret in the `Authorization` header. |
-| `workflowOauth.connections[].issuer` | text |  | Providers using a shared callback can supply the issuer response parameter. Require an exact match when an issuer is configured. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `workflowOauth.apps` | list of object | Required | Works | The OAuth applications. |
+| `workflowOauth.apps[].id` | text | Required | Works | The name of the app. Connections use it. |
+| `workflowOauth.apps[].clients` | object |  | Refused: a Worker has no files. Use a relay, or a connection document | The clients of the app at its provider. An app needs one of them or a relay. |
+| `workflowOauth.apps[].clients.desktop` | path |  | Refused: a Worker has no files. Use a relay, or a connection document | The JSON file of the client for a sign-in on this computer. |
+| `workflowOauth.apps[].clients.web` | path |  | Refused: a Worker has no files. Use a relay, or a connection document | The JSON file of the client for any other sign-in. |
+| `workflowOauth.apps[].relay` | object |  | Works | A service that signs in for this app and keeps its secret. |
+| `workflowOauth.apps[].relay.clientId` | text | Required | Works | The ID of the client that the relay has at the provider. |
+| `workflowOauth.apps[].relay.redirectUri` | text | Required | Works | Where the provider sends the browser: an address of the relay, with HTTPS. |
+| `workflowOauth.apps[].relay.tokenUrl` | text | Required | Works | Where the relay gives out and refreshes the tokens, with HTTPS. |
+| `workflowOauth.apps[].tokenHosts` | list of text |  | Works | Where the secret of a client may go for a connection document, as `host` or `host:port`. Somebody who edits such a document can choose another provider, and the provider can take its host from the document. |
+| `workflowOauth.connections` | list of object | Required | Works | The connections that an account can authorize. |
+| `workflowOauth.connections[].id` | text | Required | Works | The ID that a step or trigger has as its `connectionId`. |
+| `workflowOauth.connections[].name` | text | Required | Works | The name that an editor shows. |
+| `workflowOauth.connections[].workflowId` | text | Required | Works | The workflow that may use the connection. |
+| `workflowOauth.connections[].sharedWorkflowIds` | list of text |  | Works | More workflows that may use it, with the same sign-in. |
+| `workflowOauth.connections[].connectorId` | text | Required | Works | The name of the piece that gets the token. |
+| `workflowOauth.connections[].appId` | text | Required | Works | The app that signs in. |
+| `workflowOauth.connections[].authUrl` | text | Required | Works | Where a person signs in. `{shop}` stands for the field `shop` of `config`. |
+| `workflowOauth.connections[].tokenUrl` | text | Required | Works | Where the server gets and refreshes the tokens. It can also have fields of `config`. |
+| `workflowOauth.connections[].config` | object |  | Works | The fields of the connection, such as the name of a shop. The piece gets them as `auth.props`. Do not put a secret here. |
+| `workflowOauth.connections[].scopes` | list of text |  | Works | The scopes to ask for. The provider must grant all of them. |
+| `workflowOauth.connections[].prompt` | text |  | Works | The `prompt` of the sign-in. `omit` sends none. The default is `consent`. |
+| `workflowOauth.connections[].basicAuth` | `true` or `false` | `false` | Works | Send the client ID and its secret in the `Authorization` header. |
+| `workflowOauth.connections[].issuer` | text |  | Works | Providers using a shared callback can supply the issuer response parameter. Require an exact match when an issuer is configured. |
 
 ### `workflowSecrets`
 
@@ -624,53 +625,53 @@ The other workflows that may use a secret, by the reference of the secret. The w
 
 ### `workflowAccess`
 
-What each workflow can use, by workflow ID. See [pieces of packages](packages.md#use-a-published-workflow-piece).
+What each workflow can use, by workflow ID. See [pieces of packages](packages.md#use-a-published-workflow-piece). In a Worker: No meaning: the code of packages does not run in a Worker yet.
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `workflowAccess.NAME.connectionId` | text |  | The connection that the pieces of the workflow can use. |
-| `workflowAccess.NAME.write` | `true` or `false` | `false` | Let the pieces change documents. |
-| `workflowAccess.NAME.indexes` | list of text |  | The package routes that the pieces can query. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `workflowAccess.NAME.connectionId` | text |  | No meaning: the code of packages does not run in a Worker yet | The connection that the pieces of the workflow can use. |
+| `workflowAccess.NAME.write` | `true` or `false` | `false` | No meaning: the code of packages does not run in a Worker yet | Let the pieces change documents. |
+| `workflowAccess.NAME.indexes` | list of text |  | No meaning: the code of packages does not run in a Worker yet | The package routes that the pieces can query. |
 
 ### `workflowLimits`
 
 Limits of workflow runs. See [workflow limits](operations.md#workflow-limits-and-addresses).
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `workflowLimits.leaseMs` | number | `60000` | How long a run stays reserved after its server stops. |
-| `workflowLimits.maxParallel` | number | `16` | Runs executing at once, over all workflows of the store. One server executes them, so more servers do not add places. |
-| `workflowLimits.maxQueued` | number | `1024` | Runs in the line, over all workflows. A run that waits for a person, a delay or its next attempt is not in the line. |
-| `workflowLimits.maxQueuedPerWorkflow` | number | `100` | More queued runs of one workflow are recorded as cancelled. |
-| `workflowLimits.inputBytes` | number | `1048576` | The largest input of a run. |
-| `workflowLimits.outputBytes` | number | `1048576` | The largest output of a step. |
-| `workflowLimits.journalBytes` | number | `134217728` | The size of the step records of one run at which its loops stop. The steps outside loops can use as much again. |
-| `workflowLimits.fileBytes` | number | `8388608` | The largest file of a piece. |
-| `workflowLimits.maxSteps` | number | `100000` | The number of step records of one run at which its loops stop. |
-| `workflowLimits.stepTimeoutMs` | number | `30000` | The time for a step that sets none. |
-| `workflowLimits.webhookTimeoutMs` | number | `30000` | How long a synchronous webhook or resume request is held. |
-| `workflowLimits.pollIntervalMs` | number | `60000` | The time between two polls of a trigger. |
-| `workflowLimits.webhookReconcileMs` | number | `900000` | Webhook triggers also poll, to find deliveries their sender dropped. |
-| `workflowLimits.retentionDays` | number | `30` | Days to keep a finished run. `null` keeps every run. |
-| `workflowLimits.allowAddresses` | list of text |  | Private addresses every piece may connect to, as IPs or CIDR ranges. |
-| `workflowLimits.workerMemoryMb` | number |  | JavaScript heap of each piece worker. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `workflowLimits.leaseMs` | number | `60000` | Works | How long a run stays reserved after its server stops. |
+| `workflowLimits.maxParallel` | number | `16` | Works | Runs executing at once, over all workflows of the store. One server executes them, so more servers do not add places. |
+| `workflowLimits.maxQueued` | number | `1024` | Works | Runs in the line, over all workflows. A run that waits for a person, a delay or its next attempt is not in the line. |
+| `workflowLimits.maxQueuedPerWorkflow` | number | `100` | Works | More queued runs of one workflow are recorded as cancelled. |
+| `workflowLimits.inputBytes` | number | `1048576` | Works | The largest input of a run. |
+| `workflowLimits.outputBytes` | number | `1048576` | Works | The largest output of a step. |
+| `workflowLimits.journalBytes` | number | `134217728` | Works | The size of the step records of one run at which its loops stop. The steps outside loops can use as much again. |
+| `workflowLimits.fileBytes` | number | `8388608` | Works | The largest file of a piece. |
+| `workflowLimits.maxSteps` | number | `100000` | Works | The number of step records of one run at which its loops stop. |
+| `workflowLimits.stepTimeoutMs` | number | `30000` | Works | The time for a step that sets none. |
+| `workflowLimits.webhookTimeoutMs` | number | `30000` | Works | How long a synchronous webhook or resume request is held. |
+| `workflowLimits.pollIntervalMs` | number | `60000` | Works | The time between two polls of a trigger. |
+| `workflowLimits.webhookReconcileMs` | number | `900000` | Works | Webhook triggers also poll, to find deliveries their sender dropped. |
+| `workflowLimits.retentionDays` | number | `30` | Works | Days to keep a finished run. `null` keeps every run. |
+| `workflowLimits.allowAddresses` | list of text |  | Works | Private addresses every piece may connect to, as IPs or CIDR ranges. |
+| `workflowLimits.workerMemoryMb` | number |  | No meaning: the code of packages does not run in a Worker yet | JavaScript heap of each piece worker. |
 
 ### `peers`
 
 Other servers to synchronize with. Value: list of object. See [synchronize with a server that keeps running](operations.md#synchronize-with-a-server-that-keeps-running).
 
-| Setting | Value | Default | Purpose |
-| --- | --- | --- | --- |
-| `peers[].id` | text | Required | A name for this connection. Use a new one when the address changes. |
-| `peers[].url` | text | Required | The GraphQL address of the peer, or the `/d/` link of its drive. |
-| `peers[].drive` | text | Required | The ID of the drive. |
-| `peers[].branch` | text | `"main"` | The branch to synchronize. |
-| `peers[].documents` | list of text |  | Only these documents. An empty list is the whole drive. |
-| `peers[].scopes` | list of text |  | Empty selects all authorized operation scopes, as on the TS wire. |
-| `peers[].authenticated` | `true` or `false` | `false` | Send a token of this server. |
-| `peers[].audience` | text |  | The audience of that token. |
-| `peers[].attachments` | `off`, `download`, `auto` | `"auto"` | Which files to exchange. |
-| `peers[].intervalMs` | number | `2000` | The time between two exchanges. |
-| `peers[].allowInsecureHttp` | `true` or `false` | `false` | Permit an `http://` address outside this computer. Everybody on the network can read the documents and the tokens of this connection. |
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `peers[].id` | text | Required | Works | A name for this connection. Use a new one when the address changes. |
+| `peers[].url` | text | Required | Works | The GraphQL address of the peer, or the `/d/` link of its drive. |
+| `peers[].drive` | text | Required | Works | The ID of the drive. |
+| `peers[].branch` | text | `"main"` | Works | The branch to synchronize. |
+| `peers[].documents` | list of text |  | Works | Only these documents. An empty list is the whole drive. |
+| `peers[].scopes` | list of text |  | Works | Empty selects all authorized operation scopes, as on the TS wire. |
+| `peers[].authenticated` | `true` or `false` | `false` | Works | Send a token of this server. |
+| `peers[].audience` | text |  | Works | The audience of that token. |
+| `peers[].attachments` | `off`, `download`, `auto` | `"auto"` | Works | Which files to exchange. |
+| `peers[].intervalMs` | number | `2000` | Works | The time between two exchanges. |
+| `peers[].allowInsecureHttp` | `true` or `false` | `false` | Works | Permit an `http://` address outside this computer. Everybody on the network can read the documents and the tokens of this connection. |
 
 <!-- /settings -->

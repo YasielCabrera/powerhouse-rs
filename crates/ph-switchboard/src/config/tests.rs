@@ -791,3 +791,107 @@ fn several_servers_refuse_what_only_one_can_have() -> Result<()> {
     assert!(environment(&[("PH_INSTANCES", "3")]).is_err());
     Ok(())
 }
+
+fn worker(settings: Value) -> Result<WorkerSettings> {
+    let mut all = json!({"server": {"publicUrl": "https://docs.example.org"}});
+    ph_connect::merge(&mut all, &settings);
+    Config::for_worker(&all.to_string())
+}
+
+#[test]
+fn a_worker_tells_which_settings_have_no_effect() -> Result<()> {
+    // Some have the default, or turn something off.
+    let settings = worker(json!({
+        "node": {"dataDir": "/var/lib/powerhouse", "workers": 4, "appName": "Team",
+            "memory": false, "hypercore": null, "packages": []},
+        "server": {"host": "127.0.0.1", "port": 80, "drainSeconds": 5, "modelGraphs": false},
+        "extensionLimits": {"callSeconds": 5},
+        "mcp": false,
+    }))?;
+    let names = settings.warnings.iter();
+    let names: Vec<_> = names.filter_map(|w| w.split(' ').next()).collect();
+    let expected = [
+        "extensionLimits",
+        "node.dataDir",
+        "node.workers",
+        "server.drainSeconds",
+        "server.port",
+    ];
+    assert_eq!(names, expected);
+    assert_eq!(settings.config.node.app_name, "Team");
+    assert!(!settings.config.server.model_graphs);
+    Ok(())
+}
+
+#[test]
+fn a_worker_refuses_what_would_break_a_promise() {
+    for (settings, name) in [
+        (json!({"node": {"hypercore": "core"}}), "node.hypercore"),
+        (json!({"node": {"memory": true}}), "node.memory"),
+        (json!({"node": {"postgresEnv": "URL"}}), "node.postgresEnv"),
+        (
+            json!({"node": {"packages": ["powerhouse.json"]}}),
+            "node.packages",
+        ),
+        (
+            json!({"authorization": {"ownerClaim": true}}),
+            "authorization.ownerClaim",
+        ),
+        (
+            json!({"authorization": {"offlineCredentials": true}}),
+            "authorization.offlineCredentials",
+        ),
+        (
+            json!({"telemetry": {}, "errorReports": {"dsn": "x"}}),
+            "errorReports",
+        ),
+        (
+            json!({"workflowOauth": {"connections": [], "apps": [
+                {"id": "app", "clients": {"web": "client.json"}}]}}),
+            "workflowOauth.apps[].clients",
+        ),
+    ] {
+        let error = worker(settings).err().map(|e| e.to_string());
+        let error = error.unwrap_or_default();
+        assert!(error.contains(&format!("- {name}: ")), "{name}: {error}");
+    }
+}
+
+#[test]
+fn a_worker_is_a_closed_server_with_one_address() -> Result<()> {
+    let config = worker(json!({}))?.config;
+    assert_eq!(
+        config.authorization.policy,
+        AuthorizationPolicy::DocumentPermissions
+    );
+    assert_eq!(config.server.limits.max_body_bytes, 4 << 20);
+    assert_eq!(config.server.allowed_hosts, ["docs.example.org"]);
+    let more = json!({"server": {"publicUrl": "docs.example.org", "allowedHosts": ["*"]}});
+    let more = worker(more)?.config.server;
+    assert_eq!(more.public_url.as_deref(), Some("https://docs.example.org"));
+    assert_eq!(more.allowed_hosts, ["*"]);
+
+    let error = Config::for_worker("{}").err().map(|e| e.to_string());
+    assert!(error.is_some_and(|e| e.contains("server.publicUrl is not set")));
+    Ok(())
+}
+
+#[test]
+fn somebody_must_be_able_to_be_an_administrator_of_a_worker() -> Result<()> {
+    let renown = json!({"renown": {"source": "rest", "url": "https://renown.example.org"}});
+    for (settings, lacks) in [
+        (json!({}), true),
+        (json!({"authorization": {"admins": [ADMIN]}}), false),
+        // Who creates a document is its administrator.
+        (json!({"node": renown}), false),
+        (
+            json!({"node": renown, "authorization": {"policy": "ADMIN_ONLY"}}),
+            true,
+        ),
+        (json!({"authorization": {"policy": "OPEN"}}), false),
+    ] {
+        let lack = worker(settings.clone())?.config.lacks_administrator();
+        assert_eq!(lack, lacks, "{settings}");
+    }
+    Ok(())
+}

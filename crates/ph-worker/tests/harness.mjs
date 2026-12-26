@@ -41,6 +41,8 @@ export const EDIT = `mutation ($id: String!, $actions: [JSONObject!]!) {
 export const LATER = `mutation ($id: String!, $actions: [JSONObject!]!) {
   mutateDocumentAsync(documentIdentifier: $id, actions: $actions)
 }`;
+/** The address of each server for its clients. The tests use another one. */
+export const PUBLIC = "https://switchboard.test";
 const READ = `query ($id: String!) {
   document(identifier: $id) { document { state } }
 }`;
@@ -64,7 +66,10 @@ export class Host {
     this.disk = mkdtempSync(join(tmpdir(), "ph-worker-"));
     // Several checks can run at once.
     this.file = basename(this.disk) + ".capnp";
-    this.settings = settings;
+    this.settings = {
+      ...settings,
+      server: { publicUrl: PUBLIC, ...settings.server },
+    };
     this.secrets = secrets;
     /** For each request, for example a token. */
     this.headers = {};

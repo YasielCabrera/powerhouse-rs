@@ -25,6 +25,21 @@ fn administrator_and_open_modes_override_document_rows() {
 }
 
 #[test]
+fn stored_administrators_count_only_with_document_permissions() {
+    for mode in [Policy::Open, Policy::AdminOnly, Policy::DocumentPermissions] {
+        let counts = mode == Policy::DocumentPermissions;
+        let mut access = Authorization::new(mode, [], false);
+        access.grant("a", "reader", Level::Write);
+        assert!(!access.has_document_administrator());
+        access.grant("a", "reader", Level::Admin);
+        assert_eq!(access.has_document_administrator(), counts);
+        let mut access = Authorization::new(mode, [], false);
+        access.set_owner("a", "owner");
+        assert_eq!(access.has_document_administrator(), counts);
+    }
+}
+
+#[test]
 fn hierarchy_walk_handles_cycles_multiple_parents_and_grant_revocation() {
     let mut access = permissions(false);
     access.set_parents("child", ["public".into(), "restricted".into()]);

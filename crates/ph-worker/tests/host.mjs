@@ -3,6 +3,7 @@
 //   node crates/ph-worker/tests/host.mjs
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer, get, request } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
@@ -12,6 +13,7 @@ import {
   drive,
   finish,
   OPEN,
+  PUBLIC,
   renown,
   until,
 } from "./harness.mjs";
@@ -147,14 +149,80 @@ await check(
     const nobody = await seen({ "x-forwarded-for": "198.51.100.1" });
     assert.equal(nobody.headers["x-forwarded-for"], undefined);
 
-    // The address in the answers of the server follows the same rule.
+    // The settings decide about the address in the answers of the server.
     const link = await host.json(`/d/${await drive(host)}`, {
       headers: {
         "x-forwarded-host": "evil.example",
         "x-forwarded-prefix": "/x",
       },
     });
-    assert.equal(link.graphqlEndpoint, `${own.origin}/graphql/r`);
+    assert.equal(link.graphqlEndpoint, `${PUBLIC}/graphql/r`);
+  },
+);
+
+/** The status and the text for this path under another name of the server.
+ * `fetch` does not send this header. */
+async function under(host, name, path) {
+  const headers = { host: name };
+  const [answer] = await once(
+    get(host.server.url + path, { headers }),
+    "response",
+    { signal: AbortSignal.timeout(20_000) },
+  );
+  let text = "";
+  for await (const block of answer) text += block;
+  return [answer.statusCode, text];
+}
+const guarded = {
+  node: { examples: true },
+  authorization: { admins: ["0x" + "1".repeat(40)] },
+};
+for (const settings of [OPEN, guarded])
+  await check("Only the public address is served", settings, async (host) => {
+    const { hostname } = new URL(PUBLIC);
+    assert.equal((await under(host, hostname, "/explorer"))[0], 200);
+    const [status, text] = await under(host, "evil.example", "/explorer");
+    assert.equal(status, 403);
+    assert.match(text, /HOST_NOT_ALLOWED/);
+    // Whoever watches the server cannot know its name.
+    assert.equal((await under(host, "evil.example", "/health"))[0], 200);
+  });
+
+await check(
+  "The settings of a native server",
+  JSON.parse(readFileSync(new URL("native.json", import.meta.url), "utf8")),
+  async (host) => {
+    assert.equal(await host.text("/health"), "OK");
+    const log = host.server.log();
+    const warnings = log.matchAll(/WARN .*?(\S+) has no effect in a Worker: /g);
+    assert.deepEqual(
+      [...warnings].map(([, name]) => name),
+      [
+        "attachments",
+        "extensionDatabase",
+        "extensionDatabases",
+        "extensionEnvironment",
+        "extensionLimits",
+        "mcp",
+        "node.dataDir",
+        "node.identityStore",
+        "node.leaseMs",
+        "node.workers",
+        "server.drainSeconds",
+        "server.host",
+        "server.leaseWaitMs",
+        "server.limits.headerSeconds",
+        "server.port",
+        "strictExtensions",
+        "workflowAccess",
+        "workflowLimits.workerMemoryMb",
+      ],
+    );
+  },
+  {
+    PH_WORKFLOWS_SECRETS_MASTER_KEY: "11".repeat(32),
+    PH_PRIVACY_DEPLOYMENT_SECRET: "a-secret-for-the-erasure-of-documents",
+    PH_METRICS_TOKEN: "a-token-for-the-metrics-of-this-test",
   },
 );
 
@@ -376,6 +444,17 @@ await renown(async (url, address, authorization) => {
     // The deployment decided nothing about rights that the caller names.
     await assert.rejects(host.read(id));
   });
+  // The policy is DOCUMENT_PERMISSIONS without a word in the settings.
+  const first = { node: { ...settings.node } };
+  await check("The first administrator", first, async (host) => {
+    assert.equal(await host.text("/health"), "OK");
+    await host.create({ headers: { authorization } });
+    // The store now names one, so the settings need not.
+    await host.server.stop();
+    delete host.settings.node.renown;
+    await host.start();
+    assert.equal(await host.text("/health"), "OK");
+  });
 });
 
 for (const [name, settings, secrets, reason] of [
@@ -393,6 +472,30 @@ for (const [name, settings, secrets, reason] of [
     /PH_RENOWN_PRIVATE_KEY is not set/,
   ],
   ["A setting that nobody knows", { sever: {} }, {}, /PH_CONFIG.*sever/s],
+  [
+    "A server without its address",
+    { ...OPEN, server: { ...OPEN.server, publicUrl: null } },
+    {},
+    /server\.publicUrl is not set/,
+  ],
+  [
+    "A server that nobody can administer",
+    { node: { examples: true } },
+    {},
+    /nobody can be an administrator.*authorization\.admins/,
+  ],
+  [
+    "The first owner",
+    { ...guarded, authorization: { ownerClaim: true } },
+    {},
+    /- authorization\.ownerClaim: /,
+  ],
+  [
+    "Another store",
+    { ...OPEN, node: { hypercore: "core" } },
+    {},
+    /- node\.hypercore: .*database of the object/,
+  ],
 ])
   await check(
     `${name} is refused`,
@@ -406,6 +509,11 @@ for (const [name, settings, secrets, reason] of [
       const refused = await answer.text();
       assert.match(refused, /SERVER_NOT_STARTED/);
       assert.doesNotMatch(log + refused, /a-secret-text/);
+      const own = host.secrets.PH_RENOWN_PRIVATE_KEY;
+      if (own && !secrets.PH_RENOWN_PRIVATE_KEY) {
+        const { d } = JSON.parse(own).privateKey;
+        assert.ok(d.length > 20 && !(log + refused).includes(d));
+      }
     },
     secrets,
   );

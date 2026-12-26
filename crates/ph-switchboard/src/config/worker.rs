@@ -1,0 +1,274 @@
+//! The settings of a server in a Worker. They have the names of a settings
+//! file, but the platform has no folder, no process and no listener.
+//!
+//! The same table marks the settings in `docs/settings.md`.
+use super::{Config, with_scheme};
+use anyhow::{Context, Result, bail, ensure};
+use ph_identity::AuthorizationPolicy;
+use serde::Deserialize;
+use serde_json::Value;
+
+/// The largest request body and WebSocket message, if the settings have no
+/// other. An object has 128 MB, and a request needs several times the size of
+/// its body. So the usual 50 MiB would let one request end the object.
+const BODY: usize = 4 * 1024 * 1024;
+
+/// Why a setting does not work in a Worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mark {
+    /// The start goes on without it, with a warning.
+    NoMeaning(&'static str),
+    /// The server would break a promise without it, so it does not start.
+    OtherForm(&'static str),
+}
+use Mark::*;
+
+const OBJECT: &str = "the documents are in the database of the object";
+const ONE_THREAD: &str = "an object has one thread";
+const NO_CODE: &str = "the code of packages does not run in a Worker yet";
+const NO_FILES: &str = "a Worker has no files, and it cannot install a package yet";
+const NO_EXPORT: &str = "a Worker sends none yet. Read its log on the platform";
+
+/// Every setting that does not work, with the names of `docs/settings.md`. A
+/// mark counts for everything below its setting.
+const MARKS: &[(&str, Mark)] = &[
+    ("node.dataDir", NoMeaning(OBJECT)),
+    ("node.postgresEnv", OtherForm(OBJECT)),
+    ("node.allowTypescriptDatabase", NoMeaning(OBJECT)),
+    ("node.postgresConnections", NoMeaning(OBJECT)),
+    ("node.postgresAcquireTimeoutMs", NoMeaning(OBJECT)),
+    (
+        "node.hypercore",
+        OtherForm(
+            "the documents are in the database of the object. Only a native server can keep a Hypercore",
+        ),
+    ),
+    (
+        "node.memory",
+        OtherForm(
+            "the object always stores its documents. For a server that you can throw away, set another PH_SWITCHBOARD_NAME",
+        ),
+    ),
+    ("node.packages", OtherForm(NO_FILES)),
+    ("node.catalog", OtherForm(NO_FILES)),
+    (
+        "node.identityStore",
+        NoMeaning("the identity is always in the database of the object"),
+    ),
+    ("node.leaseMs", NoMeaning("only the object can write")),
+    ("node.instances", NoMeaning("one object does all the work")),
+    (
+        "node.rebuild",
+        OtherForm("the object starts again after each sleep, and would do this each time"),
+    ),
+    (
+        "node.issuedCredentials",
+        OtherForm(
+            "a Worker has no files. It takes its own credential from the secret PH_ACCOUNT_CREDENTIAL",
+        ),
+    ),
+    ("node.workers", NoMeaning(ONE_THREAD)),
+    ("node.projectionWorker", NoMeaning(ONE_THREAD)),
+    (
+        "server.connect",
+        OtherForm(
+            "a Worker does not serve the site yet. Serve it at another address, and name that in server.origins",
+        ),
+    ),
+    ("server.host", NoMeaning("the platform has the address")),
+    ("server.port", NoMeaning("the platform has the address")),
+    (
+        "server.trustForwardedHeaders",
+        NoMeaning("the Worker in front always writes these headers itself"),
+    ),
+    (
+        "server.metricsAddress",
+        OtherForm("a Worker has no other address. Use /metrics with server.metricsTokenEnv"),
+    ),
+    (
+        "server.drainSeconds",
+        NoMeaning("the platform ends the object without a word"),
+    ),
+    ("server.leaseWaitMs", NoMeaning("only the object can write")),
+    (
+        "server.limits.headerSeconds",
+        NoMeaning("the platform has the connections"),
+    ),
+    ("server.limits.maxPackageSubscriptions", NoMeaning(NO_CODE)),
+    (
+        "authorization.ownerClaim",
+        OtherForm(
+            "the first stranger who signs in would own the server. Name the administrators in authorization.admins",
+        ),
+    ),
+    (
+        "authorization.offlineCredentials",
+        OtherForm("it needs a server that only this computer reaches"),
+    ),
+    (
+        "attachments",
+        NoMeaning("a Worker does not store files yet"),
+    ),
+    ("mcp", NoMeaning("a Worker does not have the MCP tools yet")),
+    (
+        "ai.allowWithoutAuth",
+        OtherForm("it needs a server that only this computer reaches"),
+    ),
+    (
+        "ai.demoKeyFile",
+        OtherForm("a Worker has no files, so it cannot read the key"),
+    ),
+    ("telemetry", OtherForm(NO_EXPORT)),
+    ("errorReports", OtherForm(NO_EXPORT)),
+    ("hostPlugins", OtherForm(NO_CODE)),
+    ("extensionDatabases", NoMeaning(NO_CODE)),
+    ("extensionDatabase", NoMeaning(NO_CODE)),
+    ("extensionEnvironment", NoMeaning(NO_CODE)),
+    ("strictExtensions", NoMeaning(NO_CODE)),
+    ("extensionLimits", NoMeaning(NO_CODE)),
+    (
+        "workflowOauth.apps[].clients",
+        OtherForm("a Worker has no files. Use a relay, or a connection document"),
+    ),
+    ("workflowAccess", NoMeaning(NO_CODE)),
+    ("workflowLimits.workerMemoryMb", NoMeaning(NO_CODE)),
+];
+
+fn exact(name: &str) -> Option<Mark> {
+    let found = MARKS.iter().find(|(marked, _)| *marked == name);
+    found.map(|(_, mark)| *mark)
+}
+/// The mark of this setting, or of the nearest one around it.
+#[cfg(test)]
+pub(super) fn mark(name: &str) -> Option<Mark> {
+    let ends = name.match_indices(['.', '[']).map(|(at, _)| at);
+    let mut ends: Vec<_> = ends.chain([name.len()]).collect();
+    ends.reverse();
+    ends.into_iter().find_map(|end| exact(&name[..end]))
+}
+#[cfg(test)]
+pub(super) fn marked() -> impl Iterator<Item = &'static str> {
+    MARKS.iter().map(|(name, _)| *name)
+}
+
+/// What the settings have that does not work.
+#[derive(Default)]
+struct Found {
+    warnings: Vec<String>,
+    refused: Vec<String>,
+}
+impl Found {
+    /// Take out what has no effect, and tell whether `value` stays. `usual` is
+    /// the default. A setting that has it, or that turns something off, asks
+    /// for nothing.
+    fn look(&mut self, name: &str, value: &mut Value, usual: Option<&Value>) -> bool {
+        let off = match value {
+            Value::Null | Value::Bool(false) => true,
+            Value::Array(list) => list.is_empty(),
+            // Without a default, an empty object turns the part on.
+            Value::Object(fields) => fields.is_empty() && usual.is_some_and(Value::is_object),
+            _ => false,
+        };
+        if off || Some(&*value) == usual {
+            return true;
+        }
+        match (exact(name), value) {
+            (Some(NoMeaning(why)), _) => {
+                let warning = format!("{name} has no effect in a Worker: {why}");
+                self.warnings.push(warning);
+                return false;
+            }
+            (Some(OtherForm(why)), _) => self.refused.push(format!("{name}: {why}")),
+            (_, Value::Object(fields)) => {
+                fields.retain(|field, value| {
+                    let name = match name {
+                        "" => field.clone(),
+                        _ => format!("{name}.{field}"),
+                    };
+                    self.look(&name, value, usual.and_then(|usual| usual.get(field)))
+                });
+            }
+            (_, Value::Array(list)) => {
+                for value in list {
+                    self.look(&format!("{name}[]"), value, None);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+/// The settings of a server in a Worker, and what has no effect there.
+pub struct WorkerSettings {
+    pub config: Config,
+    /// One sentence for each setting that the server ignores.
+    pub warnings: Vec<String>,
+}
+impl Config {
+    /// Read the JSON of a settings file for a server in a Worker. It counts as
+    /// one with a public address, and needs `server.publicUrl`.
+    pub fn for_worker(text: &str) -> Result<WorkerSettings> {
+        // This also finds names and values that no server knows.
+        let _: Config = serde_json::from_str(text)?;
+        let mut given: Value = serde_json::from_str(text)?;
+        let mut found = Found::default();
+        found.look(
+            "",
+            &mut given,
+            Some(&serde_json::to_value(Config::default())?),
+        );
+        if !found.refused.is_empty() {
+            let list = found.refused.join("\n- ");
+            bail!("a Worker cannot use these settings:\n- {list}");
+        }
+        let mut config = Config::deserialize(&given)?;
+        let has = |pointer: &str| given.pointer(pointer).is_some_and(|v| !v.is_null());
+        if !has("/authorization/policy") {
+            config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+        }
+        let limits = &mut config.server.limits;
+        if !has("/server/limits/maxBodyBytes") {
+            limits.max_body_bytes = BODY;
+        }
+        if !has("/server/limits/maxMessageBytes") {
+            limits.max_message_bytes = BODY;
+        }
+        let server = &mut config.server;
+        // The Worker in front overwrites these headers.
+        server.trust_forwarded_headers = true;
+        let address = server.public_url.as_deref().unwrap_or_default();
+        ensure!(
+            !address.is_empty(),
+            "server.publicUrl is not set. A Worker needs the address that its clients use, such as https://docs.example.org, and refuses requests with another Host"
+        );
+        let address = with_scheme(address);
+        super::check_origin("server.publicUrl", &address)?;
+        if server.allowed_hosts.is_empty() {
+            // Without a name in the list, a server with sign-in accepts all.
+            let url = url::Url::parse(&address)?;
+            let host = url.host_str().context("server.publicUrl has no host")?;
+            server.allowed_hosts.push(host.to_owned());
+        }
+        server.public_url = Some(address);
+        Ok(WorkerSettings {
+            config,
+            warnings: found.warnings,
+        })
+    }
+    /// Whether the settings let nobody become an administrator, not even of a
+    /// document. Then only a permission that is in the store already can help.
+    ///
+    /// Everybody who signs in at a Renown service can create a document under
+    /// `DOCUMENT_PERMISSIONS`, and is then its administrator.
+    pub fn lacks_administrator(&self) -> bool {
+        let access = &self.authorization;
+        let signs_in = self.node.renown.is_some() || self.node.renown_directory.is_some();
+        access.admins.is_empty()
+            && match access.policy {
+                AuthorizationPolicy::Open => false,
+                AuthorizationPolicy::DocumentPermissions => !signs_in,
+                AuthorizationPolicy::AdminOnly => true,
+            }
+    }
+}

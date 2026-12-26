@@ -1,0 +1,81 @@
+{
+  "node": {
+    "dataDir": "/var/lib/powerhouse",
+    "examples": true,
+    "identityStore": "store",
+    "leaseMs": 20000,
+    "workers": 4,
+    "renown": {
+      "source": "rest",
+      "url": "https://renown.example.org"
+    },
+    "jobRetentionDays": 3
+  },
+  "server": {
+    "host": "0.0.0.0",
+    "port": 80,
+    "publicUrl": "https://switchboard.test",
+    "origins": ["https://connect.example.org"],
+    "metricsTokenEnv": "PH_METRICS_TOKEN",
+    "inspectionAdmin": true,
+    "drainSeconds": 10,
+    "leaseWaitMs": 1000,
+    "limits": {
+      "headerSeconds": 10,
+      "maxConnections": 100
+    }
+  },
+  "authorization": {
+    "policy": "DOCUMENT_PERMISSIONS",
+    "admins": ["0x1111111111111111111111111111111111111111"],
+    "protectedByDefault": true
+  },
+  "attachments": {
+    "maxBytes": 1048576
+  },
+  "privacy": {
+    "intervalMs": 30000
+  },
+  "mcp": {
+    "allowWrites": true
+  },
+  "analytics": true,
+  "ai": {
+    "defaultModel": "example/model"
+  },
+  "extensionDatabases": {
+    "@example/tasks": "TASKS_DATABASE_URL"
+  },
+  "extensionDatabase": "DATABASE_URL",
+  "extensionEnvironment": {
+    "@example/tasks": ["TASKS_TOKEN"]
+  },
+  "strictExtensions": true,
+  "extensionLimits": {
+    "callSeconds": 5
+  },
+  "workflowRuntime": true,
+  "workflowDocuments": true,
+  "workflowOauth": {
+    "apps": [],
+    "connections": []
+  },
+  "workflowAccess": {
+    "notify": {
+      "write": false,
+      "indexes": []
+    }
+  },
+  "workflowLimits": {
+    "retentionDays": 7,
+    "workerMemoryMb": 256
+  },
+  "peers": [
+    {
+      "id": "office",
+      "url": "https://office.example.org/graphql/r",
+      "drive": "office",
+      "intervalMs": 3600000
+    }
+  ]
+}
