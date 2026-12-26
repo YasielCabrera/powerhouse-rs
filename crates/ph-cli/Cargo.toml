@@ -12,7 +12,7 @@ ph-identity={path="../ph-identity",features=["renown-http"]}
 ph-remote = { path = "../ph-remote" }
 ph-http = { path = "../ph-http" }
 ph-sync-graphql = { path = "../ph-sync-graphql" }
-reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
+reqwest = { workspace = true, features = ["json", "query", "rustls-no-provider", "stream"] }
 ph-registry = { path = "../ph-registry" }
 ph-connect={path="../ph-connect"}
 rpassword = "7.5"
