@@ -121,15 +121,17 @@ impl Records {
     }
     pub fn get(&self, name: &str) -> Result<Option<Record>> {
         let path = self.path(name)?;
-        match fs::symlink_metadata(&path) {
+        let read = || {
+            let found = fs::symlink_metadata(&path)?;
+            let safe = found.is_file() && found.len() <= 8 * 1024 * 1024;
+            // A host that ends can remove its record at any moment.
+            safe.then(|| fs::read(&path)).transpose()
+        };
+        let bytes = match read() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-            Ok(m) => ensure!(
-                m.is_file() && m.len() <= 8 * 1024 * 1024,
-                "unsafe run record"
-            ),
-        }
-        let r = Record::read(&fs::read(path)?)?;
+            read => read?.context("unsafe run record")?,
+        };
+        let r = Record::read(&bytes)?;
         ensure!(r.host == name, "host name mismatch");
         Ok(Some(r))
     }
@@ -414,5 +416,34 @@ impl Drop for Lease {
             let _ = fs::remove_file(path);
         }
         let _ = fs::remove_file(self.records.stop_file(&self.name, self.session));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_can_disappear_while_somebody_reads_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let records = Records::new(dir.path(), "demo");
+        fs::create_dir_all(&records.dir)?;
+        let (path, other) = (records.path("host")?, dir.path().join("next"));
+        let record = json!({"version":2,"host":"host","projectName":"demo","kind":"reactor",
+            "verb":"run","pid":1,"startedAt":"2026-01-01T00:00:00.000Z"});
+        std::thread::scope(|scope| {
+            let host = scope.spawn(|| -> Result<()> {
+                for _ in 0..2000 {
+                    fs::write(&other, record.to_string())?;
+                    fs::rename(&other, &path)?;
+                    fs::remove_file(&path)?;
+                }
+                Ok(())
+            });
+            while !host.is_finished() {
+                records.get("host")?;
+            }
+            host.join().expect("the host panicked")
+        })
     }
 }
