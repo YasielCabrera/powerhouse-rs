@@ -204,12 +204,14 @@ async function runPlugin(q) {
   return true;
 }
 
-function pluginInventory() {
+async function pluginInventory() {
   if (pluginRegistration) throw Error("Plugin registration still in progress");
   return {
     http: httpInventory(),
-    graphs: [...pluginGraphs.values()].map((g) =>
-      describeGraph(g, resolveEntry(pluginRequest.specifier, false)),
+    graphs: await Promise.all(
+      [...pluginGraphs.values()].map((g) =>
+        describeGraph(g, resolveEntry(pluginRequest.specifier, false)),
+      ),
     ),
   };
 }
@@ -221,12 +223,10 @@ async function closePlugin() {
   pluginGraphs.clear();
 }
 
-function describeGraph(g, entry) {
+async function describeGraph(g, entry) {
   const source = g.typeDefs ?? g.sdl;
   const sdl =
-    typeof source === "string"
-      ? source
-      : createRequire(entry)("graphql").print(source);
+    typeof source === "string" ? source : (await printer(entry))(source);
   const fields = Object.entries(g.resolvers).flatMap(([t, fields]) =>
     Object.keys(fields).map((k) => t + "." + k),
   );

@@ -142,7 +142,8 @@ const analyticsListeners = new AnalyticsListeners({
   run(work) {
     const scope = background.access ? background : local.getStore();
     const result = local.run(scope, work);
-    if (typeof result?.then === "function") result.then(null, listenerFailed);
+    if (typeof result?.then === "function")
+      track(result.then(null, listenerFailed));
   },
 });
 const analyticsStore = analyticsAdapter(

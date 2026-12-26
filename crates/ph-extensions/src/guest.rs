@@ -1,0 +1,37 @@
+//! The JavaScript that runs the code of packages, on every host.
+/// The names that a part of a package takes from its session.
+pub(crate) const IMPORTS: &str = "RequestEnded, call, documentFeed, hostModels, local, nextNumber, pending, prepareSources, printer, resolveEntry, send, serverError, track";
+/// One part of a package.
+pub(crate) const PART: &str = concat!(
+    include_str!("../http.mjs"),
+    "\n",
+    include_str!("../../ph-model-wasm/js/materialize.mjs"),
+    "\n",
+    include_str!("../../ph-attachments/js/streams.mjs"),
+    "\n",
+    include_str!("../analytics.mjs"),
+    "\n",
+    include_str!("../services.mjs"),
+    "\n",
+    include_str!("../federation.mjs"),
+    "\n",
+    include_str!("../database-client.mjs"),
+    "\n",
+    include_str!("../access.mjs"),
+    "\n",
+    include_str!("../processor-session.mjs"),
+    "\n",
+    include_str!("../processor.mjs"),
+    "\n",
+    include_str!("../piece-props.mjs"),
+    "\n",
+    include_str!("../piece-context.mjs"),
+    "\n",
+    include_str!("../piece-descriptor.mjs"),
+    "\n",
+    include_str!("../piece.mjs"),
+    "\n",
+    include_str!("../plugin.mjs"),
+    "\n",
+    include_str!("../extension.mjs"),
+);

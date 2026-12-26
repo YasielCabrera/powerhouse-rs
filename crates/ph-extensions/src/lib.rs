@@ -13,6 +13,7 @@ mod clients;
 mod database;
 mod entry;
 mod factory;
+mod guest;
 mod host;
 mod link;
 #[cfg(feature = "native")]
