@@ -1,3 +1,4 @@
+#[macro_use]
 mod store;
 use anyhow::Result;
 use bytes::Bytes;
@@ -13,14 +14,14 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use store::TestStore;
+use store::{Form, TestStore};
 
-fn open() -> Result<(Arc<TestStore>, Client, Service)> {
+fn open(form: Form) -> Result<(Arc<TestStore>, Client, Service)> {
     let store = Arc::new(TestStore::default());
     let mut models = Registry::new();
     models.register(files::model()?)?;
     let reactor = Reactor::builder(models).store(store.clone()).build()?;
-    let service = Service::memory(reactor.clone());
+    let service = form.open(reactor.clone());
     Ok((store, Client::new(reactor), service))
 }
 fn user(name: &str) -> Subject {
@@ -95,15 +96,14 @@ impl Http {
     }
 }
 
-#[tokio::test]
-async fn only_an_account_that_can_write_may_upload() -> Result<()> {
+async fn only_an_account_that_can_write_may_upload(form: Form) -> Result<()> {
     let policies = [
         (AuthorizationPolicy::Open, true),
         (AuthorizationPolicy::DocumentPermissions, true),
         (AuthorizationPolicy::AdminOnly, false),
     ];
     for (policy, allowed) in policies {
-        let (_, client, service) = open()?;
+        let (_, client, service) = open(form)?;
         let (http, user) = Http::serve(&client, &service, policy).await?;
         // This account could upload when it reserved.
         let earlier = Options::new("note.txt", "text/plain");
@@ -126,9 +126,8 @@ async fn only_an_account_that_can_write_may_upload() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_client_learns_which_limit_it_reached() -> Result<()> {
-    let (_, client, mut service) = open()?;
+async fn a_client_learns_which_limit_it_reached(form: Form) -> Result<()> {
+    let (_, client, mut service) = open(form)?;
     service.max_open_reservations = 1;
     service.max_account_bytes = 4;
     let (http, _) = Http::serve(&client, &service, AuthorizationPolicy::Open).await?;
@@ -161,9 +160,8 @@ async fn put_and_cancel(service: &Service, user: &Subject, contents: &str) -> Re
     Ok(())
 }
 
-#[tokio::test]
-async fn an_upload_that_is_cancelled_leaves_no_bytes() -> Result<()> {
-    let (_, client, _) = open()?;
+async fn an_upload_that_is_cancelled_leaves_no_bytes(form: Form) -> Result<()> {
+    let (_, client, _) = open(form)?;
     let folder = tempfile::tempdir()?;
     let service = Service::filesystem(client.reactor().clone(), folder.path())?;
     let files = || -> Result<usize> {
@@ -194,9 +192,8 @@ async fn an_upload_that_is_cancelled_leaves_no_bytes() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn accounts_and_the_server_have_a_number_of_bytes() -> Result<()> {
-    let (_, client, service) = open()?;
+async fn accounts_and_the_server_have_a_number_of_bytes(form: Form) -> Result<()> {
+    let (_, client, service) = open(form)?;
     // These files are older than the limits.
     let old = put(&service, &user("0xa"), "1234").await?;
     let mut service = service;
@@ -236,16 +233,15 @@ async fn accounts_and_the_server_have_a_number_of_bytes() -> Result<()> {
     assert_eq!(contents(&service, &old).await.as_deref(), Some("1234"));
 
     // Another process counts the same.
-    let mut other = Service::memory(client.reactor().clone());
+    let mut other = form.open(client.reactor().clone());
     other.max_account_bytes = 10;
     assert!(put(&other, &user("0xa"), "x").await.is_err());
     put(&other, &user("0xb"), "0123456789").await?;
     Ok(())
 }
 
-#[tokio::test]
-async fn files_without_a_document_are_removed_after_their_time() -> Result<()> {
-    let (store, client, mut service) = open()?;
+async fn files_without_a_document_are_removed_after_their_time(form: Form) -> Result<()> {
+    let (store, client, mut service) = open(form)?;
     let user = user("0xa");
     let document = client.create_named(files::ID, "Notes").await?.key();
     let erased = client.create_named(files::ID, "Old notes").await?.key();
@@ -305,10 +301,9 @@ async fn files_without_a_document_are_removed_after_their_time() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_file_that_is_used_or_stored_during_its_removal_stays() -> Result<()> {
+async fn a_file_that_is_used_or_stored_during_its_removal_stays(form: Form) -> Result<()> {
     for (used, refused) in [(true, false), (false, false), (true, true)] {
-        let (store, client, mut service) = open()?;
+        let (store, client, mut service) = open(form)?;
         service.unused_days = 1;
         service.max_total_bytes = 1000;
         let user = user("0xa");
@@ -344,13 +339,16 @@ fn closes(batch: &ph_store::Commit) -> bool {
     values.any(|value| value["status"] == "evicted")
 }
 
-#[tokio::test]
-async fn an_interrupted_removal_returns_the_files_without_the_option() -> Result<()> {
-    let (store, _, _) = open()?;
+async fn an_interrupted_removal_returns_the_files_without_the_option(form: Form) -> Result<()> {
+    let (store, _, _) = open(form)?;
     let folder = tempfile::tempdir()?;
+    let files = Arc::new(Memory::default());
     let start = |store: Arc<TestStore>| -> Result<_> {
         let reactor = Reactor::builder(Registry::new()).store(store).build()?;
-        Service::filesystem(reactor, folder.path())
+        match form {
+            Form::Names => Ok(Service::over(reactor, files.clone())),
+            Form::Contents => Service::filesystem(reactor, folder.path()),
+        }
     };
     let mut service = start(store.clone())?;
     service.unused_days = 1;
@@ -373,3 +371,13 @@ async fn an_interrupted_removal_returns_the_files_without_the_option() -> Result
     assert_eq!(contents(&service, &hash).await.as_deref(), Some("note"));
     Ok(())
 }
+
+over_all_forms!(
+    only_an_account_that_can_write_may_upload,
+    a_client_learns_which_limit_it_reached,
+    an_upload_that_is_cancelled_leaves_no_bytes,
+    accounts_and_the_server_have_a_number_of_bytes,
+    files_without_a_document_are_removed_after_their_time,
+    a_file_that_is_used_or_stored_during_its_removal_stays,
+    an_interrupted_removal_returns_the_files_without_the_option,
+);

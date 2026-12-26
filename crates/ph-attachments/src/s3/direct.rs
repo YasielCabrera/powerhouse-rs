@@ -4,14 +4,15 @@
 use super::{ACCESS, S3Config, SECRET, required};
 use crate::duty::{Page, earlier};
 use crate::{
-    Error, HEADER, Header, Path, Pending, RESERVATION, Reservation, Service, Status, archive,
+    Error, HEADER, Header, Pending, RESERVATION, Reservation, Service, Status, archive,
+    objects::Objects,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use object_store::{
-    ObjectStoreExt,
     aws::{AmazonS3, AmazonS3Builder},
+    path::Path,
     prefix::PrefixStore,
     signer::Signer,
 };
@@ -89,12 +90,12 @@ fn sign(
     url.set_query(Some(&format!("{parameters}&X-Amz-Signature={signature}")));
     Ok(url)
 }
-fn incoming(id: &str) -> Path {
-    Path::from(format!("incoming/{id}"))
+fn incoming(id: &str) -> String {
+    format!("incoming/{id}")
 }
 
 impl Direct {
-    fn key(&self, path: &Path) -> Path {
+    fn key(&self, path: &str) -> Path {
         Path::from(format!("{}/{}", self.prefix, path))
     }
     pub(crate) async fn upload(&self, r: &Reservation, ttl: u32) -> Result<Value> {
@@ -134,7 +135,7 @@ impl Direct {
         let credential = self.store.credentials().get_credential().await?;
         sign(&Method::PUT, url, headers, &credential.secret_key)
     }
-    pub(crate) async fn download(&self, path: &Path, ttl: u64) -> Result<Value> {
+    pub(crate) async fn download(&self, path: &str, ttl: u64) -> Result<Value> {
         let expires = millis_iso(parse_millis(&timestamp())? + i64::try_from(ttl)? * 1000)?;
         let url = self
             .store
@@ -167,10 +168,10 @@ impl Service {
             .build()
             .map_err(|_| anyhow::anyhow!("could not initialize S3 storage"))?;
         let prefix = config.prefix.clone();
-        let mut s = Self::new(
-            reactor,
-            Arc::new(PrefixStore::new(store.clone(), prefix.as_str())),
-        );
+        let objects = PrefixStore::new(store.clone(), prefix.as_str());
+        let mut objects = Objects::new(Arc::new(objects));
+        objects.nested = true;
+        let mut s = Self::over(reactor, Arc::new(objects));
         s.direct = Some(Direct { store, prefix });
         Ok(s)
     }
@@ -187,9 +188,9 @@ impl Service {
         ensure!(size <= self.max_bytes, Error::TooLarge);
         let id = &r.reservation_id;
         let path = incoming(id);
-        let object = match self.objects.get(&path).await {
-            Ok(found) => found,
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        let object = match self.blobs.open(&path, None).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(None),
             Err(_) => anyhow::bail!("could not read S3 reservation"),
         };
         let header = Header {
@@ -216,15 +217,15 @@ impl Service {
             {
                 return Err(e.into());
             }
-            let _ = self.objects.delete(&path).await;
+            let _ = self.blobs.delete(&path).await;
             Ok(None)
         };
-        match self.store_verified(&header, object).await {
-            Ok(()) => {}
+        let name = match self.store_verified(&header, object).await {
+            Ok(name) => name,
             Err(e) if e.is::<archive::IntegrityError>() => return refuse().await,
             Err(e) => return Err(e),
-        }
-        let result = match self.publish(pending, revision, header).await {
+        };
+        let result = match self.publish(pending, revision, header, &name).await {
             Ok(v) => Some(v.header),
             Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::Missing)) => store
                 .get(HEADER, hash)
@@ -237,7 +238,7 @@ impl Service {
             }
             Err(e) => return Err(e),
         };
-        let _ = self.objects.delete(&path).await;
+        let _ = self.blobs.delete(&path).await;
         Ok(result)
     }
 
@@ -264,9 +265,8 @@ impl Service {
                 result.soonest = Some(now);
                 continue;
             }
-            match self.objects.delete(&incoming(id)).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(_) => anyhow::bail!("could not clean S3 staging area"),
+            if self.blobs.delete(&incoming(id)).await.is_err() {
+                anyhow::bail!("could not clean S3 staging area");
             }
             let mut batch = Commit::default();
             batch

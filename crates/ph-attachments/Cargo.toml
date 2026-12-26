@@ -45,5 +45,6 @@ s3 = ["native", "routes", "object_store/aws-base", "object_store/reqwest", "obje
 [dev-dependencies]
 reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 tempfile.workspace = true
+ph-api = { path = "../ph-api" }
 ph-examples = {path="../ph-examples"}
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

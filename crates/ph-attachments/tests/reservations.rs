@@ -1,3 +1,4 @@
+#[macro_use]
 mod store;
 use anyhow::Result;
 use ph_attachments::*;
@@ -5,7 +6,7 @@ use ph_sdk::{Reactor, Subject};
 use ph_store::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use store::TestStore;
+use store::{Form, TestStore};
 
 fn user(name: &str) -> Subject {
     Subject {
@@ -17,17 +18,16 @@ fn announce(contents: &str) -> Options {
     Options::new("note.txt", "text/plain")
         .hash_first(&hash(contents.as_bytes()), contents.len() as u64)
 }
-fn service() -> Result<(Arc<TestStore>, Service)> {
+fn service(form: Form) -> Result<(Arc<TestStore>, Service)> {
     let store = Arc::new(TestStore::default());
     let reactor = Reactor::builder(ph_examples::registry()?)
         .store(store.clone())
         .build()?;
-    Ok((store, Service::memory(reactor)))
+    Ok((store, form.open(reactor)))
 }
 
-#[tokio::test]
-async fn a_lookup_does_not_read_the_reservations_of_others() -> Result<()> {
-    let (store, mut service) = service()?;
+async fn a_lookup_does_not_read_the_reservations_of_others(form: Form) -> Result<()> {
+    let (store, mut service) = service(form)?;
     service.max_open_reservations = 0;
     let unknown = hash(b"unknown");
     assert!(service.stat(&unknown).await.is_err());
@@ -47,9 +47,8 @@ async fn a_lookup_does_not_read_the_reservations_of_others() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_reservation_of_an_earlier_version_is_found_and_counted() -> Result<()> {
-    let (store, mut service) = service()?;
+async fn a_reservation_of_an_earlier_version_is_found_and_counted(form: Form) -> Result<()> {
+    let (store, mut service) = service(form)?;
     service.max_open_reservations = 1;
     let old = service.reserve(&user("a"), announce("old")).await?;
     let earlier = |id: &str| {
@@ -70,7 +69,7 @@ async fn a_reservation_of_an_earlier_version_is_found_and_counted() -> Result<()
     let reactor = Reactor::builder(ph_examples::registry()?)
         .store(store.clone())
         .build()?;
-    let mut service = Service::memory(reactor);
+    let mut service = form.open(reactor);
     service.max_open_reservations = 1;
     let digest = hash(b"old");
     assert_eq!(service.stat(&digest).await?.status, Status::Pending);
@@ -85,9 +84,8 @@ async fn a_reservation_of_an_earlier_version_is_found_and_counted() -> Result<()
     Ok(())
 }
 
-#[tokio::test]
-async fn an_account_has_a_number_of_open_reservations() -> Result<()> {
-    let (_, mut service) = service()?;
+async fn an_account_has_a_number_of_open_reservations(form: Form) -> Result<()> {
+    let (_, mut service) = service(form)?;
     service.max_open_reservations = 3;
     let plain = || Options::new("note.txt", "text/plain");
     // Requests at the same time do not share the last places.
@@ -121,3 +119,9 @@ async fn an_account_has_a_number_of_open_reservations() -> Result<()> {
     assert_eq!(service.sweep().await?, 1);
     Ok(())
 }
+
+over_all_forms!(
+    a_lookup_does_not_read_the_reservations_of_others,
+    a_reservation_of_an_earlier_version_is_found_and_counted,
+    an_account_has_a_number_of_open_reservations,
+);

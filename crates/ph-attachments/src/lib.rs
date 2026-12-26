@@ -2,16 +2,22 @@
 //! and content-addressed storage. A hash identifies bytes, never a read grant.
 mod archive;
 pub use archive::is_unusable;
+mod blobs;
+pub use blobs::{Blobs, Listed, Memory, Opened, Removed, Writer};
 mod claims;
 mod duty;
 #[cfg(feature = "native")]
 mod folder;
 #[cfg(feature = "routes")]
 mod http;
+mod objects;
+mod orders;
+pub use orders::{Order, Report};
 #[cfg(feature = "routes")]
 mod packages;
 #[cfg(feature = "routes")]
 pub use packages::{PackageAttachments, Streams};
+mod places;
 mod progress;
 pub use progress::Progress;
 mod references;
@@ -19,17 +25,18 @@ mod replica;
 mod s3;
 pub use replica::{Replica, TransferMode, TransferReport};
 pub use s3::S3Config;
-mod staging;
 mod transfer;
 mod unused;
 mod usage;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
+
 #[cfg(feature = "routes")]
 pub use http::{Routes, router};
 pub use object_store;
-use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
+use object_store::ObjectStore;
+use objects::Objects;
 use ph_rt::time::Instant;
 use ph_sdk::{Reactor, Subject};
 use ph_store::Commit;
@@ -39,7 +46,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
-use tokio::io::AsyncWriteExt;
 pub use transfer::{Fetch, Remote};
 
 const HEADER: &str = "attachments.metadata";
@@ -74,10 +80,10 @@ impl TimeLeft {
 #[derive(Clone)]
 pub struct Service {
     reactor: Reactor,
-    objects: Arc<dyn ObjectStore>,
-    /// The folder of `objects`, if they are files.
-    #[cfg(feature = "native")]
-    folder: Option<folder::Folder>,
+    blobs: Arc<dyn Blobs>,
+    /// The storage does not find a file by its content.
+    own_names: bool,
+    erased: Arc<tokio::sync::Notify>,
     staging_failed: Arc<std::sync::atomic::AtomicBool>,
     due: duty::Due,
     #[cfg(feature = "s3")]
@@ -99,28 +105,29 @@ pub struct Service {
     pub max_total_bytes: u64,
     /// Days until a file that no document uses is removed, or 0 for never.
     pub unused_days: u32,
+    /// Days until the bytes of a removed file go, if the storage has names of
+    /// its own. The bytes of an erased document go at once.
+    pub kept_days: u32,
 }
 
 impl Service {
-    fn location(&self, hash: &str) -> Path {
-        #[cfg(feature = "s3")]
-        if self.direct.is_some() {
-            return Path::from(format!("{}/{}/{}", &hash[..2], &hash[2..4], hash));
-        }
-        Path::from(format!("content/{}/{}", &hash[..2], hash))
-    }
     pub fn uses_direct_uploads(&self) -> bool {
         #[cfg(feature = "s3")]
         return self.direct.is_some();
         #[cfg(not(feature = "s3"))]
         false
     }
+    /// Files that are found by their content, so servers can share `objects`.
     pub fn new(reactor: Reactor, objects: Arc<dyn ObjectStore>) -> Self {
+        Self::over(reactor, Arc::new(Objects::new(objects)))
+    }
+    /// Files in any storage.
+    pub fn over(reactor: Reactor, blobs: Arc<dyn Blobs>) -> Self {
         Self {
             reactor,
-            objects,
-            #[cfg(feature = "native")]
-            folder: None,
+            own_names: blobs.place(&"0".repeat(64)).is_none(),
+            erased: Default::default(),
+            blobs,
             staging_failed: Default::default(),
             due: Default::default(),
             #[cfg(feature = "s3")]
@@ -138,10 +145,11 @@ impl Service {
             max_account_bytes: 0,
             max_total_bytes: 0,
             unused_days: 0,
+            kept_days: 0,
         }
     }
     pub fn memory(reactor: Reactor) -> Self {
-        Self::new(reactor, Arc::new(InMemory::new()))
+        Self::over(reactor, Arc::new(Memory::default()))
     }
     #[cfg(feature = "s3")]
     pub fn s3(reactor: Reactor, bucket: &str) -> Result<Self> {
@@ -263,9 +271,8 @@ impl Service {
         let (mut rev, mut pending) = self.pending(user, id).await?;
         let mut left = self.time_left(&pending.reservation).await?;
         let mut room = self.room(user).await?;
-        let mut staged = self.stage();
-        let staging = staged.path.clone();
-        let mut writer = self.writer(&staged);
+        let size = pending.reservation.options.size_bytes;
+        let mut writer = self.blobs.begin(size).await?;
         let mut total = 0u64;
         let mut digest = Sha256::new();
         futures::pin_mut!(body);
@@ -282,66 +289,28 @@ impl Service {
                 ensure!(total <= self.max_bytes, Error::TooLarge);
                 room.take(chunk.len() as u64)?;
                 digest.update(&chunk);
-                writer.put(chunk).await?;
-                staged.touch().await;
+                writer.append(chunk).await?;
             }
             let hash = hex::encode(digest.finalize());
+            pending.check(total, &hash)?;
             let r = &pending.reservation;
-            if let Some(size) = r.options.size_bytes
-                && size != total
-            {
-                return Err(Error::SizeMismatch {
-                    declared: size,
-                    actual: total,
-                }
-                .into());
-            }
-            if let Some(claim) = &r.options.client_hash
-                && claim != &hash
-            {
-                return Err(Error::HashMismatch {
-                    claimed: claim.clone(),
-                    actual: hash,
-                }
-                .into());
-            }
             ensure!(
                 parse_millis(&r.expires_at_utc)? > self.reactor.store().now_ms().await? as i64,
                 Error::Missing
             );
-            writer.shutdown().await?;
             Ok::<_, anyhow::Error>(hash)
         }
         .await;
         let hash = match write {
             Ok(hash) => hash,
             Err(error) => {
-                let _ = writer.abort().await;
-                let _ = self.objects.delete(&staging).await;
+                writer.abort().await;
                 return Err(error);
             }
         };
-        let target = self.location(&hash);
-        if let Err(err) = self.objects.rename(&staging, &target).await {
-            let _ = self.objects.delete(&staging).await;
-            return Err(err.into());
-        }
-        let r = &pending.reservation;
-        let source = if created.is_none() { "local" } else { "sync" };
-        let now = timestamp();
-        let header = Header {
-            hash: hash.clone(),
-            mime_type: r.options.mime_type.clone(),
-            file_name: r.options.file_name.clone(),
-            extension: r.options.extension.clone(),
-            size_bytes: total,
-            status: Status::Available,
-            source: source.into(),
-            created_at_utc: created.unwrap_or_else(|| now.clone()),
-            last_accessed_at_utc: now,
-            expires_at_utc: None,
-        };
-        self.publish(&pending, rev, header).await
+        let name = writer.finish(&hash).await?;
+        let header = pending.stored(&hash, total, created);
+        self.publish(&pending, rev, header, &name).await
     }
     async fn time_left(&self, r: &Reservation) -> Result<TimeLeft> {
         let now = self.reactor.store().now_ms().await? as i64;
@@ -367,18 +336,33 @@ impl Service {
             receipt => receipt?.revisions.first().copied().context("no revision"),
         }
     }
-    async fn publish(&self, pending: &Pending, rev: u64, header: Header) -> Result<Upload> {
+    /// `name` is where the storage has the bytes.
+    async fn publish(
+        &self,
+        pending: &Pending,
+        rev: u64,
+        header: Header,
+        name: &str,
+    ) -> Result<Upload> {
         let hash = header.hash.clone();
-        let result = self.register(pending, rev, header).await;
+        let result = self.register(pending, rev, header, name, None).await;
         // The bytes have their place already, but nothing refers to them.
         if result.is_err()
-            && let Err(error) = self.take_back(&hash).await
+            && let Err(error) = self.take_back(&hash, name).await
         {
             tracing::warn!(hash, "the bytes of a refused upload remain: {error:#}");
         }
         result
     }
-    async fn register(&self, pending: &Pending, rev: u64, header: Header) -> Result<Upload> {
+    /// `order` is the revision of the order that brought the bytes.
+    async fn register(
+        &self,
+        pending: &Pending,
+        rev: u64,
+        header: Header,
+        name: &str,
+        order: Option<u64>,
+    ) -> Result<Upload> {
         let id = &pending.reservation.reservation_id;
         let hash = header.hash.clone();
         let reference = reference(&hash)?;
@@ -390,15 +374,18 @@ impl Service {
         };
         for _ in 0..8 {
             let existing = self.reactor.store().get(HEADER, &hash).await?;
-            self.ensure_stored(&hash).await?;
+            ensure!(self.blobs.exists(name).await?, "attachment store busy");
             let mut commit = Commit::default();
             let mut selected = header.clone();
+            let mut spare = false;
             if let Some(item) = existing.value
                 && item["status"] == "available"
             {
                 selected = serde_json::from_value(item)?;
+                spare = self.own_names;
             } else {
                 self.count(&mut commit, &pending.owner, &header).await?;
+                self.settle_place(&mut commit, &hash, name).await?;
             }
             self.start_again(&mut commit, &hash).await?;
             commit
@@ -406,6 +393,11 @@ impl Service {
                 .guard(HEADER, &hash, existing.revision)
                 .put(HEADER, &hash, json!(selected));
             pending.remove(&mut commit);
+            if let Some(order) = order {
+                commit
+                    .guard(orders::ORDERS, name, order)
+                    .delete(orders::ORDERS, name);
+            }
             match self.reactor.store().commit(commit).await {
                 Err(e) if e.is_conflict() => {
                     let pending = self.reactor.store().get(RESERVATION, id).await?;
@@ -413,10 +405,18 @@ impl Service {
                         pending.revision == rev && pending.value.is_some(),
                         Error::Missing
                     );
+                    if let Some(order) = order {
+                        let current = self.reactor.store().get(orders::ORDERS, name).await?;
+                        ensure!(current.revision == order, Error::Missing);
+                    }
                     continue;
                 }
                 Err(e) => return Err(e.into()),
                 Ok(_) => {
+                    if spare {
+                        // The sweep finds it if this fails.
+                        let _ = self.blobs.delete(name).await;
+                    }
                     return Ok(Upload {
                         hash,
                         reference,
@@ -447,14 +447,18 @@ impl Service {
     }
     /// Host-only bytes. The HTTP adapter separately requires an authorized,
     /// typed document reference on each request, including HEAD.
-    pub async fn get(&self, hash: &str) -> Result<(Header, object_store::GetResult)> {
-        let mut header = self.stat(hash).await?;
+    pub async fn get(&self, hash: &str) -> Result<(Header, Opened)> {
+        let header = self.stat(hash).await?;
         ensure!(header.status == Status::Available, Error::Missing);
-        let object = self.objects.get(&self.location(hash)).await?;
-        ensure!(
-            object.meta.size == header.size_bytes,
-            "attachment size changed"
-        );
+        let name = self.place(hash).await?;
+        let object = self.blobs.open(&name, None).await?;
+        let object = object.context("the attachment is not in the storage")?;
+        ensure!(object.size == header.size_bytes, "attachment size changed");
+        Ok((self.touch(header).await?, object))
+    }
+    /// Note that somebody reads the file.
+    async fn touch(&self, mut header: Header) -> Result<Header> {
+        let hash = &header.hash.clone();
         header.last_accessed_at_utc = timestamp();
         let record = self.reactor.store().get(HEADER, hash).await?;
         if record.value.is_some_and(|v| v["status"] == "available") {
@@ -468,7 +472,13 @@ impl Service {
                 return Err(e.into());
             }
         }
-        Ok((header, object))
+        Ok(header)
+    }
+    /// Delete the files of a document together with it, unless somebody else
+    /// uses them. The reactor keeps this service for as long as it lives.
+    pub fn follow_erasures(&self) {
+        let watcher = places::Erasures(self.clone());
+        self.reactor.watch_erasures(Arc::new(watcher));
     }
     pub async fn evict(&self, hash: &str) -> Result<()> {
         let mut header = self.stat(hash).await?;
@@ -480,8 +490,9 @@ impl Service {
             .guard(HEADER, hash, record.revision)
             .put(HEADER, hash, json!(header));
         self.discount(&mut batch, &header).await?;
+        let name = self.place(hash).await?;
+        self.leave_place(&mut batch, hash, &name, false).await?;
         self.reactor.store().commit(batch).await?;
-        self.objects.delete(&self.location(hash)).await?;
-        Ok(())
+        self.discard(hash, &name, false).await
     }
 }

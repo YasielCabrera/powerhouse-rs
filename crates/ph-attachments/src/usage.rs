@@ -104,6 +104,27 @@ impl Service {
             taken: 0,
         })
     }
+    /// The bytes that an account can still store, next to others that are on
+    /// their way for it and for the server. They must be enough for `wanted`.
+    pub(crate) async fn rest(
+        &self,
+        user: &Subject,
+        wanted: u64,
+        (own, all): (u64, u64),
+    ) -> Result<u64> {
+        self.count_earlier().await?;
+        let mut rest = u64::MAX;
+        for (key, limit) in self.byte_limits(user) {
+            let others = if key == TOTAL { all } else { own };
+            let used = self.sum(&key).await?.1.bytes.saturating_add(others);
+            let free = limit.saturating_sub(used);
+            if free == 0 || wanted > free {
+                return Err(full(&key, limit));
+            }
+            rest = rest.min(free);
+        }
+        Ok(rest)
+    }
     async fn sum(&self, key: &str) -> Result<(u64, Sum)> {
         let record = self.reactor.store().get(USAGE, key).await?;
         let sum = record.value.map(serde_json::from_value).transpose()?;

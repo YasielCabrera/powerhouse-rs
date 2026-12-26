@@ -51,3 +51,26 @@ fn a_new_folder_is_private_and_an_existing_one_keeps_its_permissions() -> Result
     assert!(exposed(&folder, "it").is_some());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_file_that_is_missing_or_wrong_is_unusable() -> Result<()> {
+    use ph_attachments::{Header, hash, is_unusable};
+    let root = tempfile::tempdir()?;
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let service = Service::filesystem(reactor, root.path().join("files"))?;
+    let header: Header = serde_json::from_value(serde_json::json!({
+        "hash": hash(b"note"), "mimeType": "text/plain", "fileName": "note.txt",
+        "sizeBytes": 4, "extension": "txt", "status": "available", "source": "local",
+        "createdAtUtc": "2026-01-01T00:00:00.000Z",
+        "lastAccessedAtUtc": "2026-01-01T00:00:00.000Z",
+    }))?;
+    let file = root.path().join("file");
+    let missing = service.adopt(&header, &file).await.unwrap_err();
+    assert!(is_unusable(&missing), "{missing:#}");
+    fs::write(&file, "else")?;
+    let wrong = service.adopt(&header, &file).await.unwrap_err();
+    assert!(is_unusable(&wrong), "{wrong:#}");
+    fs::write(&file, "note")?;
+    assert!(service.adopt(&header, &file).await?);
+    Ok(())
+}

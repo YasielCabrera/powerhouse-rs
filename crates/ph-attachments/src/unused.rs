@@ -6,7 +6,7 @@
 //! branch or scope, also after an undo or a deletion. The text of the
 //! operation decides, so a missing model cannot hide a reference. Only the
 //! erasure of the document ends the use.
-use crate::{HEADER, Header, OWNERS, ObjectStoreExt, Path, Service, Status};
+use crate::{HEADER, Header, OWNERS, Service, Status};
 use anyhow::{Context, Result, ensure};
 use ph_rt::duty::Budget;
 use ph_store::{Commit, Entry, Lease};
@@ -56,11 +56,15 @@ struct Unused {
     /// until that is done, so that an interrupted removal is continued.
     #[serde(default)]
     removing: bool,
+    /// A document with it was erased, so it need not wait if nobody else uses
+    /// it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    erased: bool,
 }
 
 /// Every hash that the text names, also inside JSON in a string and with
 /// other letters than `reference` writes.
-fn names(value: &Value) -> BTreeSet<String> {
+pub(crate) fn names(value: &Value) -> BTreeSet<String> {
     let text = value.to_string().to_ascii_lowercase();
     text.match_indices("v1:")
         .filter_map(|(at, mark)| text.get(at + mark.len()..at + mark.len() + 64))
@@ -73,6 +77,8 @@ fn names(value: &Value) -> BTreeSet<String> {
 pub(crate) struct Removal {
     lease: Lease,
     stage: Stage,
+    /// Files of erased documents.
+    erased: Vec<(String, u64)>,
     /// The files whose time is over.
     due: Vec<String>,
     removed: usize,
@@ -116,8 +122,11 @@ impl Service {
         Ok(Some(removed))
     }
     pub(crate) async fn start_removal(&self) -> Result<Start> {
-        if self.unused_days == 0 && self.closed_files().await?.is_empty() {
-            return Ok(Start::Nothing);
+        if self.unused_days == 0 {
+            let (closed, erased) = self.noted_files().await?;
+            if closed.is_empty() && erased.is_empty() {
+                return Ok(Start::Nothing);
+            }
         }
         let store = self.reactor.store();
         let owner = uuid::Uuid::new_v4().to_string();
@@ -127,15 +136,18 @@ impl Service {
         };
         let mut removal = Removal {
             lease,
-            stage: match self.unused_days {
-                0 => Stage::Files,
-                _ => Stage::Names,
-            },
+            stage: Stage::Names,
+            erased: vec![],
             due: vec![],
             removed: 0,
         };
-        match self.closed_files().await {
-            Ok(closed) => removal.due = closed,
+        match self.noted_files().await {
+            Ok((closed, erased)) => {
+                if self.unused_days == 0 && erased.is_empty() {
+                    removal.stage = Stage::Files;
+                }
+                (removal.due, removal.erased) = (closed, erased);
+            }
             Err(error) => {
                 let _ = self.end_removal(&removal).await;
                 return Err(error);
@@ -158,9 +170,20 @@ impl Service {
                 let rows = budget.page(256);
                 budget.rows(rows as usize);
                 if !self.read_page(lease, rows).await? {
-                    removal.stage = Stage::Watch {
-                        after: None,
-                        erased: self.erased().await?,
+                    let erased = self.erased().await?;
+                    for (hash, revision) in std::mem::take(&mut removal.erased) {
+                        if self.is_used(&hash, &erased).await? {
+                            self.forget_erased(&hash, revision, lease).await?;
+                        } else {
+                            removal.due.push(hash);
+                        }
+                    }
+                    removal.stage = match self.unused_days {
+                        0 => Stage::Files,
+                        _ => Stage::Watch {
+                            after: None,
+                            erased,
+                        },
                     };
                 }
             }
@@ -186,16 +209,50 @@ impl Service {
         }
         Ok(false)
     }
-    /// Files that an interrupted pass was about to remove.
-    async fn closed_files(&self) -> Result<Vec<String>> {
-        let mut closed = vec![];
+    /// Files that an interrupted pass was about to remove, and the ones of
+    /// erased documents with the revisions of their notes.
+    async fn noted_files(&self) -> Result<(Vec<String>, Vec<(String, u64)>)> {
+        let (mut closed, mut erased) = (vec![], vec![]);
         self.scan_all(UNUSED, |row| {
             if row.value["removing"] == true {
                 closed.push(row.key);
+            } else if row.value["erased"] == true {
+                erased.push((row.key, row.revision));
             }
         })
         .await?;
-        Ok(closed)
+        Ok((closed, erased))
+    }
+    /// A document that names this file is about to go.
+    pub(crate) async fn note_erased(&self, batch: &mut Commit, hash: &str) -> Result<()> {
+        let store = self.reactor.store();
+        let note = store.get(UNUSED, hash).await?;
+        let mut unused = match note.value {
+            Some(value) => serde_json::from_value(value)?,
+            None => Unused {
+                since: store.now_ms().await?,
+                removing: false,
+                erased: true,
+            },
+        };
+        unused.erased = true;
+        batch
+            .guard(UNUSED, hash, note.revision)
+            .put(UNUSED, hash, json!(unused));
+        Ok(())
+    }
+    /// Another document uses the file too. A newer note is about the erasure of
+    /// one more document, so it stays for the next pass.
+    async fn forget_erased(&self, hash: &str, revision: u64, lease: &Lease) -> Result<()> {
+        let mut batch = Commit::default();
+        batch
+            .fence(lease)
+            .guard(UNUSED, hash, revision)
+            .delete(UNUSED, hash);
+        match self.reactor.store().commit(batch).await {
+            Err(error) if error.is_conflict() => Ok(()),
+            result => Ok(result.map(drop)?),
+        }
     }
     async fn renew(&self, lease: &mut Lease) -> Result<()> {
         let store = self.reactor.store();
@@ -236,11 +293,12 @@ impl Service {
                 batch.put(NAMES, format!("{hash}/{id}"), json!({}));
             }
             // The time without a use starts again, also if the document is
-            // erased before the next pass.
+            // erased before the next pass. After an erasure, the end of this
+            // pass decides about the file.
             let hashes: Vec<_> = hashes.into_iter().collect();
             for row in store.lookup(UNUSED, &hashes).await? {
                 let unused: Unused = serde_json::from_value(row.value)?;
-                if !unused.removing {
+                if !unused.removing && !unused.erased {
                     batch
                         .guard(UNUSED, &row.key, row.revision)
                         .delete(UNUSED, &row.key);
@@ -262,7 +320,11 @@ impl Service {
         .await?;
         Ok(erased)
     }
-    async fn scan_all(&self, namespace: &str, mut each: impl FnMut(Entry)) -> Result<()> {
+    pub(crate) async fn scan_all(
+        &self,
+        namespace: &str,
+        mut each: impl FnMut(Entry),
+    ) -> Result<()> {
         let mut after = None::<String>;
         loop {
             let store = self.reactor.store();
@@ -308,12 +370,16 @@ impl Service {
                 _ if header.status != Status::Available => continue,
                 None if used => continue,
                 None => {
-                    let (since, removing) = (now, false);
-                    batch.put(UNUSED, &row.key, json!(Unused { since, removing }));
+                    let note = Unused {
+                        since: now,
+                        removing: false,
+                        erased: false,
+                    };
+                    batch.put(UNUSED, &row.key, json!(note));
                 }
                 Some(note) => {
                     let unused: Unused = serde_json::from_value(note.value.clone())?;
-                    if unused.removing {
+                    if unused.removing || unused.erased {
                         continue;
                     }
                     if !used {
@@ -412,7 +478,7 @@ impl Service {
             };
             let mut unused: Unused = serde_json::from_value(value)?;
             if unused.removing {
-                closed.push((hash, unused.since));
+                closed.push((hash, unused));
                 continue;
             }
             let Some(value) = current.value else {
@@ -422,7 +488,7 @@ impl Service {
             let now = store.now_ms().await?;
             if waiting.contains(hash)
                 || header.status != Status::Available
-                || !self.is_due(&header, unused.since, now)?
+                || !(unused.erased || self.is_due(&header, unused.since, now)?)
             {
                 continue;
             }
@@ -441,28 +507,37 @@ impl Service {
                 Err(error) if error.is_conflict() => continue,
                 result => result?,
             };
-            closed.push((hash, unused.since));
+            closed.push((hash, unused));
         }
         if closed.is_empty() {
             return Ok(0);
         }
         // An operation goes from the first of these to the second.
-        let keep_all = self.unused_days == 0;
+        let off = self.unused_days == 0;
         let waiting = self.waiting().await?;
-        if !keep_all {
+        if !off || closed.iter().any(|(_, note)| note.erased) {
             self.read_names(lease).await?;
         }
+        // Before the list of erased documents, so that a later note stays.
+        let hashes: Vec<_> = closed.iter().map(|(hash, _)| hash.as_str()).collect();
+        let notes = store.lookup(UNUSED, &hashes).await?;
+        let notes: BTreeMap<_, _> = notes.iter().map(|n| (&n.key, n.revision)).collect();
         let erased = self.erased().await?;
         let mut removed = 0;
-        for (hash, since) in closed {
-            let used = keep_all || waiting.contains(hash) || self.is_used(hash, &erased).await?;
-            let bytes = self.settle(hash, used, lease).await?;
-            let mut batch = Commit::default();
-            batch.fence(lease).delete(UNUSED, hash);
-            store.commit(batch).await?;
+        for (hash, note) in closed {
+            let keep = off && !note.erased;
+            let used = keep || waiting.contains(hash) || self.is_used(hash, &erased).await?;
+            let bytes = self.settle(hash, used, note.erased, lease).await?;
+            if let Some(revision) = notes.get(hash) {
+                self.forget_erased(hash, *revision, lease).await?;
+            }
             if let Some(bytes) = bytes {
                 removed += 1;
-                let unused_since = ph_wire::millis_iso(i64::try_from(since)?)?;
+                if note.erased {
+                    tracing::info!(hash, bytes, "removed an attachment of an erased document");
+                    continue;
+                }
+                let unused_since = ph_wire::millis_iso(i64::try_from(note.since)?)?;
                 let days = self.unused_days;
                 tracing::info!(
                     hash,
@@ -476,19 +551,27 @@ impl Service {
     }
     /// Remove a closed file, or open it again. Returns the size of a file that
     /// this removed.
-    async fn settle(&self, hash: &str, used: bool, lease: &Lease) -> Result<Option<u64>> {
+    async fn settle(
+        &self,
+        hash: &str,
+        used: bool,
+        erased: bool,
+        lease: &Lease,
+    ) -> Result<Option<u64>> {
         let store = self.reactor.store();
         loop {
             let current = store.get(HEADER, hash).await?;
             let header = current.value.map(serde_json::from_value::<Header>);
             let Some(mut header) = header.transpose()? else {
                 // An earlier pass stopped after it removed the metadata.
-                self.delete_object(&Self::aside(hash)).await?;
+                if let Some(name) = self.blobs.place(hash) {
+                    self.blobs.delete(&self.blobs.aside(&name)).await?;
+                }
                 return Ok(None);
             };
             if header.status == Status::Available {
                 // It was stored again.
-                self.put_back(hash).await?;
+                self.blobs.put_back(&self.place(hash).await?).await?;
                 return Ok(None);
             }
             if !used {
@@ -498,11 +581,15 @@ impl Service {
                     .guard(HEADER, hash, current.revision)
                     .delete(HEADER, hash)
                     .delete(OWNERS, hash);
-                let removed = self.take_away(hash, batch).await?;
+                let removed = self.take_away(hash, batch, erased).await?;
                 return Ok(removed.then_some(bytes));
             }
-            self.put_back(hash).await?;
-            self.ensure_stored(hash).await?;
+            // Without a place, somebody evicted it meanwhile.
+            let Some(name) = self.find_place(hash).await? else {
+                return Ok(None);
+            };
+            self.blobs.put_back(&name).await?;
+            ensure!(self.blobs.exists(&name).await?, "attachment store busy");
             header.status = Status::Available;
             let mut batch = Commit::default();
             batch
@@ -557,11 +644,14 @@ impl Service {
             }
         }
     }
-    fn aside(hash: &str) -> Path {
-        Path::from(format!("removed/{hash}"))
-    }
     /// Remove the bytes of an upload that did not become a file.
-    pub(crate) async fn take_back(&self, hash: &str) -> Result<()> {
+    pub(crate) async fn take_back(&self, hash: &str, name: &str) -> Result<()> {
+        if self.own_names {
+            if self.is_known(name).await? {
+                return Ok(());
+            }
+            return self.blobs.delete(name).await;
+        }
         let store = self.reactor.store();
         let note = store.get(UNUSED, hash).await?;
         let current = store.get(HEADER, hash).await?;
@@ -578,16 +668,19 @@ impl Service {
             Some(header) => batch.put(HEADER, hash, header),
             None => batch.delete(HEADER, hash),
         };
-        self.take_away(hash, batch).await?;
+        self.take_away(hash, batch, false).await?;
         Ok(())
     }
     /// Remove the bytes of a file that is not available. They move away first
     /// and can return, because another server can store the same file at any
     /// moment. The batch then conflicts, because it guards and changes the
     /// header.
-    async fn take_away(&self, hash: &str, batch: Commit) -> Result<bool> {
-        self.move_object(&self.location(hash), &Self::aside(hash))
-            .await?;
+    async fn take_away(&self, hash: &str, mut batch: Commit, at_once: bool) -> Result<bool> {
+        let name = self.find_place(hash).await?;
+        if let Some(name) = &name {
+            self.leave_place(&mut batch, hash, name, at_once).await?;
+            self.blobs.put_aside(name).await?;
+        }
         let removed = match self.reactor.store().commit(batch).await {
             Err(error) if error.is_conflict() => false,
             result => {
@@ -595,44 +688,12 @@ impl Service {
                 true
             }
         };
-        if removed {
-            self.delete_object(&Self::aside(hash)).await?;
-        } else {
-            self.put_back(hash).await?;
+        if let Some(name) = &name {
+            match removed {
+                true => self.discard(hash, &self.blobs.aside(name), at_once).await?,
+                false => self.blobs.put_back(name).await?,
+            }
         }
         Ok(removed)
-    }
-    async fn put_back(&self, hash: &str) -> Result<()> {
-        let target = self.location(hash);
-        match self.objects.head(&target).await {
-            Ok(_) => self.delete_object(&Self::aside(hash)).await,
-            Err(object_store::Error::NotFound { .. }) => {
-                self.move_object(&Self::aside(hash), &target).await
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-    async fn move_object(&self, from: &Path, to: &Path) -> Result<()> {
-        match self.objects.rename(from, to).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-    async fn delete_object(&self, path: &Path) -> Result<()> {
-        match self.objects.delete(path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-    /// Whether the bytes of a file that is about to become available are still
-    /// there. Ask after reading the revision of its header.
-    pub(crate) async fn ensure_stored(&self, hash: &str) -> Result<()> {
-        let found = self.objects.head(&self.location(hash)).await;
-        ensure!(
-            !matches!(found, Err(object_store::Error::NotFound { .. })),
-            "attachment store busy"
-        );
-        found?;
-        Ok(())
     }
 }
