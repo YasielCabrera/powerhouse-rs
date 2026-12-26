@@ -67,6 +67,15 @@ impl SyncManager {
         Ok(channel)
     }
     pub async fn touch(&self, subject: &Subject, input: Touch) -> Result<Touched> {
+        let mut tries = 0;
+        loop {
+            match self.touch_once(subject, input.clone()).await {
+                Err(error) if self.raced(&error, &mut tries).await => {}
+                result => return result,
+            }
+        }
+    }
+    async fn touch_once(&self, subject: &Subject, input: Touch) -> Result<Touched> {
         let _guard = self.lock(&Role::Serve.key(&input.id)).await;
         let requested = Channel::new(Role::Serve, &input, subject.clone())?;
         ensure!(self.access.read(subject, &requested.drive), hidden());
@@ -98,6 +107,15 @@ impl SyncManager {
         // Every operation is checked on its own.
         _peer_manifest_revision: Option<&str>,
     ) -> Result<bool> {
+        let mut tries = 0;
+        loop {
+            match self.push_once(subject, envelopes).await {
+                Err(error) if self.raced(&error, &mut tries).await => {}
+                result => return result,
+            }
+        }
+    }
+    async fn push_once(&self, subject: &Subject, envelopes: &[Envelope]) -> Result<bool> {
         let Some(first) = envelopes.first() else {
             return Ok(true);
         };
@@ -122,6 +140,15 @@ impl SyncManager {
         Ok(true)
     }
     pub async fn poll(&self, subject: &Subject, input: Poll) -> Result<Page> {
+        let mut tries = 0;
+        loop {
+            match self.poll_once(subject, input.clone()).await {
+                Err(error) if self.raced(&error, &mut tries).await => {}
+                result => return result,
+            }
+        }
+    }
+    async fn poll_once(&self, subject: &Subject, input: Poll) -> Result<Page> {
         let _guard = self.lock(&Role::Serve.key(&input.channel_id)).await;
         let mut channel = self.served(&input.channel_id, subject).await?;
         ensure!(
