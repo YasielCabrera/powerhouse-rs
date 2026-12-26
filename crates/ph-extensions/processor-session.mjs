@@ -247,7 +247,10 @@ export function processorSession({ create, call }) {
         if (typeof processor[method] === "function") await processor[method]();
       }
     }
-    if (method === "onDisconnect") driveRecords.clear();
+    if (method === "onDisconnect") {
+      driveRecords.clear();
+      processorFactory = undefined;
+    }
   }
 
   return {

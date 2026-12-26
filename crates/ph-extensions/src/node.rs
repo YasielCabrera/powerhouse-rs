@@ -59,9 +59,8 @@ async fn start(
         let session = Process::join(entry, options).await?;
         let (approved, database) = (approved.clone(), database.clone());
         let specifier = &entry.specifier;
-        let opened = link::open(
-            &session, entry, options, host, specifier, approved, database,
-        );
+        link::attach(&session, entry, options, host);
+        let opened = link::open(&session, entry, host, specifier, approved, database);
         match opened.await {
             Ok(description) => return Ok((session, description)),
             // Another export can have ended the process. The one that did

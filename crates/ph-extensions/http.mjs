@@ -124,8 +124,9 @@ function incoming(q, bytes, scope) {
         return;
       }
       // IncomingMessage initializes its consumption state on the first pull.
-      // Keep that hook while replacing the network source with the bridge.
-      start(size);
+      // Keep that hook while replacing the network source with the bridge. In
+      // an isolate it would end the request, because there is no network source.
+      if (navigator.userAgent !== "Cloudflare-Workers") start(size);
       local
         .run(scope, () => call("http.read"))
         .then(
@@ -148,6 +149,22 @@ function incoming(q, bytes, scope) {
     request.complete = true;
   }
   return request;
+}
+/** The body of the caller. Each platform can read this kind of stream. */
+function upload(scope) {
+  const { signal } = scope.controller;
+  return new ReadableStream({
+    start(body) {
+      const abort = () => body.error(new Error("Request cancelled"));
+      signal.addEventListener("abort", abort, { once: true });
+    },
+    async pull(body) {
+      const encoded = await local.run(scope, () => call("http.read"));
+      if (signal.aborted) return;
+      if (encoded === null) body.close();
+      else body.enqueue(new Uint8Array(Buffer.from(encoded, "base64")));
+    },
+  });
 }
 async function sendBytes(scope, bytes) {
   const size = scope.transfer.chunk;
@@ -279,7 +296,7 @@ async function runRoute(q, user) {
     signal: scope.controller.signal,
   };
   if (q.transfer.upload) {
-    init.body = Readable.toWeb(req);
+    init.body = upload(scope);
     init.duplex = "half";
   } else if (
     spec.body !== "none" &&

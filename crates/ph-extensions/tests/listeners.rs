@@ -1,15 +1,17 @@
+use crate::support::{Place, on_each_host, root};
 use anyhow::{Result, ensure};
 use futures::StreamExt;
 use ph_api::{ApiBuilder, Host, Identity, Value, json};
-use ph_extensions::{NodeGraph, NodeOptions, PackageEntry};
+use ph_extensions::{NodeGraph, NodeOptions};
 use ph_sdk::{Action, Client, Propagation, Reactor, Relationship};
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
-#[tokio::test]
-async fn package_read_client_receives_scoped_live_changes_in_order() -> Result<()> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()?;
+on_each_host! {
+    package_read_client_receives_scoped_live_changes_in_order,
+}
+
+async fn package_read_client_receives_scoped_live_changes_in_order(place: Place) -> Result<()> {
+    let root = root();
     let tmp = tempfile::tempdir_in(root.join("target"))?;
     let path = tmp.path().join("watch.ts");
     std::fs::write(
@@ -64,7 +66,7 @@ async fn package_read_client_receives_scoped_live_changes_in_order() -> Result<(
       }
     });"#,
     )?;
-    let entry = PackageEntry::trusted(path.to_str().unwrap(), "Watch", "subgraph", json!({}));
+    let entry = place.entry(path.to_str().unwrap(), "Watch", "subgraph", json!({}))?;
     let graph = NodeGraph::open(
         entry,
         NodeOptions {

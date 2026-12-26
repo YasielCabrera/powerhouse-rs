@@ -6,8 +6,8 @@ import {
 } from "@powerhousedao/reactor-api";
 import { ph } from "document-model";
 
-// An open timer must not hold up the import.
-setInterval(() => {}, 60_000);
+// An open timer must not hold up the import. A Worker cannot have one here.
+if (navigator.userAgent !== "Cloudflare-Workers") setInterval(() => {}, 60_000);
 
 const Builder = ph.object("Builder", {
   fields: { id: ph.ID({ required: true }), name: ph.String() },

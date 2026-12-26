@@ -15,6 +15,7 @@ mod entry;
 mod factory;
 mod guest;
 mod host;
+pub mod isolate;
 mod link;
 #[cfg(feature = "native")]
 mod node;

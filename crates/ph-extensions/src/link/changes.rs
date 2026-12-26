@@ -49,6 +49,7 @@ impl Watched {
         Ok(())
     }
     /// Whether the process listens to anything.
+    #[cfg(feature = "native")]
     pub fn any(&self) -> bool {
         !self.state().paths.is_empty()
     }
@@ -88,7 +89,10 @@ pub(super) fn forward(connection: &Arc<Connection>, host: &ph_api::Host, limit: 
                 return;
             };
             let request = json!({"method":"changed","sources":sources});
-            let notice = connection.exchange(request, None, false, None);
+            let notice = async {
+                let _turn = connection.turn().await?;
+                connection.exchange(request, None, false, None).await
+            };
             let failure = match ph_rt::time::timeout(limit, notice).await {
                 Ok(Ok(_)) => continue,
                 Ok(Err(error)) => format!("{error:#}"),

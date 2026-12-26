@@ -1,27 +1,28 @@
 use anyhow::Result;
 use ph_api::Host;
-use ph_extensions::{Node, NodeOptions, NodeProcessor, PackageEntry, Runner, Value, json};
+use ph_extensions::{Node, NodeOptions, NodeProcessor, Runner, Value, json};
 use ph_sdk::{Action, Client, Reactor, system_models};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
+use crate::support::{Place, on_each_host, root};
+
+on_each_host! {
+    standard_factory_delivers_per_drive_filters_snapshots_and_recovers,
+    install_on_empty_reactor_keeps_the_original_current_boundary,
 }
-async fn open(reactor: &Reactor, output: &Path) -> Result<(Runner, Node)> {
+
+async fn open(place: Place, reactor: &Reactor, output: &Path) -> Result<(Runner, Node)> {
     let options = NodeOptions {
         project_root: root(),
         output: ph_extensions::Output::Print,
         ..Default::default()
     };
-    let entry = PackageEntry::trusted(
+    let entry = place.entry(
         "./interop/processor.ts",
         "processorFactory",
         "processor",
         json!({"allowDispatch":true,"config":{"output":output}}),
-    );
+    )?;
     let processor = NodeProcessor::open(entry, options)
         .await?
         .with_host(Host::open(reactor.clone()))
@@ -46,8 +47,9 @@ fn set(goal: &str) -> Action {
     Action::new("SET_GOAL", json!({"goal":goal}))
 }
 
-#[tokio::test]
-async fn standard_factory_delivers_per_drive_filters_snapshots_and_recovers() -> Result<()> {
+async fn standard_factory_delivers_per_drive_filters_snapshots_and_recovers(
+    place: Place,
+) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let output = tmp.path().join("log.jsonl");
     let mut registry = ph_examples::registry()?;
@@ -63,7 +65,7 @@ async fn standard_factory_delivers_per_drive_filters_snapshots_and_recovers() ->
     client.apply(&other.key(), set("unrelated")).await?;
     client.apply(&file.key(), set("first")).await?;
     client.apply(&file.key(), set("last")).await?;
-    let (runner, node) = open(&reactor, &output).await?;
+    let (runner, node) = open(place, &reactor, &output).await?;
     runner.catch_up().await?;
     let log = events(&output);
     // A document outside the drive arrives as well.
@@ -92,7 +94,7 @@ async fn standard_factory_delivers_per_drive_filters_snapshots_and_recovers() ->
         5
     );
     client.apply(&file.key(), set("offline")).await?;
-    let (runner, node) = open(&reactor, &output).await?;
+    let (runner, node) = open(place, &reactor, &output).await?;
     runner.catch_up().await?;
     assert_eq!(goals(&events(&output), "current"), ["mirror", "offline"]);
     // A link delivers nothing of the document again.
@@ -116,14 +118,13 @@ async fn standard_factory_delivers_per_drive_filters_snapshots_and_recovers() ->
     Ok(())
 }
 
-#[tokio::test]
-async fn install_on_empty_reactor_keeps_the_original_current_boundary() -> Result<()> {
+async fn install_on_empty_reactor_keeps_the_original_current_boundary(place: Place) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let output = tmp.path().join("log.jsonl");
     let mut registry = ph_examples::registry()?;
     system_models::register(&mut registry)?;
     let reactor = Reactor::memory(registry)?;
-    let (runner, node) = open(&reactor, &output).await?;
+    let (runner, node) = open(place, &reactor, &output).await?;
     assert_eq!(runner.catch_up().await?.ordinal, 0);
     node.close().await?;
     let client = Client::new(reactor.clone());
@@ -133,11 +134,11 @@ async fn install_on_empty_reactor_keeps_the_original_current_boundary() -> Resul
         .create(ph_examples::SPRINT, "Flight", None)
         .await?;
     client.apply(&file.key(), set("first edit")).await?;
-    let (runner, node) = open(&reactor, &output).await?;
+    let (runner, node) = open(place, &reactor, &output).await?;
     runner.catch_up().await?;
     assert_eq!(goals(&events(&output), "current"), ["first edit"]);
     node.close().await?;
-    let (runner, node) = open(&reactor, &output).await?;
+    let (runner, node) = open(place, &reactor, &output).await?;
     runner.reset().await?;
     assert_eq!(
         events(&output)
