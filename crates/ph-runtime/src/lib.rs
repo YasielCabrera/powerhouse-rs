@@ -47,11 +47,8 @@ pub use management::{
     Approval, Approved, Available, Development, Installed, PackageChange, PackageInUse,
     PackageManager,
 };
-pub use network::Peer;
-#[cfg(feature = "native")]
-pub use network::{PeerSession, SyncReport};
+pub use network::{Peer, PeerSession, SyncReport};
 pub use ph_attachment_sync::TransferMode;
-#[cfg(feature = "native")]
 pub use ph_attachments as attachments;
 pub use ph_identity::{AppKey, Claims, Credentials};
 pub use ph_packages::{ModelLimits, PackageLimits};

@@ -20,7 +20,7 @@ ph-sync = { path = "../ph-sync" }
 ph-sync-graphql = { path = "../ph-sync-graphql" }
 ph-attachment-sync = { path = "../ph-attachment-sync" }
 futures = { workspace = true, optional = true }
-ph-attachments = { path = "../ph-attachments", optional = true }
+ph-attachments = { path = "../ph-attachments", default-features = false }
 ph-identity = { path = "../ph-identity", features = ["renown-http"] }
 ph-packages = { path = "../ph-packages" }
 ph-signing = { path = "../ph-signing" }
@@ -45,10 +45,10 @@ default = ["native", "postgres", "quickjs"]
 # local databases and the lease. Without it, `Runtime::assemble` is the start.
 native = [
     "dep:futures",
-    "dep:ph-attachments",
     "dep:ph-store-hypercore",
     "dep:ph-store-sqlite",
     "dep:thiserror",
+    "ph-attachments/native",
     "ph-identity/wallet",
     "tokio/net",
     "tokio/rt",
