@@ -2,16 +2,16 @@
 import type { IReactorProcessorHostModuleBase } from "@powerhousedao/reactor";
 import type { ProcessorRecord } from "@powerhousedao/shared/processors";
 import type { PHDocumentHeader } from "document-model";
-import { appendFileSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import { Sprint } from "./sprint.ts";
 export async function processorFactory(host: IReactorProcessorHostModuleBase) {
   if (host.processorApp !== "switchboard" || !host.host?.key)
     throw new Error("missing host metadata");
   const path = String(host.config?.get("output"));
   const emit = (record: object) =>
-    appendFileSync(path, JSON.stringify(record) + "\n");
+    appendFile(path, JSON.stringify(record) + "\n");
   return async function (drive: PHDocumentHeader): Promise<ProcessorRecord[]> {
-    emit({ drive: drive.id, event: "open" });
+    await emit({ drive: drive.id, event: "open" });
     const records: ProcessorRecord[] = [];
     for (const mode of [
       "exact",
@@ -33,10 +33,10 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
         processor: {
           clearScope: "log",
           async clear() {
-            emit({ event: "clear", drive: drive.id });
+            await emit({ event: "clear", drive: drive.id });
           },
           async onDisconnect() {
-            emit({ event: "close", drive: drive.id, mode });
+            await emit({ event: "close", drive: drive.id, mode });
           },
           async onOperations(operations) {
             for (const { operation, context } of operations) {
@@ -49,7 +49,7 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
                 (state && state.header.id !== context.documentId)
               )
                 throw new Error("state context mismatched");
-              emit({
+              await emit({
                 drive: drive.id,
                 event: operation.action.type,
                 mode,

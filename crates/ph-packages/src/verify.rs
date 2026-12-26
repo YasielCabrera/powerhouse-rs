@@ -95,6 +95,12 @@ impl VerifiedPackage {
             .ok_or_else(|| ModelError::Invalid(format!("unapproved artifact {path}")))
     }
 
+    /// The path and the bytes of each approved file, without the tree of npm.
+    pub fn files(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        let files = self.bytes.iter();
+        files.map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+    }
+
     /// Check the files again before a host starts that resolves its own
     /// imports. This reads all of them, so call it on a thread that may block.
     /// Callers at the same moment share one check.

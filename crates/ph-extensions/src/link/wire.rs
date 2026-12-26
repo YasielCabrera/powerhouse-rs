@@ -45,7 +45,6 @@ pub(crate) struct Route {
     /// It belongs to a subscription, or to listeners.
     pub stream: bool,
     /// The number of the subscription.
-    #[allow(dead_code)] // TODO(next commit)
     pub subscription: Option<u64>,
     pub part: u32,
     /// The memory for the calls of its part that wait.
@@ -147,7 +146,12 @@ pub(crate) trait Place: Send + Sync + 'static {
     fn leaves(&self, part: u32) -> bool;
     /// Whether it was the last one.
     fn left(&self, part: u32) -> bool;
+    /// Wait until the place may work. It works for as long as the answer stays.
+    async fn turn(&self) -> Result<Box<dyn std::any::Any + Send>> {
+        Ok(Box::new(()))
+    }
     /// Wait for the end. Returns whether another part can have caused it.
+    #[cfg(feature = "native")]
     async fn ended_by_another(&self, part: u32) -> bool;
 }
 

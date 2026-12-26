@@ -1,0 +1,112 @@
+// The connection of an isolate to the server. It is combined with session.mjs
+// into the main module of the isolate. `isolate-host.mjs` is the other side.
+//
+// The platform can drop an isolate at any time and start it again. So each
+// message names the session that opened the part, and a new isolate knows none.
+// A timer or a request that no call waits for ends with its call.
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { format } from "node:util";
+
+/** What belongs to the call that runs now: the server gives each request an
+ * object of its own, and only that one accepts the calls of the request. */
+const carrier = new AsyncLocalStorage();
+/** The session that opened the part of this isolate. */
+let session;
+let receive;
+
+const refused = (what, instead) => {
+  throw new Error(
+    `${what} is not supported by this host, because an isolate cannot wait inside a function that is not asynchronous. ${instead} See the package contract in docs/packages.md`,
+  );
+};
+const hostModels = () =>
+  refused(
+    "getDocumentModelModule",
+    "Import the model from the package, or change the document with its actions.",
+  );
+/** Open or close a listener of documents. The function that asked for it does
+ * not wait, so an error ends the stream or the request. */
+function documentFeed(method, args, fail) {
+  const scope = local.getStore();
+  const done = call(method, args).catch((error) => {
+    if (error instanceof RequestEnded) return;
+    if (!fail) throw error;
+    fail(error);
+  });
+  (scope.settling ??= []).push(done);
+  done.catch(() => {});
+}
+/** The call that runs now must not end before this. */
+const track = (work) => void carrier.getStore().work.push(work);
+const platform = {
+  async settled(scope) {
+    await Promise.all(scope.settling?.splice(0) ?? []);
+  },
+};
+/** Each file of the package is in this folder. */
+const resolveEntry = (path) => "./package/" + path;
+const prepareSources = () => undefined;
+const printer = async () => (await import("graphql")).print;
+
+function transmit(packet, line) {
+  const own = carrier.getStore();
+  const { id, call } = packet;
+  if (call === undefined) {
+    if (id) own.answer(line);
+    else own.work.push(own.server.note(line));
+    return;
+  }
+  const lost = (error) => {
+    const waiting = pending.get(call);
+    pending.delete(call);
+    waiting?.reject(error);
+  };
+  // An answer has its own way back, so nothing else can take it.
+  own.server.call(line).then((answer) => receive(JSON.parse(answer)), lost);
+}
+
+for (const level of ["debug", "log", "info", "warn", "error", "trace"])
+  console[level] = (...values) => {
+    const own = carrier.getStore();
+    // The platform has the output of code that no call runs.
+    own?.work.push(own.server.log(level, format(...values)).catch(() => {}));
+  };
+
+export default class extends WorkerEntrypoint {
+  /** Runs one request. Gives the text of the answer, or nothing if this isolate
+   * does not have the part of the session. */
+  async run(server, name, line) {
+    const envelope = JSON.parse(line);
+    const { id, request } = envelope;
+    if (request.method !== "open" && session !== name) {
+      // The code that should clean up is gone.
+      if (request.method === "close")
+        return JSON.stringify({ id, value: true });
+      return undefined;
+    }
+    receive ??= serve(async () => (await import("./part.js")).dispatch);
+    const work = [];
+    const answer = await new Promise((answer) =>
+      carrier.run({ server, answer, work }, async () => {
+        if (request.method === "open") {
+          // The program of the server started again and knows nothing of the
+          // earlier session. A request that comes meanwhile waits for this one.
+          session = undefined;
+          const old = parts.get(envelope.part);
+          parts.clear();
+          await old
+            ?.dispatch({ request: { method: "close" } })
+            .catch((error) =>
+              console.error("The package did not close:", error),
+            );
+        }
+        receive(envelope);
+        const cancelled = await server.cancelled().catch(() => false);
+        if (cancelled) receive({ id, cancel: true });
+      }),
+    );
+    if (request.method === "open" && parts.has(envelope.part)) session = name;
+    while (work.length) await work.shift();
+    return answer;
+  }
+}

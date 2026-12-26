@@ -76,6 +76,8 @@ async function openServices(req) {
       dialect = new HardenedPGliteDialect(embeddedDb);
     }
     database = createRelationalDb(new Kysely({ dialect: withAccess(dialect) }));
+  } else if (req.database?.missing) {
+    databaseProblem = req.database.missing;
   } else if (req.database) {
     try {
       database = await openDefaultDatabase(req.database);
@@ -125,7 +127,9 @@ function resource(name, method, input) {
   return call("resource", { name, method, input });
 }
 
-const analyticsOrigin = crypto.randomUUID();
+// A platform can refuse a random value while it loads the module.
+let origin;
+const analyticsOrigin = () => (origin ??= crypto.randomUUID());
 const listenerFailed = (error) =>
   console.error("A listener of analytics failed:", error);
 const analyticsListeners = new AnalyticsListeners({
@@ -136,7 +140,7 @@ const analyticsListeners = new AnalyticsListeners({
       method: "watch",
       path,
       on,
-      origin: analyticsOrigin,
+      origin: analyticsOrigin(),
     }),
   // Nobody waits for a listener, and it can work for longer than any request.
   run(work) {

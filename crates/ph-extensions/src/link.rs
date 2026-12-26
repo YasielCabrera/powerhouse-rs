@@ -17,8 +17,10 @@ use ph_api::RequestContext;
 use ph_sdk::CancellationToken;
 use std::{sync::Arc, time::Duration};
 pub(crate) use streams::open as subscribe;
+#[cfg(feature = "native")]
+pub(crate) use wire::Routes;
 pub use wire::{Frame, Kind};
-pub(crate) use wire::{Held, Place, Routes, Wire, number};
+pub(crate) use wire::{Held, Place, Wire, number};
 
 /// What a single request may reach while it runs.
 #[derive(Default)]
@@ -71,23 +73,31 @@ fn setup_context(host: &ph_api::Host, kind: &str) -> RequestContext {
     }
 }
 
-/// Start an export in its place, and wait for its description. `specifier` is
-/// its file there, and `approved` has the files that it may load.
-pub(crate) async fn open(
+/// Serve what its code does without a request, as soon as it has a place.
+pub(crate) fn attach(
     connection: &Arc<Connection>,
     entry: &PackageEntry,
     options: &NodeOptions,
+    host: Option<&ph_api::Host>,
+) {
+    // A piece has no analytics, and it must be idle between its calls.
+    let Some(host) = host.filter(|_| entry.kind() != "piece") else {
+        return;
+    };
+    let context = setup_context(host, entry.kind());
+    connection.serve_background(context, entry.kind() != "processor");
+    changes::forward(connection, host, options.timeout);
+}
+/// Start an export in its place, and wait for its description. `specifier` is
+/// its file there, and `approved` has the files that it may load.
+pub(crate) async fn open(
+    connection: &Connection,
+    entry: &PackageEntry,
     host: Option<&ph_api::Host>,
     specifier: &str,
     approved: Value,
     database: Value,
 ) -> Result<Value> {
-    // A piece has no analytics, and it must be idle between its calls.
-    if let Some(host) = host.filter(|_| entry.kind() != "piece") {
-        let context = setup_context(host, entry.kind());
-        connection.serve_background(context, entry.kind() != "processor");
-        changes::forward(connection, host, options.timeout);
-    }
     let setup = host.map(|h| setup_context(h, entry.kind()));
     let request = json!({
         "method":"open",

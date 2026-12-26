@@ -28,3 +28,4 @@ function readLines(input, line, end = () => {}) {
     input.off("data", read).off("end", end).pause();
   };
 }
+export { lines, readLines };

@@ -1,9 +1,10 @@
 //! What a package processor is promised: its own position per drive, the
 //! deletion as its last delivery, and batches in order.
+use crate::support::{Place, on_each_host};
 use anyhow::Result;
 use ph_api::Host;
 use ph_extensions::{
-    Commit, Node, NodeOptions, NodeProcessor, PackageEntry, Runner, Value, inspect_processors, json,
+    Commit, Node, NodeOptions, NodeProcessor, Runner, Value, inspect_processors, json,
 };
 use ph_identity::{Authorization, AuthorizationPolicy, Credentials};
 use ph_processors::{CancellationToken, Priority, stored_processors};
@@ -13,18 +14,40 @@ use std::{
     time::{Duration, Instant},
 };
 
+on_each_host! {
+    a_failing_record_does_not_stop_another_drive,
+    waiting_operations_arrive_in_batches_and_in_order,
+    a_document_without_its_model_does_not_hold_back_the_others,
+    a_parked_record_shows_its_error_and_a_retry_delivers_in_order,
+    a_factory_that_throws_stops_only_its_own_drive,
+    positions_of_the_previous_layout_neither_replay_nor_skip,
+    a_failed_deletion_stays_listed_until_a_retry_delivers_it,
+    deletions_and_purges_survive_a_restart_before_their_delivery,
+    a_document_closed_to_readers_still_reaches_the_processors,
+    a_dispatch_returns_before_its_write_is_projected,
+    a_refused_member_names_what_to_use_instead,
+    a_stopped_host_can_be_told_to_retry_or_replay,
+    a_misused_service_call_does_not_stop_another_drive,
+    a_drive_deleted_while_its_factory_fails_still_gets_its_deletion,
+    a_replay_keeps_every_deletion_that_is_owed,
+    a_factory_without_clear_is_not_cleared_and_keeps_what_it_owes,
+    new_edits_do_not_wait_for_a_paused_replay,
+}
+
 struct Bench {
+    place: Place,
     tmp: tempfile::TempDir,
     reactor: Reactor,
     client: Client,
 }
 impl Bench {
-    fn new() -> Result<Self> {
+    fn new(place: Place) -> Result<Self> {
         let mut registry = ph_examples::registry()?;
         system_models::register(&mut registry)?;
         registry.register(system_models::document_drive::model()?)?;
         let reactor = Reactor::memory(registry)?;
         Ok(Self {
+            place,
             tmp: tempfile::tempdir()?,
             client: Client::new(reactor.clone()),
             reactor,
@@ -70,7 +93,7 @@ impl Bench {
             .unwrap()
             .retain(|_, v| !v.is_null());
         let empty = extra["empty"] == true;
-        let entry = PackageEntry::trusted(
+        let entry = self.place.entry(
             if empty {
                 "./interop/everything.ts"
             } else {
@@ -79,7 +102,7 @@ impl Bench {
             "processorFactory",
             "processor",
             settings,
-        );
+        )?;
         let processor = NodeProcessor::open(entry, options)
             .await?
             .with_host(host)
@@ -166,9 +189,8 @@ async fn downgrade(b: &Bench, members: &[&Document]) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_failing_record_does_not_stop_another_drive() -> Result<()> {
-    let b = Bench::new()?;
+async fn a_failing_record_does_not_stop_another_drive(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, bad) = b.drive("One").await?;
     let (two, good) = b.drive("Two").await?;
     let (runner, node) = b.open().await?;
@@ -184,9 +206,8 @@ async fn a_failing_record_does_not_stop_another_drive() -> Result<()> {
     node.close().await
 }
 
-#[tokio::test]
-async fn waiting_operations_arrive_in_batches_and_in_order() -> Result<()> {
-    let b = Bench::new()?;
+async fn waiting_operations_arrive_in_batches_and_in_order(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, file) = b.drive("One").await?;
     let goals: Vec<_> = (0..500).map(|n| format!("goal {n}")).collect();
     for chunk in goals.chunks(50) {
@@ -208,9 +229,8 @@ async fn waiting_operations_arrive_in_batches_and_in_order() -> Result<()> {
     node.close().await
 }
 
-#[tokio::test]
-async fn a_document_without_its_model_does_not_hold_back_the_others() -> Result<()> {
-    let b = Bench::new()?;
+async fn a_document_without_its_model_does_not_hold_back_the_others(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, file) = b.drive("One").await?;
     let (two, other) = b.drive("Two").await?;
     let (runner, node) = b.open().await?;
@@ -248,9 +268,8 @@ async fn a_document_without_its_model_does_not_hold_back_the_others() -> Result<
     node.close().await
 }
 
-#[tokio::test]
-async fn a_parked_record_shows_its_error_and_a_retry_delivers_in_order() -> Result<()> {
-    let b = Bench::new()?;
+async fn a_parked_record_shows_its_error_and_a_retry_delivers_in_order(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, file) = b.drive("One").await?;
     let (runner, node) = b.open().await?;
     runner.catch_up().await?;
@@ -295,9 +314,8 @@ async fn a_parked_record_shows_its_error_and_a_retry_delivers_in_order() -> Resu
     node.close().await
 }
 
-#[tokio::test]
-async fn a_factory_that_throws_stops_only_its_own_drive() -> Result<()> {
-    let b = Bench::new()?;
+async fn a_factory_that_throws_stops_only_its_own_drive(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, first) = b.drive("One").await?;
     let (two, second) = b.drive("Two").await?;
     b.fail("refuse");
@@ -318,9 +336,8 @@ async fn a_factory_that_throws_stops_only_its_own_drive() -> Result<()> {
     node.close().await
 }
 
-#[tokio::test]
-async fn positions_of_the_previous_layout_neither_replay_nor_skip() -> Result<()> {
-    let b = Bench::new()?;
+async fn positions_of_the_previous_layout_neither_replay_nor_skip(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, file) = b.drive("One").await?;
     let (gone, _) = b.drive("Gone").await?;
     b.goal(&file, "old").await?;
@@ -365,9 +382,8 @@ async fn positions_of_the_previous_layout_neither_replay_nor_skip() -> Result<()
     node.close().await
 }
 
-#[tokio::test]
-async fn a_failed_deletion_stays_listed_until_a_retry_delivers_it() -> Result<()> {
-    let b = Bench::new()?;
+async fn a_failed_deletion_stays_listed_until_a_retry_delivers_it(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, _) = b.drive("One").await?;
     let (runner, node) = b.open().await?;
     runner.catch_up().await?;
@@ -396,9 +412,8 @@ async fn a_failed_deletion_stays_listed_until_a_retry_delivers_it() -> Result<()
     node.close().await
 }
 
-#[tokio::test]
-async fn deletions_and_purges_survive_a_restart_before_their_delivery() -> Result<()> {
-    let b = Bench::new()?;
+async fn deletions_and_purges_survive_a_restart_before_their_delivery(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, _) = b.drive("One").await?;
     let (two, file) = b.drive("Two").await?;
     let (three, _) = b.drive("Three").await?;
@@ -442,9 +457,8 @@ async fn deletions_and_purges_survive_a_restart_before_their_delivery() -> Resul
     node.close().await
 }
 
-#[tokio::test]
-async fn a_document_closed_to_readers_still_reaches_the_processors() -> Result<()> {
-    let b = Bench::new()?;
+async fn a_document_closed_to_readers_still_reaches_the_processors(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, file) = b.drive("One").await?;
     let admin = "0x000000000000000000000000000000000000aaaa";
     let policies = [
@@ -489,9 +503,8 @@ async fn a_document_closed_to_readers_still_reaches_the_processors() -> Result<(
     node.close().await
 }
 
-#[tokio::test]
-async fn a_dispatch_returns_before_its_write_is_projected() -> Result<()> {
-    let b = Bench::new()?;
+async fn a_dispatch_returns_before_its_write_is_projected(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, file) = b.drive("One").await?;
     let host = Host::open(b.reactor.clone());
     let (runner, node) = b
@@ -529,8 +542,7 @@ async fn a_dispatch_returns_before_its_write_is_projected() -> Result<()> {
     node.close().await
 }
 
-#[tokio::test]
-async fn a_refused_member_names_what_to_use_instead() -> Result<()> {
+async fn a_refused_member_names_what_to_use_instead(place: Place) -> Result<()> {
     let cases = [
         ("dispatch", "allowDispatch: true"),
         (
@@ -540,11 +552,14 @@ async fn a_refused_member_names_what_to_use_instead() -> Result<()> {
         ("read model search", "host.relationalDb"),
         (
             "database",
-            "relationalDb is not supported by this host. Give",
+            match place {
+                Place::Node => "relationalDb is not supported by this host. Give",
+                Place::Isolate => "has no database for the tables of packages",
+            },
         ),
     ];
     for (goal, hint) in cases {
-        let b = Bench::new()?;
+        let b = Bench::new(place)?;
         let (one, file) = b.drive("One").await?;
         let host = Host::open(b.reactor.clone());
         let (runner, node) = b.open_with(host, json!({"allowDispatch":false})).await?;
@@ -559,9 +574,8 @@ async fn a_refused_member_names_what_to_use_instead() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_stopped_host_can_be_told_to_retry_or_replay() -> Result<()> {
-    let b = Bench::new()?;
+async fn a_stopped_host_can_be_told_to_retry_or_replay(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, file) = b.drive("One").await?;
     b.fail("poison");
     b.goal(&file, "first").await?;
@@ -602,9 +616,8 @@ async fn a_stopped_host_can_be_told_to_retry_or_replay() -> Result<()> {
     node.close().await
 }
 
-#[tokio::test]
-async fn a_misused_service_call_does_not_stop_another_drive() -> Result<()> {
-    let b = Bench::new()?;
+async fn a_misused_service_call_does_not_stop_another_drive(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, bad) = b.drive("One").await?;
     let (two, good) = b.drive("Two").await?;
     let host = Host::open(b.reactor.clone());
@@ -632,10 +645,11 @@ async fn a_misused_service_call_does_not_stop_another_drive() -> Result<()> {
     node.close().await
 }
 
-#[tokio::test]
-async fn a_drive_deleted_while_its_factory_fails_still_gets_its_deletion() -> Result<()> {
+async fn a_drive_deleted_while_its_factory_fails_still_gets_its_deletion(
+    place: Place,
+) -> Result<()> {
     for switch in ["refuse", "invalid"] {
-        let b = Bench::new()?;
+        let b = Bench::new(place)?;
         let (one, _) = b.drive("One").await?;
         let (two, file) = b.drive("Two").await?;
         b.fail(switch);
@@ -659,10 +673,9 @@ async fn a_drive_deleted_while_its_factory_fails_still_gets_its_deletion() -> Re
     Ok(())
 }
 
-#[tokio::test]
-async fn a_replay_keeps_every_deletion_that_is_owed() -> Result<()> {
+async fn a_replay_keeps_every_deletion_that_is_owed(place: Place) -> Result<()> {
     for single in [true, false] {
-        let b = Bench::new()?;
+        let b = Bench::new(place)?;
         let (one, file) = b.drive("One").await?;
         let (two, _) = b.drive("Two").await?;
         let (runner, node) = b.open().await?;
@@ -698,9 +711,8 @@ async fn a_replay_keeps_every_deletion_that_is_owed() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_factory_without_clear_is_not_cleared_and_keeps_what_it_owes() -> Result<()> {
-    let b = Bench::new()?;
+async fn a_factory_without_clear_is_not_cleared_and_keeps_what_it_owes(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, file) = b.drive("One").await?;
     let (runner, node) = b.open().await?;
     runner.catch_up().await?;
@@ -720,9 +732,8 @@ async fn a_factory_without_clear_is_not_cleared_and_keeps_what_it_owes() -> Resu
     node.close().await
 }
 
-#[tokio::test]
-async fn new_edits_do_not_wait_for_a_paused_replay() -> Result<()> {
-    let b = Bench::new()?;
+async fn new_edits_do_not_wait_for_a_paused_replay(place: Place) -> Result<()> {
+    let b = Bench::new(place)?;
     let (one, file) = b.drive("One").await?;
     let (runner, node) = b.open().await?;
     b.goal(&file, "old").await?;
@@ -764,7 +775,7 @@ async fn new_edits_do_not_wait_for_a_paused_replay() -> Result<()> {
 /// with that operation. So the work must not grow with the drive's history.
 /// The first `before` of the 1,000 documents are there when the package starts.
 async fn stay_close_while_a_drive_grows(kind: &str, before: usize) -> Result<()> {
-    let b = Bench::new()?;
+    let b = Bench::new(Place::Node)?;
     let drive = b.client.create_named(kind, "Growing").await?;
     let layout = ph_sdk::DriveLayout::read(&drive)?;
     let mut links = vec![];

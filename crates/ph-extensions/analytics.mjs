@@ -80,7 +80,8 @@ export class AnalyticsListeners {
   }
 }
 
-/** `origin` names this process, so that the host does not notify it, too. */
+/** `origin` gives the name of this process, so that the host does not notify it,
+ * too. */
 export function analyticsAdapter(
   resource,
   listeners = new AnalyticsListeners(),
@@ -96,7 +97,7 @@ export function analyticsAdapter(
   const analyticsStore = Object.freeze({
     async addSeriesValues(inputs) {
       await resource("analytics", "add", {
-        origin,
+        origin: origin?.(),
         rows: inputs.map((v) => {
           const meta = v.dimensionMetadata;
           const dimensions = Object.fromEntries(
@@ -138,7 +139,7 @@ export function analyticsAdapter(
     },
     async clearSeriesBySource(source, cleanUpDimensions = false) {
       const count = await resource("analytics", "clear", {
-        origin,
+        origin: origin?.(),
         source: asPath(source),
         cleanUpDimensions,
       });

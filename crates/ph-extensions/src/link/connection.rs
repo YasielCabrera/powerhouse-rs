@@ -161,10 +161,15 @@ impl Connection {
     pub(crate) fn package(&self) -> Option<&str> {
         self.owner.as_deref()
     }
-    pub(super) fn background(&self) -> u64 {
+    /// See [`Place::turn`].
+    pub(super) async fn turn(&self) -> Result<Box<dyn std::any::Any + Send>> {
+        self.place.turn().await
+    }
+    pub(crate) fn background(&self) -> u64 {
         self.background
     }
     /// Whether the process ended, and maybe not because of this part.
+    #[cfg(feature = "native")]
     pub(crate) async fn lost_to_another(&self) -> bool {
         !self.alive() && self.place.ended_by_another(self.part).await
     }

@@ -506,6 +506,8 @@ async function dispatch({ request: q, user, write }) {
       await (graph ?? component)?.onDisconnect?.();
       await closeServices();
       // An isolate can open this part once more.
+      listeners.clear();
+      subscriptions.clear();
       handlers.length = 0;
       endpoints.clear();
       analyticsListeners.clear();

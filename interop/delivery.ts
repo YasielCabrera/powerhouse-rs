@@ -6,23 +6,25 @@ import {
   type ProcessorRecord,
 } from "@powerhousedao/shared/processors";
 import type { PHDocumentHeader } from "document-model";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFile, readFile } from "node:fs/promises";
 import { Sprint } from "./sprint.ts";
 
 export async function processorFactory(host: IReactorProcessorHostModuleBase) {
   const path = String(host.config?.get("output"));
   const emit = (record: object) =>
-    appendFileSync(path, JSON.stringify(record) + "\n");
-  emit({ event: "host", ...host.host });
+    appendFile(path, JSON.stringify(record) + "\n");
+  /** What the test wrote into a switch, or nothing without the file. */
+  const read = (name: string) =>
+    readFile(path + "." + name, "utf8").catch(() => undefined);
+  await emit({ event: "host", ...host.host });
   return async function (drive: PHDocumentHeader): Promise<ProcessorRecord[]> {
-    emit({ event: "open", drive: drive.id, name: drive.name });
+    await emit({ event: "open", drive: drive.id, name: drive.name });
     // A switch names the drive that it is for, or is empty for all.
-    const fails = (name: string) => {
-      const file = path + "." + name;
-      if (!existsSync(file)) return false;
-      return [drive.name, ""].includes(readFileSync(file, "utf8"));
+    const fails = async (name: string) => {
+      const value = await read(name);
+      return value !== undefined && [drive.name, ""].includes(value);
     };
-    if (existsSync(path + ".refuse") && drive.name !== "Two")
+    if ((await read("refuse")) !== undefined && drive.name !== "Two")
       throw new Error("no processors for this drive");
     const record = (
       id: string,
@@ -34,10 +36,10 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
       replayState: "exact",
       processor: {
         async onDisconnect() {
-          emit({ event: "close", drive: drive.id, id });
+          await emit({ event: "close", drive: drive.id, id });
         },
         async onOperations(operations) {
-          emit({
+          await emit({
             event: "batch",
             drive: drive.id,
             id,
@@ -47,11 +49,11 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
             const { type, input } = operation.action;
             const goal = (input as { goal?: string }).goal;
             const removed = deletedDocumentId({ operation, context });
-            if (goal === "poison" && fails("poison"))
+            if (goal === "poison" && (await fails("poison")))
               throw new Error("poisoned by " + id);
-            if (removed && fails("keep"))
+            if (removed && (await fails("keep")))
               throw new Error("could not erase " + removed);
-            emit({
+            await emit({
               event: type,
               drive: drive.id,
               id,
@@ -67,10 +69,10 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
                 "main",
                 [Sprint.actions.setGoal({ goal: "dispatched" })],
               );
-              emit({ event: "dispatched", id, status: job.status });
+              await emit({ event: "dispatched", id, status: job.status });
               if (goal === "dispatch") continue;
               const done = await host.read.waitForJob(job.id);
-              emit({ event: "settled", id, status: done.status });
+              await emit({ event: "settled", id, status: done.status });
             }
             if (drive.name === "Two") continue;
             // Finishes after the handler has already returned.
@@ -85,7 +87,7 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
         },
       },
     });
-    if (existsSync(path + ".invalid") && drive.name !== "Two")
+    if ((await read("invalid")) !== undefined && drive.name !== "Two")
       return [{ ...record("content", []), id: 5 as unknown as string }];
     const records = [
       record("content", ["global"]),
