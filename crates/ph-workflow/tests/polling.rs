@@ -69,6 +69,9 @@ impl Mailbox {
             "connectionId":"friday","config":{"file":self.file(),"pollEverySeconds":3600}})
     }
     async fn engine(&self, trigger: Value, policy: Value) -> Result<Engine> {
+        self.engines(&["mail"], trigger, policy).await
+    }
+    async fn engines(&self, ids: &[&str], trigger: Value, policy: Value) -> Result<Engine> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let options = NodeOptions {
             project_root: root.join("../..").canonicalize()?,
@@ -81,9 +84,7 @@ impl Mailbox {
         let access = Access::new(BTreeMap::new(), || anyhow::bail!("no identity"));
         let work = json!({"id":"work","key":"work","actionName":"work","pieceName":"example",
             "pieceVersion":"1","config":{}});
-        let mut flow = flow("mail", trigger, vec![work])?;
-        flow.policy = serde_json::from_value(policy)?;
-        Builder::new(self.store.clone())
+        let mut builder = Builder::new(self.store.clone())
             .limits(Limits {
                 lease_ms: self.lease_ms,
                 ..Default::default()
@@ -91,9 +92,13 @@ impl Mailbox {
             .secrets(Connections)
             .piece(entry, options, access)
             .await?
-            .action("example", "1", "work", Gate(self.gate.clone()))?
-            .workflow(flow)?
-            .build()
+            .action("example", "1", "work", Gate(self.gate.clone()))?;
+        for id in ids {
+            let mut flow = flow(id, trigger.clone(), vec![work.clone()])?;
+            flow.policy = serde_json::from_value(policy.clone())?;
+            builder = builder.workflow(flow)?;
+        }
+        builder.build()
     }
     /// Leave a position as an earlier version stored it.
     async fn lose_position(&self, engine: &Engine, bad: Value) -> Result<()> {
@@ -304,5 +309,105 @@ async fn a_server_that_stops_during_the_repair_of_a_position_goes_on() -> Result
     mailbox.has(&[("later", json!(at))])?;
     engine.poll_now("mail").await?;
     assert_eq!(mails(&engine).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_poll_by_command_leaves_the_rest_to_the_scheduler() -> Result<()> {
+    use ph_extensions::Task;
+    let mailbox = Mailbox::new()?;
+    let policy = json!({"concurrency":"SINGLETON"});
+    let engine = mailbox.engine(mailbox.trigger(), policy).await?;
+    let stop = ph_extensions::CancellationToken::new();
+    let task = tokio::spawn({
+        let (engine, stop) = (engine.clone(), stop.clone());
+        async move { Task::run(&engine, stop).await }
+    });
+    until("the trigger", async || {
+        let source = mailbox.store.get("workflow.sources", "mail").await?;
+        let source = source.value.unwrap_or_default();
+        Ok((source["status"] == "ENABLED").then_some(()))
+    })
+    .await?;
+    let start = mailbox.now().await?;
+    mailbox.has(&[("a", json!(start + 1)), ("b", json!(start + 2))])?;
+    // The slot of the trigger is in an hour. One mail starts a run, and the
+    // other one waits for its end.
+    engine.poll_now("mail").await?;
+    mailbox.gate.add_permits(9);
+    until("both mails", async || {
+        let mails = mails(&engine).await?;
+        let ended = mails.iter().filter(|(_, status)| status.terminal());
+        Ok((ended.count() == 2).then_some(()))
+    })
+    .await?;
+    stop.cancel();
+    task.await?
+}
+
+/// Three workflows with a mailbox each, served one at a time.
+#[tokio::test]
+async fn passes_of_one_trigger_find_the_same_mails_as_the_loop() -> Result<()> {
+    use ph_extensions::Task;
+    use ph_rt::duty::{Budget, Next};
+    let mut found = vec![];
+    for small in [false, true] {
+        let mailbox = Mailbox::new()?;
+        let engine = mailbox
+            .engines(&["mail", "post", "news"], mailbox.trigger(), json!({}))
+            .await?;
+        let mut duties = engine.duties().into_iter();
+        let duty = duties.find(|duty| duty.name() == "workflows/triggers");
+        let duty = duty.context("duty")?;
+        let pass = async || -> Result<Next> {
+            if !small {
+                engine.tick().await?;
+                return Ok(Next::Change(None));
+            }
+            let mut passes = 0;
+            loop {
+                passes += 1;
+                assert!(passes < 50, "it does not end");
+                let next = duty.pass(&Budget::new(1, 1)).await?;
+                if next != Next::Now {
+                    assert_eq!(passes, 3);
+                    return Ok(next);
+                }
+            }
+        };
+        let next = pass().await?;
+        if small {
+            // The next poll is in an hour.
+            let wait = next.at().context("time")?;
+            let wait = wait.duration_since(std::time::SystemTime::now())?;
+            assert!((3500..=3600).contains(&wait.as_secs()), "{wait:?}");
+        }
+        let start = mailbox.now().await?;
+        mailbox.has(&[("a", json!(start + 1)), ("b", json!(start + 2))])?;
+        let rows = mailbox.store.scan("workflow.sources", "", None, 9).await?;
+        assert_eq!(rows.len(), 3);
+        let mut batch = Commit::default();
+        for row in rows {
+            let mut source = row.value;
+            source["next"] = json!(1);
+            batch.put("workflow.sources", row.key, source);
+        }
+        mailbox.store.commit(batch).await?;
+        mailbox.gate.add_permits(9);
+        if small {
+            // A look after a change waits for a second.
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        }
+        pass().await?;
+        let runs = engine.list(None, 100).await?;
+        let mut runs: Vec<_> = runs
+            .iter()
+            .map(|run| (run.workflow_id.clone(), run.trigger["id"].clone()))
+            .collect();
+        runs.sort_by_key(|run| format!("{run:?}"));
+        found.push(runs);
+    }
+    assert_eq!(found[0].len(), 6);
+    assert_eq!(found[0], found[1]);
     Ok(())
 }

@@ -4,6 +4,7 @@
 use crate::{Definition, Engine, Policy, Result, Run, Value, Workflow, digest, json};
 use anyhow::{Context, bail, ensure};
 use ph_api::{Host, RequestContext};
+use ph_rt::duty::Changes;
 use ph_sdk::{
     Action, Document, DocumentKey, Filter, GLOBAL, Subject,
     reactor::{event_row, is_replay},
@@ -23,7 +24,7 @@ use tokio::{sync::Mutex, time::Instant};
 const UNSIGNED: &str = "The workflow was published unsigned or by the Switchboard itself, so it gets no reactor access while auth enforcement is on; publish it signed in";
 /// Permissions, groups and the rules of a document can change without an
 /// event that this server looks at.
-const RECHECK: Duration = Duration::from_secs(60);
+pub(crate) const RECHECK: Duration = Duration::from_secs(60);
 /// The longest time for a record of the server on a document.
 const RECORD: Duration = Duration::from_secs(10);
 pub(crate) const UNBOUND: &str = "This step needs reactor access; bind a reactor connection";
@@ -171,6 +172,10 @@ impl Documents {
             bail!("{denial}");
         }
         entry.flow.clone().context("Publish the workflow first")
+    }
+    /// Tells when the documents of the workflows can have changed.
+    pub fn changes(&self) -> &Changes {
+        self.0.host.reactor.growth()
     }
     /// Nothing of an erased document may stay in memory.
     pub fn forget(&self, id: &str) {
@@ -323,6 +328,11 @@ impl Documents {
             Some(denial) => bail!("{denial}"),
             None => Ok(()),
         }
+    }
+    /// The workflows that may not run now. That can change without news.
+    pub fn denied(&self) -> BTreeSet<String> {
+        let denials = self.0.denials.read().unwrap_or_else(poisoned);
+        denials.keys().cloned().collect()
     }
     fn record(&self, entry: &Entry, denial: Option<String>) {
         let mut denials = self.0.denials.write().unwrap_or_else(poisoned);
@@ -645,14 +655,25 @@ impl Engine {
             .checked
             .is_none_or(|(at, seen)| at.elapsed() > RECHECK || seen != version);
         if recheck || old {
-            for entry in docs.entries().values() {
-                if self.store.is_purged(&entry.id).await? {
-                    docs.forget(&entry.id);
-                    continue;
+            let denied = docs.denied();
+            let checked = async {
+                for entry in docs.entries().values() {
+                    if self.store.is_purged(&entry.id).await? {
+                        docs.forget(&entry.id);
+                        continue;
+                    }
+                    let denial = docs.check(entry).await?;
+                    docs.record(entry, denial);
                 }
-                let denial = docs.check(entry).await?;
-                docs.record(entry, denial);
+                Ok::<_, anyhow::Error>(())
             }
+            .await;
+            // Also after an error, because the next check finds no difference.
+            if docs.denied() != denied {
+                self.wake.notify_one();
+                self.sources_wake.notify_one();
+            }
+            checked?;
             place.checked = Some((Instant::now(), version));
         }
         Ok(())

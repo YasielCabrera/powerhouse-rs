@@ -194,6 +194,8 @@ impl Engine {
                 .guard(POOL, "slots", revision)
                 .put(POOL, "slots", json!(pool));
             self.store.commit(batch).await?;
+            // A place can be free now, and a caller waits for its message.
+            self.wake.notify_one();
             let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
             answers.retain(|(run, _), _| !runs.contains(run));
         }

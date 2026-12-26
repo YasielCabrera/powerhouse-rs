@@ -201,6 +201,11 @@ impl Budget {
         let left = u32::try_from(self.rows.load(Relaxed)).unwrap_or(u32::MAX);
         most.min(left).max(1)
     }
+    /// The items to begin with at once: at most `most`, and at least one.
+    pub fn batch(&self, most: usize) -> usize {
+        let left = usize::try_from(self.items.load(Relaxed)).unwrap_or(usize::MAX);
+        most.min(left).max(1)
+    }
     /// Whether the pass has to end. If work is left, the duty returns
     /// [`Next::Now`].
     pub fn spent(&self) -> bool {

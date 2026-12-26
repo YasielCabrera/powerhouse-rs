@@ -14,16 +14,17 @@ use crate::{
 };
 use anyhow::{Context, bail, ensure};
 use futures::future::BoxFuture;
-use ph_extensions::{CancellationToken, Task, async_trait};
+use ph_extensions::CancellationToken;
+use ph_rt::time::Instant;
 use ph_sdk::reactor::{Observation, Observer, is_outage};
 use ph_store::{Lease, Store};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{sync::Notify, task::JoinSet, time::Instant};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 /// The names that TypeScript gives to runs that were stopped.
@@ -178,6 +179,9 @@ pub struct Engine {
     pub(crate) memory: crate::sealed::Memory,
     pub(crate) answers: crate::sealed::Answers,
     pub(crate) resting: crate::resting::Resting,
+    /// Ends the hook of a trigger. Its items were not committed, so the next
+    /// start polls or delivers again.
+    pub(crate) ending: CancellationToken,
 }
 pub struct Builder(pub(crate) Engine, Option<ph_api::Host>);
 impl Builder {
@@ -204,6 +208,7 @@ impl Builder {
             memory: Default::default(),
             answers: Default::default(),
             resting: Default::default(),
+            ending: CancellationToken::new(),
         };
         Self(engine, None)
     }
@@ -394,6 +399,7 @@ impl Engine {
         loop {
             tokio::select! {
                 result = &mut work => return Ok(result.ok()),
+                _ = self.ending.cancelled() => bail!("the server stops"),
                 _ = tokio::time::sleep(Duration::from_millis(self.limits.lease_ms / 3)) => {
                     self.renew(lease).await?;
                 }
@@ -420,7 +426,7 @@ impl Engine {
     }
     /// Stops between steps when `stop` is cancelled. The run stays active and
     /// the next start goes on with it.
-    async fn drive_until(&self, id: &str, stop: &CancellationToken) -> Result<Status> {
+    pub(crate) async fn drive_until(&self, id: &str, stop: &CancellationToken) -> Result<Status> {
         let status = self.state(id).await?.status;
         if status.terminal() {
             return Ok(status);
@@ -1227,10 +1233,23 @@ impl Engine {
     pub async fn tick(&self) -> Result<usize> {
         use futures::{StreamExt, stream};
         self.follow().await?;
-        let mut results = self.schedules(|_| false).await?;
+        let parked = self.parked().await?;
+        let mut results = vec![];
+        for flow in self.scheduled() {
+            results.push(self.schedule_of(&flow, &parked, |_| false).await);
+        }
         self.sources().await?;
-        results.extend(self.callbacks(|_| false).await?);
-        let due = self.due(&self.cancellations().await?).await?;
+        let mut after = None;
+        loop {
+            let (told, next) = self.callbacks(after, 128, |_| false).await?;
+            results.extend(told.into_iter().map(Some));
+            match next {
+                None => break,
+                next => after = next,
+            }
+        }
+        let now = self.store.now_ms().await?;
+        let due = self.due(&self.cancellations().await?, now).await?;
         let count = due.len();
         let errors = stream::iter(due)
             .map(|id| async move {
@@ -1242,7 +1261,7 @@ impl Engine {
             .filter_map(|r| async move { r.err() })
             .collect::<Vec<_>>()
             .await;
-        let failed = results.into_iter().filter_map(|(name, result)| {
+        let failed = results.into_iter().flatten().filter_map(|(name, result)| {
             let error = result.err()?;
             Some(error.context(format!("{name} failed")))
         });
@@ -1250,182 +1269,5 @@ impl Engine {
             return Err(error);
         }
         Ok(count)
-    }
-}
-#[async_trait]
-impl Task for Engine {
-    fn name(&self) -> &str {
-        "workflows"
-    }
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
-        tokio::join!(
-            self.work(&stop),
-            self.watch_sources(&stop),
-            self.clean(&stop)
-        );
-        Ok(())
-    }
-}
-/// Longest pause after repeated failures, such as an unreachable store.
-const MAX_PAUSE: Duration = Duration::from_secs(30);
-pub(crate) fn pause(failures: u32) -> Duration {
-    Duration::from_millis(500)
-        .saturating_mul(1 << failures.min(8))
-        .min(MAX_PAUSE)
-}
-/// What became of each schedule or callback, by its name.
-pub(crate) type Results = Vec<(String, Result<()>)>;
-/// Runs that this process drives. A long step in one never holds up another.
-#[derive(Default)]
-struct Active {
-    running: BTreeSet<String>,
-    /// Nothing to do until a slot is freed or a second has passed.
-    held: BTreeSet<String>,
-    /// Runs, schedules and callbacks, and when to try them again.
-    failing: BTreeMap<String, (u32, Instant)>,
-}
-impl Engine {
-    async fn work(&self, stop: &CancellationToken) {
-        let mut jobs = JoinSet::new();
-        let mut active = Active::default();
-        let mut failures = 0;
-        while !stop.is_cancelled() {
-            let next = match self.dispatch(&mut active, &mut jobs, stop).await {
-                Ok(()) => {
-                    failures = 0;
-                    Duration::from_secs(1)
-                }
-                Err(error) => {
-                    failures += 1;
-                    tracing::warn!(%error, "some workflow runs could not be started or continued");
-                    pause(failures)
-                }
-            };
-            tokio::select! {
-                _ = stop.cancelled() => {}
-                _ = self.wake.notified() => active.held.clear(),
-                _ = tokio::time::sleep(next) => active.held.clear(),
-                Some(done) = jobs.join_next() => active.finished(done),
-            }
-        }
-        // Each run stops after the step it is in.
-        while jobs.join_next().await.is_some() {}
-    }
-    /// Apart from `work`, because requests wait for the runs that it starts.
-    async fn clean(&self, stop: &CancellationToken) {
-        let mut failures = 0;
-        while !stop.is_cancelled() {
-            let next = match self.retain(stop).await {
-                Ok(()) => {
-                    failures = 0;
-                    Duration::from_secs(3600)
-                }
-                Err(error) => {
-                    failures += 1;
-                    tracing::warn!(%error, "old workflow runs could not be removed");
-                    pause(failures)
-                }
-            };
-            tokio::select! {
-                _ = stop.cancelled() => {}
-                _ = tokio::time::sleep(next) => {}
-            }
-        }
-    }
-    async fn retain(&self, stop: &CancellationToken) -> Result<()> {
-        self.tidy().await?;
-        self.index_runs(stop).await?;
-        if stop.is_cancelled() {
-            return Ok(());
-        }
-        if let Some(days) = self.limits.retention_days.filter(|n| *n > 0) {
-            let now = self.store.now_ms().await?;
-            self.expire(now.saturating_sub(u64::from(days) * 86_400_000))
-                .await?;
-        }
-        Ok(())
-    }
-    async fn dispatch(
-        &self,
-        active: &mut Active,
-        jobs: &mut JoinSet<(String, Result<Status>)>,
-        stop: &CancellationToken,
-    ) -> Result<()> {
-        self.follow().await?;
-        // A run that can't start, for example because the queue is full, must
-        // not hold up the others or a cancellation that would make room.
-        let schedules = self.schedules(|name| active.rests(name)).await;
-        let callbacks = self.callbacks(|name| active.rests(name)).await;
-        let started = active.note(schedules).and(active.note(callbacks));
-        let cancelled = self.cancellations().await?;
-        for id in self.due(&cancelled).await? {
-            // A cancelled run executes nothing, so it needs no free place.
-            if active.running.len() >= self.limits.max_parallel && !cancelled.contains(&id) {
-                continue;
-            }
-            if active.rests(&id) || active.held.contains(&id) || !active.running.insert(id.clone())
-            {
-                continue;
-            }
-            let (engine, stop) = (self.clone(), stop.clone());
-            jobs.spawn(async move {
-                let result = engine.drive_until(&id, &stop).await;
-                (id, result)
-            });
-        }
-        started
-    }
-}
-impl Active {
-    /// It failed a moment ago.
-    fn rests(&self, name: &str) -> bool {
-        let failed = self.failing.get(name);
-        failed.is_some_and(|(_, until)| *until > Instant::now())
-    }
-    fn failed(&mut self, name: String) {
-        let failures = self.failing.get(&name).map_or(1, |(n, _)| n + 1);
-        self.failing
-            .insert(name, (failures, Instant::now() + pause(failures)));
-    }
-    fn note(&mut self, results: Result<Results>) -> Result<()> {
-        for (name, result) in results? {
-            match result {
-                Ok(()) => {
-                    self.failing.remove(&name);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "workflow {name} failed and is tried again later");
-                    self.failed(name);
-                }
-            }
-        }
-        Ok(())
-    }
-    fn finished(
-        &mut self,
-        done: std::result::Result<(String, Result<Status>), tokio::task::JoinError>,
-    ) {
-        match done {
-            Ok((id, result)) => {
-                self.running.remove(&id);
-                match result {
-                    Ok(status) => {
-                        self.failing.remove(&id);
-                        if !status.terminal() {
-                            self.held.insert(id);
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(run = id, %error, "workflow run could not continue");
-                        self.failed(id);
-                    }
-                }
-            }
-            Err(error) => {
-                // The panicking run's name is lost, so look at all of them again.
-                tracing::error!(%error, "a workflow run crashed");
-                self.running.clear();
-            }
-        }
     }
 }

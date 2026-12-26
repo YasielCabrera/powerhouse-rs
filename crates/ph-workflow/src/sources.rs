@@ -5,7 +5,7 @@
 use crate::{
     CORE, Definition, Engine, Failure, Parent, Result, Schedule, Services, Trigger, Value,
     Workflow, digest,
-    engine::pause,
+    duty::Serving,
     journal::Job,
     json,
     links::random_token,
@@ -15,7 +15,7 @@ use crate::{
     services::{POSITION, VALUES, is_lost},
 };
 use anyhow::{Context, bail, ensure};
-use ph_extensions::CancellationToken;
+use ph_rt::duty::Budget;
 use ph_sdk::Subject;
 use ph_store::{Commit, Lease};
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,8 @@ const MAX_BACKOFF: u64 = 30 * 60_000;
 const DEDUPE_MS: u64 = 30_000;
 const DELIVERY_ATTEMPTS: u32 = 8;
 const PARALLEL: usize = 8;
+/// How many deliveries of a workflow one look takes.
+const DELIVERIES: u32 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -400,35 +402,17 @@ impl Engine {
         })
     }
 
-    pub(crate) async fn watch_sources(&self, stop: &CancellationToken) {
-        let mut failures = 0;
-        while !stop.is_cancelled() {
-            let next = tokio::select! {
-                // Dropping a hook here is safe. Its items were not committed,
-                // so the next start polls or delivers again.
-                _ = stop.cancelled() => return,
-                result = self.sources() => match result {
-                    Ok(()) => {
-                        failures = 0;
-                        Duration::from_secs(1)
-                    }
-                    Err(error) => {
-                        failures += 1;
-                        tracing::warn!(%error, "workflow triggers could not be read");
-                        pause(failures)
-                    }
-                }
-            };
-            tokio::select! {
-                _ = stop.cancelled() => {}
-                _ = self.sources_wake.notified() => {}
-                _ = tokio::time::sleep(next) => {}
-            }
-        }
-    }
     /// One pass over every source that has something to do.
     pub(crate) async fn sources(&self) -> Result<()> {
-        use futures::{StreamExt, stream};
+        let mut serving = self.serving().await?;
+        let budget = Budget::unlimited();
+        while !serving.flows.is_empty() {
+            self.serve_some(&mut serving, &budget).await?;
+        }
+        Ok(())
+    }
+    /// All workflows that have a trigger of a piece, or had one.
+    pub(crate) async fn serving(&self) -> Result<Serving> {
         // Before the rows are read: a source without a workflow is released.
         self.follow().await?;
         let mut flows = self
@@ -449,14 +433,76 @@ impl Engine {
                 break;
             }
         }
-        stream::iter(flows)
-            .for_each_concurrent(PARALLEL, |flow| async move {
-                if let Err(error) = self.serve(&flow).await {
-                    tracing::warn!(workflow = flow, %error, "workflow trigger failed");
+        Ok(Serving {
+            flows: flows.into_iter().collect(),
+            due: None,
+        })
+    }
+    /// Serve the next workflows, some of them at the same time. After a stop,
+    /// this ends soon, also in a hook.
+    pub(crate) async fn serve_some(&self, serving: &mut Serving, budget: &Budget) -> Result<()> {
+        use futures::{StreamExt, stream};
+        let parked = self.parked().await?;
+        let count = budget.batch(serving.flows.len());
+        let flows: Vec<_> = serving.flows.drain(..count).collect();
+        let dues = stream::iter(flows)
+            .map(|flow| {
+                let parked = parked.contains(&flow);
+                async move {
+                    if budget.stop().is_cancelled() {
+                        return None;
+                    }
+                    let served = self.serve(&flow).await;
+                    budget.item();
+                    let due = match served {
+                        Ok(()) => self.source_next(&flow, parked).await,
+                        Err(error) => Err(error),
+                    };
+                    due.unwrap_or_else(|error| {
+                        if !budget.stop().is_cancelled() {
+                            tracing::warn!(workflow = flow, %error, "workflow trigger failed");
+                        }
+                        // Soon.
+                        Some(0)
+                    })
                 }
             })
+            .buffer_unordered(PARALLEL)
+            .collect::<Vec<_>>()
             .await;
+        budget.rows(count);
+        let dues = dues.into_iter().flatten();
+        serving.due = dues.chain(serving.due).min();
         Ok(())
+    }
+    /// When a source has something to do again. What is late by now waits for
+    /// something else, such as a free place.
+    async fn source_next(&self, flow: &str, parked: bool) -> Result<Option<u64>> {
+        let row = self.source(flow).await?;
+        let known = self.piece_trigger(flow).is_some();
+        let Some(row) = row else {
+            // Another server has it now.
+            return Ok(known.then_some(0));
+        };
+        // Who releases the workflow also wakes the triggers.
+        let owes = row.batch.is_some();
+        if !known {
+            return Ok((!(parked && owes)).then_some(0));
+        }
+        let mut due: Vec<u64> = row.renew_at.into_iter().collect();
+        if row.status != SourceStatus::Enabled {
+            due.extend(row.next);
+        } else if !parked {
+            due.extend(row.next);
+            due.extend(owes.then_some(0));
+            // Only these can be delivered next.
+            let prefix = format!("{flow}/");
+            let rows = self.store.scan(INBOX, &prefix, None, DELIVERIES).await?;
+            for row in rows {
+                due.push(serde_json::from_value::<Delivery>(row.value)?.due);
+            }
+        }
+        Ok(due.into_iter().min())
     }
     async fn source_lease(&self, flow: &str) -> Result<Option<Lease>> {
         let name = format!("workflow/source/{flow}");
@@ -470,11 +516,20 @@ impl Engine {
             Err(e) => Err(e.into()),
         }
     }
-    async fn own_source(&self, flow: &str) -> Result<Lease> {
+    /// For a command. The scheduler looks at the triggers after it, however it
+    /// ends.
+    async fn own_source(&self, flow: &str) -> Result<(Lease, impl Drop + use<>)> {
+        struct Wake(std::sync::Arc<tokio::sync::Notify>);
+        impl Drop for Wake {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
         let deadline = tokio::time::Instant::now() + self.limits.step_timeout;
         loop {
             if let Some(lease) = self.source_lease(flow).await? {
-                return Ok(lease);
+                return Ok((lease, Wake(self.sources_wake.clone())));
             }
             ensure!(
                 tokio::time::Instant::now() < deadline,
@@ -493,7 +548,7 @@ impl Engine {
         if on().await? {
             return Ok(true);
         }
-        let mut lease = self.own_source(flow).await?;
+        let (mut lease, _wake) = self.own_source(flow).await?;
         let result = Box::pin(self.advance(flow, &mut lease)).await;
         self.store.release_lease(&lease).await?;
         result?;
@@ -1186,7 +1241,7 @@ impl Engine {
     ) -> Result<()> {
         let rows = self
             .store
-            .scan(INBOX, &format!("{flow}/"), None, 32)
+            .scan(INBOX, &format!("{flow}/"), None, DELIVERIES)
             .await?;
         for row in rows {
             // A run of an earlier delivery can have parked the workflow.
@@ -1241,7 +1296,7 @@ impl Engine {
         given: Given,
         parent: Option<Parent>,
     ) -> Result<Vec<String>> {
-        let mut lease = self.own_source(flow).await?;
+        let (mut lease, _wake) = self.own_source(flow).await?;
         let result = async {
             let (t, _) = self
                 .piece_trigger(flow)
@@ -1274,7 +1329,7 @@ impl Engine {
             .piece_trigger(flow)
             .filter(|(t, _)| !callable(t))
             .context("trigger cannot be polled")?;
-        let mut lease = self.own_source(flow).await?;
+        let (mut lease, _wake) = self.own_source(flow).await?;
         let result = async {
             self.advance(flow, &mut lease).await?;
             let mut source = self.source(flow).await?.context("trigger not enabled")?;
