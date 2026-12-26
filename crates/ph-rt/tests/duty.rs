@@ -1,0 +1,198 @@
+//! Duties, their budget and the loop of a program that runs all the time.
+//! `hosts.mjs` runs these tests as WebAssembly too.
+use anyhow::{Result, bail};
+use ph_rt::{
+    async_trait,
+    duty::{Budget, CancellationToken, Changes, Duty, Next, run},
+    spawn,
+    time::{Duration, Instant, SystemTime, sleep, timeout},
+};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+};
+use tokio::sync::Notify;
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::test;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+const SOON: Duration = Duration::from_secs(20);
+
+/// Answers with the next of these, and then waits for a change.
+#[derive(Default)]
+struct Script {
+    answers: Mutex<Vec<Next>>,
+    passes: AtomicUsize,
+    done: Notify,
+    wake: Notify,
+    fails: AtomicBool,
+    closed: AtomicBool,
+}
+#[async_trait]
+impl Duty for Script {
+    fn name(&self) -> &str {
+        "script"
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        assert!(!budget.spent());
+        self.passes.fetch_add(1, SeqCst);
+        self.done.notify_one();
+        if self.fails.load(SeqCst) {
+            bail!("no")
+        }
+        Ok(self
+            .answers
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Next::Change(None)))
+    }
+    async fn woken(&self) {
+        self.wake.notified().await
+    }
+    async fn close(&self) -> Result<()> {
+        self.closed.store(true, SeqCst);
+        Ok(())
+    }
+}
+impl Script {
+    async fn reaches(&self, passes: usize) {
+        let wait = async {
+            while self.passes.load(SeqCst) < passes {
+                self.done.notified().await;
+            }
+        };
+        timeout(SOON, wait).await.expect("another pass");
+        // And no more than that.
+        sleep(Duration::from_millis(30)).await;
+        assert_eq!(self.passes.load(SeqCst), passes);
+    }
+}
+
+#[test]
+async fn a_duty_runs_when_it_is_due_and_after_each_kind_of_news() {
+    let duty = Arc::new(Script::default());
+    let first = [Next::Now, Next::after(Duration::from_millis(5)), Next::Now];
+    duty.answers.lock().unwrap().extend(first);
+    let (changes, stop) = (Changes::default(), CancellationToken::new());
+    let task = spawn({
+        let (duty, changes, stop) = (duty.clone(), changes.clone(), stop.clone());
+        async move { run(&*duty, &changes, &stop).await }
+    });
+    // The three answers, and then it waits for a change.
+    duty.reaches(4).await;
+    changes.tell();
+    duty.reaches(5).await;
+    duty.wake.notify_one();
+    duty.reaches(6).await;
+    // Only a duty that asks for it hears about changes.
+    let hour = Next::after(Duration::from_secs(3600));
+    duty.answers.lock().unwrap().push(hour);
+    duty.wake.notify_one();
+    duty.reaches(7).await;
+    changes.tell();
+    duty.reaches(7).await;
+    assert!(!duty.closed.load(SeqCst));
+    stop.cancel();
+    timeout(SOON, task).await.unwrap().unwrap().unwrap();
+    assert!(duty.closed.load(SeqCst));
+}
+
+/// A long wait is many short ones, and only the last of them ends in a pass.
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn a_long_wait_ends_in_one_pass() {
+    let duty = Arc::new(Script::default());
+    let long = Next::after(Duration::from_secs(100));
+    duty.answers.lock().unwrap().push(long);
+    let (changes, stop) = (Changes::default(), CancellationToken::new());
+    let task = spawn({
+        let (duty, stop) = (duty.clone(), stop.clone());
+        async move { run(&*duty, &changes, &stop).await }
+    });
+    sleep(Duration::from_secs(95)).await;
+    assert_eq!(duty.passes.load(SeqCst), 1);
+    sleep(Duration::from_secs(10)).await;
+    assert_eq!(duty.passes.load(SeqCst), 2);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[test]
+async fn a_change_during_a_pass_is_not_lost() {
+    /// Something changes the store during its first pass. The second one goes on
+    /// with what the first one read.
+    struct Busy(Changes, Script);
+    #[async_trait]
+    impl Duty for Busy {
+        fn name(&self) -> &str {
+            "busy"
+        }
+        async fn pass(&self, budget: &Budget) -> Result<Next> {
+            if self.1.passes.load(SeqCst) == 0 {
+                self.0.tell();
+            }
+            self.1.pass(budget).await
+        }
+    }
+    let changes = Changes::default();
+    let duty = Arc::new(Busy(changes.clone(), Script::default()));
+    duty.1.answers.lock().unwrap().push(Next::Now);
+    let stop = CancellationToken::new();
+    let task = spawn({
+        let (duty, stop) = (duty.clone(), stop.clone());
+        async move { run(&*duty, &changes, &stop).await }
+    });
+    duty.1.reaches(3).await;
+    stop.cancel();
+    timeout(SOON, task).await.unwrap().unwrap().unwrap();
+}
+
+#[test]
+async fn an_error_reaches_the_caller() {
+    let duty = Script::default();
+    duty.fails.store(true, SeqCst);
+    let stop = CancellationToken::new();
+    let failed = run(&duty, &Changes::default(), &stop).await;
+    assert_eq!(failed.unwrap_err().to_string(), "no");
+    assert!(!duty.closed.load(SeqCst));
+}
+
+#[test]
+async fn each_limit_of_a_budget_ends_a_pass() {
+    let budget = Budget::new(1, 100);
+    assert_eq!((budget.page(256), budget.page(8)), (100, 8));
+    budget.rows(99);
+    assert!(!budget.spent());
+    assert_eq!(budget.page(256), 1);
+    budget.rows(5);
+    assert!(budget.spent());
+    // A page has at least one row, so that a pass gets on.
+    assert_eq!(budget.page(256), 1);
+
+    let budget = Budget::new(1, 100);
+    budget.item();
+    assert!(budget.spent());
+
+    assert!(Budget::unlimited().until(Instant::now()).spent());
+    let stop = CancellationToken::new();
+    let budget = Budget::unlimited().stopped_by(stop.clone());
+    budget.item();
+    budget.rows(usize::MAX);
+    assert!(!budget.spent());
+    stop.cancel();
+    assert!(budget.spent());
+}
+
+#[test]
+async fn the_earlier_of_two_times_wins() {
+    let (one, two) = (SystemTime::UNIX_EPOCH, SystemTime::now());
+    let (at, change) = (Next::At, |at| Next::Change(at));
+    assert_eq!(at(one).or(at(two)), at(one));
+    assert_eq!(at(one).or(Next::Now), Next::Now);
+    assert_eq!(at(two).or(change(None)), change(Some(two)));
+    assert_eq!(change(Some(two)).or(change(Some(one))), change(Some(one)));
+    assert_eq!(change(None).or(change(None)).at(), None);
+    assert!(matches!(Next::after(Duration::MAX), Next::At(at) if at > two));
+}

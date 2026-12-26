@@ -238,6 +238,7 @@ struct Inner {
     trust: Option<Arc<dyn SignerTrust>>,
     config: Config,
     events: broadcast::Sender<Event>,
+    growth: ph_rt::duty::Changes,
     projections: AtomicBool,
     queue_paused: AtomicBool,
     scheduler: Arc<scheduler::Scheduler>,
@@ -309,6 +310,7 @@ impl Builder {
                 trust: self.trust,
 
                 events: broadcast::channel(1024).0,
+                growth: Default::default(),
                 projections: AtomicBool::new(true),
                 queue_paused: AtomicBool::new(false),
                 scheduler: scheduler::Scheduler::new(self.config.executors),
@@ -410,7 +412,20 @@ impl Reactor {
             self.deliver(event);
         }
     }
+    /// Tells after each commit that added to the log. Duties wait for it.
+    pub fn growth(&self) -> &ph_rt::duty::Changes {
+        &self.0.growth
+    }
     fn deliver(&self, event: Event) {
+        let grew = match &event {
+            Event::SignatureRefused { .. } => false,
+            // One that did not run yet, or failed, added nothing.
+            Event::Job { status, .. } => status.written(),
+            Event::Document { .. } | Event::Purged { .. } => true,
+        };
+        if grew {
+            self.0.growth.tell();
+        }
         match &event {
             Event::SignatureRefused {
                 path, code, scheme, ..

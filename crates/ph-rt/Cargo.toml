@@ -6,8 +6,12 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 async-trait.workspace = true
+futures.workspace = true
 ph-rt-macros = { path = "../ph-rt-macros" }
+tokio = { workspace = true, features = ["macros", "sync"] }
+tokio-util = "0.7"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "time"] }
@@ -15,12 +19,11 @@ tokio = { workspace = true, features = ["rt", "time"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 gloo-timers = { version = "0.3", features = ["futures"] }
 send_wrapper = "0.6"
-tokio = { workspace = true, features = ["macros", "sync"] }
 wasm-bindgen-futures = "0.4"
 web-time = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"

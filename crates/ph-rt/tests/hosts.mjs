@@ -1,4 +1,4 @@
-// Runs the tests of `hosts.rs` as WebAssembly in Node. The test runner is part
+// Runs the tests of `hosts.rs` and `duty.rs` as WebAssembly in Node. The test runner is part
 // of the wasm-bindgen CLI and lies next to its program.
 import { spawnSync } from "node:child_process";
 import { program } from "../../ph-connect-worker/js/bindgen.mjs";
@@ -9,7 +9,7 @@ const target = "wasm32-unknown-unknown";
 const config = `target.${target}.runner=[${JSON.stringify(runner)}]`;
 const { error, status } = spawnSync(
   "cargo",
-  `test --locked -p ph-rt --test hosts --target ${target} --config`
+  `test --locked -p ph-rt --test hosts --test duty --target ${target} --config`
     .split(" ")
     .concat(config),
   { stdio: "inherit" },
