@@ -161,6 +161,7 @@ Each link opens the implementation. Internal database keys, service handles, sch
 | --- | --- |
 | [ph-store](../crates/ph-store) | Store contract, transactions, revision guards, append-only events, feeds, logical snapshots, leases, journal and memory implementations. |
 | [ph-store-sqlite](../crates/ph-store-sqlite) · [ph-store-pg](../crates/ph-store-pg) | Persistent SQL adapters, migrations, guarded commits, restart, maintenance and writer takeover. |
+| [ph-store-object](../crates/ph-store-object) | The SQLite store on the database inside a Cloudflare Durable Object, for WebAssembly. It has the SQL, guards and migrations of `ph-store-sqlite`. |
 | [ph-store-browser](../crates/ph-store-browser) · [ph-store-hypercore](../crates/ph-store-hypercore) | PGlite journal for a browser worker and an optional trusted Node bridge to Hyperbee. Hypercore retains old blocks. |
 | [ph-reactor](../crates/ph-reactor) · [ph-sdk](../crates/ph-sdk) | Queue, execution, recovery, versioned views, jobs, token-bounded reads, typed clients, drives, groups, upgrade helpers and subscriptions. |
 | [ph-sync](../crates/ph-sync) · [ph-sync-graphql](../crates/ph-sync-graphql) | Both channel roles, holds, filters, local transport, GraphQL requests, streams and reconnect. |

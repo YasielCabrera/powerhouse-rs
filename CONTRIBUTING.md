@@ -28,6 +28,7 @@ Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml).
 | Licenses and sources of dependencies | `npm run dependencies -- policy` |
 | Rust tests | `npm run verify -- rust` |
 | Model hosts and contracts | `npm run verify -- hosts` |
+| Store in a Durable Object | `npm run verify -- worker` |
 | Build on macOS arm64 | `cargo build --locked --workspace --all-features --bins --examples` |
 | Build and test on Windows x64 | The same command and `npm run verify -- rust` on Windows |
 

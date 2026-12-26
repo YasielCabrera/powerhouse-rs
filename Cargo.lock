@@ -6335,7 +6335,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "parking_lot 0.12.5",
  "ph-rt",
+ "ph-store",
  "serde",
  "serde_json",
  "sqlx",
@@ -6375,6 +6377,22 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "ph-store-object"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "ph-examples",
+ "ph-reactor",
+ "ph-rt",
+ "ph-store",
+ "send_wrapper",
+ "serde_json",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]

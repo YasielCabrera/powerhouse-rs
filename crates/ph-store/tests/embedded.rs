@@ -1,0 +1,401 @@
+//! The embedded store on a native SQLite that refuses what a Durable Object
+//! refuses. `crates/ph-store-object/tests` has the same contract in workerd.
+mod common;
+
+use futures::executor::block_on;
+use parking_lot::ReentrantMutex;
+use ph_store::{
+    Commit, Keys, Result, Store, StoreError,
+    embedded::{Cell, EmbeddedStore, Param, Sql},
+};
+use serde_json::{Value, json};
+use sqlx::{
+    AssertSqlSafe, Column, Connection, Executor, Row, SqliteConnection, TypeInfo, ValueRef,
+};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// All clones have the same database. The thread of sqlx runs the statements,
+/// so waiting for them here blocks no executor.
+#[derive(Clone)]
+struct Host(Arc<ReentrantMutex<RefCell<SqliteConnection>>>);
+
+impl Host {
+    async fn new() -> Self {
+        let db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        Self(Arc::new(ReentrantMutex::new(RefCell::new(db))))
+    }
+    fn change(&self, text: &'static str) {
+        self.run(text, &[]).unwrap();
+    }
+    fn count(&self, table: &str) -> i64 {
+        let rows = self.run(&format!("SELECT COUNT(*) FROM {table}"), &[]);
+        match rows.unwrap()[0][0] {
+            Cell::Int(n) => n,
+            _ => panic!("no number"),
+        }
+    }
+}
+
+impl Sql for Host {
+    fn run(&self, text: &str, params: &[Param<'_>]) -> Result<Vec<Vec<Cell>>> {
+        assert!(text.len() < 100_000, "a statement of {}", text.len());
+        assert!(params.len() <= 100, "{} parameters", params.len());
+        let db = self.0.lock();
+        let mut db = db.borrow_mut();
+        let text = AssertSqlSafe(text.to_owned());
+        if params.is_empty() {
+            // Several statements are possible.
+            let rows = block_on(db.fetch_all(sqlx::raw_sql(text))).map_err(backend)?;
+            return rows.into_iter().map(cells).collect();
+        }
+        let mut query = sqlx::query(text);
+        for param in params {
+            query = match param {
+                Param::Int(n) => query.bind(*n),
+                Param::Text(text) => {
+                    assert!(text.len() < 2_000_000, "a value of {}", text.len());
+                    query.bind(text.to_string())
+                }
+                Param::Null => query.bind(None::<String>),
+            };
+        }
+        let rows = block_on(query.fetch_all(&mut *db)).map_err(backend)?;
+        rows.into_iter().map(cells).collect()
+    }
+    fn transaction(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        let _others_wait = self.0.lock();
+        self.run("SAVEPOINT work", &[])?;
+        let result = work();
+        if result.is_err() {
+            self.run("ROLLBACK TO work", &[])?;
+        }
+        self.run("RELEASE work", &[])?;
+        result
+    }
+    fn now_ms(&self) -> u64 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        now.as_millis() as u64
+    }
+}
+fn backend(e: sqlx::Error) -> StoreError {
+    StoreError::Backend(e.to_string())
+}
+fn cells(row: sqlx::sqlite::SqliteRow) -> Result<Vec<Cell>> {
+    let cell = |column: &sqlx::sqlite::SqliteColumn| {
+        let n = column.ordinal();
+        let value = row.try_get_raw(n).map_err(backend)?;
+        Ok(match value.type_info().name() {
+            _ if value.is_null() => Cell::Null,
+            "TEXT" => Cell::Text(row.try_get(n).map_err(backend)?),
+            _ => Cell::Int(row.try_get(n).map_err(backend)?),
+        })
+    };
+    row.columns().iter().map(cell).collect()
+}
+
+async fn open() -> (Host, Arc<EmbeddedStore<Host>>) {
+    let host = Host::new().await;
+    let store = EmbeddedStore::open(host.clone()).unwrap();
+    (host, Arc::new(store))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contract_reopen_and_restore() -> Result<()> {
+    let (host, a) = open().await;
+    let b = Arc::new(EmbeddedStore::open(host.clone())?);
+    common::contract(a.clone(), b).await?;
+    let image = a.export().await?;
+    assert_eq!(EmbeddedStore::open(host)?.export().await?, image);
+    let (_, restored) = open().await;
+    restored.restore(image.clone()).await?;
+    assert_eq!(restored.export().await?, image);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_long_value_lies_in_parts_that_nobody_sees() -> Result<()> {
+    let (host, store) = open().await;
+    // The first character has one byte, so that each part would end inside of
+    // a character of three bytes.
+    let long = json!(format!("x{}", "速".repeat(7_000_000)));
+    let mut event = common::append("doc", "main", "global", 0);
+    event.payload = long.clone();
+    let mut batch = Commit::default();
+    batch
+        .put("values", "a", long.clone())
+        .put("values", "b", json!("!1-2"))
+        .append(event.clone());
+    store.commit(batch).await?;
+    assert_eq!(host.count("ph_store_parts"), 44);
+
+    assert_eq!(store.get("values", "a").await?.value, Some(long.clone()));
+    let found = store.scan("values", "", None, 10).await?;
+    let values: Vec<_> = found.into_iter().map(|entry| entry.value).collect();
+    assert_eq!(values, [long.clone(), json!("!1-2")]);
+    let found = store.lookup("values", &["a"]).await?;
+    assert_eq!(found[0].value, long);
+    let mut lengths = Vec::new();
+    let all = Keys {
+        namespace: "values",
+        start: String::new(),
+        end: "z".into(),
+    };
+    let mut each = |_, entry: ph_store::Entry| lengths.push(entry.value.to_string().len());
+    store.visit(&[all], &mut each).await?;
+    assert_eq!(lengths, [21_000_003, 6]);
+    assert_eq!(store.feed(0, 10).await?, [event.clone().at(1)]);
+
+    let image = store.export().await?;
+    let (_, restored) = open().await;
+    restored.restore(image.clone()).await?;
+    assert_eq!(restored.export().await?, image);
+
+    // The parts of a value go away with the value.
+    let mut refused = Commit::default();
+    refused.put("values", "c", long).append(event);
+    assert!(store.commit(refused).await.unwrap_err().is_conflict());
+    assert_eq!(host.count("ph_store_parts"), 44);
+    let mut batch = Commit::default();
+    batch.put("values", "a", json!(1));
+    store.commit(batch).await?;
+    assert_eq!(host.count("ph_store_parts"), 22);
+    let mut batch = Commit::default();
+    batch.purge("doc");
+    store.commit(batch).await?;
+    assert_eq!(host.count("ph_store_parts"), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_value_without_all_of_its_parts_is_an_error() -> Result<()> {
+    let (host, store) = open().await;
+    let mut batch = Commit::default();
+    batch.put("values", "a", json!("x".repeat(2_500_000)));
+    store.commit(batch).await?;
+    host.change("DELETE FROM ph_store_parts WHERE id=2");
+    let error = store.get("values", "a").await.unwrap_err();
+    assert!(error.to_string().contains("is not complete: !1-3"));
+    Ok(())
+}
+
+/// The host checks the size of each value and the number of the parameters.
+#[tokio::test]
+async fn long_lists_of_names_fit_into_statements() -> Result<()> {
+    let (host, store) = open().await;
+    let name = |n: usize| format!("{n:04}{}", "\u{1}".repeat(700));
+    let names: Vec<_> = (0..1000).map(name).collect();
+    let mut batch = Commit::default();
+    for (n, name) in names.iter().enumerate() {
+        batch.put("names", name, json!(n));
+    }
+    // The order of the documents is not the order of their events.
+    for name in names.iter().rev() {
+        batch.append(common::append(name, "main", "global", 0));
+    }
+    store.commit(batch).await?;
+    let list: Vec<_> = names.iter().map(String::as_str).collect();
+    assert_eq!(store.lookup("names", &list).await?.len(), 1000);
+    for limit in [1, 300, 1000] {
+        let found = store.collection(&list, "main", 5, 990, limit).await?;
+        let ordinals: Vec<_> = found.iter().map(|event| event.ordinal).collect();
+        let end = (5 + u64::from(limit)).min(990);
+        assert_eq!(ordinals, (6..=end).collect::<Vec<_>>());
+    }
+    let mut ids = names.clone();
+    assert!(!store.has_operations(&names[0], "main", &ids).await?);
+    // An ID that no operation can have is not stored on the way.
+    ids.push("x".repeat(3_000_000));
+    assert!(!store.has_operations(&names[0], "main", &ids).await?);
+    assert_eq!(host.count("ph_store_parts"), 0);
+    ids.push("op-0".into());
+    assert!(store.has_operations(&names[0], "main", &ids).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_later_version_is_refused_and_kept() -> Result<()> {
+    let (host, store) = open().await;
+    host.change("UPDATE ph_store_clock SET version=99");
+    let mut batch = Commit::default();
+    batch.put("job", "a", json!(1));
+    let later = |result: Result<()>| matches!(result, Err(StoreError::Schema(99)));
+    assert!(later(store.commit(batch).await.map(drop)));
+    assert!(later(store.head().await.map(drop)));
+    assert!(later(store.export().await.map(drop)));
+    assert!(later(EmbeddedStore::open(host.clone()).map(drop)));
+    assert_eq!(host.count("ph_store_kv"), 0);
+    assert_eq!(host.count("ph_store_clock WHERE version=99"), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_earlier_version_is_converted_in_one_transaction() -> Result<()> {
+    let (host, store) = open().await;
+    let mut batch = Commit::default();
+    batch.append(common::append("doc", "main", "global", 0));
+    store.commit(batch).await?;
+    let image = store.export().await?;
+    let index = "sqlite_master WHERE name='ph_store_operation'";
+
+    // The second step fails here, because its index is already there.
+    host.change("UPDATE ph_store_clock SET version=1; DROP TABLE ph_store_parts");
+    assert!(EmbeddedStore::open(host.clone()).is_err());
+    assert_eq!(host.count("ph_store_clock WHERE version=1"), 1);
+    assert_eq!(host.count("sqlite_master WHERE name='ph_store_parts'"), 0);
+
+    host.change("DROP INDEX ph_store_operation");
+    let store = EmbeddedStore::open(host.clone())?;
+    assert_eq!(host.count(index), 1);
+    assert_eq!(store.export().await?, image);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_log_without_its_end_is_refused() -> Result<()> {
+    let (host, store) = open().await;
+    let mut batch = Commit::default();
+    batch.append(common::append("doc", "main", "global", 0));
+    store.commit(batch).await?;
+    host.change("DELETE FROM ph_store_events");
+    assert!(matches!(
+        EmbeddedStore::open(host),
+        Err(StoreError::Backend(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_statement_undoes_the_commit() -> Result<()> {
+    let (host, store) = open().await;
+    host.change("CREATE TRIGGER fail BEFORE UPDATE ON ph_store_clock BEGIN SELECT RAISE(ABORT,'injected'); END");
+    let mut batch = Commit::default();
+    batch
+        .put("job", "a", json!("x".repeat(2_500_000)))
+        .append(common::append("A", "main", "global", 0))
+        .purge("B");
+    let error = store.commit(batch.clone()).await.unwrap_err();
+    assert!(matches!(error, StoreError::Backend(_)));
+    assert!(store.get("job", "a").await?.value.is_none());
+    assert!(store.feed(0, 999).await?.is_empty());
+    assert!(!store.is_purged("B").await?);
+    assert_eq!(host.count("ph_store_parts"), 0);
+    host.change("DROP TRIGGER fail");
+    assert_eq!(store.commit(batch).await?.ordinals, [1]);
+    Ok(())
+}
+
+/// No call waits for this database, so only the pauses of the store let
+/// others go on.
+#[tokio::test]
+async fn a_crowd_of_writers_lets_others_go_on() -> Result<()> {
+    let (_, store) = open().await;
+    let (commits, reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut tasks = Vec::new();
+    for task in 0..60 {
+        let (store, commits) = (store.clone(), commits.clone());
+        tasks.push(tokio::spawn(async move {
+            for n in 0..10 {
+                let mut batch = Commit::default();
+                batch.put("crowd", format!("{task}"), json!(n));
+                store.commit(batch).await.unwrap();
+                commits.fetch_add(1, SeqCst);
+            }
+        }));
+    }
+    let reader = tokio::spawn({
+        let (store, commits) = (store.clone(), commits.clone());
+        async move {
+            store.head().await.unwrap();
+            commits.load(SeqCst)
+        }
+    });
+    // Rows count too, so a crowd of readers does the same.
+    assert!(reader.await.unwrap() < 300);
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(commits.load(SeqCst), 600);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut tasks = Vec::new();
+    for _ in 0..60 {
+        let (store, reads, done) = (store.clone(), reads.clone(), done.clone());
+        tasks.push(tokio::spawn(async move {
+            while !done.load(SeqCst) && reads.fetch_add(1, SeqCst) < 100_000 {
+                store.scan("crowd", "", None, 100).await.unwrap();
+            }
+        }));
+    }
+    tokio::spawn(async move { done.store(true, SeqCst) })
+        .await
+        .unwrap();
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert!(reads.load(SeqCst) < 1000, "{reads:?} reads");
+    Ok(())
+}
+
+/// A call that finds nothing is work too, and others need their turn.
+#[tokio::test]
+async fn calls_that_find_nothing_let_others_go_on() -> Result<()> {
+    let (_, store) = open().await;
+    let done = Arc::new(AtomicBool::new(false));
+    let other = done.clone();
+    tokio::spawn(async move { other.store(true, SeqCst) });
+    let mut calls = 0;
+    while !done.load(SeqCst) && calls < 10_000 {
+        assert!(!store.is_purged("nobody").await?);
+        calls += 1;
+    }
+    assert!(calls < 2000, "{calls} calls");
+    Ok(())
+}
+
+/// A caller can stop to poll one call and wait for another one, for example in
+/// a branch of `select!`.
+#[tokio::test]
+async fn a_call_that_nobody_polls_blocks_no_other() -> Result<()> {
+    let (_, store) = open().await;
+    let mut left = Vec::new();
+    for n in 0..100 {
+        let mut call = store.get("a", "b");
+        // Those that come into a pause stay there.
+        if futures::poll!(&mut call).is_pending() {
+            left.push(call);
+        }
+        let mut batch = Commit::default();
+        batch.put("a", "b", json!(n));
+        let commit = store.commit(batch);
+        let time = std::time::Duration::from_secs(10);
+        tokio::time::timeout(time, commit).await.expect("a pause")?;
+    }
+    assert!(!left.is_empty());
+    for call in left {
+        call.await?;
+    }
+    Ok(())
+}
+
+/// Counters are numbers of JavaScript there.
+#[tokio::test]
+async fn a_counter_that_is_not_exact_is_refused() -> Result<()> {
+    let (_, store) = open().await;
+    let mut batch = Commit::default();
+    batch.put("a", "b", Value::Null);
+    store.commit(batch).await?;
+    let mut image = store.export().await?;
+    let (_, empty) = open().await;
+    image.records[0].revision = 1 << 53;
+    let refused = empty.restore(image.clone()).await;
+    assert!(matches!(refused, Err(StoreError::Invalid(_))));
+    image.records[0].revision -= 1;
+    empty.restore(image).await
+}

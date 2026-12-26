@@ -114,6 +114,9 @@ strip = "symbols"
 [profile.release.package.ph-connect-worker]
 strip = "debuginfo"
 
+[profile.release.package.ph-store-object]
+strip = "debuginfo"
+
 [profile.release.package.ph-tracker-web]
 strip = "debuginfo"
 

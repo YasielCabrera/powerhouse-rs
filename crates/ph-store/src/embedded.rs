@@ -1,0 +1,359 @@
+//! A store on a SQLite database that is a function and not a connection, such
+//! as the one inside a Durable Object.
+//!
+//! The SQL, the guards and the migrations are those of `ph-store-sqlite`. This
+//! module adds what such a host needs:
+//!
+//! - A row can have only a few megabytes there. A longer JSON text lies in
+//!   parts in a table of its own, and nobody above the store sees that.
+//! - No call waits for the database, so nothing else in the program would ever
+//!   get a turn. The store therefore gives one away after a fixed amount of
+//!   work. It never decides this by time, because the clock of a Worker stands
+//!   still while code runs.
+//! - A cursor has no stable view after a wait. [`Sql::run`] therefore returns
+//!   all rows, and a call never waits between two of its statements.
+
+pub use crate::engine::Param;
+use crate::{
+    Commit, Entry, Event, Keys, Receipt, Record, Result, Snapshot, Store, StoreError, Stream,
+    Visitor,
+    engine::{self, Dialect, Migration, Row, SQLITE_MIGRATIONS, Session, Statement},
+    validation,
+};
+use async_trait::async_trait;
+use std::{
+    pin::pin,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    task::{Context, Poll, Waker},
+};
+
+/// A value of an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Int(i64),
+    Text(String),
+    Null,
+}
+
+/// The database of the host. All calls return at once. A read of a long value
+/// takes two calls, so on a host with threads no other thread may change the
+/// database in between.
+pub trait Sql: Send + Sync + 'static {
+    /// Run one statement and return all of its rows. The parameters are `$1`,
+    /// `$2` and so on, at most 100 of them. A text without parameters can also
+    /// be several statements, and their rows do not matter then.
+    fn run(&self, text: &str, params: &[Param<'_>]) -> Result<Vec<Vec<Cell>>>;
+    /// Call `work` once in a transaction, and undo its statements if it fails.
+    /// No statement of another caller may run in between.
+    fn transaction(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()>;
+    /// Milliseconds since 1970. Leases compare it.
+    fn now_ms(&self) -> u64;
+}
+
+/// Bytes of one part of a long JSON text. A row can have 8 MB in production,
+/// and 2 MB in some versions of the local runtime.
+const PART: usize = 1_000_000;
+/// JSON never begins with this character, so a text that does names the first
+/// and the last part of a longer one, such as `!7-9`.
+const LONG: char = '!';
+/// No version of the store can have these tables without the others, so they
+/// need no number of their own. The parts go away with their owner.
+const PARTS: &str = "
+CREATE TABLE IF NOT EXISTS ph_store_parts (
+    id INTEGER PRIMARY KEY,
+    payload TEXT NOT NULL
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS ph_store_kv_parts AFTER UPDATE ON ph_store_kv
+WHEN substr(old.payload, 1, 1) = '!' BEGIN
+    DELETE FROM ph_store_parts WHERE id
+    BETWEEN CAST(substr(old.payload, 2) AS INTEGER)
+    AND CAST(substr(old.payload, instr(old.payload, '-') + 1) AS INTEGER);
+END;
+CREATE TRIGGER IF NOT EXISTS ph_store_event_parts AFTER DELETE ON ph_store_events
+WHEN substr(old.payload, 1, 1) = '!' BEGIN
+    DELETE FROM ph_store_parts WHERE id
+    BETWEEN CAST(substr(old.payload, 2) AS INTEGER)
+    AND CAST(substr(old.payload, instr(old.payload, '-') + 1) AS INTEGER);
+END;
+";
+
+/// Work before others get a turn. A statement is 1, or more if it returns more
+/// rows, and so are 4 KB of text. Each turn also makes the host write to its
+/// disk, so a turn after each commit makes an edit several times slower.
+const TURN: u32 = 1024;
+/// So that a turn has at most 16 commits.
+const COMMIT: u32 = TURN / 16;
+
+/// The highest counter that a number of JavaScript holds exactly.
+const MAX_COUNTER: u64 = (1 << 53) - 1;
+
+pub struct EmbeddedStore<S> {
+    sql: S,
+    /// The work since the last turn of others.
+    work: AtomicU32,
+    /// The number of these turns.
+    turns: AtomicU32,
+}
+
+impl<S: Sql> EmbeddedStore<S> {
+    /// Create the tables, or bring those of an earlier version up to date. A
+    /// store of a later version is refused, and nothing in it changes.
+    pub fn open(sql: S) -> Result<Self> {
+        let store = Self {
+            sql,
+            work: AtomicU32::new(0),
+            turns: AtomicU32::new(0),
+        };
+        store.transaction(|| {
+            at_once(engine::migrate(&mut Open(&store)))?;
+            store.sql.run(PARTS, &[]).map(drop)
+        })?;
+        Ok(store)
+    }
+    /// The database of the host.
+    pub fn sql(&self) -> &S {
+        &self.sql
+    }
+
+    fn transaction<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let (mut work, mut answer) = (Some(work), None);
+        self.sql.transaction(&mut || {
+            let work = work
+                .take()
+                .ok_or_else(|| wrong("ran a transaction twice"))?;
+            answer = Some(work()?);
+            Ok(())
+        })?;
+        answer.ok_or_else(|| wrong("did not run a transaction"))
+    }
+
+    /// Wait here before a call and not after it. If the caller goes away in
+    /// the pause, nothing was done, and it misses no result.
+    async fn session(&self) -> Open<'_, S> {
+        if self.work.load(Relaxed) >= TURN {
+            // Each caller waits for a timer of its own, and then goes on in any
+            // case. Nobody waits for another caller, who may never be polled
+            // again, and a crowd cannot overtake somebody forever.
+            let turn = self.turns.load(Relaxed);
+            ph_rt::yield_now().await;
+            // The first one that comes back starts to count again.
+            let next = turn.wrapping_add(1);
+            let first = self.turns.compare_exchange(turn, next, Relaxed, Relaxed);
+            if first.is_ok() {
+                self.work.store(0, Relaxed);
+            }
+        }
+        Open(self)
+    }
+
+    fn query(&self, mut s: Statement<'_>) -> Result<Vec<Vec<Cell>>> {
+        for param in &mut s.params {
+            // Names and lists are shorter, so this is the JSON of a record or
+            // of an event.
+            if let Param::Text(text) = param
+                && text.len() > PART
+            {
+                *param = self.split(text)?.into();
+            }
+        }
+        let mut rows = self.run(&s.text, &s.params)?;
+        if let Some(column) = s.payload {
+            for row in &mut rows {
+                if let Some(Cell::Text(text)) = row.get_mut(column)
+                    && text.starts_with(LONG)
+                {
+                    *text = self.join(text)?;
+                }
+            }
+        }
+        Ok(rows)
+    }
+    fn run(&self, text: &str, params: &[Param<'_>]) -> Result<Vec<Vec<Cell>>> {
+        let rows = self.sql.run(text, params)?;
+        let given = params.iter().map(|param| match param {
+            Param::Text(text) => text.len(),
+            _ => 0,
+        });
+        let found = rows.iter().flatten().map(|cell| match cell {
+            Cell::Text(text) => text.len(),
+            _ => 0,
+        });
+        let work = rows.len().max(1) + given.chain(found).sum::<usize>() / 4096;
+        let work = u32::try_from(work).unwrap_or(TURN).min(TURN);
+        self.work.fetch_add(work, Relaxed);
+        Ok(rows)
+    }
+    /// Store the parts of a text, and return the name for its place.
+    fn split(&self, mut text: &str) -> Result<String> {
+        let last = "SELECT COALESCE(MAX(id),0) FROM ph_store_parts";
+        let last = self.run(last, &[])?.pop();
+        let first = last.ok_or_else(|| wrong("gave no answer"))?.int(0)? + 1;
+        let mut next = first;
+        while !text.is_empty() {
+            let (part, rest) = text.split_at(text.floor_char_boundary(PART));
+            self.run(
+                "INSERT INTO ph_store_parts(id,payload) VALUES($1,$2)",
+                &[next.into(), part.into()],
+            )?;
+            (text, next) = (rest, next + 1);
+        }
+        Ok(format!("{LONG}{first}-{}", next - 1))
+    }
+    fn join(&self, name: &str) -> Result<String> {
+        let broken = || StoreError::Backend(format!("a long value is not complete: {name}"));
+        let (first, last) = name[1..].split_once('-').ok_or_else(broken)?;
+        let first: i64 = first.parse().map_err(|_| broken())?;
+        let last: i64 = last.parse().map_err(|_| broken())?;
+        let parts = self.run(
+            "SELECT payload FROM ph_store_parts WHERE id BETWEEN $1 AND $2 ORDER BY id",
+            &[first.into(), last.into()],
+        )?;
+        if parts.len() as i64 != last - first + 1 {
+            return Err(broken());
+        }
+        let mut text = String::new();
+        for mut part in parts {
+            text += &part.name(0)?;
+        }
+        Ok(text)
+    }
+}
+
+fn wrong(what: &str) -> StoreError {
+    StoreError::Backend(format!("the database of the host {what}"))
+}
+
+/// The end of work that only uses an [`Open`] session, which never waits.
+fn at_once<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    match pin!(work).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => result,
+        Poll::Pending => Err(wrong("waits inside a transaction")),
+    }
+}
+
+struct Open<'a, S>(&'a EmbeddedStore<S>);
+
+impl<S: Sql> Session for Open<'_, S> {
+    type Row = Vec<Cell>;
+    const DIALECT: Dialect = Dialect::Embedded;
+    const MIGRATIONS: &'static [Migration] = SQLITE_MIGRATIONS;
+
+    async fn rows(&mut self, s: Statement<'_>) -> Result<Vec<Self::Row>> {
+        self.0.query(s)
+    }
+    async fn script(&mut self, text: &'static str) -> Result<()> {
+        self.0.sql.run(text, &[]).map(drop)
+    }
+    async fn now_ms(&mut self) -> Result<u64> {
+        Ok(self.0.sql.now_ms())
+    }
+}
+
+impl Row for Vec<Cell> {
+    fn int(&mut self, column: usize) -> Result<i64> {
+        match self.get(column) {
+            Some(Cell::Int(n)) => Ok(*n),
+            _ => Err(wrong("gave no number")),
+        }
+    }
+    fn text(&mut self, column: usize) -> Result<Option<String>> {
+        match self.get_mut(column) {
+            Some(Cell::Text(text)) => Ok(Some(std::mem::take(text))),
+            Some(Cell::Null) => Ok(None),
+            _ => Err(wrong("gave no text")),
+        }
+    }
+}
+
+#[async_trait]
+impl<S: Sql> Store for EmbeddedStore<S> {
+    async fn get(&self, ns: &str, key: &str) -> Result<Record> {
+        engine::get(&mut self.session().await, ns, key).await
+    }
+    async fn lookup(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
+        engine::lookup(&mut self.session().await, ns, keys).await
+    }
+    async fn scan(
+        &self,
+        ns: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Entry>> {
+        engine::scan(&mut self.session().await, ns, prefix, after, limit).await
+    }
+    /// All pages belong to one commit, so nobody else gets a turn before the
+    /// end. Ask for ranges that are not long.
+    async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
+        validation::ranges(ranges)?;
+        let mut session = self.session().await;
+        self.transaction(|| at_once(engine::visit(&mut session, ranges, each)))
+    }
+    async fn stream(&self, stream: &Stream, from_index: u64, limit: u32) -> Result<Vec<Event>> {
+        engine::stream(&mut self.session().await, stream, from_index, limit).await
+    }
+    async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Result<Vec<Event>> {
+        engine::document(&mut self.session().await, id, branch, after, limit).await
+    }
+    async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {
+        engine::has_operations(&mut self.session().await, id, branch, ids).await
+    }
+    async fn feed(&self, after: u64, limit: u32) -> Result<Vec<Event>> {
+        engine::feed(&mut self.session().await, after, limit).await
+    }
+    async fn collection(
+        &self,
+        ids: &[&str],
+        branch: &str,
+        after: u64,
+        through: u64,
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let mut session = self.session().await;
+        engine::collection(&mut session, ids, branch, after, through, limit).await
+    }
+    async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
+        engine::events_at(&mut self.session().await, ordinals).await
+    }
+    async fn head(&self) -> Result<u64> {
+        engine::head(&mut self.session().await).await
+    }
+    async fn is_purged(&self, id: &str) -> Result<bool> {
+        engine::is_purged(&mut self.session().await, id).await
+    }
+    async fn commit(&self, batch: Commit) -> Result<Receipt> {
+        batch.inputs()?;
+        let mut session = self.session().await;
+        self.work.fetch_add(COMMIT, Relaxed);
+        self.transaction(|| {
+            at_once(async {
+                let head = engine::locked_head(&mut session).await?;
+                let receipt = engine::decide(&mut session, &batch, batch.inputs()?, head).await?;
+                engine::write(&mut session, batch, &receipt, head).await?;
+                Ok(receipt)
+            })
+        })
+    }
+    async fn export(&self) -> Result<Snapshot> {
+        let mut session = self.session().await;
+        self.transaction(|| at_once(engine::export(&mut session)))
+    }
+    async fn restore(&self, mut snapshot: Snapshot) -> Result<()> {
+        snapshot.prepare_restore()?;
+        let revisions = snapshot.records.iter().map(|record| record.revision);
+        if revisions.chain([snapshot.head]).any(|n| n > MAX_COUNTER) {
+            let text = "this store holds counters up to 2^53 - 1";
+            return Err(StoreError::Invalid(text.into()));
+        }
+        let mut session = self.session().await;
+        self.transaction(|| {
+            at_once(async {
+                let head = engine::locked_head(&mut session).await?;
+                engine::restore(&mut session, snapshot, head).await
+            })
+        })
+    }
+    async fn now_ms(&self) -> Result<u64> {
+        Ok(self.sql.now_ms())
+    }
+}

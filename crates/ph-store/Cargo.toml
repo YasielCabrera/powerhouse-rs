@@ -6,13 +6,14 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+embedded = ["dep:ph-rt"]
 journal=["dep:futures"]
 sql = ["dep:sqlx", "dep:tokio"]
 test-hooks = ["sql"]
 
 [dependencies]
 futures={workspace=true,optional=true}
-tokio = { workspace = true, optional = true, features = ["sync"] }
+ph-rt = { path = "../ph-rt", optional = true }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
@@ -21,7 +22,13 @@ web-time = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sqlx = { version = "0.9", default-features = false, optional = true, features = ["runtime-tokio"] }
+tokio = { version = "1", optional = true, features = ["sync"] }
 
 [dev-dependencies]
+# The tests use every store of this crate, also without a feature on the command line.
+ph-store = { path = ".", features = ["embedded"] }
+futures.workspace = true
+parking_lot = "0.12"
 ph-rt = { path = "../ph-rt" }
+sqlx = { version = "0.9", default-features = false, features = ["sqlite-bundled", "runtime-tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
