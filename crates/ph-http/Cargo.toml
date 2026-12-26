@@ -29,7 +29,7 @@ wasm-streams = "0.5"
 web-sys = { version = "0.3", features = [
     "AbortController", "AbortSignal", "Headers", "ReadableStream",
     "RequestCache", "RequestCredentials", "RequestInit", "RequestRedirect",
-    "Response", "ResponseType"
+    "Response", "ResponseType", "StreamPipeOptions", "WritableStream"
 ] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
