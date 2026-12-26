@@ -1,5 +1,6 @@
 use crate::{Privacy, scan};
 use anyhow::{Context, Result, ensure};
+use ph_rt::duty::{Budget, Duty, Moment, Next};
 use ph_sdk::reactor::{PurgeCandidate, PurgeOptions};
 use ph_store::{Commit, Lease, StoreError};
 use ph_wire::Fault;
@@ -8,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicBool, Ordering::SeqCst},
     time::Duration,
 };
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const REQUESTS: &str = "privacy.requests";
@@ -237,6 +240,7 @@ impl Privacy {
             .guard(REQUESTS, &key, 0)
             .put(REQUESTS, key, json!(request));
         self.host.reactor.store().commit(batch).await?;
+        self.wake.notify_one();
         Ok(request)
     }
     pub async fn status(&self, id: &str) -> Result<ErasureRequest> {
@@ -263,6 +267,16 @@ impl Privacy {
     /// call tick. Only a live lease holder can move a request or append audit.
     /// Returns 0 while another host has the lease.
     pub async fn tick(&self) -> Result<usize> {
+        let mut turn = Turn::default();
+        self.go_on(&mut turn, &Budget::unlimited()).await?;
+        if !turn.away {
+            let _guard = self.lock.lock().await;
+            self.index.catch_up().await?;
+        }
+        Ok(turn.moved)
+    }
+    /// Take steps of a turn while the budget lasts. True after the last one.
+    async fn go_on(&self, turn: &mut Turn, budget: &Budget) -> Result<bool> {
         let _guard = self.lock.lock().await;
         let store = self.host.reactor.store();
         let owner = Uuid::new_v4().to_string();
@@ -270,25 +284,52 @@ impl Privacy {
             .acquire_lease("privacy.erasure", &owner, self.lease_ms)
             .await;
         let mut lease = match acquired {
-            Err(StoreError::Conflict(_)) => return Ok(0),
+            Err(StoreError::Conflict(_)) => {
+                turn.away = true;
+                return Ok(true);
+            }
             acquired => acquired?,
         };
-        let result = self.advance(&mut lease).await;
+        let result = self.advance(&mut lease, turn, budget).await;
         let release = store.release_lease(&lease).await;
-        let count = result?;
+        let done = result?;
         release?;
-        self.index.catch_up().await?;
-        Ok(count)
+        Ok(done)
+    }
+    /// The time until an open request has something to do. A step that failed
+    /// has a time of its own.
+    async fn due(&self) -> Result<Option<Duration>> {
+        let now = self.now().await?;
+        let interval = self.options.interval_ms;
+        let mut due = None::<u64>;
+        for row in scan(&self.host.reactor, REQUESTS, "").await? {
+            // One that cannot be read was reported during the turn.
+            let Ok(req) = serde_json::from_value::<ErasureRequest>(row.value) else {
+                continue;
+            };
+            if req.status == RequestStatus::Complete {
+                continue;
+            }
+            let open = req.items.iter().filter(|i| i.status != ItemStatus::Erased);
+            let waits = open.map(|item| {
+                let retry = item.retry_at.and_then(|at| u64::try_from(at - now).ok());
+                retry.filter(|wait| *wait > 0).unwrap_or(interval)
+            });
+            due = waits.chain(due).min();
+        }
+        Ok(due.map(Duration::from_millis))
     }
     async fn now(&self) -> Result<i64> {
         Ok(i64::try_from(self.host.reactor.store().now_ms().await?)?)
     }
-    async fn advance(&self, lease: &mut Lease) -> Result<usize> {
+    async fn advance(&self, lease: &mut Lease, turn: &mut Turn, budget: &Budget) -> Result<bool> {
         let store = self.host.reactor.store();
-        let mut count = 0;
-        let mut turn = Turn::default();
+        // It can be old by now.
+        turn.inventory = None;
         let mut requests = Vec::new();
-        for row in scan(&self.host.reactor, REQUESTS, "").await? {
+        let rows = scan(&self.host.reactor, REQUESTS, "").await?;
+        budget.rows(rows.len());
+        for row in rows {
             match serde_json::from_value::<ErasureRequest>(row.value) {
                 Ok(req) if req.status == RequestStatus::Complete => {}
                 Ok(req) => requests.push((row.revision, req)),
@@ -315,8 +356,16 @@ impl Privacy {
         for (revision, mut req) in requests {
             let mut batch = Commit::default();
             let mut dirty = false;
+            let mut spent = false;
             for index in 0..req.items.len() {
+                if spent {
+                    break;
+                }
                 let item = &req.items[index];
+                let name = (req.request_id.clone(), item.document_id.clone());
+                if turn.done.contains(&name) {
+                    continue;
+                }
                 let now = self.now().await?;
                 if item.status == ItemStatus::Erased
                     || item.retry_at.is_some_and(|at| now < at)
@@ -324,7 +373,11 @@ impl Privacy {
                 {
                     continue;
                 }
-                let step = match self.depends(&req.items, index, &mut turn).await {
+                let step = self.depends(&req.items, index, turn).await;
+                turn.done.insert(name);
+                budget.item();
+                spent = budget.spent();
+                let step = match step {
                     Ok(true) => continue,
                     Ok(false) => {
                         let purges = [ItemStatus::Purging, ItemStatus::Failed];
@@ -348,7 +401,7 @@ impl Privacy {
                         item.last_error = step.waits.map(str::to_owned);
                         item.marker_ordinal = step.marker.or(item.marker_ordinal);
                         item.updated_at.clone_from(&at);
-                        count += 1;
+                        turn.moved += 1;
                         step.events
                     }
                     Err(error) => {
@@ -405,8 +458,11 @@ impl Privacy {
                     .put(REQUESTS, key, json!(req));
                 store.commit(batch).await?;
             }
+            if spent {
+                return Ok(false);
+            }
         }
-        Ok(count)
+        Ok(true)
     }
 
     /// Whether an earlier item of the request must be purged first: a member
@@ -595,9 +651,92 @@ impl Privacy {
 const AWAITING: &str = "awaiting delete acknowledgement";
 const LONGEST_DELAY_MS: u64 = 6 * 60 * 60_000;
 
-/// What one tick has done and read so far.
+/// The erasure in passes. In one turn, each item takes at most one step.
+pub(crate) struct Erasure {
+    privacy: Privacy,
+    state: Mutex<State>,
+    woken: AtomicBool,
+}
+#[derive(Default)]
+struct State {
+    turn: Option<Turn>,
+    /// The requests are done for now, and the index of the subjects follows.
+    indexes: bool,
+    began: Option<Moment>,
+}
+impl Erasure {
+    pub fn new(privacy: Privacy) -> Self {
+        Self {
+            privacy,
+            state: Mutex::default(),
+            woken: AtomicBool::new(false),
+        }
+    }
+    async fn go_on(&self, state: &mut State, budget: &Budget) -> Result<Next> {
+        let privacy = &self.privacy;
+        if !state.indexes {
+            let turn = state.turn.get_or_insert_default();
+            if !privacy.go_on(turn, budget).await? {
+                return Ok(Next::Now);
+            }
+            state.indexes = !turn.away;
+            if state.indexes && budget.spent() {
+                return Ok(Next::Now);
+            }
+        }
+        if state.indexes {
+            let _guard = privacy.lock.lock().await;
+            while privacy.index.pass(budget).await? == Next::Now {
+                if budget.spent() {
+                    return Ok(Next::Now);
+                }
+            }
+        }
+        // Another host has the lease now, and it can stop.
+        let away = state.turn.take().is_some_and(|turn| turn.away);
+        state.indexes = false;
+        let interval = Duration::from_millis(privacy.options.interval_ms);
+        let due = privacy.due().await?.or(away.then_some(interval));
+        Ok(due.map_or(Next::Change(None), Next::change_within))
+    }
+}
+#[ph_rt::async_trait]
+impl Duty for Erasure {
+    fn name(&self) -> &str {
+        "privacy.erasure"
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let mut state = self.state.lock().await;
+        let woken = self.woken.swap(false, SeqCst);
+        if state.turn.is_none() {
+            // Changes of documents can come with each edit.
+            let interval = Duration::from_millis(self.privacy.options.interval_ms);
+            let rest = state.began.map(|at| at.rest(interval));
+            if let Some(rest) = rest.filter(|rest| !woken && !rest.is_zero()) {
+                return Ok(Next::after(rest));
+            }
+            state.began = Some(Moment::now());
+        }
+        let next = self.go_on(&mut state, budget).await;
+        if next.is_err() {
+            *state = State::default();
+        }
+        next
+    }
+    async fn woken(&self) {
+        self.privacy.wake.notified().await;
+        self.woken.store(true, SeqCst);
+    }
+}
+
+/// What one turn has done and read so far.
 #[derive(Default)]
 struct Turn {
+    /// The items that had their step, by request and document.
+    done: BTreeSet<(String, String)>,
+    moved: usize,
+    /// Another host has the lease.
+    away: bool,
     purging: bool,
     inventory: Option<BTreeMap<String, PurgeCandidate>>,
 }
