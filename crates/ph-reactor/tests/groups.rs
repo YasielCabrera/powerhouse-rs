@@ -233,6 +233,8 @@ impl Lab {
     fn stamp(&mut self, mut action: Action) -> Result<Action> {
         self.now += 10;
         action.timestamp_utc_ms = millis_iso(self.now)?;
+        // The clock can show the chosen time too, and the reactor would move it.
+        action.keep_time();
         Ok(action)
     }
     fn fold(&mut self, by: i64) -> Result<Action> {
