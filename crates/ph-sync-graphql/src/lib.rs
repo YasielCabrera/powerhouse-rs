@@ -1,16 +1,12 @@
 //! The ordinary GraphQL sync API, used by both desktop and browser clients.
 use anyhow::{Context, Result, bail, ensure};
-use futures::StreamExt;
+use ph_http::{Client, Options, Request, header};
 use ph_rt::async_trait;
 use ph_sync::{Envelope, Page, Poll, Touch, Touched, Transport};
-#[cfg(not(target_arch = "wasm32"))]
-use reqwest::Client;
-use url::Url;
-#[cfg(target_arch = "wasm32")]
-mod browser;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
+use url::Url;
 
 pub const POLL: &str = include_str!("operations.graphql");
 pub const TOUCH: &str = "mutation Touch($input: TouchChannelInput!) {touchChannel(input:$input){success ackOrdinal manifest}}";
@@ -64,11 +60,8 @@ impl Refused {
 /// out, or the status is 500 or more. A write can still have happened.
 pub fn is_outage(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        #[cfg(not(target_arch = "wasm32"))]
-        if cause.is::<reqwest::Error>() {
-            return true;
-        }
-        cause
+        let lost = cause.downcast_ref().is_some_and(ph_http::Error::is_outage);
+        lost || cause
             .downcast_ref::<Refused>()
             .is_some_and(|refused| refused.status >= 500)
     })
@@ -86,16 +79,23 @@ pub fn is_loopback(url: &Url) -> bool {
     let address = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
     host == "localhost" || address.is_ok_and(|ip| ip.is_loopback())
 }
+/// Whether the page that started this worker was loaded over plain HTTP.
+#[cfg(target_arch = "wasm32")]
+fn page_uses_http() -> bool {
+    let read =
+        |object: &wasm_bindgen::JsValue, name: &str| js_sys::Reflect::get(object, &name.into());
+    let location = read(&js_sys::global(), "location");
+    location
+        .and_then(|location| read(&location, "protocol"))
+        .is_ok_and(|protocol| protocol == "http:")
+}
 fn is_insecure(url: &Url) -> bool {
     url.scheme() == "http" && !is_loopback(url)
 }
 
 #[derive(Clone)]
 pub struct Graphql {
-    #[cfg(not(target_arch = "wasm32"))]
-    client: Client,
-    #[cfg(target_arch = "wasm32")]
-    timeout: Duration,
+    client: Arc<dyn Client>,
     url: Url,
     authorization: Option<Credentials>,
     drive_id: Option<String>,
@@ -137,7 +137,7 @@ impl Graphql {
         // page. From a page over HTTPS, the browser refuses such a request.
         #[cfg(target_arch = "wasm32")]
         let (allowed, refusal) = (
-            allow_insecure_http || browser::page_uses_http(),
+            allow_insecure_http || page_uses_http(),
             "a page over HTTPS cannot use a peer over plain HTTP",
         );
         ensure!(allowed || !is_insecure(&url), refusal);
@@ -155,20 +155,13 @@ impl Graphql {
         is_insecure(&self.url)
     }
     fn open(url: Url, timeout: Duration) -> Result<Self> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut builder = Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none());
-        // A proxy from the environment would get the token in plain text.
-        #[cfg(not(target_arch = "wasm32"))]
-        if is_loopback(&url) {
-            builder = builder.no_proxy();
-        }
+        let options = Options {
+            // A proxy from the environment would get the token in plain text.
+            direct: is_loopback(&url),
+            ..Options::within(timeout)
+        };
         Ok(Self {
-            #[cfg(not(target_arch = "wasm32"))]
-            client: builder.build()?,
-            #[cfg(target_arch = "wasm32")]
-            timeout,
+            client: ph_http::open(options)?,
             url,
             authorization: None,
             drive_id: None,
@@ -183,42 +176,30 @@ impl Graphql {
         self.authorization = Some(Arc::new(provider));
         self
     }
-    #[cfg(not(target_arch = "wasm32"))]
     async fn fetch(
         &self,
         body: Option<Value>,
         limit: usize,
     ) -> Result<(http::StatusCode, Vec<u8>)> {
         let mut request = match body {
-            Some(body) => self.client.post(self.url.clone()).json(&body),
-            None => self.client.get(self.url.clone()),
+            Some(body) => Request::post(self.url.clone()).json(&body)?,
+            None => Request::get(self.url.clone()),
         };
         if let Some(auth) = &self.authorization {
-            request = request.header("authorization", auth()?);
+            request = request.header(header::AUTHORIZATION, &auth()?)?;
         }
         if let Some(id) = &self.drive_id {
-            request = request.header("drive-id", id);
+            request = request.header(http::HeaderName::from_static("drive-id"), id)?;
         }
-        let response = request.send().await?;
-        let status = response.status();
+        let response = self.client.send(request).await?;
+        let status = response.status;
         if !explained(status) {
             return Ok((status, vec![]));
         }
-        ensure!(
-            response.content_length().is_none_or(|n| n <= limit as u64),
-            "oversized GraphQL response"
-        );
-        let mut bytes = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            ensure!(
-                bytes.len() + chunk.len() <= limit,
-                "oversized GraphQL response"
-            );
-            bytes.extend_from_slice(&chunk);
+        match response.read(limit).await {
+            Err(ph_http::Error::TooLarge(_)) => bail!("oversized GraphQL response"),
+            body => Ok((status, body?)),
         }
-        Ok((status, bytes))
     }
 
     pub async fn request<T: DeserializeOwned>(

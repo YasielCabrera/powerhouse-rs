@@ -143,6 +143,18 @@ A piece is package code, so the section about packages applies. Its process gets
 
 A connection document can use an app of `workflowOauth.apps`. The secret of the app goes only to the hosts in `tokenHosts`.
 
+### An address that a server calls
+
+A server sends requests to addresses that a document, a peer or a setting names: other Switchboards and their files, the Renown service, the model gateway, the licence service and the token address of an OAuth provider. The libraries for S3, for OpenTelemetry and for error reports send their own requests, only to the address that the operator set.
+
+| Attempt | Check |
+| --- | --- |
+| Send the server, with its token, to another address | No redirect is followed |
+| Keep a request open, or fill the memory with an answer | A limit for the time, and a limit for the size of each answer that the server keeps in memory. A file and an answer of the model gateway go on in blocks, and have a limit for the time without a block |
+| Use the token address of a connection to reach a private address | The server connects only to an address that it checked, so a name cannot change between the check and the connection. `workflowLimits.allowAddresses` opens addresses. An address that the operator set is not limited |
+
+**Code that runs in WebAssembly, in a browser or on Cloudflare Workers, does not see the address behind a name.** There the check refuses private addresses in the URL, names without a dot, and the names of private networks such as `localhost`, `*.local` and `*.internal`. It cannot refuse a public name with a private address. The native server refuses this name.
+
 ### A webhook sender
 
 | Attempt | Check |

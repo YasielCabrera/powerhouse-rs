@@ -19,7 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 axum = { workspace = true, features = ["default", "ws"] }
-reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
+ph-http = { path = "../ph-http" }
 futures.workspace = true
 bytes.workspace = true
 sha2.workspace = true
@@ -36,6 +36,7 @@ ph-identity = {path="../ph-identity"}
 [features]
 s3 = ["object_store/aws"]
 [dev-dependencies]
+reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 tempfile.workspace = true
 ph-examples = {path="../ph-examples"}
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

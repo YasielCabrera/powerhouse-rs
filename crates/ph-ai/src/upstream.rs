@@ -11,8 +11,8 @@ use axum::{
     response::Response,
 };
 use ph_api::RequestContext;
+use ph_http::{HeaderName, Method, Request, Url, header::AUTHORIZATION};
 use regex::Regex;
-use reqwest::{Method, RequestBuilder};
 use serde_json::{Value, json};
 use std::{sync::LazyLock, time::Duration};
 
@@ -39,54 +39,50 @@ fn redact(input: &str, key: &str) -> String {
     let clean = BEARER.replace_all(&text, "Bearer [redacted]");
     SK.replace_all(&clean, "[redacted]").into_owned()
 }
-async fn read(mut reply: reqwest::Response, max: usize) -> Option<Value> {
-    let mut data = Vec::new();
-    while let Some(chunk) = reply.chunk().await.ok()? {
-        if chunk.len() > max - data.len() {
-            return None;
-        }
-        data.extend_from_slice(&chunk);
+const CHECK_TIME: Duration = Duration::from_secs(15);
+
+impl From<ph_http::Error> for Error {
+    fn from(_: ph_http::Error) -> Self {
+        Self::unreachable()
     }
-    serde_json::from_slice(&data).ok()
 }
 impl Gateway {
-    fn request(&self, method: Method, path: &str, key: &str) -> RequestBuilder {
-        self.http
-            .request(method, format!("{}{path}", self.options.upstream_url))
-            .bearer_auth(key)
-            .header("http-referer", &self.options.app_url)
-            .header("x-title", &self.options.app_title)
+    fn url(&self, path: &str) -> Result<Url> {
+        let url = Url::parse(&format!("{}{path}", self.options.upstream_url));
+        url.map_err(|_| Error::unreachable())
+    }
+    fn request(&self, method: Method, path: &str, key: &str) -> Result<Request> {
+        let referer = HeaderName::from_static("http-referer");
+        let title = HeaderName::from_static("x-title");
+        let bearer = zeroize::Zeroizing::new(format!("Bearer {key}"));
+        Ok(Request::new(method, self.url(path)?)
+            .header(AUTHORIZATION, &bearer)?
+            .header(referer, &self.options.app_url)?
+            .header(title, &self.options.app_title)?)
     }
     pub(super) async fn check_key(&self, key: &str) -> Result<()> {
-        let check = self
-            .request(Method::GET, "/key", key)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|_| Error::unreachable())?;
-        if !check.status().is_success() {
+        let mut request = self.request(Method::GET, "/key", key)?;
+        request.timeout = Some(CHECK_TIME);
+        let check = self.http.send(request).await?;
+        if !check.status.is_success() {
             return Err(Error::bad(
                 "invalid_key",
                 format!(
                     "OpenRouter did not accept this key (HTTP {}).",
-                    check.status().as_u16()
+                    check.status.as_u16()
                 ),
             ));
         }
         Ok(())
     }
     pub(super) async fn check_model(&self, model: &str) -> Result<()> {
-        let answer = self
-            .http
-            .get(format!("{}/models", self.options.upstream_url))
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| Error::unreachable())?;
-        let list = read(answer, 16 * 1024 * 1024)
-            .await
-            .ok_or_else(Error::unreachable)?;
+        let mut request = Request::get(self.url("/models")?);
+        request.timeout = Some(CHECK_TIME);
+        let answer = self.http.send(request).await?;
+        if !answer.status.is_success() {
+            return Err(Error::unreachable());
+        }
+        let list: Value = answer.json(16 * 1024 * 1024).await?;
         if !list["data"]
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v["id"] == model))
@@ -125,17 +121,19 @@ impl Gateway {
         ctx: RequestContext,
     ) -> Result<Response> {
         let streaming = chat.is_some();
-        let op = match chat {
+        let request = match chat {
             Some(body) => self
-                .request(Method::POST, "/chat/completions", key.expose())
-                .json(&body),
-            None => self.request(Method::GET, "/models", key.expose()),
+                .request(Method::POST, "/chat/completions", key.expose())?
+                .json(&body)?,
+            None => self.request(Method::GET, "/models", key.expose())?,
         };
-        let mut upstream = op.send().await.map_err(|_| Error::unreachable())?;
-        let status = upstream.status();
+        let mut upstream = self.http.send(request).await?;
+        let status = upstream.status;
         if !status.is_success() {
-            let message = read(upstream, 256 * 1024)
+            let message = upstream
+                .json::<Value>(256 * 1024)
                 .await
+                .ok()
                 .and_then(|body| {
                     body["error"]["message"]
                         .as_str()
@@ -148,7 +146,7 @@ impl Gateway {
         let mut response = Response::builder().status(status);
         response = if streaming {
             let content = upstream
-                .headers()
+                .headers
                 .get(CONTENT_TYPE)
                 .cloned()
                 .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
