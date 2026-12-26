@@ -132,7 +132,15 @@ try {
   const direct = servers.map((server) => published(server + "-host", 8080));
   await Promise.all(direct.map((url) => ready(url, "/ready")));
 
-  docker("build", "--quiet", "--target", "runtime", "--tag", name, source);
+  // Its Dockerfile downloads files from GitHub, which sometimes refuses them.
+  for (let attempt = 1; ; attempt++)
+    try {
+      docker("build", "--quiet", "--target", "runtime", "--tag", name, source);
+      break;
+    } catch (error) {
+      if (attempt === 4) throw error;
+      await sleep(attempt * 20_000);
+    }
   const upstreams = readFileSync(join(source, "conf/upstreams.conf"), "utf8");
   const third = "    server sb-3:8080 max_fails=0;\n";
   assert(upstreams.includes(third));
