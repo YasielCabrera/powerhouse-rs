@@ -502,7 +502,7 @@ impl Engine {
         let code = query.code.as_deref().filter(|code| !code.is_empty());
         let code = code.context("The provider sent no authorization code")?;
         let docs = self.documents.as_ref().context("no workflow documents")?;
-        let person = docs.acting_for(&sign_in.person);
+        let person = docs.acting_for(&sign_in.person).await?;
         ensure!(
             person.can_open(connection).await?
                 && person.authorize(connection, Right::Write).await?,

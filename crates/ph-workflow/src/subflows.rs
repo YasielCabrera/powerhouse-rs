@@ -37,7 +37,7 @@ impl Engine {
         let mut found = vec![];
         let drives = docs.drives(caller).await?;
         let person = person.cloned().or_else(|| self.publisher(caller));
-        let reader = docs.acting_for(&person.unwrap_or_default());
+        let reader = docs.acting_for(&person.unwrap_or_default()).await?;
         for flow in self.flows() {
             if docs.covers(&flow.id)
                 && callable(&flow)

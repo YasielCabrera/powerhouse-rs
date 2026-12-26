@@ -40,8 +40,9 @@ impl Task for Engine {
         "workflows"
     }
     async fn run(&self, stop: CancellationToken) -> Result<()> {
-        let changes = self.documents.as_ref().map(|docs| docs.changes().clone());
-        ph_rt::duty::run_all(&self.duties(), &changes.unwrap_or_default(), &stop).await
+        let documents = self.documents.as_ref();
+        let changes = documents.map_or(&self.changes, |docs| docs.changes());
+        ph_rt::duty::run_all(&self.duties(), changes, &stop).await
     }
     fn duties(&self) -> Vec<Arc<dyn Duty>> {
         vec![

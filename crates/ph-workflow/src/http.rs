@@ -221,6 +221,7 @@ async fn hook(
         .await
         .map_err(failed)?
         .ok_or(StatusCode::UNAUTHORIZED)?;
+    engine.follow_others().await.map_err(failed)?;
     // The piece checks signatures itself, so it gets the headers and the bytes.
     let payload = json!({"method":method.as_str(),"path":format!("/workflows/hooks/{flow}"),
         "headers":header_map(&headers,&[]),"queryParams":query,

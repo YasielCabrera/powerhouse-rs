@@ -188,8 +188,10 @@ impl Documents {
         self.0.host.reactor.view(Subject::default()).unrestricted()
     }
     /// The access of a person to the documents of this server.
-    pub fn acting_for(&self, subject: &Subject) -> RequestContext {
-        self.0.host.acting_for(subject.clone())
+    pub async fn acting_for(&self, subject: &Subject) -> Result<RequestContext> {
+        // No request came before this that did the same.
+        self.0.host.renew().await?;
+        Ok(self.0.host.acting_for(subject.clone()))
     }
     /// The connection document, if this person may read it. Everybody else
     /// gets the same answer as for one that does not exist. Without a person
@@ -199,7 +201,7 @@ impl Documents {
         let doc = if let Some(subject) = subject {
             let who = subject.address.as_deref();
             let who = who.unwrap_or("The unknown publisher of this workflow");
-            let context = self.acting_for(subject);
+            let context = self.acting_for(subject).await?;
             ensure!(
                 context.can_open(id).await?,
                 "{who} cannot read connection \"{id}\""
@@ -245,7 +247,7 @@ impl Documents {
     ) -> Result<(RequestContext, bool)> {
         let id = connection.context(UNBOUND)?;
         let address = publisher.address.as_deref().context(UNSIGNED)?;
-        let context = self.acting_for(publisher);
+        let context = self.acting_for(publisher).await?;
         ensure!(
             context.can_open(id).await?,
             "{address} cannot read reactor connection \"{id}\""
@@ -274,7 +276,7 @@ impl Documents {
         connections: &BTreeSet<(bool, &str)>,
         subject: &Subject,
     ) -> Result<Option<String>> {
-        let context = self.acting_for(subject);
+        let context = self.acting_for(subject).await?;
         for (reactor, id) in connections {
             let what = if *reactor {
                 "reactor connection"
@@ -575,6 +577,14 @@ impl Engine {
         } else {
             format!("Skipped: the workflow became {status} while this firing waited for its slot")
         }))
+    }
+    /// Like `follow`, but only if other servers write to the store. Otherwise
+    /// the background work here has followed already.
+    pub(crate) async fn follow_others(&self) -> Result<()> {
+        match self.store.shared() {
+            Some(_) => self.follow().await,
+            None => Ok(()),
+        }
     }
     /// Learn what happened to the documents of workflows since the last call.
     /// Work that starts a run calls this first, so that a workflow that

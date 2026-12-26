@@ -91,7 +91,7 @@ impl Access {
         if let Some(id) = editing.connection {
             docs.reactor(editing.person, Some(id), false).await?;
         }
-        Ok(docs.acting_for(editing.person))
+        docs.acting_for(editing.person).await
     }
     /// What a block of this workflow may use, and whether it may write. Only
     /// workflow documents have a connection to look at. Without a person, a
