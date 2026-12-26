@@ -329,6 +329,11 @@ mod tests {
         let save = window.targets.save.context("no button")?;
         frame(&mut window, &ctx, Some(save));
         until(&mut window, &ctx, |window| window.dialog.is_none())?;
+        // The answer can come between the news of the board and the dialog.
+        until(&mut window, &ctx, |window| {
+            let board = window.board();
+            board.is_some_and(|board| board.cards.len() > cards.len())
+        })?;
         let titles = window.board().context("no board")?.cards;
         assert!(titles.iter().any(|card| card.title == "Write the guide"));
         assert_eq!(titles.len(), cards.len() + 1);
