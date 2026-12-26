@@ -14,6 +14,7 @@ mod database;
 mod entry;
 mod factory;
 mod host;
+mod link;
 #[cfg(feature = "native")]
 mod node;
 mod plugin;

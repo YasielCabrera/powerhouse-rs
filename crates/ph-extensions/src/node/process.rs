@@ -1,21 +1,22 @@
 //! One Node process. The subgraphs, processors and jobs of a package are parts
 //! of one process, so that it loads their common modules once.
-use super::{changes::Watched, connection::Connection, source, *};
-use crate::database::Use;
-use ph_model_js::{Forwarder, LAST_OUTPUT, LOG_TARGET, LastErrors, Names};
+use super::{source, *};
+use crate::{
+    database::Use,
+    link::{Connection, Frame, Kind, Place, Routes, Watched, Wire, number},
+};
+use ph_model_js::{Forwarder, LAST_OUTPUT, LOG_TARGET, Names};
 use ph_sdk::CancellationToken;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     sync::{
-        Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex as StdMutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc};
 
-/// The least memory that a waiting service call counts for.
-const CALL_BYTES: usize = 2048;
 /// An uncaught error ends a process at once, unless the package handles it.
 const RECENT: Duration = Duration::from_secs(5);
 /// The cancelled requests to remember.
@@ -31,12 +32,12 @@ pub fn shares(kind: &str) -> bool {
 }
 
 /// The last process, and whether it has ended.
-type Live = (Weak<Process>, CancellationToken);
+type Last = (Weak<Process>, CancellationToken);
 /// Where the parts of one approved package find their process.
 pub struct SharedProcess {
     /// How many parts the package has. Each one adds its memory limit.
     parts: u32,
-    live: Mutex<Option<Live>>,
+    live: Mutex<Option<Last>>,
     /// The exports that ended the process. They run alone from then on, so
     /// that they cannot stop the others again.
     alone: StdMutex<BTreeSet<String>>,
@@ -52,28 +53,6 @@ impl SharedProcess {
     }
     fn alone(&self) -> MutexGuard<'_, BTreeSet<String>> {
         self.alone.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-pub(super) enum Packet {
-    Call(Value, OwnedSemaphorePermit),
-    /// The number of a service call that found no memory to wait in.
-    Overflow(u64),
-    Answer(Value),
-}
-pub(super) struct Route {
-    pub packets: mpsc::UnboundedSender<Packet>,
-    pub stream: bool,
-    pub part: u32,
-    /// The memory for the calls of its part that wait.
-    pub queued: Arc<Semaphore>,
-}
-type Table = HashMap<u64, Route>;
-#[derive(Clone, Default)]
-pub(super) struct Routes(Arc<StdMutex<Table>>);
-impl Routes {
-    pub fn lock(&self) -> MutexGuard<'_, Table> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -126,28 +105,20 @@ impl State {
 }
 
 pub(super) struct Process {
-    pub limit: usize,
-    sequence: AtomicU64,
-    pub routes: Routes,
-    pub writer: mpsc::Sender<Vec<u8>>,
-    pub stop: CancellationToken,
-    pub ended: CancellationToken,
+    wire: Wire,
     /// Its end is no fault.
     closing: Arc<AtomicBool>,
-    /// Why the process ended, unless the host closed it.
-    pub reason: Arc<OnceLock<String>>,
-    pub last_errors: LastErrors,
     names: Names,
     state: Shared,
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        self.stop.cancel()
+        self.wire.stop.cancel()
     }
 }
 
 /// A process with a call. It does not end as an idle one meanwhile.
-pub(super) struct Lease(pub Arc<Connection>);
+pub(super) struct Lease(pub Arc<Connection>, Arc<Process>);
 impl std::ops::Deref for Lease {
     type Target = Arc<Connection>;
     fn deref(&self) -> &Self::Target {
@@ -156,7 +127,7 @@ impl std::ops::Deref for Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = self.0.process.state.lock();
+        let mut state = self.1.state.lock();
         state.leases -= 1;
         state.used = Instant::now();
     }
@@ -181,7 +152,7 @@ impl Process {
             }
             if !alone(shared) {
                 let process = Self::start(entry, options, Some(shared)).await?;
-                *live = Some((Arc::downgrade(&process), process.ended.clone()));
+                *live = Some((Arc::downgrade(&process), process.wire.ended.clone()));
                 return process.admit(entry, options).context(ENDED);
             }
         }
@@ -189,16 +160,15 @@ impl Process {
         process.admit(entry, options).context(ENDED)
     }
     fn admit(self: Arc<Self>, entry: &PackageEntry, options: &NodeOptions) -> Option<Lease> {
-        let process = self.clone();
-        let mut state = process.state.lock();
-        if state.retired || !self.alive() {
+        let mut state = self.state.lock();
+        if state.retired || !self.wire.alive() {
             return None;
         }
         let number = state.next;
         state.next += 1;
         self.names.insert(number, &entry.export);
         let watched = Arc::new(Watched::default());
-        let connection = Connection::new(self, number, entry, options, watched.clone());
+        let connection = Connection::new(self.clone(), number, entry, options, watched.clone());
         state.parts.insert(
             number,
             Part {
@@ -211,7 +181,7 @@ impl Process {
             },
         );
         state.leases += 1;
-        Some(Lease(connection))
+        Some(Lease(connection, self.clone()))
     }
     async fn start(
         entry: &PackageEntry,
@@ -272,22 +242,15 @@ impl Process {
             parts: shared.map_or(1, |shared| shared.parts),
         };
         let log = options.forwarder(&package, &entry.export);
-        let (last_errors, names) = (log.last_errors(), log.names());
-        let last_words = last_errors.clone();
+        let names = log.names();
+        let last_words = log.last_errors();
         let output = child.stderr.take().map(|e| tokio::spawn(forward(e, log)));
-        let (writer, rx) = mpsc::channel(32);
+        let (wire, rx) = Wire::new(limit, last_words.clone());
         let crashed = options.crashed.clone();
         let shared = shared.cloned();
         let process = Arc::new(Self {
-            limit,
-            sequence: AtomicU64::new(0),
-            routes: Routes::default(),
-            writer,
-            stop: CancellationToken::new(),
-            ended: CancellationToken::new(),
+            wire,
             closing: Default::default(),
-            reason: Default::default(),
-            last_errors,
             names,
             state: Shared(Arc::new(StdMutex::new(State {
                 parts: Default::default(),
@@ -307,10 +270,11 @@ impl Process {
         {
             tokio::spawn(rest(Arc::downgrade(&process), idle));
         }
-        let (routes, state) = (process.routes.clone(), process.state.clone());
-        let (stop, ended) = (process.stop.clone(), process.ended.clone());
-        let (closing, reason) = (process.closing.clone(), process.reason.clone());
-        let answers = process.writer.clone();
+        let wire = &process.wire;
+        let (routes, state) = (wire.routes.clone(), process.state.clone());
+        let (stop, ended) = (wire.stop.clone(), wire.ended.clone());
+        let (closing, reason) = (process.closing.clone(), wire.reason.clone());
+        let answers = wire.writer.clone();
         tokio::spawn(async move {
             let gone = AtomicBool::new(false);
             let reading = read(stdout, limit, &routes, &state, answers, &gone);
@@ -383,36 +347,44 @@ impl Process {
         });
         process
     }
-    /// A number for a request, which no other request of the process has.
-    pub fn number(&self) -> u64 {
-        self.sequence.fetch_add(1, Ordering::Relaxed) + 1
-    }
-    pub fn alive(&self) -> bool {
-        !self.stop.is_cancelled() && !self.writer.is_closed()
-    }
-    /// Keep the process for a call, if it takes more of them.
-    pub fn lease(connection: &Arc<Connection>) -> Option<Lease> {
-        let process = &connection.process;
+}
+impl Lease {
+    /// Keep the process for another call, if it takes more of them.
+    pub fn again(live: &Live) -> Option<Self> {
+        let Live(connection, process) = live;
         let mut state = process.state.lock();
-        if state.retired || !process.alive() {
+        if state.retired || !process.wire.alive() {
             return None;
         }
         state.leases += 1;
-        Some(Lease(connection.clone()))
+        Some(Self(connection.clone(), process.clone()))
     }
-    /// End the process, because it did not stop this request.
-    pub fn retire(&self, request: u64) {
+    /// The same without the call.
+    pub fn live(&self) -> Live {
+        Live(self.0.clone(), self.1.clone())
+    }
+}
+/// A connection that waits for the next call.
+pub(super) struct Live(pub Arc<Connection>, Arc<Process>);
+
+#[async_trait]
+impl Place for Process {
+    fn wire(&self) -> &Wire {
+        &self.wire
+    }
+    fn noun(&self) -> &'static str {
+        "process"
+    }
+    fn retire(&self, request: u64) {
         let reason = "it did not stop a call that the host ended".into();
-        if self.reason.set(reason).is_ok() {
+        if self.wire.reason.set(reason).is_ok() {
             let mut state = self.state.lock();
             let part = state.kept.get(&request).copied();
             state.culprit = part.map(|part| (part, Instant::now()));
         }
-        self.stop.cancel();
+        self.wire.stop.cancel();
     }
-    /// A part closes, and the process ends with its last one. Returns whether
-    /// the process did not end already.
-    pub fn leaves(&self, number: u32) -> bool {
+    fn leaves(&self, number: u32) -> bool {
         let mut state = self.state.lock();
         if state.retired {
             return false;
@@ -426,20 +398,17 @@ impl Process {
         }
         true
     }
-    /// Whether it was the last one.
-    pub fn left(&self, number: u32) -> bool {
+    fn left(&self, number: u32) -> bool {
         let mut state = self.state.lock();
         state.parts.remove(&number);
         let last = state.parts.is_empty();
         if last {
-            self.stop.cancel();
+            self.wire.stop.cancel();
         }
         last
     }
-    /// Wait for the end of the process. Returns whether another part can have
-    /// ended it.
-    pub async fn ended_by_another(&self, number: u32) -> bool {
-        self.ended.cancelled().await;
+    async fn ended_by_another(&self, number: u32) -> bool {
+        self.wire.ended.cancelled().await;
         let end = self.state.lock().end;
         end.is_some_and(|end| end.parts > 1 && end.culprit != Some(number))
     }
@@ -451,7 +420,7 @@ async fn rest(process: Weak<Process>, idle: Duration) {
     let mut wait = idle;
     loop {
         tokio::time::sleep(wait).await;
-        let Some(process) = process.upgrade().filter(|p| p.alive()) else {
+        let Some(process) = process.upgrade().filter(|p| p.wire.alive()) else {
             return;
         };
         wait = idle;
@@ -500,7 +469,7 @@ async fn rest(process: Weak<Process>, idle: Duration) {
             let package = any.package();
             tracing::warn!(package, "an idle package did not close: {failure}");
         }
-        process.stop.cancel();
+        process.wire.stop.cancel();
         return;
     }
 }
@@ -509,7 +478,7 @@ async fn rest(process: Weak<Process>, idle: Duration) {
 fn notice(
     packet: &Value,
     state: &Shared,
-    writer: &mpsc::Sender<Vec<u8>>,
+    writer: &mpsc::Sender<Frame>,
     running: &Arc<Semaphore>,
 ) -> Result<()> {
     let number = packet["part"].as_u64().context("missing part")? as u32;
@@ -544,7 +513,12 @@ fn notice(
                 };
                 drop(permit);
                 // The process may have ended in the meantime.
-                let _ = writer.send(format!("{answer}\n").into_bytes()).await;
+                let sent = writer.send(Frame {
+                    request: 0,
+                    kind: Kind::Answer(call),
+                    text: answer.to_string().into_bytes(),
+                });
+                let _ = sent.await;
             });
         }
         _ => bail!("unknown message of an extension"),
@@ -559,7 +533,7 @@ async fn read(
     limit: usize,
     routes: &Routes,
     state: &Shared,
-    writer: mpsc::Sender<Vec<u8>>,
+    writer: mpsc::Sender<Frame>,
     gone: &AtomicBool,
 ) -> Result<()> {
     // One question of each part that starts.
@@ -576,7 +550,7 @@ async fn read(
             "extension closed or exceeded response limit"
         );
         let packet: Value = serde_json::from_slice(&frame).context("invalid extension response")?;
-        let id = packet["id"].as_u64().context("missing response id")?;
+        let id = number(&packet)?;
         let failed = packet["method"] == "failed";
         // Nobody waits for what a process asked before its end, and the next
         // try asks for it again.
@@ -587,41 +561,14 @@ async fn read(
             notice(&packet, state, &writer, &running)?;
             continue;
         }
-        let call = packet["call"].as_u64();
-        let route = {
-            let mut table = routes.lock();
-            if call.is_some() {
-                let route = table.get(&id);
-                route.map(|route| (route.packets.clone(), route.queued.clone()))
-            } else {
-                let route = table.remove(&id);
-                route.map(|route| (route.packets, route.queued))
-            }
-        };
-        let Some((tx, queued)) = route else {
-            // A listener can work for longer than its part.
-            ensure!(call.is_some(), "unexpected extension response id");
-            continue;
-        };
-        // A request has one answer. It may have any number of calls at once,
-        // so only these share a limit, and only the request over it fails.
-        let packet = if let Some(call) = call {
-            let size = length.max(CALL_BYTES) as u32;
-            match queued.try_acquire_many_owned(size) {
-                Ok(permit) => Packet::Call(packet, permit),
-                Err(_) => Packet::Overflow(call),
-            }
-        } else {
-            Packet::Answer(packet)
-        };
-        // The host may have dropped the request.
-        let _ = tx.send(packet);
+        routes.give(id, packet, length)?;
     }
 }
 
-async fn write(mut stdin: ChildStdin, mut queue: mpsc::Receiver<Vec<u8>>) -> Result<()> {
-    while let Some(frame) = queue.recv().await {
-        stdin.write_all(&frame).await?;
+async fn write(mut stdin: ChildStdin, mut queue: mpsc::Receiver<Frame>) -> Result<()> {
+    while let Some(mut frame) = queue.recv().await {
+        frame.text.push(b'\n');
+        stdin.write_all(&frame.text).await?;
         stdin.flush().await?;
     }
     stdin.shutdown().await?;

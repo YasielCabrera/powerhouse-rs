@@ -3,11 +3,14 @@
 use super::*;
 use futures::StreamExt;
 use ph_api::Change;
-use std::sync::Mutex as StdMutex;
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex as StdMutex, MutexGuard, PoisonError},
+};
 
 /// What one process watches.
 #[derive(Default)]
-pub(super) struct Watched(StdMutex<State>);
+pub(crate) struct Watched(StdMutex<State>);
 #[derive(Default)]
 struct State {
     /// The name of the process in its own changes. It already knows these.
@@ -31,8 +34,8 @@ fn shows(watched: &str, changed: &str) -> bool {
     })
 }
 impl Watched {
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// The process has the first or no more listeners for a path.
     pub fn update(&self, packet: &Value) -> Result<()> {
@@ -70,7 +73,7 @@ pub(super) fn forward(connection: &Arc<Connection>, host: &ph_api::Host, limit: 
     let ended = connection.ended();
     let watched = connection.watched();
     let connection = Arc::downgrade(connection);
-    tokio::spawn(async move {
+    ph_rt::spawn(async move {
         loop {
             let change = tokio::select! {
                 _ = ended.cancelled() => return,
@@ -86,7 +89,7 @@ pub(super) fn forward(connection: &Arc<Connection>, host: &ph_api::Host, limit: 
             };
             let request = json!({"method":"changed","sources":sources});
             let notice = connection.exchange(request, None, false, None);
-            let failure = match tokio::time::timeout(limit, notice).await {
+            let failure = match ph_rt::time::timeout(limit, notice).await {
                 Ok(Ok(_)) => continue,
                 Ok(Err(error)) => format!("{error:#}"),
                 Err(_) => "it did not answer in time".into(),
