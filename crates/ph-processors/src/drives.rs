@@ -13,7 +13,7 @@ use crate::{
     timing::{Measurement, now},
 };
 use anyhow::Context;
-use ph_rt::time::Instant;
+use ph_rt::{duty::Budget, time::Instant};
 use ph_sdk::{
     DocumentKey, Filter,
     reactor::{PurgeRecord, Row, event_row},
@@ -82,6 +82,10 @@ impl Sessions {
     pub fn descriptor(&self, drive: &str, slot: &str) -> Option<Descriptor> {
         self.drives.get(drive)?.as_ref()?.find(slot).cloned()
     }
+    /// A drive could not be read yet. No event tells when it can.
+    pub fn unread(&self) -> bool {
+        self.unread
+    }
     /// Whether this process should look at a store without new events: a drive
     /// waits, or another process moved the checkpoint.
     pub fn outdated(&self, revision: u64) -> bool {
@@ -113,6 +117,7 @@ pub(crate) struct Pass<'a> {
     host: &'a dyn FactoryHost,
     lease: &'a mut Lease,
     measurement: &'a mut Measurement,
+    budget: &'a Budget,
     revision: u64,
     cp: Checkpoint,
     saved: (u64, Option<u64>),
@@ -146,6 +151,7 @@ impl<'a> Pass<'a> {
         host: &'a dyn FactoryHost,
         lease: &'a mut Lease,
         measurement: &'a mut Measurement,
+        budget: &'a Budget,
     ) -> Result<Self> {
         let (mut revision, mut cp, installed) = runner.load().await?;
         // The installation boundary belongs to the first run, even if there
@@ -187,6 +193,7 @@ impl<'a> Pass<'a> {
             host,
             lease,
             measurement,
+            budget,
             revision,
             cp,
             dirty: BTreeSet::new(),
@@ -670,6 +677,11 @@ impl<'a> Pass<'a> {
                 }
                 self.touch(&key);
                 self.save_if_due().await?;
+                self.budget.item();
+                if self.budget.spent() {
+                    // The rest is still behind, so another pass follows.
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -1511,7 +1523,8 @@ impl Runner {
         lease: &mut Lease,
     ) -> Result<()> {
         let mut measurement = Measurement::new(true, 0.);
-        let mut pass = Pass::open(self, host, lease, &mut measurement).await?;
+        let budget = Budget::unlimited();
+        let mut pass = Pass::open(self, host, lease, &mut measurement, &budget).await?;
         let through = pass.cp.purges_through.unwrap_or_default();
         pass.find_drives(&[], through).await?;
         pass.bind().await?;

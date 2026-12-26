@@ -6,8 +6,11 @@ use crate::{
     timing::{Measurement, Timing},
 };
 use anyhow::{Context, Result, ensure};
-use ph_rt::async_trait;
-use ph_rt::time::Instant;
+use ph_rt::{
+    async_trait,
+    duty::{Budget, Duty, Next},
+    time::Instant,
+};
 use ph_sdk::{DocumentKey, Reactor, reactor::PurgeRecord};
 use ph_store::{Commit, Event, Lease};
 use ph_wire::Fault;
@@ -16,17 +19,27 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
+use tokio::sync::watch;
 
 pub(crate) const CHECKPOINTS: &str = "processor.checkpoint";
 /// Versions without `Checkpoint::purges_through` noted each purge here.
 const ACKS: &str = "processor.purge-acks";
-/// How often a processor without events looks for work.
-const IDLE: Duration = Duration::from_secs(2);
+/// When to look again for a drive that could not be read.
+const UNREAD: Duration = Duration::from_secs(2);
+/// How often a busy runner drops the timing that left the last minute. A factory
+/// can be busy while some of its processors are not.
+const SWEEP: Duration = Duration::from_secs(2);
+/// After this time without work, all of that timing goes away. It is only in
+/// memory, so a host that sleeps does not wake up for it.
+const QUIET: Option<Duration> = match cfg!(target_arch = "wasm32") {
+    true => None,
+    false => Some(Duration::from_secs(61)),
+};
 /// The form of the rows that belong to a checkpoint.
 pub(crate) const LAYOUT: u32 = 2;
 
@@ -100,6 +113,21 @@ pub trait Processor: Send + Sync + 'static {
     }
 }
 
+/// When a runner last did something. None if its timing is all gone.
+#[derive(Default)]
+struct Quiet {
+    step: Option<Instant>,
+    sweep: Option<Instant>,
+}
+/// What a processor knows while it waits for its turn to catch up.
+struct Wait {
+    since: Instant,
+    /// Only some processors of the factory still have to catch up, so new
+    /// edits do not wait.
+    live: bool,
+    turn: watch::Receiver<()>,
+}
+
 #[derive(Clone)]
 pub struct Runner {
     pub(crate) reactor: Reactor,
@@ -113,6 +141,11 @@ pub struct Runner {
     // selected the next page and is waiting on the maintenance fence.
     pub(crate) replay_requested: Arc<AtomicBool>,
     wake: Arc<tokio::sync::Notify>,
+    /// The next pass looks for work that no event told about, and does it as
+    /// far as `priority` allows.
+    behind: Arc<AtomicBool>,
+    waits: Arc<Mutex<Option<Wait>>>,
+    quiet: Arc<Mutex<Quiet>>,
     priority: Option<Priority>,
     pub timeout: Duration,
     pub page_size: u32,
@@ -138,6 +171,9 @@ impl Runner {
             prepared: Default::default(),
             replay_requested: Default::default(),
             wake: Default::default(),
+            behind: Arc::new(true.into()),
+            waits: Default::default(),
+            quiet: Default::default(),
             priority: None,
             timeout: Duration::from_secs(20),
             page_size: 128,
@@ -180,6 +216,7 @@ impl Runner {
         self.timing.failure().map(|f| f.message)
     }
     pub fn wake(&self) {
+        self.behind.store(true, Ordering::Release);
         self.wake.notify_one();
     }
     /// Re-deliver events after a previous ordinal. This retains the existing
@@ -344,26 +381,18 @@ impl Runner {
     /// Whether another step would deliver something. A parked processor
     /// waits for a retry, so it does not count.
     async fn backlog(&self) -> Result<bool> {
-        let head = self.reactor.store().head().await?;
-        let waiting = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .waiting;
-        Ok(waiting || self.checkpoint().await?.ordinal < head)
+        Ok(self.look().await?.0)
     }
-    /// The same after some time without an event. Another process can have
-    /// moved the checkpoint, and then its work can be left for this one.
-    async fn due(&self) -> Result<bool> {
-        if self.backlog().await? {
-            return Ok(true);
-        }
-        if self.processor.factory()?.is_none() {
-            return Ok(false);
-        }
-        let (revision, ..) = self.load().await?;
+    /// The backlog, and whether this process should look at the store without
+    /// one: another process can have moved the checkpoint, and then its work
+    /// can be left for this one.
+    async fn look(&self) -> Result<(bool, bool)> {
+        let head = self.reactor.store().head().await?;
+        let (revision, checkpoint, _) = self.load().await?;
+        let factory = self.processor.factory()?.is_some();
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(sessions.outdated(revision))
+        let backlog = sessions.waiting || checkpoint.ordinal < head;
+        Ok((backlog, factory && sessions.outdated(revision)))
     }
     async fn follows_live(&self) -> Result<bool> {
         let head = self.reactor.store().head().await?;
@@ -483,13 +512,18 @@ impl Runner {
         cp.processed += 1;
         Ok(batch)
     }
-    async fn drain(&self, lease: &mut Lease, measurement: &mut Measurement) -> Result<usize> {
+    async fn drain(
+        &self,
+        lease: &mut Lease,
+        measurement: &mut Measurement,
+        budget: &Budget,
+    ) -> Result<usize> {
         ensure!(
             (1..=10000).contains(&self.page_size),
             "invalid processor page size"
         );
         if let Some(host) = self.processor.factory()? {
-            let mut pass = Pass::open(self, host.as_ref(), lease, measurement).await?;
+            let mut pass = Pass::open(self, host.as_ref(), lease, measurement, budget).await?;
             pass.run().await?;
             return Ok(pass.count);
         }
@@ -579,9 +613,9 @@ impl Runner {
         Ok(count)
     }
     pub async fn step(&self) -> Result<usize> {
-        self.timed_step(true, 0.).await
+        self.timed_step(true, 0., &Budget::unlimited()).await
     }
-    async fn timed_step(&self, replay: bool, wait: f64) -> Result<usize> {
+    async fn timed_step(&self, replay: bool, wait: f64, budget: &Budget) -> Result<usize> {
         let _exclusive = self.exclusive.lock().await;
         if !replay && self.replay_requested.load(Ordering::Acquire) {
             // Re-enter through the priority controller. An operator may
@@ -592,7 +626,7 @@ impl Runner {
         let mut conflicts = 0;
         let mut m = Measurement::new(replay, wait);
         let result = loop {
-            match self.drain(&mut lease, &mut m).await {
+            match self.drain(&mut lease, &mut m, budget).await {
                 Err(error)
                     if conflicts < 12
                         && error
@@ -637,83 +671,141 @@ impl Runner {
             }
         }
     }
+    /// Deliver until `cancel`. Each pass is one page.
     pub async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        let mut events = self.reactor.subscribe();
-        let mut backfill = self.backlog().await?;
-        let mut swept = Instant::now();
-        loop {
-            // A factory can be busy while some of its processors are not.
-            if swept.elapsed() >= IDLE {
+        ph_rt::duty::run(self, self.reactor.growth(), &cancel).await
+    }
+    fn waits(&self) -> MutexGuard<'_, Option<Wait>> {
+        self.waits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The same runner with pages that fit into the budget.
+    fn paged(&self, size: u32, budget: &Budget) -> Self {
+        let mut runner = self.clone();
+        runner.page_size = budget.page(size);
+        budget.rows(runner.page_size as usize);
+        budget.item();
+        runner
+    }
+    async fn advance(&self, budget: &Budget) -> Result<Next> {
+        let behind = self.behind.swap(false, Ordering::AcqRel);
+        let replay = self.replay_requested.load(Ordering::Acquire);
+        // One write sends several events, and the last step can have delivered
+        // them all. A step takes the lease in the store, so take it only for
+        // something to deliver. An idle processor writes nothing.
+        let (waiting, outdated) = self.look().await?;
+        // Only a pass without a slot waits for one again.
+        let wait = self.waits().take();
+        if !(behind || replay || waiting || outdated) {
+            return Ok(self.idle());
+        }
+        let controller = self.priority.as_ref();
+        let Some(controller) = controller.filter(|_| replay || behind && waiting) else {
+            let runner = self.paged(self.page_size, budget);
+            runner
+                .timed_step(replay || behind && waiting, 0., budget)
+                .await?;
+            return self.after(Next::Now).await;
+        };
+        // Before the look at the slots, so that no change is missed.
+        let turn = controller.changes();
+        let Some(slot) = controller.slot() else {
+            self.behind.store(true, Ordering::Release);
+            let known = wait.as_ref().map(|wait| wait.live);
+            let live = match known {
+                Some(live) => live && !replay,
+                None => self.follows_live().await?,
+            };
+            let since = wait.map_or_else(Instant::now, |wait| wait.since);
+            *self.waits() = Some(Wait { since, live, turn });
+            // New edits do not wait for a slot if only some processors of the
+            // factory still have to catch up.
+            if live && known.is_some() && !self.follows_live().await? {
+                let runner = self.paged(self.page_size, budget);
+                runner.timed_step(false, 0., budget).await?;
+                if !self.follows_live().await? {
+                    return Ok(Next::Now);
+                }
+            }
+            return Ok(Next::Change(None));
+        };
+        let waited = wait.map_or(0., |wait| wait.since.elapsed().as_secs_f64() * 1000.0);
+        let settings = slot.settings;
+        let runner = self.paged(settings.page_size, budget);
+        runner.timed_step(true, waited, budget).await?;
+        drop(slot);
+        self.after(match settings.give_way {
+            "pause" => Next::after(Duration::from_millis(settings.pause_ms)),
+            _ => Next::Now,
+        })
+        .await
+    }
+    /// After a step: `more` if something is left.
+    async fn after(&self, more: Next) -> Result<Next> {
+        {
+            let mut quiet = self.quiet();
+            quiet.step = Some(Instant::now());
+            if quiet.sweep.is_none_or(|last| last.elapsed() >= SWEEP) {
+                quiet.sweep = quiet.step;
                 self.sweep_timings();
-                swept = Instant::now();
             }
-            backfill |= self.replay_requested.load(Ordering::Acquire);
-            if cancel.is_cancelled() {
-                return Ok(());
-            }
-            if let Some(controller) = &self.priority
-                && backfill
-            {
-                let start = Instant::now();
-                // New edits do not wait for a slot if only some processors
-                // of the factory still have to catch up.
-                let live = self.follows_live().await?;
-                let slot = controller.acquire();
-                tokio::pin!(slot);
-                let slot = loop {
-                    tokio::select! {
-                        biased;
-                        _=cancel.cancelled()=>return Ok(()),
-                        slot=&mut slot=>break slot,
-                        _=events.recv(), if live=>{self.timed_step(false, 0.).await?;}
-                    }
-                };
-                let settings = slot.settings;
-                let mut page = self.clone();
-                page.page_size = settings.page_size;
-                page.timed_step(true, start.elapsed().as_secs_f64() * 1000.0)
-                    .await?;
-                drop(slot);
-                match settings.give_way {
-                    "pause" => ph_rt::time::sleep(Duration::from_millis(settings.pause_ms)).await,
-                    "yield" => ph_rt::yield_now().await,
-                    _ => (),
-                }
+        }
+        if self.replay_requested.load(Ordering::Acquire) || self.backlog().await? {
+            self.behind.store(true, Ordering::Release);
+            return Ok(more);
+        }
+        Ok(self.idle())
+    }
+    fn quiet(&self) -> MutexGuard<'_, Quiet> {
+        self.quiet.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Nothing is left to deliver.
+    fn idle(&self) -> Next {
+        let mut next = Next::Change(None);
+        let mut quiet = self.quiet();
+        if let Some((step, time)) = quiet.step.zip(QUIET) {
+            let left = time.saturating_sub(step.elapsed());
+            if left.is_zero() {
+                self.sweep_timings();
+                *quiet = Quiet::default();
             } else {
-                self.timed_step(backfill, 0.).await?;
+                next = Next::change_within(left);
             }
-            if cancel.is_cancelled() {
-                return Ok(());
-            }
-            backfill = self.replay_requested.load(Ordering::Acquire) || self.backlog().await?;
-            if backfill {
-                continue;
-            }
-            let tick = ph_rt::time::sleep(IDLE);
-            tokio::pin!(tick);
-            loop {
-                tokio::select! {
-                    _=events.recv()=>{
-                        // One write sends several events, and the last step can
-                        // have delivered them all. A step takes the lease in the
-                        // store, so take it only for something to deliver.
-                        events = events.resubscribe();
-                        if self.backlog().await? {
-                            break;
-                        }
-                    },
-                    _=self.wake.notified()=>{backfill=self.backlog().await?;break;},
-                    // An idle processor writes nothing, not even its lease.
-                    _=&mut tick=>{
-                        self.sweep_timings();
-                        if self.due().await? {
-                            break;
-                        }
-                        tick.set(ph_rt::time::sleep(IDLE));
-                    },
-                    _=cancel.cancelled()=>return Ok(()),
+        }
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match sessions.unread() {
+            true => next.or(Next::change_within(UNREAD)),
+            false => next,
+        }
+    }
+}
+/// One pass is one page, or the look for one.
+#[async_trait]
+impl Duty for Runner {
+    fn name(&self) -> &str {
+        self.processor.name()
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let next = self.advance(budget).await;
+        if next.is_err() {
+            self.behind.store(true, Ordering::Release);
+        }
+        next
+    }
+    async fn woken(&self) {
+        let turn = self.waits().as_ref().map(|wait| wait.turn.clone());
+        let turn = async {
+            if let Some((mut turn, controller)) = turn.zip(self.priority.as_ref()) {
+                while turn.changed().await.is_ok() {
+                    if controller.has_slot() {
+                        return;
+                    }
                 }
             }
+            std::future::pending().await
+        };
+        tokio::select! {
+            () = self.wake.notified() => {}
+            () = turn => {}
         }
     }
 }
@@ -732,6 +824,38 @@ mod tests {
     use super::*;
     use crate::every::{Log, client, delete, goal, runner};
     use ph_sdk::{reactor::MemoryStore, system_models::DRIVE};
+
+    #[tokio::test]
+    async fn a_processor_that_needs_no_turn_does_not_wait_for_one() -> Result<()> {
+        let client = client(Arc::new(MemoryStore::default()))?;
+        client.create_named(DRIVE, "One").await?;
+        let priority = Priority::default();
+        let runner = runner("every", client.reactor(), &Log::default())?;
+        let runner = runner.controlled_by(priority.clone());
+        let mut slots = vec![];
+        while let Some(slot) = priority.slot() {
+            slots.push(slot);
+        }
+        let budget = Budget::unlimited();
+        runner.wake();
+        while runner.pass(&budget).await? != Next::Change(None) {}
+        // Somebody else brings it up to date, and then there are free slots.
+        runner.catch_up().await?;
+        drop(slots);
+        let moment = Duration::from_secs(5);
+        ph_rt::time::timeout(moment, runner.woken()).await?;
+        assert_ne!(runner.pass(&budget).await?, Next::Now);
+        // The first one can be the wake of the command.
+        let quiet = async {
+            loop {
+                runner.woken().await;
+            }
+        };
+        let quiet = ph_rt::time::timeout(Duration::from_millis(50), quiet);
+        assert!(quiet.await.is_err());
+        assert!(runner.waits().is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn the_timing_of_a_processor_ends_with_its_drive() -> Result<()> {

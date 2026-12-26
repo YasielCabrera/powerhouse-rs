@@ -1,5 +1,6 @@
 //! A processor without work costs nothing, also after many purges.
 use ph_processors::{CancellationToken, Commit, Delivery, Processor, Result, Runner, Value, json};
+use ph_rt::duty::{Budget, Duty, Next};
 use ph_sdk::{Client, DocumentKey, reactor::MemoryStore, system_models::DRIVE};
 use std::{
     sync::{Arc, Mutex, atomic::Ordering::SeqCst},
@@ -20,7 +21,7 @@ async fn erased(client: &Client) -> Result<DocumentKey> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_idle_processor_writes_nothing() -> Result<()> {
+async fn an_idle_processor_leaves_the_store_alone() -> Result<()> {
     let store = Watched::new(Arc::new(MemoryStore::default()));
     let client = client(store.clone())?;
     client.create_named(DRIVE, "Drive").await?;
@@ -42,8 +43,12 @@ async fn an_idle_processor_writes_nothing() -> Result<()> {
         store.commits.store(0, SeqCst);
         tokio::time::sleep(Duration::from_secs(10)).await;
         let spent = store.take();
-        assert_eq!((spent.written, spent.bytes), (0, 0));
-        assert!(spent.read <= 20, "{spent:?}");
+        let nothing = Work {
+            read: 0,
+            written: 0,
+            bytes: 0,
+        };
+        assert_eq!(spent, nothing);
         store.commits.store(usize::MAX, SeqCst);
         // It still reacts at once.
         let file = client.create_named(FILE, "File").await?.key();
@@ -220,5 +225,48 @@ async fn a_purge_during_a_step_arrives_once() -> Result<()> {
         .map(|row| row[0].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(purged, files);
+    Ok(())
+}
+
+/// A host can end between any two passes, so each round is a new process.
+#[tokio::test]
+async fn passes_of_one_row_deliver_the_same_as_the_endless_loop() -> Result<()> {
+    let client = client(Arc::new(MemoryStore::default()))?;
+    let one = client.create_named(DRIVE, "One").await?.key();
+    let two = client.create_named(DRIVE, "Two").await?.key();
+    let file = client.create_named(FILE, "File").await?.key();
+    for n in 0..5 {
+        client.apply(&file, goal(n)).await?;
+    }
+    erased(&client).await?;
+    delete(&client, &two).await?;
+    let (whole, parts) = (Log::default(), Log::default());
+    runner("whole", client.reactor(), &whole)?
+        .catch_up()
+        .await?;
+    let purged = Arc::<Mutex<Vec<String>>>::default();
+    let mut rounds = 0;
+    for name in ["every", "plain"] {
+        loop {
+            let runner = match name {
+                "every" => runner("parts", client.reactor(), &parts)?,
+                _ => Runner::new(client.reactor().clone(), Plain(purged.clone()))?,
+            };
+            rounds += 1;
+            match Duty::pass(&runner, &Budget::new(1, 1)).await? {
+                Next::Now => assert!(rounds < 200, "it does not end"),
+                next => {
+                    assert!(matches!(next, Next::Change(_)));
+                    break;
+                }
+            }
+        }
+    }
+    assert!(rounds > 20, "{rounds} rounds are no small passes");
+    assert!(!received(&whole, &one).is_empty());
+    for drive in [&one, &two] {
+        assert_eq!(received(&parts, drive), received(&whole, drive));
+    }
+    assert_eq!(purged.lock().unwrap().len(), 1);
     Ok(())
 }
