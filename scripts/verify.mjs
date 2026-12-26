@@ -525,7 +525,14 @@ if (profiles.has("worker")) {
   if (!values["no-build"])
     js("Routes in WebAssembly", "crates/ph-rt/tests/hosts.mjs", "ph-api");
   js("Worker with a Switchboard", "crates/ph-worker/js/build.mjs", ...built);
+  js(
+    "Worker with the example models",
+    "crates/ph-worker/js/build.mjs",
+    "--examples",
+    ...built,
+  );
   js("Edits in the Worker", "crates/ph-worker/tests/edit.mjs");
+  js("Models in the Worker", "crates/ph-worker/tests/models.mjs", ...built);
   js("Crash of the Worker", "crates/ph-worker/tests/crash.mjs");
   js("Alarm of the Worker", "crates/ph-worker/tests/alarm.mjs");
   js("Crash loop in the Worker", "crates/ph-worker/tests/loop.mjs");

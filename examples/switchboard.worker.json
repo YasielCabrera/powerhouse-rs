@@ -1,5 +1,5 @@
 {
-  "node": { "examples": true, "systemModels": true },
+  "node": { "systemModels": true },
   "server": { "modelGraphs": true, "allowPublicOpen": true },
   "authorization": { "policy": "OPEN" },
   "analytics": true

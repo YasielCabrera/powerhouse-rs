@@ -6,7 +6,7 @@
 
 ## Start it
 
-Install the tools of the [qualification guide](qualification.md#reproduce-the-checks). `wasm-bindgen` must have the version in `Cargo.lock`. Then run this from the root of the repository:
+Install the tools of the [qualification guide](qualification.md#reproduce-the-checks). `wasm-bindgen` must have the version in `Cargo.lock`. The build also compiles C, so it needs a `clang` that can write WebAssembly. The one of Linux distributions and of Homebrew (`brew install llvm`) can, and the one of Xcode cannot. The build looks for it, and `CC_wasm32_unknown_unknown` names another one. Then run this from the root of the repository:
 
 ```sh
 npm ci --ignore-scripts
@@ -22,6 +22,9 @@ Open `http://127.0.0.1:4001/explorer`. The server listens only on this computer.
 | `--data DIR` | The folder for the database and the key. The default is `.powerhouse-worker` |
 | `--port NUMBER` | The default is 4001 |
 | `--secret NAME` | Gives this environment variable to the server as a secret. Repeat it for more |
+| `--examples` | Runs the build with the example models. First make it with `npm run build:worker -- --examples`, and set `node.examples` to `true` |
+
+The program has the system models, for example the drive, but not the example models.
 
 The first start creates a signing key in `key.json` in the folder of the data. It takes the key from `PH_RENOWN_PRIVATE_KEY` instead if you set this variable. Keep the key together with the data: with another key, the server is another signer.
 
@@ -48,7 +51,7 @@ If a setting or a secret is wrong, each request gets the status 503 with the cod
 
 ### Limits
 
-An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
+These are the limits of requests. [Models of packages](#limits-of-a-model) have others. An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
 
 - **`server.limits.maxBodyBytes` is 4 MiB if you do not set it**, and not 50 MiB. A request needs several times the size of its body. A peer that sends many edits at once can need more. Measure the memory before you raise the limit.
 - `server.limits.maxMessageBytes`, for one message over a WebSocket, is 4 MiB too if you do not set it. A longer message closes the socket with 1009. If all messages that wait have more together, for example during the sign-in, it closes with 1013.
@@ -110,21 +113,54 @@ query { inspection { crashes { careful starts setAside { kind name documentId re
 
 The reason of the first error is also in the log. Correct the model before you send the edit again. A server that everybody can write to, with the policy `OPEN`, has no administrators. Read its log instead.
 
+## Models of packages
+
+The server runs the models of packages inside the object, in one of three ways:
+
+| Model | How it runs |
+| --- | --- |
+| Rust | Compiled into the program |
+| WebAssembly | In the interpreter of the program |
+| JavaScript or TypeScript | As one file in QuickJS, a second WebAssembly module of the Worker |
+
+The model cases of the [contracts](../contracts/README.md) give equal states and hashes in all of them. The engine of JavaScript is the one of a native server with QuickJS, in the same version. [Some functions differ from Node](packages.md#run-a-typescript-model-without-node), so write cases for your reducers.
+
+- **A model in TypeScript must be [bundled for QuickJS](packages.md#run-a-typescript-model-without-node).** The server refuses a package whose models need Node, and the log names the package.
+- **A model has no network, no files and no clock of its own.** `Date` gives the time of the action, and the time zone is UTC.
+- A Rust model can only become part of the program in a build of your own. Its crate must not export the functions of a WebAssembly model, so leave out the feature `guest` of `ph-model`.
+- **A Worker cannot install a package yet.** The method `packages()` in [worker.mjs](../crates/ph-worker/js/worker.mjs) gives the packages to the program, and it is empty. The tests fill it.
+
+### Limits of a model
+
+The clock of an object stands still while code runs. So the server counts the work of a JavaScript model and does not measure its time.
+
+- `node.modelLimits.callSeconds` still sets the limit of a call. One second means 20 million units of work, and the default is 2 seconds. A unit is not always equally long: endless loops of different kinds ran for 0.1 to 2 seconds for each second of the setting. The functions of the engine count too, for example a search in a long text.
+- **A model can use at most 32 MB**, also if `node.modelLimits.workerMemoryMb` is higher. A model that needs more ends before the program does, because both share the 128 MB of the isolate. In our tests this was enough for a document of 0.5 MB, but not for each edit of one of 1.5 MB.
+- A call that needs too much fails with the same error as on a native server, and stores nothing. The next call gets a new engine. The object goes on.
+- Each file of models has an engine of its own, with 10 to 15 MB after the first call. Engines that wait keep 24 MB together. The server closes the ones that waited longest, and starts them again when they are needed. That takes about 0.1 seconds.
+
 ## What does not work yet
 
 - Attachments, the MCP route, the Connect site, metrics at an address of their own, traces and error reports.
-- Code of packages that needs Node.
+- Packages from a registry, and code of packages that needs Node: models that cannot run in QuickJS, processors, subgraphs and workflow pieces.
 - Commands of `ph-rs` that open a data directory, and with them the backup.
 
 ## Size and speed
 
-`npm run build:worker` writes `worker.js` and `ph_worker.wasm` into `target/worker`. It prints the versions of its tools and both sizes, and it fails above 8 MB with gzip. It does not use `wasm-opt`.
+`npm run build:worker` writes `worker.js`, `ph_worker.wasm` and `quickjs.wasm` into `target/worker`. It prints the versions of its tools and the sizes, and it fails above 8 MB with gzip. It does not use `wasm-opt`.
+
+| Part | Size | With gzip |
+| --- | --- | --- |
+| The program | 18.1 MB | 6.6 MB |
+| The engine of JavaScript | 1.4 MB | 0.5 MB |
+| `worker.js` | 0.03 MB | 0.01 MB |
+
+This build takes several minutes, because it makes the program small. With `--examples` it is faster and larger, only for tests.
 
 These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd` 1.20261223.1. **A real account will show other numbers**, because its storage and its processors differ.
 
 | What | Result |
 | --- | --- |
-| Program | 25.7 MB, 7.6 MB with gzip |
 | First request after a start | 165 ms, with an empty database and also after 1,000 edits |
 | Signed edit | 2.5 ms for half of them, 3.5 ms for 95% |
 | Query of one document | 0.6 ms and 0.8 ms |
@@ -136,11 +172,21 @@ These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd`
 
 Measure them again with `node crates/ph-worker/tests/edit.mjs 1000`.
 
+Models of packages need more time. These numbers are from a Linux laptop, with `node crates/ph-worker/tests/models.mjs`:
+
+| What | Rust | JavaScript |
+| --- | --- | --- |
+| 1,000 small edits of a small document, 100 in one request | 1.2 s | 1.2 s |
+| 1,000 edits that each add an entry to one list, 100 in one request | 4.2 s | 10 s |
+
+The second row grows with the document, because the server hashes the whole state after each edit, and the reducer of this example reads the whole list.
+
 ## Test it
 
 `npm run verify -- worker` builds the Worker and runs its tests in `workerd`:
 
 - [edit.mjs](../crates/ph-worker/tests/edit.mjs) creates, edits and reads a document, also after a restart.
+- [models.mjs](../crates/ph-worker/tests/models.mjs) runs the [model cases](../contracts/models) with models in Rust, WebAssembly and JavaScript and compares their hashes. It also has reducers that never end or fill the memory.
 - [crash.mjs](../crates/ph-worker/tests/crash.mjs) kills the process 20 times while edits arrive. No accepted edit is lost, and none is there twice.
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.

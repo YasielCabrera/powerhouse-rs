@@ -1,7 +1,7 @@
 //! The server of one object.
 use crate::{
     alarm::{Armed, Timer},
-    exchange, log,
+    exchange, log, models,
     sockets::Sockets,
     work::{Work, was_cut},
 };
@@ -17,10 +17,7 @@ use js_sys::{Array, Function, Reflect};
 use ph_api::socket::{ByHost, Connection, Events};
 use ph_rt::duty::{Budget, Changes, Duty, Next};
 use ph_runtime::{AppKey, Runtime};
-use ph_sdk::{
-    Registry,
-    reactor::{Ending, Restarts},
-};
+use ph_sdk::reactor::{Ending, Restarts};
 use ph_store::embedded::EmbeddedStore;
 use ph_store_object::{DurableObjectStorage, ObjectDatabase};
 use ph_switchboard::{Config, Embedded, Parts, Services, Variables};
@@ -57,6 +54,12 @@ extern "C" {
     /// Remember which work runs now, until the next start.
     #[wasm_bindgen(method)]
     fn runs(this: &Host, work: Option<&str>);
+    /// Runs the models in JavaScript.
+    #[wasm_bindgen(method, getter)]
+    fn quickjs(this: &Host) -> models::Engines;
+    /// The installed packages, with their files.
+    #[wasm_bindgen(method, getter)]
+    fn packages(this: &Host) -> Vec<models::Files>;
     /// When the alarm of the object comes.
     #[wasm_bindgen(method, getter)]
     fn alarm(this: &Host) -> Option<f64>;
@@ -256,6 +259,14 @@ impl Server {
         .to_string()
     }
 
+    /// Run a file of model cases against the models of this server.
+    #[cfg(feature = "examples")]
+    pub fn cases(&self, suite: &[u8]) -> Result<String, JsError> {
+        let models = self.runtime.reactor().registry();
+        let result = ph_model::cases::verify(&models, suite)?;
+        Ok(result.to_string())
+    }
+
     /// End the object as an error in the program does. The tests call it. No
     /// request can.
     pub fn panic(&self) {
@@ -373,8 +384,9 @@ async fn open(
         None => Ending::Quiet,
     };
     let node = config.node.clone();
+    let models = models::of(host.quickjs(), host.packages())?;
     let mut parts =
-        ph_runtime::Parts::in_store(store.clone(), key, account, Registry::new(), node).await?;
+        ph_runtime::Parts::with_models(store.clone(), key, account, models, node).await?;
     let slept = last == Ending::Quiet;
     parts.restarts = Some(Arc::new(Object {
         host: host.clone(),

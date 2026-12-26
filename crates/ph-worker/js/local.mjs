@@ -1,15 +1,15 @@
 // Runs the Worker of build.mjs on this computer, in workerd. It needs no
 // account. docs/worker.md describes it.
 //   node crates/ph-worker/js/local.mjs --config settings.json [--data DIR]
-//     [--port 4001] [--secret NAME]...
+//     [--port 4001] [--secret NAME]... [--examples]
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { serve } from "../../../interop/workerd.mjs";
+import { folder } from "./build.mjs";
 
-const out = fileURLToPath(new URL("../../../target/worker", import.meta.url));
 const KEY = "PH_RENOWN_PRIVATE_KEY";
 
 /** A new signing key in the form of the secret. */
@@ -23,13 +23,16 @@ export function key() {
 
 /**
  * Starts the Worker with these settings. The objects are in the folder `data`,
- * and `secrets` has their values by name.
+ * and `secrets` has their values by name. `examples` takes the build with the
+ * example models.
  */
 export function start({
   data,
   settings,
   secrets,
   worker = "worker.js",
+  examples = false,
+  bindings = [],
   ...rest
 }) {
   mkdirSync(data, { recursive: true });
@@ -37,7 +40,7 @@ export function start({
   const names = Object.keys(secrets).map(
     (name) => `(name = ${text(name)}, fromEnvironment = ${text(name)})`,
   );
-  return serve(out, {
+  return serve(folder(examples), {
     ...rest,
     env: secrets,
     services: [
@@ -48,13 +51,14 @@ export function start({
     worker: `modules = [
     (name = "worker.js", esModule = embed ${text(worker)}),
     (name = "ph_worker.wasm", wasm = embed "ph_worker.wasm"),
+    (name = "quickjs.wasm", wasm = embed "quickjs.wasm"),
   ],
   durableObjectNamespaces = [(className = "Switchboard", uniqueKey = "powerhouse-switchboard", enableSql = true)],
   durableObjectStorage = (localDisk = "disk"),
   bindings = [
     (name = "SWITCHBOARD", durableObjectNamespace = "Switchboard"),
     (name = "PH_CONFIG", json = ${text(text(settings))}),
-    ${names.join(",\n    ")}
+    ${names.concat(bindings).join(",\n    ")}
   ],`,
   });
 }
@@ -74,14 +78,18 @@ async function main() {
   const { values } = parseArgs({
     options: {
       config: { type: "string" },
+      examples: { type: "boolean", default: false },
       data: { type: "string", default: ".powerhouse-worker" },
       port: { type: "string", default: "4001" },
       secret: { type: "string", multiple: true, default: [] },
     },
   });
   if (!values.config) throw Error("Name the settings file with --config");
-  if (!existsSync(join(out, "worker.js")))
-    throw Error("Run node crates/ph-worker/js/build.mjs first");
+  const { examples } = values;
+  if (!existsSync(join(folder(examples), "worker.js")))
+    throw Error(
+      `Run node crates/ph-worker/js/build.mjs${examples ? " --examples" : ""} first`,
+    );
   mkdirSync(values.data, { recursive: true });
   const secrets = { [KEY]: ownKey(values.data) };
   for (const name of ["PH_ACCOUNT_CREDENTIAL", ...values.secret]) {
@@ -93,6 +101,7 @@ async function main() {
     data: join(values.data, "objects"),
     settings: JSON.parse(readFileSync(values.config, "utf8")),
     secrets,
+    examples,
     port: Number(values.port),
     // The platform does this with the real address.
     http: `injectRequestHeaders = [(name = "CF-Connecting-IP", value = "127.0.0.1")]`,
