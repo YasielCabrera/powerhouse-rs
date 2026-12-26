@@ -46,7 +46,14 @@ impl Graphql {
                 text: format!("Drive discovery HTTP {status}"),
             }
         );
-        let info: DriveInfo = serde_json::from_slice(&bytes).context(DriveLinkError::Metadata)?;
+        let mut answer: serde_json::Map<String, Value> =
+            serde_json::from_slice(&bytes).context(DriveLinkError::Metadata)?;
+        // A server can send TypeScript clients to another address.
+        if let Some(own) = answer.remove("ownEndpoint") {
+            answer.insert("graphqlEndpoint".into(), own);
+        }
+        let info: DriveInfo =
+            serde_json::from_value(answer.into()).context(DriveLinkError::Metadata)?;
         ph_wire::validate_name(&info.id).context(DriveLinkError::Metadata)?;
         let url = Url::parse(&info.graphql_endpoint).context(DriveLinkError::Metadata)?;
         ensure!(
