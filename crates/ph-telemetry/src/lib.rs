@@ -14,8 +14,9 @@ use opentelemetry::{
     trace::{Span, Status, Tracer, TracerProvider},
 };
 use opentelemetry_sdk::trace::SdkTracer;
-use ph_extensions::{CancellationToken, Runner, Task, async_trait};
+use ph_extensions::{Duties, Runner, Task, async_trait};
 use ph_reactor::{JobStatus, Observation, Observer, Reactor};
+use ph_rt::duty::{Budget, Duty, Next};
 use ph_store::PoolObserver;
 use ph_sync::{Role, SyncManager};
 use ph_workflow::Engine;
@@ -338,12 +339,14 @@ impl Telemetry {
         workflows: Option<Engine>,
     ) -> impl Task {
         self.attach_pool(&reactor);
-        Sampler {
+        let changes = reactor.growth().clone();
+        let sampler = Sampler {
             telemetry: self.clone(),
             reactor,
             runners,
             workflows,
-        }
+        };
+        Duties::one(sampler, &changes)
     }
     pub async fn flush(&self) -> Result<()> {
         let providers = self.providers.clone();
@@ -370,18 +373,16 @@ struct Sampler<F> {
     workflows: Option<Engine>,
 }
 #[async_trait]
-impl<F: Fn() -> Vec<Runner> + Send + Sync + 'static> Task for Sampler<F> {
+impl<F: Fn() -> Vec<Runner> + Send + Sync + 'static> Duty for Sampler<F> {
     fn name(&self) -> &str {
         "switchboard.telemetry"
     }
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
-        let mut interval = tokio::time::interval(self.telemetry.interval);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _=stop.cancelled()=>return Ok(()),
-                _=interval.tick()=>self.telemetry.sample(&self.reactor, &(self.runners)(), self.workflows.as_ref()).await?
-            }
-        }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let runners = (self.runners)();
+        self.telemetry
+            .sample(&self.reactor, &runners, self.workflows.as_ref())
+            .await?;
+        budget.item();
+        Ok(Next::after(self.telemetry.interval))
     }
 }

@@ -6,8 +6,9 @@ use anyhow::{Context, ensure};
 use futures::StreamExt;
 use ph_api::{Events, FieldRequest, Refusal, Subgraph};
 use ph_processors::{FactoryHost, HandlerFailed};
+use ph_rt::duty::{Budget, Changes, Duty, Next};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tracing::Instrument;
 
 #[derive(Clone)]
@@ -237,6 +238,8 @@ impl Processor for NodeProcessor {
         Ok(())
     }
 }
+/// A job of a package, which its process does each time it is due.
+#[derive(Clone)]
 pub struct NodeTask {
     worker: Node,
     name: String,
@@ -268,12 +271,25 @@ impl Task for NodeTask {
         &self.name
     }
     async fn run(&self, stop: CancellationToken) -> Result<()> {
-        while !stop.is_cancelled() {
-            self.worker
-                .request(json!({"method":"tick"}), None, false)
-                .await?;
-            tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(self.period)=>{}}
-        }
+        ph_rt::duty::run(self, &Changes::default(), &stop).await
+    }
+    fn duties(&self) -> Vec<Arc<dyn Duty>> {
+        vec![Arc::new(self.clone())]
+    }
+}
+#[async_trait]
+impl Duty for NodeTask {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    /// The package does its work in one request, so a budget cannot divide it.
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let tick = json!({"method":"tick"});
+        self.worker.request(tick, None, false).await?;
+        budget.item();
+        Ok(Next::after(self.period))
+    }
+    async fn close(&self) -> Result<()> {
         self.worker.close().await
     }
 }

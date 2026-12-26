@@ -14,6 +14,7 @@ anyhow.workspace = true
 ph-api = { path = "../ph-api" }
 ph-identity = { path = "../ph-identity" }
 ph-drive = { path = "../ph-drive" }
+ph-rt = { path = "../ph-rt" }
 ph-sdk = { path = "../ph-sdk" }
 ph-wire = { path = "../ph-wire" }
 ph-store = { path = "../ph-store" }
