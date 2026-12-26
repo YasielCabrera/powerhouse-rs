@@ -145,6 +145,42 @@ async fn a_transaction_pooler_between_the_store_and_the_server_changes_nothing()
     Ok(())
 }
 
+/// A platform freezes a server while it holds the lock of all commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_server_that_freezes_in_a_commit_does_not_stop_the_others() -> anyhow::Result<()> {
+    use std::time::Duration;
+    let cluster = Cluster::start();
+    let frozen = PgStore::connect(&cluster.url()).await?;
+    let stays = PgStore::connect(&cluster.url()).await?;
+    let mut batch = Commit::default();
+    batch.put("test", "frozen", json!(1));
+    let mut commit = std::pin::pin!(frozen.commit(batch));
+    let holds = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+        WHERE state='idle in transaction' AND query LIKE '%FOR UPDATE%')";
+    loop {
+        // One step, and nothing of it goes on until the next one.
+        let step = std::future::poll_fn(|cx| std::task::Poll::Ready(commit.as_mut().poll(cx)));
+        assert!(step.await.is_pending(), "it never held the lock");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if sqlx::query_scalar(holds).fetch_one(stays.pool()).await? {
+            break;
+        }
+    }
+    let mut batch = Commit::default();
+    batch.put("test", "stays", json!(1));
+    tokio::time::timeout(Duration::from_secs(30), stays.commit(batch)).await??;
+    assert_eq!(stays.get("test", "frozen").await?.revision, 0);
+    // It begins again when it goes on, or its caller does.
+    if commit.await.is_err() {
+        let mut batch = Commit::default();
+        batch.put("test", "frozen", json!(1));
+        frozen.commit(batch).await?;
+    }
+    assert_eq!(stays.get("test", "frozen").await?.revision, 1);
+    Ok(())
+}
+
 async fn compacted(store: Arc<dyn Store>) -> anyhow::Result<ph_store::Snapshot> {
     let fixture = include_str!("../../ph-reactor/tests/fixtures/earlier-store.json");
     let mut fixture: serde_json::Value = serde_json::from_str(fixture)?;
