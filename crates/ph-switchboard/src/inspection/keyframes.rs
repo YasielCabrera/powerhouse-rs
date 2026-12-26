@@ -2,7 +2,7 @@
 //! One store operation at a time. Never cancel a commit midway.
 use super::*;
 use ph_extensions::{CancellationToken, Priority};
-use ph_rt::duty::{Budget, Duty, Next};
+use ph_rt::duty::{Budget, Duty, Next, Place};
 use ph_sdk::{
     Reactor,
     reactor::keyframes::{Frame, Rule, Target},
@@ -446,6 +446,9 @@ impl Duty for Service {
             }
         }
         Ok(Next::Change(None))
+    }
+    fn place(&self) -> Place {
+        Place::Process
     }
     async fn woken(&self) {
         self.wake.notified().await

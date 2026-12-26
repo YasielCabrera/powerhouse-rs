@@ -348,6 +348,7 @@ async fn deliver(web: &Web, token: &str, uri: axum::http::Uri, req: Request) -> 
     else {
         return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
     };
+    web.host.renew().await?;
     let ctx = web.host.request(Default::default());
     let policy = node
         .handle_http(&ctx, "webhookPolicy", json!({"name":name,"key":key}), false)

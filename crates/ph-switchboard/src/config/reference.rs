@@ -29,7 +29,7 @@ const BOOLEAN: &str = "`true` or `false`";
 const GUIDES: [(&str, &str); 20] = [
     (
         "node",
-        "[storage, network and packages](operations.md#storage-network-and-packages), [job and model limits](operations.md#job-and-model-limits), [keyframes](operations.md#clean-up-keyframes) and [credential checks](operations.md#move-the-credential-checks-of-a-typescript-server)",
+        "[storage, network and packages](operations.md#storage-network-and-packages), [several servers with one store](operations.md#several-servers-with-one-store), [job and model limits](operations.md#job-and-model-limits), [keyframes](operations.md#clean-up-keyframes) and [credential checks](operations.md#move-the-credential-checks-of-a-typescript-server)",
     ),
     (
         "server",

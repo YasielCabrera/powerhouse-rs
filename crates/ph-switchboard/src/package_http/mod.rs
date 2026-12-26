@@ -238,6 +238,7 @@ impl Web {
 }
 async fn context(host: &Host, headers: &HeaderMap, auth: Auth) -> Result<(RequestContext, bool)> {
     if matches!(auth, Auth::Public | Auth::Custom) {
+        host.renew().await?;
         return Ok((host.request(Default::default()), false));
     }
     let enabled =

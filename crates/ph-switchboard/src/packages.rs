@@ -362,6 +362,7 @@ impl Packages {
             Ok(())
         };
         authorize()?;
+        self.follow_locked().await?;
         let r = &self.0.reactor;
         let change = if install {
             self.manager().install(r, name, url).await?
@@ -375,9 +376,51 @@ impl Packages {
             None => json!(true),
         })
     }
+    /// Serve the packages that other servers with this store installed, and end
+    /// those that they removed.
+    pub async fn follow(&self) -> Result<()> {
+        let packages = self.clone();
+        self.exclusive(async move { packages.follow_locked().await })
+            .await
+    }
+    async fn follow_locked(&self) -> Result<()> {
+        let reactor = &self.0.reactor;
+        if reactor.store().shared().is_none() {
+            return Ok(());
+        }
+        // The operator can have approved a package for the other server later.
+        let mut read = false;
+        loop {
+            self.open()?;
+            let change = match self.manager().follow(reactor).await {
+                Err(_) if !read => {
+                    read = true;
+                    self.approve_again().await?;
+                    continue;
+                }
+                change => change?,
+            };
+            let Some(change) = change else {
+                return Ok(());
+            };
+            let package = change.info.name.clone();
+            let installed = change.new.is_some();
+            self.apply(change, || self.open()).await?;
+            tracing::info!(package, installed, "followed another server");
+        }
+    }
     fn open(&self) -> Result<()> {
         ensure!(self.0.running.load(Ordering::Acquire), "server closing");
         Ok(())
+    }
+    async fn approve_again(&self) -> Result<Vec<runtime::Available>> {
+        let state = &self.0;
+        let approved = state.approvals.read()?;
+        let approved = approved.unwrap_or_else(|| Approval {
+            catalog: state.approved.clone(),
+            packages: vec![],
+        });
+        state.manager.reload(approved).await
     }
     /// Read the approvals of the operator again. No package starts by this.
     async fn reload(&self, ctx: &RequestContext) -> Result<Value> {
@@ -385,13 +428,7 @@ impl Packages {
         let packages = self.clone();
         let approved = self.exclusive(async move {
             packages.open()?;
-            let state = &packages.0;
-            let approved = state.approvals.read()?;
-            let approved = approved.unwrap_or_else(|| Approval {
-                catalog: state.approved.clone(),
-                packages: vec![],
-            });
-            state.manager.reload(approved).await
+            packages.approve_again().await
         });
         Ok(json!(approved.await.map_err(explained)?))
     }
