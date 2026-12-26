@@ -92,7 +92,6 @@ jobs:
         with:
           cache: workspace
           save-cache: true
-      - run: cargo build --locked --workspace --all-features --bins --examples
       # The usual folder is on a drive that writes small files much more slowly.
       # Tests of credentials need one that other accounts cannot read.
       - name: Temporary files on the fast drive
@@ -103,18 +102,30 @@ jobs:
           "TEMP=$temp", "TMP=$temp" >> $env:GITHUB_ENV
       - run: npm run verify -- rust --keep-going
 
-  # workerd is the runtime of Cloudflare Workers. It needs no account.
+  # workerd is the runtime of Cloudflare Workers. It needs no account. The
+  # program for the platform, which has a size limit, takes long to build, and
+  # the tests use another one.
   worker:
-    name: Switchboard in a Durable Object
+    name: ${{ matrix.name }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Switchboard in a Durable Object
+            profile: cell
+            cache: worker
+          - name: Size of the Worker
+            profile: bundle
+            cache: bundle
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          cache: worker
+          cache: ${{ matrix.cache }}
           save-cache: true
       - name: wasm-bindgen version
         id: bindgen
@@ -124,7 +135,7 @@ jobs:
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
-      - run: npm run verify -- worker
+      - run: npm run verify -- ${{ matrix.profile }} --jobs 4 --keep-going
 
   # A new advisory must not stop unrelated work, so the nightly workflow has them.
   dependencies:
