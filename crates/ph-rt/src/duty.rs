@@ -155,8 +155,8 @@ async fn due(at: SystemTime) {
 /// How much one pass may do. The work counts itself here.
 #[derive(Debug)]
 pub struct Budget {
-    items: AtomicU64,
-    rows: AtomicU64,
+    items: Arc<AtomicU64>,
+    rows: Arc<AtomicU64>,
     end: Option<Instant>,
     stop: CancellationToken,
 }
@@ -164,8 +164,8 @@ impl Budget {
     /// So many items, such as documents or runs, and so many rows of the store.
     pub fn new(items: u64, rows: u64) -> Self {
         Self {
-            items: items.into(),
-            rows: rows.into(),
+            items: Arc::new(items.into()),
+            rows: Arc::new(rows.into()),
             end: None,
             stop: CancellationToken::new(),
         }
@@ -187,6 +187,17 @@ impl Budget {
     pub fn stopped_by(mut self, stop: CancellationToken) -> Self {
         self.stop = stop;
         self
+    }
+    /// The same budget with another token for its end, such as a child of
+    /// [`Budget::stop`]. Both count the work together.
+    #[must_use]
+    pub fn ended_by(&self, stop: CancellationToken) -> Self {
+        Self {
+            items: self.items.clone(),
+            rows: self.rows.clone(),
+            end: self.end,
+            stop,
+        }
     }
     /// One item is done.
     pub fn item(&self) {

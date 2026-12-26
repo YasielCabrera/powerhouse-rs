@@ -3,15 +3,9 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
-use std::pin::Pin;
+use futures::StreamExt;
 use tokio::sync::mpsc;
 
-pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
-pub struct HttpReply {
-    pub head: Value,
-    pub body: ByteStream,
-}
 struct Pump(tokio::task::JoinHandle<Result<()>>);
 impl Pump {
     async fn finish(&mut self) -> Result<()> {
@@ -75,18 +69,17 @@ impl Transfer {
     }
 }
 
-impl Node {
-    pub async fn stream_http(
+impl Local {
+    pub(super) async fn stream_http(
         &self,
-        ctx: RequestContext,
         mut request: Value,
+        ctx: RequestContext,
         write: bool,
         body: Option<ByteStream>,
     ) -> Result<HttpReply> {
         let node = self.clone();
         let (tx, mut rx) = mpsc::channel(2);
         let chunk = (self.0.options.max_frame_bytes / 2).min(64 * 1024);
-        request["method"] = json!("http");
         request["transfer"] = json!({"chunk":chunk,"upload":body.is_some()});
         let delivery = ctx.clone();
         let mut running = Pump(tokio::spawn(async move {

@@ -5,14 +5,16 @@ mod pool;
 mod process;
 mod source;
 mod streams;
-use crate::{Database, PackageEntry, Result, Value, calls::Listeners, json};
+use crate::{
+    ByteStream, CallScope, Code, Database, Ended, HttpReply, NodeOptions, PackageEntry,
+    PackageHost, PieceHost, PieceProcess, Result, Value, async_trait, calls::Listeners,
+    host::describe_host, json,
+};
 use anyhow::{Context, bail, ensure};
 use connection::Connection;
-pub use http::{ByteStream, HttpReply};
 use ph_api::RequestContext;
-pub use ph_model_js::{NodeOptions, Output};
 use ph_packages::VerifiedPackage;
-pub use pool::PieceProcess;
+use pool::Reserved;
 pub use process::SharedProcess;
 pub(crate) use process::forward;
 use process::{Lease, Process};
@@ -23,62 +25,14 @@ use tokio::{
     sync::Mutex,
 };
 
-/// Services a workflow gives one piece call. The worker holds no handle to
-/// them, and none outlives the call.
-#[async_trait::async_trait]
-pub trait PieceHost: Send + Sync {
-    async fn call(&self, method: &str, arguments: Value) -> Result<Value>;
-    /// The call is about to get data of these documents from the Reactor.
-    async fn handed(&self, _documents: BTreeSet<String>) -> Result<()> {
-        Ok(())
-    }
-}
-#[derive(Default)]
-pub struct PieceCall<'a> {
-    pub arguments: Value,
-    pub context: Option<&'a RequestContext>,
-    pub write: bool,
-    pub host: Option<&'a dyn PieceHost>,
-    pub timeout: Option<Duration>,
-    /// From [`Node::reserve`]. Without it, a process may have to start first.
-    pub process: Option<PieceProcess>,
-}
 /// What a single request may reach while it runs.
 #[derive(Default)]
-pub(crate) struct Scope<'a> {
+struct Scope<'a> {
     context: Option<&'a RequestContext>,
     write: bool,
     transfer: Option<&'a mut http::Transfer>,
     listeners: Option<&'a Listeners>,
     piece: Option<&'a dyn PieceHost>,
-}
-
-pub async fn execute_package(
-    specifier: &str,
-    export: &str,
-    args: Vec<Value>,
-    options: NodeOptions,
-) -> Result<Value> {
-    let entry = PackageEntry::trusted(specifier, export, "function", Value::Null);
-    invoke(entry, args, options).await
-}
-pub async fn invoke(entry: PackageEntry, args: Vec<Value>, options: NodeOptions) -> Result<Value> {
-    ensure!(entry.kind() == "function", "expected a function export");
-    let node = Node::open(entry, options).await?;
-    let value = node
-        .request(json!({"method":"invoke","args":args}), None, false)
-        .await?;
-    node.close().await?;
-    Ok(value)
-}
-
-/// What TypeScript tells a processor about its host.
-pub(crate) fn describe_host(host: &ph_api::Host) -> Result<Value> {
-    let policy = host.read_permissions(|auth| auth.policy())?;
-    Ok(
-        json!({"key":host.reactor.identity().did(),"address":host.reactor.subject().address,
-        "requiresPerson":policy != ph_identity::AuthorizationPolicy::Open}),
-    )
 }
 
 /// Read the files of a package again without stopping the other work of this
@@ -170,103 +124,122 @@ struct Worker {
     pool: pool::Pool,
     closing: ph_sdk::CancellationToken,
 }
-#[derive(Clone)]
-pub struct Node(Arc<Worker>);
-impl Node {
-    pub async fn open(entry: PackageEntry, options: NodeOptions) -> Result<Self> {
-        Self::open_with(entry, options, None).await
-    }
-    pub(crate) async fn open_with(
-        entry: PackageEntry,
-        options: NodeOptions,
-        setup: Option<ph_api::Host>,
-    ) -> Result<Self> {
-        let (session, description) =
-            Connection::start_in_time(&entry, &options, setup.as_ref()).await?;
+/// The host of a native server.
+pub(crate) struct Processes;
+#[async_trait]
+impl PackageHost for Processes {
+    async fn start(
+        &self,
+        entry: &PackageEntry,
+        options: &NodeOptions,
+        server: Option<&ph_api::Host>,
+    ) -> Result<Arc<dyn Code>> {
+        let (session, description) = Connection::start_in_time(entry, options, server).await?;
         let session = session.0.clone();
         let (live, idle) = match entry.kind() {
             "piece" => (None, Some(session)),
             _ => (Some(session), None),
         };
         let worker = Arc::new(Worker {
-            setup,
-            entry,
-            options,
+            setup: server.cloned(),
+            entry: entry.clone(),
+            options: options.clone(),
             description,
             live: Mutex::new(live),
             pool: pool::Pool::new(idle),
             closing: Default::default(),
         });
         pool::watch(&worker);
-        Ok(Self(worker))
+        Ok(Arc::new(Local(worker)))
     }
-    pub fn description(&self) -> &Value {
+}
+
+/// An export in a process of this computer.
+#[derive(Clone)]
+struct Local(Arc<Worker>);
+#[async_trait]
+impl Code for Local {
+    fn description(&self) -> &Value {
         &self.0.description
     }
-    /// Call a block using only the per-call Reactor facade and services granted
-    /// by the workflow host. The entry itself was resolved when mounting the
-    /// package. The step's own deadline replaces the package default.
-    pub async fn piece(&self, call: PieceCall<'_>) -> Result<Value> {
-        let mut request = call.arguments;
-        ensure!(
-            self.0.entry.kind() == "piece" && request.is_object(),
-            "expected an installed workflow piece"
-        );
-        request["method"] = json!("piece");
-        request["reactor"] = json!(call.context.is_some());
+    async fn call(
+        &self,
+        request: Value,
+        mut scope: CallScope<'_>,
+        limit: Duration,
+    ) -> Result<Value> {
+        let process = scope.process.take();
         let scope = Scope {
-            context: call.context,
-            write: call.write,
-            piece: call.host,
+            context: scope.context,
+            write: scope.write,
+            piece: scope.piece,
             ..Default::default()
         };
-        let (_turn, process) = match call.process {
-            Some(process) => (None, process),
-            None => {
-                let turn = self.0.pool.turn().await?;
-                (Some(turn), self.reserve().await?)
-            }
-        };
-        let timeout = call.timeout.unwrap_or(self.0.options.timeout);
-        self.exchange_with(process.connection(), request, scope, timeout)
-            .await
-    }
-    pub fn package(&self) -> Option<&str> {
-        self.0.entry.package.as_ref().map(|p| p.name.as_str())
-    }
-    pub fn export(&self) -> &str {
-        self.0.entry.export()
-    }
-    pub async fn handle_http(
-        &self,
-        ctx: &RequestContext,
-        method: &str,
-        mut input: Value,
-        write: bool,
-    ) -> Result<Value> {
-        ensure!(
-            matches!(method, "http" | "webhook" | "webhookPolicy"),
-            "invalid route method"
-        );
-        input["method"] = json!(method);
-        if method == "http" {
-            use base64::{Engine, engine::general_purpose::STANDARD};
-            use futures::StreamExt;
-            let mut response = self.stream_http(ctx.clone(), input, write, None).await?;
-            let mut bytes = vec![];
-            while let Some(chunk) = response.body.next().await {
-                let data = chunk?;
-                ensure!(
-                    bytes.len() + data.len() <= 8 * 1024 * 1024,
-                    "use stream_http for a large response"
-                );
-                bytes.extend_from_slice(&data);
-            }
-            response.head["body"] = json!(STANDARD.encode(bytes));
-            return Ok(response.head);
+        if self.0.entry.kind() == "piece" {
+            let (_turn, process) = match process {
+                Some(process) => (None, process),
+                None => {
+                    let turn = self.0.pool.turn().await?;
+                    (Some(turn), self.reserve().await?)
+                }
+            };
+            let process = process.get::<Reserved>();
+            let process = process.context("expected a process of this host")?;
+            let connection = process.connection();
+            return self.exchange_with(connection, request, scope, limit).await;
         }
-        self.request(input, Some(ctx), write).await
+        // A new process must not lose its start to the limit of one call.
+        let worker = self.connection().await?;
+        self.exchange_with(&worker, request, scope, limit).await
     }
+    async fn http(
+        &self,
+        request: Value,
+        ctx: RequestContext,
+        write: bool,
+        body: Option<ByteStream>,
+    ) -> Result<HttpReply> {
+        self.stream_http(request, ctx, write, body).await
+    }
+    async fn subscribe(
+        &self,
+        request: Value,
+        ctx: RequestContext,
+        place: ph_api::SubscriptionPlace,
+    ) -> Result<ph_api::Events> {
+        self.open_stream(request, ctx, place).await
+    }
+    async fn reserve(&self) -> Result<PieceProcess> {
+        Ok(PieceProcess::new(self.free_process().await?))
+    }
+    async fn ready(&self) -> Result<()> {
+        self.connection().await?;
+        Ok(())
+    }
+    async fn ended(&self) -> Option<Ended> {
+        let live = self.0.live.lock().await;
+        if let Some(connection) = &*live
+            && connection.lost_to_another().await
+        {
+            return Some(Ended::ByAnother);
+        }
+        let runs = live.as_ref().is_some_and(|c| c.alive());
+        (!runs && !self.0.closing.is_cancelled()).then_some(Ended::ByItself)
+    }
+    async fn close(&self) -> Result<()> {
+        self.0.closing.cancel();
+        let mut sessions = self.0.pool.drain();
+        sessions.extend(self.0.live.lock().await.take());
+        let limit = self.0.options.timeout.min(Duration::from_secs(5));
+        let closed = sessions
+            .iter()
+            .filter(|s| s.alive())
+            .map(|s| s.close(limit));
+        let closed = futures::future::join_all(closed).await;
+        closed.into_iter().collect()
+    }
+}
+impl Local {
     /// The running worker, or a new one. A start imports the package again, so
     /// it has the startup deadline and not the deadline of the waiting call.
     async fn connection(&self) -> Result<Lease> {
@@ -298,68 +271,6 @@ impl Node {
     async fn restart(&self) -> Result<(Lease, Value)> {
         Connection::start_in_time(&self.0.entry, &self.0.options, self.0.setup.as_ref()).await
     }
-    /// Start the process if it does not run.
-    pub(crate) async fn start(&self) -> Result<()> {
-        self.connection().await?;
-        Ok(())
-    }
-    pub(crate) fn timeout(&self) -> Duration {
-        self.0.options.timeout
-    }
-    pub(crate) fn max_frame_bytes(&self) -> usize {
-        self.0.options.max_frame_bytes
-    }
-    /// Whether the process ended although nobody closed it.
-    pub(crate) async fn lost(&self) -> bool {
-        !self.0.closing.is_cancelled()
-            && self.0.live.lock().await.as_ref().is_none_or(|c| !c.alive())
-    }
-    /// Whether the process ended, and maybe not because of this export.
-    pub(crate) async fn lost_to_another(&self) -> bool {
-        match &*self.0.live.lock().await {
-            Some(connection) => connection.lost_to_another().await,
-            None => false,
-        }
-    }
-    /// Run a processor handler with the time that its batch needs.
-    pub(crate) async fn run(
-        &self,
-        request: Value,
-        ctx: &RequestContext,
-        write: bool,
-        limit: Duration,
-    ) -> Result<Value> {
-        let scope = Scope {
-            context: Some(ctx),
-            write,
-            ..Default::default()
-        };
-        self.request_in(request, scope, limit).await
-    }
-    pub(crate) async fn request(
-        &self,
-        request: Value,
-        ctx: Option<&RequestContext>,
-        write: bool,
-    ) -> Result<Value> {
-        let scope = Scope {
-            context: ctx,
-            write,
-            ..Default::default()
-        };
-        self.request_in(request, scope, self.0.options.timeout)
-            .await
-    }
-    async fn request_in(
-        &self,
-        request: Value,
-        scope: Scope<'_>,
-        timeout: Duration,
-    ) -> Result<Value> {
-        // A new process must not lose its start to the limit of one call.
-        let worker = self.connection().await?;
-        self.exchange_with(&worker, request, scope, timeout).await
-    }
     async fn exchange_with(
         &self,
         worker: &Connection,
@@ -376,19 +287,7 @@ impl Node {
         .await
         .map_err(|_| self.0.entry.overdue("answer", timeout))?
     }
-    pub(crate) fn overdue(&self, action: &str) -> anyhow::Error {
+    fn overdue(&self, action: &str) -> anyhow::Error {
         self.0.entry.overdue(action, self.0.options.timeout)
-    }
-    pub async fn close(&self) -> Result<()> {
-        self.0.closing.cancel();
-        let mut sessions = self.0.pool.drain();
-        sessions.extend(self.0.live.lock().await.take());
-        let limit = self.0.options.timeout.min(Duration::from_secs(5));
-        let closed = sessions
-            .iter()
-            .filter(|s| s.alive())
-            .map(|s| s.close(limit));
-        let closed = futures::future::join_all(closed).await;
-        closed.into_iter().collect()
     }
 }

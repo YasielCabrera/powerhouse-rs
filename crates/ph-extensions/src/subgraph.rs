@@ -85,12 +85,14 @@ impl Subgraph for NodeGraph {
         let (worker, ctx) = (self.worker.clone(), ctx.clone());
         // Code of the package can block its process until the server answers.
         // A client that reads slowly must not keep that answer back.
-        let mut call = tokio::task::JoinSet::new();
-        call.spawn(
-            async move { worker.request(request, Some(&ctx), write).await }.in_current_span(),
-        );
-        let answer = call.join_next().await.context("the call stopped")?;
-        answer?.map_err(shown)
+        let ended = CancellationToken::new();
+        let _end = ended.clone().drop_guard();
+        let call = async move {
+            let answer = worker.request(request, Some(&ctx), write);
+            ended.run_until_cancelled(answer).await
+        };
+        let answer = ph_rt::spawn(call.in_current_span()).await?;
+        answer.context("the call stopped")?.map_err(shown)
     }
     async fn subscribe(&self, ctx: RequestContext, field: FieldRequest) -> Result<Events> {
         let place = ctx.package_subscription()?;
@@ -187,7 +189,7 @@ impl NodeProcessor {
         Ok(self)
     }
 }
-#[async_trait]
+#[ph_rt::async_trait]
 impl Processor for NodeProcessor {
     fn name(&self) -> &str {
         &self.name
@@ -265,7 +267,7 @@ impl NodeTask {
         self.worker.clone()
     }
 }
-#[async_trait]
+#[ph_rt::async_trait]
 impl Task for NodeTask {
     fn name(&self) -> &str {
         &self.name
@@ -277,7 +279,7 @@ impl Task for NodeTask {
         vec![Arc::new(self.clone())]
     }
 }
-#[async_trait]
+#[ph_rt::async_trait]
 impl Duty for NodeTask {
     fn name(&self) -> &str {
         &self.name

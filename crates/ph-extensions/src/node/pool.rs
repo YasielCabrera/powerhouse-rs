@@ -1,7 +1,7 @@
 //! The processes of a workflow piece. A process works on one call at a time, as
 //! in TypeScript. A call that does not end can only be stopped with its
 //! process, and that must not cost another workflow its call.
-use super::{Connection, Node, Worker};
+use super::{Connection, Local, Worker};
 use crate::Result;
 use anyhow::bail;
 use ph_sdk::CancellationToken;
@@ -135,16 +135,16 @@ pub(super) fn watch(worker: &Arc<Worker>) {
 
 /// A process of a piece for one call. It goes back if the call was answered,
 /// and ends otherwise.
-pub struct PieceProcess {
+pub(super) struct Reserved {
     worker: Arc<Worker>,
     connection: Arc<Connection>,
 }
-impl PieceProcess {
-    pub(super) fn connection(&self) -> &Connection {
+impl Reserved {
+    pub fn connection(&self) -> &Connection {
         &self.connection
     }
 }
-impl Drop for PieceProcess {
+impl Drop for Reserved {
     fn drop(&mut self) {
         let pool = &self.worker.pool;
         let mut processes = pool.lock();
@@ -160,19 +160,17 @@ impl Drop for PieceProcess {
         watch(&self.worker);
     }
 }
-impl Node {
-    /// Get a process for one call of a piece, before the time of the call
-    /// counts. Nothing was sent yet, so a failure here is no lost answer.
-    pub async fn reserve(&self) -> Result<PieceProcess> {
+impl Local {
+    pub(super) async fn free_process(&self) -> Result<Reserved> {
         tokio::select! {
-            connection = self.free_process() => Ok(PieceProcess {
+            connection = self.idle_process() => Ok(Reserved {
                 worker: self.0.clone(),
                 connection: connection?,
             }),
             _ = self.0.closing.cancelled() => bail!("extension has retired"),
         }
     }
-    async fn free_process(&self) -> Result<Arc<Connection>> {
+    async fn idle_process(&self) -> Result<Arc<Connection>> {
         let pool = &self.0.pool;
         // The call that a process ended with must not work beside its next try.
         let ending = {
