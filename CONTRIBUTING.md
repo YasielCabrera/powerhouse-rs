@@ -71,7 +71,7 @@ Change `channel` in `rust-toolchain.toml` in its own pull request, and fix the n
 
 Users [install from the Git repository](docs/install.md). Nothing else is published, and no workflow publishes. A maintainer can start the [workflow of the contract kit](contracts/README.md#publish-the-kit), which adds the archive to a draft release. To prepare a version:
 
-1. Start the nightly workflow and the installers workflow on the release commit. Every job must pass.
+1. Start the nightly workflow, the installers workflow and the [release build](docs/qualification.md#release-build) on the release commit. Every job must pass.
 2. Run the [release rehearsals](docs/qualification.md#release-rehearsals) for each platform.
 3. In a pull request, move the entries under "Unreleased" in `CHANGELOG.md` to the new version and date. Add an entry for each merged pull request that users can notice. Name the TypeScript version that the release was compared with.
 4. In the same pull request, set the version in `Cargo.toml` for the workspace and the root package, and update `Cargo.lock`.

@@ -109,6 +109,13 @@ opt-level = "s"
 lto = "thin"
 strip = "symbols"
 
+# For the programs of a release: scripts/release-build.mjs. The server has 41 MB
+# instead of 67, but the last step of its build needs 4 GB of memory.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # wasm-bindgen needs the WebAssembly target_features custom section.
 [profile.release.package.ph-connect-worker]
 strip = "debuginfo"

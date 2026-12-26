@@ -263,6 +263,17 @@ These parts were not run:
 - An installer with a certificate from Apple or for Windows, and the warnings that a person sees without one.
 - Windows 10 or 11 on the computer of a person. There, another program can protect folders or the registry.
 
+### Release build
+
+```sh
+node scripts/release-build.mjs                  # the server, ph-rs and the native app
+node scripts/release-build.mjs ph-switchboard   # only the server
+```
+
+The script builds the programs with the profile `dist` in [Cargo.toml](../Cargo.toml), one after the other. This profile is `release` with fat link-time optimization and one code generation unit for each crate, so the compiler finds more code that it can share or remove. The server on Linux x64 has 40.9 MB with it, and 67.2 MB with `release`. The last step of its build needs 3.8 GB of memory and most of the 6 minutes, so all tests, the load test and the container image use `release`.
+
+The script prints the size of each program and the most memory that the computer used during its build. It fails when the server on Linux x64 has more than 45 MB. The [release workflow](../.github/workflows/release.yml) runs it on Linux, macOS and Windows each Monday, and a maintainer can start it with `gh workflow run release.yml --ref <branch>`. It only builds. It publishes nothing and keeps no file.
+
 ### Release rehearsals
 
 Run these separately from the workspace suite. The installer checks build dedicated Cargo profiles. Install cargo-packager first. The S3 check requires `uv` and uses [Moto](https://docs.getmoto.org/en/latest/docs/server_mode.html) on loopback. It verifies actual multipart transfers, direct staged upload, canonical object keys, download and backup restoration in separate buckets. It never contacts AWS.
