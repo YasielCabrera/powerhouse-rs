@@ -193,15 +193,17 @@ fn a_stopped_queue_goes_on_when_the_page_ends() -> Result<()> {
         open(&mut window, "Queue")?;
         let page = wait_for(&mut window, "No jobs in queue")?;
         assert!(page.contains("Running"), "{page}");
-        // It reads again after two seconds, and not in each frame.
-        for _ in 0..5 {
-            window.frame(vec![]);
+        // It reads again after two seconds, and not in each frame. An answer
+        // that arrives now asks for one more frame.
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let next = rest(&mut window);
+            assert!(next <= Duration::from_secs(2), "{next:?}");
+            if !next.is_zero() {
+                break;
+            }
+            assert!(Instant::now() < end, "the window draws without a pause");
         }
-        let next = rest(&mut window);
-        assert!(
-            !next.is_zero() && next <= Duration::from_secs(2),
-            "{next:?}"
-        );
         window.click("Pause")?;
         wait_for(&mut window, "Paused")?;
         let client = window.shell.session.client.clone();
