@@ -370,7 +370,7 @@ fn cloned(listing: &Listing) -> Vec<Node> {
     listing.list(None, None).into_iter().cloned().collect()
 }
 async fn document(view: &View, id: &str) -> Result<Option<Document>> {
-    let doc = view.bare(&DocumentKey::main(id), true).await?;
+    let doc = view.outline(&DocumentKey::main(id), true).await?;
     // A slug finds a document too.
     Ok(doc.filter(|doc| doc.header.id == id))
 }

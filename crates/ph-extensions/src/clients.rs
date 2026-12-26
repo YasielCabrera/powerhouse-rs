@@ -176,7 +176,7 @@ pub(crate) async fn documents(
     for id in named.into_iter().chain(ids).filter_map(Value::as_str) {
         let key = key(&json!({"id":id,"view":args["view"],"branch":args["branch"]}))?;
         // The name can be a slug, or the ID of a job.
-        if let Some(document) = ctx.get_bare(&key).await? {
+        if let Some(document) = ctx.get_outline(&key).await? {
             found.insert(document.header.id);
         } else if ctx.is_document(id).await? {
             found.insert(id.to_owned());
@@ -363,7 +363,7 @@ pub(crate) async fn service(
             Ok(out)
         }
         "relationships" => {
-            let doc = ctx.require_bare(&key(args)?).await?;
+            let doc = ctx.outline(&key(args)?).await?;
             let incoming = args["incoming"] == true;
             let range = range(paging)?;
             let next = range.end.to_string();

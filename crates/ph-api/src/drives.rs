@@ -27,7 +27,7 @@ fn adapt(node: &Node) -> Value {
 /// None unless the caller may read the drive, for whatever reason.
 async fn pages<'a>(ctx: &'a RequestContext, drive: &str) -> Result<Option<DrivePages<'a>>> {
     let key = DocumentKey::main(drive);
-    if ctx.get_bare(&key).await?.is_none() || !ctx.is_served(&key, None).await? {
+    if ctx.get_outline(&key).await?.is_none() || !ctx.is_served(&key, None).await? {
         return Ok(None);
     }
     ctx.drive_pages(&key).await

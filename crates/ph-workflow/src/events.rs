@@ -11,7 +11,7 @@ use anyhow::{Context, ensure};
 use ph_api::RequestContext;
 use ph_extensions::{Delivery, Processor};
 use ph_sdk::{
-    DOCUMENT, DocumentKey, Filter, GLOBAL,
+    DOCUMENT, Document, DocumentKey, Filter, GLOBAL,
     reactor::{event_row, is_outage},
 };
 use ph_store::Commit;
@@ -186,6 +186,18 @@ impl Processor for DocumentFeed {
     }
 }
 
+/// The folder of a node that the state of this drive names.
+async fn declared(
+    ctx: &RequestContext,
+    drive: &DocumentKey,
+    id: &str,
+) -> Result<Option<Option<String>>> {
+    let Some(pages) = ctx.drive_pages(drive).await? else {
+        return Ok(None);
+    };
+    Ok(pages.declared(id).await?.map(|node| node.parent_folder))
+}
+
 const DOCUMENT_DRIVE: &str = ph_sdk::system_models::document_drive::ID;
 
 impl Feed {
@@ -225,7 +237,7 @@ impl Feed {
                 continue;
             }
             let source = DocumentKey::new(&link.source_id, &key.branch);
-            let Some(drive) = ctx.get_bare(&source).await? else {
+            let Some(drive) = ctx.get_outline(&source).await? else {
                 continue;
             };
             let folder = link.metadata["parentFolderId"].as_str().map(str::to_owned);
@@ -244,20 +256,39 @@ impl Feed {
         let filter = Filter {
             branch: Some(key.branch.clone()),
             document_type: Some(DOCUMENT_DRIVE.into()),
+            scopes: Some(vec![DOCUMENT.into()]),
             ..Default::default()
         };
-        for doc in ctx.find(&filter).await? {
-            if let Some(file) = doc.state[GLOBAL]["nodes"]
-                .as_array()
-                .and_then(|a| a.iter().find(|f| f["id"] == key.document_id))
-            {
-                return Ok((
-                    Some(doc.header.id),
-                    file["parentFolder"].as_str().map(str::to_owned),
-                ));
+        let (mut first, mut start) = (None, 0);
+        loop {
+            let page = Box::pin(ctx.find_page(&filter, start..start + 64));
+            let (drives, more) = page.await?;
+            for Document { header, .. } in drives {
+                let folder = match Box::pin(declared(ctx, &header.key(), &key.document_id)).await {
+                    Err(error) if is_outage(&error) => return Err(error),
+                    // One damaged node does not hide the others.
+                    Err(_) => {
+                        let drive = ctx.get_bare(&header.key()).await?;
+                        drive.and_then(|drive| {
+                            let mut nodes = drive.state[GLOBAL]["nodes"].as_array()?.iter();
+                            let node = nodes.find(|node| node["id"] == key.document_id)?;
+                            Some(node["parentFolder"].as_str().map(str::to_owned))
+                        })
+                    }
+                    Ok(folder) => folder,
+                };
+                if let Some(folder) = folder {
+                    // The oldest drive, if several of them name the file.
+                    let found = (header.created_at_utc_iso, header.id, folder);
+                    first = Some(first.map_or(found.clone(), |old| found.min(old)));
+                }
             }
+            if !more {
+                break;
+            }
+            start += 64;
         }
-        Ok((None, None))
+        Ok(first.map_or((None, None), |(_, id, folder)| (Some(id), folder)))
     }
 }
 #[async_trait]

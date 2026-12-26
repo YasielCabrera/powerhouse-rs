@@ -83,7 +83,7 @@ impl RequestContext {
     }
 
     pub async fn targets(&self, key: &DocumentKey, scope: &str) -> Result<ph_reactor::Targets> {
-        let key = self.require_bare(key).await?.key();
+        let key = self.outline(key).await?.key();
         if !self.view.access(&key).await?.contains(scope) {
             return Ok(Default::default());
         }
@@ -175,7 +175,7 @@ impl RequestContext {
         key: &DocumentKey,
         candidates: &[ph_sdk::ActionCandidate],
     ) -> Result<ph_sdk::ActionEvaluations> {
-        let doc = self.require_bare(key).await?;
+        let doc = self.outline(key).await?;
         self.view.evaluate_actions(&doc.key(), candidates).await
     }
 
@@ -186,7 +186,7 @@ impl RequestContext {
         kind: &str,
         input: Option<&Value>,
     ) -> Result<ph_policy::Decision> {
-        let doc = self.require_bare(key).await?;
+        let doc = self.outline(key).await?;
         self.view.evaluate(&doc.key(), scope, kind, input).await
     }
 

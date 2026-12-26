@@ -377,7 +377,7 @@ impl<'a> Pass<'a> {
                 continue;
             }
             // A document that a paused projection does not have yet counts.
-            let doc = view.bare(&context.key(), true).await?;
+            let doc = view.outline(&context.key(), true).await?;
             if doc.is_none_or(|doc| !doc.deleted()) {
                 found.push((context.key(), context.document_type.clone()));
             }
@@ -462,8 +462,8 @@ impl<'a> Pass<'a> {
     async fn open_drive(&mut self, key: &str) -> Result<()> {
         let drive = &self.drives[key];
         let view = self.runner.reactor.local().unrestricted();
-        let header = match view.bare(&drive.key(), true).await? {
-            Some(doc) => doc.as_ph_document()["header"].clone(),
+        let header = match view.outline(&drive.key(), true).await? {
+            Some(doc) => doc.header_snapshot(),
             None if drive.removal.is_some() => erased_header(drive),
             None => {
                 self.sessions().unread = true;

@@ -83,7 +83,7 @@ impl RequestContext {
         changes: Vec<Action>,
         drafts: &[serde_json::Value],
     ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
-        let key = self.require_bare(parent).await?.key();
+        let key = self.outline(parent).await?.key();
         let mut pending = BTreeSet::new();
         for draft in drafts {
             let (child, _) = self.prepare_draft(draft)?;

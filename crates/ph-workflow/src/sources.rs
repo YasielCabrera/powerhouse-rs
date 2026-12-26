@@ -1383,7 +1383,7 @@ impl Engine {
         hook: Hook<'_>,
     ) -> Result<std::result::Result<Value, Failure>> {
         let sandbox = Uuid::new_v4().to_string();
-        let result = self.call_hook(flow, t, hook, Some(&sandbox)).await;
+        let result = Box::pin(self.call_hook(flow, t, hook, Some(&sandbox))).await;
         self.clear_values(flow, Some(&sandbox)).await?;
         Ok(result.map(|(reply, _, known)| known.value(&reply.value)))
     }

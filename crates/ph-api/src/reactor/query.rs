@@ -71,7 +71,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             } else {
                 key(args, &["sourceIdOrSlug", "sourceIdentifier"])?
             };
-            let doc = ctx.require_bare(&key).await?;
+            let doc = ctx.outline(&key).await?;
             let kind = args["relationshipType"].as_str();
             let scopes = search(args)?.scopes;
             let paging = Paging::of(paging)?;
@@ -113,7 +113,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
         }
         "undoRedoTargets" => {
             let k = key(args, &["documentIdOrSlug"])?;
-            let doc = ctx.require_bare(&k).await?;
+            let doc = ctx.outline(&k).await?;
             Ok(json!(
                 ctx.view
                     .targets(&doc.key(), args["scope"].as_str().unwrap_or("global"))

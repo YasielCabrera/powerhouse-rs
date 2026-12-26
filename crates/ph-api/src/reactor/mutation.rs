@@ -190,7 +190,7 @@ async fn placement(
     let Some(parent) = parent else {
         return Ok(None);
     };
-    let doc = ctx.require_bare(parent).await?;
+    let doc = ctx.outline(parent).await?;
     let key = doc.key();
     let child = id(header, &["id"])?;
     let changes = match doc.header.document_type.as_str() {
@@ -233,17 +233,17 @@ pub(crate) async fn store_draft(
 async fn relationship(ctx: &RequestContext, field: &str, args: &Value) -> Result<Value> {
     let kind = id(args, &["relationshipType"])?;
     let target = ctx
-        .require_bare(&key(args, &["targetIdOrSlug", "targetIdentifier"])?)
+        .outline(&key(args, &["targetIdOrSlug", "targetIdentifier"])?)
         .await?;
     if field == "moveRelationship" {
         let from = ctx
-            .require_bare(&key(
+            .outline(&key(
                 args,
                 &["sourceParentIdOrSlug", "sourceParentIdentifier"],
             )?)
             .await?;
         let to = ctx
-            .require_bare(&key(
+            .outline(&key(
                 args,
                 &["targetParentIdOrSlug", "targetParentIdentifier"],
             )?)
@@ -276,7 +276,7 @@ async fn relationship(ctx: &RequestContext, field: &str, args: &Value) -> Result
 
 impl RequestContext {
     pub async fn check_actions(&self, key: &DocumentKey, actions: &[Action]) -> Result<()> {
-        let key = self.require_bare(key).await?.key();
+        let key = self.outline(key).await?.key();
         self.admission(&key, actions).await.map(drop)
     }
     /// Resolve both endpoints under the caller, then update inherited access.
@@ -299,8 +299,8 @@ impl RequestContext {
             ),
             "invalid relationship action"
         );
-        let source = self.require_bare(source).await?;
-        let target = self.require_bare(target).await?;
+        let source = self.outline(source).await?;
+        let target = self.outline(target).await?;
         let mut edge = Relationship::new(&source.key(), &target.header.id, kind);
         edge.metadata = metadata;
         let h = self
@@ -323,8 +323,8 @@ impl RequestContext {
             "relationship branch mismatch"
         );
         let from = self.require(from).await?;
-        let to = self.require_bare(to).await?;
-        let target = self.require_bare(target).await?;
+        let to = self.outline(to).await?;
+        let target = self.outline(target).await?;
         ensure!(from.key() != to.key(), "source and destination must differ");
         let previous = from
             .relationships
@@ -377,7 +377,7 @@ impl RequestContext {
     ) -> Result<(Vec<WriteHandle>, Vec<WriteHandle>)> {
         let mut roots = Vec::with_capacity(ids.len());
         for id in ids {
-            roots.push(self.require_bare(&DocumentKey::main(id)).await?.key());
+            roots.push(self.outline(&DocumentKey::main(id)).await?.key());
         }
         let mode = if cascade {
             ph_sdk::Propagation::Cascade
@@ -426,7 +426,7 @@ impl RequestContext {
         key: &DocumentKey,
         actions: Vec<Action>,
     ) -> Result<Vec<Vec<Action>>> {
-        let key = self.require_bare(key).await?.key();
+        let key = self.outline(key).await?.key();
         self.view.expand_retractions(&key, actions).await
     }
 }

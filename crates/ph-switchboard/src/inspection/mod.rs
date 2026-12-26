@@ -214,7 +214,7 @@ impl Subgraph for Inspector {
                     text(args, "documentId")?,
                     args["branch"].as_str().unwrap_or("main"),
                 );
-                ctx.require_bare(&key).await?;
+                ctx.outline(&key).await?;
                 Ok(json!(r.validate_document(&key).await?))
             }
             "storageHealth" => Ok(report::storage_health(r).await),
