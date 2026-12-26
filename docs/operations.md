@@ -1245,7 +1245,7 @@ One channel, document or model with a problem does not stop the server. It makes
 * **The model is installed again.** Restart the server. It first applies the writes that it had accepted and not yet run, in their original order, and then the waiting operations of each channel. Until that restart the documents with such writes stay read only, also after a live package install. `/ready` counts these writes.
 * **A definition changed without a new version.** The server starts. It logs a warning if the edit can change the result of stored operations. [Model an edit](applications.md#model-an-edit) lists the edits that need a new version.
 
-Set `node.strictModels` to true to refuse a start with a missing model or with such an edit. Removing a package from a running server is always refused while stored documents use its models.
+Set `node.strictModels` to true to refuse a start with a missing model or with such an edit. Removing a package from a running server is refused while stored documents use its models. Only [a server in a Worker](worker.md#install-a-package) permits it, because it has no start without the package.
 
 ### Find out why a peer does not sync
 

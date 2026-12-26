@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::Result;
 use ph_identity::{Authority, IssuedCredentials, Records};
-use ph_packages::{PackageLoader, VerifiedPackage};
+use ph_packages::{PackageFiles, PackageLoader, VerifiedPackage};
 use ph_sdk::reactor::SignerTrust;
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -59,6 +59,11 @@ pub struct Models {
     /// it, the server runs without such a package, and the host can begin the
     /// list with the ones that it could not read.
     pub aside: Option<Vec<Aside>>,
+    /// Lets administrators upload packages, which then live in this storage.
+    /// Only for a host that runs their code apart from the server. One that
+    /// could not be read stays installed, and [`PackageManager::repair`] tries
+    /// it again.
+    pub files: Option<Arc<dyn PackageFiles>>,
     /// Runs the code of packages. The settings add their limits.
     pub loader: PackageLoader,
 }
@@ -150,10 +155,13 @@ impl Config {
             registry,
             packages,
             aside,
+            files,
             loader: _,
         } = models;
         let load = move || registry::load(&settings, registry, packages, aside, &loader);
-        ph_rt::spawn_blocking(load).await?
+        let mut catalog = ph_rt::spawn_blocking(load).await??;
+        catalog.files = files;
+        Ok(catalog)
     }
     /// Who confirms the signers: the remote service, and the credentials for
     /// earlier operations.
@@ -296,7 +304,8 @@ async fn resume(
     if cfg.rebuild {
         reactor.rebuild_all().await?;
     }
-    manager.check_names(cfg.model_limits.packages.keys());
+    let limited = cfg.model_limits.packages.keys();
+    manager.check_names(limited).await?;
     let client = Client::new(reactor.clone());
     let drives = cfg.provision(&client).await?;
     Ok((client, drives))

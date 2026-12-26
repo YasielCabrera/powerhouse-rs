@@ -25,6 +25,7 @@ mod renown;
 #[cfg(feature = "native")]
 mod server;
 mod services;
+mod uploads;
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
 mod workflows;
 #[cfg(feature = "native")]

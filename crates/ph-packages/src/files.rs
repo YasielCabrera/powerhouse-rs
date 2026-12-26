@@ -52,6 +52,8 @@ pub async fn verify_stored(manifest: &[u8], storage: &dyn PackageFiles) -> Resul
         let bytes = bytes.with_context(|| format!("read {}", artifact.path))?;
         Ok::<_, anyhow::Error>((artifact.path.clone(), bytes))
     });
+    // As a list, so that the compiler sees that the stream is `Send`.
+    let read: Vec<_> = read.collect();
     let files: BTreeMap<_, _> = stream::iter(read)
         .buffer_unordered(READS)
         .try_collect()

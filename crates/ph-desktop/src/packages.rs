@@ -97,7 +97,7 @@ pub(crate) struct List {
 impl List {
     pub fn read(manager: &PackageManager) -> Self {
         let running = manager.packages();
-        let approved = manager.available();
+        let approved = manager.offered();
         let installed = manager.installed().into_iter().map(|record| {
             let package = running.iter().find(|package| package.name == record.name);
             let mut other = approved.iter().filter(|item| !item.installed);
