@@ -13,10 +13,14 @@ mod assemble;
 pub use assemble::Parts;
 pub mod drives;
 pub use drives::{DriveDeclaration, DriveReport, RemoteDrive, SharingType};
+#[cfg(feature = "native")]
+mod fleet;
 mod identity;
 pub use identity::IdentityStore;
 mod limits;
 pub use limits::Limits;
+mod instances;
+pub use instances::Instances;
 mod management;
 #[cfg(feature = "native")]
 pub use ph_identity::{Profile, Wallet};
@@ -44,7 +48,7 @@ mod storage;
 mod writer;
 use anyhow::{Result, ensure};
 pub use management::{
-    Approval, Approved, Available, Development, Installed, PackageChange, PackageInUse,
+    Approval, Approved, Available, Development, Installed, PACKAGES, PackageChange, PackageInUse,
     PackageManager,
 };
 pub use network::{Peer, PeerSession, SyncReport};
@@ -140,6 +144,10 @@ pub struct Config {
     pub chain_id: u32,
     /// The namespace of the chain.
     pub network_id: String,
+    /// How many servers use the store at the same time. With `many`, several
+    /// servers with the same settings share one PostgreSQL database.
+    #[serde(skip_serializing_if = "Instances::is_default")]
+    pub instances: Instances,
     /// How long the store stays reserved after a process stops without a
     /// release.
     pub lease_ms: u64,
@@ -224,6 +232,7 @@ impl Default for Config {
             app_name: "Powerhouse".into(),
             chain_id: 1,
             network_id: "eip155".into(),
+            instances: Default::default(),
             lease_ms: 30_000,
             rebuild: false,
             renown: None,
@@ -274,6 +283,7 @@ impl Config {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        self.check_instances()?;
         ensure!(
             !self.stores_identity() || self.documents.is_none(),
             "a profile with a store for each account needs its identity in files"
