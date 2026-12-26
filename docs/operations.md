@@ -1992,6 +1992,8 @@ mutation { unparkWorkflow(id: "WORKFLOW") }
 
 `policy.runTimeoutSeconds` limits the time that a run is in the queue or works. While a run waits for an approval, a webhook or a delay, the clock stops. After the wait, the run gets the full time again. The pause before the next attempt of a failed step does count. A run that is out of time ends as `CANCELLED` with `RunDeadlineExceeded`.
 
+The limit counts before each step and each pass of a loop. A call that is at work goes on until it ends or reaches the timeout of its step, and its result is stored. If no other step follows, the run is `SUCCEEDED`. Only a step that is [safe to repeat](#settle-a-step-whose-outcome-is-unknown) ends at once when the time is over. A run that this limit ends does not park its workflow.
+
 `policy.maxSuspensionDays` and the `expiresAfter` of a step limit a wait for an approval or a webhook. If nobody answers in time, the run ends as `CANCELLED` with `WaitpointExpired`. That is not a failure, so it does not park the workflow. A delay longer than `maxSuspensionDays` fails its step at once.
 
 ## Inspect, retry and replay processors
