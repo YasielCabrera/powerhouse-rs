@@ -1,14 +1,12 @@
 mod connections;
 mod discovery;
-mod socket;
+mod session;
+pub mod socket;
 mod stream;
+mod websocket;
 use crate::{Api, Limits, Request};
 use anyhow::{Context, Result};
-use async_graphql::{
-    Data,
-    http::{ALL_WEBSOCKET_PROTOCOLS, GraphiQLSource, graphiql_plugin_explorer},
-};
-use async_graphql_axum::{GraphQLProtocol, GraphQLWebSocket};
+use async_graphql::http::{GraphiQLSource, graphiql_plugin_explorer};
 use axum::{
     Json, Router,
     body::Body,
@@ -25,6 +23,7 @@ use futures::StreamExt;
 use ph_rt::JoinHandle;
 use ph_wire::Fault;
 use serde_json::{Value, json};
+use socket::Offer;
 use std::{
     collections::BTreeSet,
     convert::Infallible,
@@ -353,6 +352,9 @@ fn unchecked(error: &anyhow::Error) -> Option<Response> {
     let status = StatusCode::SERVICE_UNAVAILABLE;
     Some(failure(status, crate::STORE_UNAVAILABLE, reason))
 }
+fn unauthenticated(error: &anyhow::Error) -> Response {
+    unchecked(error).unwrap_or_else(|| denial(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"))
+}
 fn refused(error: anyhow::Error) -> Response {
     if let Some(answer) = unchecked(&error) {
         return answer;
@@ -380,9 +382,8 @@ async fn admission(
     route: &str,
     suffix: &str,
 ) -> Result<crate::Identity, Response> {
-    let identity = resolve(api, headers).await.map_err(|error| {
-        unchecked(&error).unwrap_or_else(|| denial(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"))
-    })?;
+    let identity = resolve(api, headers).await;
+    let identity = identity.map_err(|error| unauthenticated(&error))?;
     api.host
         .admit_graphql(&identity, route, suffix)
         .await
@@ -546,52 +547,23 @@ async fn graph_post(
 }
 async fn websocket(
     State(api): State<Api>,
-    protocol: GraphQLProtocol,
+    offer: Offer,
     client: Client,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    upgrade(api, "", client, headers, protocol, ws).await
+    socket::open(api, "", client, headers, offer, ws).await
 }
 async fn graph_websocket(
     State(api): State<Api>,
     Path(route): Path<String>,
-    protocol: GraphQLProtocol,
+    offer: Offer,
     client: Client,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    upgrade(api, &route, client, headers, protocol, ws).await
+    socket::open(api, &route, client, headers, offer, ws).await
 }
-async fn upgrade(
-    api: Api,
-    route: &str,
-    client: Client,
-    headers: HeaderMap,
-    protocol: GraphQLProtocol,
-    ws: WebSocketUpgrade,
-) -> Response {
-    if !api.host.trust.allows_page(&headers) {
-        return denial(StatusCode::FORBIDDEN, "FORBIDDEN");
-    }
-    if api.schema(route).is_err() {
-        return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
-    };
-    let identity = match resolve(&api, &headers).await {
-        Ok(identity) => identity,
-        Err(error) => {
-            let refused = || denial(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
-            return unchecked(&error).unwrap_or_else(refused);
-        }
-    };
-    let largest = api.host.limits.max_message_bytes;
-    let schema = stream::Live::new(api, route, client, crate::Headers::new(&headers));
-    ws.protocols(ALL_WEBSOCKET_PROTOCOLS)
-        .max_message_size(largest)
-        .max_frame_size(largest)
-        .on_upgrade(move |ws| socket::serve(ws, schema, protocol, identity))
-}
-
 pub struct Server {
     pub address: SocketAddr,
     stop: oneshot::Sender<()>,

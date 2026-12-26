@@ -1,48 +1,28 @@
 //! GraphQL over SSE, distinct connections mode. Use async-graphql's
-//! execution stream and Axum's SSE framing for data, keepalives and EOF.
+//! execution stream and Axum's SSE framing for data and EOF. Axum has a timer
+//! for keepalives only on native hosts.
 use super::*;
 use crate::Identity;
-use async_graphql::{Executor, Response as Payload};
+use async_graphql::Response as Payload;
 use async_graphql_parser::types::OperationType;
 use axum::{
     Extension,
     extract::RawQuery,
-    response::sse::{Event, KeepAlive, Sse},
+    response::sse::{Event, Sse},
 };
 use futures::{
     StreamExt,
     stream::{BoxStream, once},
 };
 use ph_sdk::CancellationToken;
-use std::{any::TypeId, sync::Arc};
-use tokio::sync::Semaphore;
+use std::sync::Arc;
+
+/// A silent event stream says that it is still alive after this time.
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub(super) struct Stop(pub CancellationToken);
 
-/// A WebSocket may survive a package change. Each operation takes its own
-/// schema and model snapshot, while retaining the verified connection user.
-#[derive(Clone)]
-pub(super) struct Live {
-    pub api: Api,
-    route: String,
-    client: Arc<Client>,
-    /// Of the request that opened the connection.
-    headers: crate::Headers,
-    /// Places for operations on this connection.
-    places: Arc<Semaphore>,
-}
-impl Live {
-    pub fn new(api: Api, route: &str, client: Client, headers: crate::Headers) -> Self {
-        Self {
-            places: Arc::new(Semaphore::new(api.host.limits.max_subscriptions)),
-            route: route.to_owned(),
-            client: Arc::new(client),
-            headers,
-            api,
-        }
-    }
-}
 fn problem(message: &'static str) -> Payload {
     Payload::from_errors(vec![crate::weight::refusal(message, message, None)])
 }
@@ -81,47 +61,17 @@ impl Api {
         Ok(run(self.schema(route)?, self, identity, request, None))
     }
 }
-impl Executor for Live {
-    async fn execute(&self, request: Request) -> Payload {
-        self.api
-            .execute(&self.route, Identity::default(), request)
-            .await
-            .unwrap_or_else(|_| problem("SUBGRAPH_NOT_FOUND"))
-    }
-    fn execute_stream(
-        &self,
-        request: Request,
-        session_data: Option<Arc<Data>>,
-    ) -> BoxStream<'static, Payload> {
-        let Some(identity) = session_data
-            .as_deref()
-            .and_then(|d| d.get(&TypeId::of::<Identity>()))
-            .and_then(|v| v.downcast_ref::<Identity>())
-        else {
-            return once(async { problem("UNAUTHENTICATED") }).boxed();
-        };
-        let Ok(place) = self.places.clone().try_acquire_owned() else {
-            let limit = self.api.host.limits.max_subscriptions;
-            let refused = crate::weight::refusal(
-                format!("This connection already runs {limit} operations."),
-                "TOO_MANY_SUBSCRIPTIONS",
-                None,
-            );
-            return once(async { Payload::from_errors(vec![refused]) }).boxed();
-        };
-        match self.api.schema(&self.route) {
-            Ok(schema) => {
-                let client = Some(self.client.clone());
-                let request = request.data(self.headers.clone());
-                run(schema, &self.api, identity.clone(), request, client)
-                    .map(move |event| {
-                        let _held = &place;
-                        event
-                    })
-                    .boxed()
-            }
-            Err(_) => once(async { problem("SUBGRAPH_NOT_FOUND") }).boxed(),
-        }
+/// The answers to one operation of a WebSocket.
+pub(super) fn operation(
+    api: &Api,
+    route: &str,
+    client: Arc<Client>,
+    identity: Identity,
+    request: Request,
+) -> BoxStream<'static, Payload> {
+    match api.schema(route) {
+        Ok(schema) => run(schema, api, identity, request, Some(client)),
+        Err(_) => once(async { problem("SUBGRAPH_NOT_FOUND") }).boxed(),
     }
 }
 fn run(
@@ -227,15 +177,18 @@ async fn stream(
         .boxed();
     let stream = async_stream::stream! {
         yield Ok::<_,Infallible>(Event::default().comment("connected"));
-        while let Some(event)=events.next().await{
+        loop{
+            let event=match ph_rt::time::timeout(KEEP_ALIVE,events.next()).await{
+                Ok(Some(event))=>event,
+                Ok(None)=>break,
+                Err(_)=>{yield Ok(Event::DEFAULT_KEEP_ALIVE);continue;}
+            };
             let message=serde_json::to_string(&event).unwrap_or_else(|_|r#"{"errors":[{"message":"SERIALIZATION_FAILED"}]}"#.into());
             yield Ok(Event::default().event("next").data(message));
         }
         yield Ok(Event::default().event("complete").data(""));
     };
-    let mut response = Sse::new(stream)
-        .keep_alive(KeepAlive::default())
-        .into_response();
+    let mut response = Sse::new(stream).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store, no-transform"),

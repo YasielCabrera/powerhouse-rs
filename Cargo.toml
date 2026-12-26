@@ -15,7 +15,6 @@ license = "AGPL-3.0-only"
 anyhow = "1"
 async-trait = "0.1"
 async-graphql = { version = "7.2", features = ["dynamic-schema"] }
-async-graphql-axum = "7.2"
 async-graphql-parser = "7.2"
 async-graphql-value = "7.2"
 async-stream = "0.3"
