@@ -6,10 +6,15 @@ import { once } from "node:events";
 import { createServer, get, request } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
-import { buildAndSignCredential } from "@renown/sdk";
-import { MemoryKeyStorage, RenownCryptoBuilder } from "@renown/sdk/node";
-import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { check, CREATE, finish, OPEN } from "./harness.mjs";
+import {
+  check,
+  CREATE,
+  drive,
+  finish,
+  OPEN,
+  renown,
+  until,
+} from "./harness.mjs";
 
 /** The end of a promise that must come within this time. */
 const within = (ms, promise, what) =>
@@ -46,14 +51,6 @@ async function listen(host, init) {
     stream.ended = true;
   })();
   return stream;
-}
-async function until(what, condition, seconds = 40) {
-  const end = performance.now() + seconds * 1000;
-  while (!(await condition())) {
-    if (performance.now() > end)
-      throw Error(`Not after ${seconds} seconds: ${what}`);
-    await delay(20);
-  }
 }
 
 await check("Two objects in one isolate", OPEN, async (host) => {
@@ -151,10 +148,7 @@ await check(
     assert.equal(nobody.headers["x-forwarded-for"], undefined);
 
     // The address in the answers of the server follows the same rule.
-    const drive = await host.query(
-      `mutation { createEmptyDocument(documentType: "powerhouse/reactor-drive") { id } }`,
-    );
-    const link = await host.json(`/d/${drive.createEmptyDocument.id}`, {
+    const link = await host.json(`/d/${await drive(host)}`, {
       headers: {
         "x-forwarded-host": "evil.example",
         "x-forwarded-prefix": "/x",
@@ -245,6 +239,25 @@ await check("A large body is refused", OPEN, async (host) => {
   assert.equal((await send(5 * 2 ** 20)).status, 413);
 });
 
+// The stack of the program is 1 MB, and a stack that is full ends the object.
+await check("A deep document is refused", OPEN, async (host) => {
+  const { number } = await host.usage();
+  for (const [open, end] of [
+    ["[", "]"],
+    ["{a:", "}"],
+  ])
+    for (const levels of [70, 5_000, 200_000]) {
+      const value = open.repeat(levels) + "1" + end.repeat(levels);
+      const answer = await host.fetch("/graphql", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: `{ document(identifier: ${value}) }` }),
+      });
+      assert.match(await answer.text(), /QUERY_TOO_COMPLEX/);
+    }
+  assert.equal((await host.usage()).number, number, "the object ended");
+});
+
 await check("A WebSocket gets a clear answer", OPEN, async (host) => {
   const upgrade = request(host.server.url + "/graphql/subscriptions", {
     headers: {
@@ -266,26 +279,17 @@ await check("A WebSocket gets a clear answer", OPEN, async (host) => {
 });
 
 await check("Two Workers keep a drive in sync", OPEN, async (office) => {
-  const { createEmptyDocument: drive } = await office.query(
-    `mutation { createEmptyDocument(documentType: "powerhouse/reactor-drive") { id } }`,
-  );
-  const { Sprint } = await office.query(
-    `mutation ($drive: String!) {
-      Sprint { createDocument(name: "Shared", parentIdentifier: $drive) { id } }
-    }`,
-    { drive: drive.id },
-  );
-  const { id } = Sprint.createDocument;
+  const parent = await drive(office);
+  const id = await office.create({ parent });
   await office.edit(id, "From the office");
   const url = office.server.url + "/graphql/r";
   const settings = {
     ...OPEN,
-    peers: [{ id: "office", url, drive: drive.id, intervalMs: 100 }],
+    peers: [{ id: "office", url, drive: parent, intervalMs: 100 }],
   };
   await check("The Worker that follows", settings, async (home) => {
-    // Its turn to ask comes after a request, because nothing wakes it yet.
+    // Only the alarm brings its turn to ask.
     const has = (host, name) => async () => {
-      await home.fetch("/ready");
       const read = host.read(id).catch(() => undefined);
       return (await read)?.name === name;
     };
@@ -294,7 +298,6 @@ await check("Two Workers keep a drive in sync", OPEN, async (office) => {
     await until("the edit from home", has(office, "From home"));
     await Promise.all([office.edit(id, "One"), home.edit(id, "Two")]);
     await until("equal documents", async () => {
-      await home.fetch("/ready");
       const all = await Promise.all([office.names(id), home.names(id)]);
       return all[0].length === 4 && String(all[0]) === String(all[1]);
     });
@@ -353,16 +356,9 @@ const quietAfterPeers = silent(async (url, requests) => {
   }));
   const settings = { ...OPEN, analytics: true, peers };
   await check("Peers that never answer", settings, async (host) => {
-    const { createEmptyDocument: drive } = await host.query(
-      `mutation { createEmptyDocument(documentType: "powerhouse/reactor-drive") { id } }`,
-    );
+    const parent = await drive(host);
     await until("a request to each peer", () => requests() >= peers.length);
-    await host.query(
-      `mutation ($drive: String!) {
-        Sprint { createDocument(name: "Counted", parentIdentifier: $drive) { id } }
-      }`,
-      { drive: drive.id },
-    );
+    await host.create({ parent });
     // The analytics follow the edit although the peers still wait.
     const counted = async () => {
       const { analytics } = await host.query(
@@ -371,7 +367,7 @@ const quietAfterPeers = silent(async (url, requests) => {
       return JSON.stringify(analytics).includes("lab/sprint");
     };
     await until("the analytics", counted, 12);
-    // One round ends after 30 seconds, and nothing begins another one.
+    // One round ends after 30 seconds, and the next one after a pause.
     await until("the end of the work", sleeps(host), 90);
     const before = requests();
     await delay(1000);
@@ -380,34 +376,6 @@ const quietAfterPeers = silent(async (url, requests) => {
 });
 await Promise.all([quietAfterStream, quietAfterPeers]);
 
-/** A service that confirms the credential of one account. */
-async function renown(run) {
-  const wallet = privateKeyToAccount(generatePrivateKey());
-  const keys = await new RenownCryptoBuilder()
-    .withKeyPairStorage(new MemoryKeyStorage())
-    .build();
-  const credential = await buildAndSignCredential({
-    signTypedData: (args) => wallet.signTypedData(args),
-    address: wallet.address,
-    chainId: 1,
-    app: "Member",
-    appId: keys.did,
-  });
-  const server = createServer((_, answer) => {
-    answer.writeHead(200, { "content-type": "application/json" });
-    answer.end(JSON.stringify({ credential }));
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  try {
-    const url = `http://127.0.0.1:${server.address().port}`;
-    const token = await keys.getBearerToken(wallet.address, { expiresIn: 300 });
-    await run(url, wallet.address, `Bearer ${token}`);
-  } finally {
-    server.closeAllConnections();
-    server.close();
-  }
-}
 await renown(async (url, address, authorization) => {
   const settings = {
     node: { examples: true, renown: { source: "rest", url } },

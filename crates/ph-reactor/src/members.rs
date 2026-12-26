@@ -355,10 +355,15 @@ impl Reactor {
 
     /// Decide again about the documents that name a changed group, in the
     /// background. The work is in the store, so `recover` goes on with it after
-    /// a restart.
+    /// a restart. A host that `Restarts` does it with `refresh_waiting`, because
+    /// a task that tries again and again would keep it awake.
     pub(crate) async fn refresh_later(&self) {
         let waiting = self.store().scan(GROUP_DIRTY, "", None, 1).await;
         if waiting.is_ok_and(|rows| rows.is_empty()) {
+            return;
+        }
+        if self.0.careful.is_some() {
+            self.growth().tell();
             return;
         }
         // One that still waits for its turn also sees this change.
@@ -420,6 +425,15 @@ impl Reactor {
     pub async fn refresh_groups(&self) -> Result<()> {
         let _turn = self.0.refreshing.lock().await;
         Box::pin(self.durable().refresh(&|| false)).await.map(drop)
+    }
+    /// The same for the background work of a host, until it is `stopped`. The
+    /// answer is whether nothing waits any more.
+    pub async fn refresh_waiting(
+        &self,
+        stopped: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<bool> {
+        let _turn = self.0.refreshing.lock().await;
+        Box::pin(self.durable().refresh(stopped)).await
     }
     /// True if nothing waits any more.
     async fn refresh(&self, stopped: &(dyn Fn() -> bool + Send + Sync)) -> Result<bool> {

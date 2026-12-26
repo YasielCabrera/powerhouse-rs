@@ -604,8 +604,9 @@ fn without_tests(text: &str) -> &str {
 
 /// Names that the parts of this repository give to each other, and names in
 /// checks. A user does not set them.
-const INTERNAL: [&str; 25] = [
+const INTERNAL: [&str; 26] = [
     // Set by Cargo, or while Cargo builds.
+    "CARGO_CFG_TARGET_ARCH",
     "CARGO_CFG_TARGET_OS",
     "CARGO_MANIFEST_DIR",
     "PH_DESKTOP_BUNDLE",

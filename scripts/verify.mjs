@@ -509,6 +509,8 @@ if (profiles.has("worker")) {
   js("Worker with a Switchboard", "crates/ph-worker/js/build.mjs", ...built);
   js("Edits in the Worker", "crates/ph-worker/tests/edit.mjs");
   js("Crash of the Worker", "crates/ph-worker/tests/crash.mjs");
+  js("Alarm of the Worker", "crates/ph-worker/tests/alarm.mjs");
+  js("Crash loop in the Worker", "crates/ph-worker/tests/loop.mjs");
   js("Host of the Worker", "crates/ph-worker/tests/host.mjs");
 }
 if (profiles.has("browser")) {

@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_policy::GROUP_DOCUMENT_TYPE;
 use ph_reactor::{
-    Action, Config, Creation, DocumentKey, Event, Job, JobStatus, MemoryStore, Reactor, Store,
-    Subject,
+    Action, Builder, Config, Creation, DocumentKey, Ending, Event, Job, JobStatus, MemoryStore,
+    Reactor, Restarts, Store, Subject,
 };
 use ph_signing::{Identity, User};
 use ph_store::{
@@ -188,6 +188,9 @@ fn subject(who: &Identity) -> Subject {
     }
 }
 fn open(store: Arc<dyn Store>, owner: &Identity, calls: &Arc<AtomicUsize>) -> Result<Reactor> {
+    builder(store, owner, calls)?.build()
+}
+fn builder(store: Arc<dyn Store>, owner: &Identity, calls: &Arc<AtomicUsize>) -> Result<Builder> {
     let mut registry = Registry::new();
     registry.register_all([
         mix(1, calls)?,
@@ -200,11 +203,8 @@ fn open(store: Arc<dyn Store>, owner: &Identity, calls: &Arc<AtomicUsize>) -> Re
         retry_delay: Duration::from_millis(5),
         ..Config::default()
     };
-    Reactor::builder(registry)
-        .config(config)
-        .identity(owner.clone())
-        .store(store)
-        .build()
+    let builder = Reactor::builder(registry).config(config);
+    Ok(builder.identity(owner.clone()).store(store))
 }
 
 /// A reactor whose first signer owns every document.
@@ -562,6 +562,40 @@ async fn the_check_of_the_documents_survives_a_restart() -> Result<()> {
                 .is_empty()
         );
     }
+    Ok(())
+}
+
+/// A host that sleeps when nothing is busy.
+struct Sleeper;
+#[async_trait]
+impl Restarts for Sleeper {
+    fn last(&self) -> Ending {
+        Ending::Quiet
+    }
+    async fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+    fn runs(&self, _: Option<&str>) {}
+}
+#[tokio::test]
+async fn the_check_of_the_documents_keeps_no_host_awake() -> Result<()> {
+    let (mut lab, began) = (Lab::new()?, std::time::Instant::now());
+    let host = builder(lab.store.clone(), &lab.owner, &lab.calls)?.restarts(Arc::new(Sleeper));
+    lab.r = host.build()?;
+    let (group, key, leave) = left_early(&mut lab, "main").await?;
+    lab.store.failures.store(usize::MAX, SeqCst);
+    lab.send(&group, vec![leave]).await?;
+    // The host decides when to try again, and can sleep until then.
+    while lab.r.is_busy() {
+        assert!(began.elapsed() < Duration::from_secs(20), "it stays awake");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(lab.r.refresh_waiting(&|| false).await.is_err());
+    assert!(!lab.r.is_busy());
+    lab.store.failures.store(0, SeqCst);
+    assert!(!lab.r.refresh_waiting(&|| true).await?);
+    assert!(lab.r.refresh_waiting(&|| false).await?);
+    assert_eq!(lab.denied(&key).await?, 3);
     Ok(())
 }
 
