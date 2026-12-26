@@ -98,6 +98,7 @@ const wasm = ["--release", "--target", "wasm32-unknown-unknown"];
 // native targets, or behind a feature `native` that is on by default.
 const portable = [
   "ph-analytics",
+  "ph-api",
   "ph-attachment-core",
   "ph-connect",
   "ph-drive",
@@ -491,6 +492,8 @@ if (profiles.has("worker")) {
     "--workerd",
     ...built,
   );
+  if (!values["no-build"])
+    js("Routes in WebAssembly", "crates/ph-rt/tests/hosts.mjs", "ph-api");
 }
 if (profiles.has("browser")) {
   lane = BUILD;

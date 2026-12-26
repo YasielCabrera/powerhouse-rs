@@ -4,10 +4,12 @@
 pub use super::session::{Close, INIT_TIME, Operation, Output, Protocol, Session};
 use super::{Client, denial, resolve, stream, unauthenticated};
 use crate::{Api, Host, Identity, Request};
+#[cfg(feature = "native")]
+use axum::extract::WebSocketUpgrade;
 use axum::{
-    extract::{FromRequestParts, WebSocketUpgrade},
+    extract::FromRequestParts,
     http::{HeaderMap, StatusCode, header, request::Parts},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use futures::stream::BoxStream;
 use serde_json::Value;
@@ -34,54 +36,89 @@ fn failed(error: &anyhow::Error, reason: &'static str) -> Close {
     }
 }
 
-pub(super) async fn open(
-    api: Api,
-    route: &str,
-    client: Client,
-    headers: HeaderMap,
-    Offer { protocol, name }: Offer,
-    socket: WebSocketUpgrade,
-) -> Response {
-    if !api.host.trust.allows_page(&headers) {
-        return denial(StatusCode::FORBIDDEN, "FORBIDDEN");
-    }
-    if api.schema(route).is_err() {
-        return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
-    };
-    let header = match resolve(&api, &headers).await {
-        Ok(header) => header,
-        Err(error) => return unauthenticated(&error),
-    };
-    let connection = Connection {
-        api,
-        route: route.to_owned(),
-        protocol,
-        client: Arc::new(client),
-        headers: crate::Headers::new(&headers),
-        header,
-    };
-    super::websocket::open(socket, name, connection)
-}
-/// The selected protocol, and its name as the client wrote it.
-pub(super) struct Offer {
+/// Put this into the extensions of an upgrade request to open the WebSocket
+/// yourself. The router makes the same checks as for its own sockets. Then its
+/// answer has the status 101, the selected protocol, and a [`Connection`] in
+/// its extensions.
+#[derive(Clone, Copy, Debug)]
+pub struct ByHost;
+
+/// Who opens the socket of a request that wants one.
+pub(super) struct Upgrade {
     protocol: Protocol,
+    /// The protocol as the client wrote it.
     name: String,
+    /// None if the host does it.
+    #[cfg(feature = "native")]
+    socket: Option<WebSocketUpgrade>,
 }
-impl<S: Send + Sync> FromRequestParts<S> for Offer {
-    type Rejection = StatusCode;
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, StatusCode> {
+impl<S: Send + Sync> FromRequestParts<S> for Upgrade {
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Response> {
         // A client can offer them in several header lines.
         let offered = parts.headers.get_all(header::SEC_WEBSOCKET_PROTOCOL);
         let offered: Vec<_> = offered
             .iter()
             .filter_map(|line| line.to_str().ok())
             .collect();
-        Protocol::select(&offered.join(","))
-            .map(|(protocol, name)| Self {
-                protocol,
-                name: name.to_owned(),
-            })
-            .ok_or(StatusCode::BAD_REQUEST)
+        let offered = offered.join(",");
+        let (protocol, name) = Protocol::select(&offered)
+            .map(|(protocol, name)| (protocol, name.to_owned()))
+            .ok_or_else(|| StatusCode::BAD_REQUEST.into_response())?;
+        let by_host = parts.extensions.get::<ByHost>().is_some();
+        #[cfg(feature = "native")]
+        return Ok(Self {
+            protocol,
+            name,
+            socket: match by_host {
+                true => None,
+                false => Some(
+                    WebSocketUpgrade::from_request_parts(parts, _state)
+                        .await
+                        .map_err(IntoResponse::into_response)?,
+                ),
+            },
+        });
+        #[cfg(not(feature = "native"))]
+        by_host
+            .then_some(Self { protocol, name })
+            .ok_or_else(|| StatusCode::UPGRADE_REQUIRED.into_response())
+    }
+}
+impl Upgrade {
+    pub async fn answer(
+        self,
+        api: Api,
+        route: &str,
+        client: Client,
+        headers: HeaderMap,
+    ) -> Response {
+        if !api.host.trust.allows_page(&headers) {
+            return denial(StatusCode::FORBIDDEN, "FORBIDDEN");
+        }
+        if api.schema(route).is_err() {
+            return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
+        };
+        let header = match resolve(&api, &headers).await {
+            Ok(header) => header,
+            Err(error) => return unauthenticated(&error),
+        };
+        let connection = Connection {
+            api,
+            route: route.to_owned(),
+            protocol: self.protocol,
+            client: Arc::new(client),
+            headers: crate::Headers::new(&headers),
+            header,
+        };
+        #[cfg(feature = "native")]
+        if let Some(socket) = self.socket {
+            return super::websocket::open(socket, self.name, connection);
+        }
+        let name = [(header::SEC_WEBSOCKET_PROTOCOL, self.name)];
+        let mut response = (StatusCode::SWITCHING_PROTOCOLS, name).into_response();
+        response.extensions_mut().insert(connection);
+        response
     }
 }
 
