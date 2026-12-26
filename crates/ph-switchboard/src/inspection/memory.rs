@@ -1,6 +1,6 @@
 //! Native RSS sampling. We deliberately do not report OS memory as a V8 heap.
 use super::*;
-use ph_rt::duty::{Budget, Duty, Next};
+use ph_rt::duty::{Budget, Duty, Next, Place};
 use ph_wire::Fault;
 use std::{collections::VecDeque, io::Write, path::PathBuf};
 use tokio::sync::Notify;
@@ -205,6 +205,9 @@ impl Memory {
 impl Duty for Memory {
     fn name(&self) -> &str {
         "switchboard.memory"
+    }
+    fn place(&self) -> Place {
+        Place::Process
     }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         let (enabled, interval, version) = {

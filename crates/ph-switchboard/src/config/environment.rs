@@ -76,7 +76,7 @@ pub(super) const IGNORED: &[(&[&str], &str)] = &[
     ),
     (
         &["PH_WORKFLOWS_SINGLETON_OWNER"],
-        "servers sharing a store lease each run and each trigger",
+        "servers that share a store run each background work on one of them. See `node.instances`",
     ),
     (
         &[
@@ -369,6 +369,9 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
     }
     if let Some(form) = read("PH_IDENTITY_STORE") {
         config.node.identity_store = form.parse().context("PH_IDENTITY_STORE is not valid")?;
+    }
+    if let Some(count) = read("PH_INSTANCES") {
+        config.node.instances = count.parse().context("PH_INSTANCES is not valid")?;
     }
     if let Some(limit) = positive(read, "MAX_SKIP_THRESHOLD")? {
         config.node.max_rewind = Some(limit.try_into()?);

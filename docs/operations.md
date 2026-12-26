@@ -420,7 +420,7 @@ node -e 'const c=crypto.subtle;c.generateKey({name:"ECDSA",namedCurve:"P-256"},t
 
 **An existing server moves at its next start.** Stop it, add the setting and start it. It puts `credentials.json`, `member.json`, `owner.json` and `offline-credentials.json` into the store in one step, and renames them to `*.moved`. `app-key.der` stays where it is. If the store already has the identity of another server, the start stops and changes nothing. Delete the `.moved` files when the server works.
 
-**Only one process writes to a store**, so `ph-rs identity` and `ph-rs login` need a stopped server for a change. The commands that only read work at any time, except with Hypercore. Only one process can open its folder, so stop the server for them too, or ask it with `--url`. To change the accepted credentials of a server that runs, ask the server itself, as one of its administrators:
+**Only one process writes to a store** with the default settings, so `ph-rs identity` and `ph-rs login` need a stopped server for a change. The commands that only read work at any time, except with Hypercore. Only one process can open its folder, so stop the server for them too, or ask it with `--url`. To change the accepted credentials of a server that runs, ask the server itself, as one of its administrators:
 
 ```sh
 export ADMIN_TOKEN="$(ph-rs --data-dir admin access-token --expiry 1h)"
@@ -610,7 +610,7 @@ The metrics that OTLP export sends have the names, units and labels of the TypeS
 
 ### One writer for each store
 
-One process at a time writes to a store. It holds a lease in the database and renews it while it runs. `node.leaseMs` sets the length, 30 seconds by default. Use the same length for all servers of a store. The database checks the lease inside each write, so two processes never both write. Never delete the lease record to take over from a running server.
+One process at a time writes to a store, unless [several servers share it](#several-servers-with-one-store). It holds a lease in the database and renews it while it runs. `node.leaseMs` sets the length, 30 seconds by default. Use the same length for all servers of a store. The database checks the lease inside each write, so two processes never both write. Never delete the lease record to take over from a running server.
 
 **A server waits for the lease of another one.** `ph-switchboard`, `ph-rs switchboard`, `ph-rs run` and `ph-rs dev` wait 5 seconds longer than their lease, so one start succeeds after a crash. Set another time with `server.leaseWaitMs` or `PH_LEASE_WAIT_MS`. `0` turns the wait off. During the wait, `/health` answers 200 and everything else answers 503. The log names the process that has the lease and the time left. `--check` and the other `ph-rs` commands do not wait. Their error names the same things, and what to do instead. See [work with a running server](#work-with-a-running-server).
 
@@ -622,6 +622,39 @@ One process at a time writes to a store. It holds a lease in the database and re
 **A server survives an outage of its database.** A GraphQL request that needs the database then gets status 503 and the code `STORE_UNAVAILABLE`, so that sync clients of Rust and TypeScript try again. When the lease ends during the outage, the server refuses every read and write of documents at once in the same way. An MCP tool reports the reason as a tool error. After the database returns, the server takes the lease again and finishes the jobs that it had accepted. If another process had the lease in between, the server stops with an error and never writes again.
 
 **A change of document permissions on one server applies on the next one at once.** Only the server with the lease answers, and it reads the permissions from the store when it takes the lease. A server without the lease refuses to answer from the permissions and the records in its memory, and it forgets them when the lease ends. No restart is necessary. One case takes longer: a computer or container that was suspended for longer than the lease can answer with the earlier permissions after it wakes up, until its next renewal. That usually takes at most a third of `node.leaseMs`, 10 seconds by default. If a renewal gets no answer, it can take the whole lease, 30 seconds by default. A shorter lease makes both times shorter. Open subscriptions of packages end with `STORE_UNAVAILABLE` when the lease ends, so clients must subscribe again. This is a decision of this project, and it can change.
+
+### Several servers with one store
+
+Set `node.instances` to `"many"`, or `PH_INSTANCES=many`, on every server. They then share one PostgreSQL database, and each of them answers every request. Use it where a platform starts and stops servers by itself, for a rolling update, or to go on when one server fails. The default is `"one"`.
+
+**What each server needs:**
+
+- **PostgreSQL** for the documents. The start is refused with SQLite, Hypercore or `--memory`.
+- **The identity in the store**, with `node.identityStore` `"store"`, and the same `PH_RENOWN_PRIVATE_KEY`.
+- **The same settings and the same variables**, such as `PH_WORKFLOWS_SECRETS_MASTER_KEY` and `PH_SWITCHBOARD_PUBLIC_URL`. The servers do not compare their settings.
+- **S3 for attachments.** The start is refused while attachments use the disk. Turn them off if you do not need them.
+- **The same installed packages on its disk, or a registry that it can reach.** Bring packages with the image, or install them on a server that runs. The others then load them from the registry.
+
+The start is also refused with `privacy`, with `authorization.ownerClaim`, with `authorization.offlineCredentials` and with packages in development, because these are only right for one server.
+
+**What to expect:**
+
+- **A permission that you remove on one server ends at the next request to any other.** Each request asks the store for changes before it reads a document. A new document is hidden on the other servers until its owner is stored. Accepted credentials and drive links follow in the same way.
+- **An installed package works on the other servers without a restart**, usually after about 2 seconds and the start of its processes. An uninstalled one leaves in the same time. If another server creates a document of its type in these seconds, the document stays and is read-only.
+- **A subscriber gets the changes of all servers**, each one once and in order. A change from another server arrives after about a quarter of a second, or after up to 2 seconds if the store was quiet before. A server reads these changes only while somebody subscribes.
+- **An accepted write is never lost with its server.** Another server continues its jobs and workflow runs when the lease of the dead one ends. This takes 5 to 7 seconds. A step of a workflow that can run twice is repeated. Any other step ends [with an unknown outcome](#settle-a-step-whose-outcome-is-unknown), as after a restart of one server.
+- **Background work runs on one server at a time**, such as schedules, workflow runs, processors, cleanup and links to remote drives. The record of each work guards its commits, so a server that lost the work cannot store a late result. The processes of packages run on each server that needs them.
+- **Every request reads the store.** The [cache for records and the one for the states of processors](#what-holds-memory) are off, because another server can change what they hold. So a query makes some more small reads. Keep the servers near their database.
+
+**What each server counts or keeps for itself:** the limits for requests and connections, the entries of the licence gate, the state of MCP sessions, the preview of a webhook, the progress of a running step, and the numbers of its memory and metrics. With 3 servers, a client can send up to 3 times its limit. Let the balancer send an MCP client to the same server, or the client has to start a new session. The priority of processors counts only in the server that runs them. Values of workflow steps that are too large for the store without a secrets key also stay in one server, so set the key.
+
+**Clocks can differ.** Only the clock of PostgreSQL decides whether a lease has ended. A lease is 5 seconds long, or `node.leaseMs` if that is shorter.
+
+**A pooler such as PgBouncer can be in transaction mode**, because the servers use no `LISTEN`, no lock of a session and no setting of a session. Add `statement-cache-capacity=0` to the URL of the documents, so that no prepared statement has to last. [The tables of packages](#store-the-tables-of-packages) need session mode or a direct URL: name one with `DATABASE_URL`.
+
+**An upgrade can need a stop of all servers.** A version that changes the tables or the stored records cannot work beside an earlier one. After a change of the tables, the earlier servers cannot write any more. With other records, the new server waits until the earlier ones have ended, and so does a change from `"one"` to `"many"` and back. A rolling update between other versions needs no stop. `ph-rs identity` and `ph-rs login` also need a stop of all servers for a change.
+
+### Keep a server running
 
 **Run each server under a supervisor** that starts it again after an exit, such as systemd, Docker with a restart policy or Kubernetes. The exit code is 0 after a normal stop, and 1 if the server failed or another process took its store, so a policy such as `on-failure` works, too. A server with [its own `main`](applications.md#run-and-build-the-apps-of-a-project) from an earlier version can need a change for this. Use `/health` to decide about a restart and `/ready` to decide about traffic. A liveness check on `/ready` would restart a healthy server during every outage of the database.
 

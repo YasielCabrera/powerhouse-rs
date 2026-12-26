@@ -754,3 +754,40 @@ fn the_settings_of_a_private_server_need_a_loopback_address() -> Result<()> {
     assert!(!Access::default().owner_claim && !Access::default().offline_credentials);
     Ok(())
 }
+
+#[test]
+fn several_servers_refuse_what_only_one_can_have() -> Result<()> {
+    let base = [
+        ("PH_INSTANCES", "many"),
+        ("PH_IDENTITY_STORE", "store"),
+        ("PH_REACTOR_DATABASE_URL", "postgres://db.example/docs"),
+    ];
+    let with = |change: fn(&mut Config)| {
+        let mut config = Config::default();
+        config.environment(&|name| lookup(&base, name))?;
+        assert!(config.is_one_of_many());
+        change(&mut config);
+        config.check_instances()
+    };
+    let refused = |change| with(change).unwrap_err().to_string();
+    with(|config| config.attachments.enabled = false)?;
+    let error = refused(|config| config.attachments.enabled = true);
+    assert!(error.contains("PH_ATTACHMENT_STORAGE=s3"), "{error}");
+    let error = refused(|config| {
+        config.attachments.enabled = false;
+        config.authorization.owner_claim = true;
+    });
+    assert!(error.contains("ownerClaim"), "{error}");
+    let error = refused(|config| {
+        config.attachments.enabled = false;
+        config.authorization.offline_credentials = true;
+    });
+    assert!(error.contains("offlineCredentials"), "{error}");
+    let error = refused(|config| {
+        config.attachments.enabled = false;
+        config.privacy = Some(serde_json::from_value(json!({})).unwrap());
+    });
+    assert!(error.contains("privacy"), "{error}");
+    assert!(environment(&[("PH_INSTANCES", "3")]).is_err());
+    Ok(())
+}

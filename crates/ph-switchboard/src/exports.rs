@@ -55,7 +55,10 @@ pub(crate) async fn start(
                 };
                 Export::Processor(Box::new(processor.await.context(part)?), timeout)
             }
-            "job" => Export::Job(NodeTask::open(entry, options).await.context(part)?),
+            "job" => {
+                let job = NodeTask::open(entry, options).await.context(part)?;
+                Export::Job(job.following(host.reactor.growth()))
+            }
             // The browser, the command line, the workflows and the host of
             // the plugins start these.
             "editor" | "app" | "function" | "piece" | "plugin" => continue,
