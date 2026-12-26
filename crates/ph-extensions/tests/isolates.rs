@@ -177,8 +177,11 @@ const COUNT: &str = r#"
 let count = 0;
 export const Count = () => ({
   name: "test",
-  sdl: "type Query { count: Int! wait: Int! }",
-  resolvers: { Query: { count: () => ++count, wait: () => new Promise(() => {}) } },
+  sdl: "type Query { count: Int! wait: Int! } type Subscription { counts: Int! }",
+  resolvers: {
+    Query: { count: () => ++count, wait: () => new Promise(() => {}) },
+    Subscription: { counts: { async *subscribe() { for (;;) yield { counts: ++count }; } } },
+  },
 });
 "#;
 async fn a_call_that_never_ends_does_not_stop_the_next_one(place: Place) -> Result<()> {
@@ -206,6 +209,13 @@ async fn a_new_isolate_opens_the_export_again() -> Result<()> {
     let graph = NodeGraph::open(entry.clone(), limit.clone()).await?;
     let host = host()?;
     ensure!(answer(&graph, &host, "{count}").await? == json!({"count":1}));
+    let api = ApiBuilder::new(host.clone())
+        .graph(graph.clone())?
+        .build()?;
+    let query = "subscription { counts }";
+    let mut counts = api.subscribe("test", Identity::default(), query).await?;
+    let event = counts.next().await.context("an event")?;
+    ensure!(event.data.into_json()? == json!({"counts":2}));
     // The program of the server starts again. It uses the same isolate, which
     // does not know the old session any more. To the old one this looks as if
     // the platform had replaced the isolate.
@@ -215,6 +225,12 @@ async fn a_new_isolate_opens_the_export_again() -> Result<()> {
         answer(&graph, &host, "{count}").await?;
         answer(&next, &host, "{count}").await?;
     }
+    // Its state was in the isolate, so the client has to know that it ended.
+    let mut errors = vec![];
+    while let Some(event) = counts.next().await {
+        errors.extend(event.errors);
+    }
+    ensure!(errors.len() == 1, "{errors:?}");
     graph.close().await?;
     answer(&next, &host, "{count}").await?;
     next.close().await
