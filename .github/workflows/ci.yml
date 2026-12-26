@@ -36,11 +36,15 @@ jobs:
       - run: npm run check
       - run: npm run docs
 
-  # `rust` and `hosts` are the two halves of `npm run verify -- core`.
+  # `servers`, `crates` and `hosts` are the parts of `npm run verify -- core`.
   rust:
-    name: Rust tests
+    name: Rust tests (${{ matrix.part }})
     runs-on: ubuntu-26.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [servers, crates]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,8 +52,8 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: tests
-          save-cache: true
-      - run: npm run verify -- rust --keep-going
+          save-cache: ${{ matrix.part == 'crates' }}
+      - run: npm run verify -- ${{ matrix.part }} --keep-going
 
   hosts:
     name: Model hosts and contracts
@@ -65,8 +69,12 @@ jobs:
           save-cache: true
       - run: npm run verify -- hosts --keep-going
 
+  # GitHub ends a job that finds no free Mac within 15 minutes, which happens on
+  # many days. So a pull request does not wait for one. The nightly workflow
+  # runs the tests on macOS.
   macos:
     name: Build on macOS arm64
+    if: github.event_name != 'pull_request'
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -81,9 +89,13 @@ jobs:
       - run: cargo build --locked --workspace --all-features --bins --examples
 
   windows:
-    name: Build and test on Windows x64
+    name: Build and test on Windows x64 (${{ matrix.part }})
     runs-on: windows-2025
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [servers, crates]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,7 +103,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: workspace
-          save-cache: true
+          save-cache: ${{ matrix.part == 'crates' }}
       # The usual folder is on a drive that writes small files much more slowly.
       # Tests of credentials need one that other accounts cannot read.
       - name: Temporary files on the fast drive
@@ -100,7 +112,7 @@ jobs:
           $temp = New-Item -ItemType Directory "$env:RUNNER_TEMP\own"
           icacls $temp /inheritance:r /grant "${env:USERNAME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
           "TEMP=$temp", "TMP=$temp" >> $env:GITHUB_ENV
-      - run: npm run verify -- rust --keep-going
+      - run: npm run verify -- ${{ matrix.part }} --keep-going
 
   # workerd is the runtime of Cloudflare Workers. It needs no account. The
   # program for the platform, which has a size limit, takes long to build, and
@@ -163,7 +175,7 @@ jobs:
   required:
     name: required
     if: always()
-    needs: [check, dependencies, rust, hosts, macos, windows, worker]
+    needs: [check, dependencies, rust, hosts, windows, worker]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

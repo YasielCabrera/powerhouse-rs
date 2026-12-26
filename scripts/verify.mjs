@@ -40,22 +40,30 @@ const names = [
   "projects",
   "worker",
 ];
-// The halves of core and of worker. They let two machines share the work.
-const halves = ["rust", "hosts", "bundle", "cell"];
+// The parts of core, rust and worker. They let several machines share the work.
+const parts = {
+  core: ["rust", "hosts"],
+  rust: ["servers", "crates"],
+  worker: ["bundle", "cell"],
+};
+const partial = Object.values(parts).flat();
 if (values.help) {
   console.log(
     "Usage: node scripts/verify.mjs [" +
-      [...names, ...halves].join(" | ") +
+      [...names, ...partial].join(" | ") +
       " | all]... [--keep-going] [--no-build] [--jobs N]",
   );
   process.exit(0);
 }
-if (positionals.some((v) => v !== "all" && ![...names, ...halves].includes(v)))
+if (positionals.some((v) => v !== "all" && ![...names, ...partial].includes(v)))
   throw Error("Unknown profile. Use --help.");
 const full = positionals.includes("all");
 const profiles = new Set(
   full ? names : positionals.length ? positionals : ["core"],
 );
+const reportFile = "verify-" + [...profiles].join("-") + ".json";
+for (const [whole, some] of Object.entries(parts))
+  if (profiles.has(whole)) for (const part of some) profiles.add(part);
 const target = resolve("target");
 const env = {
   ...process.env,
@@ -137,15 +145,22 @@ const portable = [
 ];
 const pg = profiles.has("postgres");
 const source = profiles.has("source");
-const rust = profiles.has("core") || profiles.has("rust");
-const hosts = profiles.has("core") || profiles.has("hosts");
-const packed = profiles.has("worker") || profiles.has("bundle");
-const cell = profiles.has("worker") || profiles.has("cell");
+const hosts = profiles.has("hosts");
+const packed = profiles.has("bundle");
+const cell = profiles.has("cell");
+// The tests of these two take as long as those of all other crates.
+const servers = ["ph-cli", "ph-switchboard"];
+const rust = profiles.has("servers") || profiles.has("crates");
+const tested = !profiles.has("crates")
+  ? servers.flatMap((name) => ["-p", name])
+  : profiles.has("servers")
+    ? ["--workspace"]
+    : ["--workspace", ...servers.flatMap((name) => ["--exclude", name])];
 // Cargo runs the ignored tests together only when all of their inputs exist.
 const ignored = rust && pg && source;
 // These need no guests, bundles or separate executables of the workspace.
 const onlyRust = [...profiles].every((name) =>
-  ["rust", "worker", "bundle", "cell"].includes(name),
+  ["servers", "crates", "rust", "worker", "bundle", "cell"].includes(name),
 );
 if (!values["no-build"]) {
   if (!onlyRust)
@@ -162,13 +177,7 @@ if (!values["no-build"]) {
   // Link the test binaries now. A later cargo test must not replace an
   // executable that another lane is starting.
   if (rust)
-    cargo(
-      "Workspace tests",
-      "test",
-      "--workspace",
-      "--all-features",
-      "--no-run",
-    );
+    cargo("Workspace tests", "test", ...tested, "--all-features", "--no-run");
 }
 // The TypeScript Reactor that follows a drive of the Worker loads it too.
 if (!values["no-build"] && (!onlyRust || cell))
@@ -225,7 +234,7 @@ if (source && !ignored)
 // One Cargo call, so that the crates share their dependencies. A check needs no
 // matching artifacts, so it also runs with --no-build. The answer is the same on
 // each system, and CI asks on Linux.
-if (rust && process.platform !== "win32")
+if (profiles.has("crates") && process.platform !== "win32")
   cargo(
     "Portable crates",
     "check",
@@ -241,7 +250,7 @@ if (rust)
   cargo(
     "Rust workspace",
     "test",
-    "--workspace",
+    ...tested,
     "--all-features",
     "--no-fail-fast",
     ...(ignored ? ["--", "--include-ignored"] : []),
@@ -870,7 +879,7 @@ const report = {
   startedAt: new Date().toISOString(),
   steps: [],
 };
-const destination = join(dir, "verify-" + [...profiles].join("-") + ".json");
+const destination = join(dir, reportFile);
 const jobs = Number(
   values.jobs ??
     Math.min(5, Math.max(1, Math.floor(availableParallelism() / 3))),

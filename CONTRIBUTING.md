@@ -26,14 +26,16 @@ Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml).
 | --- | --- |
 | Format, types and Clippy | `npm run check` and `npm run docs` |
 | Licenses and sources of dependencies | `npm run dependencies -- policy` |
-| Rust tests | `npm run verify -- rust` |
+| Rust tests (servers) | `npm run verify -- servers`, for `ph-cli` and `ph-switchboard` |
+| Rust tests (crates) | `npm run verify -- crates`, for all other crates |
 | Model hosts and contracts | `npm run verify -- hosts` |
 | Switchboard in a Durable Object | `npm run verify -- cell` |
 | Size of the Worker | `npm run verify -- bundle` |
-| Build on macOS arm64 | `cargo build --locked --workspace --all-features --bins --examples` |
-| Build and test on Windows x64 | `npm run verify -- rust` on Windows |
+| Build and test on Windows x64 | The two parts of the Rust tests, on Windows |
 
 A pull request that changes the container image also starts the [container workflow](.github/workflows/container.yml). It is not part of `required`. Run `node scripts/container.mjs` for the same check. It needs Docker.
+
+After the merge, the workflow also builds the workspace on macOS arm64. A pull request does not wait for this, because GitHub has too few free Macs. If you use another system, start the nightly workflow for a change that could break macOS.
 
 `npm test` runs the Rust tests and the model hosts together. The log of a test job contains the full output of every step, and names the failed ones.
 
