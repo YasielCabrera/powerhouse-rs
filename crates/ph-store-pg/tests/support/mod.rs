@@ -6,7 +6,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const PORT: &str = "55433";
+pub(super) const PORT: &str = "55433";
 pub struct Cluster {
     pub(super) directory: TempDir,
 }
