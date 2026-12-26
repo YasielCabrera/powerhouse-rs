@@ -27,7 +27,21 @@ async function handle(request) {
   return bridge.call(request);
 }
 
-for await (const line of createInterface({ input: process.stdin })) {
+/** `node:readline` also ends a line at U+2028 and U+2029, and a text in JSON
+ * can contain both. */
+async function* lines(input) {
+  let parts = [];
+  for await (const chunk of input.setEncoding("utf8")) {
+    const [rest, ...next] = chunk.split("\n");
+    parts.push(rest);
+    for (const part of next) {
+      yield parts.join("");
+      parts = [part];
+    }
+  }
+}
+
+for await (const line of lines(process.stdin)) {
   let id = 0;
   try {
     const request = JSON.parse(line);
