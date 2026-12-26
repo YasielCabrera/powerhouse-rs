@@ -114,6 +114,7 @@ const portable = [
   "ph-rt",
   "ph-runtime",
   "ph-sdk",
+  "ph-secrets",
   "ph-store",
   "ph-store-object",
   "ph-sync",

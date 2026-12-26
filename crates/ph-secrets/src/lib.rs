@@ -1,13 +1,16 @@
 //! Locally managed credentials for workflow execution and host settings.
 //! Only SecretStat metadata should leave an authorized server.
+#[cfg(not(target_arch = "wasm32"))]
+mod files;
 mod key;
 mod rotation;
+#[cfg(not(target_arch = "wasm32"))]
+pub use files::{MASTER_ENV, NEW_MASTER_ENV};
 pub use key::{MasterKey, Value};
-pub use rotation::{NEW_MASTER_ENV, Rotation};
+pub use rotation::Rotation;
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
-pub use key::MASTER_ENV;
 use ph_store::{Commit, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_value, json, to_value};
