@@ -15,6 +15,21 @@ use std::{
 const REQUIRED: &str = "authentication-required";
 const REJECTED: &str = "bearer-rejected";
 const REVOKED: &str = "credential-revoked";
+/// Nobody can check the credential now, so the client must keep it and connect
+/// again. Clients take the code 4403 as the end of a session.
+const UNCHECKED: &str = "store-unavailable";
+const TRY_AGAIN: u16 = 1013;
+/// The reason of a refusal, unless the store is away.
+fn reason(error: &anyhow::Error, refused: &'static str) -> &'static str {
+    match crate::store_unavailable(error) {
+        Some(_) => UNCHECKED,
+        None => refused,
+    }
+}
+fn ending(reason: &'static str) -> (u16, &'static str) {
+    let code = if reason == UNCHECKED { TRY_AGAIN } else { 4403 };
+    (code, reason)
+}
 /// Ask a silent client for an answer after this time, as in TypeScript. A
 /// client that disconnects without closing would keep its subscriptions.
 const KEEP_ALIVE: Duration = Duration::from_secs(12);
@@ -23,7 +38,7 @@ async fn verify(host: &Host, header: Identity, params: Value) -> Result<Identity
     let params = host
         .authenticate_request(ph_identity::websocket_authorization(&params).map_err(|_| REJECTED)?)
         .await
-        .map_err(|_| REJECTED)?;
+        .map_err(|error| reason(&error, REJECTED))?;
     if header.claims().is_some()
         && params.claims().is_some()
         && header.subject() != params.subject()
@@ -38,7 +53,8 @@ async fn verify(host: &Host, header: Identity, params: Value) -> Result<Identity
     if actor.claims().is_none() && host.requires_identity() {
         return Err(REQUIRED);
     }
-    host.admit(&actor).await.map_err(|_| REJECTED)?;
+    let admitted = host.admit(&actor).await;
+    admitted.map_err(|error| reason(&error, REJECTED))?;
     Ok(actor)
 }
 
@@ -88,11 +104,12 @@ pub(super) async fn serve(
             _=&mut driver,if !finished=>{finished=true;continue}
         };
         match actor.get() {
-            Some(Err(reason)) => break (4403, *reason),
+            Some(Err(reason)) => break ending(reason),
             Some(Ok(identity))
-                if identity.claims().is_some() && host.admit(identity).await.is_err() =>
+                if identity.claims().is_some()
+                    && let Err(error) = host.admit(identity).await =>
             {
-                break (4403, REVOKED);
+                break ending(reason(&error, REVOKED));
             }
             _ => {}
         }

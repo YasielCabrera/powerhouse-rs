@@ -173,8 +173,8 @@ impl Config {
     /// Delete all documents of this profile, their history and their files, so
     /// that the next start has an empty store. The keys, the sign-in, the list
     /// of the installed packages stay, and the new store also gets these
-    /// records, each with its namespace and its key. No program can have the
-    /// store open.
+    /// records, each with its namespace and its key. An identity in the store
+    /// stays too. No program can have the store open.
     ///
     /// The new store takes the place of the old one in one step, so an error
     /// leaves the documents as they were.
@@ -200,6 +200,8 @@ impl Config {
         for (namespace, key, value) in records.into_iter().chain(packages) {
             batch.guard(namespace, key, 0).put(namespace, key, value);
         }
+        // In files, these stay too.
+        ph_identity::copy_identity(&old, &mut batch).await?;
         owner.close().await?;
         old.close().await;
 

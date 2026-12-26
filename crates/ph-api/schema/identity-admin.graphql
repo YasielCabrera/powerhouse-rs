@@ -1,0 +1,29 @@
+"""
+A credential that this server accepts: this app key may act for this account.
+"""
+type AcceptedCredential {
+  address: String!
+  networkId: String!
+  chainId: Float!
+  appDid: String!
+  """
+  The time in seconds since 1970. Without one, the credential does not end.
+  """
+  expiresAt: Float
+}
+
+type Query {
+  identityCredentials: [AcceptedCredential!]!
+}
+
+type Mutation {
+  """
+  Accepts a signed credential, like `ph-rs identity grant`.
+  """
+  identityGrantCredential(credential: JSONObject!): AcceptedCredential!
+  """
+  Stops accepting this app key for this account, and returns whether it was
+  accepted before. The next request with it is refused.
+  """
+  identityRevokeCredential(address: String!, appDid: String!, chainId: Float = 1): Boolean!
+}

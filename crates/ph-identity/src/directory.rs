@@ -48,7 +48,7 @@ fn address(value: &str) -> bool {
         .is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RenownRecord {
     pub document_id: String,
@@ -56,7 +56,7 @@ pub struct RenownRecord {
     pub revoked: bool,
     claims: Claims,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UserProfile {
     pub document_id: String,
@@ -77,11 +77,11 @@ pub struct ProfileUpdate {
 #[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Directory {
-    records: BTreeMap<String, RenownRecord>,
-    users: BTreeMap<String, UserProfile>,
+    pub(crate) records: BTreeMap<String, RenownRecord>,
+    pub(crate) users: BTreeMap<String, UserProfile>,
     // Signed profile updates cannot roll a profile back to an older value
     // even while their ten-minute signature window remains open.
-    signed: BTreeMap<String, i64>,
+    pub(crate) signed: BTreeMap<String, i64>,
 }
 impl Directory {
     pub(crate) fn empty(&self) -> bool {
@@ -193,7 +193,7 @@ impl Credentials {
         {
             return Err(IdentityError::Proof);
         }
-        self.access(true, move |registry| {
+        self.edit(move |registry| {
             let records = &mut registry.directory.records;
             if let Some(r) = records.get(&id) {
                 return if r.credential == credential && !r.revoked {
@@ -222,7 +222,7 @@ impl Credentials {
         if !address(account) || key.is_empty() {
             return Err(IdentityError::Subject);
         }
-        self.access(false, |registry| {
+        self.read(|registry| {
             registry
                 .directory
                 .records
@@ -252,7 +252,7 @@ impl Credentials {
     }
     pub fn revoke_issued(&self, id: &str, auth: RenownAuth<'_>, now_ms: i64) -> Result<bool> {
         let policy = self.policy()?;
-        self.access(true, |registry| {
+        self.edit(|registry| {
             let r = registry
                 .directory
                 .records
@@ -278,7 +278,7 @@ impl Credentials {
         if accounts.is_empty() || accounts.len() > 100 || !accounts.iter().all(|a| address(a)) {
             return Err(IdentityError::Subject);
         }
-        self.access(false, |registry| {
+        self.read(|registry| {
             accounts
                 .iter()
                 .filter(|a| policy.accepts_address(a))
@@ -313,7 +313,7 @@ impl Credentials {
         let now = DateTime::<Utc>::from_timestamp_millis(now_ms)
             .ok_or(IdentityError::Time)?
             .to_rfc3339_opts(SecondsFormat::Millis, true);
-        self.access(true, |registry| {
+        self.edit(|registry| {
             let at = auth.verify(registry, policy, &account, now_ms, |t| {
                 format!("Update Renown profile {account} {hash} at {t}")
             })?;

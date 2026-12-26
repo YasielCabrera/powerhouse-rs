@@ -2,6 +2,7 @@
 //! must pass both checks before exposing a protected scope or mutating it.
 use crate::{Claims, IdentityError, Result, key::store::LockedFile};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::IpAddr,
@@ -76,19 +77,36 @@ fn address(user: Option<&str>) -> Option<String> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Owner {
-    owner: String,
+pub(crate) struct Owner {
+    pub owner: String,
 }
 impl Owner {
+    pub fn of(verified: &Claims) -> Result<Self> {
+        verified.validate()?;
+        let owner = verified.address.to_ascii_lowercase();
+        Ok(Self { owner })
+    }
+    pub fn parse(record: Value) -> Result<String> {
+        let record: Self =
+            serde_json::from_value(record).map_err(|_| IdentityError::Unavailable)?;
+        address(Some(&record.owner)).ok_or(IdentityError::Unavailable)
+    }
     fn read(file: &LockedFile) -> Result<Option<String>> {
         let Some(bytes) = file.read(4096)? else {
             return Ok(None);
         };
-        let record: Self =
-            serde_json::from_slice(&bytes).map_err(|_| IdentityError::Unavailable)?;
-        address(Some(&record.owner))
-            .map(Some)
-            .ok_or(IdentityError::Unavailable)
+        let record = serde_json::from_slice(&bytes).map_err(|_| IdentityError::Unavailable)?;
+        Self::parse(record).map(Some)
+    }
+    /// The owner in this file. Without one, this account becomes the owner.
+    pub fn claim(path: &Path, verified: &Claims) -> Result<String> {
+        let record = Self::of(verified)?;
+        let file = LockedFile::acquire(path)?;
+        if let Some(owner) = Self::read(&file)? {
+            return Ok(owner);
+        }
+        file.write(&serde_json::to_vec(&record).map_err(|_| IdentityError::Unavailable)?)?;
+        Ok(record.owner)
     }
 }
 
@@ -160,28 +178,28 @@ impl Authorization {
         bound_ip: IpAddr,
         verified: &Claims,
     ) -> Result<bool> {
+        if !self.can_be_claimed(bound_ip)? {
+            return Ok(false);
+        }
+        Ok(self.accept_owner(Owner::claim(path.as_ref(), verified)?, verified))
+    }
+    /// Whether the first verified account becomes the administrator. An error
+    /// for an address that others can reach.
+    pub fn can_be_claimed(&self, bound_ip: IpAddr) -> Result<bool> {
         if !self.admins.is_empty() || self.policy == AuthorizationPolicy::Open {
             return Ok(false);
         }
         if !bound_ip.is_loopback() {
             return Err(IdentityError::NotAdmitted);
         }
-        verified.validate()?;
-        let file = LockedFile::acquire(path.as_ref())?;
-        let owner = match Owner::read(&file)? {
-            Some(owner) => owner,
-            None => {
-                let owner = verified.address.to_ascii_lowercase();
-                let record = Owner {
-                    owner: owner.clone(),
-                };
-                file.write(&serde_json::to_vec(&record).map_err(|_| IdentityError::Unavailable)?)?;
-                owner
-            }
-        };
+        Ok(true)
+    }
+    /// Make the recorded owner the administrator. Returns whether it is this
+    /// account.
+    pub fn accept_owner(&mut self, owner: String, verified: &Claims) -> bool {
         let matches = owner.eq_ignore_ascii_case(&verified.address);
         self.admins.insert(owner);
-        Ok(matches)
+        matches
     }
 
     pub fn is_supreme_admin(&self, user: Option<&str>) -> bool {

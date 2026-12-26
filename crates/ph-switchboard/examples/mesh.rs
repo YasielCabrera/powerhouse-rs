@@ -22,11 +22,12 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
     };
     let key = || -> Result<_> { Ok(DocumentKey::main(field("id")?)) };
     match field("op")? {
-        "invalidate" => Ok(json!(server.app.api.host.invalidate_credential(
-            field("address")?,
-            req["chain"].as_u64(),
-            req["app"].as_str()
-        )?)),
+        "invalidate" => {
+            let (address, chain) = (field("address")?, req["chain"].as_u64());
+            let host = &server.app.api.host;
+            let removed = host.invalidate_credential(address, chain, req["app"].as_str());
+            Ok(json!(removed.await?))
+        }
         "enroll" => Ok(json!(
             rt.credentials
                 .grant_credential(&req["credential"], ph_runtime::now())?

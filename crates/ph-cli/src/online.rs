@@ -65,6 +65,27 @@ impl Server {
         }
         .into())
     }
+    /// Ask the graph that changes the accepted credentials.
+    pub async fn identity(&self, call: &str, variables: Value, field: &str) -> Result<Value> {
+        let token = self.authorization.clone();
+        let token = token.context("name the variable with the token of an administrator with `--token-env`. `ph-rs access-token` prints a token")?;
+        let endpoint = self.endpoint("/graphql/identity-admin");
+        let client = Graphql::with_timeout(endpoint.as_str(), Duration::from_secs(60))?
+            .authenticated(move || Ok(token.clone()));
+        let answer = client.request(call, variables, field).await;
+        answer.map_err(|error: anyhow::Error| {
+            let Some(refused) = error.downcast_ref::<Refused>() else {
+                return error;
+            };
+            let advice = match (refused.code.as_deref(), refused.status) {
+                (Some("FORBIDDEN"), _) => "the account must be one of the administrators of the server",
+                (Some("UNAUTHENTICATED"), _) | (_, 401) => "the server refused the token",
+                (_, 404) => "this server does not keep its own list of credentials in the store. For one with files, run the command in its folder without `--url`",
+                _ => return error,
+            };
+            error.context(advice)
+        })
+    }
     /// What the caller can do about a refusal of the server.
     pub fn advice(&self, status: u16) -> Option<&'static str> {
         match status {

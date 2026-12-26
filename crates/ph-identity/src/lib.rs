@@ -23,7 +23,8 @@ mod http;
 #[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
 pub use authority::{Authority, RemoteGrant};
 mod key;
-#[cfg(all(feature = "renown-http", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "renown-http"), allow(dead_code))]
 mod offline;
 #[cfg(not(target_arch = "wasm32"))]
 pub use key::store::LockedFile;
@@ -33,8 +34,10 @@ mod proof;
 #[cfg(all(feature = "wallet", not(target_arch = "wasm32")))]
 mod wallet;
 #[cfg(all(feature = "wallet", not(target_arch = "wasm32")))]
-pub use wallet::{Profile, Wallet};
+pub use wallet::{Profile, Wallet, share_credential};
+mod records;
 mod renown;
+mod stored;
 
 pub use authorization::{
     Authorization, AuthorizationPolicy, DocumentPermissions, GrantRecord, PermissionLevel,
@@ -49,6 +52,9 @@ pub use delegation::{Delegation, delegation_binding, verify_delegated_action, ve
 pub use http::RenownClient;
 pub use key::AppKey;
 pub use proof::{verify_credential, verify_issued_credential};
+pub use records::{Records, store_account, stored_account};
+#[cfg(not(target_arch = "wasm32"))]
+pub use records::{copy_identity, has_identity, take_over};
 pub use renown::{
     RenownSource, issued_credential, switchboard_credentials_query, verify_issued_response,
     verify_renown_response,
@@ -83,6 +89,17 @@ pub enum IdentityError {
     Permissions(std::path::PathBuf),
     #[error("credential store unavailable")]
     Unavailable,
+    /// The database that holds the credentials did not answer or refused.
+    #[error("credential store unavailable")]
+    Store(#[source] ph_store::StoreError),
+    #[error(
+        "the credentials are in the store of the server, so only `Credentials::change` can change them"
+    )]
+    Stored,
+    #[error(
+        "the store already has the identity of a server, and {} is another one. Move this file away, or use the store that belongs to it", .0.display()
+    )]
+    Occupied(std::path::PathBuf),
     #[error(
         "this file is no supported wallet keystore. These work: Web3 V3 files with the cipher aes-128-ctr and either scrypt (n up to 262144, r 8, p 1) or pbkdf2 (hmac-sha256, c up to 10000000). Open the wallet in another program and export it in one of these formats"
     )]

@@ -5,6 +5,8 @@ pub use authority::{Renown, Source as RenownSource};
 mod account;
 pub mod drives;
 pub use drives::{DriveDeclaration, DriveReport, RemoteDrive, SharingType};
+mod identity;
+pub use identity::IdentityStore;
 mod limits;
 pub use limits::Limits;
 mod management;
@@ -18,7 +20,7 @@ mod rotation;
 mod shutdown;
 pub use shutdown::{shutdown_signal, unless_stopped};
 mod storage;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 pub use management::{
     Approval, Approved, Available, Development, Installed, PackageChange, PackageInUse,
     PackageManager,
@@ -47,6 +49,8 @@ use tokio::sync::watch;
 
 /// The key pair that signs for this process, in place of the stored key.
 const KEY_ENV: &str = "PH_RENOWN_PRIVATE_KEY";
+/// The signed credential of the own account, in place of the stored one.
+const ACCOUNT_ENV: &str = "PH_ACCOUNT_CREDENTIAL";
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -101,6 +105,11 @@ pub struct Config {
     /// that changed in a way that can change stored results.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub strict_models: bool,
+    /// Where the server keeps its account, its owner and the credentials that it
+    /// accepts. Without this setting, they are files in `data_dir`. The signing
+    /// key and the key of the workflow secrets never get into the store.
+    #[serde(skip_serializing_if = "IdentityStore::is_default")]
+    pub identity_store: IdentityStore,
     /// The account that the application key acts for. Without proof of a
     /// sign-in, other peers do not accept it.
     pub actor: Option<String>,
@@ -189,6 +198,7 @@ impl Default for Config {
             catalog: vec![],
             development: None,
             strict_models: false,
+            identity_store: Default::default(),
             actor: None,
             app_name: "Powerhouse".into(),
             chain_id: 1,
@@ -243,6 +253,10 @@ impl Config {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.stores_identity() || self.documents.is_none(),
+            "a profile with a store for each account needs its identity in files"
+        );
         if let Some(directory) = &self.renown_directory {
             directory.validate()?;
             ensure!(
@@ -339,56 +353,6 @@ impl Config {
         let shared = self.postgres_env.is_some() || self.hypercore.is_some();
         (!shared && !self.memory).then_some(self.data_dir.as_path())
     }
-    pub fn identity(&self) -> Result<(AppKey, Claims)> {
-        self.validate()?;
-        self.directory()?;
-        let provided = std::env::var(KEY_ENV).ok().filter(|v| !v.is_empty());
-        let key = match provided {
-            Some(json) => AppKey::from_key_pair(&json)
-                .with_context(|| format!("{KEY_ENV} must hold a P-256 key pair as JSON"))?,
-            None if self.memory => AppKey::generate(),
-            None => {
-                self.recover_rotation()?;
-                AppKey::open_or_create(self.key_path())?
-            }
-        };
-        let claims = self.account(&key)?;
-        Ok((key, claims))
-    }
-    fn account(&self, key: &AppKey) -> Result<Claims> {
-        if !self.memory
-            && let Some(proof) = self.profile().read()?
-        {
-            let claims = verify_issued_credential(&proof)?;
-            self.check_binding(key, &claims)?;
-            return Ok(claims);
-        }
-        Ok(self.local_account(key))
-    }
-    fn local_account(&self, key: &AppKey) -> Claims {
-        // A private local account label, not an assertion of wallet ownership.
-        // No peer accepts its address without separate credential evidence.
-        let address = self.actor.clone().unwrap_or_else(|| device_address(key));
-        Claims {
-            address,
-            app_key: key.did().into(),
-            network_id: self.network_id.clone(),
-            chain_id: self.chain_id.into(),
-            expires_at: None,
-        }
-    }
-    pub fn credentials(&self) -> Result<Credentials> {
-        self.directory()?;
-        let credentials = if self.memory {
-            Credentials::default()
-        } else {
-            Credentials::open_or_create(self.data_dir.join("credentials.json"))?
-        };
-        Ok(match &self.renown_directory {
-            Some(policy) => credentials.with_directory(policy.clone())?,
-            None => credentials,
-        })
-    }
 }
 /// The account label of a key without a wallet. It changes with the key.
 fn device_address(key: &AppKey) -> String {
@@ -405,6 +369,8 @@ pub struct Runtime {
     pub manager: PackageManager,
     pub credentials: Credentials,
     pub authority: Option<ph_identity::Authority>,
+    /// Where the owner and the kept credentials are.
+    pub records: ph_identity::Records,
     pub key: AppKey,
     pub account: Claims,
     pub config: Config,
@@ -532,6 +498,9 @@ impl Runtime {
         } else {
             Ok(0)
         };
+        if let Some(authority) = &self.authority {
+            authority.flush().await;
+        }
         let released = self.owner.close().await;
         drained?;
         released?;
@@ -548,6 +517,7 @@ pub struct Builder {
     wait: owner::Wait,
     /// The installed packages of another store, for this one.
     installed: Option<Value>,
+    trial: bool,
 }
 impl Builder {
     pub fn new(config: Config) -> Self {
@@ -565,6 +535,7 @@ impl Builder {
             trust: None,
             wait: Default::default(),
             installed: None,
+            trial: false,
         }
     }
     /// Decide here which account a key signs for, not with the credentials and
@@ -572,6 +543,12 @@ impl Builder {
     /// accounts that the earlier server accepted.
     pub fn trust(mut self, trust: impl ph_sdk::reactor::SignerTrust + 'static) -> Self {
         self.trust = Some(Arc::new(trust));
+        self
+    }
+    /// Open a copy of a store only to check it. An identity in the store stays
+    /// out of the trial, and the files of the data folder stay where they are.
+    pub fn trial(mut self) -> Self {
+        self.trial = true;
         self
     }
     /// Wait this long for another process that has the store. `started` runs
@@ -626,8 +603,21 @@ impl Builder {
         let catalog =
             tokio::task::spawn_blocking(move || load_packages(&source, registry, &loader))
                 .await??;
-        let (key, account) = cfg.identity()?;
-        let credentials = cfg.credentials()?;
+        let key = cfg.signing_key()?;
+        // The other form needs the store, and only its writer may use it.
+        let local = if self.trial && cfg.stores_identity() {
+            let (account, credentials) = cfg.trial_identity(&key)?;
+            Some((account, Some(credentials)))
+        } else if !cfg.stores_identity() {
+            // A folder without files can belong to a server that has its
+            // identity in the store. Create no file before that is known.
+            let known = self.trial || cfg.memory || cfg.has_identity_files();
+            let account = cfg.account(&key)?;
+            let credentials = known.then(|| cfg.credentials()).transpose()?;
+            Some((account, credentials))
+        } else {
+            None
+        };
         let authority = cfg.renown.as_ref().map(Renown::authority).transpose()?;
         let historical = IssuedCredentials::default();
         for file in &cfg.issued_credentials {
@@ -653,6 +643,14 @@ impl Builder {
         let owner = owner::Owner::acquire(backend, name, cfg.lease_ms, records, self.wait).await?;
         let session = CancellationToken::new();
         let startup = async {
+            let (account, credentials) = match local {
+                Some((account, Some(credentials))) => (account, credentials),
+                Some((account, None)) => {
+                    cfg.not_in(owner.store().as_ref()).await?;
+                    (account, cfg.credentials()?)
+                }
+                None => cfg.stored_identity(&key, owner.store()).await?,
+            };
             if let Some(installed) = self.installed {
                 management::install(owner.store().as_ref(), installed).await?;
             }
@@ -660,7 +658,7 @@ impl Builder {
                 PackageManager::restore(&cfg, catalog, self.loader, owner.store()).await?;
             // This start could have waited for `identity rotate`.
             ensure!(
-                cfg.memory || cfg.identity()?.0.did() == key.did(),
+                cfg.memory || cfg.signing_key()?.did() == key.did(),
                 "the signing key changed during this start. Start again"
             );
             let strict = cfg.require_credentials;
@@ -712,11 +710,13 @@ impl Builder {
             let client = Client::new(reactor);
             let drives = cfg.provision(&client).await?;
             let packages = (catalog.packages, catalog.starting);
-            Ok::<_, anyhow::Error>((client, packages, manager, drives))
+            let identity = (account, credentials);
+            Ok::<_, anyhow::Error>((client, packages, manager, drives, identity))
         }
         .await;
-        let (client, (packages, starting), manager, drives) = match startup {
-            Ok(client) => client,
+        let (client, (packages, starting), manager, drives, (account, credentials)) = match startup
+        {
+            Ok(started) => started,
             Err(e) => {
                 let _ = owner.close().await;
                 return Err(e);
@@ -724,6 +724,10 @@ impl Builder {
         };
         Ok(Runtime {
             cleanup: Cleanup::start(client.reactor().clone(), owner.regained(), &session),
+            records: match cfg.stores_identity() {
+                true => ph_identity::Records::Store(owner.store()),
+                false => ph_identity::Records::Folder(cfg.data_dir.clone()),
+            },
             owner,
             session,
             client,

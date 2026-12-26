@@ -1,11 +1,13 @@
 //! Read-side inspection for callers and separate, opt-in controls for operators.
 mod admin;
+mod identity_admin;
 mod keyframes;
 mod memory;
 mod sync_admin;
 use crate::Config;
 pub(super) use admin::Admin;
 use anyhow::{Context, Result, bail, ensure};
+pub(super) use identity_admin::IdentityAdmin;
 use ph_api::{FieldRequest, Host, RequestContext, Subgraph, Value, async_trait, json};
 use ph_attachments::{Service, TransferMode};
 use ph_extensions::{Monitor, Runner};

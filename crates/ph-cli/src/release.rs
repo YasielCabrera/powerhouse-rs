@@ -72,7 +72,7 @@ impl Target {
             npm.authenticate(Zeroizing::new(token), Source::Variable)?;
             return Ok(npm);
         }
-        match renown(config, &address, MOMENT) {
+        match renown(config, &address, MOMENT).await {
             Ok(Some((token, _))) => {
                 npm.authenticate(token, Source::Account)?;
                 return Ok(npm);
@@ -89,24 +89,23 @@ impl Target {
 
 /// A token of the signed-in account that only this registry accepts, and its
 /// lifetime. None without a sign-in.
-fn renown(
+async fn renown(
     config: &Config,
     registry: &str,
     seconds: u64,
 ) -> Result<Option<(Zeroizing<String>, u64)>> {
     // The identity makes a new key when there is none.
-    let none = config.memory || !config.profile_path().is_file();
-    if none || config.profile().read()?.is_none() {
+    if config.memory || config.account_proof().await?.is_none() {
         return Ok(None);
     }
-    let (_, account) = config.identity()?;
+    let (_, account) = config.current_identity().await?;
     let left = account.expires_at.map(|end| end.saturating_sub(now()));
     let seconds = left.map_or(seconds, |left| seconds.min(left.max(0) as u64));
     ensure!(
         seconds > 0,
         "the sign-in has expired. Run `ph-rs login` again"
     );
-    let token = Zeroizing::new(config.bearer(seconds, Some(registry))?);
+    let token = Zeroizing::new(config.bearer(seconds, Some(registry)).await?);
     let token = token.strip_prefix("Bearer ").unwrap_or(&token);
     Ok(Some((Zeroizing::new(token.to_owned()), seconds)))
 }
@@ -467,11 +466,11 @@ pub struct Login {
     expiry: u64,
 }
 impl Login {
-    pub fn run(&self, config: &Config) -> Result<Value> {
+    pub async fn run(&self, config: &Config) -> Result<Value> {
         let project = guest::home(Path::new("."))?;
         let address = registry::address(&project, self.registry.as_deref())?;
         ph_registry::Client::new(&address)?;
-        let (token, seconds) = renown(config, &address, self.expiry)?.with_context(|| {
+        let (token, seconds) = renown(config, &address, self.expiry).await?.with_context(|| {
             format!(
                 "not signed in. Run `ph-rs login` first. For a registry without Renown, use `npm login --registry {address}`"
             )

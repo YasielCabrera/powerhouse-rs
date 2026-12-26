@@ -1,7 +1,7 @@
-use crate::shared;
-use anyhow::{Context, Result, ensure};
+use crate::{online::Server, shared};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
-use ph_identity::ConsoleLogin;
+use ph_identity::{ConsoleLogin, Credentials};
 use ph_runtime::{AppKey, Config, Wallet, now};
 use serde_json::{Value, json};
 use std::{
@@ -62,12 +62,20 @@ pub enum Command {
         #[arg(long)]
         keep: Option<PathBuf>,
     },
-    /// Approve a signed credential on a locally managed server.
+    /// Approve a signed credential on a locally managed server. A server with
+    /// its identity in the store must not run, or name it with `--url`.
+    #[command(args = shared::uses(shared::REMOTE))]
     Grant {
         /// Without a file, approve the identity of this data directory.
         credential: Option<PathBuf>,
     },
-    /// Remove a locally managed server binding for a specific app DID.
+    /// List the approved credentials of a locally managed server.
+    #[command(args = shared::uses(shared::REMOTE))]
+    Accepted,
+    /// Remove a locally managed server binding for a specific app DID. A
+    /// server with its identity in the store must not run, or name it with
+    /// `--url`.
+    #[command(args = shared::uses(shared::REMOTE))]
     Revoke {
         address: String,
         app_did: String,
@@ -178,7 +186,7 @@ impl Command {
         persistent(cfg)?;
         if let Self::Rotate { abandon_documents } = self {
             let rotation = cfg.rotate_identity(*abandon_documents).await?;
-            let (_, account) = cfg.identity()?;
+            let (_, account) = cfg.current_identity().await?;
             return Ok(json!({"rotated":rotation,"account":account}));
         }
         if let Self::ImportKey {
@@ -190,7 +198,7 @@ impl Command {
             let rotation = cfg
                 .import_identity(read_key(file)?, *replace, *abandon_documents)
                 .await?;
-            let (_, account) = cfg.identity()?;
+            let (_, account) = cfg.current_identity().await?;
             return Ok(json!({"replaced":rotation,"account":account}));
         }
         cfg.directory()?;
@@ -200,16 +208,16 @@ impl Command {
                     cfg.renown.is_none(),
                     "managed by the configured Renown authority"
                 );
-                let credential = match credential {
-                    Some(path) => read(path)?,
-                    None => {
-                        let own = cfg.profile().read()?;
-                        own.context("no active delegation. Use `identity create` first")?
-                    }
-                };
-                return Ok(
-                    json!({"granted":cfg.credentials()?.grant_credential(&credential,now())?}),
+                let credential = proof(cfg, credential.as_deref()).await?;
+                let grant = |all: &Credentials| all.grant_credential(&credential, now());
+                return Ok(json!({"granted":cfg.change_credentials(grant).await?}));
+            }
+            Self::Accepted => {
+                ensure!(
+                    cfg.renown.is_none(),
+                    "managed by the configured Renown authority"
                 );
+                return Ok(json!(cfg.accepted_credentials().await?));
             }
             Self::Revoke {
                 address,
@@ -220,19 +228,20 @@ impl Command {
                     cfg.renown.is_none(),
                     "managed by the configured Renown authority"
                 );
-                return Ok(
-                    json!({"revoked":cfg.credentials()?.invalidate(address,Some(*chain_id),Some(app_did))?}),
-                );
+                let revoke =
+                    |all: &Credentials| all.invalidate(address, Some(*chain_id), Some(app_did));
+                return Ok(json!({"revoked":cfg.change_credentials(revoke).await?}));
             }
             Self::Credential { keep } => {
-                let proof = cfg.profile().read()?.context("no active delegation")?;
-                let (key, _) = cfg.identity()?;
+                let proof = cfg.account_proof().await?;
+                let proof = proof.context("no active delegation")?;
+                let key = cfg.signing_key()?;
                 ensure!(
                     proof["credentialSubject"]["id"] == key.did(),
                     "credential belongs to another app"
                 );
                 return if let Some(path) = keep {
-                    Ok(json!({"saved":cfg.profile().share(path,now())?}))
+                    Ok(json!({"saved":ph_identity::share_credential(&proof,path,now())?}))
                 } else {
                     Ok(proof)
                 };
@@ -253,7 +262,8 @@ impl Command {
                     cfg.network_id == "eip155",
                     "wallet delegation requires the eip155 network"
                 );
-                let (key, _) = cfg.identity()?;
+                let (key, _) = cfg.current_identity().await?;
+                cfg.can_change_account().await?;
                 let path = wallet.clone().unwrap_or_else(|| cfg.wallet_path());
                 let secret = password(*password_stdin, create)?;
                 let signer = if create {
@@ -262,20 +272,74 @@ impl Command {
                     Wallet::open(&path, &secret)?
                 };
                 drop(secret);
-                cfg.activate(&key, &cfg.delegate(&key, &signer, *days)?)?;
+                let proof = cfg.delegate(&key, &signer, *days)?;
+                cfg.change_account(&key, Some(&proof)).await?;
             }
             Self::Bind { credential } => {
-                let (key, _) = cfg.identity()?;
-                cfg.activate(&key, &read(credential)?)?;
+                let (key, _) = cfg.current_identity().await?;
+                cfg.change_account(&key, Some(&read(credential)?)).await?;
             }
             Self::Status | Self::Token(_) | Self::Rotate { .. } | Self::ImportKey { .. } => {}
         }
-        status(cfg)
+        status(cfg).await
+    }
+    /// Change the accepted credentials of a running server.
+    pub async fn online(&self, server: &Server, cfg: &Config) -> Result<Value> {
+        const ROW: &str = "{ address networkId chainId appDid expiresAt }";
+        let accepted = |row: &Value| {
+            json!({
+                "address":row["address"],"appKey":row["appDid"],"networkId":row["networkId"],
+                "chainId":row["chainId"],"expiresAt":row["expiresAt"],
+            })
+        };
+        match self {
+            Self::Grant { credential } => {
+                let credential = proof(cfg, credential.as_deref()).await?;
+                let field = "identityGrantCredential";
+                let call = format!(
+                    "mutation($credential: JSONObject!) {{ {field}(credential: $credential) {ROW} }}"
+                );
+                let variables = json!({ "credential": credential });
+                let row = server.identity(&call, variables, field).await?;
+                Ok(json!({"granted":accepted(&row)}))
+            }
+            Self::Accepted => {
+                let field = "identityCredentials";
+                let call = format!("query {{ {field} {ROW} }}");
+                let rows = server.identity(&call, json!({}), field).await?;
+                let rows = rows.as_array().context("invalid answer of the server")?;
+                Ok(rows.iter().map(accepted).collect())
+            }
+            Self::Revoke {
+                address,
+                app_did,
+                chain_id,
+            } => {
+                let field = "identityRevokeCredential";
+                let call = format!(
+                    "mutation($address: String!, $app: String!, $chain: Float!) {{ {field}(address: $address, appDid: $app, chainId: $chain) }}"
+                );
+                let variables = json!({"address":address,"app":app_did,"chain":chain_id});
+                let revoked = server.identity(&call, variables, field).await?;
+                Ok(json!({"revoked":u8::from(revoked == true)}))
+            }
+            _ => bail!("this command needs the data directory, so it cannot be used with `--url`"),
+        }
+    }
+}
+/// The credential in this file, or the one of the own account.
+async fn proof(cfg: &Config, file: Option<&Path>) -> Result<Value> {
+    match file {
+        Some(path) => read(path),
+        None => {
+            let own = cfg.account_proof().await?;
+            own.context("no active delegation. Use `identity create` first")
+        }
     }
 }
 
-fn status(cfg: &Config) -> Result<Value> {
-    let (_, account) = cfg.identity()?;
+async fn status(cfg: &Config) -> Result<Value> {
+    let (_, account) = cfg.current_identity().await?;
     let mode = match account.expires_at {
         Some(expiry) if expiry <= now() => "expired",
         Some(_) => "wallet",
@@ -316,30 +380,31 @@ impl Login {
     pub async fn run(&self, cfg: &Config) -> Result<Value> {
         persistent(cfg)?;
         if self.logout {
-            return logout(cfg);
+            return logout(cfg).await;
         }
-        let (key, _) = cfg.identity()?;
+        let (key, _) = cfg.current_identity().await?;
         if self.show_did {
             println!("{}", key.did());
             return Ok(Value::Null);
         }
         if !self.status {
+            cfg.can_change_account().await?;
             let service = &self.renown_url;
             let credential = browser_login(service, &key, !self.no_browser, self.timeout).await?;
-            cfg.activate(&key, &credential)?;
+            cfg.change_account(&key, Some(&credential)).await?;
         }
-        status(cfg)
+        status(cfg).await
     }
 }
 
-pub fn logout(cfg: &Config) -> Result<Value> {
+pub async fn logout(cfg: &Config) -> Result<Value> {
     persistent(cfg)?;
-    cfg.profile().deactivate()?;
-    status(cfg)
+    cfg.change_account(&cfg.signing_key()?, None).await?;
+    status(cfg).await
 }
 
 /// A token of the account of this data folder, with the word Bearer.
-pub fn bearer(
+pub async fn bearer(
     settings: &ph_switchboard::Config,
     signed_in: bool,
     seconds: u64,
@@ -347,7 +412,7 @@ pub fn bearer(
 ) -> Result<String> {
     let config = &settings.node;
     persistent(config)?;
-    let (_, account) = config.identity()?;
+    let (_, account) = config.current_identity().await?;
     ensure!(
         !signed_in || account.expires_at.is_some() || config.actor.is_some(),
         "not signed in. Run `ph-rs login` first. `ph-rs identity token` prints a token of the account of the app key"
@@ -357,7 +422,7 @@ pub fn bearer(
         seconds <= u64::from(limit),
         "a token can last {limit} seconds at most, and servers refuse a longer one. If your server accepts more, set authorization.maxTokenSeconds or PH_TOKEN_MAX_SECONDS here too"
     );
-    config.bearer(seconds, audience)
+    config.bearer(seconds, audience).await
 }
 
 /// The options of `ph access-token`.
@@ -373,11 +438,11 @@ pub struct Token {
 }
 impl Token {
     /// Only the token goes to stdout, so that a script can take it.
-    pub fn print(&self, settings: &ph_switchboard::Config, signed_in: bool) -> Result<()> {
+    pub async fn print(&self, settings: &ph_switchboard::Config, signed_in: bool) -> Result<()> {
         let limit = u64::from(settings.authorization.max_token_seconds);
         let seconds = self.expiry.unwrap_or(limit.min(7 * DAY));
-        let token = bearer(settings, signed_in, seconds, self.audience.as_deref())?;
-        let (key, account) = settings.node.identity()?;
+        let token = bearer(settings, signed_in, seconds, self.audience.as_deref()).await?;
+        let (key, account) = settings.node.current_identity().await?;
         // It ends with the sign-in, if that is earlier.
         let left = account.expires_at.map(|end| end.saturating_sub(now()));
         let seconds = left.map_or(seconds, |left| seconds.min(left.max(0) as u64));
@@ -417,6 +482,18 @@ pub fn duration(seconds: u64) -> String {
         (days, 0) => count(days, "day"),
         (days, hours) => format!("{} and {}", count(days, "day"), count(hours, "hour")),
     }
+}
+
+/// Whether this shell or the file `.env` of this folder names the server's
+/// store as the place of the identity. The settings of the server then tell
+/// where that store is.
+pub fn stored_here() -> bool {
+    const NAME: &str = "PH_IDENTITY_STORE";
+    let file = || {
+        let set = ph_switchboard::dotenv::read(Path::new("."));
+        set.is_ok_and(|set| set.contains_key(NAME))
+    };
+    ph_switchboard::dotenv::variable(NAME).is_some() || file()
 }
 
 /// An identity in memory is gone after the command.

@@ -96,7 +96,7 @@ pub fn uses(groups: &[Names]) -> Vec<Arg> {
 
 /// The options that some commands of the group use, after those of all.
 pub fn identity() -> Vec<Arg> {
-    [uses(IDENTITY), within(OTHER_STORAGE)].concat()
+    [uses(IDENTITY), within(OTHER_STORAGE), within(REMOTE)].concat()
 }
 
 /// The arguments between a group and its command. Only some commands of the
@@ -248,6 +248,9 @@ mod tests {
             ("csdmpgheno--", "switchboard"),
             ("csd---------", "identity status"),
             ("csd--gh-----", "identity rotate"),
+            ("csd--------u", "identity grant x.json"),
+            ("csd--------u", "identity accepted"),
+            ("csd--------u", "identity revoke 0x1 did:key:x"),
             ("csd--gh-----", "workflow secrets rotate"),
             ("cs--p--en---", "models"),
             ("cs--p--en---", "model inspect lab/sprint"),
