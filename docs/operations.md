@@ -1882,6 +1882,12 @@ An asynchronous webhook answers with its `responseStatus`, which is 202 by defau
 - While the workflow is parked, its deliveries wait, and so do the items that a trigger already found. After `unparkWorkflow`, or when you publish a new version, each one starts its run in the order of arrival, with the trigger of the version that is then in use. If you disable or remove the workflow, or its new version has no trigger of a piece, the server deletes the deliveries that wait.
 - If 1,024 deliveries of the workflow wait, the answer is 503. TypeScript removes the webhook when it parks the workflow, so its sender gets 404 and the event is lost.
 
+**A polling trigger** asks its service for new items each `pollEverySeconds` and remembers its position, for example the date of the newest item. A poll moves the position, so each item that it finds must get its run.
+
+- While the workflow cannot take another run, the trigger does not poll. This is the case for `SINGLETON` and `QUEUE` while a run is in the line, works or waits for its next attempt, and for `PARALLEL` while there are `maxParallelRuns` of them. Also a full line of the workflow or of the server holds the poll. `pollNow` then waits too. The items stay at the service, and the next poll finds them. A run that waits for an approval, a webhook or a delay does not hold the poll.
+- If one poll finds more items for a `SINGLETON` workflow, they start their runs one after the other. TypeScript cancels all but the first. If you disable or remove the workflow, the items that still wait start no run.
+- For a `QUEUE` workflow, all items of a poll go into the line. If one poll finds more than `maxQueuedPerWorkflow` items, the others leave a `CANCELLED` run, as in TypeScript.
+
 ### Upgrade a server with workflow runs
 
 Earlier versions stored a run with all its steps in one row. This version stores each step in a row of its own, and converts a run when it next changes. Runs that ended stay as they are and can be read. A run that waits or is in the middle of its steps goes on after the upgrade, and from then on follows the rules above. A condition or a missing value can therefore have another result than before the upgrade.

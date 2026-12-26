@@ -1,0 +1,177 @@
+//! What a polling trigger does with its position and with the items it finds.
+use anyhow::{Context, Result};
+use ph_extensions::{NodeOptions, PackageEntry};
+use ph_store::Store;
+use ph_workflow::{pieces::Access, *};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::sync::Semaphore;
+#[allow(dead_code)]
+mod support;
+use support::*;
+
+const PIECE: &str = "@test/piece";
+struct Connections;
+#[async_trait]
+impl Secrets for Connections {
+    async fn resolve(&self, _: &str, _: &str, _: &str) -> Result<Secret> {
+        Secret::new(json!({"user":"ada","password":"hunter2-secret"}).to_string())
+    }
+}
+/// A step that ends when the test lets it.
+struct Gate(Arc<Semaphore>);
+#[async_trait]
+impl Action for Gate {
+    async fn execute(&self, _: Call<'_>) -> std::result::Result<Outcome, Failure> {
+        let pass = self.0.acquire().await;
+        pass.map_err(|error| Failure::new("Closed", error.to_string()))?
+            .forget();
+        Ok(Outcome::next(Value::Null))
+    }
+}
+/// The mailbox of a provider, and a workflow for each mail in it.
+struct Mailbox {
+    folder: tempfile::TempDir,
+    store: Arc<dyn Store>,
+    gate: Arc<Semaphore>,
+}
+impl Mailbox {
+    fn new() -> Result<Self> {
+        let mailbox = Self {
+            folder: tempfile::tempdir()?,
+            store: memory(),
+            gate: Arc::new(Semaphore::new(0)),
+        };
+        mailbox.has(&[])?;
+        Ok(mailbox)
+    }
+    fn file(&self) -> PathBuf {
+        self.folder.path().join("mails.json")
+    }
+    /// The mails, each with the time that the provider gives it.
+    fn has(&self, mails: &[(&str, Value)]) -> Result<()> {
+        let mails: Vec<_> = mails
+            .iter()
+            .map(|(id, at)| json!({"id":id,"at":at}))
+            .collect();
+        // The worker can read the file at the same time.
+        let next = self.folder.path().join("next.json");
+        std::fs::write(&next, json!(mails).to_string())?;
+        Ok(std::fs::rename(next, self.file())?)
+    }
+    fn trigger(&self) -> Value {
+        json!({"id":"start","pieceName":PIECE,"pieceVersion":"1.0.0","triggerName":"mail",
+            "connectionId":"friday","config":{"file":self.file(),"pollEverySeconds":3600}})
+    }
+    async fn engine(&self, trigger: Value, policy: Value) -> Result<Engine> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let options = NodeOptions {
+            project_root: root.join("../..").canonicalize()?,
+            ..Default::default()
+        };
+        let path = root.join("tests/fixtures/piece.mjs");
+        let package = json!({"name":PIECE,"version":"1.0.0"});
+        let path = path.to_str().context("path")?;
+        let entry = PackageEntry::trusted(path, "piece", "piece", package);
+        let access = Access::new(BTreeMap::new(), || anyhow::bail!("no identity"));
+        let work = json!({"id":"work","key":"work","actionName":"work","pieceName":"example",
+            "pieceVersion":"1","config":{}});
+        let mut flow = flow("mail", trigger, vec![work])?;
+        flow.policy = serde_json::from_value(policy)?;
+        Builder::new(self.store.clone())
+            .secrets(Connections)
+            .piece(entry, options, access)
+            .await?
+            .action("example", "1", "work", Gate(self.gate.clone()))?
+            .workflow(flow)?
+            .build()
+    }
+    async fn now(&self) -> Result<u64> {
+        Ok(self.store.now_ms().await?)
+    }
+}
+async fn stored(engine: &Engine, key: &str) -> Result<Value> {
+    Ok(engine.stored_value("mail", key).await?.unwrap_or_default())
+}
+/// The mails that started a run, in this order.
+async fn mails(engine: &Engine) -> Result<Vec<(String, Status)>> {
+    let mut runs = engine.list(None, 100).await?;
+    runs.sort_by(|a, b| a.id.cmp(&b.id));
+    let mail = |run: &Run| run.trigger["id"].as_str().unwrap_or_default().to_owned();
+    Ok(runs.iter().map(|run| (mail(run), run.status)).collect())
+}
+
+/// The poll of a trigger moves its position, so what it finds must get a run.
+#[tokio::test]
+async fn a_trigger_does_not_poll_while_its_workflow_is_busy() -> Result<()> {
+    let policies = [
+        json!({"concurrency":"SINGLETON"}),
+        json!({"concurrency":"QUEUE"}),
+        json!({"concurrency":"PARALLEL","maxParallelRuns":1}),
+    ];
+    let checks = policies.map(|policy| async move {
+        let mailbox = Mailbox::new()?;
+        let mut often = mailbox.trigger();
+        often["config"]["pollEverySeconds"] = json!(1);
+        let engine = mailbox.engine(often, policy.clone()).await?;
+        engine.tick().await?;
+        let start = mailbox.now().await?;
+        mailbox.has(&[("first", json!(start + 1))])?;
+        let stop = ph_extensions::CancellationToken::new();
+        let task = tokio::spawn({
+            let (engine, stop) = (engine.clone(), stop.clone());
+            async move { ph_extensions::Task::run(&engine, stop).await }
+        });
+        until("the first run", async || {
+            let mails = mails(&engine).await?;
+            Ok((mails == [("first".into(), Status::Running)]).then_some(()))
+        })
+        .await?;
+        let position = stored(&engine, "lastPoll").await?;
+        let polls = stored(&engine, "polls").await?;
+        mailbox.has(&[
+            ("first", json!(start + 1)),
+            ("second", json!(start + 2)),
+            ("third", json!(start + 3)),
+        ])?;
+        // Long enough for some polls.
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        assert_eq!(stored(&engine, "polls").await?, polls, "{policy}");
+        assert_eq!(stored(&engine, "lastPoll").await?, position);
+        assert_eq!(mails(&engine).await?.len(), 1, "{policy}");
+
+        mailbox.gate.add_permits(1);
+        until("the second run", async || {
+            let mails = mails(&engine).await?;
+            Ok(mails
+                .get(1)
+                .is_some_and(|(_, status)| *status == Status::Running)
+                .then_some(()))
+        })
+        .await?;
+        mailbox.has(&[("fourth", json!(start + 4))])?;
+        let polls = stored(&engine, "polls").await?;
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        assert_eq!(stored(&engine, "polls").await?, polls, "{policy}");
+
+        mailbox.gate.add_permits(3);
+        let ended = ["first", "second", "third", "fourth"].map(|id| (id, Status::Succeeded));
+        let found = until("the other runs", async || {
+            let found = mails(&engine).await?;
+            let over = found.iter().all(|(_, status)| status.terminal());
+            Ok((over && found.len() >= 4).then_some(found))
+        })
+        .await?;
+        let found: Vec<_> = found.iter().map(|(id, s)| (id.as_str(), *s)).collect();
+        assert_eq!(found, ended, "{policy}");
+        stop.cancel();
+        task.await??;
+        Ok(())
+    });
+    futures::future::try_join_all(checks)
+        .await
+        .map(|_: Vec<()>| ())
+}

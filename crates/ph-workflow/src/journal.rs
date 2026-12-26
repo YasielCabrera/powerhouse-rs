@@ -36,6 +36,9 @@ enum Known {
     Same,
     /// A repeated event, for this many milliseconds.
     For(u64),
+    /// The same item of a poll again. While a SINGLETON workflow is busy, this
+    /// item gets no run and can wait.
+    Item,
 }
 pub(crate) enum Slot {
     Taken,
@@ -257,6 +260,16 @@ impl Engine {
         self.admit_as(id, delivery, given, None, None, None, known)
             .await
     }
+    /// Start a run for an item that a poll found. None if the item has to wait.
+    pub(crate) async fn fire_item(
+        &self,
+        id: &str,
+        delivery: &str,
+        given: Given,
+    ) -> Result<Option<Run>> {
+        self.admit_as(id, delivery, given, None, None, None, Known::Item)
+            .await
+    }
     pub(crate) async fn preview(&self, payload: Value, test: Test) -> Result<Run> {
         let delivery = format!("test/{}", Uuid::new_v4());
         let id = test.flow.id.clone();
@@ -351,7 +364,7 @@ impl Engine {
             .await?
             .context("a delivery without a run")
     }
-    /// None only for a delivery that [`Known::For`] refuses.
+    /// None only for a delivery that [`Known::For`] or [`Known::Item`] refuses.
     #[allow(clippy::too_many_arguments)]
     async fn admit_as(
         &self,
@@ -396,7 +409,7 @@ impl Engine {
             if let Some(v) = &prior.value {
                 let claimed = v.as_str().context("invalid delivery claim")?;
                 match known {
-                    Known::Same => {
+                    Known::Same | Known::Item => {
                         let mut stored = self.read(claimed).await?.entry.run;
                         // The limit for an item can have changed since.
                         let lost = given.too_large.is_some()
@@ -444,10 +457,16 @@ impl Engine {
                 );
                 Some(lost.as_str())
             } else if parked {
+                if let Known::Item = known {
+                    return Ok(None);
+                }
                 Some(PARKED)
             } else if policy.concurrency == Concurrency::Singleton
                 && (pool.busy(&queue) > 0 || queued > 0)
             {
+                if let Known::Item = known {
+                    return Ok(None);
+                }
                 Some("SINGLETON workflow is busy")
             } else if previous.is_none() && queued >= self.limits.max_queued_per_workflow {
                 Some(QUEUE_FULL)
