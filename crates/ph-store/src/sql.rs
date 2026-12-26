@@ -345,7 +345,15 @@ where
     let mut tx = Transaction::begin(acquire(adapter).await?, Some(begin)).await?;
     let mut session = Connected::<B>(&mut tx);
     if matches!(B::DIALECT, Dialect::Postgres) {
-        session.script("SET LOCAL synchronous_commit=on").await?;
+        // A platform can freeze this process here, and it holds the lock that
+        // every other server needs. The database then ends the transaction,
+        // before the leases of the others end.
+        session
+            .script(
+                "SET LOCAL synchronous_commit=on;
+                 SET LOCAL idle_in_transaction_session_timeout='3s'",
+            )
+            .await?;
     }
     let head = engine::locked_head(&mut session).await?;
     Ok((turn, tx, head))
