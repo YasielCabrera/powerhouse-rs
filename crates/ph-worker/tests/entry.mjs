@@ -92,6 +92,9 @@ export class Switchboard extends Base {
     return {
       sql: {
         exec: (text, ...params) => {
+          // The start that runs a kept subscription again ends the program.
+          if (this.env.TEST_RESUME && text.startsWith("SELECT part"))
+            this.trap();
           const has = (part) => params.some((p) => String(p).includes(part));
           if (text.startsWith("INSERT INTO ph_store_events") && has(POISON)) {
             if (!this.env.TEST_BUSY) this.trap();
@@ -136,6 +139,8 @@ export class Switchboard extends Base {
         database: this.ctx.storage.sql.databaseSize,
         number: this.number,
         timers: timers.size,
+        // The ones that the platform holds.
+        held: this.ctx.getWebSockets().length,
         alarm: await this.ctx.storage.getAlarm(),
         isolate,
         instance: this.instance(),
@@ -150,6 +155,11 @@ export class Switchboard extends Base {
         headers: Object.fromEntries(request.headers),
       });
     if (pathname === "/test/panic") return this.server.panic();
+    if (pathname === "/test/invalidate") {
+      await this.server.invalidate(await request.text());
+      this.ctx.waitUntil(this.server.work());
+      return new Response();
+    }
     if (pathname === "/test/trap") return this.trap();
     this.begin();
     return super.fetch(request);

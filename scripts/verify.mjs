@@ -512,6 +512,7 @@ if (profiles.has("worker")) {
   js("Alarm of the Worker", "crates/ph-worker/tests/alarm.mjs");
   js("Crash loop in the Worker", "crates/ph-worker/tests/loop.mjs");
   js("Host of the Worker", "crates/ph-worker/tests/host.mjs");
+  js("Subscriptions of the Worker", "crates/ph-worker/tests/sockets.mjs");
 }
 if (profiles.has("browser")) {
   lane = BUILD;

@@ -51,15 +51,33 @@ If a setting or a secret is wrong, each request gets the status 503 with the cod
 An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
 
 - **`server.limits.maxBodyBytes` is 4 MiB if you do not set it**, and not 50 MiB. A request needs several times the size of its body. A peer that sends many edits at once can need more. Measure the memory before you raise the limit.
-- `server.limits.maxConnections` counts only event streams here, because the platform owns the connections. Seven eighths of the number can be open. The next stream gets status 503 with the code `TOO_MANY_STREAMS`. **Each open stream keeps the object awake.**
+- `server.limits.maxMessageBytes`, for one message over a WebSocket, is 4 MiB too if you do not set it. A longer message closes the socket with 1009. If all messages that wait have more together, for example during the sign-in, it closes with 1013.
+- `server.limits.maxConnections` counts only event streams and WebSockets here, because the platform owns the connections. Seven eighths of the number can be open. The next one gets status 503 with the code `TOO_MANY_STREAMS`.
+- [The subscriptions](#subscriptions-while-the-object-sleeps) of one WebSocket can have 1 MiB together, with their variables. The next one gets the error `PAYLOAD_TOO_LARGE`. An event stream can have 512 KiB, and a larger one gets status 413.
 
 ## How it works
 
 - **The Worker in front has no state.** It gives each request to the object with the configured name. A caller cannot choose the object. It removes the headers `Forwarded`, `X-Real-IP` and all `X-Forwarded-` ones of the caller. The server then takes the address of the client from `CF-Connecting-IP`, which the platform writes.
-- **Requests and answers are streams**, also server-sent events. The platform tells only at the next write that a client left. The server writes at least every 15 seconds, so a closed stream can keep its place and the object awake for that long.
+- **Requests and answers are streams**, also server-sent events. The platform tells only at the next write that a client left. The Worker in front writes at least every 15 seconds, so a closed event stream can keep its place for that long.
 - **Each object has its own instance of the program.** The platform can put several objects into one isolate, but the storage of one must never serve another.
 - **An error that the program cannot survive ends the object.** The waiting requests get the status 503 with the code `SERVER_RESTARTED`, and the next request starts a new object. An edit that got this answer may be stored. Read the document before you send it again.
 - **Background work needs no request.** It runs after each request and when the [alarm](#the-alarm) of the object comes. It deletes old job receipts, asks peers for changes, continues workflows and brings processors up to date. One round ends after 30 seconds at the latest, and the next alarm does the rest. A peer that does not answer can keep the object awake for this time, but it holds up no other work.
+
+### Subscriptions while the object sleeps
+
+The platform unloads the program about 10 seconds after its last work, and holds the sockets of the clients meanwhile. The next request, message or alarm starts the program again. **A client does not notice this.** It gets each event once and does not connect again.
+
+- **WebSockets** use the same address and both protocols of a [native server](applications.md). The refusals before a socket opens are the same too.
+- **Event streams** end in the Worker in front, which has a socket to the object for each of them. So they do not keep the object awake either.
+- **Only subscriptions begin again after a sleep.** The object keeps each until one side ends it. It never keeps a query or a mutation, so none of them can run twice. The object stays awake until its end instead.
+- The object keeps who the client is and the headers that resolvers can read, **but never its token**. This is with the socket, or in the table `ph_worker_sockets` if it is larger than 16 KB. A copy of the database for another server must not have this table.
+- **The server checks the credential before each event**, after each start, when a credential or a permission changes on this server, and at the end of the token. A client that has lost its credential gets no event. Its socket closes with 4403, and an event stream ends with the error `UNAUTHENTICATED`.
+- The first check after a sleep always asks the Renown service. While the object is awake, an answer counts for the time in `node.renown.cacheTtlMs`, which is one minute by default, as on a native server. If the service revokes a credential and nothing happens on the server, the socket can stay open for longer, but it gets no event.
+- The platform answers `{"type":"ping"}` without the program. The server sends no pings of its own. A ping with a `payload` wakes the object.
+- A client that reads too slowly gets the error `SUBSCRIPTION_LAGGED` after 1,024 missed events, as on a native server. A client that takes nothing for 10 seconds over a WebSocket has to connect again: its socket closes with 1012. An event stream keeps the object awake while its client is slow, and breaks off after one minute.
+- **After an error that ends the program, all sockets close**, and the clients have to connect again and read what they missed. So a subscription that ends the program cannot do this again at the next start. A new version of the Worker closes them too.
+
+A client that has not signed in yet keeps the object awake for up to 10 seconds. Then the server closes it.
 
 ### The alarm
 
@@ -94,7 +112,6 @@ The reason of the first error is also in the log. Correct the model before you s
 
 ## What does not work yet
 
-- WebSockets. The server answers 501 with `WEBSOCKET_NOT_SUPPORTED`. Subscribe with server-sent events at `/graphql/stream`. A subscription keeps the object awake.
 - Attachments, the MCP route, the Connect site, metrics at an address of their own, traces and error reports.
 - Code of packages that needs Node.
 - Commands of `ph-rs` that open a data directory, and with them the backup.
@@ -107,12 +124,14 @@ These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd`
 
 | What | Result |
 | --- | --- |
-| Program | 25.4 MB, 7.5 MB with gzip |
+| Program | 25.7 MB, 7.6 MB with gzip |
 | First request after a start | 165 ms, with an empty database and also after 1,000 edits |
 | Signed edit | 2.5 ms for half of them, 3.5 ms for 95% |
 | Query of one document | 0.6 ms and 0.8 ms |
 | Memory of the program | 16.4 MB after a start, 17.4 MB after 1,000 edits |
 | Rows of the database for one edit, with the work after it | 24 written and 51 read, and 2 changes of the alarm |
+| Rows of the database for one open subscription | None, or 1 when it opens and 1 when it ends if it is larger than 16 KB |
+| Sleep after the last event | Between 9 and 10 seconds later |
 | Growth of the database | About 3 KB for each edit |
 
 Measure them again with `node crates/ph-worker/tests/edit.mjs 1000`.
@@ -126,3 +145,4 @@ Measure them again with `node crates/ph-worker/tests/edit.mjs 1000`.
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
 - [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, streams, limits, sign-in, a drive that two Workers keep in sync, and peers that never answer.
+- [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.

@@ -59,6 +59,13 @@ fn body(request: &Request) -> Body {
     Body::from_stream(SendWrapper::new(blocks))
 }
 
+/// The answer that opens a WebSocket. `client` is its end for the client.
+pub fn upgraded(answer: axum::response::Response, client: &JsValue) -> Result<Response, JsValue> {
+    let init = start(&answer.into_parts().0)?;
+    Reflect::set(&init, &"webSocket".into(), client)?;
+    Response::new_with_opt_str_and_init(None, &init)
+}
+
 /// The answer for the platform. A body that is not complete yet, such as an
 /// event stream, leaves in the parts in which it comes.
 pub async fn outgoing(answer: axum::response::Response) -> Result<Response, JsValue> {

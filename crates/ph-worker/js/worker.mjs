@@ -35,6 +35,10 @@ export class Switchboard extends DurableObject {
         crashes.set(name, { crash: String(reason), work });
       ctx.abort(reason);
     };
+    // The platform answers the ping of a client, so the object can sleep on.
+    ctx.setWebSocketAutoResponse(
+      new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'),
+    );
     ctx.blockConcurrencyWhile(async () => {
       const alarm = await ctx.storage.getAlarm();
       try {
@@ -44,6 +48,15 @@ export class Switchboard extends DurableObject {
         this.exports = exports;
         const settings = JSON.stringify(env.PH_CONFIG ?? {});
         const host = {
+          sockets: ctx
+            .getWebSockets()
+            .filter((socket) => socket.readyState === WebSocket.OPEN)
+            .map((socket) => [ctx.getTags(socket)[0], socket]),
+          accept(name) {
+            const pair = new WebSocketPair();
+            ctx.acceptWebSocket(pair[1], [name]);
+            return [pair[0], pair[1]];
+          },
           abort,
           runs: (now) => (work = now),
           alarm: alarm ?? undefined,
@@ -80,10 +93,77 @@ export class Switchboard extends DurableObject {
     this.ctx.waitUntil(this.server.work());
     return answer;
   }
+
+  async webSocketMessage(socket, message) {
+    // The object sleeps only after the end of this.
+    await this.server.message(this.ctx.getTags(socket)[0], message);
+    this.ctx.waitUntil(this.server.work());
+  }
+
+  webSocketClose(socket) {
+    this.server.closed(this.ctx.getTags(socket)[0]);
+  }
+
+  webSocketError(socket) {
+    this.webSocketClose(socket);
+  }
 }
 
 /** A caller can send these headers too, so nobody may believe them. */
-const PROXY = /^(forwarded|x-forwarded-.*|x-real-ip)$/;
+const PROXY = /^(forwarded|x-forwarded-.*|x-real-ip|ph-stream)$/;
+
+/** The object gives the ticket of an event stream in this header. */
+const STREAM = "ph-stream";
+/** How often a silent event stream says that it is still alive. Only such a
+ * write shows that the client left. */
+const KEEP_ALIVE = 15_000;
+/** The object waits with more events while a client has so many bytes to take. */
+const FULL = 1024 * 1024;
+
+/**
+ * The body of an event stream. It ends here, and not in the object, because an
+ * open answer would keep the object awake. A socket does not.
+ */
+async function events(object, ticket) {
+  const { webSocket: socket } = await object.fetch("https://object/", {
+    headers: { upgrade: "websocket", [STREAM]: ticket },
+  });
+  if (!socket) throw Error("the object does not know the event stream");
+  const { readable, writable } = new TransformStream();
+  const writer = writable.getWriter();
+  const encoder = new TextEncoder();
+  let [waiting, full] = [0, false];
+  const write = async (text) => {
+    const block = encoder.encode(text);
+    waiting += block.length;
+    if (!full && waiting > FULL) {
+      full = true;
+      socket.send("slow");
+    }
+    try {
+      await writer.write(block);
+    } catch {
+      // The client left.
+      clearInterval(alive);
+      socket.close(1000);
+    }
+    waiting -= block.length;
+    if (full && !waiting) {
+      full = false;
+      if (socket.readyState === WebSocket.OPEN) socket.send("ready");
+    }
+  };
+  const alive = setInterval(() => waiting || write(":\n\n"), KEEP_ALIVE);
+  socket.addEventListener("message", ({ data }) => void write(data));
+  socket.addEventListener("close", ({ code }) => {
+    clearInterval(alive);
+    // Without a good end, the client has to know that it missed something.
+    const end = code === 1000 ? writer.close() : writer.abort("restarted");
+    end.catch(() => {});
+  });
+  socket.accept();
+  return readable;
+}
 
 /** Gives the request to the object with this name. */
 export async function forward(request, env, name) {
@@ -100,7 +180,12 @@ export async function forward(request, env, name) {
   try {
     const object = objects.get(objects.idFromName(name));
     // The bodies are streams in both directions.
-    return await object.fetch(new Request(request, { headers }));
+    const answer = await object.fetch(new Request(request, { headers }));
+    const ticket = answer.headers.get(STREAM);
+    if (!ticket) return answer;
+    const own = new Headers(answer.headers);
+    own.delete(STREAM);
+    return new Response(await events(object, ticket), { headers: own });
   } catch (error) {
     // The reason is for the operator, and the object wrote it into the log.
     console.error(`No answer from the object: ${error?.message ?? error}`);
