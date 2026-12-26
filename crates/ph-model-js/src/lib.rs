@@ -3,16 +3,18 @@
 //! A worker runs with the invoking user's permissions. Resource limits bound
 //! the RPC channel and V8 heap; they do not sandbox a package's filesystem,
 //! network, subprocesses or environment.
+mod bundler;
 mod host;
 mod output;
 #[cfg(feature = "quickjs")]
 mod quickjs;
 mod secrets;
 mod worker;
+pub use bundler::bundle;
 pub use host::decode_reply;
 pub use output::{Forwarder, LAST_OUTPUT, LOG_TARGET, LastErrors, Names, Output};
 #[cfg(feature = "quickjs")]
-pub use quickjs::{QuickJsOptions, load_bundle};
+pub use quickjs::{QuickJsAnswer, QuickJsInstance, QuickJsModule, QuickJsOptions, load_bundle};
 pub use secrets::Secrets;
 
 use host::{Engine, Host};

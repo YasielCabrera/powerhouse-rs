@@ -3,8 +3,9 @@
 use ph_model::{DomainError, ModelError, Result, Value};
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// `/ready` stays green while a host recovers from a short problem.

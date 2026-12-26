@@ -33,14 +33,14 @@ Every restart logs one line with the model and the cause. A call that finds a pr
 
 ## Optional QuickJS bundles
 
-Enable the `quickjs` Cargo feature for browser-compatible synchronous packages. From the repository root after installing the Node dependencies, run
+Enable the `quickjs` Cargo feature for synchronous packages. [The guide](../../docs/packages.md#run-a-typescript-model-without-node) has the command for a package author, and what a model can use there. `bundle` is the same bundler as a function. It gives an error with the reason if a model needs Node. From the repository root after installing the Node dependencies, run
 
 ```sh
 node crates/ph-model-js/bundle.mjs ./interop/sprint.ts Sprint target/sprint.quick.js
 cargo test -p ph-model-js --features quickjs
 ```
 
-`ph_model_js::load_bundle(&source)` runs the self-contained IIFE in process. QuickJS gets a time budget, stack and heap limits, basic browser primitives and no Node module loader. It supports synchronous exports and reducers. The bundle is executable code and requires approval. The bundler and Node worker share the same [runtime bridge](runtime.mjs). A bundle contains that bridge, so build it again after an update of this crate.
+`ph_model_js::load_bundle(&source)` runs the self-contained IIFE in process. QuickJS gets a time budget, stack and heap limits, basic browser primitives and no Node module loader. Its clock stands at the time of the action. A program for WebAssembly cannot contain the engine, because that is C code. It starts [`ph-quickjs`](../ph-quickjs) as a module of its own, and gives it as `QuickJsOptions::module`. That engine counts its work instead of the time. It supports synchronous exports and reducers. The bundle is executable code and requires approval. The bundler and Node worker share the same [runtime bridge](runtime.mjs). A bundle contains that bridge, so build it again after an update of this crate.
 
 To exercise the upstream code-first ledger and invoice fixtures without installing or building their monorepo, set `PH_TS_SOURCE` to the separate TypeScript checkout and run
 

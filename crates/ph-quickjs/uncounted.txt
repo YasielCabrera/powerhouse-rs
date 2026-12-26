@@ -1,0 +1,40 @@
+# Functions of the engine that clang gives no counter, because they run all the
+# time and have no loop over a text or a list of the model. The first one runs
+# the code of the model, and asks for the limit in its own loops.
+fun:JS_CallInternal
+fun:js_call_c_function
+fun:js_closure2
+# Memory. Each allocation counts by its size.
+fun:js_arena_malloc
+fun:js_free_rt
+fun:js_realloc_rt
+fun:js_alloc_string
+fun:js_free_value_rt
+fun:free_gc_object
+fun:free_property
+fun:js_free_shape0
+fun:JS_RunGC
+fun:gc_decref_child
+fun:mark_children
+fun:js_bytecode_function_mark
+# One property of an object.
+fun:JS_GetPropertyInternal
+fun:JS_GetOwnPropertyInternal2
+fun:JS_DefineProperty
+fun:JS_DefinePropertyValueValue
+fun:JS_CreateProperty
+fun:JS_NewObjectFromShape
+fun:add_property
+fun:add_shape_property
+fun:resize_properties
+fun:JS_ValueToAtomInternal
+fun:__JS_AtomToValue
+# One character or one value.
+fun:string_getc
+fun:string_buffer_putc
+fun:string_buffer_putc8
+fun:string_buffer_end
+fun:json_next_token
+fun:js_strict_eq2
+fun:JS_ToBoolFree
+fun:JS_ToStringInternal
