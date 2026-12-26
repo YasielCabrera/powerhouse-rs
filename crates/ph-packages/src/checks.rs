@@ -21,6 +21,8 @@ pub(crate) struct Checks {
     pub root: PathBuf,
     pub node_tree: Option<NodeTree>,
     pub artifacts: Vec<Artifact>,
+    /// The files are not in a folder, so nobody can change them there.
+    pub in_memory: bool,
     count: AtomicU64,
     /// Held during a check, so the others wait for its result.
     running: Mutex<()>,
@@ -60,11 +62,17 @@ impl Drop for Starting {
 }
 
 impl Checks {
-    pub fn new(root: PathBuf, node_tree: Option<NodeTree>, artifacts: Vec<Artifact>) -> Arc<Self> {
+    pub fn new(
+        root: PathBuf,
+        node_tree: Option<NodeTree>,
+        artifacts: Vec<Artifact>,
+        in_memory: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             root,
             node_tree,
             artifacts,
+            in_memory,
             count: AtomicU64::new(0),
             running: Default::default(),
             last: Default::default(),
@@ -93,6 +101,9 @@ impl Checks {
     /// Read all files, unless another check does it at this moment or did it
     /// for this start.
     pub fn check(&self) -> Result<()> {
+        if self.in_memory {
+            return Ok(());
+        }
         let asked = Instant::now();
         let _turn = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if self.last().covers(asked) {

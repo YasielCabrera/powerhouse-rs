@@ -24,7 +24,7 @@ ph-attachments = { path = "../ph-attachments", default-features = false }
 ph-identity = { path = "../ph-identity", features = ["renown-http"] }
 ph-packages = { path = "../ph-packages" }
 ph-signing = { path = "../ph-signing" }
-ph-examples = { path = "../ph-examples" }
+ph-examples = { path = "../ph-examples", optional = true }
 ph-system-models = { path = "../ph-system-models" }
 ph-store = { path = "../ph-store" }
 ph-store-hypercore = { path = "../ph-store-hypercore", optional = true }
@@ -40,7 +40,9 @@ tracing.workspace = true
 uuid.workspace = true
 
 [features]
-default = ["native", "postgres", "quickjs"]
+default = ["examples", "native", "postgres", "quickjs"]
+# The example models of `node.examples`. A small program leaves them out.
+examples = ["dep:ph-examples"]
 # What needs a disk, a process or a socket: `Builder::open` with the files, the
 # local databases and the lease. Without it, `Runtime::assemble` is the start.
 native = [

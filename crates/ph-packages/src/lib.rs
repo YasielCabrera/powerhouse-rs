@@ -19,7 +19,7 @@ mod verify;
 pub use manifest::{
     Artifact, Binding, ExtensionEntry, MissingPart, ModelPin, PackageManifest, sha256,
 };
-pub use verify::{Extension, VerifiedPackage, verify, verify_to_start};
+pub use verify::{Extension, VerifiedPackage, verify, verify_files, verify_to_start};
 
 use ph_model::{Model, ModelError, Registry, Result};
 use ph_model_js::{NodeOptions, Recheck};
@@ -49,6 +49,9 @@ pub struct PackageLoader {
     pub quickjs: Option<ph_model_js::QuickJsOptions>,
     /// The choices of the operator. They win over the options of each host.
     pub limits: ModelLimits,
+    /// The most memory for one model on this host in WebAssembly or QuickJS.
+    /// The limits cannot raise it.
+    pub max_memory_bytes: Option<usize>,
     factories: BTreeMap<String, Factory>,
 }
 
@@ -60,6 +63,7 @@ impl Default for PackageLoader {
             #[cfg(feature = "quickjs")]
             quickjs: Some(ph_model_js::QuickJsOptions::default()),
             limits: ModelLimits::default(),
+            max_memory_bytes: None,
             factories: BTreeMap::new(),
         }
     }
@@ -163,6 +167,10 @@ impl PackageLoader {
         Ok(installed)
     }
 
+    fn cap(&self, bytes: &mut usize) {
+        *bytes = (*bytes).min(self.max_memory_bytes.unwrap_or(usize::MAX));
+    }
+
     fn bind(&self, package: &VerifiedPackage, binding: &Binding) -> Result<Vec<Model>> {
         let limits = self.limits.of(&package.name);
         match binding {
@@ -172,7 +180,12 @@ impl PackageLoader {
                 let mut node = self
                     .node
                     .clone()
-                    .ok_or_else(|| ModelError::Unavailable("Node host disabled".into()))?;
+                    .ok_or_else(|| {
+                        ModelError::Unavailable(format!(
+                            "the models of the package {} need Node, and this server runs without it. Bundle them for QuickJS with `ph-rs package bundle --models`",
+                            package.name
+                        ))
+                    })?;
                 limits.node(&mut node);
                 node.project_root = package.root.clone();
                 node.package = Some(package.name.clone());
@@ -189,6 +202,7 @@ impl PackageLoader {
                     .clone()
                     .ok_or_else(|| ModelError::Unavailable("Wasm host disabled".into()))?;
                 limits.wasm(&mut wasm);
+                self.cap(&mut wasm.max_memory_bytes);
                 let bytes = package.bytes(path)?;
                 match definition {
                     Some(file) => {
@@ -208,6 +222,7 @@ impl PackageLoader {
                     .clone()
                     .ok_or_else(|| ModelError::Unavailable("QuickJS host disabled".into()))?;
                 limits.quickjs(&mut quickjs);
+                self.cap(&mut quickjs.max_heap_bytes);
                 let bundle = std::str::from_utf8(package.bytes(path)?)
                     .map_err(|e| ModelError::Invalid(format!("invalid JavaScript bundle: {e}")))?;
                 quickjs.load(bundle)

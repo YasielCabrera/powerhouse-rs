@@ -229,7 +229,7 @@ fn runtime_policy_precedes_execution() {
     let error = loader
         .install(&mut registry, &save(dir.path(), &manifest))
         .unwrap_err();
-    assert!(matches!(error,ModelError::Unavailable(m) if m.contains("disabled")));
+    assert!(matches!(error,ModelError::Unavailable(m) if m.contains("need Node")));
 }
 
 #[test]

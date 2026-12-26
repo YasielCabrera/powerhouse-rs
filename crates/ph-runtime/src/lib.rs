@@ -10,7 +10,7 @@ mod background;
 pub use authority::{Renown, Source as RenownSource};
 mod account;
 mod assemble;
-pub use assemble::Parts;
+pub use assemble::{Models, Parts};
 pub mod drives;
 pub use drives::{DriveDeclaration, DriveReport, RemoteDrive, SharingType};
 #[cfg(feature = "native")]
@@ -55,7 +55,7 @@ pub use network::{Peer, PeerSession, SyncReport};
 pub use ph_attachment_sync::TransferMode;
 pub use ph_attachments as attachments;
 pub use ph_identity::{AppKey, Claims, Credentials};
-pub use ph_packages::{ModelLimits, PackageLimits};
+pub use ph_packages::{ModelLimits, PackageLimits, PackageLoader, VerifiedPackage};
 pub use ph_reactor::keyframes::Settings as KeyframeSettings;
 use ph_rt::{
     duty::Duty,

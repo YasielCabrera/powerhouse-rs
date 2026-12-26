@@ -362,7 +362,8 @@ impl Pipeline {
 
     pub fn setup(&self, runtime: &Runtime, services: &mut Services<'_>) -> Result<()> {
         for package in &runtime.packages {
-            if runtime.manager.replaceable(&package.name) {
+            // The pipeline has read only the packages in folders.
+            if package.in_memory() || runtime.manager.replaceable(&package.name) {
                 ensure!(
                     package.extensions.iter().all(|e| e.kind != "plugin"),
                     "lifecycle plugins require a fixed deployment"

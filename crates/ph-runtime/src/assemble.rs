@@ -2,12 +2,12 @@
 //! program does the rest before it, in `Builder::open`.
 use crate::{
     AppKey, CancellationToken, Catalog, Claims, Client, Config, Credentials, DriveReport,
-    IdentityStore, Instances, Reactor, Registry, Runtime, Store, authority, load_packages,
+    IdentityStore, Instances, Reactor, Registry, Runtime, Store, authority,
     management::PackageManager, registry, writer::Writing,
 };
 use anyhow::Result;
 use ph_identity::{Authority, IssuedCredentials, Records};
-use ph_packages::PackageLoader;
+use ph_packages::{PackageLoader, VerifiedPackage};
 use ph_sdk::reactor::SignerTrust;
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -48,6 +48,17 @@ pub struct Parts {
     pub(crate) member: Option<PathBuf>,
 }
 
+/// The models that a host brings with it.
+#[derive(Default)]
+pub struct Models {
+    /// Models that are compiled into the program.
+    pub registry: Registry,
+    /// Packages from another storage than a folder.
+    pub packages: Vec<VerifiedPackage>,
+    /// Runs the code of packages. The settings add their limits.
+    pub loader: PackageLoader,
+}
+
 impl Parts {
     /// The parts of a server that has everything in this store, except its
     /// secrets. These are the key, see [`AppKey::from_key_pair`], and perhaps
@@ -59,13 +70,29 @@ impl Parts {
         key: AppKey,
         account: Option<Value>,
         registry: Registry,
+        settings: Config,
+    ) -> Result<Self> {
+        let models = Models {
+            registry,
+            ..Default::default()
+        };
+        Self::with_models(store, key, account, models, settings).await
+    }
+
+    /// The same as [`Parts::in_store`], with packages of the host.
+    pub async fn with_models(
+        store: Arc<dyn Store>,
+        key: AppKey,
+        account: Option<Value>,
+        models: Models,
         mut settings: Config,
     ) -> Result<Self> {
         settings.identity_store = IdentityStore::Store;
         settings.validate()?;
         settings.prepare_drives()?;
-        let loader = settings.loader();
-        let models = settings.models(registry, &loader).await?;
+        let loader = settings.adapt(models.loader);
+        let (registry, packages) = (models.registry, models.packages);
+        let models = settings.models(registry, packages, &loader).await?;
         let (authority, historical) = settings.signers()?;
         let (claims, credentials) = settings.identity_in(&key, store.clone(), account).await?;
         Ok(Self {
@@ -98,8 +125,12 @@ impl Config {
         Ok(())
     }
     /// What runs the code of packages with these settings.
+    #[cfg(feature = "native")]
     pub(crate) fn loader(&self) -> PackageLoader {
-        let mut loader = PackageLoader::default();
+        self.adapt(PackageLoader::default())
+    }
+    /// Give this one the choices of the settings.
+    fn adapt(&self, mut loader: PackageLoader) -> PackageLoader {
         if cfg!(not(feature = "native")) {
             // This host starts no process.
             loader.node = None;
@@ -113,10 +144,12 @@ impl Config {
     pub(crate) async fn models(
         &self,
         registry: Registry,
+        packages: Vec<VerifiedPackage>,
         loader: &PackageLoader,
     ) -> Result<Catalog> {
         let (settings, loader) = (self.clone(), loader.clone());
-        ph_rt::spawn_blocking(move || load_packages(&settings, registry, &loader)).await?
+        let load = move || registry::load(&settings, registry, packages, &loader);
+        ph_rt::spawn_blocking(load).await?
     }
     /// Who confirms the signers: the remote service, and the credentials for
     /// earlier operations.

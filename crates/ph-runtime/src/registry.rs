@@ -8,12 +8,8 @@ use std::{
     sync::Arc,
 };
 
-const EXAMPLES: [&str; 4] = [
-    ph_examples::DRIVE,
-    ph_examples::SPRINT,
-    ph_examples::LEDGER,
-    ph_examples::files::ID,
-];
+/// The IDs of the models of [`examples`], also for a program without them.
+const EXAMPLES: [&str; 4] = ["lab/drive", "lab/sprint", "lab/points-ledger", "lab/files"];
 
 pub type Packages = Vec<Arc<VerifiedPackage>>;
 pub struct Catalog {
@@ -27,7 +23,16 @@ pub struct Catalog {
 /// of a model is explicitly requested, never substitute a bundled example.
 pub fn load_packages(
     config: &Config,
+    registry: Registry,
+    loader: &PackageLoader,
+) -> Result<Catalog> {
+    load(config, registry, vec![], loader)
+}
+/// `packages` are the ones that the host has read already.
+pub(crate) fn load(
+    config: &Config,
     mut registry: Registry,
+    mut packages: Vec<VerifiedPackage>,
     loader: &PackageLoader,
 ) -> Result<Catalog> {
     let mut starting = vec![];
@@ -38,6 +43,9 @@ pub fn load_packages(
         let (package, checked) = verify_to_start(path)
             .with_context(|| format!("could not approve {}", path.display()))?;
         starting.push(checked);
+        packages.push(package);
+    }
+    for package in packages {
         for pin in package.models() {
             owned.insert(pin.id.clone());
         }
@@ -60,14 +68,10 @@ pub fn load_packages(
             .is_none()
     {
         // Only one model can own the public DocumentDrive GraphQL name.
-        defaults.push(ph_examples::drive()?);
+        defaults.extend(examples()?.0);
     }
     if config.examples {
-        defaults.extend([
-            ph_examples::sprint()?,
-            ph_examples::ledger()?,
-            ph_examples::files::model()?,
-        ]);
+        defaults.extend(examples()?.1);
     }
     for model in defaults {
         if registry.latest(model.id()).is_none() && !owned.contains(model.id()) {
@@ -116,6 +120,21 @@ pub fn load_packages(
     })
 }
 
+/// The example of a drive, and the other ones.
+#[cfg(feature = "examples")]
+fn examples() -> Result<(Vec<Model>, Vec<Model>)> {
+    let others = [
+        ph_examples::sprint()?,
+        ph_examples::ledger()?,
+        ph_examples::files::model()?,
+    ];
+    Ok((vec![ph_examples::drive()?], others.into()))
+}
+#[cfg(not(feature = "examples"))]
+fn examples() -> Result<(Vec<Model>, Vec<Model>)> {
+    anyhow::bail!("this program has no example models. Set node.examples to false")
+}
+
 pub(crate) fn log_changes(report: &ModelReport) {
     for change in &report.changed {
         let (model, version) = (&change.document_type, change.version);
@@ -159,5 +178,16 @@ pub(crate) fn log_missing(report: &ModelReport, examples: bool) {
             writes = report.held,
             "accepted writes wait for a missing model. They run at the first start that has it"
         );
+    }
+}
+
+#[cfg(all(test, feature = "examples"))]
+mod tests {
+    #[test]
+    fn the_names_of_the_examples_are_known_without_them() -> anyhow::Result<()> {
+        let (drive, others) = super::examples()?;
+        let ids: Vec<_> = drive.iter().chain(&others).map(|m| m.id()).collect();
+        assert_eq!(ids, super::EXAMPLES);
+        Ok(())
     }
 }
