@@ -232,9 +232,10 @@ export class Buffer extends Uint8Array {
     }
     if (!bytes.length) return Math.min(at, this.length);
     if (step < 0) at = Math.min(at, this.length - bytes.length);
-    // UTF-16 has only whole characters.
+    // UTF-16 has only whole characters. Node before 24.24 began a search
+    // forward one character earlier.
     if (typeof value === "string" && encoding(name) === utf16) {
-      at -= at % 2;
+      at += step * (at % 2);
       step *= 2;
     }
     for (; at >= 0 && at + bytes.length <= this.length; at += step) {
