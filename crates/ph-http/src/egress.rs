@@ -117,6 +117,19 @@ impl Egress {
             others: Others::All { proxy: true },
         }
     }
+    /// Refuse a URL that is not on a public host, for code that sends the
+    /// request by itself. The scheme can be `http` too, and the one of a
+    /// WebSocket. See [`Egress::check_unseen`] for what this cannot see.
+    pub fn public(url: &Url) -> Result<(), Error> {
+        if !matches!(url.scheme(), "https" | "http" | "wss" | "ws") {
+            return Err(Error::Scheme(url.clone()));
+        }
+        let rule = Self {
+            allowed: Default::default(),
+            others: Others::Public,
+        };
+        rule.check_unseen(url)
+    }
     /// A proxy would look up the name itself, without the rules.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn allows_proxy(&self) -> bool {
@@ -139,7 +152,6 @@ impl Egress {
     }
     /// Refuse a literal address that is not permitted. A name has an address
     /// only after the lookup.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn check_literal(&self, url: &Url) -> Result<(), Error> {
         let ip = match url.host() {
             Some(Host::Ipv4(ip)) => IpAddr::V4(ip),
@@ -155,7 +167,6 @@ impl Egress {
     /// The check for a platform that does not show the address of a name, such
     /// as `fetch`. It refuses the names of private networks. It cannot see a
     /// public name with a private address.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn check_unseen(&self, url: &Url) -> Result<(), Error> {
         self.check_literal(url)?;
         let Some(Host::Domain(name)) = url.host() else {
@@ -208,6 +219,10 @@ mod tests {
         }
         // Only an operator may name them.
         assert!(check("https://db.internal/", true));
+        let public = |url: &str| Egress::public(&Url::parse(url).unwrap()).is_ok();
+        assert!(public("http://api.example.com/") && public("wss://1.1.1.1/"));
+        assert!(!public("http://10.1.2.3/") && !public("ws://localhost/"));
+        assert!(!public("ftp://api.example.com/"));
         // Plain HTTP reaches named addresses only, and a name shows none.
         assert!(check("http://10.1.2.3/", false));
         assert!(!check("http://api.example.com/", true));

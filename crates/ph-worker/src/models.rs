@@ -1,13 +1,14 @@
 //! Runs the code of model packages. A module in WebAssembly runs in the
 //! interpreter of the program. A model in JavaScript runs in QuickJS, which is
 //! a second WebAssembly module of the Worker. `js/quickjs.mjs` starts it.
-use anyhow::{Context, Result, anyhow};
+use anyhow::anyhow;
 use js_sys::Uint8Array;
 use ph_model_js::{QuickJsAnswer, QuickJsInstance, QuickJsModule, QuickJsOptions};
 use ph_packages::{PackageLoader, verify_files};
-use ph_runtime::Models;
+use ph_runtime::{Aside, Models};
 use ph_sdk::Registry;
 use send_wrapper::SendWrapper;
+use serde_json::Value;
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
@@ -46,8 +47,8 @@ extern "C" {
     #[wasm_bindgen(method, getter)]
     fn manifest(this: &Files) -> Vec<u8>;
     /// One file, if the storage has it.
-    #[wasm_bindgen(method)]
-    fn file(this: &Files, path: &str) -> Option<Vec<u8>>;
+    #[wasm_bindgen(method, catch)]
+    fn file(this: &Files, path: &str) -> Result<Option<Vec<u8>>, JsValue>;
 }
 
 struct Module(SendWrapper<Engines>);
@@ -93,27 +94,39 @@ fn reason(error: JsValue) -> String {
     error.map_or_else(|_| "unknown".into(), |error| error.message().into())
 }
 
-/// What this host brings to the runtime.
-pub fn of(quickjs: Engines, packages: Vec<Files>) -> Result<Models> {
+/// What this host brings to the runtime. A package that cannot be read does not
+/// stop the others.
+pub fn of(quickjs: Engines, packages: Vec<Files>) -> Models {
     let mut loader = PackageLoader::default();
     loader.quickjs = Some(QuickJsOptions {
         module: Some(Arc::new(Module(SendWrapper::new(quickjs)))),
         ..Default::default()
     });
     loader.max_memory_bytes = Some(MEMORY);
-    let packages = packages.iter().map(|package| {
+    let (mut verified, mut aside) = (vec![], vec![]);
+    for (index, package) in packages.iter().enumerate() {
+        let manifest = package.manifest();
         let read = |path: &str| {
-            package.file(path).ok_or_else(|| {
-                ph_model::ModelError::Unavailable(format!("the storage has no file {path}"))
-            })
+            let file = package.file(path).map_err(reason).transpose();
+            let file = file.unwrap_or_else(|| Err("the storage does not have it".into()));
+            file.map_err(|e| ph_model::ModelError::Unavailable(format!("no file {path}: {e}")))
         };
-        verify_files(&package.manifest(), read)
-            .map_err(|error| anyhow!(error))
-            .context("a stored package is not valid")
-    });
-    Ok(Models {
+        match verify_files(&manifest, read) {
+            Ok(package) => verified.push(package),
+            Err(error) => {
+                let json: Option<Value> = serde_json::from_slice(&manifest).ok();
+                let name = json.as_ref().and_then(|json| json["name"].as_str());
+                aside.push(Aside {
+                    package: name.map_or_else(|| format!("number {}", index + 1), Into::into),
+                    reason: anyhow!(error).context("its stored files are not valid"),
+                });
+            }
+        }
+    }
+    Models {
         registry: Registry::new(),
-        packages: packages.collect::<Result<_>>()?,
+        packages: verified,
+        aside: Some(aside),
         loader,
-    })
+    }
 }

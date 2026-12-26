@@ -3,6 +3,8 @@
 // `TEST_...` to its host.
 import worker, { Switchboard as Base, forward } from "../js/worker.mjs";
 
+export { Gateway } from "../js/worker.mjs";
+
 // Equal for all objects of one isolate.
 const isolate = Math.random();
 /** The memory of each instance of the program. */
@@ -26,6 +28,14 @@ globalThis.setTimeout = (run, ...rest) => {
 globalThis.clearTimeout = (id) => {
   timers.delete(id);
   clearTimeout(id);
+};
+
+// A package must not choose how the platform sends a request.
+const { fetch } = globalThis;
+globalThis.fetch = (request, ...rest) => {
+  if (request.cf && Object.keys(request.cf).length)
+    console.log("options of the platform:", JSON.stringify(request.cf));
+  return fetch(request, ...rest);
 };
 
 /** An edit with this name ends the program each time that it runs. With

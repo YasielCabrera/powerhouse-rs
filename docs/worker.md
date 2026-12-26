@@ -35,6 +35,7 @@ The Worker reads these bindings:
 | Binding | Kind | Meaning |
 | --- | --- | --- |
 | `SWITCHBOARD` | Durable Object namespace | The class `Switchboard`, with SQLite |
+| `LOADER` | Worker Loader | Optional. Loads [the code of packages](#code-of-packages). Without it, a package has only its models |
 | `PH_CONFIG` | JSON | The settings, with the names of a [settings file](settings.md) |
 | `PH_RENOWN_PRIVATE_KEY` | Secret | Required. The signing key, as [for a server with its identity in the store](operations.md#keep-the-identity-in-the-store) |
 | `PH_ACCOUNT_CREDENTIAL` | Secret | Optional. The signed credential of the account of the server, as JSON |
@@ -66,7 +67,7 @@ If a setting or a secret is wrong, each request gets the status 503 with the cod
 
 ### Limits
 
-These are the limits of requests. [Models of packages](#limits-of-a-model) have others. An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
+These are the limits of requests. [Models](#limits-of-a-model) and [code](#limits-of-package-code) of packages have others. An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
 
 - **`server.limits.maxBodyBytes` is 4 MiB if you do not set it**, and not 50 MiB. A request needs several times the size of its body. A peer that sends many edits at once can need more. Measure the memory before you raise the limit.
 - `server.limits.maxMessageBytes`, for one message over a WebSocket, is 4 MiB too if you do not set it. A longer message closes the socket with 1009. If all messages that wait have more together, for example during the sign-in, it closes with 1013.
@@ -101,6 +102,7 @@ The platform unloads the program about 10 seconds after its last work, and holds
 
 - **WebSockets** use the same address and both protocols of a [native server](applications.md). The refusals before a socket opens are the same too.
 - **Event streams** end in the Worker in front, which has a socket to the object for each of them. So they do not keep the object awake either.
+- **A subscription of a package keeps the object awake while it is open**, because its state is in the code of the package. The platform counts this whole time. Close such a subscription when nobody looks at it.
 - **Only subscriptions begin again after a sleep.** The object keeps each until one side ends it. It never keeps a query or a mutation, so none of them can run twice. The object stays awake until its end instead.
 - The object keeps who the client is and the headers that resolvers can read, **but never its token**. This is with the socket, or in the table `ph_worker_sockets` if it is larger than 16 KB. A copy of the database for another server must not have this table.
 - **The server checks the credential before each event**, after each start, when a credential or a permission changes on this server, and at the end of the token. A client that has lost its credential gets no event. Its socket closes with 4403, and an event stream ends with the error `UNAUTHENTICATED`.
@@ -154,10 +156,9 @@ The server runs the models of packages inside the object, in one of three ways:
 
 The model cases of the [contracts](../contracts/README.md) give equal states and hashes in all of them. The engine of JavaScript is the one of a native server with QuickJS, in the same version. [Some functions differ from Node](packages.md#run-a-typescript-model-without-node), so write cases for your reducers.
 
-- **A model in TypeScript must be [bundled for QuickJS](packages.md#run-a-typescript-model-without-node).** The server refuses a package whose models need Node, and the log names the package.
+- **A model in TypeScript must be [bundled for QuickJS](packages.md#run-a-typescript-model-without-node).** A package whose models need Node is set aside. The log and `/ready` name it, and its documents can only be read.
 - **A model has no network, no files and no clock of its own.** `Date` gives the time of the action, and the time zone is UTC.
 - A Rust model can only become part of the program in a build of your own. Its crate must not export the functions of a WebAssembly model, so leave out the feature `guest` of `ph-model`.
-- **A Worker cannot install a package yet.** The method `packages()` in [worker.mjs](../crates/ph-worker/js/worker.mjs) gives the packages to the program, and it is empty. The tests fill it.
 
 ### Limits of a model
 
@@ -168,11 +169,60 @@ The clock of an object stands still while code runs. So the server counts the wo
 - A call that needs too much fails with the same error as on a native server, and stores nothing. The next call gets a new engine. The object goes on.
 - Each file of models has an engine of its own, with 10 to 15 MB after the first call. Engines that wait keep 24 MB together. The server closes the ones that waited longest, and starts them again when they are needed. That takes about 0.1 seconds.
 
+## Code of packages
+
+Subgraphs, HTTP routes, webhooks, processors and jobs of a package run in a [Dynamic Worker](https://developers.cloudflare.com/dynamic-workers/), an isolate that the platform loads while the server runs. [The members that code can use](packages.md#what-package-code-can-use) are the ones of a native server, and the same tests check both. The code also has the same rights: a call of the server gets the ones of its request, and work without a request the ones of the package.
+
+- **The Worker needs the binding `LOADER`** and the class `Gateway` as an export of its main module. The build has both.
+- **Each entry must be a bundled JavaScript module** with all that it imports. A source in TypeScript does not run.
+- **A few libraries must also be files of their own in the package**, because the server uses them together with the code. `library/graphql.js` is needed for `typeDefs` that are not a text, `library/@powerhousedao/reactor-attachments/client.js` for attachments, and `library/@powerhousedao/analytics-engine-core.js` with `library/luxon.js` for queries and listeners of analytics. Each has all functions of the library as named exports, and the code can import them by the name of the library. Without the file, only these calls fail.
+- **Each exported part has an isolate of its own.** So a subgraph and a processor of one package do not share their variables, as they do in [one process of Node](operations.md#processes-of-a-package). Keep shared data in documents.
+- The platform can end an isolate at any time. The next call starts it again, with new variables. The calls and subscriptions that were open get an error.
+- `extensionEnvironment` gives variables to the code, in `process.env`.
+
+These need Node or a database, and the server leaves them out with the reason:
+
+- Workflow pieces and plugins.
+- Entries that use modules of Node that an isolate does not have, for example `node:child_process`.
+- Subgraphs and processors with [tables](packages.md#store-tables).
+
+`getDocumentModelModule` throws an error, because an isolate cannot wait for an answer inside a function that is not asynchronous. Import the model from the package, or send actions.
+
+### Start of a package
+
+The object never waits for a package. When it meets code for the first time, it starts it right after its own start, and `/ready` names it until then. Requests to this code get the answer of a server without the package. The database keeps what the code offers, so after a restart it starts only with its first call. A subgraph must therefore describe itself in the same way each time.
+
+A package that cannot start does not stop the server or other packages. **`/ready` names what is missing and still answers 200**, and the log has the reason:
+
+- A subgraph that fails is left out, and the rest of its package runs. If a processor or a job fails, all code of the package is set aside.
+- A start may take 20 seconds.
+- The database keeps the failure, and the server does not try the code again before a pause is over. This is 5 seconds after the first failure, and it doubles up to half an hour. The next try then comes with the alarm or with a later start of the object. Other files of the package are tried at once.
+- The documents of a package that cannot be read or checked are read-only, as after an uninstall.
+- [`strictExtensions`](operations.md#packages-that-fail-at-startup) stops the start of the server for the failures that it knows then. It has no effect on code that starts later.
+
+### The network of a package
+
+- **A package reaches only public hosts.** A gateway checks each request with the rules that the server has for its own requests, and each redirect again. It refuses private and special addresses and names such as `localhost` or `database.internal`. Raw sockets do not work.
+- **[`extensionNetwork`](operations.md#limit-the-network-of-a-package) limits a package to the hosts that you list.** The list cannot permit a private address.
+- The log has a line for each request, with the package, the method, the host and the status. It leaves out the path, because this can contain a secret.
+- The platform does not show the address of a name. So the gateway cannot refuse a public name that leads to a private address.
+- Code cannot reach the database of the object, the signing key, the bindings of the Worker or the code of another package.
+
+### Limits of package code
+
+- `extensionLimits.callSeconds` and `processorSeconds` end a call, as on a native server, with its timers and requests. The platform also stops code that computes for this long without a pause, or for 10 seconds if the limit is higher. **`workerd` on your own computer does not do this**, so there an endless loop holds up the whole server.
+- `extensionLimits.workerMemoryMb` has no effect. An isolate has 128 MB.
+- One message between the server and the code has at most 8 MiB, also if `extensionLimits.maxMessageBytes` is higher.
+- **Eight parts can work at the same time**, because the platform permits only a few calls at once. The others wait up to 30 seconds for their turn. Only four parts can have open subscriptions. All calls and subscriptions of one part use one place.
+- A processor or a job starts when its work is due, in the time of [the alarm](#the-alarm). A job keeps its next time in the database, so a restart does not run it again.
+- [A subscription of a package](#subscriptions-while-the-object-sleeps) cannot begin again. It ends with an error if its isolate or the object ends, and the client has to subscribe again.
+
 ## What does not work yet
 
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The MCP route, the Connect site, metrics at an address of their own, traces and error reports.
-- Packages from a registry, and code of packages that needs Node: models that cannot run in QuickJS, processors, subgraphs and workflow pieces.
+- The installation of packages, also from a registry. The method `packages()` in [worker.mjs](../crates/ph-worker/js/worker.mjs) gives the packages to the program, and it is empty. The tests fill it.
+- Code of packages that needs Node or [tables](packages.md#store-tables), workflow pieces, plugins, and models that cannot run in QuickJS.
 - Commands of `ph-rs` that open a data directory, and with them the backup.
 
 ## Size and speed
@@ -181,9 +231,9 @@ The clock of an object stands still while code runs. So the server counts the wo
 
 | Part | Size | With gzip |
 | --- | --- | --- |
-| The program | 18.1 MB | 6.6 MB |
+| The program | 19.0 MB | 6.9 MB |
 | The engine of JavaScript | 1.4 MB | 0.5 MB |
-| `worker.js` | 0.03 MB | 0.01 MB |
+| `worker.js` | 0.04 MB | 0.01 MB |
 
 This build takes several minutes, because it makes the program small. With `--examples` it is faster and larger, only for tests.
 
@@ -225,3 +275,6 @@ The second row grows with the document, because the server hashes the whole stat
 - [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, another `Host`, the settings of a native server, a start without a key or an administrator, streams, limits, sign-in, a drive that two Workers keep in sync, and peers that never answer.
 - [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server. It also uses the attachment client of TypeScript, and a TypeScript Reactor that follows a drive with files.
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.
+- [packages.mjs](../crates/ph-worker/tests/packages.mjs) runs the code of 12 packages at once, and packages that cannot start. It checks what a package can reach, with and without `extensionNetwork`, a call that never ends, jobs and processors after a restart, and subscriptions that keep the object awake.
+
+The [tests of ph-extensions](../crates/ph-extensions/tests) run the same packages in processes of Node and in isolates of `workerd`. They need no build of the Worker.

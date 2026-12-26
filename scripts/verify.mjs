@@ -555,6 +555,7 @@ if (cell) {
     ["Models in the Worker", "models", ...built],
     ["Subscriptions of the Worker", "sockets"],
     ["Host of the Worker", "host"],
+    ["Packages of the Worker", "packages"],
     ["Files of the Worker", "files"],
     ["Crash of the Worker", "crash"],
     ["Alarm of the Worker", "alarm"],
