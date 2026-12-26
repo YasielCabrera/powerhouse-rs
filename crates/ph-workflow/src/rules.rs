@@ -1,11 +1,11 @@
 //! Compares the rules of the engine with TypeScript. The record comes from
 //! `interop/workflow-rules.mjs`.
 use crate::{
-    Builder, Failure, Outcome, Result, Step, StepStatus, Value, Workflow, conditions, json, manual,
-    template::step_input,
+    Action, Builder, Call, Failure, Outcome, Result, Step, StepStatus, Value, Workflow,
+    async_trait, conditions, json, manual, template::step_input,
 };
 use ph_store::MemoryStore;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 fn record() -> Value {
     serde_json::from_str(include_str!("../../../interop/workflow-rules.json")).unwrap()
@@ -152,6 +152,50 @@ async fn a_workflow_runs_as_in_typescript() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Its clock moves by itself, so a slow step takes longer than the limit.
+struct Wait;
+#[async_trait]
+impl Action for Wait {
+    async fn execute(&self, call: Call<'_>) -> Result<Outcome, Failure> {
+        if call.input["value"] == "slow" {
+            tokio::time::sleep(Duration::from_millis(3300)).await;
+        }
+        Ok(Outcome::next(call.input["value"].clone()))
+    }
+}
+#[tokio::test]
+async fn a_run_ends_at_its_deadline_as_in_typescript() -> Result<()> {
+    let record = record();
+    let cases = record["late"].as_array().unwrap().iter();
+    let checks = cases.map(|case| async move {
+        let mut flow = workflow(&case["definition"]);
+        for step in &mut flow.definition.steps {
+            if step.action_name == "wait" {
+                step.piece_name = "example".into();
+            }
+        }
+        flow.policy = serde_json::from_value(json!({"runTimeoutSeconds":3}))?;
+        let engine = Builder::new(Arc::new(MemoryStore::default()))
+            .action("example", "1", "wait", Wait)?
+            .workflow(flow)?
+            .build()?;
+        let run = engine.run("flow", "one", case["payload"].clone()).await?;
+        let mut steps = json!({});
+        for step in &run.steps {
+            // TypeScript does not report a step on a branch that was not taken.
+            if step.status != StepStatus::Skipped || step.port.is_some() {
+                steps[&step.path] = json!(step.status);
+            }
+        }
+        let found = json!({"status":run.status,"errorName":run.error_name,"steps":steps});
+        assert_eq!(found, case["result"], "{}", case["name"]);
+        Ok(())
+    });
+    futures::future::try_join_all(checks)
+        .await
+        .map(|_: Vec<()>| ())
 }
 
 #[tokio::test]

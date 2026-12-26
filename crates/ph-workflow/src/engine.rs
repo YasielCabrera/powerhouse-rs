@@ -481,7 +481,10 @@ impl Engine {
                 .finish(job, lease, Status::Cancelled, cancelled())
                 .await;
         }
-        if job.entry.run.overdue(now) {
+        // A run in the middle of its steps can be over by now. The loop below
+        // looks at that first.
+        let overdue = job.entry.run.overdue(now);
+        if overdue && job.entry.run.status != Status::Running {
             return self.stop_run(job, lease, DEADLINE, OVERDUE).await;
         }
         if let Some(wait) = &job.entry.run.waiting {
@@ -502,6 +505,9 @@ impl Engine {
         // Only now, so that a run without its definition can still be cancelled.
         let loading = self.runnable(&job.entry.run);
         let Some(mut flow) = self.phase("load", loading).await? else {
+            if overdue {
+                return self.stop_run(job, lease, DEADLINE, OVERDUE).await;
+            }
             self.set_aside(&job.entry.run, lease).await?;
             return Ok(job.entry.run.status);
         };
@@ -575,9 +581,6 @@ impl Engine {
                     .finish(job, lease, Status::Cancelled, cancelled())
                     .await;
             }
-            if job.entry.run.overdue(now) {
-                return self.stop_run(job, lease, DEADLINE, OVERDUE).await;
-            }
             if job.entry.run.deadline.is_none() {
                 // The first step after a pause.
                 job.entry.run.deadline = flow.policy.deadline(now);
@@ -586,11 +589,12 @@ impl Engine {
                 .transition(&mut job, &flow, &mut before, now, lease)
                 .await;
             match transition {
-                Ok(true) => return self.finish(job, lease, Status::Succeeded, None).await,
-                Ok(false) => {}
+                Ok(Next::End) => return self.finish(job, lease, Status::Succeeded, None).await,
+                Ok(Next::Late) => return self.stop_run(job, lease, DEADLINE, OVERDUE).await,
+                Ok(Next::Step) => {}
                 Err(e) if is_outage(&e) => return Err(e),
                 Err(e) => {
-                    // The run's deadline cuts a step short, too.
+                    // The deadline of the run cuts a step that is safe to repeat.
                     let cut = job.entry.run.steps.last().is_some_and(|step| {
                         step.status == StepStatus::Failed
                             && step.error_name.as_deref() == Some(TIMEOUT)
@@ -754,8 +758,14 @@ impl Engine {
         before: &mut Before,
         now: u64,
         lease: &mut Lease,
-    ) -> Result<bool> {
+    ) -> Result<Next> {
         let d = &flow.definition;
+        // As in TypeScript, only a step or an iteration that would start now is
+        // too late. A run whose last step ended after the deadline succeeded.
+        let overdue = job.entry.run.overdue(now);
+        if job.entry.working.is_some() && overdue {
+            return Ok(Next::Late);
+        }
         if job.entry.working.is_none() {
             let state = &mut job.entry;
             let (idx, active) = loop {
@@ -763,20 +773,27 @@ impl Engine {
                 let next = current.ready(d);
                 let looping = current.owner.is_some();
                 if next.is_none() && looping {
+                    let depth = state.frames.len();
                     state.end_iteration(d, now)?;
+                    if overdue && state.frames.len() == depth {
+                        return Ok(Next::Late);
+                    }
                 } else if let Some(error) = next.and(self.exhausted(state, looping)) {
                     ensure!(looping, "{}", error.message);
                     state.fail_loops(d, &error, now)?;
                 } else if let Some(next) = next {
                     break next;
                 } else {
-                    return Ok(true);
+                    return Ok(Next::End);
                 }
             };
             let current = state.frames.last().context("lost workflow frame")?;
             let step = &d.steps[idx];
             let path = format!("{}{}", current.prefix, step.id);
             let skip = step.skip == Some(true) || !active;
+            if overdue && active {
+                return Ok(Next::Late);
+            }
             let key = digest(&(&state.run.id, &path))?;
             let mut input = Value::Null;
             let mut refused = None;
@@ -853,9 +870,9 @@ impl Engine {
             state.run.steps.push(entry);
             if !invoke {
                 state.completed(d, i, now)?;
-                return Ok(
-                    step.is_core("stop") && state.run.steps[i].status == StepStatus::Replayed
-                );
+                let stopped =
+                    step.is_core("stop") && state.run.steps[i].status == StepStatus::Replayed;
+                return Ok(if stopped { Next::End } else { Next::Step });
             }
             state.working = Some(i);
         }
@@ -925,7 +942,7 @@ impl Engine {
                     wait.response = response.or(link.response);
                     job.entry.run.waiting = Some(wait);
                     job.entry.run.status = Status::Waiting;
-                    return Ok(false);
+                    return Ok(Next::Step);
                 }
                 _ => Err(Failure::new(
                     "UnknownWaitpoint",
@@ -947,7 +964,7 @@ impl Engine {
             Ok(Outcome::Loop) => {
                 ensure!(step.is_core("loop"), "only a core loop can own a body");
                 job.entry.begin_loop(d, i, now)?;
-                return Ok(false);
+                return Ok(Next::Step);
             }
             Ok(Outcome::Wait { kind, resume_at }) => {
                 record.status = StepStatus::Waiting;
@@ -959,7 +976,7 @@ impl Engine {
                     now,
                     flow.policy.wait_limit(now),
                 )?);
-                return Ok(false);
+                return Ok(Next::Step);
             }
             Ok(Outcome::Suspend { .. }) => bail!("unhandled suspension"),
             Ok(Outcome::Stop(value)) => {
@@ -1007,7 +1024,7 @@ impl Engine {
                     record.status = StepStatus::Waiting;
                     let due = now.saturating_add(delay);
                     if delay == 0 {
-                        return Ok(false);
+                        return Ok(Next::Step);
                     }
                     job.entry.run.waiting = Some(Waitpoint::new(
                         record,
@@ -1017,7 +1034,7 @@ impl Engine {
                         None,
                     )?);
                     job.entry.run.status = Status::Waiting;
-                    return Ok(false);
+                    return Ok(Next::Step);
                 } else {
                     record.status = StepStatus::Failed;
                     record.port = Some("error".into());
@@ -1025,10 +1042,17 @@ impl Engine {
             }
         }
         job.entry.completed(d, i, now)?;
-        Ok(stop)
+        Ok(if stop { Next::End } else { Next::Step })
     }
 }
 
+/// What a run does after a transition.
+enum Next {
+    Step,
+    End,
+    /// The deadline passed before the next step.
+    Late,
+}
 impl Engine {
     /// Why this run gets no further step record. A loop stops at the limit. The
     /// steps outside loops, of which there are only a few, can still run then,
@@ -1078,10 +1102,11 @@ impl Engine {
             .or_else(|| action.default_timeout())
             .unwrap_or(self.limits.step_timeout)
             .min(crate::pieces::MAX_TIMEOUT);
-        // Set if the deadline of the run comes before the limit of the step.
+        // Set if the deadline of the run comes before the limit of the step. It
+        // never cuts a call whose outcome would then be unknown.
         let cut = run.deadline.filter(|at| {
             let left = Duration::from_millis(at.saturating_sub(now));
-            left <= timeout
+            record.effect != Effect::External && left <= timeout
         });
         let timeout = cut.map_or(timeout, |at| Duration::from_millis(at.saturating_sub(now)));
         let invoke = async {

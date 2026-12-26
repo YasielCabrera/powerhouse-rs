@@ -1,5 +1,6 @@
 // The rules of the TypeScript workflow engine: conditions, assertions, dates,
-// inputs of a manual trigger, and what a step can read of the steps before it.
+// inputs of a manual trigger, what a step can read of the steps before it, and
+// the time limit of a run.
 // `--record` writes the results of TypeScript to workflow-rules.json. Without
 // it, the script checks that record.
 // crates/ph-workflow/src/rules.rs compares Rust with the record.
@@ -528,6 +529,84 @@ function definition({ steps, edges }) {
     })),
   };
 }
+/** The clock of these runs moves by two seconds in a slow step. */
+const slow = (id, value, skip) => [id, "wait", { value }, skip];
+const late = [
+  {
+    name: "a last step that ends too late",
+    steps: [slow("a", "slow")],
+    edges: [["start", "next", "a"]],
+  },
+  {
+    name: "a step after the deadline",
+    steps: [slow("a", "slow"), slow("b", "fast")],
+    edges: [
+      ["start", "next", "a"],
+      ["a", "next", "b"],
+    ],
+  },
+  {
+    name: "a step after the deadline that is switched off",
+    steps: [slow("a", "slow"), slow("b", "fast", true)],
+    edges: [
+      ["start", "next", "a"],
+      ["a", "next", "b"],
+    ],
+  },
+  {
+    name: "a branch after the deadline that nobody takes",
+    steps: [slow("a", "slow"), slow("b", "fast")],
+    edges: [
+      ["start", "next", "a"],
+      ["a", "error", "b"],
+    ],
+  },
+  ...[
+    ["fast", "slow", "fast"],
+    ["fast", "fast", "slow"],
+  ].map((payload) => ({
+    name: `a loop: ${payload}`,
+    payload,
+    steps: [
+      ["loop", "loop", { items: "{{trigger.payload}}" }],
+      slow("row", "{{steps.loop.output.item}}"),
+    ],
+    edges: [
+      ["start", "next", "loop"],
+      ["loop", "each", "row"],
+    ],
+  })),
+];
+async function limited(flow) {
+  const clock = Date.now;
+  let now = clock();
+  Date.now = () => now;
+  try {
+    const steps = {};
+    const bodies = new Set();
+    const { status, errorName } = await ts.runWorkflow({
+      definition: definition(flow),
+      triggerPayload: flow.payload ?? null,
+      deadline: now + 1000,
+      executor: {
+        async execute({ config }) {
+          if (config.value === "slow") now += 2000;
+          return { output: config.value, port: "next" };
+        },
+      },
+      onStep(record) {
+        if (record.path) bodies.add(record.stepId);
+        // The copy of the last iteration.
+        else if (bodies.has(record.stepId)) return;
+        steps[record.path ?? record.stepId] = record.status;
+      },
+    });
+    return plain({ status, errorName: errorName ?? null, steps });
+  } finally {
+    Date.now = clock;
+  }
+}
+
 async function run(flow) {
   const journal = {};
   const bodies = new Set();
@@ -681,10 +760,21 @@ const observed = plain({
       result: await run(flow),
     })),
   ),
+  late: [],
   truncation: await truncation(),
   mistakes,
   dates: dates(),
 });
+// One by one, because each of them moves the clock.
+for (const flow of late)
+  observed.late.push(
+    plain({
+      name: flow.name,
+      payload: flow.payload ?? null,
+      definition: definition(flow),
+      result: await limited(flow),
+    }),
+  );
 /** JSON with a line for each case. */
 function lines(value, depth) {
   if (depth === 0 || value === null || typeof value !== "object")

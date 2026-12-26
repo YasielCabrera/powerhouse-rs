@@ -860,6 +860,99 @@ async fn the_waiting_runs_of_an_earlier_version_get_rows_of_their_own() -> Resul
     scheduler.stop().await
 }
 
+/// The server stops while the last step of a run ends after the deadline.
+#[tokio::test]
+async fn a_run_whose_last_step_ended_late_succeeds_after_a_restart() -> Result<()> {
+    let store = memory();
+    let open = || -> Result<Engine> {
+        Builder::new(store.clone())
+            .action(
+                "example",
+                "1",
+                "external",
+                Slow(Duration::from_millis(3300)),
+            )?
+            .workflow(flow(
+                vec![step("send", "external", json!({}))],
+                vec![],
+                json!({"runTimeoutSeconds":3}),
+            ))?
+            .build()
+    };
+    let engine = open()?;
+    let scheduler = Scheduler::start(&engine);
+    let id = engine.fire("flow", "1", json!({})).await?.id;
+    until("the call", async || {
+        let run = engine.get(&id).await?;
+        Ok((!run.steps.is_empty()).then_some(()))
+    })
+    .await?;
+    scheduler.stop().await?;
+    let run = engine.get(&id).await?;
+    assert_eq!(run.status, Status::Running);
+    assert_eq!(run.steps[0].status, StepStatus::Succeeded);
+    let engine = open()?;
+    engine.tick().await?;
+    assert_eq!(engine.get(&id).await?.status, Status::Succeeded);
+    Ok(())
+}
+
+/// A call that takes a moment, and that nobody can repeat.
+struct Slow(Duration);
+#[async_trait]
+impl Action for Slow {
+    async fn execute(&self, _: Call<'_>) -> std::result::Result<Outcome, Failure> {
+        tokio::time::sleep(self.0).await;
+        Ok(Outcome::next(json!("sent")))
+    }
+}
+#[tokio::test]
+async fn the_deadline_of_a_run_does_not_cut_a_call_outside() -> Result<()> {
+    let policy = json!({"runTimeoutSeconds":3,"onFailure":"PARK"});
+    let send = || step("send", "external", json!({}));
+    let next = step("next", "assert", json!({"value":"x"}));
+    let two = flow(
+        vec![send(), next],
+        vec![edge("send", "next", "next")],
+        policy.clone(),
+    );
+    let one = flow(vec![send()], vec![], policy);
+    for (flow, status) in [(two, Status::Cancelled), (one, Status::Succeeded)] {
+        let engine = Builder::new(memory())
+            .action(
+                "example",
+                "1",
+                "external",
+                Slow(Duration::from_millis(3300)),
+            )?
+            .workflow(flow)?
+            .build()?;
+        let run = engine.run("flow", "webhook/1", json!({})).await?;
+        assert_eq!(run.status, status, "{:?}", run.error);
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(run.steps[0].status, StepStatus::Succeeded);
+        assert_eq!(run.steps[0].output, "sent");
+        let name = (status == Status::Cancelled).then_some("RunDeadlineExceeded");
+        assert_eq!(run.error_name.as_deref(), name);
+        assert!(engine.parked().await?.is_empty());
+        if name.is_some() {
+            engine.rerun(&run.id, "again").await?;
+        }
+    }
+    // The limit of the step still counts.
+    let engine = Builder::new(memory())
+        .limits(Limits {
+            step_timeout: Duration::from_millis(3300),
+            ..Default::default()
+        })
+        .action("example", "1", "external", Slow(Duration::from_secs(60)))?
+        .workflow(flow(vec![send()], vec![], json!({"runTimeoutSeconds":3})))?
+        .build()?;
+    let run = engine.run("flow", "webhook/1", json!({})).await?;
+    assert_eq!(run.steps[0].status, StepStatus::Indeterminate);
+    assert_eq!(run.status, Status::Failed);
+    Ok(())
+}
 #[tokio::test]
 async fn a_damaged_schedule_or_callback_does_not_hold_up_the_others() -> Result<()> {
     let store = memory();
