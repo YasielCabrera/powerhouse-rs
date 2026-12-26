@@ -10,10 +10,48 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// 512 MiB.
 pub(crate) const MAX_SIZE: usize = 256 * 1024 * 1024;
 
+/// A service that runs the server and has limits of its own in front of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    /// Vercel refuses a request above 4.5 MB, and an answer above 4.5 MB that
+    /// is not streamed.
+    Vercel,
+}
+impl Platform {
+    /// The largest request. A page of an earlier Rust peer has 4 MiB of
+    /// operations and a little around them, and must fit.
+    pub const fn max_request(self) -> usize {
+        match self {
+            Self::Vercel => 4_400_000,
+        }
+    }
+    /// The largest answer in one piece.
+    pub const fn max_answer(self) -> usize {
+        match self {
+            Self::Vercel => 4 * 1024 * 1024,
+        }
+    }
+}
+impl std::str::FromStr for Platform {
+    type Err = anyhow::Error;
+    fn from_str(name: &str) -> Result<Self> {
+        match name.trim() {
+            "vercel" => Ok(Self::Vercel),
+            name => anyhow::bail!("\"{name}\" is not a known platform. Use \"vercel\""),
+        }
+    }
+}
+
 /// How much one client may ask of the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
+    /// The platform that runs this server. `vercel` accepts requests of at
+    /// most 4.4 MB, so `maxBodyBytes` and `routeBodyBytes` cannot be higher,
+    /// and the server streams larger answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Platform>,
     /// The largest request body.
     pub max_body_bytes: usize,
     /// Other body limits by GraphQL path without the mount prefix, for
@@ -40,6 +78,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            platform: None,
             max_body_bytes: 50 * 1024 * 1024,
             route_body_bytes: BTreeMap::new(),
             max_push_operations: ph_sync::MAX_PUSH_OPERATIONS,
@@ -81,6 +120,18 @@ impl Limits {
         );
         Ok(())
     }
+    /// These limits, with those of the platform.
+    pub fn on_platform(&self) -> Self {
+        let mut limits = self.clone();
+        if let Some(platform) = self.platform {
+            let most = platform.max_request();
+            let routes = limits.route_body_bytes.values_mut();
+            for bytes in routes.chain([&mut limits.max_body_bytes]) {
+                *bytes = most.min(*bytes);
+            }
+        }
+        limits
+    }
     /// How many of the connections can be event streams and WebSockets. They
     /// last for as long as the client likes, so they cannot take the last
     /// places.
@@ -88,7 +139,8 @@ impl Limits {
         let max = self.max_connections;
         max - (max / 8).max(1).min(max - 1)
     }
-    pub(crate) fn body(&self, path: &str) -> usize {
+    /// The largest body for this GraphQL path without the mount prefix.
+    pub fn body(&self, path: &str) -> usize {
         self.route_body_bytes
             .get(path)
             .copied()

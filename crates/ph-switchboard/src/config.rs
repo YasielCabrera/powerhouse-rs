@@ -15,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 mod approvals;
 mod environment;
 mod instances;
+mod platform;
 mod project;
 mod worker;
 pub use approvals::{Approvals, FOLDER as PACKAGES_FOLDER, project_catalog};
@@ -259,8 +260,9 @@ impl ConfigFile {
         if let Some(path) = &mut config.attachments.directory {
             *path = base.join(&*path)
         }
-        if let Some(origin) = &mut config.server.public_url {
-            *origin = with_scheme(origin);
+        let server = &mut config.server;
+        for address in [&mut server.public_url, &mut server.sync_url] {
+            *address = address.as_deref().map(with_scheme);
         }
         Ok(Self { config, json })
     }
@@ -280,6 +282,11 @@ pub struct ServerConfig {
     pub allow_public_open: bool,
     /// The origin that clients use, such as `https://docs.example.org`.
     pub public_url: Option<String>,
+    /// The address of another server with the same store, for sync, such as
+    /// `https://sync.example.org`. Drive links send TypeScript clients there.
+    /// A platform with a small limit for requests needs it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_url: Option<String>,
     /// Take the client address, host and protocol from the headers of a proxy.
     pub trust_forwarded_headers: bool,
     /// Origins of the web pages that can use this server, or `*` for all.
@@ -337,6 +344,7 @@ impl Default for ServerConfig {
             port: 4001,
             allow_public_open: false,
             public_url: None,
+            sync_url: None,
             trust_forwarded_headers: false,
             origins: vec![],
             allowed_hosts: vec![],
@@ -911,6 +919,7 @@ impl Config {
         }
         self.node.validate()?;
         self.check_instances()?;
+        self.check_platform()?;
         let s = &self.server;
         ensure!(
             (1..=3600).contains(&s.drain_seconds) && (1..=3600).contains(&s.request_seconds),

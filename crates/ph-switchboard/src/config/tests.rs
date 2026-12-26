@@ -914,3 +914,51 @@ fn somebody_must_be_able_to_be_an_administrator_of_a_worker() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_platform_needs_uploads_around_the_server() -> Result<()> {
+    let bucket = [
+        ("PH_PLATFORM", "vercel"),
+        ("PH_ATTACHMENT_STORAGE", "s3"),
+        ("PH_ATTACHMENT_S3_BUCKET", "docs"),
+        ("PH_ATTACHMENT_S3_ENDPOINT", "https://s3.example.test"),
+        ("PH_ATTACHMENT_S3_ACCESS_KEY_ID", "id"),
+        ("PH_ATTACHMENT_S3_SECRET_ACCESS_KEY", "key"),
+        ("PH_ATTACHMENT_S3_REGION", "eu-west-1"),
+    ];
+    let (config, _) = environment(&bucket)?;
+    let limits = config.server.limits.on_platform();
+    assert_eq!(limits.max_body_bytes, 4_400_000);
+    let notice = config.platform_notice().unwrap();
+    assert!(notice.contains("PH_SYNC_URL"), "{notice}");
+    let error = environment(&bucket[..1]).err().unwrap().to_string();
+    assert!(error.contains("PH_ATTACHMENT_STORAGE=s3"), "{error}");
+    let mut config = Config::default();
+    config.attachments.enabled = false;
+    config.server.limits.platform = Some(ph_api::Platform::Vercel);
+    // A lower limit of the operator stays.
+    config.server.limits.max_body_bytes = 1000;
+    config
+        .server
+        .limits
+        .route_body_bytes
+        .insert("/graphql/r".into(), 9_000_000);
+    config.validate()?;
+    let limits = config.server.limits.on_platform();
+    assert_eq!(limits.max_body_bytes, 1000);
+    assert_eq!(limits.body("/graphql/r"), 4_400_000);
+
+    let (config, _) = environment(&[("PH_SYNC_URL", "sync.example.org/team/")])?;
+    let address = config.server.sync_url.as_deref();
+    assert_eq!(address, Some("https://sync.example.org/team"));
+    assert_eq!(config.platform_notice(), None);
+    for (name, value) in [
+        ("PH_PLATFORM", "cloud"),
+        ("PH_SYNC_URL", "https://user@sync.example.org"),
+        ("PH_SYNC_URL", "https://sync.example.org/graphql/r"),
+    ] {
+        let error = format!("{:#}", environment(&[(name, value)]).err().unwrap());
+        assert!(error.contains(name), "{error}");
+    }
+    Ok(())
+}

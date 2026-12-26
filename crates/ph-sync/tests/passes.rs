@@ -6,7 +6,10 @@ use ph_rt::duty::{Budget, CancellationToken};
 use ph_sdk::{Action, Client, DocumentKey, Reactor, Subject};
 use ph_sync::{Envelope, Page, Poll, Remote, SyncManager, Touch, Touched, Transport};
 use serde_json::json;
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    time::Duration,
+};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -138,5 +141,74 @@ async fn a_part_does_not_end_before_the_peers_agree() -> Result<()> {
     let ended = sync.sync_within(&remote, &Restless, LIMIT, &budget).await;
     let error = ended.unwrap_err().to_string();
     assert!(error.contains("did not stabilize"), "{error}");
+    Ok(())
+}
+
+/// A server with a limit for the bytes of a request and of an answer.
+struct Narrow {
+    peer: ph_sync::LocalPeer,
+    most: usize,
+    refused: AtomicUsize,
+}
+#[async_trait]
+impl Transport for Narrow {
+    async fn touch(&self, touch: Touch) -> Result<Touched> {
+        self.peer.touch(touch).await
+    }
+    async fn poll(&self, poll: Poll) -> Result<Page> {
+        let page = self.peer.poll(poll).await?;
+        let size = json!(page).to_string().len();
+        assert!(size <= self.most, "an answer of {size} bytes");
+        Ok(page)
+    }
+    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+        if json!(envelopes).to_string().len() > self.most {
+            self.refused.fetch_add(1, SeqCst);
+            anyhow::bail!("GraphQL HTTP 413 Payload Too Large");
+        }
+        self.peer.push(envelopes, revision).await
+    }
+}
+
+#[tokio::test]
+async fn pages_keep_to_the_limits_of_a_server() -> Result<()> {
+    const MOST: usize = 100_000;
+    let (hub, near, far) = (client()?, client()?, client()?);
+    let drive = hub.create_named(DRIVE, "Hub").await?.key();
+    let server = SyncManager::new(hub.reactor().clone())
+        .with_request_limit(MOST)
+        .with_answer_limit(MOST);
+    let narrow = Narrow {
+        peer: server.peer(Subject::default()),
+        most: MOST,
+        refused: AtomicUsize::new(0),
+    };
+    let exchange = async |client: &Client, name: &str| {
+        let sync = SyncManager::new(client.reactor().clone());
+        let remote = Remote::drive(name, &drive.document_id);
+        sync.sync(&remote, &narrow, LIMIT).await
+    };
+    exchange(&near, "near").await?;
+    let texts = near.drive(&drive).create(SPRINT, "Texts", None).await?;
+    let goal = |size: usize| Action::new("SET_GOAL", json!({"goal":"x".repeat(size)}));
+    // Together they are far above the limit.
+    for n in 0..20 {
+        near.apply(&texts.key(), goal(20_000 + n)).await?;
+    }
+    let sent = exchange(&near, "near").await?;
+    assert_eq!((sent.pending, sent.dead_letters), (0, 0), "{sent:?}");
+    exchange(&far, "far").await?;
+    let read = far.read().require(&texts.key()).await?;
+    assert_eq!(read.state["global"]["goal"].as_str().unwrap().len(), 20_019);
+    assert_eq!(narrow.refused.load(SeqCst), 0);
+
+    // No page is small enough for this one, and the user hears why.
+    near.apply(&texts.key(), goal(MOST)).await?;
+    let sent = exchange(&near, "near").await?;
+    assert_eq!(sent.dead_letters, 1, "{sent:?}");
+    let sync = SyncManager::new(near.reactor().clone());
+    let state = sync.channels().await?.remove(0);
+    let error = json!(state.dead_letters).to_string();
+    assert!(error.contains("another address"), "{error}");
     Ok(())
 }
