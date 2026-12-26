@@ -2,7 +2,7 @@
 //! A cancelled resolver cannot leave a partial line on the pipe or consume
 //! somebody else's service response. The worker owns no Rust service handles.
 use super::{changes::Watched, *};
-use ph_model_js::{Forwarder, LAST_OUTPUT, LOG_TARGET, Secrets};
+use ph_model_js::{Forwarder, LAST_OUTPUT, LOG_TARGET, LastErrors, Secrets};
 use ph_processors::HandlerFailed;
 use ph_sdk::CancellationToken;
 use std::{
@@ -82,6 +82,7 @@ pub(super) struct Connection {
     checked: Mutex<Option<tokio::time::Instant>>,
     /// Why the process ended, unless the host closed it.
     reason: Arc<OnceLock<String>>,
+    last_errors: LastErrors,
 }
 struct Reply<'a> {
     transport: &'a Connection,
@@ -182,6 +183,7 @@ async fn read(
     database: Option<Arc<Database>>,
     watched: Arc<Watched>,
     writer: mpsc::Sender<Vec<u8>>,
+    gone: &AtomicBool,
 ) -> Result<()> {
     let running = Arc::new(Semaphore::new(4));
     let mut reader = BufReader::new(stdout);
@@ -198,6 +200,11 @@ async fn read(
         );
         let packet: Value = serde_json::from_slice(&frame).context("invalid extension response")?;
         let id = packet["id"].as_u64().context("missing response id")?;
+        // Nobody waits for what a process asked before its end, and the next
+        // try asks for it again.
+        if gone.load(Ordering::Relaxed) && (id == 0 || !packet["call"].is_null()) {
+            continue;
+        }
         if id == 0 && packet["method"] == "watch" {
             watched.update(&packet)?;
             continue;
@@ -274,6 +281,7 @@ impl Connection {
         let heap = options.heap_mb;
         let extension = entry.export.clone();
         let log = options.forwarder(&package, &extension);
+        let last_errors = log.last_errors();
         let output = child.stderr.take().map(|e| tokio::spawn(forward(e, log)));
         let (writer, rx) = mpsc::channel(32);
         let process_writer = writer.clone();
@@ -305,16 +313,39 @@ impl Connection {
             },
             checked: Mutex::new(None),
             reason: reason.clone(),
+            last_errors,
         });
         let session = Arc::downgrade(&data);
         tokio::spawn(async move {
+            let gone = AtomicBool::new(false);
+            let reading = read(
+                stdout,
+                limit,
+                routes.clone(),
+                database,
+                watched,
+                process_writer,
+                &gone,
+            );
+            tokio::pin!(reading);
+            let mut unread = true;
             let failure = tokio::select! {
                 _=stop.cancelled()=>None,
                 status=child.wait()=>status.ok().map(|s|describe(s,heap)),
-                result=read(stdout,limit,routes.clone(),database,watched,process_writer)=>result.err().map(|e|e.to_string()),
+                result=&mut reading=>{
+                    unread = false;
+                    result.err().map(|e|e.to_string())
+                }
                 result=write(stdin,rx)=>result.err().map(|e|e.to_string()),
             };
+            let stopped = stop.is_cancelled();
             stop.cancel();
+            // The process can end right after an answer. The host then learns
+            // both at once, and the answer still waits in the pipe.
+            if unread && !stopped {
+                gone.store(true, Ordering::Relaxed);
+                let _ = tokio::time::timeout(LAST_OUTPUT, &mut reading).await;
+            }
             let closing = session
                 .upgrade()
                 .is_none_or(|s| s.closing.load(Ordering::Relaxed));
@@ -326,14 +357,16 @@ impl Connection {
                     _ => failure,
                 });
             }
-            lock(&routes).clear();
             let _ = child.kill().await;
+            if reason.get().is_some()
+                && let Some(output) = output
+            {
+                // Its last words explain the reason.
+                let _ = tokio::time::timeout(LAST_OUTPUT, output).await;
+            }
+            lock(&routes).clear();
             ended.cancel();
             if let Some(reason) = reason.get() {
-                // Its last words explain the reason.
-                if let Some(output) = output {
-                    let _ = tokio::time::timeout(LAST_OUTPUT, output).await;
-                }
                 tracing::error!(target: LOG_TARGET, package, extension,
                     "the process of the package ended: {reason}");
                 if let Some(crashed) = crashed {
@@ -398,7 +431,7 @@ impl Connection {
         self.writer
             .send(frame)
             .await
-            .map_err(|_| lost("extension disconnected"))
+            .map_err(|_| self.ended_before_the_answer())
     }
 
     /// Ask the process for a sign of life. Its streams share one question.
@@ -602,7 +635,7 @@ impl Connection {
             .writer
             .reserve()
             .await
-            .map_err(|_| lost("extension disconnected"))?;
+            .map_err(|_| self.ended_before_the_answer())?;
         // The HTTP route has already limited its own body. A webhook sends it
         // twice, as base64 and parsed, where an escape takes up to six bytes.
         let text = |value: &Value| value.as_str().map_or(0, str::len);
@@ -637,7 +670,7 @@ impl Connection {
         {
             let mut routes = lock(&self.routes);
             if !self.alive() {
-                return Err(lost("extension is closed"));
+                return Err(self.ended_before_the_answer());
             }
             ensure!(
                 stream || routes.values().filter(|route| !route.stream).count() < MAX_CALLS,
@@ -734,9 +767,19 @@ impl Connection {
                 return Ok(value);
             }
         }
-        match self.reason.get() {
-            Some(reason) => Err(lost(&format!("the process of the package ended: {reason}"))),
-            None => Err(lost("extension worker closed")),
+        Err(self.ended_before_the_answer())
+    }
+    /// A client reads the first text. The output of the package is only for
+    /// the operator, because it can name files and values.
+    fn ended_before_the_answer(&self) -> anyhow::Error {
+        let Some(reason) = self.reason.get() else {
+            return lost("the server closed the process of the package before it answered");
+        };
+        let message = format!("the process of the package ended: {reason}");
+        match self.last_errors.text() {
+            output if output.is_empty() => lost(&message),
+            output => anyhow::anyhow!("its last output was: {output}")
+                .context(ph_api::Consequence(message)),
         }
     }
 }

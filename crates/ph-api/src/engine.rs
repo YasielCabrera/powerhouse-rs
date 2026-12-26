@@ -611,8 +611,9 @@ impl Refusal {
                     Some(ModelError::Host(_) | ModelError::Stopped(_) | ModelError::TimedOut(_))
                 )
             });
+            let reported = host || error.is::<Consequence>();
             return Self {
-                unexpected: hidden && !host,
+                unexpected: hidden && !reported,
                 ..Self::new(INTERNAL, message)
             };
         };

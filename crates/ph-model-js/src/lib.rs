@@ -10,7 +10,7 @@ mod quickjs;
 mod secrets;
 mod worker;
 pub use host::decode_reply;
-pub use output::{Forwarder, LAST_OUTPUT, LOG_TARGET, Output};
+pub use output::{Forwarder, LAST_OUTPUT, LOG_TARGET, LastErrors, Output};
 #[cfg(feature = "quickjs")]
 pub use quickjs::{QuickJsOptions, load_bundle};
 pub use secrets::Secrets;

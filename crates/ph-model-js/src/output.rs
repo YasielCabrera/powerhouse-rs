@@ -3,7 +3,9 @@
 //! it cannot look like another line of the log.
 use crate::{NodeOptions, Secrets};
 use std::{
+    collections::VecDeque,
     process::Stdio,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -13,6 +15,9 @@ pub const LOG_TARGET: &str = "package";
 pub const LAST_OUTPUT: Duration = Duration::from_millis(250);
 /// The longest line in the log, in bytes.
 const LINE: usize = 8 * 1024;
+/// The last lines of a process that explain its end, and their length.
+const LAST_LINES: usize = 12;
+const LAST_LINE: usize = 400;
 /// How many lines a process can write at once, and then in each second.
 const BURST: f64 = 500.0;
 const RATE: f64 = 100.0;
@@ -38,6 +43,27 @@ enum Level {
     Error,
 }
 
+/// The last errors that a process wrote, for the reason of its end.
+#[derive(Clone, Default)]
+pub struct LastErrors(Arc<Mutex<VecDeque<String>>>);
+
+impl LastErrors {
+    fn push(&self, text: &str) {
+        let mut text = text.to_owned();
+        shorten(&mut text, LAST_LINE);
+        let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if lines.len() == LAST_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(text);
+    }
+    /// Empty if the process wrote none, or if nobody may read its output.
+    pub fn text(&self) -> String {
+        let lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        lines.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
 /// Takes the error stream of one process, which `loader.mjs` fills.
 pub struct Forwarder {
     output: Output,
@@ -49,6 +75,7 @@ pub struct Forwarder {
     allowance: f64,
     refilled: Instant,
     lossy: bool,
+    last: LastErrors,
 }
 
 impl NodeOptions {
@@ -70,11 +97,15 @@ impl NodeOptions {
             allowance: BURST,
             refilled: Instant::now(),
             lossy: false,
+            last: LastErrors::default(),
         }
     }
 }
 
 impl Forwarder {
+    pub fn last_errors(&self) -> LastErrors {
+        self.last.clone()
+    }
     pub fn push(&mut self, mut bytes: &[u8]) {
         while let Some(end) = bytes.iter().position(|b| *b == b'\n') {
             self.extend(&bytes[..end]);
@@ -127,6 +158,9 @@ impl Forwarder {
         }
         if text.trim().is_empty() {
             return;
+        }
+        if matches!(level, Level::Error) {
+            self.last.push(&text);
         }
         if self.output == Output::Print {
             eprintln!("{} {}: {text}", self.package, self.extension);
