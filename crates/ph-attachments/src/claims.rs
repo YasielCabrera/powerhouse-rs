@@ -2,7 +2,7 @@
 //! the hash that it announced and a key for its account. They change in the
 //! same commit as the reservation. The reservations keep their own format, so
 //! an earlier version of the server can open the store.
-use crate::{Error, Header, Pending, RESERVATION, Service, Status, hash};
+use crate::{Error, Header, Pending, RESERVATION, Service, Status, duty::Page, hash};
 use anyhow::{Context, Result};
 use ph_sdk::Subject;
 use ph_store::{Commit, Entry};
@@ -253,46 +253,45 @@ impl Service {
         Ok(())
     }
     /// An earlier version removes a reservation without its keys.
-    pub(crate) async fn sweep_claims(&self, now: i64) -> Result<()> {
+    pub(crate) async fn sweep_claims(
+        &self,
+        now: i64,
+        after: Option<String>,
+        rows: u32,
+    ) -> Result<Page> {
         let store = self.reactor.store();
-        let mut after = None::<String>;
-        loop {
-            let page = store.scan(CLAIMS, "", after.as_deref(), PAGE).await?;
-            let mut stale = vec![];
-            for row in &page {
-                let claim: Claim = serde_json::from_value(row.value.clone())?;
-                if parse_millis(&claim.expires)? <= now {
-                    let id = row.key.rsplit('/').next().context("invalid claim")?;
-                    stale.push((id, row));
-                }
+        let page = store.scan(CLAIMS, "", after.as_deref(), rows).await?;
+        let mut stale = vec![];
+        for row in &page {
+            let claim: Claim = serde_json::from_value(row.value.clone())?;
+            if parse_millis(&claim.expires)? <= now {
+                let id = row.key.rsplit('/').next().context("invalid claim")?;
+                stale.push((id, row));
             }
-            let ids: Vec<_> = stale.iter().map(|(id, _)| *id).collect();
-            let live: BTreeSet<_> = store
-                .lookup(RESERVATION, &ids)
-                .await?
-                .into_iter()
-                .map(|row| row.key)
-                .collect();
-            for (id, row) in stale {
-                if live.contains(id) {
-                    continue;
-                }
-                let mut batch = Commit::default();
-                batch
-                    .guard(CLAIMS, &row.key, row.revision)
-                    .delete(CLAIMS, &row.key);
-                match store.commit(batch).await {
-                    Err(error) if error.is_conflict() => {}
-                    result => {
-                        result?;
-                    }
-                }
-            }
-            if page.len() < PAGE as usize {
-                return Ok(());
-            }
-            after = page.last().map(|row| row.key.clone());
         }
+        let ids: Vec<_> = stale.iter().map(|(id, _)| *id).collect();
+        let live: BTreeSet<_> = store
+            .lookup(RESERVATION, &ids)
+            .await?
+            .into_iter()
+            .map(|row| row.key)
+            .collect();
+        for (id, row) in stale {
+            if live.contains(id) {
+                continue;
+            }
+            let mut batch = Commit::default();
+            batch
+                .guard(CLAIMS, &row.key, row.revision)
+                .delete(CLAIMS, &row.key);
+            match store.commit(batch).await {
+                Err(error) if error.is_conflict() => {}
+                result => {
+                    result?;
+                }
+            }
+        }
+        Ok(Page::of(&page, rows))
     }
 }
 

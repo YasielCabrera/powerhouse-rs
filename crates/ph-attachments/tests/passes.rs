@@ -1,0 +1,118 @@
+//! The clean-up in passes of one item, each perhaps in a new process.
+mod store;
+use anyhow::Result;
+use ph_attachments::{Options, Service};
+use ph_rt::{
+    duty::{Budget, Duty, Next},
+    time::{Duration, SystemTime},
+};
+use ph_sdk::{Reactor, Registry, Subject};
+use ph_store::Store;
+use std::sync::Arc;
+use store::TestStore;
+
+fn user() -> Subject {
+    Subject {
+        address: Some("0xa".into()),
+        key: None,
+    }
+}
+fn service(store: &Arc<TestStore>) -> Result<Service> {
+    let reactor = Reactor::builder(Registry::new())
+        .store(store.clone())
+        .build()?;
+    Ok(Service::memory(reactor))
+}
+fn duty(service: &Service, name: &str) -> Arc<dyn Duty> {
+    let mut duties = service.duties().into_iter();
+    duties.find(|duty| duty.name() == name).unwrap()
+}
+async fn passes(duty: &dyn Duty) -> Result<(usize, Next)> {
+    let mut count = 0;
+    loop {
+        count += 1;
+        assert!(count < 200, "it does not end");
+        let next = duty.pass(&Budget::new(1, 1)).await?;
+        if next != Next::Now {
+            return Ok((count, next));
+        }
+    }
+}
+fn seconds(next: Next) -> u64 {
+    let wait = next.at().unwrap().duration_since(SystemTime::now());
+    wait.unwrap_or_default().as_secs()
+}
+
+async fn rows(store: &TestStore, namespaces: &[&str]) -> Result<Vec<String>> {
+    let mut found = vec![];
+    for namespace in namespaces {
+        let page = store.scan(namespace, "", None, 99).await?;
+        found.extend(page.into_iter().map(|row| row.key));
+    }
+    Ok(found)
+}
+
+#[tokio::test]
+async fn expired_reservations_end_in_small_passes() -> Result<()> {
+    const ALL: &[&str] = &["attachments.reservations", "attachments.claims"];
+    let store = Arc::new(TestStore::default());
+    let mut service = service(&store)?;
+    let plain = || Options::new("note.txt", "text/plain");
+    let kept = service.reserve(&user(), plain()).await?;
+    let before = rows(&store, ALL).await?;
+    service.ttl_seconds = 0;
+    for _ in 0..4 {
+        service.reserve(&user(), plain()).await?;
+    }
+    let sweeper = duty(&service, "powerhouse/attachments");
+    let (count, next) = passes(&*sweeper).await?;
+    assert!(count > 4, "{count} passes are no small steps");
+    assert_eq!(rows(&store, ALL).await?, before);
+    // The loop without a budget finds nothing else.
+    assert_eq!(service.sweep().await?, 0);
+    // The other one ends in an hour, and nothing happens before.
+    assert!((3500..=3600).contains(&seconds(next)));
+
+    // A shorter one wakes the sweep.
+    service.ttl_seconds = 300;
+    service.reserve(&user(), plain()).await?;
+    tokio::time::timeout(Duration::from_secs(5), sweeper.woken()).await?;
+    let (count, next) = passes(&*sweeper).await?;
+    assert_eq!(count, 1);
+    assert!((200..=300).contains(&seconds(next)));
+    service.cancel(&user(), &kept.reservation_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unused_files_go_in_small_passes() -> Result<()> {
+    let store = Arc::new(TestStore::default());
+    let mut service = service(&store)?;
+    service.unused_days = 1;
+    let unused = "powerhouse/attachments/unused";
+    let mut hashes = vec![];
+    for n in 0..4 {
+        let options = Options::new("note.txt", "text/plain");
+        let id = service.reserve(&user(), options).await?.reservation_id;
+        let upload = service.put(&user(), &id, format!("{n}").into()).await?;
+        hashes.push(upload.hash);
+    }
+    passes(&*duty(&service, unused)).await?;
+    store.pass_days(2);
+    let first = duty(&service, unused);
+    for _ in 0..6 {
+        assert_eq!(first.pass(&Budget::new(1, 1)).await?, Next::Now);
+    }
+    // Nobody else begins now. The end of a server gives the work back.
+    assert_eq!(service.remove_unused().await?, None);
+    first.close().await?;
+    let (count, next) = passes(&*duty(&service, unused)).await?;
+    assert!(count > 6, "{count} passes are no small steps");
+    assert!(seconds(next) > 3500);
+    for hash in &hashes {
+        assert!(service.stat(hash).await.is_err());
+    }
+    assert_eq!(rows(&store, &["attachments.unused"]).await?, [""; 0]);
+    assert_eq!(service.remove_unused().await?, Some(0));
+    Ok(())
+}

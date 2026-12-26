@@ -5541,6 +5541,7 @@ dependencies = [
  "ph-examples",
  "ph-http",
  "ph-identity",
+ "ph-rt",
  "ph-sdk",
  "ph-store",
  "ph-sync",

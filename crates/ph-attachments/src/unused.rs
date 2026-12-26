@@ -8,6 +8,7 @@
 //! erasure of the document ends the use.
 use crate::{HEADER, Header, OWNERS, ObjectStoreExt, Path, Service, Status};
 use anyhow::{Context, Result, ensure};
+use ph_rt::duty::Budget;
 use ph_store::{Commit, Entry, Lease};
 use ph_wire::parse_millis;
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ const LEASE: &str = "attachments.unused";
 const LEASE_MS: u64 = 10 * 60_000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const PAGE: u32 = 512;
-const REMOVALS: usize = 64;
+const REMOVALS: u32 = 64;
 
 /// Accepted or received operations that are not in the history yet, and what
 /// workflow runs can still read. A name in one of them keeps the file.
@@ -68,38 +69,122 @@ fn names(value: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+/// A removal on its way. It has the lease until `Service::end_removal`.
+pub(crate) struct Removal {
+    lease: Lease,
+    stage: Stage,
+    /// The files whose time is over.
+    due: Vec<String>,
+    removed: usize,
+}
+enum Stage {
+    Names,
+    Watch {
+        after: Option<String>,
+        erased: BTreeSet<String>,
+    },
+    Files,
+}
+pub(crate) enum Start {
+    /// The option is off, and no file is left from an earlier removal.
+    Nothing,
+    /// Another server does it, or stopped in the middle of it.
+    Elsewhere,
+    Begun(Removal),
+}
+
 impl Service {
     /// Remove the files that no document used during `unused_days`. A pass
     /// starts to watch new files, so the first removal comes after that time.
     /// None if another server does it, or stopped in the middle of it. Without
     /// the option this only returns the files of an interrupted removal.
     pub async fn remove_unused(&self) -> Result<Option<usize>> {
-        if self.unused_days == 0 && self.closed_files().await?.is_empty() {
-            return Ok(Some(0));
-        }
-        let store = self.reactor.store();
-        let owner = uuid::Uuid::new_v4().to_string();
-        let mut lease = match store.acquire_lease(LEASE, &owner, LEASE_MS).await {
-            Err(error) if error.is_conflict() => return Ok(None),
-            lease => lease?,
+        let mut removal = match self.start_removal().await? {
+            Start::Nothing => return Ok(Some(0)),
+            Start::Elsewhere => return Ok(None),
+            Start::Begun(removal) => removal,
         };
-        let removed = self.remove_unused_with(&mut lease).await;
-        let released = store.release_lease(&lease).await;
+        let budget = Budget::unlimited();
+        let removed = async {
+            while !self.remove_some(&mut removal, &budget).await? {}
+            anyhow::Ok(removal.removed)
+        }
+        .await;
+        let released = self.end_removal(&removal).await;
         let removed = removed?;
         released?;
         Ok(Some(removed))
     }
-    async fn remove_unused_with(&self, lease: &mut Lease) -> Result<usize> {
-        let mut due = self.closed_files().await?;
-        if self.unused_days > 0 {
-            self.read_names(lease).await?;
-            due.extend(self.watch(lease).await?);
+    pub(crate) async fn start_removal(&self) -> Result<Start> {
+        if self.unused_days == 0 && self.closed_files().await?.is_empty() {
+            return Ok(Start::Nothing);
         }
-        let mut removed = 0;
-        for hashes in due.chunks(REMOVALS) {
-            removed += self.remove_files(hashes, lease).await?;
+        let store = self.reactor.store();
+        let owner = uuid::Uuid::new_v4().to_string();
+        let lease = match store.acquire_lease(LEASE, &owner, LEASE_MS).await {
+            Err(error) if error.is_conflict() => return Ok(Start::Elsewhere),
+            lease => lease?,
+        };
+        let mut removal = Removal {
+            lease,
+            stage: match self.unused_days {
+                0 => Stage::Files,
+                _ => Stage::Names,
+            },
+            due: vec![],
+            removed: 0,
+        };
+        match self.closed_files().await {
+            Ok(closed) => removal.due = closed,
+            Err(error) => {
+                let _ = self.end_removal(&removal).await;
+                return Err(error);
+            }
         }
-        Ok(removed)
+        Ok(Start::Begun(removal))
+    }
+    pub(crate) async fn end_removal(&self, removal: &Removal) -> Result<()> {
+        let store = self.reactor.store();
+        Ok(store.release_lease(&removal.lease).await?)
+    }
+    /// The next step of a removal: a page of operations, a page of files, or
+    /// the deletion of some files. True after the last one. The deletion reads
+    /// everything that waits, so its reads can be more than the budget.
+    pub(crate) async fn remove_some(&self, removal: &mut Removal, budget: &Budget) -> Result<bool> {
+        let lease = &mut removal.lease;
+        budget.item();
+        match &mut removal.stage {
+            Stage::Names => {
+                let rows = budget.page(256);
+                budget.rows(rows as usize);
+                if !self.read_page(lease, rows).await? {
+                    removal.stage = Stage::Watch {
+                        after: None,
+                        erased: self.erased().await?,
+                    };
+                }
+            }
+            Stage::Watch { after, erased } => {
+                let rows = budget.page(PAGE);
+                budget.rows(rows as usize);
+                let from = after.take();
+                let last = self.watch(lease, from, erased, rows, &mut removal.due);
+                match last.await? {
+                    None => removal.stage = Stage::Files,
+                    last => *after = last,
+                }
+            }
+            Stage::Files => {
+                let count = (budget.page(REMOVALS) as usize).min(removal.due.len());
+                budget.rows(count);
+                let hashes: Vec<_> = removal.due.drain(..count).collect();
+                if !hashes.is_empty() {
+                    removal.removed += self.remove_files(&hashes, lease).await?;
+                }
+                return Ok(removal.due.is_empty());
+            }
+        }
+        Ok(false)
     }
     /// Files that an interrupted pass was about to remove.
     async fn closed_files(&self) -> Result<Vec<String>> {
@@ -121,14 +206,19 @@ impl Service {
     }
     /// Read the operations since the last call. The first call reads all.
     async fn read_names(&self, lease: &mut Lease) -> Result<()> {
+        while self.read_page(lease, 256).await? {}
+        Ok(())
+    }
+    /// Whether there can be more operations after this page.
+    async fn read_page(&self, lease: &mut Lease, rows: u32) -> Result<bool> {
         let store = self.reactor.store();
         loop {
             self.renew(lease).await?;
             let record = store.get(CURSOR, "feed").await?;
             let after = record.value.and_then(|v| v.as_u64()).unwrap_or(0);
-            let events = store.feed(after, 256).await?;
+            let events = store.feed(after, rows).await?;
             let Some(last) = events.last() else {
-                return Ok(());
+                return Ok(false);
             };
             let mut batch = Commit::default();
             batch
@@ -161,9 +251,7 @@ impl Service {
                 Err(error) if error.is_conflict() => continue,
                 result => result?,
             };
-            if events.len() < 256 {
-                return Ok(());
-            }
+            return Ok(events.len() >= rows as usize);
         }
     }
     async fn erased(&self) -> Result<BTreeSet<String>> {
@@ -187,66 +275,66 @@ impl Service {
             }
         }
     }
-    /// Note since when each file has no use. Returns those whose time is over.
-    async fn watch(&self, lease: &mut Lease) -> Result<Vec<String>> {
+    /// Note since when each file of a page has no use, and collect those whose
+    /// time is over. Returns where the next page begins.
+    async fn watch(
+        &self,
+        lease: &mut Lease,
+        after: Option<String>,
+        erased: &BTreeSet<String>,
+        rows: u32,
+        due: &mut Vec<String>,
+    ) -> Result<Option<String>> {
         let store = self.reactor.store();
-        let erased = self.erased().await?;
-        let mut due = vec![];
-        let mut after = None::<String>;
-        loop {
-            self.renew(lease).await?;
-            let page = store.scan(HEADER, "", after.as_deref(), PAGE).await?;
-            let Some(last) = page.last().map(|row| row.key.clone()) else {
-                return Ok(due);
-            };
-            let used = self.used(after.as_deref(), &last, &erased).await?;
-            let hashes: Vec<_> = page.iter().map(|row| row.key.as_str()).collect();
-            let noted = store.lookup(UNUSED, &hashes).await?;
-            let noted: BTreeMap<_, _> = noted
-                .into_iter()
-                .map(|row| (row.key.clone(), row))
-                .collect();
-            let now = store.now_ms().await?;
-            for row in &page {
-                let header: Header = serde_json::from_value(row.value.clone())?;
-                let used = used.contains(&row.key);
-                let mut batch = Commit::default();
-                batch.fence(lease);
-                match noted.get(&row.key) {
-                    _ if header.status != Status::Available => continue,
-                    None if used => continue,
-                    None => {
-                        let (since, removing) = (now, false);
-                        batch.put(UNUSED, &row.key, json!(Unused { since, removing }));
-                    }
-                    Some(note) => {
-                        let unused: Unused = serde_json::from_value(note.value.clone())?;
-                        if unused.removing {
-                            continue;
-                        }
-                        if !used {
-                            if self.is_due(&header, unused.since, now)? {
-                                due.push(row.key.clone());
-                            }
-                            continue;
-                        }
-                        batch
-                            .guard(UNUSED, &note.key, note.revision)
-                            .delete(UNUSED, &note.key);
-                    }
+        self.renew(lease).await?;
+        let page = store.scan(HEADER, "", after.as_deref(), rows).await?;
+        let Some(last) = page.last().map(|row| row.key.clone()) else {
+            return Ok(None);
+        };
+        let used = self.used(after.as_deref(), &last, erased).await?;
+        let hashes: Vec<_> = page.iter().map(|row| row.key.as_str()).collect();
+        let noted = store.lookup(UNUSED, &hashes).await?;
+        let noted: BTreeMap<_, _> = noted
+            .into_iter()
+            .map(|row| (row.key.clone(), row))
+            .collect();
+        let now = store.now_ms().await?;
+        for row in &page {
+            let header: Header = serde_json::from_value(row.value.clone())?;
+            let used = used.contains(&row.key);
+            let mut batch = Commit::default();
+            batch.fence(lease);
+            match noted.get(&row.key) {
+                _ if header.status != Status::Available => continue,
+                None if used => continue,
+                None => {
+                    let (since, removing) = (now, false);
+                    batch.put(UNUSED, &row.key, json!(Unused { since, removing }));
                 }
-                match store.commit(batch).await {
-                    Err(error) if error.is_conflict() => {}
-                    result => {
-                        result?;
+                Some(note) => {
+                    let unused: Unused = serde_json::from_value(note.value.clone())?;
+                    if unused.removing {
+                        continue;
                     }
+                    if !used {
+                        if self.is_due(&header, unused.since, now)? {
+                            due.push(row.key.clone());
+                        }
+                        continue;
+                    }
+                    batch
+                        .guard(UNUSED, &note.key, note.revision)
+                        .delete(UNUSED, &note.key);
                 }
             }
-            if page.len() < PAGE as usize {
-                return Ok(due);
+            match store.commit(batch).await {
+                Err(error) if error.is_conflict() => {}
+                result => {
+                    result?;
+                }
             }
-            after = Some(last);
         }
+        Ok((page.len() >= rows as usize).then_some(last))
     }
     /// Somebody who read the file lately can still need it.
     fn is_due(&self, header: &Header, since: u64, now: u64) -> Result<bool> {

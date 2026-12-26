@@ -3,6 +3,7 @@
 mod archive;
 pub use archive::is_unusable;
 mod claims;
+mod duty;
 mod http;
 mod packages;
 pub use packages::{PackageAttachments, Streams};
@@ -76,6 +77,7 @@ pub struct Service {
     /// The folder of `objects`, if they are files.
     root: Option<std::path::PathBuf>,
     staging_failed: Arc<std::sync::atomic::AtomicBool>,
+    due: duty::Due,
     #[cfg(feature = "s3")]
     direct: Option<s3::direct::Direct>,
     replication: Arc<std::sync::Mutex<std::collections::BTreeMap<String, TransferReport>>>,
@@ -117,6 +119,7 @@ impl Service {
             objects,
             root: None,
             staging_failed: Default::default(),
+            due: Default::default(),
             #[cfg(feature = "s3")]
             direct: None,
             replication: Default::default(),
@@ -194,11 +197,12 @@ impl Service {
         room.take(options.size_bytes.unwrap_or(0))?;
         drop(room);
         let now = self.reactor.store().now_ms().await? as i64;
+        let expires = now + i64::from(self.ttl_seconds) * 1000;
         let reservation = Reservation {
             reservation_id: uuid::Uuid::new_v4().to_string(),
             reference: options.client_hash.as_deref().map(reference).transpose()?,
             created_at_utc: millis_iso(now)?,
-            expires_at_utc: millis_iso(now + i64::from(self.ttl_seconds) * 1000)?,
+            expires_at_utc: millis_iso(expires)?,
             options,
         };
         let pending = Pending {
@@ -216,6 +220,8 @@ impl Service {
             commit.put(s3::direct::CLEANUP, id, json!(expires));
         }
         self.admit(&pending, commit).await?;
+        // Nobody tells this server about the end of a direct upload.
+        self.due.expires(if direct { now } else { expires }, now);
         Ok(pending.reservation)
     }
     async fn pending(&self, user: &Subject, id: &str) -> Result<(u64, Pending)> {
@@ -239,54 +245,6 @@ impl Service {
         pending.remove(&mut commit);
         self.reactor.store().commit(commit).await?;
         Ok(())
-    }
-    pub async fn sweep(&self) -> Result<usize> {
-        let mut count = 0;
-        let mut after = None;
-        let now = self.reactor.store().now_ms().await? as i64;
-        loop {
-            let page = self
-                .reactor
-                .store()
-                .scan(RESERVATION, "", after.as_deref(), 512)
-                .await?;
-            let done = page.len() < 512;
-            self.claim_page(&page).await?;
-            for record in page {
-                after = Some(record.key.clone());
-                let pending: Pending = serde_json::from_value(record.value)?;
-                #[cfg(feature = "s3")]
-                if pending.direct
-                    && self.direct.is_some()
-                    && self
-                        .finish_direct(&pending, record.revision)
-                        .await?
-                        .is_some()
-                {
-                    count += 1;
-                    continue;
-                }
-                if parse_millis(&pending.reservation.expires_at_utc)? <= now {
-                    let mut commit = Commit::default();
-                    commit.guard(RESERVATION, &record.key, record.revision);
-                    pending.remove(&mut commit);
-                    match self.reactor.store().commit(commit).await {
-                        Err(e) if e.is_conflict() => continue,
-                        Err(e) => return Err(e.into()),
-                        Ok(_) => count += 1,
-                    }
-                }
-            }
-            if done {
-                self.sweep_claims(now).await?;
-                #[cfg(feature = "s3")]
-                if self.direct.is_some() {
-                    self.cleanup_incoming(now).await?;
-                }
-                self.sweep_staging().await;
-                return Ok(count);
-            }
-        }
     }
     pub async fn put(&self, user: &Subject, id: &str, data: Bytes) -> Result<Upload> {
         self.upload(user, id, futures::stream::once(async { Ok(data) }))
