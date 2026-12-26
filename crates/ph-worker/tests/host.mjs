@@ -258,26 +258,6 @@ await check("A deep document is refused", OPEN, async (host) => {
   assert.equal((await host.usage()).number, number, "the object ended");
 });
 
-await check("A WebSocket gets a clear answer", OPEN, async (host) => {
-  const upgrade = request(host.server.url + "/graphql/subscriptions", {
-    headers: {
-      connection: "Upgrade",
-      upgrade: "websocket",
-      "sec-websocket-version": "13",
-      "sec-websocket-key": "AAAAAAAAAAAAAAAAAAAAAA==",
-      "sec-websocket-protocol": "graphql-transport-ws",
-    },
-  });
-  upgrade.end();
-  const signal = AbortSignal.timeout(10_000);
-  const [answer] = await once(upgrade, "response", { signal });
-  let text = "";
-  for await (const block of answer) text += block;
-  assert.equal(answer.statusCode, 501, text);
-  const { code } = JSON.parse(text).errors[0].extensions;
-  assert.equal(code, "WEBSOCKET_NOT_SUPPORTED");
-});
-
 await check("Two Workers keep a drive in sync", OPEN, async (office) => {
   const parent = await drive(office);
   const id = await office.create({ parent });
@@ -321,13 +301,17 @@ const quietAfterStream = check(
     await until("the end of the work", quiet);
     const stop = new AbortController();
     const stream = await listen(host, { signal: stop.signal });
-    assert.equal(await quiet(), false);
+    // The place is taken, and the object can sleep nevertheless.
+    await until("a quiet object with a stream", quiet);
     const next = await host.fetch("/graphql/stream", SUBSCRIBE);
     assert.equal(next.status, 503);
     assert.match(await next.text(), /TOO_MANY_STREAMS/);
     stop.abort();
     await stream.end;
-    await until("the end of the stream", quiet);
+    // Only a write shows the Worker in front that the client left.
+    await until("the end of the stream", async () => {
+      return (await host.usage()).sockets === 0;
+    });
     const again = new AbortController();
     await listen(host, { signal: again.signal });
     again.abort();

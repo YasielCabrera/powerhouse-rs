@@ -1,7 +1,7 @@
 // What the tests of the Worker share. Each check has a process of workerd and
 // a disk of its own.
 import { once } from "node:events";
-import { globSync, mkdtempSync, rmSync } from "node:fs";
+import { globSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -91,6 +91,11 @@ export class Host {
   async text(path) {
     return (await this.fetch(path)).text();
   }
+  /** All bytes on the disk. The server must not run. */
+  bytes() {
+    const files = globSync("**/*.sqlite*", { cwd: this.disk });
+    return Buffer.concat(files.map((f) => readFileSync(join(this.disk, f))));
+  }
   /** The jobs on the disk that did not end. The server must not run. */
   waiting() {
     const files = globSync("**/*.sqlite", { cwd: this.disk });
@@ -172,8 +177,8 @@ export async function drive(host) {
   return created.createEmptyDocument.id;
 }
 
-/** A service that confirms the credential of one account. */
-export async function renown(run) {
+/** An account with a credential. Its token names the credential. */
+async function account() {
   const wallet = privateKeyToAccount(generatePrivateKey());
   const keys = await new RenownCryptoBuilder()
     .withKeyPairStorage(new MemoryKeyStorage())
@@ -185,16 +190,30 @@ export async function renown(run) {
     app: "Member",
     appId: keys.did,
   });
-  const server = createServer((_, answer) => {
-    answer.writeHead(200, { "content-type": "application/json" });
-    answer.end(JSON.stringify({ credential }));
+  const { address } = wallet;
+  const token = async (expiresIn = 300) =>
+    `Bearer ${await keys.getBearerToken(address, { expiresIn })}`;
+  return { address, credential, token };
+}
+/** A service that confirms the credentials of two accounts. It forgets the
+ * first one when `service.revoked` is true. */
+export async function renown(run) {
+  const [first, second] = await Promise.all([account(), account()]);
+  const service = { revoked: false, first, second };
+  const server = createServer((request, answer) => {
+    const asked = new URL(request.url, "http://x").searchParams.get("address");
+    const is = ({ address }) => address.toLowerCase() === asked?.toLowerCase();
+    const found = is(second) ? second : first;
+    const gone = found === first && service.revoked;
+    answer.writeHead(gone ? 404 : 200, { "content-type": "application/json" });
+    const { credential } = found;
+    answer.end(JSON.stringify(gone ? {} : { credential }));
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   try {
     const url = `http://127.0.0.1:${server.address().port}`;
-    const token = await keys.getBearerToken(wallet.address, { expiresIn: 300 });
-    await run(url, wallet.address, `Bearer ${token}`);
+    await run(url, first.address, await first.token(), service);
   } finally {
     server.closeAllConnections();
     server.close();

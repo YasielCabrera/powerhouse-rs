@@ -2,18 +2,19 @@
 use crate::{
     alarm::{Armed, Timer},
     exchange, log,
+    sockets::Sockets,
     work::{Work, was_cut},
 };
 use anyhow::{Context, Result, anyhow};
 use axum::{
     Router,
     body::Body,
-    extract::Request,
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures::StreamExt;
-use js_sys::{Function, Reflect};
+use futures::{StreamExt, future::join_all};
+use js_sys::{Array, Function, Reflect};
+use ph_api::socket::{ByHost, Connection, Events};
 use ph_rt::duty::{Budget, Changes, Duty, Next};
 use ph_runtime::{AppKey, Runtime};
 use ph_sdk::{
@@ -30,7 +31,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -38,10 +39,13 @@ use wasm_bindgen_futures::JsFuture;
 /// The names of the bindings, for messages.
 const KEY: &str = "PH_RENOWN_PRIVATE_KEY";
 const ACCOUNT: &str = "PH_ACCOUNT_CREDENTIAL";
-/// The largest request body, if the settings have no other. An object has 128
-/// MB, and a request needs several times the size of its body. So the usual
-/// 50 MiB would let one request end the object.
+/// The largest request body and WebSocket message, if the settings have no
+/// other. An object has 128 MB, and a request needs several times the size of
+/// its body. So the usual 50 MiB would let one request end the object.
 const BODY: usize = 4 * 1024 * 1024;
+/// The Worker in front gets the ticket of an event stream in this header, and
+/// sends it back to open the socket for it. It removes the header of a caller.
+const STREAM: &str = "ph-stream";
 
 #[wasm_bindgen]
 extern "C" {
@@ -64,6 +68,13 @@ extern "C" {
     /// The work that ran at that moment.
     #[wasm_bindgen(method, getter)]
     fn work(this: &Host) -> Option<String>;
+    /// The sockets that are open at the start, as pairs of a name and a socket.
+    #[wasm_bindgen(method, getter)]
+    pub fn sockets(this: &Host) -> Array;
+    /// Make a pair of sockets. The platform holds the second one under this
+    /// name while the object sleeps.
+    #[wasm_bindgen(method)]
+    pub fn accept(this: &Host, name: &str) -> Array;
 }
 
 /// A Switchboard on the storage of one Durable Object.
@@ -73,13 +84,14 @@ pub struct Server {
     timer: Arc<Timer>,
     runtime: Runtime,
     router: Router,
-    /// One place for each event stream, because each keeps the object awake.
-    streams: Arc<Semaphore>,
+    sockets: Arc<Sockets>,
     /// Absent while a call of [`Server::work`] has it.
     work: RefCell<Option<Work>>,
     /// Something happened since the last round of the work began.
     more: Cell<bool>,
-    /// The duties of the tests.
+    /// The bodies that are open while their query or mutation runs.
+    bodies: RefCell<Vec<oneshot::Receiver<()>>>,
+    /// The duties of this crate and of the tests.
     extra: Extra,
     news: Changes,
 }
@@ -111,22 +123,93 @@ impl Server {
 
     /// Answer one request.
     pub async fn fetch(&self, request: web_sys::Request) -> Result<web_sys::Response, JsValue> {
-        let answer = match exchange::incoming(&request) {
-            Ok(request) if opens_socket(&request) => ph_api::failure(
-                StatusCode::NOT_IMPLEMENTED,
-                "WEBSOCKET_NOT_SUPPORTED",
-                "This server cannot open a WebSocket yet. Subscribe with server-sent events at /graphql/stream, or ask again after a pause.",
-            ),
-            Ok(request) => self.answer(request).await,
+        if let Some(ticket) = request.headers().get(STREAM)? {
+            let client = self.sockets.begin(&ticket);
+            return match client.map_err(|e| JsError::new(&format!("{e:#}")))? {
+                Some(client) => {
+                    let answer = StatusCode::SWITCHING_PROTOCOLS.into_response();
+                    exchange::upgraded(answer, &client)
+                }
+                None => exchange::outgoing(StatusCode::NOT_FOUND.into_response()).await,
+            };
+        }
+        let mut answer = match exchange::incoming(&request) {
+            Ok(mut request) => {
+                request.extensions_mut().insert(ByHost);
+                match self.router.clone().oneshot(request).await {
+                    Ok(answer) => answer,
+                    Err(never) => match never {},
+                }
+            }
             Err(status) => status.into_response(),
+        };
+        if !lasts(&answer) {
+            return exchange::outgoing(answer).await;
+        }
+        // The same rule as for the connections of the native server.
+        let Some(place) = self.sockets.place() else {
+            let refused = ph_api::failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "TOO_MANY_STREAMS",
+                "The server has no place for another event stream or WebSocket.",
+            );
+            return exchange::outgoing(refused).await;
+        };
+        if let Some(connection) = answer.extensions_mut().remove::<Connection>() {
+            let client = self.sockets.connect(connection, place);
+            return exchange::upgraded(answer, &client);
+        }
+        let answer = match answer.extensions_mut().remove::<Events>() {
+            Some(events) => match self.sockets.ticket(events, place) {
+                Some(ticket) => {
+                    let ticket = HeaderValue::from_str(&ticket);
+                    let ticket = ticket.map_err(|e| JsError::new(&e.to_string()))?;
+                    answer.headers_mut().insert(STREAM, ticket);
+                    answer
+                }
+                None => ph_api::failure(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "PAYLOAD_TOO_LARGE",
+                    "A subscription can have 512 KiB.",
+                ),
+            },
+            // A query or a mutation, which keeps the object awake.
+            None => {
+                let (open, end) = oneshot::channel::<()>();
+                self.bodies.borrow_mut().push(end);
+                answer.map(|body| {
+                    Body::from_stream(body.into_data_stream().inspect(move |_| {
+                        let _held = (&place, &open);
+                    }))
+                })
+            }
         };
         exchange::outgoing(answer).await
     }
 
+    /// A client sent this message over the socket with this name. The platform
+    /// must not end the program before the end of this call.
+    pub async fn message(&self, name: String, message: JsValue) {
+        self.sockets.receive(&name, message).await;
+    }
+    /// The socket with this name is closed.
+    pub fn closed(&self, name: &str) {
+        self.sockets.closed(name);
+    }
+
     /// Do the work that is due and that no request asks for, up to a limit, and
     /// set the alarm for the rest. Call this after each request. If a call is
-    /// running, it goes on for this one, and this one ends at once.
+    /// running, it goes on for this one, and this one ends at once. An event
+    /// stream can run a mutation after its request ended, so then this waits.
     pub async fn work(&self) {
+        self.rounds().await;
+        let bodies = self.bodies.take();
+        if !bodies.is_empty() {
+            join_all(bodies).await;
+            self.rounds().await;
+        }
+    }
+    async fn rounds(&self) {
         self.more.set(true);
         let Some(mut work) = self.work.take() else {
             return;
@@ -153,7 +236,7 @@ impl Server {
         // The next alarm must be safe before anything can end the program.
         let safe = self.timer.flush().await;
         safe.map_err(|e| JsError::new(&format!("{e:#}")))?;
-        self.work().await;
+        self.rounds().await;
         Ok(())
     }
 
@@ -168,6 +251,7 @@ impl Server {
             "read": rows.read,
             "written": rows.written,
             "alarms": self.timer.orders(),
+            "sockets": self.sockets.count(),
         })
         .to_string()
     }
@@ -176,6 +260,19 @@ impl Server {
     /// request can.
     pub fn panic(&self) {
         panic!("a test ends this object");
+    }
+
+    /// Forget what is known about the credentials of an account. The tests call
+    /// it. No request can.
+    pub async fn invalidate(&self, address: String) -> Result<(), JsError> {
+        let done = self
+            .sockets
+            .api
+            .host
+            .invalidate_credential(&address, None, None);
+        done.await
+            .map(drop)
+            .map_err(|e| JsError::new(&format!("{e:#}")))
     }
 
     /// Add a duty of a test. `pass` answers with the milliseconds until it is
@@ -187,32 +284,11 @@ impl Server {
         self.news.tell();
     }
 }
-impl Server {
-    async fn answer(&self, request: Request) -> Response {
-        match self.router.clone().oneshot(request).await {
-            Ok(answer) => self.counted(answer),
-            Err(never) => match never {},
-        }
-    }
-    /// The same rule as for the connections of the native server.
-    fn counted(&self, answer: Response) -> Response {
-        let kind = answer.headers().get(header::CONTENT_TYPE);
-        if !kind.is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream")) {
-            return answer;
-        }
-        let Ok(place) = self.streams.clone().try_acquire_owned() else {
-            return ph_api::failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "TOO_MANY_STREAMS",
-                "The server has no place for another event stream or WebSocket.",
-            );
-        };
-        answer.map(|body| {
-            Body::from_stream(body.into_data_stream().inspect(move |_| {
-                let _held = &place;
-            }))
-        })
-    }
+/// Whether the answer goes on for as long as the client likes.
+fn lasts(answer: &Response) -> bool {
+    let kind = answer.headers().get(header::CONTENT_TYPE);
+    answer.status() == StatusCode::SWITCHING_PROTOCOLS
+        || kind.is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"))
 }
 
 /// A duty in JavaScript.
@@ -256,11 +332,6 @@ impl Restarts for Object {
     }
 }
 
-fn opens_socket(request: &Request) -> bool {
-    let upgrade = request.headers().get(header::UPGRADE);
-    upgrade.is_some_and(|to| to.as_bytes().eq_ignore_ascii_case(b"websocket"))
-}
-
 async fn open(
     storage: DurableObjectStorage,
     settings: &str,
@@ -272,6 +343,9 @@ async fn open(
     let given: Value = serde_json::from_str(settings)?;
     if given.pointer("/server/limits/maxBodyBytes").is_none() {
         config.server.limits.max_body_bytes = BODY;
+    }
+    if given.pointer("/server/limits/maxMessageBytes").is_none() {
+        config.server.limits.max_message_bytes = BODY;
     }
     // The Worker in front overwrites these headers.
     config.server.trust_forwarded_headers = true;
@@ -301,26 +375,32 @@ async fn open(
     let node = config.node.clone();
     let mut parts =
         ph_runtime::Parts::in_store(store.clone(), key, account, Registry::new(), node).await?;
+    let slept = last == Ending::Quiet;
     parts.restarts = Some(Arc::new(Object {
-        host,
+        host: host.clone(),
         last,
         timer: timer.clone(),
     }));
     let runtime = Runtime::assemble(parts).await?;
-    let streams = Arc::new(Semaphore::new(config.server.limits.max_streams()));
     let mut parts = Parts::new(config, &runtime);
     parts.variables = Variables::new(move |name| read(name).map(Into::into));
     let services = Services::build(parts).await?;
+    let sockets = Sockets::open(services.api.clone(), host, store.clone(), slept).await?;
     let extra = Extra::default();
+    extra
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(sockets.clone());
     Ok(Server {
         store,
         timer,
         router: services.router(),
-        streams,
+        sockets,
         news: services.news(),
         work: RefCell::new(Some(work(&runtime, services, extra.clone()).await?)),
         extra,
         more: Cell::new(false),
+        bodies: RefCell::default(),
         runtime,
     })
 }

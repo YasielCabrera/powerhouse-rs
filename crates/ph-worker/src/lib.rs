@@ -10,9 +10,13 @@ mod alarm;
 #[cfg(target_arch = "wasm32")]
 mod exchange;
 #[cfg(target_arch = "wasm32")]
+mod kept;
+#[cfg(target_arch = "wasm32")]
 mod log;
 #[cfg(target_arch = "wasm32")]
 mod server;
+#[cfg(target_arch = "wasm32")]
+mod sockets;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod work;
 
