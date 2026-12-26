@@ -6,12 +6,33 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import runtime from "workerd";
 
+/** Without this, a runtime that hangs would hold up the caller for ever. */
+const START = 60_000;
+
 /**
- * Serves the Worker `main` of this configuration on a free port of this
- * computer. The configuration embeds files of the folder `modules`.
+ * Serves the Worker `main` of this configuration on this computer. The
+ * configuration embeds files of the folder `modules`.
+ *
+ * - `port`: a free one without it.
+ * - `http`: options for the requests that arrive.
+ * - `env`: variables, for bindings that read them. Secrets then do not get
+ *   into the file of the configuration.
+ * - `file`: the name of this file, for several servers of one folder.
+ * - `print`: writes the log of the Worker to this terminal.
  */
-export async function serve(modules, { services = [], worker }) {
-  const config = join(modules, "config.capnp");
+export async function serve(
+  modules,
+  {
+    services = [],
+    worker,
+    port: wanted = 0,
+    http = "",
+    env = {},
+    file = "config.capnp",
+    print = false,
+  },
+) {
+  const config = join(modules, file);
   writeFileSync(
     config,
     `using Workerd = import "/workerd/workerd.capnp";
@@ -19,7 +40,7 @@ const config :Workerd.Config = (
   services = [
     ${['(name = "main", worker = .main)', ...services].join(",\n    ")},
   ],
-  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "main")],
+  sockets = [(name = "http", address = "127.0.0.1:${wanted}", http = (${http}), service = "main")],
 );
 const main :Workerd.Worker = (
   compatibilityDate = "2026-12-01",
@@ -31,12 +52,23 @@ const main :Workerd.Worker = (
     // The path of the program for this system.
     runtime.default,
     ["serve", "--experimental", "--control-fd=3", config],
-    { stdio: ["ignore", "pipe", "pipe", "pipe"] },
+    {
+      stdio: ["ignore", "pipe", "pipe", "pipe"],
+      env: { ...process.env, ...env },
+    },
   );
   let log = "";
   for (const stream of [child.stdout, child.stderr])
-    stream.on("data", (data) => (log += data));
-  const exit = new Promise((done) => child.once("close", done));
+    stream.on("data", (data) => {
+      if (print) process.stderr.write(data);
+      else log += data;
+    });
+  const kill = () => child.kill("SIGKILL");
+  process.once("exit", kill);
+  const exit = new Promise((done) => child.once("close", done)).finally(() =>
+    process.off("exit", kill),
+  );
+  let late;
   const port = await Promise.race([
     new Promise((done) =>
       createInterface({ input: child.stdio[3] }).on("line", (line) => {
@@ -47,8 +79,18 @@ const main :Workerd.Worker = (
     exit.then((code) => {
       throw Error(`workerd ended with ${code}: ${log}`);
     }),
-  ]);
+    new Promise((_, fail) => {
+      late = setTimeout(() => {
+        kill();
+        fail(Error(`workerd did not start in ${START} ms: ${log}`));
+      }, START);
+    }),
+  ]).finally(() => clearTimeout(late));
   return {
+    url: `http://127.0.0.1:${port}`,
+    /** What the Worker and the runtime wrote. */
+    log: () => log,
+    exit,
     /** The JSON that the Worker answers to this path. */
     async ask(path, init) {
       try {
@@ -64,7 +106,7 @@ const main :Workerd.Worker = (
       }
     },
     async stop() {
-      child.kill("SIGKILL");
+      kill();
       await exit;
     },
   };
