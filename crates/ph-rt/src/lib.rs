@@ -17,7 +17,8 @@
 //!
 //! - [`spawn`] and [`spawn_blocking`] take work that is not `Send`. The
 //!   [`JoinHandle`] is `Send` if the result is. So `spawn(work).await` makes
-//!   such work usable in a future that must be `Send`.
+//!   such work usable in a future that must be `Send`. [`sendable`] does this
+//!   without a task.
 //! - [`macro@async_trait`] declares a trait with async functions whose futures
 //!   are `Send` on the native host only.
 //!
@@ -56,7 +57,7 @@ mod worker;
 #[cfg(target_arch = "wasm32")]
 use worker as host;
 
-pub use host::{JoinError, JoinHandle, in_runtime, spawn, spawn_blocking, yield_now};
+pub use host::{JoinError, JoinHandle, in_runtime, sendable, spawn, spawn_blocking, yield_now};
 
 /// Timers and the clock.
 ///
