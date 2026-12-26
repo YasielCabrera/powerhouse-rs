@@ -10,11 +10,17 @@ use std::collections::BTreeMap;
 pub(super) const POLICY: &str = "switchboard.authorization";
 const CURRENT: &str = "current";
 /// The key is the ID of the document.
-const DOCUMENTS: &str = "switchboard.permissions";
+pub(super) const DOCUMENTS: &str = "switchboard.permissions";
 /// Only the settings record of this layout has this field. An earlier version
 /// refuses a field that it does not know, so it cannot start without the
 /// permissions and show protected documents to everyone.
 const LAYOUT: &str = "documentsIn";
+
+/// Whether a conflict at this place is about the permissions.
+pub(super) fn is_policy(place: &str) -> bool {
+    let namespace = place.split('/').next();
+    namespace.is_some_and(|name| name == POLICY || name == DOCUMENTS)
+}
 
 /// Which documents a change reads.
 #[derive(Clone, Copy)]
@@ -90,6 +96,20 @@ impl Stored {
             }
         }
         Ok(stored)
+    }
+    /// The present permissions of these documents.
+    pub async fn rows(
+        store: &dyn Store,
+        ids: &[&str],
+    ) -> Result<BTreeMap<String, DocumentPermissions>> {
+        let rows = store.lookup(DOCUMENTS, ids).await?.into_iter();
+        rows.map(|row| {
+            let permissions = serde_json::from_value(row.value);
+            let permissions =
+                permissions.with_context(|| format!("invalid permissions of {}", row.key))?;
+            Ok((row.key, permissions))
+        })
+        .collect()
     }
     fn add(&mut self, id: String, revision: u64, value: Option<Value>) -> Result<()> {
         let row = value.map(serde_json::from_value).transpose();

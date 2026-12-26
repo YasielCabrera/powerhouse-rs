@@ -2,7 +2,7 @@
 use super::TaskStatus;
 use crate::Task;
 use anyhow::Result;
-use ph_rt::duty::{Budget, CancellationToken, Changes, Duty, Next};
+use ph_rt::duty::{Budget, CancellationToken, Changes, Duty, Next, Place};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The duties that the host has to call now. All clones are the same.
@@ -74,6 +74,9 @@ impl Gate {
 impl Duty for Gate {
     fn name(&self) -> &str {
         self.duty.name()
+    }
+    fn place(&self) -> Place {
+        self.duty.place()
     }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         let closed = self.closed.lock().await;
