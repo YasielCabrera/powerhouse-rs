@@ -626,6 +626,7 @@ impl Reactor {
         made: &mut Vec<(usize, Head)>,
     ) -> Result<()> {
         self.execute_streams(input, job, batch, made).await?;
+        self.sign_log(job, batch);
         if let Some(creation) = &input.creation {
             // A receipt always describes a successful new creation. Even an
             // exact duplicate cannot confer ownership a second time.
