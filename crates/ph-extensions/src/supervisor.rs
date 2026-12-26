@@ -66,6 +66,14 @@ impl Worker {
             Self::Passes(_, gates) => gates.iter().for_each(|gate| gate.stop.cancel()),
         }
     }
+    /// End the work where it is.
+    fn abort(&self) {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Runs { handle, .. } => handle.abort(),
+            Self::Passes(_, gates) => gates.iter().for_each(|gate| gate.abort.cancel()),
+        }
+    }
 }
 
 type States = BTreeMap<String, Arc<Mutex<TaskStatus>>>;
@@ -271,7 +279,10 @@ impl Supervisor {
                         ended.into_iter().collect::<Result<()>>()?;
                         true
                     }
-                    Err(_) => false,
+                    Err(_) => {
+                        gates.iter().for_each(|gate| gate.abort.cancel());
+                        false
+                    }
                 }
             }
         };
@@ -299,9 +310,10 @@ impl Drop for Supervisor {
             .retain(|name, _| !self.workers.contains_key(name));
         for worker in self.workers.values() {
             worker.cancel();
+            worker.abort();
             match worker {
                 #[cfg(feature = "native")]
-                Worker::Runs { handle, .. } => handle.abort(),
+                Worker::Runs { .. } => {}
                 Worker::Passes(passes, gates) => passes.forget(gates),
             }
         }
