@@ -22,6 +22,7 @@ mod visible;
 use anyhow::{Result, ensure};
 pub use inbox::{HASH_MISMATCH, ProgressReceipt, ordered};
 use ph_reactor::{Reactor, Subject};
+use ph_store::{Commit, StoreError};
 pub use ph_wire::{Envelope, EnvelopeType, Filter, Manifest, Page, Poll, Row, Touch, Touched};
 pub use requester::{Exchange, Remote, Transport};
 pub use responder::LocalPeer;
@@ -29,10 +30,12 @@ pub use state::{Channel, ChannelInfo, DeadLetter, Hold, Progress, Role};
 pub use status::SyncStatus;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 const STATE: &str = "sync.channel";
+/// What all servers with this store announce, if there are several.
+const GROUP: &str = "sync.manifest";
 const INBOX: &str = "sync.inbox";
 /// The documents of a channel, apart from its state. An exchange that finds
 /// nothing new then neither reads nor writes them.
@@ -86,6 +89,7 @@ impl Access for Open {
 pub struct SyncManager {
     reactor: Reactor,
     manifest: Arc<Manifest>,
+    group: Arc<OnceLock<Manifest>>,
     access: Arc<dyn Access>,
     purge_authorities: Arc<BTreeSet<String>>,
     locks: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
@@ -108,6 +112,7 @@ impl SyncManager {
         Self {
             reactor,
             manifest: Arc::new(manifest),
+            group: Arc::default(),
             access: Arc::new(Open),
             purge_authorities: Arc::default(),
             locks: Arc::default(),
@@ -150,7 +155,60 @@ impl SyncManager {
         Ok(self)
     }
     pub fn manifest(&self) -> &Manifest {
-        &self.manifest
+        self.group.get().unwrap_or(&self.manifest)
+    }
+    /// Announce the same manifest as the other servers with this store. A peer
+    /// can reach any of them, and another revision looks like another server.
+    pub async fn join(&self) -> Result<()> {
+        let store = self.reactor.store();
+        if store.shared().is_none() {
+            return Ok(());
+        }
+        loop {
+            let record = store.get(GROUP, GROUP).await?;
+            let known = record.value.map(serde_json::from_value::<Manifest>);
+            let known = known.transpose()?;
+            let own = &*self.manifest;
+            let mut next = own.clone();
+            if let Some(known) = known {
+                next.sequence = known.sequence;
+                next.refresh();
+                if next == known {
+                    let _ = self.group.set(known);
+                    return Ok(());
+                }
+                // This version of the server supports something else.
+                next.sequence = own.sequence.max(known.sequence + 1);
+                next.refresh();
+            }
+            let mut batch = Commit::default();
+            batch
+                .guard(GROUP, GROUP, record.revision)
+                .put(GROUP, GROUP, serde_json::json!(next));
+            match store.commit(batch).await {
+                Err(error) if error.is_conflict() => {}
+                stored => {
+                    stored?;
+                    let _ = self.group.set(next);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    /// Whether another server with this store was faster, so that a request
+    /// begins again with what that one stored. A TypeScript client gives up
+    /// the operations of a request with an error.
+    async fn raced(&self, error: &anyhow::Error, tries: &mut u32) -> bool {
+        if !self.lost_race(error) || *tries >= 32 {
+            return false;
+        }
+        *tries += 1;
+        ph_rt::time::sleep(std::time::Duration::from_millis(u64::from(*tries) * 5)).await;
+        true
+    }
+    fn lost_race(&self, error: &anyhow::Error) -> bool {
+        let error = error.downcast_ref::<StoreError>();
+        error.is_some_and(StoreError::is_conflict) && self.reactor.store().shared().is_some()
     }
     pub fn reactor(&self) -> &Reactor {
         &self.reactor
@@ -212,6 +270,8 @@ impl SyncManager {
             match result {
                 Ok(resumed) => count += resumed,
                 Err(error) if ph_reactor::is_outage(&error) => return Err(error),
+                // Another server works at this channel.
+                Err(error) if self.lost_race(&error) => {}
                 Err(error) => tracing::error!(
                     channel = %state.name,
                     id = %state.id,
