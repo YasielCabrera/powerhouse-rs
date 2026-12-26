@@ -151,9 +151,17 @@ impl RequestContext {
         scopes: Option<&[String]>,
     ) -> Result<ph_sdk::Document> {
         self.valid()?;
-        let found = self.host.reactor.resolve(key).await?;
-        let ids = std::slice::from_ref(&found.document_id);
-        let doc = self.view.documents(ids, &found.branch, scopes).await?.pop();
+        key.validate()?;
+        let ids = std::slice::from_ref(&key.document_id);
+        let mut doc = self.view.documents(ids, &key.branch, scopes).await?.pop();
+        if doc.is_none() {
+            // Most callers name the ID.
+            let named = self.host.reactor.resolve(key).await?;
+            if named != *key {
+                let ids = std::slice::from_ref(&named.document_id);
+                doc = self.view.documents(ids, &named.branch, scopes).await?.pop();
+            }
+        }
         doc.filter(|doc| self.can_read(&doc.header.id))
             .with_context(|| Fault::not_found(&key.document_id))
     }

@@ -324,16 +324,25 @@ impl View {
             Wanted::Children(document_type) => (false, None, true, document_type),
         };
         let once = matches!(wanted, Wanted::Children(_));
-        let key = self.reactor.resolve(key).await?;
-        let Some((document, links)) = self.read(&key, None, false).await? else {
+        key.validate()?;
+        let mut key = key.clone();
+        let mut read = self.read_now(&key, None, false).await?;
+        if read.is_none() {
+            // Most callers name the ID.
+            let named = self.reactor.resolve(&key).await?;
+            if named != key {
+                key = named;
+                read = self.read_now(&key, None, false).await?;
+            }
+        }
+        let Some(((document, links), current)) = read else {
             return Ok(vec![]);
         };
         let mut walk = if incoming {
             // Their number is the number of the parents.
             Walk::All(self.incoming_edges(&key).await?)
         } else {
-            let (_, head) = self.reactor.head(&key).await?;
-            if head.is_some_and(|head| head.links == links) {
+            if current {
                 let name = key.storage_key();
                 Walk::Links {
                     name,
