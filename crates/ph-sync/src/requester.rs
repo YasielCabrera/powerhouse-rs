@@ -1,7 +1,8 @@
 use crate::quarantine::Cause;
 use crate::{Channel, Envelope, Filter, Manifest, Page, Poll, Role, SyncManager, Touch, Touched};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_rt::async_trait;
+use ph_rt::duty::{Budget, CancellationToken};
 use ph_rt::time::Instant;
 use ph_store::Commit;
 use ph_wire::Fault;
@@ -92,6 +93,18 @@ pub struct Exchange {
     pub pending: usize,
     pub held: usize,
     pub dead_letters: usize,
+    /// The budget ended first, so another exchange has to follow now.
+    #[serde(skip)]
+    pub paused: bool,
+}
+impl Exchange {
+    fn describe(&mut self, ch: &Channel) {
+        self.pending = ch.unsettled();
+        self.held = ch.holds.len();
+        self.dead_letters = ch.dead_letters.len();
+        self.processed = ch.progress.processed;
+        self.acknowledged = ch.progress.acknowledged;
+    }
 }
 
 /// The peer will refuse these operations each time. Other errors, such as an
@@ -125,6 +138,38 @@ const ROUNDS: usize = 10;
 
 async fn delay(ms: u32) {
     ph_rt::time::sleep(Duration::from_millis(ms.into())).await;
+}
+
+/// Gives up a request when the host stops. The work with the store always ends.
+struct Stoppable<'a> {
+    transport: &'a dyn Transport,
+    stop: &'a CancellationToken,
+}
+impl Stoppable<'_> {
+    async fn wait<T>(&self, answer: impl Future<Output = Result<T>>) -> Result<T> {
+        let answer = self.stop.run_until_cancelled(answer).await;
+        answer.context("the exchange was stopped")?
+    }
+}
+#[async_trait]
+impl Transport for Stoppable<'_> {
+    fn source(&self) -> Option<String> {
+        self.transport.source()
+    }
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        self.wait(self.transport.touch(input)).await
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        self.wait(self.transport.poll(input)).await
+    }
+    async fn push(
+        &self,
+        envelopes: Vec<Envelope>,
+        peer_manifest_revision: Option<String>,
+    ) -> Result<bool> {
+        let push = self.transport.push(envelopes, peer_manifest_revision);
+        self.wait(push).await
+    }
 }
 
 async fn push(
@@ -277,9 +322,32 @@ impl SyncManager {
         transport: &dyn Transport,
         timeout: Duration,
     ) -> Result<Exchange> {
+        let budget = Budget::unlimited();
+        self.sync_within(remote, transport, timeout, &budget).await
+    }
+
+    /// As [`SyncManager::sync`], with a limit for the pages and the operations
+    /// in them. [`Exchange::paused`] tells that the limit ended it. When the
+    /// host stops, a request in flight is given up, but no work with the store.
+    pub async fn sync_within(
+        &self,
+        remote: &Remote,
+        transport: &dyn Transport,
+        timeout: Duration,
+        budget: &Budget,
+    ) -> Result<Exchange> {
         let observed = self.observe(&remote.id);
-        let result = self.exchange(remote, transport, timeout, false).await;
-        observed.end(&result);
+        let transport = Stoppable {
+            transport,
+            stop: budget.stop(),
+        };
+        let result = self
+            .exchange(remote, &transport, timeout, false, budget)
+            .await;
+        // The end of this host is not a failure of the peer.
+        if result.is_ok() || !budget.stop().is_cancelled() {
+            observed.end(&result);
+        }
         result
     }
 
@@ -295,7 +363,10 @@ impl SyncManager {
         timeout: Duration,
     ) -> Result<Exchange> {
         let observed = self.observe(&remote.id);
-        let result = self.exchange(remote, transport, timeout, true).await;
+        let budget = Budget::unlimited();
+        let result = self
+            .exchange(remote, transport, timeout, true, &budget)
+            .await;
         observed.end(&result);
         result
     }
@@ -306,6 +377,7 @@ impl SyncManager {
         transport: &dyn Transport,
         timeout: Duration,
         restored: bool,
+        budget: &Budget,
     ) -> Result<Exchange> {
         let _guard = self.lock(&Role::Request.key(&remote.id)).await;
         let mut ch = self.register_unlocked(remote, transport.source()).await?;
@@ -321,11 +393,23 @@ impl SyncManager {
         let mut result = Exchange::default();
         let mut awaiting = 0;
         let (mut idle, mut rounds) = (0, 0);
+        // A part ends only after an answer that this side could use. A new
+        // agreement alone is no progress, and the next part would repeat it.
+        let mut heard = false;
         // The last time that the peer took or confirmed something.
         let mut progress = Instant::now();
         let patience = PATIENCE.min(timeout / 3);
         loop {
             ensure!(started.elapsed() < timeout, "SyncTimeoutError");
+            // The wait for a confirmation has its own limit, and it finds the
+            // document that the peer never confirms.
+            let waits = awaiting > ch.progress.acknowledged;
+            if heard && !waits && budget.spent() {
+                self.save(&mut ch, Commit::default()).await?;
+                result.paused = true;
+                result.describe(&ch);
+                return Ok(result);
+            }
             let poll = Poll {
                 channel_id: ch.transport_id().to_owned(),
                 outbox_ack: ch.progress.processed,
@@ -335,6 +419,7 @@ impl SyncManager {
             };
             let page = transport.poll(poll).await?;
             result.polls += 1;
+            budget.item();
             let n = ch.refusals.len().min(128);
             ch.refusals.drain(..n);
             let current = page.peer_manifest_revision.as_deref() == Some(&self.manifest().revision);
@@ -351,6 +436,7 @@ impl SyncManager {
                 awaiting = 0;
                 continue;
             }
+            heard = true;
             ch.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
             let before = ch.progress.acknowledged;
             ch.confirm(page.ack_ordinal)?;
@@ -378,6 +464,7 @@ impl SyncManager {
                 progress = Instant::now();
             }
             let count: usize = page.envelopes.iter().map(|e| e.rows().len()).sum();
+            budget.rows(count);
             if count > 0 {
                 let receipt = self.accept_page(&mut ch, &page.envelopes).await?;
                 result.received += count;
@@ -469,6 +556,7 @@ impl SyncManager {
                         result.renegotiations += 1;
                         announced = self.handshake(&mut ch, remote, transport, false).await?;
                         awaiting = 0;
+                        heard = false;
                         continue;
                     }
                     Err(error) => {
@@ -483,11 +571,7 @@ impl SyncManager {
             }
             ch.settle_offers();
             self.save(&mut ch, Commit::default()).await?;
-            result.pending = ch.unsettled();
-            result.held = ch.holds.len();
-            result.dead_letters = ch.dead_letters.len();
-            result.processed = ch.progress.processed;
-            result.acknowledged = ch.progress.acknowledged;
+            result.describe(&ch);
             return Ok(result);
         }
     }
