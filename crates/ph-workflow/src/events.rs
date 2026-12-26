@@ -79,17 +79,22 @@ impl Engine {
     }
     /// Where the log ended when this feed was first installed.
     async fn installed(&self, name: &str) -> Result<u64> {
-        let registered = self.store.get(INSTALL, name).await?;
-        if let Some(old) = registered.value {
-            return old.as_u64().context("invalid trigger registration");
+        loop {
+            let registered = self.store.get(INSTALL, name).await?;
+            if let Some(old) = registered.value {
+                return old.as_u64().context("invalid trigger registration");
+            }
+            let start = self.store.head().await?;
+            let mut batch = Commit::default();
+            batch
+                .guard(INSTALL, name, registered.revision)
+                .put(INSTALL, name, json!(start));
+            match self.store.commit(batch).await {
+                // Another server starts too, and its place counts.
+                Err(error) if error.is_conflict() => {}
+                result => return Ok(result.map(|_| start)?),
+            }
         }
-        let start = self.store.head().await?;
-        let mut batch = Commit::default();
-        batch
-            .guard(INSTALL, name, registered.revision)
-            .put(INSTALL, name, json!(start));
-        self.store.commit(batch).await?;
-        Ok(start)
     }
     fn feed(&self, flow: &Workflow, t: &Trigger) -> Result<Feed> {
         let block = self
@@ -457,6 +462,26 @@ mod tests {
             let runs = engine.list(None, 10).await?;
             assert_eq!(runs.len(), 1);
             assert_eq!(runs[0].trigger, payload("other"));
+        }
+        Ok(())
+    }
+
+    /// Several servers can start with a new store at the same time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn each_server_of_a_first_start_gets_the_same_place() -> Result<()> {
+        for _ in 0..100 {
+            let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+            let start = Arc::new(tokio::sync::Barrier::new(4));
+            let servers = (0..4).map(|_| {
+                let (engine, start) = (Builder::new(store.clone()).build(), start.clone());
+                tokio::spawn(async move {
+                    start.wait().await;
+                    engine?.installed("feed").await
+                })
+            });
+            for server in futures::future::join_all(servers).await {
+                assert_eq!(server??, 0);
+            }
         }
         Ok(())
     }
