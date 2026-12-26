@@ -185,37 +185,6 @@ async fn a_failing_record_does_not_stop_another_drive() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_drive_deletion_is_the_last_delivery_whatever_the_filter() -> Result<()> {
-    let b = Bench::new()?;
-    let (one, file) = b.drive("One").await?;
-    let (runner, node) = b.open().await?;
-    b.goal(&file, "kept").await?;
-    runner.catch_up().await?;
-    b.client.delete(&one.key(), Propagation::Orphan).await?;
-    runner.catch_up().await?;
-    for id in ["content", "all"] {
-        let seen = b.seen(&one, id);
-        assert_eq!(seen[seen.len() - 2..], ["DELETE_DOCUMENT", "close"], "{id}");
-    }
-    node.close().await
-}
-
-#[tokio::test]
-async fn a_purged_document_reaches_the_processors_that_follow_its_document_scope() -> Result<()> {
-    let b = Bench::new()?;
-    let (one, file) = b.drive("One").await?;
-    let (runner, node) = b.open().await?;
-    b.goal(&file, "personal").await?;
-    runner.catch_up().await?;
-    b.client.delete(&file.key(), Propagation::Orphan).await?;
-    b.reactor.purge(&file.header.id).await?;
-    runner.catch_up().await?;
-    assert_eq!(b.seen(&one, "all").last().unwrap(), "PURGE_DOCUMENT");
-    assert!(!b.seen(&one, "content").contains(&"PURGE_DOCUMENT".into()));
-    node.close().await
-}
-
-#[tokio::test]
 async fn waiting_operations_arrive_in_batches_and_in_order() -> Result<()> {
     let b = Bench::new()?;
     let (one, file) = b.drive("One").await?;
@@ -746,6 +715,8 @@ async fn a_factory_without_clear_is_not_cleared_and_keeps_what_it_owes() -> Resu
     runner.retry("delivery").await?;
     runner.catch_up().await?;
     assert_eq!(b.seen(&one, "all").last().unwrap(), "PURGE_DOCUMENT");
+    // This one does not follow the document scope.
+    assert!(!b.seen(&one, "content").contains(&"PURGE_DOCUMENT".into()));
     node.close().await
 }
 

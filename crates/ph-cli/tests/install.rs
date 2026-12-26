@@ -84,9 +84,9 @@ async fn an_installed_package_is_in_the_server_until_it_is_uninstalled() -> Resu
     assert_eq!(config(&project)?["packages"], json!([]));
     assert_eq!(project.catalog()?["packages"], json!([]));
     assert_eq!(done(&project, &["l"])?, json!([]));
-    let server = Server::open_project(&project)?;
-    let created = server.create().await?;
-    ensure!(created["errors"].is_array(), "still there: {created}");
+    // Each command loads the packages that a server loads at its start.
+    let (ok, out, err) = project.run(&["models"])?;
+    ensure!(ok && !out.contains("team/notes"), "{out}{err}");
     Ok(())
 }
 
@@ -108,11 +108,7 @@ fn a_package_is_approved_only_after_a_yes() -> Result<()> {
             .write_all(answer.as_bytes())?;
         Ok(child.wait_with_output()?)
     };
-    for (text, reason) in [
-        ("", "--yes"),
-        ("n\n", "nothing changed"),
-        ("\n", "nothing changed"),
-    ] {
+    for (text, reason) in [("", "--yes"), ("\n", "nothing changed")] {
         let output = answer(text)?;
         let error = String::from_utf8(output.stderr)?;
         ensure!(
@@ -182,15 +178,12 @@ fn a_version_with_other_files_is_refused() -> Result<()> {
         folder,
     };
     let before = (project.catalog()?, config(&project)?);
-    for command in [&["install", "--yes"][..], &["package", "add"]] {
-        let args = [command, &["--registry", &registry.url, "@team/notes"]].concat();
-        let error = fails(&project, &args)?;
-        ensure!(error.contains("must not change"), "{error}");
-    }
+    let args = ["install", "-y", "--registry", &registry.url, "@team/notes"];
+    let error = fails(&project, &args)?;
+    ensure!(error.contains("must not change"), "{error}");
     assert_eq!((project.catalog()?, config(&project)?), before);
     // Also after the project let go of it.
     done(&project, &["remove", "@team/notes"])?;
-    let args = ["install", "-y", "--registry", &registry.url, "@team/notes"];
     let error = fails(&project, &args)?;
     ensure!(error.contains("must not change"), "{error}");
     fs::remove_dir_all(project.path("ph-packages/@team/notes"))?;

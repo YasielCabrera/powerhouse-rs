@@ -26,6 +26,19 @@ fn standard() -> Value {
 }
 const ADDRESS: &str = "008aeeda4d805471df9b2a5b0f38a0c3bcba786b";
 
+/// The key of the vector above, encrypted with OpenSSL. It has a short salt and
+/// so few iterations that a test can open it several times.
+fn quick() -> Value {
+    let mut file = standard();
+    let crypto = &mut file["crypto"];
+    crypto["kdfparams"]["c"] = json!(1000);
+    crypto["kdfparams"]["salt"] = json!("00112233445566778899aabbccddeeff");
+    crypto["ciphertext"] =
+        json!("e43585dbc1f7fe10716c8edee62c695418355c2455fde9b13b8ae9c8494e7759");
+    crypto["mac"] = json!("b292f37159fd67e98e8e2a10dcb8641d56d54bee9d61a00b71ff5f3aa03eb8bb");
+    file
+}
+
 fn open(folder: &Path, file: &Value, password: &str) -> Result<String, IdentityError> {
     let path = folder.join("wallet.json");
     LockedFile::acquire(&path)?.write(file.to_string().as_bytes())?;
@@ -35,9 +48,9 @@ fn open(folder: &Path, file: &Value, password: &str) -> Result<String, IdentityE
 #[test]
 fn a_keystore_with_pbkdf2_opens_with_its_password_only() {
     let folder = tempfile::tempdir().unwrap();
-    let mut file = standard();
-    let opened = open(folder.path(), &file, "testpassword").unwrap();
+    let opened = open(folder.path(), &standard(), "testpassword").unwrap();
     assert_eq!(opened, format!("0x{ADDRESS}"));
+    let mut file = quick();
     let wrong = open(folder.path(), &file, "another password");
     assert!(matches!(wrong, Err(IdentityError::Unlock)));
 
@@ -55,16 +68,8 @@ fn a_keystore_with_pbkdf2_opens_with_its_password_only() {
 #[test]
 fn a_short_salt_and_a_capital_letter_are_part_of_the_format() {
     let folder = tempfile::tempdir().unwrap();
-    // The key of the vector above, encrypted with OpenSSL.
-    let mut file = standard();
-    let crypto = &mut file["crypto"];
-    crypto["kdfparams"]["c"] = json!(1000);
-    crypto["kdfparams"]["salt"] = json!("00112233445566778899aabbccddeeff");
-    crypto["ciphertext"] =
-        json!("e43585dbc1f7fe10716c8edee62c695418355c2455fde9b13b8ae9c8494e7759");
-    crypto["mac"] = json!("b292f37159fd67e98e8e2a10dcb8641d56d54bee9d61a00b71ff5f3aa03eb8bb");
-    let crypto = crypto.take();
-    file.as_object_mut().unwrap().remove("crypto");
+    let mut file = quick();
+    let crypto = file.as_object_mut().unwrap().remove("crypto").unwrap();
     for name in ["crypto", "Crypto"] {
         let mut file = file.clone();
         file[name] = crypto.clone();

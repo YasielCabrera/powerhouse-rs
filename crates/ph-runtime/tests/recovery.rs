@@ -184,27 +184,21 @@ async fn a_host_deletes_receipts_in_passes_of_one_row() -> Result<()> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_open_runtime_deletes_expired_job_receipts() -> Result<()> {
-    for (days, left) in [(3, 1), (0, 2)] {
-        let mut cfg = Config::in_memory();
-        cfg.job_retention_days = days;
-        let runtime = Runtime::open(cfg).await?;
+async fn receipts_stay_without_a_retention() -> Result<()> {
+    let mut cfg = Config::in_memory();
+    cfg.job_retention_days = 0;
+    let runtime = Runtime::open(cfg).await?;
+    for name in ["Old", "New"] {
         runtime
             .client
-            .create_named(ph_examples::SPRINT, "Old")
+            .create_named(ph_examples::SPRINT, name)
             .await?;
-        let store = runtime.store();
-        age(&**store, 0).await?;
-        runtime
-            .client
-            .create_named(ph_examples::SPRINT, "New")
-            .await?;
-        assert_eq!(store.scan("reactor.job", "", None, 9).await?.len(), 2);
-        tokio::time::sleep(Duration::from_secs(65)).await;
-        assert_eq!(store.scan("reactor.job", "", None, 9).await?.len(), left);
-        runtime.close().await?;
     }
-    Ok(())
+    let store = runtime.store();
+    age(&**store, 0).await?;
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    assert_eq!(receipts(&**store).await?.len(), 2);
+    runtime.close().await
 }
 
 #[test]

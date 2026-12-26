@@ -149,8 +149,6 @@ fn every_way_to_start_a_server_reads_the_settings_of_the_project() {
         let args = ["--memory", "run", &host, "--project", root, "--port", "0"];
         command(elsewhere.path(), &args)
     };
-    assert_eq!(anonymous(serve()), 200);
-    assert_eq!(anonymous(run()), 200);
 
     fs::write(folder.join(".env"), PROTECTED).unwrap();
     assert_eq!(anonymous(serve()), 401);
@@ -242,20 +240,15 @@ fn a_host_file_decides_who_can_write() {
     let answer = Server::start(run(&host)).ask(None, CREATE);
     assert!(answer.contains("errors"), "{answer}");
 
-    // The settings of an import protect the server without the host file.
+    // An import keeps this policy for a server without the host file.
     let args = ["host", "import", &host, "-o", "deployment"];
     outcome(command(folder.path(), &args));
-    let path = "deployment/switchboard.json";
-    let settings = fs::read(folder.path().join(path)).unwrap();
+    let settings = fs::read(folder.path().join("deployment/switchboard.json")).unwrap();
     let settings: Value = serde_json::from_slice(&settings).unwrap();
     assert_eq!(
         settings["authorization"],
         json!({"policy": "ADMIN_ONLY", "admins": [ADMIN]})
     );
-    let mut serve = vec!["--memory", "--switchboard-config", path];
-    serve.extend(["switchboard", "--port", "0"]);
-    let answer = Server::start(command(folder.path(), &serve)).ask(None, CREATE);
-    assert!(answer.contains("errors"), "{answer}");
 }
 
 #[test]

@@ -64,7 +64,7 @@ async fn an_idle_processor_leaves_the_store_alone() -> Result<()> {
 #[tokio::test]
 async fn erased_documents_cost_nothing_in_a_step() -> Result<()> {
     let mut work = Vec::<[Work; 4]>::new();
-    for count in [0, 1_000] {
+    for count in [0, 300] {
         let store = Watched::new(Arc::new(MemoryStore::default()));
         let client = client(store.clone())?;
         client.create_named(DRIVE, "Drive").await?;

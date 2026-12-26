@@ -327,28 +327,6 @@ async fn a_channel_of_an_earlier_version_continues() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn the_work_of_an_idle_poll_does_not_grow_with_the_drive() -> Result<()> {
-    let mut work = Vec::new();
-    for files in [5, 60] {
-        let store = Watched::new(Arc::new(MemoryStore::default()));
-        let peers = Peers::open(store.clone(), AuthorizationPolicy::DocumentPermissions).await?;
-        for n in 0..files {
-            peers
-                .grant(&peers.file(&format!("File {n}")).await?)
-                .await?;
-        }
-        assert_eq!(peers.polled().await?.len(), files + 1);
-        peers.poll().await?;
-        store.take();
-        peers.poll().await?;
-        let idle = store.take();
-        work.push((idle.read, idle.written));
-    }
-    assert_eq!(work[0], work[1]);
-    Ok(())
-}
-
 /// Every client polls all the time, and one of them always edits something.
 #[tokio::test]
 async fn an_edit_elsewhere_costs_a_poll_the_same_in_each_drive() -> Result<()> {

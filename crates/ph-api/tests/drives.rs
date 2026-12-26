@@ -268,7 +268,8 @@ async fn a_page_reads_the_same_in_a_small_and_in_a_large_drive() -> Result<()> {
     drive.put_folder("folder", "Folder", None).await?;
     let mut ids = vec![];
     let mut expected = BTreeMap::new();
-    for files in [100, 1_000, 2_000, 5_000] {
+    // A store reads at most 1,000 rows at once.
+    for files in [100, 1_200] {
         fill(&client, &drive, &mut ids, files).await?;
         let mut work = BTreeMap::new();
         for (name, graph, query, pages, states) in [

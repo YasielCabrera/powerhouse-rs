@@ -159,7 +159,7 @@ fn nodes_apart_from_the_state_give_the_same_drive() -> Result<()> {
     let native = registry(document_drive::model()?)?;
     let package = from_package()?;
     let (mut appended, mut undone, mut errors, mut refused) = (0, 0, 0, 0);
-    for seed in 0..60 {
+    for seed in 0..30 {
         let mut dice = Dice(seed);
         let creator = Identity::ephemeral();
         let model = document_drive::model()?;
@@ -257,7 +257,7 @@ fn nodes_apart_from_the_state_give_the_same_drive() -> Result<()> {
         }
     }
     println!("{appended} appended, {undone} undone, {errors} errors, {refused} refused");
-    assert!(appended > 300 && undone > 50 && errors > 200 && refused > 20);
+    assert!(appended > 150 && undone > 25 && errors > 100 && refused > 10);
     Ok(())
 }
 

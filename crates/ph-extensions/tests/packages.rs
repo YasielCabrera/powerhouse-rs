@@ -141,7 +141,7 @@ async fn a_slow_import_does_not_stop_a_restart() -> Result<()> {
     std::fs::write(
         &script,
         r#"
-        await new Promise(resolve=>setTimeout(resolve,2500));
+        await new Promise(resolve=>setTimeout(resolve,1800));
         export const Slow=()=>({
           name:"slow",
           sdl:"type Query { ping: Boolean! stop: Boolean! }",
@@ -188,7 +188,7 @@ async fn quiet_subscription_outlives_deadline_and_drains_on_cancellation() -> Re
           resolvers:{
             Query:{ping:()=>true},
             Subscription:{delayed:{subscribe:async function*(_,args,{signal,clients}){
-              await wait(2300);
+              await wait(1800);
               const found=await clients.read.find({type:"lab/sprint"});
               yield {delayed:found.results.length};
               try {

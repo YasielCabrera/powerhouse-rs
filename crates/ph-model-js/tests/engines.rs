@@ -157,6 +157,14 @@ fn the_models_of_interop_agree() {
         states.insert(0, models[0].initial("global").clone());
         let changed = states.windows(2).filter(|pair| pair[0] != pair[1]);
         assert_eq!(changed.count(), changes, "{module}: {states:?}");
+        if export == "ReferenceModel" {
+            for model in &models {
+                let accepts = |text| model.accepts_scalar("Reference", &json!(text));
+                assert!(accepts("PH-0").unwrap() && !accepts("nope").unwrap());
+                let wrong = model.validate("global", &json!({"reference":"wrong"}));
+                assert!(matches!(wrong, Err(ModelError::Invalid(_))));
+            }
+        }
     }
 }
 

@@ -93,9 +93,9 @@ async fn tables_survive_a_crash_and_a_restart_without_settings() -> Result<()> {
     let server = probe.start()?;
     use_both(&server).await?;
     ensure!(std::fs::read_dir(probe.path("data/package-databases"))?.count() == 2);
-    // Nobody closes the databases. The lease of the server must expire.
+    // Nobody closes the databases. One start is enough, because a server waits
+    // until the lease of the killed one expires.
     server.kill()?;
-    tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
     let server = probe.start()?;
     kept(&server).await?;
     server.stop()?;
@@ -109,7 +109,8 @@ async fn a_server_in_memory_writes_no_tables_to_disk() -> Result<()> {
     let mut probe = probe()?;
     probe.settings["node"]["memory"] = json!(true);
     let server = probe.start()?;
-    use_both(&server).await?;
+    server.ask("probe", "write", "mine").await?;
+    ensure!(ids(&server, "probe").await?.contains(&"mine".into()));
     ensure!(!probe.path("data/package-databases").exists());
     server.stop()
 }

@@ -1,11 +1,11 @@
 //! A document is synced only when each peer confirmed each edit.
-use SyncStatus::{Error, Outgoing, Synced};
+use SyncStatus::{Outgoing, Synced};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use ph_reactor::MemoryStore;
 use ph_sdk::{Action, Client, DocumentKey, Reactor, Subject};
 use ph_sync::{
-    Access, Envelope, LocalPeer, Page, Poll, Remote, Role, SyncManager, SyncStatus, Touch, Touched,
+    Envelope, LocalPeer, Page, Poll, Remote, Role, SyncManager, SyncStatus, Touch, Touched,
     Transport,
 };
 use serde_json::json;
@@ -103,43 +103,6 @@ async fn an_edit_is_outgoing_until_the_peer_confirmed_it() -> Result<()> {
     goal(&host, &sprint, "From the peer").await?;
     restarted.sync(&remote, &peer, TIME).await?;
     assert_eq!(status(&restarted, &sprint).await?, Some(Synced));
-    Ok(())
-}
-
-struct Writable(AtomicBool, String);
-impl Access for Writable {
-    fn read(&self, _: &Subject, _: &str) -> bool {
-        true
-    }
-    fn write(&self, _: &Subject, id: &str, _: &str) -> bool {
-        id != self.1 || self.0.load(SeqCst)
-    }
-}
-#[tokio::test]
-async fn a_refused_edit_is_an_error_until_the_peer_accepts_it() -> Result<()> {
-    let (host, server) = app()?;
-    let (drive, sprint) = drive(&host).await?;
-    let access = Arc::new(Writable(AtomicBool::new(false), sprint.document_id.clone()));
-    let server = server.with_access(access.clone());
-    let peer = server.peer(Subject::default());
-    let (client, sync) = app()?;
-    let remote = Remote::drive(NAME, &drive.document_id);
-    sync.sync(&remote, &peer, TIME).await?;
-    assert_eq!(status(&sync, &sprint).await?, Some(Synced));
-
-    goal(&client, &sprint, "Refused").await?;
-    sync.sync(&remote, &peer, TIME).await?;
-    assert_eq!(status(&sync, &sprint).await?, Some(Error));
-    assert_eq!(status(&sync, &drive).await?, Some(Synced));
-
-    access.0.store(true, SeqCst);
-    let job = sync.load(Role::Request, NAME).await?.dead_letters[0]
-        .job_id
-        .clone();
-    let retry = ph_sync::Repair::Retry(&job);
-    sync.repair(Role::Request, NAME, retry).await?;
-    sync.sync(&remote, &peer, TIME).await?;
-    assert_eq!(status(&sync, &sprint).await?, Some(Synced));
     Ok(())
 }
 

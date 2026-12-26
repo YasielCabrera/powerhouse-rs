@@ -95,14 +95,15 @@ impl Http {
     }
 }
 
-async fn only_an_account_that_can_write_may_upload(form: Form) -> Result<()> {
+#[tokio::test]
+async fn only_an_account_that_can_write_may_upload() -> Result<()> {
     let policies = [
         (AuthorizationPolicy::Open, true),
         (AuthorizationPolicy::DocumentPermissions, true),
         (AuthorizationPolicy::AdminOnly, false),
     ];
     for (policy, allowed) in policies {
-        let (_, client, service) = open(form)?;
+        let (_, client, service) = open(Form::Contents)?;
         let (http, user) = Http::serve(&client, &service, policy).await?;
         // This account could upload when it reserved.
         let earlier = Options::new("note.txt", "text/plain");
@@ -125,8 +126,9 @@ async fn only_an_account_that_can_write_may_upload(form: Form) -> Result<()> {
     Ok(())
 }
 
-async fn a_client_learns_which_limit_it_reached(form: Form) -> Result<()> {
-    let (_, client, mut service) = open(form)?;
+#[tokio::test]
+async fn a_client_learns_which_limit_it_reached() -> Result<()> {
+    let (_, client, mut service) = open(Form::Contents)?;
     service.max_open_reservations = 1;
     service.max_account_bytes = 4;
     let (http, _) = Http::serve(&client, &service, AuthorizationPolicy::Open).await?;
@@ -159,8 +161,9 @@ async fn put_and_cancel(service: &Service, user: &Subject, contents: &str) -> Re
     Ok(())
 }
 
-async fn an_upload_that_is_cancelled_leaves_no_bytes(form: Form) -> Result<()> {
-    let (_, client, _) = open(form)?;
+#[tokio::test]
+async fn an_upload_that_is_cancelled_leaves_no_bytes() -> Result<()> {
+    let (_, client, _) = open(Form::Contents)?;
     let folder = tempfile::tempdir()?;
     let service = Service::filesystem(client.reactor().clone(), folder.path())?;
     let files = || -> Result<usize> {
@@ -372,9 +375,6 @@ async fn an_interrupted_removal_returns_the_files_without_the_option(form: Form)
 }
 
 over_all_forms!(
-    only_an_account_that_can_write_may_upload,
-    a_client_learns_which_limit_it_reached,
-    an_upload_that_is_cancelled_leaves_no_bytes,
     accounts_and_the_server_have_a_number_of_bytes,
     files_without_a_document_are_removed_after_their_time,
     a_file_that_is_used_or_stored_during_its_removal_stays,

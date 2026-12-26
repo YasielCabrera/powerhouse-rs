@@ -14,26 +14,6 @@ async fn board(server: &Server, kind: &str, action: &str, input: &str) -> Result
 }
 
 #[tokio::test]
-async fn a_default_server_has_analytics() -> Result<()> {
-    let mut probe = Probe::new()?;
-    probe.package_of("@team/board", SOURCE, &[("subgraph", "Board")])?;
-    let server = probe.start()?;
-    let answer = board(&server, "mutation", "add", "studio/a").await?;
-    ensure!(answer["errors"].is_null(), "{answer}");
-    let answer = board(&server, "query", "count", "studio").await?;
-    assert_eq!(answer["data"]["teamboard"], "1");
-    let answer = server.post(SERIES, &[]).await?;
-    let rows = &answer["data"]["analytics"]["series"][0]["rows"];
-    assert_eq!(rows, &json!([{"value": 1.0}]), "{answer}");
-    // No package adds rows for documents.
-    let answer = server.post("{analytics{dimensions{name}}}", &[]).await?;
-    let names = &answer["data"]["analytics"]["dimensions"];
-    assert_eq!(names, &json!([{"name": "team"}]), "{answer}");
-    ensure!(!server.log().contains("analytics"), "{}", server.log());
-    server.kill()
-}
-
-#[tokio::test]
 async fn a_processor_writes_on_a_server_with_permissions_and_nobody_else_reads() -> Result<()> {
     let mut probe = Probe::new()?;
     let journal = probe.path("journal.jsonl");
@@ -77,7 +57,7 @@ async fn a_processor_writes_on_a_server_with_permissions_and_nobody_else_reads()
 }
 
 #[tokio::test]
-async fn a_package_hears_about_the_changes_of_another_one() -> Result<()> {
+async fn a_default_server_has_analytics_and_packages_hear_of_changes() -> Result<()> {
     let mut probe = Probe::new()?;
     let journal = probe.path("journal.jsonl");
     probe.env("PROBE_JOURNAL", &journal.to_string_lossy());
@@ -93,6 +73,19 @@ async fn a_package_hears_about_the_changes_of_another_one() -> Result<()> {
         ensure!(answer["errors"].is_null(), "{answer}");
         Ok(())
     };
+    call("teamboard", "add", "first/a").await?;
+    let answer = board(&server, "query", "count", "first").await?;
+    assert_eq!(answer["data"]["teamboard"], "1");
+    let answer = server.post(SERIES, &[]).await?;
+    let rows = &answer["data"]["analytics"]["series"][0]["rows"];
+    assert_eq!(rows, &json!([{"value": 1.0}]), "{answer}");
+    // No package adds rows for documents.
+    let answer = server.post("{analytics{dimensions{name}}}", &[]).await?;
+    let names = &answer["data"]["analytics"]["dimensions"];
+    assert_eq!(names, &json!([{"name": "team"}]), "{answer}");
+    ensure!(!server.log().contains("analytics"), "{}", server.log());
+
+    // A package hears about the changes of another one.
     call("teamboard", "watch", "studio/*").await?;
     call("teamboard", "watch", "last").await?;
     // Nobody watches the first two.

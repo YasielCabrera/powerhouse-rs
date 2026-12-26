@@ -3,7 +3,7 @@
 use crate::probe;
 use crate::socket;
 use anyhow::{Context, Result, ensure};
-use probe::{Probe, Server, until};
+use probe::{Probe, Server};
 use serde_json::{Value, json};
 use socket::Socket;
 use std::{collections::BTreeSet, time::Duration};
@@ -138,7 +138,7 @@ async fn a_subscription_over_a_limit_gets_an_error() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_failed_or_silent_subscription_ends_alone() -> Result<()> {
+async fn a_failed_silent_or_busy_subscription_ends_alone() -> Result<()> {
     let mut probe = probe()?;
     probe.settings["server"]["requestSeconds"] = json!(5);
     let server = probe.start()?;
@@ -157,11 +157,22 @@ async fn a_failed_or_silent_subscription_ends_alone() -> Result<()> {
     let failed = socket.next("refuse").await?.to_string();
     ensure!(failed.contains("not today"), "{failed}");
 
-    // Its generator waits forever. That must not cost the others anything.
+    // These call the server when their client leaves.
+    let busy = ["b0", "b1", "b2", "b3", "b4", "b5"];
+    for id in busy {
+        socket.start(id, &query("busy", "")).await?;
+        ensure!(event(&socket.next(id).await?)? == "ready");
+    }
+    // One never starts, and the generator of the other waits forever.
+    socket.start("slow", &query("slowStart", "slow")).await?;
     socket.start("silent", &query("silent", "")).await?;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    socket.complete("silent").await?;
-    tokio::time::sleep(Duration::from_millis(3000)).await;
+    for id in busy.into_iter().chain(["slow", "silent"]) {
+        socket.complete(id).await?;
+    }
+    ended(&server, "slow", 2).await?;
+    // The server ends a process that does not answer for three seconds.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
     for _ in 0..150 {
         event(&socket.next("ticks").await?)?;
     }
@@ -176,37 +187,11 @@ async fn a_failed_or_silent_subscription_ends_alone() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_client_that_leaves_during_a_call_to_the_server_harms_nobody() -> Result<()> {
+async fn reads_of_the_server_in_a_package_harm_nobody() -> Result<()> {
     let probe = probe()?;
     let server = probe.start()?;
     let process = server.ask("probe", "process", "").await?;
-    let mut socket = Socket::open(server.url(), &[]).await?;
-    socket.start("ticks", &query("ticks", "ticks")).await?;
-    event(&socket.next("ticks").await?)?;
-    let busy = ["b0", "b1", "b2", "b3", "b4", "b5"];
-    for id in busy {
-        socket.start(id, &query("busy", "")).await?;
-        ensure!(event(&socket.next(id).await?)? == "ready");
-    }
-    socket.start("slow", &query("slowStart", "slow")).await?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    for id in busy.into_iter().chain(["slow"]) {
-        socket.complete(id).await?;
-    }
-    ended(&server, "slow", 2).await?;
-    // The server ends a process that does not answer for three seconds.
-    tokio::time::sleep(Duration::from_millis(3500)).await;
-    for _ in 0..150 {
-        event(&socket.next("ticks").await?)?;
-    }
-    ensure!(server.ask("probe", "process", "").await? == process);
-    server.stop()
-}
-
-#[tokio::test]
-async fn a_listener_need_not_wait_for_the_reads_that_it_starts() -> Result<()> {
-    let probe = probe()?;
-    let server = probe.start()?;
+    // A listener need not wait for the reads that it starts.
     let mut socket = Socket::open(server.url(), &[]).await?;
     socket.start("changes", &query("changes", "")).await?;
     ensure!(event(&socket.next("changes").await?)? == "ready");
@@ -216,23 +201,20 @@ async fn a_listener_need_not_wait_for_the_reads_that_it_starts() -> Result<()> {
         ensure!(answer["errors"].is_null(), "{answer}");
         while event(&socket.next("changes").await?)? != name {}
     }
-    server.stop()
-}
 
-#[tokio::test]
-async fn a_page_keeps_the_caller_that_asked_for_it() -> Result<()> {
-    let probe = probe()?;
-    let server = probe.start()?;
-    for name in ["One", "Two"] {
-        let create = format!(r#"mutation{{Sprint{{createDocument(name:"{name}"){{id}}}}}}"#);
-        server.post(&create, &[]).await?;
-    }
+    // A page keeps the caller that asked for it.
     ensure!(server.ask("probe", "keep", "").await? == 2);
     let answer = server
         .post(r#"{teamprobe(action:"kept",input:"")}"#, &[])
         .await?;
     let message = answer["errors"][0]["message"].as_str().unwrap_or_default();
     ensure!(message.contains("No active request"), "{answer}");
+
+    // Many reads can wait at the same time.
+    let many = r#"{teamprobe(action:"documents",input:"2000")}"#;
+    let answer = server.post(many, &[]).await?;
+    ensure!(answer["data"]["teamprobe"] == "2000", "{answer}");
+    ensure!(server.ask("probe", "process", "").await? == process);
     server.stop()
 }
 
@@ -306,31 +288,5 @@ async fn a_client_that_reads_nothing_harms_nobody() -> Result<()> {
         result = reads => result?,
     }
     drop((stuck, quiet));
-    server.stop()
-}
-
-#[tokio::test]
-async fn many_service_calls_at_once_end_no_process() -> Result<()> {
-    let probe = probe()?;
-    let server = probe.start()?;
-    let process = server.ask("probe", "process", "").await?;
-    let query = r#"{teamprobe(action:"documents",input:"2000")}"#;
-    let answer = server.post(query, &[]).await?;
-    ensure!(answer["data"]["teamprobe"] == "2000", "{answer}");
-    ensure!(server.ask("probe", "process", "").await? == process);
-    server.stop()
-}
-
-#[tokio::test]
-async fn a_job_can_be_an_object_and_its_failure_has_a_reason() -> Result<()> {
-    let mut probe = Probe::new()?;
-    probe.package("@team/probe", &[("job", "jobObject")])?;
-    let server = probe.start()?;
-    until("the reason of the failed job", || {
-        let log = server.log();
-        let mut lines = log.lines();
-        lines.any(|line| line.contains("restarting worker") && line.contains("The job refused"))
-    })
-    .await?;
     server.stop()
 }

@@ -3,7 +3,7 @@
 use crate::probe;
 use crate::socket;
 use anyhow::{Context, Result, ensure};
-use probe::Probe;
+use probe::{Probe, Server};
 use serde_json::{Value, json};
 use socket::{Socket, events};
 
@@ -19,10 +19,21 @@ fn query(input: &str) -> String {
 }
 
 #[tokio::test]
-async fn an_error_of_a_package_keeps_its_fields_on_every_transport() -> Result<()> {
+async fn an_error_of_a_package_keeps_its_fields_without_secrets() -> Result<()> {
     let mut probe = Probe::new()?;
     probe.package("@team/probe", &[("subgraph", "Probe")])?;
+    probe.settings["extensionEnvironment"] = json!({"@team/probe": ["PROBE_SECRET"]});
+    probe.env("PROBE_SECRET", "s3cret-of-the-package");
     let server = probe.start()?;
+    let process = server.ask("probe", "process", "").await?;
+    every_transport_has_the_fields(&server).await?;
+    the_code_has_one_source(&server).await?;
+    the_fields_are_small_and_have_no_secrets(&server).await?;
+    ensure!(server.ask("probe", "process", "").await? == process);
+    server.stop()
+}
+
+async fn every_transport_has_the_fields(server: &Server) -> Result<()> {
     for (input, message, extensions) in [
         (
             "budget",
@@ -58,14 +69,10 @@ async fn an_error_of_a_package_keeps_its_fields_on_every_transport() -> Result<(
             assert_eq!(error(&payload)?, expected);
         }
     }
-    server.stop()
+    Ok(())
 }
 
-#[tokio::test]
-async fn the_code_of_an_error_has_one_source() -> Result<()> {
-    let mut probe = Probe::new()?;
-    probe.package("@team/probe", &[("subgraph", "Probe")])?;
-    let server = probe.start()?;
+async fn the_code_has_one_source(server: &Server) -> Result<()> {
     let ask = async |input: &str| error(&server.post(&query(input), &[]).await?);
     let internal = "INTERNAL_SERVER_ERROR";
     // Words in a message decide nothing.
@@ -97,17 +104,10 @@ async fn the_code_of_an_error_has_one_source() -> Result<()> {
     assert_eq!(message, "Document not found: no-such-document");
     assert_eq!(extensions["code"], "NOT_FOUND");
     assert_eq!(ask("write").await?.1["code"], "FORBIDDEN");
-    server.stop()
+    Ok(())
 }
 
-#[tokio::test]
-async fn the_fields_of_an_error_are_small_and_have_no_secrets() -> Result<()> {
-    let mut probe = Probe::new()?;
-    probe.package("@team/probe", &[("subgraph", "Probe")])?;
-    probe.settings["extensionEnvironment"] = json!({"@team/probe": ["PROBE_SECRET"]});
-    probe.env("PROBE_SECRET", "s3cret-of-the-package");
-    let server = probe.start()?;
-    let process = server.ask("probe", "process", "").await?;
+async fn the_fields_are_small_and_have_no_secrets(server: &Server) -> Result<()> {
     let ask = async |input: &str| error(&server.post(&query(input), &[]).await?);
     let (message, extensions) = ask("secret").await?;
     assert_eq!(message, "The key [PROBE_SECRET]");
@@ -125,6 +125,5 @@ async fn the_fields_of_an_error_are_small_and_have_no_secrets() -> Result<()> {
             .log()
             .contains("the extensions of an error are left out")
     );
-    ensure!(server.ask("probe", "process", "").await? == process);
-    server.stop()
+    Ok(())
 }

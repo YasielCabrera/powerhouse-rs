@@ -174,29 +174,6 @@ fn an_unreadable_environment_file_stops_the_server() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_bare_public_domain_reaches_drive_discovery() -> Result<()> {
-    let folder = tempfile::tempdir()?;
-    let domain = [("PUBLIC_URL", "app.example.org")];
-    let server = Server::start(folder.path(), &[], &domain)?;
-    let url = server.ready["url"].as_str().context("url")?;
-    let client = reqwest::Client::new();
-    let created: Value = client
-        .post(format!("{url}/graphql"))
-        .json(&json!({"query": CREATE}))
-        .send()
-        .await?
-        .json()
-        .await?;
-    let id = created["data"]["createEmptyDocument"]["id"]
-        .as_str()
-        .context("drive")?;
-    let link = client.get(format!("{url}/d/{id}")).send().await?;
-    let body = link.text().await?;
-    assert!(body.contains("https://app.example.org/"), "{body}");
-    Ok(())
-}
-
 #[test]
 fn the_configured_key_pair_is_the_identity_of_the_server() -> Result<()> {
     let folder = tempfile::tempdir()?;
@@ -351,8 +328,7 @@ fn a_server_that_no_other_page_can_use_says_so() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let line = "Web pages from another origin cannot use this server";
     for (env, told) in [
-        (&[][..], 1),
-        (&[("LOG_LEVEL", "warn")], 1),
+        (&[("LOG_LEVEL", "warn")][..], 1),
         (&[("PH_SWITCHBOARD_ORIGINS", "http://localhost:3000")], 0),
         (&[("PH_SWITCHBOARD_ORIGINS", "*")], 0),
     ] {

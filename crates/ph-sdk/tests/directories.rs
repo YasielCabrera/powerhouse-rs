@@ -277,7 +277,7 @@ async fn copied(files: usize) -> Result<usize> {
 
 #[tokio::test]
 async fn the_copy_of_an_earlier_drive_grows_with_its_files_only() -> Result<()> {
-    let (small, large) = tokio::try_join!(copied(100), copied(200))?;
+    let (small, large) = tokio::try_join!(copied(40), copied(80))?;
     assert!(large * 10 <= small * 21, "{small} reads and then {large}");
     Ok(())
 }

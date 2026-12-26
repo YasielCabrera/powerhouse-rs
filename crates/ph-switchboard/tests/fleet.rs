@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
@@ -553,41 +553,4 @@ async fn what_one_server_installs_or_connects_works_on_the_other_without_a_resta
     })
     .await?;
     office.stop().await
-}
-
-/// How much longer a query takes with "many". Run it with `--nocapture`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
-async fn a_query_costs_little_more_with_several_servers() -> Result<()> {
-    let group = Group::new().await?;
-    let medians = Mutex::new(vec![]);
-    // The lease of a server for itself is longer.
-    for many in [true, false] {
-        let place = if many { "many" } else { "one" };
-        let mut command = group.command(place)?;
-        if !many {
-            command.env_remove("PH_INSTANCES");
-        }
-        let mut child = command.stdout(Stdio::piped()).spawn()?;
-        let mut output = BufReader::new(child.stdout.take().context("stdout")?);
-        let mut ready = String::new();
-        timeout(LIMIT, output.read_line(&mut ready)).await??;
-        let ready: Value = serde_json::from_str(&ready)?;
-        let url = ready["url"].as_str().context("url")?;
-        let id = group.admin.create(url, SPRINT).await?;
-        let mut times = vec![];
-        for _ in 0..500 {
-            let began = Instant::now();
-            ensure!(group.admin.reads(url, &id).await?);
-            times.push(began.elapsed());
-        }
-        times.sort();
-        medians.lock().unwrap().push(times[times.len() / 2]);
-        child.kill().await?;
-    }
-    let medians = medians.into_inner().unwrap();
-    println!("median of a query: {medians:?} with several servers and with one");
-    // This has room for a slow computer.
-    assert!(medians[0] < medians[1] + Duration::from_millis(50));
-    Ok(())
 }

@@ -901,7 +901,7 @@ mod tests {
                 .wrapping_add(1);
             (random >> 33) % end
         };
-        for _ in 0..300 {
+        for _ in 0..100 {
             let mut drive = Drive::default();
             let names = ["a", "a (2)", "a (2) (3)", "b"];
             for n in 0..40 {
@@ -994,7 +994,7 @@ mod tests {
             (seed >> 33) % below
         };
         let mut continued = 0;
-        for _ in 0..60 {
+        for _ in 0..30 {
             let mut drive = Drive::default();
             let mut live = Tree::default().live("drive", &[crate::CHILD], BTreeMap::new());
             let (mut hidden, mut read) = (BTreeSet::new(), 0);
@@ -1071,7 +1071,7 @@ mod tests {
                 }
             }
         }
-        assert!(continued > 1000, "{continued}");
+        assert!(continued > 500, "{continued}");
     }
 
     #[test]

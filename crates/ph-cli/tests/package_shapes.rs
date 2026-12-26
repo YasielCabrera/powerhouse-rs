@@ -4,7 +4,7 @@
 use crate::registry;
 
 use anyhow::{Context, Result, ensure};
-use registry::{Project, Server, registry};
+use registry::{Project, registry};
 use serde_json::{Value, json};
 
 const NOTES: &str = include_str!("fixtures/notes.js");
@@ -20,8 +20,15 @@ fn notes(name: &str) -> String {
         .replace("words[0]", "\"first\"")
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_package_imports_itself_by_name_without_a_second_copy() -> Result<()> {
+/// Another command loads the installed copy, as a server does at its start.
+fn loads(project: &Project) -> Result<()> {
+    let (ok, out, err) = project.run(&["models"])?;
+    ensure!(ok && out.contains("team/notes"), "{out}{err}");
+    Ok(())
+}
+
+#[test]
+fn a_package_imports_itself_by_name_without_a_second_copy() -> Result<()> {
     let mut registry = registry()?;
     // Node finds this file through the exports, and a relative import directly.
     let models = format!(
@@ -51,13 +58,7 @@ async fn a_package_imports_itself_by_name_without_a_second_copy() -> Result<()> 
     let project = Project::new(&registry)?;
     let added = project.add(&["--at-start", "@team/own"])?;
     assert_eq!(added["missing"], json!([]));
-    let server = Server::open_project(&project)?;
-    let created = server.create().await?;
-    assert_eq!(
-        created["data"]["Notes"]["createDocument"]["state"]["global"]["text"], "first",
-        "{created}"
-    );
-    Ok(())
+    loads(&project)
 }
 
 #[test]
@@ -107,8 +108,6 @@ fn a_part_that_cannot_load_is_left_out_and_named() -> Result<()> {
     ensure!(ok, "{err}");
     let list: Value = serde_json::from_str(&out)?;
     assert_eq!(list[0]["missing"], expected);
-    // A second run gives the same files.
-    assert_eq!(project.add(&["@team/parts"])?["digest"], added["digest"]);
 
     // What somebody asks for by its name must load.
     let error = project.refused(&["--piece", "default", "@team/parts"])?;
@@ -142,8 +141,8 @@ fn models_of_the_earlier_format_are_named() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn peers_that_do_not_match_give_a_warning() -> Result<()> {
+#[test]
+fn peers_that_do_not_match_give_a_warning() -> Result<()> {
     let mut registry = registry()?;
     let index = [("index.js", "export {};")];
     for version in ["1.0.0", "2.0.0"] {
@@ -189,12 +188,8 @@ async fn peers_that_do_not_match_give_a_warning() -> Result<()> {
     // The mode for peers accepts no file with another integrity.
     let error = project.refused(&["@team/unsafe"])?;
     ensure!(error.contains("EINTEGRITY"), "{error}");
-    // The server loads the installed copy, and that has every peer.
-    let server = Server::open_project(&project)?;
-    let created = server.create().await?;
-    let document = &created["data"]["Notes"]["createDocument"];
-    assert_eq!(document["state"]["global"]["text"], "first", "{created}");
-    Ok(())
+    // The installed copy has every peer.
+    loads(&project)
 }
 
 #[test]

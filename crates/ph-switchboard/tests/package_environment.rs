@@ -66,9 +66,15 @@ async fn every_role_of_a_package_reads_only_its_listed_variables() -> Result<()>
 }
 
 #[tokio::test]
-async fn a_value_reaches_no_error_no_log_and_no_operations_page() -> Result<()> {
+async fn a_value_reaches_no_error_no_log_no_page_and_no_stored_file() -> Result<()> {
     let mut probe = probe()?;
-    probe.package("@team/probe", &[("subgraph", "Probe"), ("job", "job")])?;
+    probe.settings["node"]["drives"] = json!([{"slug": "work", "name": "Work"}]);
+    let entries = [
+        ("subgraph", "Probe"),
+        ("job", "jobObject"),
+        ("processor", "badProcessor"),
+    ];
+    probe.package("@team/probe", &entries)?;
     let server = probe.start()?;
     assert_eq!(
         server.ask("probe", "environment", "PROBE_SECRET").await?,
@@ -84,8 +90,14 @@ async fn a_value_reaches_no_error_no_log_and_no_operations_page() -> Result<()> 
         refused.contains("refused the key [PROBE_SECRET]"),
         "{refused}"
     );
-    until("the job did not fail", || {
-        server.log().contains("restarting worker")
+    until("the reason of the failed job", || {
+        let log = server.log();
+        let mut lines = log.lines();
+        lines.any(|line| line.contains("restarting worker") && line.contains("The job refused"))
+    })
+    .await?;
+    until("the processor did not fail", || {
+        server.log().contains("Work refused the key [PROBE_SECRET]")
     })
     .await?;
     let page = reqwest::get(format!("{}/operations", server.url()));
@@ -95,21 +107,8 @@ async fn a_value_reaches_no_error_no_log_and_no_operations_page() -> Result<()> 
     for text in [refused, server.log(), page, metrics] {
         ensure!(!text.contains(SECRET), "{text}");
     }
-    server.stop()
-}
-
-#[tokio::test]
-async fn a_value_in_the_error_of_a_processor_is_neither_logged_nor_stored() -> Result<()> {
-    let mut probe = probe()?;
-    probe.settings["node"]["drives"] = json!([{"slug": "work", "name": "Work"}]);
-    probe.package("@team/probe", &[("processor", "badProcessor")])?;
-    let server = probe.start()?;
-    until("the processor did not fail", || {
-        server.log().contains("Work refused the key [PROBE_SECRET]")
-    })
-    .await?;
-    ensure!(!server.log().contains(SECRET), "{}", server.log());
     server.stop()?;
+
     let mut stored = false;
     for file in std::fs::read_dir(probe.path("data"))? {
         let file = file?.path();
@@ -121,7 +120,7 @@ async fn a_value_in_the_error_of_a_processor_is_neither_logged_nor_stored() -> R
                     .any(|part| part == text.as_bytes())
             };
             ensure!(!has(SECRET), "{}", file.display());
-            stored |= has("refused the key [PROBE_SECRET]");
+            stored |= has("Work refused the key [PROBE_SECRET]");
         }
     }
     ensure!(stored, "the server did not store the error");
@@ -136,7 +135,6 @@ fn a_missing_or_reserved_variable_stops_the_start() -> Result<()> {
         ("UNSET", "UNSET to @team/probe, but UNSET is not set"),
         ("EMPTY", "EMPTY to @team/probe, but EMPTY is not set"),
         ("PATH", "cannot give PATH to @team/probe"),
-        ("NODE_OPTIONS", "cannot give NODE_OPTIONS to @team/probe"),
         ("A=B", "takes names of variables"),
     ] {
         probe.settings["extensionEnvironment"] = json!({"@team/probe": [name]});

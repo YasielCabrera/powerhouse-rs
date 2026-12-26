@@ -1,7 +1,7 @@
 //! One document that a peer cannot accept never stops the other documents.
 use anyhow::Result;
 use ph_sdk::{Action, Client, Document, DocumentKey, GLOBAL, Reactor, Subject};
-use ph_sync::{Access, LocalPeer, Remedy, Remote, Repair, Role, SyncManager};
+use ph_sync::{Access, LocalPeer, Remedy, Remote, Repair, Role, SyncManager, SyncStatus};
 use serde_json::json;
 use std::{
     sync::{
@@ -101,6 +101,9 @@ async fn an_unknown_model_leaves_the_other_documents_in_sync() -> Result<()> {
     assert_eq!(named(&host, &child).await?, "Child");
     assert!(host.read().get(&sprint).await?.is_none());
     assert_eq!(errors(&server, Role::Serve).await?, ["MODEL_UNAVAILABLE"]);
+    let letter = server.load(Role::Serve, NAME).await?.dead_letters.remove(0);
+    assert_eq!(letter.document_id, sprint.document_id);
+    assert!(letter.error.contains("lab/sprint"), "{}", letter.error);
 
     // Later edits arrive in both directions, also next to the waiting one.
     client.apply(&sprint, task("later")).await?;
@@ -248,43 +251,6 @@ async fn a_cleared_dead_letter_drops_its_rows_and_continues_after_them() -> Resu
     Ok(())
 }
 
-#[tokio::test]
-async fn a_missing_beginning_does_not_block_the_rows_that_bring_it() -> Result<()> {
-    let (client, _) = app()?;
-    let sprint = client
-        .create_named(ph_examples::SPRINT, "Sprint")
-        .await?
-        .key();
-    client.apply(&sprint, task("early")).await?;
-    let rows = client
-        .read()
-        .operations(&sprint, &Default::default())
-        .await?;
-    let (host, server) = app()?;
-    let remote = Remote::drive(NAME, "hub").only(vec![sprint.document_id.clone()]);
-    server.register(&remote, None).await?;
-    let page = |rows: &[ph_sync::Row]| {
-        [ph_sync::Envelope::operations(
-            NAME,
-            "a".into(),
-            vec![],
-            rows.to_vec(),
-        )]
-    };
-    let (first, last) = rows.split_at(rows.len() - 1);
-    server.receive(Role::Request, NAME, &page(last)).await?;
-    // TypeScript keeps such a document in sync, so it needs this exact type.
-    assert_eq!(
-        errors(&server, Role::Request).await?,
-        ["MISSING_OPERATIONS"]
-    );
-    server.receive(Role::Request, NAME, &page(first)).await?;
-    // They follow in the same call.
-    assert_eq!(tasks(&host.read().require(&sprint).await?), ["early"]);
-    assert_eq!(errors(&server, Role::Request).await?, [""; 0]);
-    Ok(())
-}
-
 /// Everybody reads. One document is read only until `open` is set.
 struct Protected {
     id: String,
@@ -331,6 +297,9 @@ async fn a_forbidden_document_does_not_hold_back_the_others() -> Result<()> {
         tasks(&host.read().require(&locked).await?),
         ["by the owner"]
     );
+    let statuses = sync.statuses(&[NAME.into()]).await?;
+    assert_eq!(statuses[&locked.document_id], SyncStatus::Error);
+    assert_eq!(statuses[&open.document_id], SyncStatus::Synced);
 
     // Nothing is lost. The whole document follows once the peer accepts it.
     let channel = sync.load(Role::Request, NAME).await?;
@@ -342,6 +311,9 @@ async fn a_forbidden_document_does_not_hold_back_the_others() -> Result<()> {
     sync.sync(&remote, &peer(&server), TIME).await?;
     assert_eq!(tasks(&host.read().require(&locked).await?).len(), 4);
     assert_eq!(errors(&sync, Role::Request).await?, [""; 0]);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    let statuses = sync.statuses(&[NAME.into()]).await?;
+    assert_eq!(statuses[&locked.document_id], SyncStatus::Synced);
     Ok(())
 }
 
@@ -521,6 +493,10 @@ async fn rows_without_a_beginning_take_one_attempt_each() -> Result<()> {
     let store = host.reactor().store().clone();
     let parts = store.scan("sync.quarantine", "", None, 100).await?;
     assert_eq!(parts.len(), 2, "newer rows share a part");
+    // TypeScript keeps such a document in sync, so it needs this exact type.
+    let types = errors(&server, Role::Request).await?;
+    assert!(!types.is_empty());
+    assert!(types.iter().all(|t| t == "MISSING_OPERATIONS"), "{types:?}");
     receive(genesis).await?;
     assert_eq!(tasks(&host.read().require(&sprint).await?).len(), 40);
     assert_eq!(errors(&server, Role::Request).await?, [""; 0]);

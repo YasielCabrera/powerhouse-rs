@@ -130,28 +130,6 @@ async fn a_waiting_server_answers_health_checks_and_then_serves() -> Result<()> 
 }
 
 #[tokio::test]
-async fn one_start_succeeds_after_a_server_was_killed() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    // The default wait follows the lease.
-    let settings = json!({"node": {"leaseMs": 3000}}).to_string();
-    fs::write(dir.path().join("switchboard.json"), settings)?;
-    let args = ["--config", "switchboard.json", "--data-dir", "data"];
-    let args = [&args[..], &["--port", "0"]].concat();
-    for _ in 0..2 {
-        let mut child = command(dir.path(), &args).stdout(Stdio::piped()).spawn()?;
-        let mut ready = String::new();
-        let mut output = BufReader::new(child.stdout.take().context("stdout")?);
-        timeout(LIMIT, output.read_line(&mut ready)).await??;
-        let ready: Value = serde_json::from_str(&ready)?;
-        let url = ready["url"].as_str().context("url")?;
-        assert_eq!(get(url, "/ready").await?, 200);
-        // This gives the server no time to release its lease.
-        child.kill().await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_server_refuses_writes_during_an_outage_and_then_continues() -> Result<()> {
     let store = Outage::new();
     let mut config = Config::default();

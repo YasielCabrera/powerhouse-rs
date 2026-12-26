@@ -149,27 +149,6 @@ async fn clients_continue_after_the_data_of_a_server_is_replaced() -> Result<()>
 }
 
 #[tokio::test]
-async fn a_new_registration_with_an_older_manifest_is_no_error() -> Result<()> {
-    let (host, server) = app()?;
-    let (drive, _) = sprint(&host).await?;
-    let mut input = Touch {
-        id: "m".into(),
-        name: "m".into(),
-        collection_id: format!("drive.main.{}", drive.document_id),
-        filter: ph_sync::Filter::all("main"),
-        since_timestamp_utc_ms: "0".into(),
-        manifest: Some(Manifest::new(9, None)),
-    };
-    let user = Subject::default();
-    server.touch(&user, input.clone()).await?;
-    input.manifest = Some(Manifest::new(8, None));
-    assert!(server.touch(&user, input).await?.success);
-    let held = server.load(Role::Serve, "m").await?.peer.unwrap();
-    assert_eq!(held.sequence, 9);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_client_whose_clock_went_back_still_syncs_both_ways() -> Result<()> {
     let (host, server) = app()?;
     let (drive, key) = sprint(&host).await?;
@@ -193,6 +172,8 @@ async fn a_client_whose_clock_went_back_still_syncs_both_ways() -> Result<()> {
         manifest: Some(sync.manifest().clone()),
     };
     peer(&server).touch(input).await?;
+    let known = server.load(Role::Serve, "laptop").await?.peer.unwrap();
+    assert_eq!(known.sequence, later);
     let held = sync.load(Role::Request, "laptop").await?.progress;
     let poll = ph_sync::Poll {
         channel_id: "laptop".into(),

@@ -95,7 +95,7 @@ async fn restricted() -> Result<(Switchboard, String, String)> {
 }
 
 #[tokio::test]
-async fn a_client_without_a_token_uses_an_open_local_server() -> Result<()> {
+async fn a_client_without_a_token_uses_and_understands_an_open_local_server() -> Result<()> {
     let server = Switchboard::start(memory()).await?;
     let drive = server
         .app
@@ -108,11 +108,28 @@ async fn a_client_without_a_token_uses_an_open_local_server() -> Result<()> {
         "clientInfo":{"name":"test","version":"1"}}});
     let hello = post(&server, &hello).send().await?;
     assert_eq!(hello.status(), 200);
+    let hello: Value = hello.json().await?;
+    assert_eq!(hello["result"]["serverInfo"]["name"], "reactor-mcp-server");
     let drives = call(&server, "getDrives", json!({})).await?;
     let found = &drives["structuredContent"]["drives"];
     assert_eq!(found[0]["id"], drive.header.id, "{drives}");
     let made = call(&server, "createDocument", json!({"documentType":DRIVE})).await?;
     assert_eq!(made["isError"], false, "{made}");
+
+    // The instructions describe the tools that the server has.
+    let read = json!({"jsonrpc":"2.0","id":1,"method":"resources/read",
+        "params":{"uri":"reactor://instructions"}});
+    let answer: Value = post(&server, &read).send().await?.json().await?;
+    let text = answer["result"]["contents"][0]["text"].as_str();
+    let text = text.unwrap_or_default();
+    assert_eq!(hello["result"]["instructions"], text);
+    let named = names(&server).await?;
+    assert_eq!(named.len(), 12, "{named:?}");
+    for name in &named {
+        let covered = text.contains(&format!("`{name}`")) || name == "deleteDocument";
+        assert!(covered, "{name} is not in the instructions");
+    }
+    assert!(!text.contains("getCodegenStatus"));
     server.stop().await
 }
 
@@ -134,6 +151,17 @@ async fn one_setting_decides_about_the_write_tools() -> Result<()> {
         let offered = ["createDocument", "deleteDocument"].map(|n| names.iter().any(|t| t == n));
         assert_eq!(offered, expected, "{names:?}");
         assert!(names.iter().any(|n| n == "getDocument"));
+        // A tool that is off says how to turn it on.
+        let off = match expected {
+            [false, _] => Some(("addDrive", json!({"name":"A"}), "PH_MCP_ALLOW_WRITES")),
+            [_, false] => Some(("deleteDrive", json!({"id":"a"}), "mcp.allowDelete")),
+            _ => None,
+        };
+        if let Some((tool, arguments, setting)) = off {
+            let refused = call(&server, tool, arguments).await?;
+            assert_eq!(code(&refused), "FORBIDDEN");
+            assert!(message(&refused).contains(setting), "{refused}");
+        }
         server.stop().await?;
     }
     let mut config = memory();
@@ -413,58 +441,6 @@ async fn failures_have_the_codes_of_typescript() -> Result<()> {
     .await?;
     assert_eq!(code(&refused), "FORBIDDEN");
     assert!(message(&refused).starts_with("Authentication required"));
-    server.stop().await
-}
-
-#[tokio::test]
-async fn a_tool_that_is_off_says_how_to_turn_it_on() -> Result<()> {
-    let mut config = memory();
-    config.mcp = Some(mcp::Options {
-        allow_writes: Some(false),
-        ..Default::default()
-    });
-    let server = Switchboard::start(config).await?;
-    let refused = call(&server, "addDrive", json!({"name":"A"})).await?;
-    assert_eq!(code(&refused), "FORBIDDEN");
-    assert!(
-        message(&refused).contains("PH_MCP_ALLOW_WRITES"),
-        "{refused}"
-    );
-    server.stop().await?;
-
-    let mut config = memory();
-    config.mcp = Some(mcp::Options {
-        allow_delete: Some(false),
-        ..Default::default()
-    });
-    let server = Switchboard::start(config).await?;
-    let refused = call(&server, "deleteDrive", json!({"id":"a"})).await?;
-    assert_eq!(code(&refused), "FORBIDDEN");
-    assert!(message(&refused).contains("mcp.allowDelete"), "{refused}");
-    server.stop().await
-}
-
-#[tokio::test]
-async fn the_server_describes_the_tools_that_it_has() -> Result<()> {
-    let server = Switchboard::start(memory()).await?;
-    let read = json!({"jsonrpc":"2.0","id":1,"method":"resources/read",
-        "params":{"uri":"reactor://instructions"}});
-    let answer: Value = post(&server, &read).send().await?.json().await?;
-    let text = answer["result"]["contents"][0]["text"].as_str();
-    let text = text.unwrap_or_default();
-    let named = names(&server).await?;
-    assert_eq!(named.len(), 12, "{named:?}");
-    for name in &named {
-        let covered = text.contains(&format!("`{name}`")) || name == "deleteDocument";
-        assert!(covered, "{name} is not in the instructions");
-    }
-    assert!(!text.contains("getCodegenStatus"));
-    let hello = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-        "protocolVersion":"2025-06-18","capabilities":{},
-        "clientInfo":{"name":"test","version":"1"}}});
-    let hello: Value = post(&server, &hello).send().await?.json().await?;
-    assert_eq!(hello["result"]["instructions"], text);
-    assert_eq!(hello["result"]["serverInfo"]["name"], "reactor-mcp-server");
     server.stop().await
 }
 

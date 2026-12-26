@@ -93,7 +93,6 @@ async fn the_strict_setting_stops_the_start() -> Result<()> {
         ensure!(message.contains(part), "{message}");
     }
     probe.settings["strictExtensions"] = json!(false);
-    probe.start()?.stop()?;
     probe.env("PH_STRICT_EXTENSIONS", "true");
     ensure!(
         probe

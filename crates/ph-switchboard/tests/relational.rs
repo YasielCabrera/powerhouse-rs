@@ -6,7 +6,7 @@ use ph_sdk::{Action, Propagation, system_models};
 use ph_switchboard::{Builder, Config, runtime::Runtime};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
-fn package(db: Value, processor: bool) -> Result<(tempfile::TempDir, Config)> {
+fn package() -> Result<(tempfile::TempDir, Config)> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;
@@ -16,33 +16,20 @@ fn package(db: Value, processor: bool) -> Result<(tempfile::TempDir, Config)> {
     let mut pkg = PackageManifest::new("@sample/goals");
     pkg.artifacts.push(Artifact::capture(tmp.path(), path)?);
     for (kind, export) in [("subgraph", "Goals"), ("processor", "processorFactory")] {
-        if !processor && kind == "processor" {
-            continue;
-        }
         pkg.extensions.push(ExtensionEntry {
             kind: kind.into(),
             export: export.into(),
             path: path.into(),
-            options: db.clone(),
+            options: json!({}),
         });
     }
     let manifest = tmp.path().join("powerhouse.json");
     std::fs::write(&manifest, serde_json::to_vec(&pkg)?)?;
     let mut cfg = Config::default();
     cfg.node.examples = true;
-    cfg.node.memory = true;
     cfg.node.packages = vec![manifest];
     cfg.server.port = 0;
     Ok((tmp, cfg))
-}
-#[tokio::test]
-async fn standalone_package_can_create_a_namespaced_table_at_setup() -> Result<()> {
-    let (_tmp, cfg) = package(json!({"database":"memory"}), false)?;
-    let mut builder = Builder::new(cfg);
-    builder.javascript.output = ph_extensions::Output::Print;
-    let app = builder.prepare().await?;
-    ensure!(app.api.routes().iter().any(|r| r.ends_with("goals")));
-    app.close().await
 }
 /// The projected goals, read as the operator. An anonymous caller of the
 /// subgraph cannot see protected documents.
@@ -92,8 +79,7 @@ async fn processor_and_subgraph_use_a_shared_operator_database() -> Result<()> {
     Ok(())
 }
 async fn check_policy(pg: &support::Cluster, policy: AuthorizationPolicy) -> Result<()> {
-    let (tmp, mut cfg) = package(json!({}), true)?;
-    cfg.node.memory = false;
+    let (tmp, mut cfg) = package()?;
     cfg.node.data_dir = tmp.path().join("data");
     cfg.authorization.policy = policy;
     cfg.authorization.protected_by_default = true;

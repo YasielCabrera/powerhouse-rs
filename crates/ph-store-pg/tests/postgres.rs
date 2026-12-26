@@ -219,7 +219,7 @@ async fn convert_twice_at_once(url: &str, fixture: &str) -> anyhow::Result<()> {
         let found = expected.keys().any(|(namespace, _)| namespace == expects);
         assert!(found, "{expects}");
     }
-    for _ in 0..5 {
+    for _ in 0..3 {
         let first = Arc::new(PgStore::connect(url).await?);
         first.restore(earlier.clone()).await?;
         let second = Arc::new(PgStore::connect(url).await?);

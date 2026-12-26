@@ -1,3 +1,4 @@
+use crate::store::TestStore;
 use anyhow::Result;
 use axum::{
     Json, Router,
@@ -218,25 +219,25 @@ async fn streamed_replication_eviction_and_revocation() -> Result<()> {
     server.stop().await
 }
 
-#[tokio::test]
+/// The store and the server have their own clocks, which go on together here.
+#[tokio::test(start_paused = true)]
 async fn an_upload_that_moves_keeps_its_reservation() -> Result<()> {
-    let mut service = Service::memory(app()?.reactor().clone());
+    let store = Arc::new(TestStore::default());
+    let reactor = Reactor::builder(Registry::new())
+        .store(store.clone())
+        .build()?;
+    let mut service = Service::memory(reactor);
     service.ttl_seconds = 5;
     let user = Subject::default();
     let options = Options::new("slow.txt", "text/plain");
     let id = service.reserve(&user, options).await?.reservation_id;
     let blocks = stream::iter(0..14).then(|_| async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        Ok(Bytes::from_static(b"block"))
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        store.pass_seconds(1);
+        service.sweep().await?;
+        anyhow::Ok(Bytes::from_static(b"block"))
     });
-    let sweep = async {
-        for _ in 0..6 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            service.sweep().await?;
-        }
-        Ok(())
-    };
-    let (upload, ()) = tokio::try_join!(service.upload(&user, &id, blocks), sweep)?;
+    let upload = service.upload(&user, &id, blocks).await?;
     assert_eq!(upload.header.size_bytes, 70);
     assert!(service.reservation(&user, &id).await.is_err());
     Ok(())
@@ -251,15 +252,15 @@ async fn a_peer_transfer_ends_when_it_stalls_and_not_when_it_is_slow() -> Result
             Ok::<_, std::io::Error>(BLOCK)
         })
     };
-    let slow = hash(&BLOCK.repeat(12));
+    let slow = hash(&BLOCK.repeat(8));
     let stuck = hash(b"stuck");
     let answer = {
         let slow = slow.clone();
         move |Path(hash): Path<String>| async move {
-            let metadata = json!({"fileName":"a","mimeType":"text/plain","sizeBytes":60,
+            let metadata = json!({"fileName":"a","mimeType":"text/plain","sizeBytes":40,
                 "createdAtUtc":"2026-01-01T00:00:00.000Z"});
             let body = match hash == slow {
-                true => Body::from_stream(blocks(12)),
+                true => Body::from_stream(blocks(8)),
                 false => Body::from_stream(blocks(1).chain(stream::pending())),
             };
             ([("attachment-metadata", metadata.to_string())], body)
@@ -283,16 +284,24 @@ async fn a_peer_transfer_ends_when_it_stalls_and_not_when_it_is_slow() -> Result
     let limit = Duration::from_secs(2);
     let remote = Remote::new(&format!("http://{}", server.address))?.stall_limit(limit);
     let cache = Service::memory(app()?.reactor().clone());
+    let source = Service::memory(app()?.reactor().clone());
     let user = Subject::default();
+    let options = Options::new("a", "text/plain");
+    let id = source.reserve(&user, options).await?.reservation_id;
+    let held = source.put(&user, &id, BLOCK.repeat(8).into()).await?.hash;
     let started = Instant::now();
-    let stored = remote.pull(&cache, &user, "document", &slow).await?;
-    assert!(matches!(stored, Fetch::Stored(_)));
-    assert!(started.elapsed() > limit);
-    let error = remote.pull(&cache, &user, "document", &stuck).await;
-    assert!(error.unwrap_err().to_string().contains("stalled"));
-
+    let slow = async {
+        let stored = remote.pull(&cache, &user, "document", &slow).await;
+        (stored, started.elapsed())
+    };
+    let stuck = remote.pull(&cache, &user, "document", &stuck);
     // The peer never answers this upload. It gets its reservation back.
-    let error = remote.push(&cache, &slow).await.unwrap_err();
+    let unanswered = remote.push(&source, &held);
+    let ((stored, time), stuck, unanswered) = tokio::join!(slow, stuck, unanswered);
+    assert!(matches!(stored?, Fetch::Stored(_)));
+    assert!(time > limit);
+    assert!(stuck.unwrap_err().to_string().contains("stalled"));
+    let error = unanswered.unwrap_err();
     assert!(error.to_string().contains("stalled"), "{error:#}");
     tokio::time::timeout(limit, cancelled.notified()).await?;
     Ok(())

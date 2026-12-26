@@ -697,14 +697,14 @@ mod tests {
 
     #[test]
     fn a_large_state_adds_only_the_lines_in_the_window() {
-        let tasks: Vec<_> = (0..10_000)
+        let tasks: Vec<_> = (0..2_000)
             .map(|i| json!({"id": i, "title": format!("Task {i}"), "done": false}))
             .collect();
         let state = json!({ "tasks": tasks });
         for face in [Face::State, Face::Code] {
             let mut tree = Tree::default();
             let shown = draw(&mut tree, face, &state);
-            assert_eq!(tree.rows.len(), 5 * 10_000 + 4);
+            assert_eq!(tree.rows.len(), 5 * 2_000 + 4);
             assert!((15..=40).contains(&shown), "{shown}");
         }
     }

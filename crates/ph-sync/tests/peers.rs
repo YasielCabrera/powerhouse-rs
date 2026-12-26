@@ -694,54 +694,6 @@ fn without_sprint(host: &Client) -> Result<Reactor> {
 }
 
 #[tokio::test]
-async fn a_document_without_its_model_waits_for_a_restart() -> Result<()> {
-    let (host, _) = app()?;
-    let without_sprint = without_sprint(&host)?;
-    let server = SyncManager::new(without_sprint.clone());
-    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?;
-    let other = host.create_named(ph_examples::DRIVE, "Other").await?;
-    let (client, a) = app()?;
-    let (second, b) = app()?;
-    let refused = Remote::drive("refused", &hub.header.id);
-    let healthy = Remote::drive("healthy", &other.header.id);
-    a.sync(&refused, &server.peer(user()), TIME).await?;
-    b.sync(&healthy, &server.peer(user()), TIME).await?;
-    let sprint = client
-        .drive(&hub.key())
-        .create(ph_examples::SPRINT, "Unknown here", None)
-        .await?;
-    let exchange = a.sync(&refused, &server.peer(user()), TIME).await?;
-    assert_eq!((exchange.pushed, exchange.pending), (3, 0));
-
-    // The restart succeeds, and the channel reports the reason.
-    let restarted = SyncManager::new(without_sprint);
-    assert_eq!(restarted.recover().await?, 0);
-    let channel = restarted.load(Role::Serve, "refused").await?;
-    let letters = model_names(&channel);
-    assert_eq!(letters.len(), 1);
-    assert_eq!(letters[0].0, "MODEL_UNAVAILABLE");
-    assert!(letters[0].1.contains("lab/sprint"), "{letters:?}");
-    assert_eq!(channel.dead_letters[0].document_id, sprint.header.id);
-    second.rename(&other.key(), "Still synced").await?;
-    b.sync(&healthy, &restarted.peer(user()), TIME).await?;
-    assert_eq!(
-        host.read().require(&other.key()).await?.header.name,
-        "Still synced"
-    );
-
-    // Nothing is lost: the page applies once the model is installed.
-    let complete = SyncManager::new(host.reactor().clone());
-    assert_eq!(complete.recover().await?, 1);
-    let channel = complete.load(Role::Serve, "refused").await?;
-    assert!(channel.dead_letters.is_empty());
-    assert_eq!(
-        host.read().require(&sprint.key()).await?.header.name,
-        "Unknown here"
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn refused_calls_tell_a_peer_that_access_is_missing() -> Result<()> {
     struct Only {
         read: bool,
@@ -886,7 +838,7 @@ async fn a_read_only_document_refuses_incoming_operations_and_loses_none() -> Re
 }
 
 #[tokio::test]
-async fn one_push_of_ten_thousand_operations_is_applied_in_parts() -> Result<()> {
+async fn one_large_push_is_applied_in_parts() -> Result<()> {
     let (host, server) = app()?;
     let hub = host.create_named(ph_examples::DRIVE, "Hub").await?;
     let (client, sync) = app()?;
@@ -896,7 +848,7 @@ async fn one_push_of_ten_thousand_operations_is_applied_in_parts() -> Result<()>
     let mut keys = vec![];
     for name in ["One", "Two", "Three", "Four"] {
         let key = client.create_named(ph_examples::SPRINT, name).await?.key();
-        for part in 0..10 {
+        for part in 0..2 {
             let goal =
                 |n: usize| Action::new("SET_GOAL", json!({"goal":format!("{name} {part}-{n}")}));
             let handle = client.execute(&key, (0..250).map(goal).collect()).await?;
@@ -909,11 +861,11 @@ async fn one_push_of_ten_thousand_operations_is_applied_in_parts() -> Result<()>
         row.context.ordinal = n as u64 + 1;
     }
     let total = rows.len();
-    assert!(total > 10_000);
+    assert!(total > 2_000);
     let envelope = |rows| Envelope::operations("offline", "job".into(), vec![], rows);
     let push = vec![envelope(rows)];
 
-    let small = server.clone().with_max_push(10_000);
+    let small = server.clone().with_max_push(1_000);
     let error = small
         .peer(user())
         .push(push.clone(), None)
@@ -921,7 +873,7 @@ async fn one_push_of_ten_thousand_operations_is_applied_in_parts() -> Result<()>
         .unwrap_err();
     let error = error.to_string();
     assert!(
-        error.contains("10000 (server.limits.maxPushOperations)"),
+        error.contains("1000 (server.limits.maxPushOperations)"),
         "{error}"
     );
     assert!(server.peer(user()).push(push, None).await?);

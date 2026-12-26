@@ -154,6 +154,9 @@ impl<'a> Project<'a> {
             .env("APPDATA", self.folder.path())
             .env("LOCALAPPDATA", self.folder.path())
             .env("NPM_CONFIG_USERCONFIG", self.path("user.npmrc"))
+            // npm waits 10 and then 60 seconds before it loads a wrong file again.
+            .env("npm_config_fetch_retry_mintimeout", "1")
+            .env("npm_config_fetch_retry_maxtimeout", "1")
             .env("TEAM_TOKEN", TOKEN)
             .args(args);
         command

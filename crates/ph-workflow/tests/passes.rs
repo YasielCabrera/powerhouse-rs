@@ -195,7 +195,7 @@ async fn a_run_in_the_line_ends_at_its_deadline() -> Result<()> {
         Ok((first.get(&run.id).await?.status == Status::Running).then_some(()))
     })
     .await?;
-    let second = engine(json!(2))?;
+    let second = engine(json!(1))?;
     tasks.push(start(&second));
     let run = second.fire("line", "2", json!({})).await?;
     // Without its deadline it rests as long as a lease, or until the step of the

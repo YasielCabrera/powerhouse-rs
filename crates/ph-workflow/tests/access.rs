@@ -455,13 +455,8 @@ async fn runs_of_earlier_versions_with_pieces_stay_with_administrators() -> Resu
     s.store.commit(change).await?;
     assert!(s.visible(&s.reader).await?.is_empty());
     assert_eq!(s.visible(&s.admin).await?.len(), 1);
-    s.stop().await
-}
 
-/// A list does not show the steps of loops, but it has to look at them.
-#[tokio::test]
-async fn a_piece_in_a_loop_of_an_earlier_version_hides_the_run() -> Result<()> {
-    let s = Setup::start().await?;
+    // A list does not show the steps of loops, but it has to look at them.
     let fixture: Value = serde_json::from_str(include_str!("fixtures/earlier-runs.json"))?;
     let mut rows = fixture["rows"].as_array().context("rows")?.iter();
     let row = rows.find(|row| row[1] == fixture["ended"]).context("run")?;
@@ -479,7 +474,7 @@ async fn a_piece_in_a_loop_of_an_earlier_version_hides_the_run() -> Result<()> {
             }
         }
         let mut change = Commit::default();
-        change.put("workflow.runs", id, old);
+        change.put(namespace, id, old);
         unlisted(&s.store, &mut change).await?;
         s.store.commit(change).await?;
         let query = format!(r#"{{workflowRuntime{{run(id:"{id}"){{status}}}}}}"#);
@@ -488,7 +483,7 @@ async fn a_piece_in_a_loop_of_an_earlier_version_hides_the_run() -> Result<()> {
         let listed = s.visible(&s.reader).await?;
         assert_eq!(listed.len(), 1, "{listed:?}");
     }
-    assert_eq!(s.visible(&s.admin).await?.len(), 2);
+    assert_eq!(s.visible(&s.admin).await?.len(), 3);
     s.stop().await
 }
 
@@ -521,8 +516,20 @@ async fn feed(s: &Setup) -> Result<()> {
     Ok(())
 }
 #[tokio::test]
-async fn a_purge_deletes_the_runs_with_data_of_the_document() -> Result<()> {
+async fn a_purge_deletes_the_runs_and_samples_with_data_of_the_document() -> Result<()> {
     let s = Setup::start().await?;
+    let sample = format!(
+        r#"mutation{{workflowRuntime{{testTrigger(workflowId:"read",payload:{{id:"{}"}})}}}}"#,
+        s.document
+    );
+    s.call(&s.admin, &sample).await?;
+    let test =
+        r#"mutation{workflowRuntime{testStep(workflowId:"read",stepId:"get"){status output}}}"#;
+    let tested = s.call(&s.admin, test).await?;
+    assert!(tested.to_string().contains(GOAL), "{tested}");
+    let tree = r#"{workflowRuntime{stepOutputTree(workflowId:"read",stepId:"get")}}"#;
+    assert!(s.call(&s.admin, tree).await?.to_string().contains(GOAL));
+
     let engine = &s.engine;
     let other = s.api.host.request(s.admin.clone());
     let other = other.create("lab/sprint", Creation::default()).await?;
@@ -597,6 +604,8 @@ async fn a_purge_deletes_the_runs_with_data_of_the_document() -> Result<()> {
     let left = engine.list(None, 100).await?;
     let left: BTreeSet<_> = left.into_iter().map(|run| run.id).collect();
     assert_eq!(left, BTreeSet::from(stay));
+    let tree = s.call(&s.admin, tree).await?;
+    assert_eq!(tree["stepOutputTree"]["source"], "none", "{tree}");
     let wait = waiting.waiting.context("wait")?.waitpoint_id;
     let answer = engine.resume(&waiting.id, &wait, json!({"approved":true}));
     assert!(answer.await.is_err());
@@ -635,27 +644,6 @@ async fn until_waiting(engine: &Engine, id: &str) -> Result<Run> {
     let run = ended_or_waiting(engine, id).await?;
     ensure!(run.status == Status::Waiting, "{run:?}");
     Ok(run)
-}
-
-#[tokio::test]
-async fn a_purge_deletes_the_samples_with_data_of_the_document() -> Result<()> {
-    let s = Setup::start().await?;
-    let sample = format!(
-        r#"mutation{{workflowRuntime{{testTrigger(workflowId:"read",payload:{{id:"{}"}})}}}}"#,
-        s.document
-    );
-    s.call(&s.admin, &sample).await?;
-    let test =
-        r#"mutation{workflowRuntime{testStep(workflowId:"read",stepId:"get"){status output}}}"#;
-    let tested = s.call(&s.admin, test).await?;
-    assert!(tested.to_string().contains(GOAL), "{tested}");
-    let tree = r#"{workflowRuntime{stepOutputTree(workflowId:"read",stepId:"get")}}"#;
-    assert!(s.call(&s.admin, tree).await?.to_string().contains(GOAL));
-    purge(&s).await?;
-    let tree = s.call(&s.admin, tree).await?;
-    assert_eq!(tree["stepOutputTree"]["source"], "none", "{tree}");
-    assert!(s.engine.list(None, 100).await?.is_empty());
-    s.stop().await
 }
 
 /// Another caller must not have to wait for a run that nobody can start.

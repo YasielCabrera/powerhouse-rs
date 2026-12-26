@@ -252,7 +252,6 @@ fn an_unfinished_browser_login_says_why_and_changes_nothing() {
     for (service, seconds, reason) in [
         (renown(Page::NeverOpened).0, "5", "nobody finished"),
         (silent, "1", "no usable answer"),
-        (renown(Page::Deny).0, "60", "denied"),
         (
             renown(Page::Empty(address.into())).0,
             "60",

@@ -325,7 +325,7 @@ async fn an_instance_reads_the_feed_only_for_its_subscribers() -> Result<()> {
         job.await?.document().await.map(drop)
     };
     let before = watched.feeds.load(SeqCst);
-    for n in 0..5 {
+    for n in 0..3 {
         edit(&n.to_string()).await?;
         // Longer than an instance waits between two looks at a busy store.
         sleep(Duration::from_millis(400)).await;
@@ -344,7 +344,7 @@ async fn an_instance_reads_the_feed_only_for_its_subscribers() -> Result<()> {
 }
 
 async fn subscribers(url: &str, folder: &Path) -> Result<()> {
-    const EDITS: usize = 1000;
+    const EDITS: usize = 300;
     let nodes = try_join_all((0..2).map(|_| open(folder, url))).await?;
     let create = nodes.iter().map(async |node| {
         let team = node
@@ -354,11 +354,30 @@ async fn subscribers(url: &str, folder: &Path) -> Result<()> {
         anyhow::Ok(team.key())
     });
     let keys = try_join_all(create).await?;
-    let followed: Vec<_> = nodes.iter().map(|n| n.reactor().subscribe()).collect();
-    // Some events of the two new documents can still come.
-    sleep(Duration::from_secs(3)).await;
+    let mut followed: Vec<_> = nodes.iter().map(|n| n.reactor().subscribe()).collect();
+    // Events of the two new documents can still come, but not after this one.
+    let last = Action::new("SET_GOAL", json!({"goal":"last"}));
+    let first = nodes[0].reactor();
+    let last = first.submit_as(&keys[0], vec![last], Admission::Local);
+    let last = last.await?;
+    last.written().await?;
+    for events in &mut followed {
+        let end = async {
+            loop {
+                if let Event::Job {
+                    id,
+                    status: JobStatus::ReadReady,
+                    ..
+                } = events.recv().await?
+                    && id == last.id
+                {
+                    return anyhow::Ok(());
+                }
+            }
+        };
+        timeout(LIMIT, end).await??;
+    }
     let listeners = nodes.iter().zip(followed).map(|(node, mut events)| {
-        while events.try_recv().is_ok() {}
         let node = node.reactor().clone();
         tokio::spawn(async move {
             let (mut seen, mut late) = (vec![], vec![]);

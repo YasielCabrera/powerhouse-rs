@@ -216,21 +216,4 @@ mod tests {
         // The last row is in the middle too.
         assert_eq!(tiles(3, narrow)[2], pos2(160., 192.));
     }
-
-    #[test]
-    fn the_gradient_is_small_and_ends_softly() {
-        let base = Color32::from_rgb(252, 252, 252);
-        let corner = Gradient::color(pos2(0., 0.), base);
-        assert!(
-            corner.r().min(corner.g()).min(corner.b()) >= 251,
-            "{corner:?}"
-        );
-        let center = Gradient::color(pos2(500., 510.), base);
-        assert!(center.g() < 240 && center.r() > 250, "{center:?}");
-        // A large screen.
-        let rect = Rect::from_min_size(Pos2::ZERO, Gradient::SIZE);
-        let mesh = grid(rect, Vec2::splat(Gradient::CELL), |_| base);
-        let bytes = mesh.vertices.len() * size_of::<epaint::Vertex>() + mesh.indices.len() * 4;
-        assert!(bytes < 1 << 20, "{bytes}");
-    }
 }

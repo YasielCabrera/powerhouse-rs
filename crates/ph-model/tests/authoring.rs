@@ -475,19 +475,7 @@ fn input_defaults_fill_private_drafts_without_changing_actions() {
 }
 
 #[test]
-fn invalid_default_and_unusable_input_deprecation_are_refused_at_build_time() {
-    #[derive(Deserialize, ModelType)]
-    struct WrongDefault {
-        #[ph(default = "wrong")]
-        amount: i32,
-    }
-    let broken = ModelBuilder::new("lab/local", "Local", 1, Local::default())
-        .global::<WrongDefault>("charge", "claim", |_, input, _| {
-            let _ = input.amount;
-            Ok(())
-        })
-        .build();
-    assert!(matches!(broken,Err(ModelError::Invalid(ref msg)) if msg.contains("defaultValue")));
+fn a_deprecated_input_field_that_is_required_stops_the_build() {
     #[derive(Deserialize, ModelType)]
     struct Deprecated {
         #[ph(deprecated = "Use a new operation")]

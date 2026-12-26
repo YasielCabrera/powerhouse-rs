@@ -289,7 +289,7 @@ async fn an_upload_ends_when_it_stalls_and_not_when_it_is_slow() -> Result<()> {
     let mut cfg = Config::default();
     cfg.node.memory = true;
     cfg.server.port = 0;
-    cfg.server.request_seconds = 4;
+    cfg.server.request_seconds = 3;
     let sb = Switchboard::start(cfg).await?;
     let key = AppKey::generate();
     let claims = Claims {
@@ -325,10 +325,10 @@ async fn an_upload_ends_when_it_stalls_and_not_when_it_is_slow() -> Result<()> {
             .body(reqwest::Body::wrap_stream(body.chain(rest)));
         Ok::<_, anyhow::Error>(request.send().await?)
     };
-    let (slow, stuck) = tokio::try_join!(upload(12, false), upload(1, true))?;
+    let (slow, stuck) = tokio::try_join!(upload(8, false), upload(1, true))?;
     assert_eq!(slow.status(), 200);
     let slow: serde_json::Value = slow.json().await?;
-    assert_eq!(slow["header"]["sizeBytes"], 60);
+    assert_eq!(slow["header"]["sizeBytes"], 40);
     assert_eq!(stuck.status(), 504);
     sb.stop().await
 }

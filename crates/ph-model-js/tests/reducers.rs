@@ -43,7 +43,10 @@ fn matches_typescript(model: &Model, v8: bool) {
                 state = next;
                 None
             }
-            Err(ModelError::Domain(e)) => Some(e.message),
+            Err(ModelError::Domain(e)) => {
+                assert!(kind != "REMOVE_NOTE" || e.code == "REDUCER_ERROR", "{e:?}");
+                Some(e.message)
+            }
             Err(ModelError::Invalid(message)) => Some(message),
             Err(error) => panic!("{name}: {error}"),
         };

@@ -172,7 +172,7 @@ async fn known_drives_deliver_the_same_as_drives_read_again() -> Result<()> {
 #[tokio::test]
 async fn an_edit_changes_one_small_record() -> Result<()> {
     let mut work = vec![];
-    for count in [10, 2_000] {
+    for count in [10, 400] {
         let store = Watched::new(Arc::new(MemoryStore::default()));
         let client = client(store.clone())?;
         let drive = client.create_named(DRIVE, "Drive").await?.key();

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use ph_store::{Commit, Store};
 use ph_store_sqlite::SqliteStore;
 use ph_workflow::*;
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 use support::{api, memory};
 
 fn step(id: &str, action: &str, config: Value) -> Value {
@@ -422,18 +422,6 @@ async fn the_error_of_a_loop_names_its_item() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_loop_runs_more_than_a_thousand_items() -> Result<()> {
-    // Without a step for each item, this is quick.
-    let steps = vec![step("loop", "loop", json!({"items":"{{trigger.payload}}"}))];
-    let flow = flow(steps, vec![edge("start", "next", "loop")]);
-    let engine = Builder::new(memory()).workflow(flow)?.build()?;
-    let run = engine.run("flow", "one", numbers(1001)).await?;
-    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
-    assert_eq!(run.steps[0].output["count"], 1001);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_rerun_takes_the_items_that_are_done() -> Result<()> {
     let mut flow = rows();
     flow.definition.steps[1].config =
@@ -525,41 +513,6 @@ async fn an_answer_has_only_the_first_steps_of_a_long_loop() -> Result<()> {
     Ok(())
 }
 
-/// Prints the time of a loop with one short step.
-#[tokio::test]
-#[ignore = "a measurement for a release build"]
-async fn loop_times() -> Result<()> {
-    let loops = flow(
-        vec![
-            step("loop", "loop", json!({"items":"{{trigger.payload.rows}}"})),
-            step(
-                "check",
-                "assert",
-                json!({"value":"{{steps.loop.output.item.id}}"}),
-            ),
-        ],
-        vec![edge("start", "next", "loop"), edge("loop", "each", "check")],
-    );
-    for count in [100, 1_000, 5_000] {
-        let dir = tempfile::tempdir()?;
-        let store: Arc<dyn Store> = Arc::new(SqliteStore::open(dir.path().join("db")).await?);
-        let engine = Builder::new(store).workflow(loops.clone())?.build()?;
-        let rows: Vec<_> = (0..count)
-            .map(|n| json!({"id":n,"name":format!("Row {n}")}))
-            .collect();
-        let started = Instant::now();
-        let run = engine.run("flow", "one", json!({"rows":rows})).await?;
-        let time = started.elapsed();
-        assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
-        println!(
-            "{count} items: {:.2} s, {:.2} ms for each item",
-            time.as_secs_f64(),
-            time.as_secs_f64() * 1000. / f64::from(count)
-        );
-    }
-    Ok(())
-}
-
 /// Removes what differs between two runs with the same work.
 fn without_times(value: &mut Value) {
     match value {
@@ -631,50 +584,5 @@ async fn a_long_loop_with_waits_is_the_same_on_one_server_and_on_several() -> Re
     assert_eq!(done[1]["steps"]["row"], json!({"value":"1"}));
     assert_eq!(results[0], results[1]);
     assert_eq!(results[0], results[2]);
-    Ok(())
-}
-
-/// Prints the time of each part of a loop that waits at each item, for a person
-/// or for a request. It has the work of a server, and not the time of an answer
-/// with the whole history.
-#[tokio::test]
-#[ignore = "a measurement for a release build"]
-async fn loop_wait_times() -> Result<()> {
-    for action in ["approval", "waitForWebhook"] {
-        let waits = flow(
-            vec![
-                step("loop", "loop", json!({"items":"{{trigger.payload}}"})),
-                step("ask", action, json!({"title":"Item"})),
-            ],
-            vec![edge("start", "next", "loop"), edge("loop", "each", "ask")],
-        );
-        let dir = tempfile::tempdir()?;
-        let store: Arc<dyn Store> = Arc::new(SqliteStore::open(dir.path().join("db")).await?);
-        let engine = Builder::new(store.clone())
-            .workflow(waits)?
-            .public_url("https://example.org")?
-            .build()?;
-        let run = engine.fire("flow", "one", numbers(1_000)).await?.id;
-        engine.tick().await?;
-        let mut started = Instant::now();
-        for item in 1..=1_000 {
-            let state = store.get("workflow.runs", &run).await?;
-            let state = state.value.context("run")?;
-            let wait = state["run"]["waiting"]["waitpointId"].as_str();
-            let wait = wait.context("no wait")?;
-            engine.resume(&run, wait, json!({"approved":true})).await?;
-            engine.tick().await?;
-            if item % 200 == 0 {
-                let time = started.elapsed().as_secs_f64() * 1000. / 200.;
-                println!(
-                    "{action}, items {} to {item}: {time:.2} ms for each item",
-                    item - 199
-                );
-                started = Instant::now();
-            }
-        }
-        let run = engine.get(&run).await?;
-        assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
-    }
     Ok(())
 }

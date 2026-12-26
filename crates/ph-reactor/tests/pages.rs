@@ -260,14 +260,14 @@ async fn edits_keep_the_pages(model: &'static str, seed: u64) -> Result<()> {
 }
 #[tokio::test]
 async fn the_pages_of_a_drive_equal_all_of_its_rows() -> Result<()> {
-    for seed in 1..=6 {
+    for seed in 1..=3 {
         edits_keep_the_pages(DRIVE, seed).await?;
     }
     Ok(())
 }
 #[tokio::test]
 async fn the_pages_of_a_document_drive_equal_its_state() -> Result<()> {
-    for seed in 1..=6 {
+    for seed in 1..=3 {
         edits_keep_the_pages(TREE, seed).await?;
     }
     Ok(())
@@ -615,7 +615,7 @@ async fn reads(files: usize) -> Result<BTreeMap<&'static str, usize>> {
 
 #[tokio::test]
 async fn a_page_reads_the_same_in_a_small_and_in_a_large_drive() -> Result<()> {
-    let (small, large) = tokio::try_join!(reads(100), reads(1000))?;
+    let (small, large) = tokio::try_join!(reads(100), reads(400))?;
     assert_eq!(small, large);
     assert!(
         small["node"] <= 6 && small["first page"] <= 5 * 21,

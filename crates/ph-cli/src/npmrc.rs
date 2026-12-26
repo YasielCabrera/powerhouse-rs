@@ -182,11 +182,13 @@ mod tests {
     }
 
     #[test]
-    fn a_variable_with_a_question_mark_can_be_absent() -> Result<()> {
+    fn a_token_can_come_from_a_variable() -> Result<()> {
         let read = |name: &str| (name == "SET").then(|| "token".to_owned());
+        assert_eq!(&**expand("a-${SET}-b", read)?, "a-token-b");
         assert_eq!(&**expand("${SET?}", read)?, "token");
         assert_eq!(&**expand("a${UNSET?}b", read)?, "ab");
-        assert!(expand("${UNSET}", read).is_err());
+        let missing = expand("${UNSET}", read).unwrap_err().to_string();
+        assert!(missing.contains("UNSET is not set"), "{missing}");
         Ok(())
     }
 
@@ -209,15 +211,6 @@ mod tests {
             assert_eq!(std::fs::metadata(&file)?.permissions().mode() & 0o077, 0);
         }
         assert_eq!(ph_identity::private::exposed(&file, "the token"), None);
-        Ok(())
-    }
-
-    #[test]
-    fn a_token_can_come_from_a_variable() -> Result<()> {
-        let read = |name: &str| (name == "TEAM").then(|| "secret".to_owned());
-        assert_eq!(expand("a-${TEAM}-b", read)?.as_str(), "a-secret-b");
-        let missing = expand("${OTHER}", read).unwrap_err().to_string();
-        assert!(missing.contains("OTHER is not set"), "{missing}");
         Ok(())
     }
 }

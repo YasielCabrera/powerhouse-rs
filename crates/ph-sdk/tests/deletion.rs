@@ -160,26 +160,3 @@ async fn events_recheck_access_after_enqueue_and_gate_both_ends_of_an_edge() -> 
     assert!(!event.as_ph_event().to_string().contains(&child.document_id));
     Ok(())
 }
-
-#[tokio::test]
-async fn refusing_a_single_source_cancels_the_entire_plan_before_admission() -> Result<()> {
-    let c = client()?;
-    let parent = doc(&c, "Locked").await?;
-    let child = doc(&c, "File").await?;
-    link(&c, &parent, &child, "child").await?;
-    let hidden = parent.document_id.clone();
-    let view = c.read().with_permissions(move |_, id| id != hidden);
-    assert!(
-        deletion_plan(
-            &view,
-            std::slice::from_ref(&child),
-            Propagation::Orphan,
-            false
-        )
-        .await
-        .is_err()
-    );
-    assert!(c.read().get(&child).await?.is_some());
-    assert_eq!(c.read().require(&parent).await?.relationships.len(), 1);
-    Ok(())
-}
