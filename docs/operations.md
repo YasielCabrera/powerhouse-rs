@@ -1692,7 +1692,7 @@ The document decides what runs, and no change needs a restart:
 
 **A workflow acts for the person who published it.** The server takes this person from the signature of the last `PUBLISH_WORKFLOW` operation, and only if it verified the key of the account. Steps read and change documents through a connection of the type `REACTOR`, with the access that this person has at that moment. A connection with the access `read` never writes. If nobody signed the publication, or only the server did, the workflow cannot use such a connection.
 
-The publisher must also be able to read every connection document that the workflow uses. Otherwise it does not start, and `reactorAccessDenial(workflowId)` and the log say why. The server checks this again before each run and at least once a minute. A connection document contains only references to secrets. The values stay in the encrypted store of the server, and a synchronized document does not carry them to another server.
+The publisher must also be able to read every connection document that the workflow uses. Otherwise it does not start, and `reactorAccessDenial(workflowId)` and the log say why. The server checks this again after changes of permissions, and when a run starts and the last check is more than a minute old. While a workflow cannot start for this reason, the server checks it once a minute. A connection document contains only references to secrets. The values stay in the encrypted store of the server, and a synchronized document does not carry them to another server.
 
 A document does not start in these cases, and the log names the reason:
 

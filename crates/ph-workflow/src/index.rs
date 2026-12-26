@@ -4,7 +4,6 @@
 //! reads no row of a run that they leave out.
 use crate::{Engine, Result, Run, Value, digest, history::Listed, journal::RUNS, json, pool::POOL};
 use anyhow::{Context, bail};
-use ph_extensions::CancellationToken;
 use ph_store::{Commit, Entry, MemoryStore, Store};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -257,39 +256,41 @@ impl Engine {
         }
         Ok(())
     }
-    /// Add the rows of the runs that an earlier version stored. Requests go on
-    /// in the meantime, and new runs write their own rows.
-    pub(crate) async fn index_runs(&self, stop: &CancellationToken) -> Result<()> {
-        if self.stored_pool().await?.1.indexed {
-            return Ok(());
-        }
-        // An earlier version can have deleted runs without their rows.
-        self.clear(INDEX, "").await?;
-        let mut after = None;
-        let mut limit = PAGE;
-        while !stop.is_cancelled() {
-            let runs = self.listed(after.as_deref(), limit).await?;
-            let mut batch = Commit::default();
-            for Listed { run, revision, .. } in &runs {
-                batch.guard(RUNS, &run.id, *revision);
-                put_all(&mut batch, run)?;
+    /// Add the rows of some runs that an earlier version stored. Requests go on
+    /// in the meantime, and new runs write their own rows. False after the last
+    /// ones.
+    pub(crate) async fn index_some(&self, place: &mut Indexing, rows: u32) -> Result<bool> {
+        if !place.begun {
+            if self.stored_pool().await?.1.indexed {
+                return Ok(false);
             }
-            match self.store.commit(batch).await {
-                Ok(_) => {}
-                Err(error) if error.is_conflict() => {
-                    // One of them went on. Fewer do that less often.
-                    limit = (limit / 2).max(1);
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            }
-            let Some(last) = runs.last().filter(|_| runs.len() == limit as usize) else {
-                return self.note_indexed().await;
-            };
-            after = Some(last.run.id.clone());
-            limit = PAGE;
+            // An earlier version can have deleted runs without their rows.
+            self.clear(INDEX, "").await?;
+            place.begun = true;
         }
-        Ok(())
+        let limit = place.limit.unwrap_or(PAGE).min(rows);
+        let runs = self.listed(place.after.as_deref(), limit).await?;
+        let mut batch = Commit::default();
+        for Listed { run, revision, .. } in &runs {
+            batch.guard(RUNS, &run.id, *revision);
+            put_all(&mut batch, run)?;
+        }
+        match self.store.commit(batch).await {
+            Ok(_) => {}
+            Err(error) if error.is_conflict() => {
+                // One of them went on. Fewer do that less often.
+                place.limit = Some((limit / 2).max(1));
+                return Ok(true);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        place.limit = None;
+        let Some(last) = runs.last().filter(|_| runs.len() == limit as usize) else {
+            self.note_indexed().await?;
+            return Ok(false);
+        };
+        place.after = Some(last.run.id.clone());
+        Ok(true)
     }
     async fn note_indexed(&self) -> Result<()> {
         for _ in 0..32 {
@@ -307,6 +308,13 @@ impl Engine {
         }
         bail!("workflow scheduler busy")
     }
+}
+/// How far the runs of an earlier version have their rows.
+#[derive(Default)]
+pub(crate) struct Indexing {
+    begun: bool,
+    after: Option<String>,
+    limit: Option<u32>,
 }
 /// The groups of a list, from which the caller takes those it wants.
 pub(crate) struct Groups {

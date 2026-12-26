@@ -3,7 +3,7 @@
 //! comes early is kept and applied when the run starts waiting.
 use crate::{
     Engine, Result, Run, Services, Status, StepStatus, Value, WaitKind, digest,
-    engine::Results,
+    duty::Outcome,
     erasure::ERASED,
     json,
     redact::{Known, is_marked},
@@ -412,29 +412,29 @@ impl Engine {
         self.store.commit(batch).await?;
         Ok(job.entry.run)
     }
-    /// Tell the callers of failed workflows. Recorded with the failure itself,
-    /// so a crash in between only delays the message. Each has its own result,
-    /// and `rests` names those to skip.
-    pub(crate) async fn callbacks(&self, rests: impl Fn(&str) -> bool) -> Result<Results> {
+    /// Tell the callers of failed workflows: a page of them, and where the next
+    /// page begins. Recorded with the failure itself, so a crash in between only
+    /// delays the message. Each has its own result, and `rests` names those to
+    /// skip.
+    pub(crate) async fn callbacks(
+        &self,
+        after: Option<String>,
+        limit: u32,
+        rests: impl Fn(&str) -> bool,
+    ) -> Result<(Vec<Outcome>, Option<String>)> {
+        let rows = self.store.scan(CALLBACKS, "", after.as_deref(), limit);
+        let rows = rows.await?;
+        let last = rows.last().filter(|_| rows.len() >= limit as usize);
+        let next = last.map(|row| row.key.clone());
         let mut results = vec![];
-        let mut after = None;
-        loop {
-            let rows = self
-                .store
-                .scan(CALLBACKS, "", after.as_deref(), 128)
-                .await?;
-            let last = rows.len() < 128;
-            for row in rows {
-                after = Some(row.key.clone());
-                let name = format!("callback {}", row.key);
-                if !rests(&name) {
-                    results.push((name, self.callback(row.key, &row.value).await));
-                }
-            }
-            if last {
-                return Ok(results);
+        for row in rows {
+            let name = format!("callback {}", row.key);
+            if !rests(&name) {
+                let told = self.callback(row.key, &row.value).await;
+                results.push((name, told.map(|()| None)));
             }
         }
+        Ok((results, next))
     }
     async fn callback(&self, key: String, callback: &Value) -> Result<()> {
         let text = |name: &str| callback[name].as_str().context("invalid callback");

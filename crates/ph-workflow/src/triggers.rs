@@ -1,6 +1,6 @@
 use crate::{
-    CORE, Engine, Result, Run, Trigger, Value, digest, engine::Results, json, redact::Known,
-    sealed::Given,
+    CORE, Engine, Result, Run, Trigger, Value, Workflow, digest, duty::Outcome, json,
+    redact::Known, sealed::Given,
 };
 use anyhow::{Context, bail, ensure};
 use axum::{
@@ -16,7 +16,10 @@ use chrono_tz::Tz;
 use croner::Cron;
 use ph_store::Commit;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 pub(crate) const SCHEDULES: &str = "workflow.schedules";
 
@@ -131,29 +134,31 @@ impl Engine {
         self.store.commit(batch).await?;
         Ok(())
     }
-    /// Start the runs that are due. One schedule that fails must not hold up
-    /// the others, so each has its own result. `rests` names those to skip.
-    pub(crate) async fn schedules(&self, rests: impl Fn(&str) -> bool) -> Result<Results> {
-        let parked = self.parked().await?;
-        let mut results = vec![];
-        for flow in self.flows() {
-            let Some(t) = flow
-                .definition
-                .trigger
-                .as_ref()
-                .filter(|t| t.piece_name == CORE && t.trigger_name == "schedule")
-            else {
-                continue;
-            };
-            let name = format!("schedule {}", flow.id);
-            if parked.contains(&flow.id) || rests(&name) {
-                continue;
-            }
-            results.push((name, self.schedule(&flow.id, t).await));
-        }
-        Ok(results)
+    /// The workflows that start by a schedule.
+    pub(crate) fn scheduled(&self) -> Vec<String> {
+        let flows = self.flows().into_iter();
+        let flows = flows.filter(|flow| schedule_trigger(flow).is_some());
+        flows.map(|flow| flow.id.clone()).collect()
     }
-    async fn schedule(&self, flow: &str, t: &Trigger) -> Result<()> {
+    /// Start the run of a schedule if it is due, and tell when the next one is.
+    /// One schedule that fails must not hold up the others, so each has its own
+    /// result. `rests` names those to skip.
+    pub(crate) async fn schedule_of(
+        &self,
+        id: &str,
+        parked: &BTreeSet<String>,
+        rests: impl Fn(&str) -> bool,
+    ) -> Option<Outcome> {
+        let flow = self.flow(id)?;
+        let trigger = schedule_trigger(&flow)?;
+        let name = format!("schedule {id}");
+        if parked.contains(id) || rests(&name) {
+            return None;
+        }
+        let next = self.schedule(id, trigger).await;
+        Some((name, next.map(Some)))
+    }
+    async fn schedule(&self, flow: &str, t: &Trigger) -> Result<u64> {
         let s = Schedule::parse(&t.config)?;
         // A document that was enabled again starts its schedule again.
         let version = match self.entry(flow) {
@@ -169,7 +174,7 @@ impl Engine {
             let mut repeat = false;
             let next = if let Some(mut slot) = prior.filter(|p| p.version == version) {
                 if slot.next > now {
-                    break;
+                    return Ok(slot.next);
                 }
                 if let Some(fired) = slot.started {
                     let id = format!("schedule/{version}/{}", slot.next);
@@ -193,14 +198,20 @@ impl Engine {
                 .guard(SCHEDULES, flow, row.revision)
                 .put(SCHEDULES, flow, json!(next));
             match self.store.commit(change).await {
-                Ok(_) if !repeat => break,
+                Ok(_) if !repeat => return Ok(next.next),
                 Ok(_) => {}
                 Err(e) if e.is_conflict() => continue,
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(())
+        // Somebody else changes it now, so look again soon.
+        Ok(0)
     }
+}
+fn schedule_trigger(flow: &Workflow) -> Option<&Trigger> {
+    let trigger = flow.definition.trigger.as_ref()?;
+    let schedules = trigger.piece_name == CORE && trigger.trigger_name == "schedule";
+    schedules.then_some(trigger)
 }
 
 /// A number, or text with a number, as TypeScript reads the forms of its

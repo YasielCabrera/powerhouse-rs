@@ -26,6 +26,7 @@ chrono.workspace = true
 hex.workspace = true
 ph-api = { path = "../ph-api" }
 ph-extensions = { path = "../ph-extensions" }
+ph-rt = { path = "../ph-rt" }
 ph-sdk = { path = "../ph-sdk" }
 ph-store = { path = "../ph-store" }
 serde.workspace = true
@@ -37,6 +38,7 @@ uuid.workspace = true
 zeroize.workspace = true
 tracing.workspace = true
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 tempfile.workspace=true
 ph-store-sqlite = {path="../ph-store-sqlite"}

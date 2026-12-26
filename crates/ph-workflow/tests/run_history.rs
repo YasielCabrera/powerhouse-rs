@@ -5,6 +5,7 @@ use ph_extensions::{CancellationToken, Task};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
+use ph_rt::duty::{Budget, Next};
 use ph_sdk::Reactor;
 use ph_secrets::{MasterKey, Vault};
 use ph_store::{Commit, Store};
@@ -447,5 +448,67 @@ async fn the_lists_are_complete_after_an_interrupted_fill() -> Result<()> {
     };
     tokio::try_join!(upgrade(&s), repair)?;
     assert_eq!(index(&s.store).await?, expected);
+    Ok(())
+}
+
+/// The clean-up of a long history can end after any row.
+#[tokio::test]
+async fn a_clean_up_in_passes_of_one_row_leaves_the_same_runs() -> Result<()> {
+    let mut found = vec![];
+    for small in [false, true] {
+        let s = Setup::new(memory()).await?;
+        s.fill(&mut Dice(7), 60).await?;
+        let mut batch = Commit::default();
+        let mut old = 0;
+        for (n, row) in (0..).zip(s.store.scan(RUNS, "", None, 100).await?) {
+            let mut value = row.value;
+            let run = &mut value["run"];
+            let end = 1_700_000_100_000_u64;
+            let began = run["firedAt"].as_u64().is_some_and(|at| at < end);
+            if n % 3 == 0 && began && !run["finishedAt"].is_null() {
+                run["finishedAt"] = json!(end);
+                old += 1;
+            }
+            batch.put(RUNS, row.key, value);
+        }
+        s.store.commit(batch).await?;
+        forget_index(&s.store).await?;
+        let limits = Limits {
+            retention_days: Some(1),
+            ..Default::default()
+        };
+        let engine = Builder::new(s.store.clone()).limits(limits).build()?;
+        if small {
+            let mut duties = engine.duties().into_iter();
+            let duty = duties.find(|duty| duty.name() == "workflows/clean-up");
+            let duty = duty.context("duty")?;
+            let mut passes = 1;
+            while duty.pass(&Budget::new(1, 1)).await? == Next::Now {
+                passes += 1;
+                ensure!(passes < 500, "it does not end");
+            }
+            // One for each run in each of the two parts.
+            assert!(passes >= 120, "{passes} passes are no small steps");
+        } else {
+            upgrade(&s).await?;
+        }
+        assert!(old > 10 && is_indexed(&s.store).await?);
+        let mut counts = vec![];
+        let mut ids = vec![];
+        for namespace in [RUNS, INDEX, "workflow.steps", "workflow.progress"] {
+            let rows = s.store.scan(namespace, "", None, 1000).await?;
+            counts.push(rows.len());
+            if namespace == RUNS {
+                ids.extend(rows.into_iter().map(|row| row.key));
+            }
+        }
+        assert_eq!(counts[0], 62 - old);
+        // The two runs that were copied have other names each time.
+        ids.retain(|id| id.as_bytes().get(14) != Some(&b'7'));
+        assert!(ids.len() > 20);
+        let rest = (counts, ids);
+        found.push(rest);
+    }
+    assert_eq!(found[0], found[1]);
     Ok(())
 }

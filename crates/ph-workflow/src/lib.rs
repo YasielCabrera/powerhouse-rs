@@ -8,6 +8,7 @@ mod dag;
 mod dates;
 mod definitions;
 mod documents;
+mod duty;
 mod dynamic;
 mod ecma;
 mod egress;

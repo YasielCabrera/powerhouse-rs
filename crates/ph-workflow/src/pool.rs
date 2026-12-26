@@ -226,9 +226,16 @@ impl Engine {
             }
         }
     }
-    /// The runs to look at now. A run whose wait is over comes before the line,
+    /// When the next run after `now` has to be looked at.
+    pub(crate) async fn next_due(&self, now: u64) -> Result<Option<u64>> {
+        let after = due_key(now.saturating_add(1), "");
+        let rows = self.store.scan(DUE, "", Some(&after), 1).await?;
+        let due = rows.first().and_then(|row| row.key.split_once('/'));
+        Ok(due.map(|(due, _)| due.parse()).transpose()?)
+    }
+    /// The runs to look at `now`. A run whose wait is over comes before the line,
     /// because the next attempt of a step goes before other runs.
-    pub(crate) async fn due(&self, cancelled: &BTreeSet<String>) -> Result<Vec<String>> {
+    pub(crate) async fn due(&self, cancelled: &BTreeSet<String>, now: u64) -> Result<Vec<String>> {
         let pool = self.whole_pool().await?.1;
         let mut due = pool.active.into_keys().collect::<Vec<_>>();
         if pool.suspended > 0 {
@@ -237,7 +244,7 @@ impl Engine {
                 let rows = self.store.lookup(WAITING, keys).await?;
                 due.extend(rows.into_iter().map(|row| row.key));
             }
-            let end = due_key(self.store.now_ms().await?.saturating_add(1), "");
+            let end = due_key(now.saturating_add(1), "");
             let mut after: Option<String> = None;
             let mut limit = 8;
             loop {

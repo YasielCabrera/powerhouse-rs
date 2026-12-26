@@ -5,7 +5,7 @@ use crate::{
     definitions::DEFINITIONS,
     digest,
     history::{Kept, Listed},
-    index::{List, Place},
+    index::{Feed, List, Place},
     json,
     links::{CALLBACKS, LINKS, StoredLink, failure_callback},
     observe::Leg,
@@ -583,6 +583,7 @@ impl Engine {
             match self.store.commit(b).await {
                 Ok(_) => {
                     self.wake.notify_one();
+                    self.sources_wake.notify_one();
                     return Ok(());
                 }
                 Err(e) if e.is_conflict() => {}
@@ -892,6 +893,10 @@ impl Engine {
             }
             match self.store.commit(b).await {
                 Ok(receipt) => {
+                    if run.status.terminal() || run.status == Status::Waiting {
+                        // A place can be free now, and a wait has a time.
+                        self.wake.notify_one();
+                    }
                     job.stored(&changes, &receipt);
                     return Ok(true);
                 }
@@ -910,45 +915,60 @@ impl Engine {
     /// Remove terminal runs and their delivery claims together. The caller
     /// chooses the deduplication horizon through the retention cutoff.
     pub async fn expire(&self, before: u64) -> Result<usize> {
+        let mut expiry = self.expiry(before).await?;
+        while self.expire_some(&mut expiry, 256).await? {}
+        Ok(expiry.count)
+    }
+    pub(crate) async fn expiry(&self, before: u64) -> Result<Expiry> {
         self.clear_removed().await?;
-        let mut count = 0;
         // A run that ended before this time also started before it.
         let runs = self.groups(List::All, None).await?;
-        let mut runs = runs.feed(Some((before, String::new()))).await?;
-        loop {
-            let mut places = vec![];
-            while places.len() < 256
-                && let Some(place) = runs.next().await?
-            {
-                places.push(place);
-            }
-            let last = places.len() < 256;
-            let ids: Vec<_> = places.iter().map(|place| place.id.as_str()).collect();
-            let mut batch = Commit::default();
-            let rows = self.store.lookup(RUNS, &ids).await?;
-            let found: BTreeSet<_> = rows.iter().map(|row| row.key.as_str()).collect();
-            let gone = |place: &&Place| !found.contains(place.id.as_str());
-            let gone: Vec<_> = places.iter().filter(gone).collect();
-            self.unlist(&gone, &mut batch).await?;
-            for row in rows {
-                let job = Listed::decode(row.value, row.revision)?;
-                let run = &job.run;
-                if run.finished_at.is_some_and(|t| t < before) && run.status.terminal() {
-                    self.remove_links(&run.id, &mut batch).await?;
-                    self.release_claim(&job, &mut batch).await?;
-                    Self::remove_run(&mut batch, &job)?;
-                    count += 1;
-                }
-            }
-            if !batch.changes.is_empty() {
-                self.store.commit(batch).await?;
-                self.clear_removed().await?;
-            }
-            if last {
-                return Ok(count);
+        Ok(Expiry {
+            before,
+            runs: runs.feed(Some((before, String::new()))).await?,
+            count: 0,
+        })
+    }
+    /// Look at so many of the runs. False after the last ones.
+    pub(crate) async fn expire_some(&self, expiry: &mut Expiry, most: u32) -> Result<bool> {
+        let mut places = vec![];
+        while places.len() < most as usize
+            && let Some(place) = expiry.runs.next().await?
+        {
+            places.push(place);
+        }
+        let ids: Vec<_> = places.iter().map(|place| place.id.as_str()).collect();
+        let mut batch = Commit::default();
+        let rows = self.store.lookup(RUNS, &ids).await?;
+        let found: BTreeSet<_> = rows.iter().map(|row| row.key.as_str()).collect();
+        let gone = |place: &&Place| !found.contains(place.id.as_str());
+        let gone: Vec<_> = places.iter().filter(gone).collect();
+        self.unlist(&gone, &mut batch).await?;
+        let mut count = 0;
+        for row in rows {
+            let job = Listed::decode(row.value, row.revision)?;
+            let run = &job.run;
+            let old = run.finished_at.is_some_and(|t| t < expiry.before);
+            if old && run.status.terminal() {
+                self.remove_links(&run.id, &mut batch).await?;
+                self.release_claim(&job, &mut batch).await?;
+                Self::remove_run(&mut batch, &job)?;
+                count += 1;
             }
         }
+        if !batch.changes.is_empty() {
+            self.store.commit(batch).await?;
+            self.clear_removed().await?;
+        }
+        expiry.count += count;
+        Ok(places.len() >= most as usize)
     }
+}
+/// The removal of old runs, on its way.
+pub(crate) struct Expiry {
+    before: u64,
+    runs: Feed,
+    count: usize,
 }
 fn trigger_kind(delivery: &str, rerun: bool) -> &str {
     let mut parts = delivery.split('/');
