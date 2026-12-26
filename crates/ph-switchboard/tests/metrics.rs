@@ -56,11 +56,14 @@ async fn a_scrape_token_opens_only_the_metrics() -> Result<()> {
             "db_pool_size",
             "db_pool_idle",
             "db_pool_waiting",
+            "memory_used_bytes",
         ] {
             let name = format!("powerhouse_{name}");
             ensure!(values.contains_key(&*name), "{name} is missing: {text}");
         }
         ensure!(values["powerhouse_db_pool_size"] != "0", "{text}");
+        let used: u64 = values["powerhouse_memory_used_bytes"].parse()?;
+        ensure!((1 << 20..1 << 30).contains(&used), "{text}");
     }
     let console = format!("{}/operations", server.url());
     ensure!(get(&console, Some(TOKEN)).await?.0 == 403);

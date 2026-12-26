@@ -492,11 +492,14 @@ async function metrics(url) {
   const text = await response.text();
   const value = (name) =>
     Number(text.match(new RegExp(`^${name} (\\S+)`, "m"))?.[1] ?? 0);
+  const used = value("powerhouse_memory_used_bytes");
   return {
     operations: value("powerhouse_log_head"),
     queued: value("powerhouse_queue_depth"),
     waitingForConnection: value("powerhouse_db_pool_waiting"),
     serverErrors: value("powerhouse_http_server_errors_total"),
+    // An earlier version does not tell it.
+    usedMb: used ? round(used / MB) : undefined,
   };
 }
 
@@ -743,7 +746,7 @@ try {
       const edit = line.requests.edit;
       progress(
         `${line.at} s of the run, ${line.operations} operations, server ` +
-          `${line.server.memoryMb} MB and ${line.server.processors} processors, ` +
+          `${line.server.memoryMb} MB with ${line.usedMb} in use and ${line.server.processors} processors, ` +
           `clients ${line.clients.memoryMb} MB, ` +
           `store ${line.storeMb} MB, flush ${line.diskFlushMs} ms, edit p95 ${edit?.p95} ms, ${errors} errors`,
       );
@@ -767,7 +770,18 @@ try {
     most: flushes.at(-1),
   };
   result.memory = {
-    server: growth(samples.map((line) => [line.at, line.server.memoryMb])),
+    // The allocator keeps free blocks after a busy moment, up to 50 MB. Only
+    // this number has the memory of SQLite and other C code.
+    server: growth(
+      samples.map((line) => [line.at, line.server.memoryMb]),
+      samples.at(-1)?.usedMb ? 64 : undefined,
+    ),
+    // What the Rust code of the server has in use. It keeps the permissions of
+    // each document, and the load creates new ones in the second half.
+    used: growth(
+      samples.map((line) => [line.at, line.usedMb]),
+      2 + (size.creates * seconds * 0.02) / 2,
+    ),
     ...(pg && {
       postgres: growth(
         samples.map((line) => [line.at, line.postgres.memoryMb]),

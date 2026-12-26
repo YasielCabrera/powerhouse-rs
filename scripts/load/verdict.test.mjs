@@ -22,6 +22,38 @@ test("a leak grows, and a cache that fills does not", () => {
   assert.equal(growth([[hour, undefined]]), undefined);
 });
 
+test("a small leak in a short run grows, and stalls do not", () => {
+  // Every 15 seconds for 15 minutes, as in the soak, with noise.
+  const used = (memory) =>
+    growth(
+      Array.from({ length: 61 }, (_, i) => [
+        i * 15,
+        33 + (i % 3) + memory(i / 4),
+      ]),
+      2,
+    );
+  assert.equal(used(() => 0).grows, false);
+  // 1 MB per minute is 440 bytes for each edit of the soak.
+  assert.equal(used((minute) => minute).grows, true);
+  // The disk was slow twice, and many requests waited.
+  const stalls = used((minute) => (minute > 11 && minute % 2 < 1 ? 25 : 0));
+  assert.equal(stalls.grows, false);
+  assert.ok(stalls.peakMb > 55);
+});
+
+test("the process may keep free blocks, but not grow for ever", () => {
+  const process = (memory) =>
+    growth(
+      Array.from({ length: 61 }, (_, i) => [i * 15, memory(i / 4)]),
+      64,
+    );
+  // Two busy moments.
+  const steps = (minute) => 150 + (minute > 9 ? 40 : 0) + (minute > 13 ? 9 : 0);
+  assert.equal(process(steps).grows, false);
+  // A library in C that loses 15 MB per minute.
+  assert.equal(process((minute) => 150 + 15 * minute).grows, true);
+});
+
 test("each kind of damage fails the run", () => {
   const good = () => ({
     run: {
@@ -44,7 +76,11 @@ test("each kind of damage fails the run", () => {
     restartInRunSeconds: 0.2,
     restarted: { missingEdits: [] },
     server: { errors: 0, errorLines: [] },
-    memory: { server: { grows: false }, clients: { grows: false } },
+    memory: {
+      used: { grows: false },
+      server: { grows: false },
+      clients: { grows: false },
+    },
   });
   assert.deepEqual(failures(good()), []);
   const broken = [
@@ -57,6 +93,7 @@ test("each kind of damage fails the run", () => {
     (result) => delete result.restarted,
     (result) => (result.server.errors = 1),
     (result) => result.server.errorLines.push("ERROR"),
+    (result) => (result.memory.used.grows = true),
     (result) => (result.memory.server.grows = true),
     (result) => (result.memory.postgres = { grows: true }),
     (result) => (result.memory.clients.grows = true),

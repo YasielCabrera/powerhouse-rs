@@ -103,6 +103,7 @@ struct Current {
     runs_in_flight: Gauge,
     runs_waiting: Gauge,
     runs_suspended: Gauge,
+    memory: Gauge,
 }
 impl Current {
     fn register(&self, registry: &mut Registry, workflows: bool) {
@@ -120,6 +121,13 @@ impl Current {
             ),
         ] {
             registry.register(format!("powerhouse_{name}"), help, gauge.clone());
+        }
+        if crate::Memory::used().is_some() {
+            registry.register(
+                "powerhouse_memory_used_bytes",
+                "Memory in use, without the free blocks that the allocator keeps",
+                self.memory.clone(),
+            );
         }
         if !workflows {
             return;
@@ -374,6 +382,9 @@ async fn measure(m: &Metrics) -> Result<(u64, Vec<serde_json::Value>)> {
         current.runs_in_flight.set(runs.in_flight as i64);
         current.runs_waiting.set(runs.waiting as i64);
         current.runs_suspended.set(runs.suspended as i64);
+    }
+    if let Some(bytes) = crate::Memory::used() {
+        current.memory.set(bytes as i64);
     }
     let held = m.api.host.sync.states_where(|c| !c.holds.is_empty());
     let holds = held.await?.iter().map(|c| c.holds.len()).sum::<usize>();

@@ -944,7 +944,20 @@ These parts of the server stay in memory between two requests. All have a limit 
 
 **Keep the limit for Renown above the number of accounts that are connected at once**, each counted once per app. The server does not forget an answer that a connection still uses. If all of them are in use, it refuses further accounts until a connection ends. The gate only needs one entry for each account that it checks at the same moment.
 
-The process has more memory than it uses. In a test with 8 clients it used 21 to 26 MB of 110 to 134 MB. In 20 minutes of the soak it used 23 to 44 MB, and the process went from 96 to 245 MB. The allocator keeps the rest for the next requests, so the number of the system goes up to the highest load and stays there. On Linux with glibc the server uses mimalloc, because the allocator of glibc kept the memory of closed connections. Other systems use their own allocator, which was not measured.
+**The process has more memory than it uses.** The allocator keeps free blocks for the next requests, so the number of the system goes up to the highest load and stays there. `powerhouse_memory_used_bytes` in [the metrics](#scrape-the-metrics) is the memory in use. This is one run of the soak for 65 minutes, with 150,000 operations:
+
+| Minute | In use | Process |
+| --- | --- | --- |
+| 5 | 31 MB | 167 MB |
+| 15 | 33 MB | 191 MB |
+| 25 | 34 MB | 198 MB |
+| 35 | 35 MB | 245 MB |
+| 50 | 38 MB | 262 MB |
+| 65 | 38 MB | 245 MB |
+
+The memory in use rose because the load made 390 new documents, and because the server remembers the documents of each client for 10 to 20 minutes. The caches did not cause the difference: the records had 6 MB of their 32, and no processor asked for a document state. With a limit of 1 MB for each cache, the process still had 222 MB after 20 minutes. The step at minute 28 came from a build on the same computer. Requests waited for seconds, so many of them were in memory at once. After that, the process did not grow for 35 minutes.
+
+To find a leak, watch the memory in use first. It does not have the memory of SQLite and of other libraries in C, so a process that grows for hours is also a reason to look. On Linux with glibc the server uses mimalloc, because the allocator of glibc kept the memory of closed connections. Other systems use their own allocator, which was not measured.
 
 **A replica in memory keeps the whole history of its drives**, because a history that is not in a store cannot be read again. An edit needs about 2.5 KB there. For an app that runs for a long time, use [a store on the disk](applications.md#use-an-embedded-or-remote-reactor). The replica then needs memory for the documents in use, and not for the history.
 
@@ -1135,6 +1148,7 @@ scrape_configs:
 | `powerhouse_sync_holds` | Operations that a channel holds back |
 | `powerhouse_workflow_runs_total` | Runs that ended or paused, with the labels `status` and `trigger` |
 | `powerhouse_workflow_runs_in_flight`, `powerhouse_workflow_runs_waiting`, `powerhouse_workflow_runs_suspended` | Runs that work, that wait for a free place, and that wait for an answer or a time. Only with workflows |
+| `powerhouse_memory_used_bytes` | Memory in use by the Rust code, without SQLite. The process has more, because [the allocator keeps free blocks](#what-holds-memory). An application that embeds the server gets it when it declares `ph_switchboard::Memory` as its global allocator |
 | `powerhouse_http_requests_total`, `powerhouse_http_server_errors_total` | Requests, and answers with status 500 or more |
 
 ### Metrics, traces and error reports

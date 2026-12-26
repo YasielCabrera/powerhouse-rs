@@ -10,6 +10,8 @@ pub mod dotenv;
 mod exports;
 mod failures;
 mod inspection;
+mod memory;
+pub use memory::Memory;
 mod metrics;
 mod package_http;
 mod packages;
