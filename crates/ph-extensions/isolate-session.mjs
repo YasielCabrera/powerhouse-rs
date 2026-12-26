@@ -7,12 +7,19 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { format } from "node:util";
 
+// Another package could read what this one puts there.
+for (let on = globalThis; on; on = Object.getPrototypeOf(on))
+  if (Object.hasOwn(on, "caches"))
+    Object.defineProperty(on, "caches", { value: undefined });
+
 /** What belongs to the call that runs now: the server gives each request an
  * object of its own, and only that one accepts the calls of the request. */
 const carrier = new AsyncLocalStorage();
 /** The session that opened the part of this isolate. */
 let session;
 let receive;
+/** The functions that end the open calls of the session. */
+const open = new Set();
 
 const refused = (what, instead) => {
   throw new Error(
@@ -86,12 +93,17 @@ export default class extends WorkerEntrypoint {
     }
     receive ??= serve(async () => (await import("./part.js")).dispatch);
     const work = [];
-    const answer = await new Promise((answer) =>
+    let end;
+    const answer = await new Promise((answer) => {
+      end = () => answer(JSON.stringify({ id, error: "The server restarted" }));
       carrier.run({ server, answer, work }, async () => {
         if (request.method === "open") {
           // The program of the server started again and knows nothing of the
           // earlier session. A request that comes meanwhile waits for this one.
           session = undefined;
+          abandon();
+          for (const end of open) end();
+          open.clear();
           const old = parts.get(envelope.part);
           parts.clear();
           await old
@@ -100,11 +112,13 @@ export default class extends WorkerEntrypoint {
               console.error("The package did not close:", error),
             );
         }
+        open.add(end);
         receive(envelope);
         const cancelled = await server.cancelled().catch(() => false);
-        if (cancelled) receive({ id, cancel: true });
-      }),
-    );
+        if (cancelled && open.has(end)) receive({ id, cancel: true });
+      });
+    });
+    open.delete(end);
     if (request.method === "open" && parts.has(envelope.part)) session = name;
     while (work.length) await work.shift();
     return answer;

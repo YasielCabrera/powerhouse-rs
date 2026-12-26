@@ -92,6 +92,17 @@ function finish(scope, answer) {
   active.delete(scope.id);
   for (const [seq, pc] of pending) if (pc.id === scope.id) pending.delete(seq);
 }
+/** End all requests without an answer, because the server that sent them is
+ * gone. The next one uses the same numbers. */
+function abandon() {
+  for (const scope of active.values()) {
+    scope.active = false;
+    scope.controller.abort();
+  }
+  active.clear();
+  for (const call of pending.values()) call.reject(new RequestEnded());
+  pending.clear();
+}
 /**
  * Gives the function that takes the messages of the server. `load` gives the
  * function that runs the requests of a part, and `end` runs after the last one
@@ -184,6 +195,7 @@ function serve(load, end = () => {}) {
 }
 export {
   serve,
+  abandon,
   local,
   pending,
   nextNumber,
