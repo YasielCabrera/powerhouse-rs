@@ -84,6 +84,7 @@ impl Subgraph for Engine {
             "parkedWorkflows" => json!(self.parked().await?),
             "fireWorkflow" => {
                 let (id, delivery) = (arg("id")?, arg("delivery")?);
+                self.follow_others().await?;
                 let run = self.fire_manually(id, delivery, a["payload"].clone());
                 self.admin_run(&run.await?.id).await?
             }
@@ -108,6 +109,7 @@ impl Subgraph for Engine {
             }
             "rerunWorkflow" => {
                 let (id, delivery) = (arg("id")?, arg("delivery")?);
+                self.follow_others().await?;
                 let run = if a["repeatIndeterminate"] == true {
                     self.rerun_and_repeat(id, delivery).await?
                 } else {

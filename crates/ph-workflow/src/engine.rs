@@ -15,7 +15,7 @@ use crate::{
 use anyhow::{Context, bail, ensure};
 use futures::future::BoxFuture;
 use ph_extensions::CancellationToken;
-use ph_rt::time::Instant;
+use ph_rt::{duty::Changes, time::Instant};
 use ph_sdk::reactor::{Observation, Observer, is_outage};
 use ph_store::{Lease, Store};
 use serde::{Deserialize, Serialize};
@@ -46,8 +46,8 @@ type Blocks = BTreeMap<(String, String, String), Arc<dyn Action>>;
 pub struct Limits {
     /// How long a run stays reserved after its server stops.
     pub lease_ms: u64,
-    /// Runs executing at once, over all workflows of the store. Only one server
-    /// can write to a store, so more servers do not add places.
+    /// Runs executing at once, over all workflows of the store. One server
+    /// executes them, so more servers do not add places.
     pub max_parallel: usize,
     /// Runs in the line, over all workflows. A run that waits for a person, a
     /// delay or its next attempt is not in the line.
@@ -169,6 +169,7 @@ pub struct Engine {
     pub(crate) limits: Limits,
     pub(crate) wake: Arc<Notify>,
     pub(crate) sources_wake: Arc<Notify>,
+    pub(crate) changes: Changes,
     pub(crate) files: Option<Arc<dyn Files>>,
     pub(crate) public_url: Option<String>,
     /// The latest update of each running step. Lost with the process.
@@ -200,6 +201,7 @@ impl Builder {
             limits: Limits::default(),
             wake: Arc::new(Notify::new()),
             sources_wake: Arc::new(Notify::new()),
+            changes: Changes::default(),
             files: None,
             public_url: None,
             progress: Default::default(),
@@ -216,6 +218,12 @@ impl Builder {
     /// workflow of the settings wins over a document with the same ID.
     pub fn documents(mut self, host: ph_api::Host) -> Self {
         self.1 = Some(host);
+        self
+    }
+    /// The changes of the store, which also decide whether this server or
+    /// another one with the same store runs the background work.
+    pub fn following(mut self, changes: &Changes) -> Self {
+        self.0.changes = changes.clone();
         self
     }
     pub fn limits(mut self, limits: Limits) -> Self {
