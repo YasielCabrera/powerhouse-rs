@@ -1,7 +1,7 @@
 //! Package-owned HTTP scopes over the same request authorization as GraphQL.
 //! A dynamic catalog is compiled before it is published with a package.
 mod hooks;
-use super::{Host, Node, NodeGraph, extensions, packages::Packages};
+use super::{Host, extensions, packages::Packages};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
@@ -15,6 +15,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use ph_api::{RequestContext, Value, json};
+use ph_extensions::{Node, NodeGraph};
 use ph_sdk::reactor::{Failure, Observation};
 use serde::Deserialize;
 use std::{
