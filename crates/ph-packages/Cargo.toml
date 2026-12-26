@@ -21,6 +21,8 @@ serde_json_canonicalizer = "0.3"
 sha2 = "0.10"
 zip = {version="9",default-features=false,features=["deflate"]}
 tempfile.workspace = true
+# The clock of the standard library panics in WebAssembly.
+web-time = "1"
 
 [dev-dependencies]
 wat = "1"

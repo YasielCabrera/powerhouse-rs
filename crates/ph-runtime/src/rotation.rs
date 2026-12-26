@@ -1,7 +1,7 @@
 //! Replace the signing key of a stopped server. The rename of the key file
 //! decides which identity the next start has. A journal beside it tells that
 //! start to remove what still belongs to the earlier key.
-use super::{AppKey, Config, KEY_ENV, Store, owner};
+use super::{AppKey, Config, Store, identity::KEY_ENV, owner};
 use anyhow::{Context, Result, ensure};
 use ph_identity::LockedFile;
 use serde::{Deserialize, Serialize};

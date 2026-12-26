@@ -1,10 +1,14 @@
 // A Worker with one class of Durable Objects. The path of a request names the
-// check, and its last part the numbers for it.
+// check, and its other parts the numbers and texts for it.
 import { DurableObject } from "cloudflare:workers";
 import { Checks, initSync } from "./store_checks.js";
 import module from "./store_checks.wasm";
 
 initSync({ module });
+const value = (part) => {
+  const text = decodeURIComponent(part);
+  return Number.isNaN(Number(text)) ? text : Number(text);
+};
 
 export class Store extends DurableObject {
   constructor(ctx, env) {
@@ -12,10 +16,10 @@ export class Store extends DurableObject {
     this.checks = new Checks(ctx.storage);
   }
   async fetch(request) {
-    const [, name, ...numbers] = new URL(request.url).pathname.split("/");
+    const [, name, ...values] = new URL(request.url).pathname.split("/");
     try {
-      const value = await this.checks[name](...numbers.map(Number));
-      return Response.json(value ?? null);
+      const result = await this.checks[name](...values.map(value));
+      return Response.json(result ?? null);
     } catch (error) {
       return new Response(String(error), { status: 500 });
     }

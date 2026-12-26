@@ -112,6 +112,7 @@ const portable = [
   "ph-processors",
   "ph-reactor",
   "ph-rt",
+  "ph-runtime",
   "ph-sdk",
   "ph-store",
   "ph-store-object",

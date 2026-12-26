@@ -13,32 +13,49 @@ anyhow.workspace = true
 async-trait.workspace = true
 ph-wire = { path = "../ph-wire" }
 ph-reactor = { path = "../ph-reactor" }
+ph-rt = { path = "../ph-rt" }
 ph-model = { path = "../ph-model" }
 ph-sdk = { path = "../ph-sdk" }
 ph-sync = { path = "../ph-sync" }
 ph-sync-graphql = { path = "../ph-sync-graphql" }
-ph-attachments = { path = "../ph-attachments" }
-ph-identity = { path = "../ph-identity", features = ["renown-http","wallet"] }
+ph-attachment-sync = { path = "../ph-attachment-sync" }
+ph-attachments = { path = "../ph-attachments", optional = true }
+ph-identity = { path = "../ph-identity", features = ["renown-http"] }
 ph-packages = { path = "../ph-packages" }
 ph-signing = { path = "../ph-signing" }
 ph-examples = { path = "../ph-examples" }
 ph-system-models = { path = "../ph-system-models" }
 ph-store = { path = "../ph-store" }
-ph-store-hypercore = { path = "../ph-store-hypercore" }
-ph-store-sqlite = { path = "../ph-store-sqlite" }
+ph-store-hypercore = { path = "../ph-store-hypercore", optional = true }
+ph-store-pg = { path = "../ph-store-pg", optional = true }
+ph-store-sqlite = { path = "../ph-store-sqlite", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
-thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros", "sync"] }
 tracing.workspace = true
 uuid.workspace = true
-ph-store-pg = { path = "../ph-store-pg", optional = true }
+
 [features]
-default = ["postgres","quickjs"]
-postgres = ["dep:ph-store-pg"]
+default = ["native", "postgres", "quickjs"]
+# What needs a disk, a process or a socket: `Builder::open` with the files, the
+# local databases and the lease. Without it, `Runtime::assemble` is the start.
+native = [
+    "dep:ph-attachments",
+    "dep:ph-store-hypercore",
+    "dep:ph-store-sqlite",
+    "dep:thiserror",
+    "ph-identity/wallet",
+    "tokio/net",
+    "tokio/rt",
+    "tokio/signal",
+    "tokio/time",
+]
+postgres = ["native", "dep:ph-store-pg"]
 quickjs = ["ph-packages/quickjs"]
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

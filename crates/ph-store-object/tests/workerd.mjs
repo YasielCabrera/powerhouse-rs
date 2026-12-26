@@ -3,6 +3,7 @@
 //   node crates/ph-store-object/tests/workerd.mjs [--no-build]
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -105,6 +106,19 @@ await check("A request goes on between the commits of others", async (ask) => {
   assert.equal(await ask("commits"), 600);
   assert(seen < 300, `The first answer came after ${seen} of 600 commits`);
   return `answered after ${seen} of 600 commits`;
+});
+await check("A complete server, and its next start", async (ask, restart) => {
+  const pair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const secret = {
+    privateKey: pair.privateKey.export({ format: "jwk" }),
+    publicKey: pair.publicKey.export({ format: "jwk" }),
+  };
+  const key = encodeURIComponent(JSON.stringify(secret));
+  assert.equal(await ask(`server/${key}/first`), '"projects"');
+  await restart();
+  assert.equal(await ask(`server/${key}/second`), '"first"');
+  // There are no files, so this is an error and not the end of the program.
+  assert.match(await ask(`no_files/${key}`), /notes\/powerhouse\.json/);
 });
 // Each row costs money on the platform. Lower a limit when an edit gets
 // cheaper, and explain a higher one.

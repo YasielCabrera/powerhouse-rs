@@ -9,8 +9,9 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Seek, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const MANIFEST: &str = "powerhouse.json";

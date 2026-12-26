@@ -9,7 +9,7 @@ use ph_store::Commit;
 use ph_system_models::{DRIVE, document_drive::ID};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, io::ErrorKind, path::Path};
 
 pub use ph_sdk::seed::*;
 pub trait ResolveDrive: Sized {
@@ -40,10 +40,14 @@ fn icon(root: &Path, s: &str) -> Result<Option<String>> {
         Some("ico") => "x-icon",
         _ => return Ok(None),
     };
-    let root = root.canonicalize()?;
+    let root = match root.canonicalize() {
+        // This host has no files.
+        Err(e) if e.kind() == ErrorKind::Unsupported => return Ok(None),
+        root => root?,
+    };
     let path = match root.join(s).canonicalize() {
         Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     ensure!(

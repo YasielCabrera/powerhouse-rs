@@ -4,7 +4,8 @@
 #[path = "../../ph-store/tests/common/mod.rs"]
 mod common;
 
-use ph_reactor::{Action, Creation, Reactor, Registry};
+use ph_reactor::{Action, Creation, DocumentKey, Reactor, Registry};
+use ph_runtime::{AppKey, Config, Parts, Runtime};
 use ph_store::{Commit, Store};
 use ph_store_object::{DurableObjectStorage, ObjectStore, Rows};
 use serde_json::json;
@@ -39,6 +40,20 @@ impl Checks {
         let mut batch = Commit::default();
         fill(&mut batch);
         self.store.commit(batch).await.map(drop).map_err(failed)
+    }
+    async fn rename_drive(&self, key: &str, name: &str) -> anyhow::Result<String> {
+        let settings: Config = serde_json::from_value(json!({
+            "drives": [{"slug": "projects", "documentType": "powerhouse/document-drive"}]
+        }))?;
+        let (store, key) = (self.store.clone(), AppKey::from_key_pair(key)?);
+        let parts = Parts::in_store(store, key, None, Registry::new(), settings).await?;
+        let server = Runtime::assemble(parts).await?;
+        let drive = DocumentKey::main("projects");
+        let before = server.client.read().require(&drive).await?;
+        let action = Action::new("SET_DRIVE_NAME", json!({"name": name}));
+        server.client.apply(&drive, action).await?;
+        server.close().await?;
+        Ok(before.state["global"]["name"].to_string())
     }
 }
 
@@ -127,6 +142,22 @@ impl Checks {
     pub async fn commits(&self) -> Result<u32> {
         self.store.head().await.map_err(failed)?;
         Ok(self.commits.get())
+    }
+    /// Start a complete server on this store, rename its drive, and stop. The
+    /// result is the name from before.
+    pub async fn server(&self, key: String, name: String) -> Result<String> {
+        self.rename_drive(&key, &name).await.map_err(failed)
+    }
+    /// The error of a server whose settings name a file.
+    pub async fn no_files(&self, key: String) -> Result<String> {
+        let settings = Config {
+            packages: vec!["notes/powerhouse.json".into()],
+            ..Default::default()
+        };
+        let key = AppKey::from_key_pair(&key).map_err(failed)?;
+        let parts = Parts::in_store(self.store.clone(), key, None, Registry::new(), settings);
+        let error = parts.await.err();
+        Ok(error.map(|e| format!("{e:#}")).unwrap_or_default())
     }
     /// The rows that one signed edit of a document reads and writes, as JSON.
     pub async fn edit(&self, edits: u32) -> Result<String> {
