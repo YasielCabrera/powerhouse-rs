@@ -158,7 +158,7 @@ pub(crate) fn invalid(response: &Response) -> bool {
         })
 }
 
-fn operation<'a>(
+pub(crate) fn operation<'a>(
     doc: &'a ExecutableDocument,
     name: Option<&str>,
 ) -> ServerResult<&'a OperationDefinition> {
