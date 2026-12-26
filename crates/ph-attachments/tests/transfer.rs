@@ -306,3 +306,42 @@ async fn a_peer_transfer_ends_when_it_stalls_and_not_when_it_is_slow() -> Result
     tokio::time::timeout(limit, cancelled.notified()).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_large_file_comes_from_the_bucket_or_else_through_the_server() -> Result<()> {
+    let good = Bytes::from(vec![1; 5_000_000]);
+    let lost = Bytes::from(vec![2; 5_000_000]);
+    let (from_bucket, broken) = (hash(&good), hash(&lost));
+    // The bucket has other bytes for the second file.
+    let file = good.clone();
+    let bucket = Router::new().route("/{hash}", get(async move || file));
+    let bucket = serve_router(bucket, "127.0.0.1:0".parse()?).await?;
+    let place = format!("http://{}", bucket.address);
+    let target = async move |Path(hash): Path<String>| {
+        Json(json!({"method":"GET","url":format!("{place}/{hash}")}))
+    };
+    // The first file never comes through the server.
+    let through = broken.clone();
+    let answer = async move |Path(hash): Path<String>| {
+        let metadata = json!({"fileName":"a","mimeType":"text/plain","sizeBytes":5_000_000,
+            "createdAtUtc":"2026-01-01T00:00:00.000Z"});
+        let body = match hash == through {
+            true => Body::from(lost),
+            false => Body::from_stream(stream::pending::<std::io::Result<Bytes>>()),
+        };
+        ([("attachment-metadata", metadata.to_string())], body)
+    };
+    let routes = Router::new()
+        .route("/attachments/{hash}", get(answer))
+        .route("/attachments/{hash}/download-target", get(target));
+    let server = serve_router(routes, "127.0.0.1:0".parse()?).await?;
+    let remote = Remote::new(&format!("http://{}", server.address))?;
+    let cache = Service::memory(app()?.reactor().clone());
+    for hash in [from_bucket, broken] {
+        let user = Subject::default();
+        let stored = remote.pull(&cache, &user, "document", &hash).await?;
+        assert!(matches!(stored, Fetch::Stored(_)), "{stored:?}");
+        assert_eq!(cache.stat(&hash).await?.size_bytes, 5_000_000);
+    }
+    Ok(())
+}
