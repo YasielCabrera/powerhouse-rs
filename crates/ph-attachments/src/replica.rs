@@ -65,7 +65,7 @@ impl Replica {
         Ok(report)
     }
 }
-#[async_trait::async_trait]
+#[ph_rt::async_trait]
 impl Transport for Replica {
     fn origin(&self) -> &str {
         self.remote.origin()

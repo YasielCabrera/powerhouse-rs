@@ -52,7 +52,12 @@ async fn a_task_and_blocking_work_give_their_result() {
     let task = async {
         yield_now().await;
         let sum = spawn_blocking(|| 1 + 2).await.unwrap();
-        spawn(async move { sum * 2 }).await.unwrap()
+        let mut task = spawn(async move { sum * 2 });
+        assert!(!task.is_finished());
+        while !task.is_finished() {
+            ph_rt::yield_now().await;
+        }
+        (&mut task).await.unwrap()
     };
     assert_eq!(send(task).await, 6);
 }

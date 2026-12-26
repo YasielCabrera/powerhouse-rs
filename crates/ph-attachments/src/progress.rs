@@ -1,11 +1,11 @@
 //! A large file on a slow line needs any amount of time. So a transfer ends
 //! when nothing moves for a while, never because it takes long.
 use futures::{Stream, StreamExt};
+use ph_rt::time::Instant;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::time::Instant;
 
 /// When something moved last.
 #[derive(Clone)]
@@ -35,7 +35,7 @@ impl Progress {
             tokio::select! {
                 biased;
                 result = &mut work => return Some(result),
-                _ = tokio::time::sleep_until(due) => {
+                _ = ph_rt::time::sleep_until(due) => {
                     if self.last() + limit <= Instant::now() {
                         return None;
                     }

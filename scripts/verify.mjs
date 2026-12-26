@@ -99,6 +99,8 @@ const wasm = ["--release", "--target", "wasm32-unknown-unknown"];
 const portable = [
   "ph-analytics",
   "ph-attachment-core",
+  "ph-attachment-sync",
+  "ph-attachments",
   "ph-connect",
   "ph-drive",
   "ph-history",
