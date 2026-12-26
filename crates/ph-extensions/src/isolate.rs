@@ -18,9 +18,11 @@ use async_trait::async_trait;
 pub use code::{IsolateCode, Module, ModuleKind};
 use ph_api::{Events, RequestContext, SubscriptionPlace};
 use ph_model_js::{LOG_TARGET, Secrets};
+use ph_rt::time::{SystemTime, UNIX_EPOCH};
 use ph_sdk::CancellationToken;
 use ph_store::{Commit, Store};
 use places::{Places, Stay, Usage};
+use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         Arc, OnceLock, Weak,
@@ -53,6 +55,18 @@ pub trait IsolatePort: Send + Sync {
     /// Take everything that the code can reach away from it.
     fn close(&self);
 }
+
+/// The most time for the start of an export. It is less than a round of
+/// background work has, so a failure counts there.
+const START: Duration = Duration::from_secs(20);
+/// An export that did not start gets its next try after this time. Each further
+/// failure doubles it.
+const PAUSE: Duration = Duration::from_secs(5);
+const LONGEST_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// The most characters of one message that needs no answer.
+const NOTE: usize = 16 * 1024;
+/// The most paths of analytics that one isolate can listen to.
+const PATHS: usize = 10_000;
 
 /// The code runs only later, so this start has no description of the export.
 #[derive(Debug)]
@@ -98,9 +112,14 @@ impl PackageHost for IsolateHost {
     ) -> Result<Arc<dyn Code>> {
         let mut options = options.clone();
         options.max_frame_bytes = options.max_frame_bytes.min(MESSAGE);
+        options.startup_timeout = options.startup_timeout.min(START);
         let code = IsolateCode::new(entry, &options, server)?;
         let store = &self.store;
         let known = Known::read(store, &code).await?;
+        let failures = match known {
+            Known::Failed { failures, .. } => failures,
+            _ => 0,
+        };
         let mut running = Running {
             code: Arc::new(code),
             generation: Default::default(),
@@ -118,46 +137,93 @@ impl PackageHost for IsolateHost {
             live: Default::default(),
             closing: Default::default(),
         };
-        if let Some(description) = known {
-            running.description = description;
-            return Ok(Arc::new(Local(Arc::new(running))));
+        match known {
+            Known::Works { description } => {
+                running.description = description;
+                return Ok(Arc::new(Local(Arc::new(running))));
+            }
+            // Without this, a package that cannot start would wait for its next
+            // try after each sleep of the server, and hold up its other parts.
+            Known::Failed { error, until, .. } if millis(SystemTime::now()) < until => {
+                bail!("{error}. The server tries it again later");
+            }
+            Known::Failed { .. } | Known::Nothing => {}
         }
         if !self.ready.load(Ordering::Acquire) {
             let name = format!("{} {} of {}", entry.kind(), entry.export(), entry.owner());
             return Err(StartsLater(name).into());
         }
         let _stay = running.usage.enter(false).await?;
-        let (connection, description) = Box::pin(running.connect()).await?;
-        Known::write(store, &running.code, &description).await?;
-        running.description = description;
+        let (connection, description) = match Box::pin(running.connect()).await {
+            Ok(opened) => opened,
+            Err(error) => {
+                let pause = PAUSE.saturating_mul(1 << failures.min(16));
+                let failed = Known::Failed {
+                    error: format!("{error:#}"),
+                    until: millis(SystemTime::now() + pause.min(LONGEST_PAUSE)),
+                    failures: failures.saturating_add(1),
+                };
+                failed.write(store, &running.code).await?;
+                return Err(error);
+            }
+        };
+        let known = Known::Works { description };
+        known.write(store, &running.code).await?;
+        if let Known::Works { description } = known {
+            running.description = description;
+        }
         running.live = Mutex::new(Some(connection));
         Ok(Arc::new(Local(Arc::new(running))))
     }
 }
 
-/// The descriptions in the store. Each export has one, with the code that gave
-/// it, so another build of the package describes itself again.
-struct Known;
+/// What the store knows about an export. It belongs to the code, so another
+/// build of the package starts anew.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Known {
+    #[default]
+    Nothing,
+    Works {
+        description: Value,
+    },
+    Failed {
+        error: String,
+        /// The next try, in milliseconds since 1970.
+        until: u64,
+        failures: u32,
+    },
+}
+#[derive(Serialize, Deserialize)]
+struct Record<T> {
+    code: String,
+    known: T,
+}
 impl Known {
-    async fn read(store: &Arc<dyn Store>, code: &IsolateCode) -> Result<Option<Value>> {
-        let known = store.get(NAMESPACE, code.key()).await?.value;
-        Ok(known
-            .filter(|known| known["code"] == code.identity())
-            .map(|mut known| known["description"].take()))
+    async fn read(store: &Arc<dyn Store>, code: &IsolateCode) -> Result<Self> {
+        let Some(value) = store.get(NAMESPACE, code.key()).await?.value else {
+            return Ok(Self::Nothing);
+        };
+        let record: Record<Self> = serde_json::from_value(value)?;
+        Ok(match record.code == code.identity() {
+            true => record.known,
+            false => Self::Nothing,
+        })
     }
-    async fn write(store: &Arc<dyn Store>, code: &IsolateCode, description: &Value) -> Result<()> {
+    async fn write(&self, store: &Arc<dyn Store>, code: &IsolateCode) -> Result<()> {
         let mut batch = Commit::default();
-        let known = json!({"code":code.identity(),"description":description});
-        batch.put(NAMESPACE, code.key(), known);
+        let record = Record {
+            code: code.identity().to_owned(),
+            known: self,
+        };
+        batch.put(NAMESPACE, code.key(), json!(record));
         store.commit(batch).await?;
         Ok(())
     }
-    async fn forget(store: &Arc<dyn Store>, code: &IsolateCode) -> Result<()> {
-        let mut batch = Commit::default();
-        batch.delete(NAMESPACE, code.key());
-        store.commit(batch).await?;
-        Ok(())
-    }
+}
+fn millis(at: SystemTime) -> u64 {
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    since.as_millis() as u64
 }
 
 struct Running {
@@ -177,7 +243,7 @@ struct Running {
 impl Running {
     /// Open the export in its isolate, and wait for its description.
     async fn connect(&self) -> Result<(Arc<Connection>, Value)> {
-        let limit = self.options.startup_timeout.max(self.options.timeout);
+        let limit = self.options.startup_timeout;
         let generation = self.generation.load(Ordering::Relaxed);
         let code = Arc::new(self.code.session(generation));
         let isolate = Isolate::start(self, code)?;
@@ -241,8 +307,10 @@ impl Local {
         }
         let (connection, description) = running.connect().await?;
         if description != running.description {
-            Known::forget(&running.store, &running.code).await?;
-            bail!("the package describes itself in another way than before. Restart the server");
+            Known::Nothing.write(&running.store, &running.code).await?;
+            bail!(
+                "the package describes itself in another way than before, and works again after the next start of the server"
+            );
         }
         *live = Some(connection.clone());
         Ok(Lease(connection, stay))
@@ -469,10 +537,13 @@ impl IsolateEvents {
     }
     /// A message without an answer.
     pub fn note(&self, text: &str) -> Result<()> {
+        ensure!(text.len() <= NOTE, "the message is too large");
         let packet: Value = serde_json::from_str(text).context("invalid message")?;
         // The others are about a process.
         if packet["method"] == "watch" {
-            self.isolate()?.watched.update(&packet)?;
+            let isolate = self.isolate()?;
+            ensure!(isolate.watched.paths() < PATHS, "too many listeners");
+            isolate.watched.update(&packet)?;
         }
         Ok(())
     }

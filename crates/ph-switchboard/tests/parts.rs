@@ -14,7 +14,7 @@ use ph_extensions::{
 };
 use ph_identity::AuthorizationPolicy;
 use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
-use ph_rt::duty::{Budget, Next};
+use ph_rt::duty::{Budget, CancellationToken, Next};
 use ph_runtime::{AppKey, Approved, Aside, Claims, Models, Runtime, VerifiedPackage, now};
 use ph_store::MemoryStore;
 use ph_switchboard::{AccessMode, Config, Embedded, Parts, Services, Switchboard, Variables};
@@ -402,10 +402,18 @@ async fn code_that_cannot_run_yet_starts_in_a_pass() -> Result<()> {
         ["the code of notes has not started yet"]
     );
     let start = services.duties().into_iter();
-    let mut start = start.filter(|duty| duty.name() == "powerhouse/packages/notes");
+    let mut start = start.filter(|duty| duty.name().starts_with("powerhouse/packages/notes/"));
     let start = start.next_back().context("the start of the package")?;
-    // The first try fails. The next one is later and not at the next commit.
-    let next = start.pass(&Budget::new(1, 1)).await?;
+    // The first try fails, and the host decides when the next one comes.
+    let error = start.pass(&Budget::new(1, 1)).await.err();
+    let error = error.context("the start failed")?.to_string();
+    ensure!(error.contains("notes did not start"), "{error}");
+    // The server was busy for so long that this does not count as a failure.
+    code.failing.store(2, SeqCst);
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let budget = Budget::new(1, 1).stopped_by(stop);
+    let next = start.pass(&budget).await?;
     ensure!(matches!(next, Next::At(_)), "{next:?}");
     assert_eq!(
         ready(&services).await?,

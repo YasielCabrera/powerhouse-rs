@@ -652,7 +652,7 @@ impl Installation {
         managed.reserve_http(fixed.owners(&scopes))?;
         let count = graphs.len();
         graphs.extend(managed.restore().await?);
-        tasks.extend(managed.late());
+        tasks.extend(managed.late()?);
         builder.mount(Arc::new(managed.clone()))?;
         let inspection = inspection::Inspector::new(
             config,
