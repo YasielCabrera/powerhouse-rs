@@ -143,6 +143,17 @@ impl Authorization {
         &self.admins
     }
 
+    /// Whether a stored permission makes somebody the administrator of a
+    /// document, as its owner or with an ADMIN grant. Other policies than
+    /// `DOCUMENT_PERMISSIONS` do not look at these.
+    pub fn has_document_administrator(&self) -> bool {
+        self.policy == AuthorizationPolicy::DocumentPermissions
+            && self.documents.values().any(|row| {
+                let mut grants = row.grants.values();
+                row.owner.is_some() || grants.any(|level| *level == PermissionLevel::Admin)
+            })
+    }
+
     /// Take the policy, the administrators and the default protection from the
     /// host's settings. Owners, grants and per-document protection stay.
     pub fn configure(&mut self, settings: &Self) {

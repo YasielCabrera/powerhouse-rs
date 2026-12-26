@@ -20,7 +20,7 @@ Open `http://127.0.0.1:4001/explorer`. The server listens only on this computer.
 | --- | --- |
 | `--config FILE` | The [settings](settings.md) of a server as JSON |
 | `--data DIR` | The folder for the database and the key. The default is `.powerhouse-worker` |
-| `--port NUMBER` | The default is 4001 |
+| `--port NUMBER` | The default is 4001. Then also change the port of `server.publicUrl` in the settings |
 | `--secret NAME` | Gives this environment variable to the server as a secret. Repeat it for more |
 | `--examples` | Runs the build with the example models. First make it with `npm run build:worker -- --examples`, and set `node.examples` to `true` |
 
@@ -43,11 +43,25 @@ The Worker reads these bindings:
 Every other secret has the name of the [environment variable](settings.md#environment-variables) that the settings ask for. A secret in `PH_CONFIG` would be readable for everybody who can see the deployment.
 
 - **The key is enough for a start.** Without a credential, the server signs as a device and not for an account. The accepted credentials and the owner are always in the database of the object, so `node.identityStore` has no effect. No command can write an account into this database, so `PH_ACCOUNT_CREDENTIAL` is the way to give the server one.
+- **You can start with the settings file of a native server.** The platform has no folder, no port and no process, so some settings cannot work. The column "In a Worker" of the [reference](settings.md#settings) shows them:
+  - *No meaning*: the server starts without this setting, and its log has one warning for it.
+  - *Refused*: without this setting, the server would do something else than you asked for. It does not start, and the log names all such settings with the reason.
+  - A setting with its default value counts as absent.
 - The server counts as one with a public address. So it refuses the policy `OPEN` without `server.allowPublicOpen`, and it gives no rights to callers from the same computer.
-- For sign-in, set `node.renown` to a [Renown service](operations.md#sign-in-with-a-renown-service), and `authorization.policy` and `authorization.admins`.
-- Settings for a folder, a database, an address or a port have no effect, or the server refuses them. [Serve requests without a listener](applications.md#serve-requests-without-a-listener) has the list.
 
-If a setting or a secret is wrong, each request gets the status 503 with the code `SERVER_NOT_STARTED`. The reason is only in the log.
+If a setting or a secret is wrong, each request gets the status 503 with the code `SERVER_NOT_STARTED`. The reason is only in the log. It names the missing part and never a secret.
+
+### The address and the administrators
+
+- **`server.publicUrl` is required**, for example `"https://docs.example.org"`. The server writes it into links, and a request with another `Host` gets status 403 with the code `HOST_NOT_ALLOWED`. `/health` and `/ready` answer under each name. `server.allowedHosts` adds more names. An IP address and a name without a dot [always pass](operations.md#addresses-browsers-and-proxies), as on a native server.
+- **Without a policy, the server uses `DOCUMENT_PERMISSIONS`**, and not `OPEN` as a native server does.
+- For sign-in, set `node.renown` to a [Renown service](operations.md#sign-in-with-a-renown-service).
+- **The server does not start if nobody can be an administrator.** One of these is enough:
+  - an account in `authorization.admins`. The policy `ADMIN_ONLY` always needs this
+  - with `DOCUMENT_PERMISSIONS`, a Renown service. Everybody who signs in can create documents, and administers these
+  - with `DOCUMENT_PERMISSIONS`, an owner or administrator of a document that is already in the database
+  - the policy `OPEN` with `server.allowPublicOpen`, where everybody can do everything
+- `authorization.ownerClaim` is refused. On the internet, the first stranger who signs in would own the server.
 
 ### Limits
 
@@ -190,5 +204,5 @@ The second row grows with the document, because the server hashes the whole stat
 - [crash.mjs](../crates/ph-worker/tests/crash.mjs) kills the process 20 times while edits arrive. No accepted edit is lost, and none is there twice.
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
-- [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, streams, limits, sign-in, a drive that two Workers keep in sync, and peers that never answer.
+- [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, another `Host`, the settings of a native server, a start without a key or an administrator, streams, limits, sign-in, a drive that two Workers keep in sync, and peers that never answer.
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.

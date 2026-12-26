@@ -1,6 +1,10 @@
 {
   "node": { "systemModels": true },
-  "server": { "modelGraphs": true, "allowPublicOpen": true },
+  "server": {
+    "modelGraphs": true,
+    "allowPublicOpen": true,
+    "publicUrl": "http://127.0.0.1:4001"
+  },
   "authorization": { "policy": "OPEN" },
   "analytics": true
 }

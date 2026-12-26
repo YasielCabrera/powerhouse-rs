@@ -5,7 +5,7 @@ use crate::{
     sockets::Sockets,
     work::{Work, was_cut},
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
     Router,
     body::Body,
@@ -22,7 +22,6 @@ use ph_store::embedded::EmbeddedStore;
 use ph_store_object::{DurableObjectStorage, ObjectDatabase};
 use ph_switchboard::{Config, Embedded, Parts, Services, Variables};
 use send_wrapper::SendWrapper;
-use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
     sync::{Arc, Mutex, PoisonError},
@@ -36,10 +35,6 @@ use wasm_bindgen_futures::JsFuture;
 /// The names of the bindings, for messages.
 const KEY: &str = "PH_RENOWN_PRIVATE_KEY";
 const ACCOUNT: &str = "PH_ACCOUNT_CREDENTIAL";
-/// The largest request body and WebSocket message, if the settings have no
-/// other. An object has 128 MB, and a request needs several times the size of
-/// its body. So the usual 50 MiB would let one request end the object.
-const BODY: usize = 4 * 1024 * 1024;
 /// The Worker in front gets the ticket of an event stream in this header, and
 /// sends it back to open the socket for it. It removes the header of a caller.
 const STREAM: &str = "ph-stream";
@@ -350,16 +345,11 @@ async fn open(
     host: Arc<SendWrapper<Host>>,
 ) -> Result<Server> {
     let read = move |name: &str| Reflect::get(&bindings, &name.into()).ok()?.as_string();
-    let mut config: Config = serde_json::from_str(settings).context("PH_CONFIG is not valid")?;
-    let given: Value = serde_json::from_str(settings)?;
-    if given.pointer("/server/limits/maxBodyBytes").is_none() {
-        config.server.limits.max_body_bytes = BODY;
+    let settings = Config::for_worker(settings).context("PH_CONFIG is not valid")?;
+    for warning in settings.warnings {
+        tracing::warn!("{warning}");
     }
-    if given.pointer("/server/limits/maxMessageBytes").is_none() {
-        config.server.limits.max_message_bytes = BODY;
-    }
-    // The Worker in front overwrites these headers.
-    config.server.trust_forwarded_headers = true;
+    let config = settings.config;
     let key = read(KEY).with_context(|| format!("the secret {KEY} is not set"))?;
     // The reason could show a part of the key.
     let key = AppKey::from_key_pair(&key)
@@ -394,9 +384,15 @@ async fn open(
         timer: timer.clone(),
     }));
     let runtime = Runtime::assemble(parts).await?;
+    let lacks_administrator = config.lacks_administrator();
     let mut parts = Parts::new(config, &runtime);
     parts.variables = Variables::new(move |name| read(name).map(Into::into));
     let services = Services::build(parts).await?;
+    let permissions = &services.api.host;
+    ensure!(
+        !lacks_administrator || permissions.read_permissions(|p| p.has_document_administrator())?,
+        "nobody can be an administrator of this server. Name the accounts in authorization.admins of PH_CONFIG, or set node.renown so that accounts can sign in"
+    );
     let sockets = Sockets::open(services.api.clone(), host, store.clone(), slept).await?;
     let extra = Extra::default();
     extra
