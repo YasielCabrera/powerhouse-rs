@@ -5,6 +5,7 @@ use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+mod idle;
 
 #[derive(Default, Serialize, Deserialize, ModelType)]
 struct Note {
@@ -119,6 +120,7 @@ async fn local_snapshot_cannot_hide_a_missing_path_and_both_spellings_are_scope_
 #[tokio::test]
 async fn pending_typed_command_does_not_run_under_a_different_model_version() -> Result<()> {
     let (r, old) = setup(true).await?;
+    idle::idle(&r).await;
     let key = old.key();
     let version = ph_model::ModelVersion::of(r.registry().get(KIND, 1).unwrap())?;
     let first = r

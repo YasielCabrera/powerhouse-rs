@@ -5,6 +5,8 @@ use ph_sdk::{Action, Admission};
 use ph_store::{Commit, MemoryStore, Store};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
+#[path = "../../ph-reactor/tests/idle/mod.rs"]
+mod idle;
 
 #[tokio::test]
 async fn stable_signer_recovery_keep_missing_models_read_only_and_fence_old_writer() -> Result<()> {
@@ -286,6 +288,7 @@ async fn a_write_that_the_store_refuses_does_not_stop_the_start() -> Result<()> 
         .await?
         .key();
     let goal = |text: &str| vec![Action::new("SET_GOAL", json!({ "goal": text }))];
+    idle::idle(reactor).await;
     let refused = reactor.accept(&key, goal("lost"), Admission::Local).await?;
     let next = reactor.accept(&key, goal("next"), Admission::Local).await?;
     // An earlier version accepted an input with more levels than its result
