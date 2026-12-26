@@ -817,6 +817,9 @@ impl crate::Task for Runner {
     async fn run(&self, stop: CancellationToken) -> Result<()> {
         Runner::run(self, stop).await
     }
+    fn duties(&self) -> Vec<Arc<dyn Duty>> {
+        vec![Arc::new(self.clone())]
+    }
 }
 
 #[cfg(test)]

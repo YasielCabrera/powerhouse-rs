@@ -16,6 +16,7 @@ opentelemetry = {version = "0.33.1", default-features=false, features=["trace","
 opentelemetry_sdk = {version = "0.33.1", default-features=false,features=["trace","metrics"]}
 opentelemetry-otlp = {version = "0.33.1", default-features=false, features=["http-proto","trace","metrics","reqwest-blocking-client","reqwest-rustls"]}
 ph-reactor={path="../ph-reactor"}
+ph-rt={path="../ph-rt"}
 ph-store={path="../ph-store"}
 ph-sync={path="../ph-sync"}
 ph-extensions={path="../ph-extensions"}

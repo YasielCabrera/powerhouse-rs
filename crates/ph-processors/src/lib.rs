@@ -21,17 +21,57 @@ pub use stored::stored_processors;
 mod timing;
 pub use anyhow::Result;
 pub use async_trait::async_trait;
+use ph_rt::duty::{Changes, Duty};
 pub use ph_sdk::CancellationToken;
 pub use ph_store::Commit;
 pub use priority::{Load, Priority, Settings};
 pub use processor::{Checkpoint, Delivery, Processor, Runner};
 pub use projection::{Projection, ProjectionRecord};
 pub use serde_json::{Value, json};
+use std::sync::Arc;
 
 #[ph_rt::async_trait]
 pub trait Task: Send + Sync + 'static {
     fn name(&self) -> &str;
     async fn run(&self, stop: CancellationToken) -> Result<()>;
+    /// The same work in passes, for a host that calls them itself and does not
+    /// use [`Task::run`]. Empty for work that only a running program has.
+    fn duties(&self) -> Vec<Arc<dyn Duty>> {
+        vec![]
+    }
+}
+
+/// Duties that a program shows and restarts as one task.
+pub struct Duties {
+    name: String,
+    changes: Changes,
+    duties: Vec<Arc<dyn Duty>>,
+}
+impl Duties {
+    /// `changes` are those of the store that the duties work with.
+    pub fn new(name: impl Into<String>, changes: &Changes, duties: Vec<Arc<dyn Duty>>) -> Self {
+        Self {
+            name: name.into(),
+            changes: changes.clone(),
+            duties,
+        }
+    }
+    /// A task with the name of its only duty.
+    pub fn one(duty: impl Duty, changes: &Changes) -> Self {
+        Self::new(duty.name().to_owned(), changes, vec![Arc::new(duty)])
+    }
+}
+#[ph_rt::async_trait]
+impl Task for Duties {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    async fn run(&self, stop: CancellationToken) -> Result<()> {
+        ph_rt::duty::run_all(&self.duties, &self.changes, &stop).await
+    }
+    fn duties(&self) -> Vec<Arc<dyn Duty>> {
+        self.duties.clone()
+    }
 }
 
 async fn deadline<T>(duration: std::time::Duration, run: impl Future<Output = T>) -> Option<T> {
