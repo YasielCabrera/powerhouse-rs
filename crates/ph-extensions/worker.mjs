@@ -26,5 +26,5 @@ registerHooks({
     return { format: "module", source, shortCircuit: true };
   },
 });
-const { serve } = await import(base + "?session");
-serve(async (part) => (await import(base + "?part=" + part)).dispatch);
+const { serveProcess } = await import(base + "?session");
+serveProcess(async (part) => (await import(base + "?part=" + part)).dispatch);

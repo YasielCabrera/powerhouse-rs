@@ -1,30 +1,18 @@
-// The connection of a process to its host. Combined with ph-model-js/loader.mjs
-// in the project directory. Only a per-call capability is sent to JavaScript.
-// There is no exported DB handle.
+// The requests of the server and the calls of the package during them, wherever
+// the package runs. Only a per-call capability is sent to JavaScript. There is
+// no exported DB handle.
+//
+// `process-session.mjs` or `isolate-session.mjs` comes before this file and has
+// what depends on the place:
+// - `transmit(packet, line)` sends one message to the server.
+// - `platform.opened()` and `platform.settled()` run after the start of a part,
+//   and before the answer of each request.
 import { AsyncLocalStorage } from "node:async_hooks";
-import {
-  parentPort,
-  workerData,
-  receiveMessageOnPort,
-} from "node:worker_threads";
-import { setFlagsFromString } from "node:v8";
-import { runInNewContext } from "node:vm";
-const invalid = (message) => new TypeError(message);
 const local = new AsyncLocalStorage();
 const pending = new Map();
 const active = new Map();
 /** The parts of a package that run in this process, by their number. */
 const parts = new Map();
-outputLog.part = () => {
-  const part = local.getStore()?.part;
-  return part === undefined ? "" : `@${part};`;
-};
-let runtime;
-/** Only the first part installs the hooks. They hold for the whole process. */
-function prepareSources(entry, approvedSources) {
-  runtime ??= { path: installSourceLoader(entry, approvedSources) };
-  return runtime.path;
-}
 /** The client or the server ended the request that a service call needs. */
 class RequestEnded extends Error {
   constructor() {
@@ -35,14 +23,6 @@ class RequestEnded extends Error {
 const MAX_EXTENSIONS = 16384;
 /** Errors that a listener got. They do not end the process, if it ignores them. */
 const inBackground = new WeakSet();
-process.on("unhandledRejection", (error) => {
-  if (!inBackground.has(Object(error))) {
-    // Node forgets whose promise it was with the next error.
-    nameFailed();
-    throw error;
-  }
-  console.error("A listener failed:", error);
-});
 /** The errors of the services of the server, with their text and code. */
 const fromServer = new WeakMap();
 function serverError(text, code, error = new Error(text)) {
@@ -85,36 +65,10 @@ const nextNumber = () => ++sequence;
 function send(packet) {
   // A reducer may be holding an Immer draft. Serialize it while the draft
   // is still valid. Structured clone rejects proxies and class accessors.
-  const line =
-    JSON.stringify(packet, (_, v) =>
-      typeof v === "bigint" ? v.toString() : v,
-    ) + "\n";
-  if (parentPort)
-    return parentPort.postMessage({
-      line,
-      id: packet.id,
-      sync: packet.sync,
-      call: packet.call,
-    });
-  output(line);
-}
-function synchronous(method, args) {
-  const request = local.getStore();
-  if (!request?.active || request.controller.signal.aborted)
-    throw new RequestEnded();
-  if (!workerData?.replies) throw new Error("No active model service");
-  const call = ++sequence;
-  const wake = new Int32Array(workerData.shared);
-  const expected = Atomics.load(wake, 0);
-  send({ id: request.id, call, method, args, sync: true });
-  if (Atomics.wait(wake, 0, expected, 30_000) === "timed-out")
-    throw new Error("Model host timed out");
-  const response = receiveMessageOnPort(workerData.replies)?.message;
-  if (response?.id !== request.id || response.call !== call)
-    throw new Error("Invalid model reply");
-  if (response.cancelled) throw new RequestEnded();
-  if (response.error) throw serverError(response.error, response.code);
-  return response.value;
+  const line = JSON.stringify(packet, (_, v) =>
+    typeof v === "bigint" ? v.toString() : v,
+  );
+  return transmit(packet, line);
 }
 function call(method, args = {}) {
   const request = local.getStore();
@@ -138,46 +92,16 @@ function finish(scope, answer) {
   active.delete(scope.id);
   for (const [seq, pc] of pending) if (pc.id === scope.id) pending.delete(seq);
 }
-/** The host can then name the part whose code ended the process. */
-function nameFailed() {
-  const part = local.getStore()?.part;
-  if (parentPort && part !== undefined) send({ id: 0, part, method: "failed" });
-}
-process.on("uncaughtExceptionMonitor", nameFailed);
-process.on("exit", nameFailed);
-// The start of a package leaves much garbage, and V8 keeps its memory until the
-// process needs it for something else.
-let collection;
-function collectSoon() {
-  clearTimeout(collection);
-  collection = setTimeout(() => {
-    if (active.size) return collectSoon();
-    // The package itself does not see this function.
-    setFlagsFromString("--expose-gc");
-    const collect = runInNewContext("gc");
-    setFlagsFromString("--no-expose-gc");
-    collect({ type: "major", flavor: "last-resort" });
-  }, 1000);
-  collection.unref();
-}
-// The connection to the host is a port. Another one belongs to the package, such
-// as that of a worker thread.
-const ports = () =>
-  process.getActiveResourcesInfo().filter((name) => name === "MessagePort")
-    .length;
-let hostPorts;
-/** Whether the code of the package works on nothing and waits for nothing. */
-const resting = () =>
-  active.size === 1 &&
-  pending.size === 0 &&
-  ports() <= hostPorts &&
-  process.getActiveResourcesInfo().length === ports();
-/** Answer the host. `load` gives the function that runs requests of a part. */
-function serve(load) {
+/**
+ * Gives the function that takes the messages of the server. `load` gives the
+ * function that runs the requests of a part, and `end` runs after the last one
+ * has closed.
+ */
+function serve(load, end = () => {}) {
   async function run(envelope) {
     const { request, part } = envelope;
-    if (request.method === "resting") return resting();
-    hostPorts ??= ports();
+    if (request.method === "resting") return platform.resting();
+    platform.used?.();
     if (request.method === "open")
       parts.set(part, { kind: request.kind, dispatch: await load(part) });
     const found = parts.get(part);
@@ -189,10 +113,10 @@ function serve(load) {
       return value;
     } finally {
       if (!opened || request.method === "close") parts.delete(part);
-      if (request.method === "open" && parentPort) collectSoon();
+      if (request.method === "open") platform.opened?.();
     }
   }
-  const receive = (envelope) => {
+  return (envelope) => {
     const { id, call } = envelope;
     if (envelope.cancel) {
       const scope = active.get(id);
@@ -241,6 +165,7 @@ function serve(load) {
     local.run(scope, async () => {
       try {
         const value = await run(envelope);
+        await platform.settled?.(scope);
         for (const [seq, pc] of pending) {
           if (pc.id === id && pc.method === "http.read") {
             pending.delete(seq);
@@ -253,13 +178,9 @@ function serve(load) {
       } catch (error) {
         finish(scope, describeError(error));
       }
-      if (envelope.request.method === "close" && !parts.size) stop();
+      if (envelope.request.method === "close" && !parts.size) end();
     });
   };
-  const stop = parentPort
-    ? () => parentPort.close()
-    : readLines(process.stdin, (line) => receive(JSON.parse(line)));
-  parentPort?.on("message", receive);
 }
 export {
   serve,
@@ -267,11 +188,13 @@ export {
   pending,
   nextNumber,
   send,
-  synchronous,
+  hostModels,
+  documentFeed,
   call,
   serverError,
   RequestEnded,
-  createRequire,
   resolveEntry,
+  printer,
+  track,
   prepareSources,
 };

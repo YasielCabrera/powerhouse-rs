@@ -1,5 +1,5 @@
 // One part of a package: a subgraph, a processor, a job, a plugin or a piece.
-// The parts of a package share a process. `session.mjs` has what they share.
+// `session.mjs` has what the parts of one process share.
 const listeners = new Map();
 const subscriptions = new Map();
 function subscription(stream) {
@@ -98,6 +98,7 @@ async function paged(method, args) {
 }
 let modelRuntime;
 async function modules(type) {
+  const invokeModel = hostModels();
   const request = local.getStore();
   const cache = (request.families ??= new Map());
   if (cache.has(type)) return cache.get(type);
@@ -113,7 +114,7 @@ async function modules(type) {
   ]);
   const invoke = (payload, errors) => {
     if (payload.method === "describe") return metadata;
-    const { value, error } = synchronous("invokeModel", {
+    const { value, error } = invokeModel({
       type,
       version: metadata.models[payload.index].version,
       payload,
@@ -168,14 +169,16 @@ const read = {
     if (typeof callback !== "function")
       throw new TypeError("A document listener needs a callback");
     const listener = nextNumber();
-    synchronous("events.open", { listener, search: search ?? {}, view });
-    listeners.set(listener, { callback, stream: local.getStore().stream });
+    const { stream } = local.getStore();
+    const args = { listener, search: search ?? {}, view };
+    documentFeed("events.open", args, subscriptions.get(stream)?.fail);
+    listeners.set(listener, { callback, stream });
     const run = owner();
     return () => {
       // The end of a stream closes its listeners, here and in the server.
       if (!listeners.delete(listener)) return;
       try {
-        run(() => synchronous("events.close", { listener }));
+        run(() => documentFeed("events.close", { listener }));
       } catch (error) {
         if (!(error instanceof RequestEnded)) throw error;
       }
@@ -437,7 +440,7 @@ async function initialize(req) {
       throw new Error("Expected a named subgraph, typeDefs and resolvers");
     refuseEntities(graph.constructor);
     await graph.onSetup?.();
-    return { ...describeGraph(graph, entry), http: httpInventory() };
+    return { ...(await describeGraph(graph, entry)), http: httpInventory() };
   }
   if (["processor", "job"].includes(req.kind)) {
     if (
@@ -502,6 +505,10 @@ async function dispatch({ request: q, user, write }) {
       await processorLifecycle("onDisconnect");
       await (graph ?? component)?.onDisconnect?.();
       await closeServices();
+      // An isolate can open this part once more.
+      handlers.length = 0;
+      endpoints.clear();
+      analyticsListeners.clear();
       return true;
     case "invoke":
       if (typeof component !== "function") return component;
@@ -530,7 +537,7 @@ async function dispatch({ request: q, user, write }) {
     case "live":
       // The host ends this request with the stream.
       subscription(q.stream).scope = local.getStore();
-      return new Promise(() => {});
+      return new Promise((_, fail) => (subscription(q.stream).fail = fail));
     case "next": {
       const slot = subscriptions.get(q.stream);
       if (!slot?.iterator) throw new Error("No live subscription");

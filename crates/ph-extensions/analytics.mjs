@@ -42,6 +42,9 @@ export class AnalyticsListeners {
       this.#watch?.(path, false);
     };
   }
+  clear() {
+    this.#paths.clear();
+  }
   /** Call every listener, also after one of them failed. Get the errors. */
   notify(sources) {
     const errors = [];
