@@ -239,6 +239,25 @@ await check("A large body is refused", OPEN, async (host) => {
   assert.equal((await send(5 * 2 ** 20)).status, 413);
 });
 
+// The stack of the program is 1 MB, and a stack that is full ends the object.
+await check("A deep document is refused", OPEN, async (host) => {
+  const { number } = await host.usage();
+  for (const [open, end] of [
+    ["[", "]"],
+    ["{a:", "}"],
+  ])
+    for (const levels of [70, 5_000, 200_000]) {
+      const value = open.repeat(levels) + "1" + end.repeat(levels);
+      const answer = await host.fetch("/graphql", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: `{ document(identifier: ${value}) }` }),
+      });
+      assert.match(await answer.text(), /QUERY_TOO_COMPLEX/);
+    }
+  assert.equal((await host.usage()).number, number, "the object ended");
+});
+
 await check("A WebSocket gets a clear answer", OPEN, async (host) => {
   const upgrade = request(host.server.url + "/graphql/subscriptions", {
     headers: {
