@@ -244,7 +244,7 @@ impl Builder {
                 true => Records::Store(owner.store()),
                 false => Records::Folder(cfg.data_dir.clone()),
             };
-            Runtime::assemble(Parts {
+            let runtime = Runtime::assemble(Parts {
                 store: owner.store(),
                 key,
                 claims,
@@ -260,7 +260,14 @@ impl Builder {
                 records,
                 restarts: None,
             })
-            .await
+            .await?;
+            if many {
+                // The news begin here, so a subscriber gets every event after
+                // its call, also before the fleet looks for the first time.
+                let head = runtime.store().head().await?;
+                runtime.reactor().report_news(Some(head)).await?;
+            }
+            Ok(runtime)
         }
         .await;
         let mut runtime = match started {
