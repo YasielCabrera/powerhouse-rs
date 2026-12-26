@@ -5,10 +5,10 @@ import { deserialize, serialize } from "node:v8";
 
 /** A call of the process itself, which needs no active request. */
 function hostCall(method) {
-  const call = ++sequence;
+  const call = nextNumber();
   return new Promise((resolve, reject) => {
     pending.set(call, { id: 0, method, resolve, reject });
-    send({ id: 0, call, method });
+    send({ id: 0, part: background.part, call, method });
   });
 }
 
@@ -56,6 +56,8 @@ class DatabaseLink {
         head = !head;
       }
     });
+    // Only a query that waits is work. Otherwise an idle process can end.
+    socket.unref();
     socket.on("error", () => {});
     socket.on("close", () => {
       this.closed = true;
@@ -74,6 +76,7 @@ class DatabaseLink {
   #receive({ id, value, error }) {
     const waiting = this.#waiting.get(id);
     this.#waiting.delete(id);
+    if (!this.#waiting.size) this.#socket.unref();
     if (!error) return waiting?.resolve(value);
     const { message, ...fields } = error;
     waiting?.reject(Object.assign(new Error(message), fields));
@@ -89,6 +92,7 @@ class DatabaseLink {
           if (released) throw new Error("The connection was released");
           const id = ++this.#sequence;
           this.#waiting.set(id, { resolve, reject });
+          this.#socket.ref();
           const query = { text, values: values.map(databaseValue) };
           this.#send({ id, session, query });
         }),

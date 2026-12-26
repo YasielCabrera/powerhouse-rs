@@ -43,6 +43,9 @@ impl FactoryHost for Native<'_> {
                 .run(payload.clone(), &self.ctx, write, limit)
                 .await
             {
+                // Another export ended the process. The runner sends the batch
+                // again, with all of its time.
+                Err(error) if self.worker.lost_to_another().await => return Err(error),
                 // The process may have died for another reason. A handler
                 // that stops it again is at fault.
                 Err(_) if attempt == 0 && self.worker.lost().await => self.ready().await?,

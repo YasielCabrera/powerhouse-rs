@@ -165,6 +165,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_EXTENSION_PROCESSOR_SECONDS` | `extensionLimits.processorSeconds` | The same |
 | `PH_EXTENSION_WORKER_MEMORY_MB` | `extensionLimits.workerMemoryMb` | The same |
 | `PH_EXTENSION_MAX_MESSAGE_BYTES` | `extensionLimits.maxMessageBytes` | The same |
+| `PH_EXTENSION_IDLE_SECONDS` | `extensionLimits.idleSeconds` | [Processes of a package](operations.md#processes-of-a-package) |
 | `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` | | The parts that the PostgreSQL URL does not have |
 | `PH_HYPERCORE_ROOT` | | A folder with the npm packages for `node.hypercore` |
 
@@ -555,8 +556,9 @@ Limits of each process of package code. See [limits of package code](operations.
 | --- | --- | --- | --- |
 | `extensionLimits.callSeconds` | number |  | One call of a resolver, a route, a hook or a piece, or one run of a job. |
 | `extensionLimits.processorSeconds` | number |  | One operation in a processor. |
-| `extensionLimits.workerMemoryMb` | number |  | The JavaScript heap of the process in MiB. |
+| `extensionLimits.workerMemoryMb` | number |  | The JavaScript heap for each export of a package in MiB. |
 | `extensionLimits.maxMessageBytes` | number |  | One message between the server and the process, in each direction. |
+| `extensionLimits.idleSeconds` | number |  | How long a process without work stays. 300 by default, and `0` keeps each process. The next call starts it again. |
 
 ### `workflows`
 

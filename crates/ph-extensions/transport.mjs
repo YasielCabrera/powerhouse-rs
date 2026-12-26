@@ -8,7 +8,7 @@ import { inspect } from "node:util";
 // package writes to the same file.
 void process.stderr;
 if (process.report) process.report.excludeEnv = true;
-function run(source) {
+function run(source, modules) {
   const { port1, port2 } = new MessageChannel();
   const shared = new SharedArrayBuffer(4);
   const wake = new Int32Array(shared);
@@ -27,7 +27,7 @@ function run(source) {
       "--disable-warning=ExperimentalWarning",
       "--experimental-import-meta-resolve",
     ],
-    workerData: { shared, replies: port2 },
+    workerData: { shared, replies: port2, modules },
     transferList: [port2],
   });
   const input = createInterface({ input: process.stdin });

@@ -75,7 +75,7 @@ impl Demand {
 /// One open subscription. It ends with the process that it started in.
 struct Subscription {
     node: super::Node,
-    connection: Arc<Connection>,
+    connection: Lease,
     ctx: RequestContext,
     id: u64,
     feeds: Listeners,

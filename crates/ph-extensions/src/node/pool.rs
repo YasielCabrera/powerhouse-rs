@@ -10,11 +10,12 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Semaphore, SemaphorePermit},
+    sync::{Notify, Semaphore, SemaphorePermit},
     time::Instant,
 };
 
-/// How long a process waits for its next call. One of them stays for good.
+/// How long a process waits for its next call. The last one has the time of
+/// every idle process.
 const IDLE: Duration = Duration::from_secs(60);
 /// More starts at once only slow each other down.
 const STARTS: usize = 4;
@@ -32,11 +33,15 @@ struct Processes {
     idle: Vec<Resting>,
     /// They were told to end, and can still run for a moment.
     ending: Vec<CancellationToken>,
+    /// Whether a task waits until the next one can end.
+    watched: bool,
 }
 pub(super) struct Pool {
     processes: Mutex<Processes>,
     starts: Semaphore,
     outside: Semaphore,
+    /// More than one process is idle.
+    busy: Arc<Notify>,
 }
 impl Pool {
     pub fn new(first: Option<Arc<Connection>>) -> Self {
@@ -46,9 +51,11 @@ impl Pool {
             processes: Mutex::new(Processes {
                 idle: idle.into_iter().collect(),
                 ending: vec![],
+                watched: false,
             }),
             starts: Semaphore::new(STARTS),
             outside: Semaphore::new(OUTSIDE),
+            busy: Arc::default(),
         }
     }
     /// Wait for the turn of a call outside a run.
@@ -72,16 +79,58 @@ impl Pool {
         let idle = std::mem::take(&mut self.lock().idle);
         idle.into_iter().map(|resting| resting.connection).collect()
     }
-    /// End the processes that a busy time left behind.
-    fn trim(&self) {
+    /// End the processes that wait for too long. Returns when to look again.
+    fn trim(&self, last: Option<Duration>) -> Option<Duration> {
         let mut processes = self.lock();
-        let extra = processes.idle.len().saturating_sub(1);
-        let old = processes.idle.iter().take(extra);
-        let old = old.take_while(|resting| resting.since.elapsed() >= IDLE);
-        let old = old.count();
-        // Without its last handle, a process ends.
-        processes.idle.drain(..old);
+        while let Some(oldest) = processes.idle.first() {
+            let limit = match (processes.idle.len(), last) {
+                (1, None) => break,
+                (1, Some(last)) => last,
+                (_, last) => last.map_or(IDLE, |last| last.min(IDLE)),
+            };
+            let left = limit.saturating_sub(oldest.since.elapsed());
+            if !left.is_zero() {
+                return Some(left);
+            }
+            // Without its last handle, a process ends.
+            processes.idle.remove(0);
+        }
+        processes.watched = false;
+        None
     }
+}
+/// One task ends the idle processes of a piece, one after the other.
+pub(super) fn watch(worker: &Arc<Worker>) {
+    let mut processes = worker.pool.lock();
+    let ends = processes.idle.len() > 1 || worker.options.idle.is_some();
+    if processes.idle.is_empty() || !ends {
+        return;
+    }
+    if processes.watched {
+        // It may wait for the last process, which has more time.
+        if processes.idle.len() > 1 {
+            worker.pool.busy.notify_one();
+        }
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    processes.watched = true;
+    let busy = worker.pool.busy.clone();
+    let worker: Weak<Worker> = Arc::downgrade(worker);
+    runtime.spawn(async move {
+        while let Some(worker) = worker.upgrade() {
+            let Some(wait) = worker.pool.trim(worker.options.idle) else {
+                return;
+            };
+            drop(worker);
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = busy.notified() => {}
+            }
+        }
+    });
 }
 
 /// A process of a piece for one call. It goes back if the call was answered,
@@ -107,17 +156,8 @@ impl Drop for PieceProcess {
             connection: self.connection.clone(),
             since: Instant::now(),
         });
-        if processes.idle.len() > 1
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let worker: Weak<Worker> = Arc::downgrade(&self.worker);
-            runtime.spawn(async move {
-                tokio::time::sleep(IDLE).await;
-                if let Some(worker) = worker.upgrade() {
-                    worker.pool.trim();
-                }
-            });
-        }
+        drop(processes);
+        watch(&self.worker);
     }
 }
 impl Node {
@@ -151,7 +191,7 @@ impl Node {
             Some(connection) => Ok(connection),
             // It may describe itself with other values, such as a default with
             // the current time. TypeScript accepts that, too.
-            None => Ok(self.restart().await?.0),
+            None => Ok(self.restart().await?.0.0.clone()),
         }
     }
 }

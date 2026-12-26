@@ -1,15 +1,5 @@
-// Combined with ph-model-js/loader.mjs in the project directory. Only a
-// per-call capability is sent to JavaScript. There is no exported DB handle.
-import { AsyncLocalStorage } from "node:async_hooks";
-import {
-  parentPort,
-  workerData,
-  receiveMessageOnPort,
-} from "node:worker_threads";
-const invalid = (message) => new TypeError(message);
-const local = new AsyncLocalStorage();
-const pending = new Map();
-const active = new Map();
+// One part of a package: a subgraph, a processor, a job, a plugin or a piece.
+// The parts of a package share a process. `session.mjs` has what they share.
 const listeners = new Map();
 const subscriptions = new Map();
 function subscription(stream) {
@@ -37,12 +27,6 @@ async function closeSubscription(stream) {
   const late = new Promise((resolve) => (timer = setTimeout(resolve, 1000)));
   await Promise.race([cleanup(), late]);
   clearTimeout(timer);
-}
-/** The client or the server ended the request that a service call needs. */
-class RequestEnded extends Error {
-  constructor() {
-    super("No active request");
-  }
 }
 /**
  * Run work with the rights of the current request, whoever calls it later. The
@@ -72,8 +56,6 @@ function bound(services, run) {
   ]);
   return Object.freeze(Object.fromEntries(members));
 }
-/** The most text that the extensions of one error may have. */
-const MAX_EXTENSIONS = 16384;
 /**
  * The scope of listeners that belong to no request. It has the rights of the
  * setup for as long as the process runs. The server answers its calls apart
@@ -81,106 +63,14 @@ const MAX_EXTENSIONS = 16384;
  */
 const background = {
   id: 0,
+  part: 0,
+  background: true,
   active: true,
   write: false,
   access: null,
   controller: new AbortController(),
 };
-/** Errors that a listener got. They do not end the process, if it ignores them. */
-const inBackground = new WeakSet();
-process.on("unhandledRejection", (error) => {
-  if (!inBackground.has(Object(error))) throw error;
-  console.error("A listener failed:", error);
-});
-/** The errors of the services of the server, with their text and code. */
-const fromServer = new WeakMap();
-function serverError(text, code, error = new Error(text)) {
-  fromServer.set(error, { text, code });
-  return error;
-}
-/** What the server needs to know about an error that ends a request. */
-function describeError(error) {
-  // The server shortens it after it replaced the values of variables.
-  const text = String(error?.message ?? error).slice(0, 16384);
-  const { extensions } = Object(error);
-  const own = extensions ? undefined : fromServer.get(Object(error));
-  if (own && own.text === error.message)
-    return { error: text, server: own.code ?? true };
-  const code = extensions?.code;
-  const described = {
-    error: text,
-    name: String(error?.name ?? "Error").slice(0, 256),
-    code: typeof code === "string" ? code.slice(0, 256) : undefined,
-  };
-  if (!extensions || typeof extensions !== "object") return described;
-  let fields;
-  try {
-    fields = JSON.stringify(extensions, (_, value) =>
-      typeof value === "bigint" ? value.toString() : value,
-    );
-  } catch (cause) {
-    console.error("The extensions of an error are not JSON:", cause);
-    return described;
-  }
-  if (fields?.length <= MAX_EXTENSIONS) return { ...described, fields };
-  console.error(
-    `The extensions of an error have more than ${MAX_EXTENSIONS} characters. Only the code is sent.`,
-  );
-  return described;
-}
-let sequence = 0,
-  component,
-  graph,
-  kind,
-  config;
-function send(packet) {
-  // A reducer may be holding an Immer draft. Serialize it while the draft
-  // is still valid. Structured clone rejects proxies and class accessors.
-  const line =
-    JSON.stringify(packet, (_, v) =>
-      typeof v === "bigint" ? v.toString() : v,
-    ) + "\n";
-  if (parentPort)
-    return parentPort.postMessage({
-      line,
-      id: packet.id,
-      sync: packet.sync,
-      call: packet.call,
-    });
-  output(line);
-}
-function synchronous(method, args) {
-  const request = local.getStore();
-  if (!request?.active || request.controller.signal.aborted)
-    throw new RequestEnded();
-  if (!workerData?.replies) throw new Error("No active model service");
-  const call = ++sequence;
-  const wake = new Int32Array(workerData.shared);
-  const expected = Atomics.load(wake, 0);
-  send({ id: request.id, call, method, args, sync: true });
-  if (Atomics.wait(wake, 0, expected, 30_000) === "timed-out")
-    throw new Error("Model host timed out");
-  const response = receiveMessageOnPort(workerData.replies)?.message;
-  if (response?.id !== request.id || response.call !== call)
-    throw new Error("Invalid model reply");
-  if (response.cancelled) throw new RequestEnded();
-  if (response.error) throw serverError(response.error, response.code);
-  return response.value;
-}
-function call(method, args = {}) {
-  const request = local.getStore();
-  if (!request?.active || request.controller.signal.aborted)
-    throw new RequestEnded();
-  const call = ++sequence;
-  const entry = { id: request.id, method, background: request === background };
-  const reply = new Promise((resolve, reject) =>
-    Object.assign(entry, { resolve, reject }),
-  );
-  entry.settled = reply.catch(() => {});
-  pending.set(call, entry);
-  send({ id: request.id, call, method, args });
-  return reply;
-}
+let component, graph, kind, config;
 // Wait for this request's outstanding host calls, whatever their outcome.
 async function drainCalls() {
   const id = local.getStore().id;
@@ -277,7 +167,7 @@ const read = {
   subscribe(search, callback, view) {
     if (typeof callback !== "function")
       throw new TypeError("A document listener needs a callback");
-    const listener = ++sequence;
+    const listener = nextNumber();
     synchronous("events.open", { listener, search: search ?? {}, view });
     listeners.set(listener, { callback, stream: local.getStore().stream });
     const run = owner();
@@ -512,10 +402,12 @@ function select(source, path) {
 }
 async function initialize(req) {
   const entry = resolveEntry(req.specifier, false);
-  modelRuntime = installSourceLoader(entry, req.approvedSources);
+  modelRuntime = prepareSources(entry, req.approvedSources);
   const module = await import(entry);
   component = select(module, req.export);
   kind = req.kind;
+  background.id = req.background;
+  background.part = local.getStore().part;
   // A processor writes documents with `dispatch` only.
   background.write = kind !== "processor";
   background.access = local.getStore().access;
@@ -733,74 +625,4 @@ function selectionSet(value) {
     })),
   };
 }
-/** Answer a request once. Its code can use no host service after that. */
-function finish(scope, answer) {
-  if (!scope.active) return;
-  send({ id: scope.id, ...answer });
-  scope.active = false;
-  active.delete(scope.id);
-  for (const [seq, pc] of pending) if (pc.id === scope.id) pending.delete(seq);
-}
-const input = parentPort ?? createInterface({ input: process.stdin });
-input.on(parentPort ? "message" : "line", (packet) => {
-  const envelope = parentPort ? packet : JSON.parse(packet);
-  const { id, call } = envelope;
-  if (envelope.cancel) {
-    const scope = active.get(id);
-    if (scope) {
-      scope.controller.abort();
-      for (const [seq, pc] of pending) {
-        if (pc.id !== id) continue;
-        pending.delete(seq);
-        if (pc.method === "http.read") pc.resolve(null);
-        else pc.reject(new Error("Request cancelled"));
-      }
-      // One slow request must not end the others, and a plugin never starts
-      // again. For other kinds the host ends the process, because the old call
-      // could still work while its next try runs.
-      if (["subgraph", "plugin"].includes(kind))
-        setTimeout(() => finish(scope, { error: "Request cancelled" }), 250);
-    }
-    return;
-  }
-  if (call !== undefined) {
-    const pc = pending.get(call);
-    if (!pc && (!active.has(id) || active.get(id).controller.signal.aborted))
-      return;
-    if (!pc || pc.id !== id) throw new Error("Unexpected service response");
-    pending.delete(call);
-    if (envelope.error) {
-      const error = serverError(envelope.error, envelope.code);
-      if (pc.background) inBackground.add(error);
-      pc.reject(error);
-    } else pc.resolve(envelope.value);
-    return;
-  }
-  const scope = {
-    id,
-    stream: envelope.request.stream,
-    write: envelope.write,
-    user: envelope.user,
-    access: envelope.access,
-    active: true,
-    controller: new AbortController(),
-  };
-  active.set(id, scope);
-  local.run(scope, async () => {
-    try {
-      const value = await dispatch(envelope);
-      for (const [seq, pc] of pending) {
-        if (pc.id === id && pc.method === "http.read") {
-          pending.delete(seq);
-          pc.resolve(null);
-        }
-      }
-      if ([...pending.values()].some((item) => item.id === id))
-        throw new Error("Unawaited service call");
-      finish(scope, { value: value ?? null });
-    } catch (error) {
-      finish(scope, describeError(error));
-    }
-    if (envelope.request.method === "close") input.close();
-  });
-});
+export { dispatch };

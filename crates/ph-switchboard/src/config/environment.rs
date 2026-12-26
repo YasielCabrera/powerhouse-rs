@@ -309,6 +309,11 @@ fn extension_limits(limits: &mut crate::ExtensionLimits, read: Read<'_>) -> Resu
     if let Some(bytes) = positive(read, "PH_EXTENSION_MAX_MESSAGE_BYTES")? {
         limits.max_message_bytes = Some(bytes.try_into()?);
     }
+    if let Some(seconds) = read("PH_EXTENSION_IDLE_SECONDS") {
+        let seconds = seconds.trim().parse();
+        limits.idle_seconds =
+            Some(seconds.context("PH_EXTENSION_IDLE_SECONDS needs a number of seconds")?);
+    }
     Ok(())
 }
 

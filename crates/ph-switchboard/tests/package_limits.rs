@@ -91,6 +91,20 @@ async fn until_ready(server: &Server) -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_unused_process_ends_and_its_tables_stay() -> Result<()> {
+    let mut probe = probe()?;
+    probe.settings["extensionLimits"] = json!({"idleSeconds": 2});
+    let server = probe.start()?;
+    until_ready(&server).await?;
+    let first = server.ask("probe", "process", "").await?;
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let second = server.ask("probe", "process", "").await?;
+    ensure!(second != first, "the process did not end");
+    ensure!(server.ask("probe", "together", "3").await? == 3);
+    server.stop()
+}
+
+#[tokio::test]
 async fn a_message_and_a_processor_have_limits() -> Result<()> {
     let mut probe = probe()?;
     probe.settings["node"]["drives"] = json!([{"slug": "work", "name": "Work"}]);
@@ -155,6 +169,7 @@ fn an_invalid_limit_stops_the_start() -> Result<()> {
         ("workerMemoryMb", 127),
         ("maxMessageBytes", 1000),
         ("maxMessageBytes", 1 << 30),
+        ("idleSeconds", 86_401),
     ] {
         probe.settings["extensionLimits"] = json!({ name: value });
         let message = probe.refused()?;
@@ -169,6 +184,7 @@ fn an_invalid_limit_stops_the_start() -> Result<()> {
         "PH_EXTENSION_PROCESSOR_SECONDS",
         "PH_EXTENSION_WORKER_MEMORY_MB",
         "PH_EXTENSION_MAX_MESSAGE_BYTES",
+        "PH_EXTENSION_IDLE_SECONDS",
     ] {
         probe.env = vec![(name.into(), "many".into())];
         let message = probe.refused()?;

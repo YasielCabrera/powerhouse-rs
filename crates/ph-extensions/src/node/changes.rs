@@ -45,6 +45,10 @@ impl Watched {
         };
         Ok(())
     }
+    /// Whether the process listens to anything.
+    pub fn any(&self) -> bool {
+        !self.state().paths.is_empty()
+    }
     /// The changed paths that the process has to hear about.
     fn select(&self, change: Change) -> Vec<String> {
         let state = self.state();

@@ -8,7 +8,10 @@ use ph_model_js::NodeOptions;
 use std::{
     path::PathBuf,
     process::Stdio,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -18,6 +21,8 @@ use tokio::{
 };
 
 const CLOSE_TIME: Duration = Duration::from_secs(10);
+/// A process that ended can start again at once.
+const UNUSED: Duration = Duration::from_secs(5);
 const CONNECTION: [&str; 6] = [
     "PGHOST",
     "PGPORT",
@@ -58,6 +63,36 @@ pub struct Database {
     /// An update of the package changes it.
     modules: StdMutex<Modules>,
     state: Mutex<State>,
+    /// The processes of the package that have its address.
+    users: AtomicUsize,
+}
+/// A process of the package that can query the database. Without any, the
+/// process of the database ends, too.
+pub(crate) struct Use(Arc<Database>);
+impl Use {
+    pub fn new(database: &Arc<Database>) -> Self {
+        database.users.fetch_add(1, Ordering::Relaxed);
+        Self(database.clone())
+    }
+}
+impl Drop for Use {
+    fn drop(&mut self) {
+        let database = &self.0;
+        let last = database.users.fetch_sub(1, Ordering::Relaxed) == 1;
+        // The tables in memory would be lost.
+        if !last || database.options.idle.is_none() || database.storage == Storage::Memory {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let database = Arc::downgrade(database);
+            runtime.spawn(async move {
+                tokio::time::sleep(UNUSED).await;
+                if let Some(database) = database.upgrade() {
+                    database.rest().await;
+                }
+            });
+        }
+    }
 }
 enum State {
     Idle,
@@ -85,6 +120,7 @@ impl Database {
             options,
             modules: StdMutex::new(modules),
             state: Mutex::new(State::Idle),
+            users: AtomicUsize::new(0),
         })
     }
     pub fn update(&self, modules: Modules) {
@@ -217,16 +253,35 @@ impl Database {
         let State::Running(process) = state else {
             return Ok(());
         };
-        let Process {
+        process.close(&self.package).await
+    }
+    /// End the process until the next query, if nobody can send one.
+    async fn rest(&self) {
+        let mut state = self.state.lock().await;
+        if self.users.load(Ordering::Relaxed) > 0 || !matches!(*state, State::Running(_)) {
+            return;
+        }
+        let State::Running(process) = std::mem::replace(&mut *state, State::Idle) else {
+            return;
+        };
+        if let Err(error) = process.close(&self.package).await {
+            tracing::warn!(target: ph_model_js::LOG_TARGET, package = self.package,
+                extension = "database", "{error:#}");
+        }
+    }
+}
+impl Process {
+    async fn close(self, package: &str) -> Result<()> {
+        let Self {
             mut child, input, ..
-        } = *process;
+        } = self;
         drop(input);
         if tokio::time::timeout(CLOSE_TIME, child.wait())
             .await
             .is_err()
         {
             child.kill().await?;
-            anyhow::bail!("the database of {} did not close in time", self.package);
+            anyhow::bail!("the database of {package} did not close in time");
         }
         Ok(())
     }
@@ -312,5 +367,34 @@ mod tests {
         }
         assert_ne!(database.address().await?, address);
         database.close().await
+    }
+
+    #[tokio::test]
+    async fn a_process_ends_after_its_last_user_and_keeps_the_tables() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let open = |storage| {
+            let options = NodeOptions {
+                idle: Some(Duration::from_secs(1)),
+                ..Default::default()
+            };
+            let modules = Modules::Directory(root.clone());
+            Database::new("@team/probe", modules, storage, options)
+        };
+        let stored = open(Storage::Directory(folder.path().join("tables")));
+        let lost = open(Storage::Memory);
+        let (first, second) = (Use::new(&stored), Use::new(&stored));
+        let other = Use::new(&lost);
+        let (address, memory) = (stored.address().await?, lost.address().await?);
+        drop((first, other));
+        tokio::time::sleep(UNUSED + Duration::from_secs(1)).await;
+        assert_eq!(stored.address().await?, address, "it still has a user");
+        assert_eq!(lost.address().await?, memory, "its tables were lost");
+        drop(second);
+        tokio::time::sleep(UNUSED + Duration::from_secs(3)).await;
+        assert!(matches!(*stored.state.lock().await, State::Idle));
+        assert_ne!(stored.address().await?, address);
+        stored.close().await?;
+        lost.close().await
     }
 }

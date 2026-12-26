@@ -3,7 +3,7 @@
 //! it cannot look like another line of the log.
 use crate::{NodeOptions, Secrets};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     process::Stdio,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -64,6 +64,26 @@ impl LastErrors {
     }
 }
 
+/// The parts of a package that share a process, by their number in its marks.
+#[derive(Clone, Default)]
+pub struct Names(Arc<Mutex<BTreeMap<u32, String>>>);
+
+impl Names {
+    pub fn insert(&self, part: u32, name: &str) {
+        let mut names = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        names.insert(part, name.to_owned());
+    }
+    /// The part that wrote a line. Node itself writes for all of them.
+    fn of(&self, part: Option<u32>) -> Option<String> {
+        let names = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(name) = part.and_then(|part| names.get(&part)) {
+            return Some(name.clone());
+        }
+        let all: BTreeSet<_> = names.values().map(String::as_str).collect();
+        (!all.is_empty()).then(|| all.into_iter().collect::<Vec<_>>().join(", "))
+    }
+}
+
 /// Takes the error stream of one process, which `loader.mjs` fills.
 pub struct Forwarder {
     output: Output,
@@ -76,6 +96,7 @@ pub struct Forwarder {
     refilled: Instant,
     lossy: bool,
     last: LastErrors,
+    names: Names,
 }
 
 impl NodeOptions {
@@ -98,6 +119,7 @@ impl NodeOptions {
             refilled: Instant::now(),
             lossy: false,
             last: LastErrors::default(),
+            names: Names::default(),
         }
     }
 }
@@ -105,6 +127,9 @@ impl NodeOptions {
 impl Forwarder {
     pub fn last_errors(&self) -> LastErrors {
         self.last.clone()
+    }
+    pub fn names(&self) -> Names {
+        self.names.clone()
     }
     pub fn push(&mut self, mut bytes: &[u8]) {
         while let Some(end) = bytes.iter().position(|b| *b == b'\n') {
@@ -128,8 +153,12 @@ impl Forwarder {
         let line = std::mem::take(&mut self.line);
         let cut = std::mem::take(&mut self.cut);
         let line = String::from_utf8_lossy(&line);
-        let (mark, text) = match line.strip_prefix(MARK) {
-            Some(rest) => {
+        let marked = line.strip_prefix(MARK).map(part);
+        if let Some(names) = self.names.of(marked.and_then(|mark| mark.0)) {
+            self.extension = names;
+        }
+        let (mark, text) = match marked {
+            Some((_, rest)) => {
                 let mut rest = rest.chars();
                 (rest.next(), rest.as_str())
             }
@@ -191,6 +220,15 @@ impl Forwarder {
             Level::Warn => tracing::warn!(target: LOG_TARGET, package, extension, "{text}"),
             Level::Error => tracing::error!(target: LOG_TARGET, package, extension, "{text}"),
         }
+    }
+}
+
+/// The number of the part in a mark, and the rest of the line.
+fn part(mark: &str) -> (Option<u32>, &str) {
+    let named = mark.strip_prefix('@').and_then(|rest| rest.split_once(';'));
+    match named.and_then(|(part, rest)| Some((part.parse().ok()?, rest))) {
+        Some((part, rest)) => (Some(part), rest),
+        None => (None, mark),
     }
 }
 
@@ -292,6 +330,31 @@ mod tests {
             );
             assert!(line.ends_with(named), "{line}");
         }
+    }
+
+    #[test]
+    fn a_line_names_the_part_that_wrote_it() {
+        // Without a subscriber, this thread would turn the log of the other
+        // tests off for a moment.
+        let options = NodeOptions {
+            output: Output::Print,
+            ..Default::default()
+        };
+        let mut forwarder = options.forwarder("@team/probe", "Probe");
+        let names = forwarder.names();
+        names.insert(0, "Board");
+        names.insert(1, "Notes");
+        for (line, extension) in [
+            (&b"\x01@1;ihello\n"[..], "Notes"),
+            (b"\x01@0;ehello\n", "Board"),
+            (b"FATAL\n", "Board, Notes"),
+            (b"\x01@7;ihello\n", "Board, Notes"),
+            (b"\x01i@0;hello\n", "Board, Notes"),
+        ] {
+            forwarder.push(line);
+            assert_eq!(forwarder.extension, extension);
+        }
+        assert_eq!(forwarder.last_errors().text(), "hello\nFATAL");
     }
 
     #[test]

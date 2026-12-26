@@ -130,7 +130,14 @@ const listenerFailed = (error) =>
   console.error("A listener of analytics failed:", error);
 const analyticsListeners = new AnalyticsListeners({
   watch: (path, on) =>
-    send({ id: 0, method: "watch", path, on, origin: analyticsOrigin }),
+    send({
+      id: 0,
+      part: background.part,
+      method: "watch",
+      path,
+      on,
+      origin: analyticsOrigin,
+    }),
   // Nobody waits for a listener, and it can work for longer than any request.
   run(work) {
     const scope = background.access ? background : local.getStore();

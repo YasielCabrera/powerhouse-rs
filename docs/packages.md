@@ -324,7 +324,7 @@ The Node host implements the shared read, write, job, drive and change-subscript
 
 ### What package code can use
 
-Package code runs in its own Node process, so it does not share objects with the server as in TypeScript. The host supplies the members below. If a member is not supported, its first use throws an error with its name, for example `graphqlManager is not supported by this host`. A base class can copy such a member, because only its use fails. [A test](../crates/ph-switchboard/tests/package_contract.rs) checks this.
+Package code runs in a Node process of its package, so it does not share objects with the server as in TypeScript. The subgraphs, processors and jobs of a package [share this process](operations.md#processes-of-a-package) and the variables of its modules. The process ends when nobody uses it for some time, so do not keep data only in variables. The host supplies the members below. If a member is not supported, its first use throws an error with its name, for example `graphqlManager is not supported by this host`. A base class can copy such a member, because only its use fails. [A test](../crates/ph-switchboard/tests/package_contract.rs) checks this.
 
 A processor has [its own table](#write-a-processor). Jobs and functions receive only their arguments.
 

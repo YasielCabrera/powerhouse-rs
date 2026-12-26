@@ -5,6 +5,9 @@ use ph_packages::{Artifact, ExtensionEntry, NodeTree, PackageManifest};
 use ph_switchboard::{Config, Switchboard};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+#[path = "support/probe.rs"]
+mod probe;
+use probe::{Probe, lines, until};
 
 const EXPORTS: usize = 6;
 
@@ -61,4 +64,69 @@ async fn a_server_checks_the_dependencies_of_a_package_once() -> Result<()> {
     assert_eq!(answer["data"], json!({"g0":0,"g5":5}), "{answer}");
     assert_eq!(server.app.runtime.packages[0].checks(), 1);
     server.stop().await
+}
+
+const WORK: &str = r#"
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+const tell = (word: string) =>
+  appendFileSync(join(import.meta.dirname, "work.txt"), JSON.stringify(word) + "\n");
+const crash = (name: string) => ({
+  name,
+  typeDefs: `type Query { ${name}: Int }`,
+  resolvers: { Query: { [name]: () => process.exit(3) } },
+});
+export const Crash = crash("crash");
+export const Other = crash("other");
+export const processorFactory = () => () => [
+  {
+    filter: {},
+    processor: {
+      async onOperations(operations: any[]) {
+        const types = operations.map((item) => item.context.documentType);
+        if (!types.includes("lab/sprint")) return;
+        tell("start");
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        tell("done");
+      },
+      async onDisconnect() {},
+    },
+  },
+];
+"#;
+
+/// The work of a processor is not lost with the process of its package.
+#[tokio::test]
+async fn a_processor_gets_its_operations_again_after_each_crash_of_a_subgraph() -> Result<()> {
+    let mut probe = Probe::new()?;
+    probe.settings["node"]["drives"] = json!([{"slug": "work", "name": "Work"}]);
+    let exports = [
+        ("subgraph", "Crash"),
+        ("subgraph", "Other"),
+        ("processor", "processorFactory"),
+    ];
+    probe.env("NO_COLOR", "1");
+    probe.package_of("@team/work", WORK, &exports)?;
+    let server = probe.start()?;
+    let file = probe.path("-team-work").join("work.txt");
+    let told = |word: &str| lines(&file).iter().filter(|line| *line == word).count();
+    let query = r#"mutation{Sprint{createDocument(name:"Team",parentIdentifier:"work"){id}}}"#;
+    let created = server.post(query, &[]).await?;
+    assert!(created["errors"].is_null(), "{created}");
+    until("the processor got nothing", || told("start") == 1).await?;
+    let answer = server.post("{crash}", &[]).await?;
+    let message = answer["errors"][0]["message"].as_str();
+    let expected = "the process of the package ended: exit code 3";
+    assert_eq!(message, Some(expected), "{answer}");
+    // A second one is no fault of the processor either, so it does not stop.
+    until("the processor got nothing again", || told("start") == 2).await?;
+    let answer = server.post("{other}", &[]).await?;
+    assert!(!answer["errors"].is_null(), "{answer}");
+    until("the operations are lost", || told("done") == 1).await?;
+    assert_eq!(told("start"), 3);
+    let log = server.log();
+    let line = log.lines().find(|line| line.contains(expected));
+    let named = r#"package="@team/work" extension="Crash""#;
+    assert!(line.is_some_and(|line| line.contains(named)), "{log}");
+    server.stop()
 }
