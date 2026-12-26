@@ -306,8 +306,13 @@ impl DriveLayout {
         let edge = Relationship::new(&self.key, id, CHILD).metadata(drive::metadata(model, parent));
         let mut actions = vec![edge.action("ADD_RELATIONSHIP")];
         if self.structured() {
-            ensure!(!name.trim().is_empty(), "missing node name");
             let record = self.records.get(id);
+            // As in TypeScript, a document without a name gets a node with its
+            // ID. A node that is here already keeps its own name.
+            let name = match name {
+                "" => record.map_or(id, |node| &node.name),
+                name => name,
+            };
             let op = if record.is_some() {
                 "UPDATE_FILE"
             } else {

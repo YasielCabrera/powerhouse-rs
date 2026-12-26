@@ -494,3 +494,36 @@ async fn every_answer_has_the_nodes_of_a_document_drive() -> Result<()> {
     assert_eq!(outline.header, bare.header);
     Ok(())
 }
+
+/// As in TypeScript, the ID is the name of its node. The document itself has no
+/// name.
+#[tokio::test]
+async fn a_document_without_a_name_can_be_a_file_of_both_drives() -> Result<()> {
+    use system_models::document_drive;
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(document_drive::model()?)?;
+    registry.register(ph_examples::sprint()?)?;
+    system_models::register(&mut registry)?;
+    let client: Client = Reactor::memory(registry)?.into();
+    let api = Api::new(Host::open(client.reactor().clone()))?;
+    let create = "mutation($id:String!,$type:String!){found:createEmptyDocument(
+        documentType:$type,parentIdentifier:$id){id name}}";
+    let draft = "mutation($id:String!,$document:JSONObject!){found:createDocument(
+        document:$document,parentIdentifier:$id){id name}}";
+    for model in [document_drive::ID, system_models::DRIVE] {
+        let drive = client.create_named(model, "Files").await?;
+        let id = &drive.header.id;
+        let document = client.new_document(ph_examples::SPRINT, None, Creation::default())?;
+        for query in [create, draft] {
+            let vars = json!({"id":id,"type":ph_examples::SPRINT,"document":document});
+            let made = ask_in("r", &api, &Identity::default(), query, vars).await?;
+            let made = &made["found"];
+            assert_eq!(made["name"], "", "{model} {query}");
+            let node = made["id"].as_str().context("no document")?;
+            let node = client.drive(&drive.key()).node(node).await?;
+            // The other drive has no names of its own for its files.
+            assert_eq!(node.name == node.id, model == document_drive::ID, "{query}");
+        }
+    }
+    Ok(())
+}

@@ -210,14 +210,17 @@ async fn signed_document_drive_keeps_relationships_and_explicit_file_records_tog
         )
         .await?;
     let second = drive.add_draft(&draft, Some(&sub.id)).await?;
+    // A document without a name gets a node with its ID.
+    let unnamed = drive.create(ph_examples::SPRINT, "", Some(&sub.id)).await?;
+    assert_eq!(unnamed.name, "");
     let current = r.local().require(&key).await?;
-    assert_eq!(current.relationships.len(), 2);
-    assert_eq!(
-        current.state["global"]["nodes"].as_array().unwrap().len(),
-        4
-    );
+    assert_eq!(current.relationships.len(), 3);
+    let nodes = current.state["global"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 5);
+    let node = nodes.iter().find(|node| node["id"] == json!(unnamed.id));
+    assert_eq!(node.unwrap()["name"], json!(unnamed.id));
     assert_eq!(r.replay(&key).await?.document, current);
-    assert_eq!(drive.detach(&top.id).await?, 4);
+    assert_eq!(drive.detach(&top.id).await?, 5);
     let cleared = r.local().require(&key).await?;
     assert!(cleared.relationships.is_empty());
     assert_eq!(cleared.state["global"]["nodes"], json!([]));

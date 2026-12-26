@@ -282,3 +282,23 @@ async fn the_copy_of_an_earlier_drive_grows_with_its_files_only() -> Result<()> 
     assert!(large * 10 <= small * 21, "{small} reads and then {large}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_document_without_a_name_gets_a_node_with_its_id() -> Result<()> {
+    let c = client()?;
+    let key = c.create_named(document_drive::ID, "Files").await?.key();
+    let drive = c.drive(&key);
+    let file = drive.create(ph_examples::SPRINT, "", None).await?;
+    assert_eq!(file.header.name, "");
+    let id = &file.header.id;
+    assert_eq!(&drive.node(id).await?.name, id);
+    // To add it again does not take the name of its node away.
+    let named = Action::new("UPDATE_NODE", json!({"id":id,"name":"Plan"}));
+    c.apply(&key, named).await?;
+    drive.add(&file, None).await?;
+    assert_eq!(drive.node(id).await?.name, "Plan");
+    let other = c.create_named(ph_examples::SPRINT, "").await?;
+    let other = drive.add(&other, None).await?;
+    assert_eq!(other.name, other.id);
+    Ok(())
+}
