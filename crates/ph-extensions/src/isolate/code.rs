@@ -1,6 +1,6 @@
 //! What an isolate runs: the program of this crate, and the files of a package.
 use crate::{
-    NodeOptions, PackageEntry, Result, Value,
+    Hosts, NodeOptions, PackageEntry, Result, Value,
     guest::{IMPORTS, PART},
     json,
 };
@@ -78,6 +78,7 @@ pub struct IsolateCode {
     package: Arc<VerifiedPackage>,
     key: String,
     identity: String,
+    network: Option<Hosts>,
     environment: String,
     compute: Duration,
     name: String,
@@ -137,10 +138,12 @@ impl IsolateCode {
             hash.update(part);
         }
         let identity = hex::encode(hash.finalize());
+        let network = entry.network.clone();
         Ok(Self {
             key: format!("{} {kind} {path} {}", package.name, entry.export()),
-            name: identity.clone(),
+            name: String::new(),
             session: String::new(),
+            network,
             compute: options.timeout.min(COMPUTE),
             package,
             identity,
@@ -150,11 +153,16 @@ impl IsolateCode {
     /// The same code for a new session. An isolate of an earlier generation
     /// does not get its requests.
     pub(super) fn session(&self, generation: u64) -> Self {
+        let mut name = self.identity.clone();
+        // The platform keeps an isolate with its network.
+        if let Some(hosts) = &self.network {
+            name = hex::encode(Sha256::digest(format!("{name} {}", json!(hosts))));
+        }
+        if generation > 0 {
+            name = format!("{name}.{generation}");
+        }
         Self {
-            name: match generation {
-                0 => self.identity.clone(),
-                _ => format!("{}.{generation}", self.identity),
-            },
+            name,
             session: uuid::Uuid::new_v4().to_string(),
             ..self.clone()
         }
@@ -178,6 +186,11 @@ impl IsolateCode {
     }
     pub fn package(&self) -> &str {
         &self.package.name
+    }
+    /// The only hosts that the package may reach. Without it, these are all
+    /// public ones. The platform has to refuse every other request.
+    pub fn network(&self) -> Option<&Hosts> {
+        self.network.as_ref()
     }
     /// The variables of the package as an object of JSON.
     pub fn environment(&self) -> &str {

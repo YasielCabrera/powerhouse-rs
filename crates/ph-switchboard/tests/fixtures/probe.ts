@@ -4,6 +4,7 @@ import { GraphQLError, parse } from "graphql";
 import type { IRelationalDb } from "@powerhousedao/shared/processors";
 import { Migrator, sql } from "kysely";
 import { appendFileSync } from "node:fs";
+import { get } from "node:http";
 
 /** Write what the process of this role can read from its environment. */
 function report(role: string) {
@@ -70,6 +71,26 @@ async function raise(input: string, host: unknown): Promise<never> {
 }
 
 const actions: Record<string, (input: string, host: any) => unknown> = {
+  /** Ask each URL in some ways. Gives the status or the code of the error. */
+  async reach(list) {
+    const code = (error: any) => (error.cause ?? error).code ?? String(error);
+    const ways = [
+      async (url: string) => (await fetch(url)).status,
+      (url: string) =>
+        new Promise((done, fail) =>
+          get(url, (answer) => done(answer.resume().statusCode)).on(
+            "error",
+            fail,
+          ),
+        ),
+    ];
+    const urls = list.split(" ");
+    const ask = (url: string) =>
+      Promise.all(ways.map((way) => way(url).catch(code)));
+    return Object.fromEntries(
+      await Promise.all(urls.map(async (url) => [url, await ask(url)])),
+    );
+  },
   environment: (name) => process.env[name] ?? null,
   fail: (name) => {
     throw new Error("The service refused the key " + process.env[name]);

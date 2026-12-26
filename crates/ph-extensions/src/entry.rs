@@ -1,7 +1,7 @@
 //! One export of a package that the operator approved.
 #[cfg(feature = "native")]
 use crate::{Database, node::SharedProcess};
-use crate::{PackageHost, Result, Value, json};
+use crate::{Hosts, PackageHost, Result, Value, json};
 use anyhow::{Context, ensure};
 use ph_packages::VerifiedPackage;
 use std::sync::Arc;
@@ -15,6 +15,8 @@ pub struct PackageEntry {
     pub(crate) kind: String,
     pub(crate) options: Value,
     pub(crate) package: Option<Arc<VerifiedPackage>>,
+    /// Without it, the code can reach each host that the server can.
+    pub(crate) network: Option<Hosts>,
     /// Without one, a native server starts a process.
     pub(crate) host: Option<Arc<dyn PackageHost>>,
     #[cfg(feature = "native")]
@@ -38,6 +40,7 @@ impl PackageEntry {
             kind: entry.kind.clone(),
             options: entry.options.clone(),
             package: Some(package),
+            network: None,
             host: None,
             #[cfg(feature = "native")]
             database: None,
@@ -51,6 +54,12 @@ impl PackageEntry {
             self.options = json!({});
         }
         self.options[name] = value;
+        self
+    }
+    /// Permit only these hosts to the package. A process follows this for the
+    /// requests of Node, but its code can go around it. An isolate cannot.
+    pub fn network(mut self, hosts: Hosts) -> Self {
+        self.network = Some(hosts);
         self
     }
     /// Run on this host.
@@ -83,6 +92,7 @@ impl PackageEntry {
             kind: kind.to_owned(),
             options,
             package: None,
+            network: None,
             host: None,
             #[cfg(feature = "native")]
             database: None,

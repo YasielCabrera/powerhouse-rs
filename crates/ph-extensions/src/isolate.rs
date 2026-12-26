@@ -107,7 +107,11 @@ impl PackageHost for IsolateHost {
             isolates: self.isolates.clone(),
             store: store.clone(),
             usage: Arc::new(Usage::new(self.places.clone())),
-            entry: entry.clone(),
+            entry: PackageEntry {
+                // The platform has it, and not the code.
+                network: None,
+                ..entry.clone()
+            },
             options,
             server: server.cloned(),
             description: Value::Null,

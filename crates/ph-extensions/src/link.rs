@@ -106,6 +106,7 @@ pub(crate) async fn open(
         "specifier":specifier,
         "export":entry.export,
         "options":entry.options,
+        "network":entry.network,
         "approvedSources":approved,
         "package":entry.package.as_ref().map(|p|&p.name),
         "prefix":host.map(|h|&h.prefix),

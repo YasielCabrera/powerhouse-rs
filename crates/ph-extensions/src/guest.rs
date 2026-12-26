@@ -23,6 +23,8 @@ pub(crate) const PART: &str = concat!(
     "\n",
     include_str!("../processor.mjs"),
     "\n",
+    include_str!("../network.mjs"),
+    "\n",
     include_str!("../piece-props.mjs"),
     "\n",
     include_str!("../piece-context.mjs"),
