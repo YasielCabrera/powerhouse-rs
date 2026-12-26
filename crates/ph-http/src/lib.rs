@@ -15,6 +15,8 @@ pub use bytes::Bytes;
 pub use egress::Egress;
 use futures::{Stream, StreamExt};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::use_ring;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{pin::Pin, sync::Arc, time::Duration};
 pub use url::Url;

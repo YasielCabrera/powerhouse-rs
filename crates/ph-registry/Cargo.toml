@@ -6,9 +6,10 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+ph-http = { path = "../ph-http" }
 ph-packages = { path = "../ph-packages" }
 anyhow.workspace = true
-reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
+reqwest = { workspace = true, features = ["json", "query", "rustls-no-provider", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt"] }

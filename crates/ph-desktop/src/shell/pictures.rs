@@ -133,6 +133,7 @@ async fn load(address: &str) -> Result<ColorImage> {
     .await?
 }
 fn client() -> reqwest::ClientBuilder {
+    ph_http::use_ring();
     reqwest::Client::builder()
         .user_agent("ph-desktop")
         .referer(false)

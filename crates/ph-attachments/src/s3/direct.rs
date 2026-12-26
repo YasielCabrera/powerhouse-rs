@@ -155,6 +155,7 @@ impl Service {
         config.validate(bucket)?;
         let env = |key: &str| std::env::var(key).ok();
         let endpoint = config.url(bucket)?;
+        ph_http::use_ring();
         let store = AmazonS3Builder::new()
             .with_region(&config.region)
             .with_bucket_name(bucket)

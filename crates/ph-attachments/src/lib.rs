@@ -145,6 +145,7 @@ impl Service {
     }
     #[cfg(feature = "s3")]
     pub fn s3(reactor: Reactor, bucket: &str) -> Result<Self> {
+        ph_http::use_ring();
         let store = object_store::aws::AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             .build()?;

@@ -84,6 +84,7 @@ impl Reporter {
             .max_breadcrumbs(0);
         settings.environment = options.environment.map(Into::into);
         settings.transport = Some(Arc::new(DefaultTransportFactory));
+        ph_http::use_ring();
         // The transport starts a thread with its own HTTP client.
         let client =
             tokio::task::spawn_blocking(move || Arc::new(Client::with_options(settings))).await?;

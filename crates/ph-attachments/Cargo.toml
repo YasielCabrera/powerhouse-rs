@@ -40,7 +40,8 @@ default = ["native", "routes"]
 native = ["object_store/fs"]
 # The routes and the service for packages.
 routes = ["dep:axum", "dep:ph-api"]
-s3 = ["native", "routes", "object_store/aws"]
+# The feature `aws` of object_store would add a second crypto library.
+s3 = ["native", "routes", "object_store/aws-base", "object_store/reqwest", "object_store/ring"]
 [dev-dependencies]
 reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 tempfile.workspace = true
