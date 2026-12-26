@@ -52,9 +52,10 @@ The command checks `Cargo.lock`, the lock file of the desktop shell in `crates/p
 
 - **Licenses.** The project is AGPL-3.0-only, so a dependency needs a license that is compatible with it. [deny.toml](deny.toml) lists the accepted ones.
 - **Sources.** Only crates.io and the npm registry are accepted, not Git repositories.
+- **One crypto library.** The programs use `ring`. The command fails when a feature of a dependency adds `aws-lc-rs`. The clients in the tests can have it. Call `ph_http::use_ring()` before you build a client of `reqwest` or of a library that uses it. Otherwise the client panics in the programs, but not in the tests.
 - **Advisories.** The command reports each known weakness and each crate that nobody maintains.
 
-A pull request runs only the first two, with `-- policy`. The nightly workflow runs `-- advisories`, because a new advisory must not stop unrelated work.
+A pull request runs all of them except the advisories, with `-- policy`. The nightly workflow runs `-- advisories`, because a new advisory must not stop unrelated work.
 
 When a check fails, update or replace the dependency. If this is not possible, add an exception with its reason. Exceptions for crates are in `deny.toml`, and exceptions for npm licenses in [scripts/dependencies.mjs](scripts/dependencies.mjs). `npm audit` has no exceptions now. The command also fails when an exception is no longer needed. These are the largest accepted exceptions:
 

@@ -19,12 +19,28 @@ impl Resolve for Egress {
     }
 }
 
+/// Makes `ring` the crypto library of all TLS connections of this process, unless
+/// the program has already chosen another one. Call it before you build a client
+/// of `reqwest` or of a library that uses it. Without a choice, such a client
+/// panics. [`open`] calls it.
+///
+/// `ring` has no post-quantum key exchange. A program that needs it for its
+/// outgoing connections installs another `rustls` provider first.
+#[expect(
+    deprecated,
+    reason = "the other provider would add a second crypto library to each program"
+)]
+pub fn use_ring() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub(crate) struct Native {
     client: reqwest::Client,
     egress: Egress,
 }
 impl Native {
     pub fn new(options: Options) -> Result<Self, Error> {
+        use_ring();
         let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         if options.direct || !options.egress.allows_proxy() {
             client = client.no_proxy();

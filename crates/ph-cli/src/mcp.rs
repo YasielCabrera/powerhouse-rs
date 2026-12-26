@@ -150,6 +150,7 @@ impl From<anyhow::Error> for Refusal {
 
 impl Bridge {
     fn new(server: Server) -> Result<Self> {
+        ph_http::use_ring();
         let mut client = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))

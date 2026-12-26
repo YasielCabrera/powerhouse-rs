@@ -83,6 +83,7 @@ fn contains(base: &Url, url: &Url) -> bool {
 impl Client {
     pub fn new(registry: &str) -> Result<Self> {
         let base = base_url(registry)?;
+        ph_http::use_ring();
         let client = reqwest::Client::builder()
             .user_agent(concat!("powerhouse-rs/", env!("CARGO_PKG_VERSION")))
             .redirect(redirect::Policy::none())

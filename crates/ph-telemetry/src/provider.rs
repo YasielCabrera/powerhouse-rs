@@ -31,6 +31,7 @@ impl Providers {
             .traces_endpoint
             .clone()
             .unwrap_or_else(|| format!("{endpoint}/v1/traces"));
+        ph_http::use_ring();
         let spans = SpanExporter::builder()
             .with_http()
             .with_protocol(Protocol::HttpBinary)

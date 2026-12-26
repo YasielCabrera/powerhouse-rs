@@ -10,7 +10,7 @@ default = ["native"]
 # The exporters. Without it there are only the settings.
 native = [
     "dep:http", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk",
-    "dep:ph-extensions", "dep:ph-reactor", "dep:ph-rt", "dep:ph-store", "dep:ph-sync",
+    "dep:ph-extensions", "dep:ph-http", "dep:ph-reactor", "dep:ph-rt", "dep:ph-store", "dep:ph-sync",
     "dep:ph-workflow", "dep:sentry", "dep:tokio", "dep:tracing",
 ]
 
@@ -23,12 +23,13 @@ tracing = { workspace = true, optional = true }
 url = "2.5"
 opentelemetry = {version = "0.33.1", default-features=false, features=["trace","metrics"], optional=true}
 opentelemetry_sdk = {version = "0.33.1", default-features=false,features=["trace","metrics"], optional=true}
-opentelemetry-otlp = {version = "0.33.1", default-features=false, features=["http-proto","trace","metrics","reqwest-blocking-client","reqwest-rustls"], optional=true}
+opentelemetry-otlp = {version = "0.33.1", default-features=false, features=["http-proto","trace","metrics","reqwest-blocking-client"], optional=true}
+ph-http={path="../ph-http", optional=true}
 ph-reactor={path="../ph-reactor", optional=true}
 ph-rt={path="../ph-rt", optional=true}
 ph-store={path="../ph-store", optional=true}
 ph-sync={path="../ph-sync", optional=true}
 ph-extensions={path="../ph-extensions", optional=true}
 ph-workflow={path="../ph-workflow", optional=true}
-sentry={version="0.49.6", default-features=false, features=["reqwest","rustls"], optional=true}
+sentry={version="0.49.6", default-features=false, features=["reqwest","rustls-no-provider"], optional=true}
 

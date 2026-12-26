@@ -106,6 +106,25 @@ run(`Cargo.lock: ${wanted.join(", ")}`, deny, [
   ...wanted,
 ]);
 
+// `ring` does the cryptography of the programs. One feature of a
+// dependency is enough to bring a second library into them. Tests may have it.
+if (mode !== "advisories") {
+  const problems = [];
+  for (const name of ["ph-switchboard", "ph-cli", "ph-desktop"]) {
+    const { status, stdout, stderr } = spawnSync(
+      "cargo",
+      ["tree", "--locked", "--package", name, "--edges", "normal,build"].concat(
+        ["--target", "all", "--prefix", "none", "--format", "{p}"],
+      ),
+      { encoding: "utf8", maxBuffer: 1 << 26 },
+    );
+    if (status !== 0) problems.push(stderr);
+    else if (/^aws-lc-(rs|sys) /m.test(stdout))
+      problems.push(`${name} contains aws-lc-rs beside ring`);
+  }
+  report("one crypto library", problems);
+}
+
 // The lock file of the desktop shell has no manifest here. Make the project
 // that an installer builds, as crates/ph-cli/js/tauri.mjs does.
 const work = mkdtempSync(join(tmpdir(), "ph-dependencies-"));
