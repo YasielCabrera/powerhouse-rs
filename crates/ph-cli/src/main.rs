@@ -303,6 +303,31 @@ impl Command {
         if let Self::Dev(dev) = self {
             return dev.serves_project();
         }
+        // They use the identity of the server, or open its store.
+        let its_own = matches!(
+            self,
+            Self::Identity(_)
+                | Self::Login(_)
+                | Self::Logout
+                | Self::AccessToken(_)
+                | Self::Keyframes(_)
+                | Self::RegistryLogin(_)
+                | Self::Publish(_)
+                | Self::Unpublish(_)
+                | Self::Doctor
+                | Self::Document(_)
+                | Self::Drive(_)
+                | Self::Sync { .. }
+                | Self::Backup { .. }
+                | Self::Restore { .. }
+                | Self::Channels
+                | Self::Rebuild
+                | Self::Compact
+                | Self::Processors(_)
+        );
+        if its_own && identity::stored_here() {
+            return true;
+        }
         matches!(
             self,
             Self::Switchboard { .. }
@@ -701,6 +726,9 @@ async fn execute(options: Options) -> Result<()> {
         };
     }
     if let Some(server) = online::Server::selected(&options.shared)? {
+        if let Command::Identity(command) = &options.command {
+            return print(&command.online(&server, &options.config()?.node).await?);
+        }
         let run = online::run(&server, options.command, &options.shared.branch);
         return print(&run.await?);
     }
@@ -723,15 +751,17 @@ async fn execute(options: Options) -> Result<()> {
                 .collect::<Result<Vec<_>>>()?;
             return print(&json!(results));
         }
-        Command::Identity(identity::Command::Token(token)) => return token.print(&settings, false),
+        Command::Identity(identity::Command::Token(token)) => {
+            return token.print(&settings, false).await;
+        }
         Command::Identity(command) => return print(&command.run(&config).await?),
         Command::Workflow(command) => return print(&command.run(&config).await?),
         Command::Login(login) => return print(&login.run(&config).await?),
         Command::Publish(publish) => return print(&Box::pin(publish.run(&config)).await?),
         Command::Unpublish(unpublish) => return print(&Box::pin(unpublish.run(&config)).await?),
-        Command::RegistryLogin(login) => return print(&login.run(&config)?),
-        Command::Logout => return print(&identity::logout(&config)?),
-        Command::AccessToken(token) => return token.print(&settings, true),
+        Command::RegistryLogin(login) => return print(&login.run(&config).await?),
+        Command::Logout => return print(&identity::logout(&config).await?),
+        Command::AccessToken(token) => return token.print(&settings, true).await,
         Command::Switchboard {
             port,
             connect,

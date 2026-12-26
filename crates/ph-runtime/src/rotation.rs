@@ -54,6 +54,10 @@ impl Config {
         self.validate()?;
         self.check_storage().await?;
         self.existing_store()?;
+        self.writable_store().await
+    }
+    /// The same, but an empty folder or database gets a new store.
+    pub(crate) async fn writable_store(&self) -> Result<StoppedStore> {
         let (store, name) = (self.database().await?, self.store_name());
         let owner =
             owner::Owner::acquire(store, name.clone(), self.lease_ms, 0, Default::default())
@@ -82,6 +86,7 @@ impl Config {
     /// chooses to `abandon` them.
     pub async fn rotate_identity(&self, abandon: bool) -> Result<Rotation> {
         self.owns_key()?;
+        self.frees_account()?;
         ensure!(
             !self.memory && self.key_path().is_file(),
             "there is no signing key at {}",
@@ -90,6 +95,10 @@ impl Config {
         self.replace_identity(AppKey::generate(), abandon).await
     }
     fn owns_key(&self) -> Result<()> {
+        ensure!(
+            !self.stores_identity(),
+            "the identity of this server is in its store, so this command cannot replace its key. Put the new key into {KEY_ENV}. Read \"Replace a leaked key\" in docs/operations.md"
+        );
         ensure!(
             std::env::var_os(KEY_ENV).is_none_or(|v| v.is_empty()),
             "{KEY_ENV} holds the signing key, so this command cannot replace it. Read \"Replace a leaked key\" in docs/operations.md"
@@ -119,6 +128,7 @@ impl Config {
             current.did(),
             key.did()
         );
+        self.frees_account()?;
         if self.existing_store().is_ok() {
             return self.replace_identity(key, abandon).await.map(Some);
         }
@@ -210,7 +220,7 @@ impl Config {
         }
         let kept = self.previous_credential(&from);
         self.profile().retire(&from, &kept)?;
-        let revoked = self.credentials()?.invalidate_key(&from)?;
+        let revoked = self.credentials_file()?.invalidate_key(&from)?;
         journal.remove()?;
         Ok(Some(Rotation {
             previous_app_key: from,

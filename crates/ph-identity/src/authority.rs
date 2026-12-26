@@ -2,14 +2,13 @@
 //! entries are transient and never become local grants on disk. Only a host
 //! that asks for it keeps confirmed credentials for an outage.
 use crate::{
-    Claims, IdentityError, RenownClient, Result, TokenRules, credentials::Binding, http::Refusal,
-    offline::Keep, verify_bearer,
+    Claims, IdentityError, Records, RenownClient, Result, TokenRules, credentials::Binding,
+    http::Refusal, offline::Keep, verify_bearer,
 };
 use ph_rt::time::{Duration, Instant};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
-    path::Path,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -72,6 +71,12 @@ impl RemoteGrant {
         if !self.matches(authority, claims, now) {
             return Err(IdentityError::NotAdmitted);
         }
+        let result = self.ask(claims, now).await;
+        // Outside of all locks, because the store can be slow.
+        self.issuer.save().await;
+        result
+    }
+    async fn ask(&self, claims: &Claims, now: i64) -> Result<()> {
         let _guard = self.slot.live.lock().await;
         if let Some(v) = self
             .slot
@@ -119,6 +124,11 @@ impl RemoteGrant {
 }
 
 impl Inner {
+    async fn save(&self) {
+        if let Some(keep) = self.keep.get() {
+            keep.save().await;
+        }
+    }
     /// Keep what the authority confirmed and drop what it refused. Only while
     /// it does not answer, a kept credential decides, until its own end.
     fn settle(
@@ -172,13 +182,19 @@ impl Authority {
             keep: OnceLock::new(),
         }))
     }
-    /// Keep confirmed credentials in this file and accept them while the
-    /// authority does not answer. The first call decides. Only for a private
-    /// host: during an outage it cannot learn about a revocation.
-    pub fn keep_offline(&self, path: &Path) -> Result<()> {
-        let keep = Keep::open(path, self.0.client.endpoint().to_owned())?;
+    /// Keep confirmed credentials here and accept them while the authority
+    /// does not answer. The first call decides. Only for a private host: during
+    /// an outage it cannot learn about a revocation.
+    pub async fn keep_offline(&self, records: &Records) -> Result<()> {
+        let keep = Keep::open(records, self.0.client.endpoint().to_owned()).await?;
         let _ = self.0.keep.set(keep);
         Ok(())
+    }
+    /// Try once more to write the changes of the kept credentials that the
+    /// store does not have yet. A host calls this before it stops, because the
+    /// next start could accept a revoked credential during an outage.
+    pub async fn flush(&self) {
+        self.0.save().await;
     }
     fn slot(&self, key: &Binding) -> Result<Arc<Slot>> {
         let mut index = self
@@ -234,7 +250,17 @@ impl Authority {
         Ok(proof)
     }
 
-    pub fn invalidate(
+    pub async fn invalidate(
+        &self,
+        address: &str,
+        chain_id: Option<u64>,
+        app: Option<&str>,
+    ) -> Result<usize> {
+        let affected = self.invalidate_now(address, chain_id, app);
+        self.0.save().await;
+        affected
+    }
+    fn invalidate_now(
         &self,
         address: &str,
         chain_id: Option<u64>,

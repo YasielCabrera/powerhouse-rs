@@ -13,7 +13,6 @@ use ph_wire::Fault;
 use serde_json::json;
 use std::net::IpAddr;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::sync::{
     Arc, RwLock, RwLockWriteGuard,
     atomic::{AtomicU64, Ordering},
@@ -196,7 +195,7 @@ pub async fn edit_stored_permissions(
 /// Where a host records the account that claimed it.
 #[derive(Clone, Debug)]
 pub struct OwnerClaim {
-    pub file: PathBuf,
+    pub records: ph_identity::Records,
     /// The address that the host listens on. A claim needs a loopback address.
     pub bound: IpAddr,
 }
@@ -304,6 +303,9 @@ impl Host {
     }
     /// Local-only convenience. A remote authority never falls through
     /// to the local grant file when it is unavailable or denies a key.
+    ///
+    /// Credentials in a store come from memory here. `authenticate_request`
+    /// also sees what another process changed.
     pub fn authenticate(&self, header: Option<&str>) -> Result<Identity> {
         ensure!(
             header.is_none() || self.authority.is_none(),
@@ -329,18 +331,24 @@ impl Host {
                 remote: Some(remote),
             })
         } else {
+            if header.is_some() {
+                self.credentials.refresh().await?;
+            }
             self.authenticate(header)
         }
     }
-    pub fn invalidate_credential(
+    pub async fn invalidate_credential(
         &self,
         address: &str,
         chain_id: Option<u64>,
         app: Option<&str>,
     ) -> Result<usize> {
         match &self.authority {
-            Some(authority) => Ok(authority.invalidate(address, chain_id, app)?),
-            None => Ok(self.credentials.invalidate(address, chain_id, app)?),
+            Some(authority) => Ok(authority.invalidate(address, chain_id, app).await?),
+            None => {
+                let edit = |c: &Credentials| c.invalidate(address, chain_id, app);
+                Ok(self.credentials.change(edit).await?)
+            }
         }
     }
     fn current(&self, identity: &Identity) -> Result<bool> {
@@ -365,6 +373,8 @@ impl Host {
         };
         if let (Some(authority), Some(grant)) = (&self.authority, &identity.remote) {
             grant.refresh(authority, c, seconds()).await?;
+        } else {
+            self.credentials.refresh().await?;
         }
         ensure!(self.current(identity)?, Fault::UNAUTHENTICATED);
         if let Some(gate) = &self.access_gate {
@@ -387,23 +397,20 @@ impl Host {
         }
         Ok(())
     }
-    /// The record on disk comes first and is written at once, so an owner that
-    /// one request saw is still the owner after a crash.
+    /// The record comes first and is durable at once, so an owner that one
+    /// request saw is still the owner after a crash.
     async fn claim(&self, claim: &OwnerClaim, caller: &Claims) -> Result<()> {
         let _lock = self.policy_lock.lock().await;
         let mut next = self.permissions.snapshot()?;
-        let (record, caller) = (claim.clone(), caller.clone());
-        let (next, claimed) = ph_rt::spawn_blocking(move || {
-            let claimed = next.claim_local_owner(&record.file, record.bound, &caller)?;
-            Ok::<_, ph_identity::IdentityError>((next, claimed))
-        })
-        .await??;
-        if claimed {
-            tracing::warn!(
-                administrators = ?next.admins(),
-                "the first verified account is now the administrator of this server. {} records it",
-                claim.file.display()
-            );
+        if next.can_be_claimed(claim.bound)? {
+            let owner = claim.records.claim_owner(caller).await?;
+            if next.accept_owner(owner, caller) {
+                tracing::warn!(
+                    administrators = ?next.admins(),
+                    "the first verified account is now the administrator of this server. {} records it",
+                    claim.records.owner_place()
+                );
+            }
         }
         self.permissions.edit()?.configure(&next);
         Ok(())

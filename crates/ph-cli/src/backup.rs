@@ -2,8 +2,8 @@
 //! keys, credentials and deployment secrets are backed up independently.
 use anyhow::{Context, Result, ensure};
 use ph_attachments::Service;
-use ph_identity::private;
-use ph_runtime::{Builder, Config, Runtime};
+use ph_identity::{private, store_account, stored_account};
+use ph_runtime::{Builder, Config, Runtime, now};
 use ph_store::{MemoryStore, Snapshot, Store};
 use ph_switchboard::Attachments;
 use serde::{Deserialize, Serialize};
@@ -153,8 +153,13 @@ pub async fn restore(config: Config, settings: &Attachments, path: &Path) -> Res
     // any production rows. This catches missing or changed model families.
     let scratch = Arc::new(MemoryStore::default());
     scratch.restore(snapshot.clone()).await?;
-    let trial = Builder::new(config.clone()).store(scratch).open().await?;
-    let same_identity = manifest.identity == trial.key.did();
+    let trial = Builder::new(config.clone())
+        .store(scratch)
+        .trial()
+        .open()
+        .await?;
+    let key = trial.key.clone();
+    let same_identity = manifest.identity == key.did();
     let check = async {
         trial.reactor().verify_projections().await?;
         if !files.is_empty() {
@@ -176,6 +181,12 @@ pub async fn restore(config: Config, settings: &Attachments, path: &Path) -> Res
     // Content addressed files are idempotent. Commit the store last, so an
     // interruption never publishes a row referencing an incomplete copy.
     backend.restore(snapshot).await?;
+    // The account signs in only its own key, so another key could not start.
+    if let Some(account) = stored_account(backend.as_ref()).await?
+        && account["credentialSubject"]["id"] != key.did()
+    {
+        store_account(backend.as_ref(), None, key.did(), now()).await?;
+    }
     backend.close().await?;
     Ok(
         json!({"restored":path,"head":manifest.head,"sameIdentity":same_identity,"originalKey":manifest.identity,"attachments":files.len()}),

@@ -61,11 +61,8 @@ impl Routes {
             .host
             .authenticate_request(header)
             .await
-            .map_err(|_| Error::Unauthenticated)?;
-        self.host
-            .admit(&identity)
-            .await
-            .map_err(|_| Error::Unauthenticated)?;
+            .map_err(refused)?;
+        self.host.admit(&identity).await.map_err(refused)?;
         Ok(identity)
     }
     async fn writer(&self, headers: &HeaderMap) -> Result<Subject> {
@@ -175,6 +172,13 @@ pub fn router(config: Routes) -> Router {
         .route("/attachments/{hash}", get(download))
         .route("/attachments/{hash}/download-target", get(target))
         .with_state(config)
+}
+/// Without the store, nobody can tell whether the caller is valid.
+fn refused(error: anyhow::Error) -> anyhow::Error {
+    match ph_api::store_unavailable(&error) {
+        Some(_) => error,
+        None => Error::Unauthenticated.into(),
+    }
 }
 type Reply = std::result::Result<Response, Failure>;
 struct Failure(anyhow::Error);

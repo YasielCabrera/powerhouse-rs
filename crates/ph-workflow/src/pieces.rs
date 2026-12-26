@@ -56,7 +56,7 @@ impl Access {
                     !route.is_empty()
                         && !matches!(
                             route.as_str(),
-                            "workflow" | "workflow-runtime" | "inspection-admin"
+                            "workflow" | "workflow-runtime" | "inspection-admin" | "identity-admin"
                         ),
                     "invalid workflow index route"
                 );

@@ -79,6 +79,8 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_RENOWN_CACHE_TTL_MS`, `CREDENTIAL_VERIFICATION_CACHE_TTL_MS` | `node.renown.cacheTtlMs` | How long an answer of the service counts |
 | `PH_RENOWN_CACHE_ENTRIES` | `node.renown.cacheEntries` | The most answers of the service to keep in memory |
 | `PH_RENOWN_PRIVATE_KEY` | | Secret. The application key as a JSON Web Key pair, in place of the key file in `node.dataDir` |
+| `PH_IDENTITY_STORE` | `node.identityStore` | `file` or `store`. [Where the account, the owner and the accepted credentials are](operations.md#keep-the-identity-in-the-store) |
+| `PH_ACCOUNT_CREDENTIAL` | | The signed credential of the account of this server as JSON, in place of the account in `node.dataDir` or in the store |
 | `ACCESS` | `authorization.access.mode` | `open` or `licensed` |
 | `VETRA_GATE_URL` | `authorization.access.gateUrl` | The address of the gate service |
 | `VETRA_GATE_TOKEN` | `authorization.access.gateTokenEnv` | Secret. The token for the gate service |
@@ -311,6 +313,7 @@ The store, the identity and the models. `ph-rs --config` and the desktop app rea
 | `node.catalog[].version` | text |  | The version to expect. |
 | `node.catalog[].digest` | text |  | The digest to expect. Another package is refused. |
 | `node.strictModels` | `true` or `false` | `false` | Refuse to start when stored documents need a model that is missing, or that changed in a way that can change stored results. |
+| `node.identityStore` | `file`, `store` |  | Where the server keeps its account, its owner and the credentials that it accepts. Without this setting, they are files in `dataDir`. The signing key and the key of the workflow secrets never get into the store. |
 | `node.actor` | text |  | The account that the application key acts for. Without proof of a sign-in, other peers do not accept it. |
 | `node.appName` | text | `"Switchboard"` | The name of this program in the credential of a sign-in. |
 | `node.chainId` | number | `1` | The chain of the accounts, as in `eip155:1`. |

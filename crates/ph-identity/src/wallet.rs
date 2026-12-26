@@ -229,14 +229,8 @@ impl Profile {
         Ok(Some(proof))
     }
     pub fn activate(&self, proof: &Value, app_did: &str, now: i64) -> Result<Claims> {
-        let claims = verify_credential(proof, now)?;
-        if claims.app_key != app_did {
-            return Err(IdentityError::Subject);
-        }
+        let claims = crate::records::check_account(proof, app_did, now)?;
         let data = serde_json::to_vec(proof).map_err(|_| IdentityError::Proof)?;
-        if data.len() as u64 > LIMIT {
-            return Err(IdentityError::Proof);
-        }
         LockedFile::acquire(&self.0)?.write(&data)?;
         Ok(claims)
     }
@@ -263,29 +257,28 @@ impl Profile {
         file.write(b"null")?;
         Ok(true)
     }
-    /// Merge with the file used by the TypeScript desktop credential keep.
-    pub fn share(&self, target: impl AsRef<Path>, now: i64) -> Result<Claims> {
-        let proof = self.read()?.ok_or(IdentityError::NotAdmitted)?;
-        let claims = verify_credential(&proof, now)?;
-        let id = format!(
-            "{}|{}|{}",
-            claims.address.to_lowercase(),
-            claims.chain_id,
-            claims.app_key
-        );
-        let file = LockedFile::acquire(target.as_ref())?;
-        let mut entries = match file.read(16 * 1024 * 1024)? {
-            Some(data) => serde_json::from_slice::<serde_json::Map<String, Value>>(&data)
-                .map_err(|_| IdentityError::Proof)?,
-            None => Default::default(),
-        };
-        if !entries.iter().all(|(key, value)| {
-            key.matches('|').count() == 2 && value["credentialSubject"]["id"].is_string()
-        }) {
-            return Err(IdentityError::Unavailable);
-        }
-        entries.insert(id, proof);
-        file.write(&serde_json::to_vec_pretty(&entries).map_err(|_| IdentityError::Proof)?)?;
-        Ok(claims)
+}
+/// Merge with the file used by the TypeScript desktop credential keep.
+pub fn share_credential(proof: &Value, target: impl AsRef<Path>, now: i64) -> Result<Claims> {
+    let claims = verify_credential(proof, now)?;
+    let id = format!(
+        "{}|{}|{}",
+        claims.address.to_lowercase(),
+        claims.chain_id,
+        claims.app_key
+    );
+    let file = LockedFile::acquire(target.as_ref())?;
+    let mut entries = match file.read(16 * 1024 * 1024)? {
+        Some(data) => serde_json::from_slice::<serde_json::Map<String, Value>>(&data)
+            .map_err(|_| IdentityError::Proof)?,
+        None => Default::default(),
+    };
+    if !entries.iter().all(|(key, value)| {
+        key.matches('|').count() == 2 && value["credentialSubject"]["id"].is_string()
+    }) {
+        return Err(IdentityError::Unavailable);
     }
+    entries.insert(id, proof.clone());
+    file.write(&serde_json::to_vec_pretty(&entries).map_err(|_| IdentityError::Proof)?)?;
+    Ok(claims)
 }

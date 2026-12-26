@@ -1,8 +1,9 @@
 use crate::directory::{Directory, Enrollment};
 use crate::{
     Claims, IdentityError, Result, TokenRules, bearer::Account, key::store::LockedFile,
-    verify_bearer, verify_credential,
+    stored::Stored, verify_bearer, verify_credential,
 };
+use ph_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -12,7 +13,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const MAX_REGISTRY_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_REGISTRY_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Binding {
@@ -30,6 +31,18 @@ fn normalized_address(address: &str) -> String {
     }
 }
 
+impl Binding {
+    pub(crate) fn claims(&self, expires_at: Option<i64>) -> Claims {
+        Claims {
+            address: self.address.clone(),
+            chain_id: self.chain_id,
+            network_id: self.network_id.clone(),
+            app_key: self.app_key.clone(),
+            expires_at,
+        }
+    }
+}
+
 impl From<&Claims> for Binding {
     fn from(claims: &Claims) -> Self {
         Self {
@@ -41,10 +54,23 @@ impl From<&Claims> for Binding {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Registry {
     pub(crate) grants: BTreeMap<Binding, Option<i64>>,
     pub(crate) directory: Directory,
+}
+
+impl Registry {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.grants.is_empty() && self.directory.empty()
+    }
+    /// Read the content of a registry file.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice::<Snapshot>(bytes)
+            .map_err(|_| IdentityError::Unavailable)?
+            .into_registry()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -64,13 +90,7 @@ impl Snapshot {
             grants: registry
                 .grants
                 .iter()
-                .map(|(key, expiry)| Claims {
-                    address: key.address.clone(),
-                    chain_id: key.chain_id,
-                    network_id: key.network_id.clone(),
-                    app_key: key.app_key.clone(),
-                    expires_at: *expiry,
-                })
+                .map(|(binding, expiry)| binding.claims(*expiry))
                 .collect(),
         }
     }
@@ -103,6 +123,7 @@ struct Parsed(Zeroizing<Vec<u8>>, Registry);
 enum Storage {
     Memory(Mutex<Registry>),
     Disk(PathBuf, Mutex<Option<Parsed>>),
+    Stored(Stored),
 }
 
 /// Local authority over which accounts a key may represent. Each disk-backed
@@ -110,12 +131,20 @@ enum Storage {
 /// It parses the file again only when the bytes differ from the last read. The
 /// time and size of a file cannot tell this: two changes can share both.
 /// Missing or malformed authority data never grants access.
+///
+/// A registry in a store is read into memory. Call [`Self::refresh`] before the
+/// first check of a request, and change it with [`Self::change`].
 #[derive(Clone)]
 pub struct Credentials(Arc<Storage>, pub(crate) Option<Arc<Enrollment>>);
 
 impl Default for Credentials {
     fn default() -> Self {
-        Self(Arc::new(Storage::Memory(Mutex::default())), None)
+        Self::from(Registry::default())
+    }
+}
+impl From<Registry> for Credentials {
+    fn from(registry: Registry) -> Self {
+        Self(Arc::new(Storage::Memory(Mutex::new(registry))), None)
     }
 }
 
@@ -126,12 +155,60 @@ impl Credentials {
             Arc::new(Storage::Disk(path.as_ref().to_path_buf(), Mutex::default())),
             None,
         );
-        storage.access(true, |_| ())?;
+        storage.edit(|_| ())?;
         Ok(storage)
     }
+    /// The registry in this store, with one record for each credential.
+    pub async fn in_store(store: Arc<dyn Store>) -> Result<Self> {
+        let stored = Stored::open(store).await?;
+        Ok(Self(Arc::new(Storage::Stored(stored)), None))
+    }
 
-    pub(crate) fn access<T>(&self, write: bool, f: impl FnOnce(&mut Registry) -> T) -> Result<T> {
+    /// See what other processes changed. The other forms do it in each check.
+    /// This reads one record of the store, and the store of the only writer
+    /// has that record in memory.
+    pub async fn refresh(&self) -> Result<()> {
         match self.0.as_ref() {
+            Storage::Stored(stored) => stored.refresh().await,
+            Storage::Memory(_) | Storage::Disk(..) => Ok(()),
+        }
+    }
+    /// Change the registry, wherever it is. In a store, `edit` gets a copy. All
+    /// that it changed there is saved with one commit, and nothing after an
+    /// error. If somebody else changed the store meanwhile, `edit` runs again.
+    pub async fn change<T, E: From<IdentityError>>(
+        &self,
+        edit: impl Fn(&Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        match self.0.as_ref() {
+            Storage::Stored(stored) => {
+                let edit = |registry| {
+                    let copy = Self(Self::from(registry).0, self.1.clone());
+                    let result = edit(&copy)?;
+                    Ok((result, copy.read(Registry::clone)?))
+                };
+                stored.change(edit).await
+            }
+            Storage::Memory(_) | Storage::Disk(..) => edit(self),
+        }
+    }
+    /// Whether a check can wait for a file.
+    pub fn blocks(&self) -> bool {
+        matches!(self.0.as_ref(), Storage::Disk(..))
+    }
+
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&Registry) -> T) -> Result<T> {
+        match self.0.as_ref() {
+            Storage::Stored(stored) => Ok(f(&stored.registry())),
+            Storage::Memory(_) | Storage::Disk(..) => self.access(false, |registry| f(registry)),
+        }
+    }
+    pub(crate) fn edit<T>(&self, f: impl FnOnce(&mut Registry) -> T) -> Result<T> {
+        self.access(true, f)
+    }
+    fn access<T>(&self, write: bool, f: impl FnOnce(&mut Registry) -> T) -> Result<T> {
+        match self.0.as_ref() {
+            Storage::Stored(_) => Err(IdentityError::Stored),
             Storage::Memory(registry) => {
                 let mut registry = registry.lock().map_err(|_| IdentityError::Unavailable)?;
                 Ok(f(&mut registry))
@@ -143,9 +220,7 @@ impl Credentials {
                 let mut current = match (file.read(MAX_REGISTRY_BYTES)?, last) {
                     (Some(bytes), Some(last)) if bytes == last.0 => last,
                     (Some(bytes), _) => {
-                        let registry = serde_json::from_slice::<Snapshot>(&bytes)
-                            .map_err(|_| IdentityError::Unavailable)?
-                            .into_registry()?;
+                        let registry = Registry::parse(&bytes)?;
                         Parsed(bytes, registry)
                     }
                     (None, _) if write => Parsed(Zeroizing::default(), Registry::default()),
@@ -171,7 +246,7 @@ impl Credentials {
     /// individual bearer. Do not auto-enroll a self-asserted bearer subject.
     pub fn grant(&self, claims: &Claims, expires_at: Option<i64>) -> Result<()> {
         claims.validate()?;
-        self.access(true, |registry| {
+        self.edit(|registry| {
             registry.grants.insert(claims.into(), expires_at);
         })
     }
@@ -184,8 +259,15 @@ impl Credentials {
         Ok(claims)
     }
 
+    /// Every binding that a grant approves, with its end.
+    pub fn grants(&self) -> Result<Vec<Claims>> {
+        self.read(|registry| {
+            let grants = registry.grants.iter();
+            grants.map(|(key, end)| key.claims(*end)).collect()
+        })
+    }
     pub fn revoke(&self, claims: &Claims) -> Result<bool> {
-        self.access(true, |registry| {
+        self.edit(|registry| {
             let count = registry
                 .directory
                 .invalidate(|entry| claims.same_binding(entry));
@@ -200,7 +282,7 @@ impl Credentials {
         next.app_key = new_app_key.into();
         next.validate()?;
         next.expires_at = self
-            .access(true, |registry| {
+            .edit(|registry| {
                 let deadline = registry.grants.remove(&claims.into())?;
                 registry
                     .directory
@@ -221,7 +303,7 @@ impl Credentials {
         app_key: Option<&str>,
     ) -> Result<usize> {
         let address = normalized_address(address);
-        self.access(true, |registry| {
+        self.edit(|registry| {
             let before = registry.grants.len();
             registry.grants.retain(|key, _| {
                 !(key.address == address
@@ -239,7 +321,7 @@ impl Credentials {
 
     /// Revoke every account binding of an app key, for example after a leak.
     pub fn invalidate_key(&self, app_key: &str) -> Result<usize> {
-        self.access(true, |registry| {
+        self.edit(|registry| {
             let before = registry.grants.len();
             registry.grants.retain(|key, _| key.app_key != app_key);
             before - registry.grants.len()
@@ -258,7 +340,7 @@ impl Credentials {
         {
             return Ok(false);
         }
-        self.access(false, |registry| {
+        self.read(|registry| {
             registry
                 .grants
                 .get(&claims.into())

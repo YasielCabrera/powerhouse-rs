@@ -367,6 +367,9 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
     if let Some(allowed) = boolean(read, "PH_ALLOW_TYPESCRIPT_DATABASE")? {
         config.node.allow_typescript_database = allowed;
     }
+    if let Some(form) = read("PH_IDENTITY_STORE") {
+        config.node.identity_store = form.parse().context("PH_IDENTITY_STORE is not valid")?;
+    }
     if let Some(limit) = positive(read, "MAX_SKIP_THRESHOLD")? {
         config.node.max_rewind = Some(limit.try_into()?);
     }

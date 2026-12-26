@@ -234,7 +234,7 @@ The two syncs surround a local write. The client can close between calls. Reuse 
 
 **A peer needs HTTPS, except on the same computer.** Two servers in one container network, where TLS ends at the edge, can use plain HTTP with `"allowInsecureHttp": true` in that peer. `node.drives[].remote` has the same setting, and `ph-rs sync` has `--allow-insecure-http`. Everybody on that network can then read the documents and the tokens of the connection, so the server logs a warning at each start. TypeScript accepts every address without a setting. The browser worker has no such setting: a page that was itself opened over plain HTTP can use peers over plain HTTP, and a page over HTTPS cannot.
 
-Run `ph-rs --data-dir client access-token --expiry 1h --audience team-server` for a short-lived GraphiQL credential. This also works while a server uses the data directory. The command prints only the token, so the value of the `Authorization` header is `Bearer` and then the token. Keep the value out of URLs, logs and screenshots. Run `ph-rs --data-dir server identity revoke '<wallet address>' '<app DID>'` to withdraw a local binding, including on a running server. `ph-rs logout` only ends the client session. Previously downloaded data remains on the device.
+Run `ph-rs --data-dir client access-token --expiry 1h --audience team-server` for a short-lived GraphiQL credential. This also works while a server uses the data directory. The command prints only the token, so the value of the `Authorization` header is `Bearer` and then the token. Keep the value out of URLs, logs and screenshots. Run `ph-rs --data-dir server identity revoke '<wallet address>' '<app DID>'` to withdraw a local binding, including on a running server. If the server has [its identity in the store](#keep-the-identity-in-the-store), add `--url` and `--token-env`. `ph-rs logout` only ends the client session. Previously downloaded data remains on the device.
 
 ### Sign in with a Renown service
 
@@ -303,6 +303,7 @@ Two settings of the `authorization` section help a server that only you can reac
 - The server writes the address to `owner.json` in the data directory before it answers the request, and reads it at each start. Later accounts do not change it.
 - A list in `authorization.admins` or `ADMINS` always wins. The file then has no effect and stays as it is.
 - To give the server to another account, stop it, delete `owner.json`, start it and sign in.
+- With [the identity in the store](#keep-the-identity-in-the-store), the owner is a record there.
 - The policy must be `ADMIN_ONLY` or `DOCUMENT_PERMISSIONS`. `server.publicUrl`, `server.trustForwardedHeaders` and `allowedHosts` are refused, because others could then reach the server through a proxy before you do. **The server cannot see a proxy or a tunnel that you do not configure**, so do not put one in front of it before you signed in.
 - `workflows`, `privacy` and `server.inspectionAdmin` still need an administrator in the settings. With `workflowRuntime` alone, workflows run after the restart that follows the claim.
 
@@ -397,6 +398,54 @@ A peer can send an action under an id that the document already has, with other 
 The server also skips a received operation that fails its own check, for example with a bad signature, a bad delegation or another time than its action. It applies the rest of the page and reports the operation. If the server does not trust the signer, the received operations of that document wait, because the credential can still arrive. All other documents continue. TypeScript skips only the refused operation. See [repair one document](#repair-one-document-of-a-channel).
 
 A server always enforces signatures. The TypeScript setting `signatureVerification: "log"`, which reports a bad signature and accepts the action, does not exist here.
+
+### Keep the identity in the store
+
+A server keeps its account, its owner and the credentials that it accepts in private files in `node.dataDir`. A host without a disk of its own loses them. With `"identityStore": "store"` in `node`, or `PH_IDENTITY_STORE=store`, they are records in the store of the documents, in SQLite, PostgreSQL or Hypercore. The default stays `file`, and an existing data directory works as before.
+
+**The keys never go into the store**, so a copy of the database does not contain them:
+
+| What | With `store` |
+| --- | --- |
+| Signing key | The variable `PH_RENOWN_PRIVATE_KEY`, or an `app-key.der` that is already there. The server never creates one, because it would lose it with its folder |
+| Secrets key of workflows | As before: `PH_WORKFLOWS_SECRETS_MASTER_KEY` or `secrets.key`. On a host without a disk, set the variable |
+| Account of the server | `identity login`, `identity bind` or `ph-rs login` write it to the store. `PH_ACCOUNT_CREDENTIAL` with the signed credential as JSON takes its place, also with files |
+| Accepted credentials, owner, kept offline credentials | In the store |
+
+Create a key pair with this command, and keep it with the secrets of your platform:
+
+```sh
+node -e 'const c=crypto.subtle;c.generateKey({name:"ECDSA",namedCurve:"P-256"},true,["sign","verify"]).then(async k=>console.log(JSON.stringify({publicKey:await c.exportKey("jwk",k.publicKey),privateKey:await c.exportKey("jwk",k.privateKey)})))'
+```
+
+**An existing server moves at its next start.** Stop it, add the setting and start it. It puts `credentials.json`, `member.json`, `owner.json` and `offline-credentials.json` into the store in one step, and renames them to `*.moved`. `app-key.der` stays where it is. If the store already has the identity of another server, the start stops and changes nothing. Delete the `.moved` files when the server works.
+
+**Only one process writes to a store**, so `ph-rs identity` and `ph-rs login` need a stopped server for a change. The commands that only read work at any time, except with Hypercore. Only one process can open its folder, so stop the server for them too, or ask it with `--url`. To change the accepted credentials of a server that runs, ask the server itself, as one of its administrators:
+
+```sh
+export ADMIN_TOKEN="$(ph-rs --data-dir admin access-token --expiry 1h)"
+ph-rs identity accepted --url https://team.example.org --token-env ADMIN_TOKEN
+ph-rs identity grant client.json --url https://team.example.org --token-env ADMIN_TOKEN
+ph-rs identity revoke '<wallet address>' '<app DID>' --url https://team.example.org --token-env ADMIN_TOKEN
+```
+
+These commands use the graph `/graphql/identity-admin`. Only a server with this setting has it, and not one that asks a remote Renown service. It accepts nobody but an administrator, so approve the first administrator before the first start:
+
+```sh
+PH_IDENTITY_STORE=store ph-rs --switchboard-config team.json identity grant admin.json
+```
+
+`ph-rs` needs the same settings as the server, because they name the store. Use `--switchboard-config`, or run the command in the folder of the server with `PH_IDENTITY_STORE` in the shell or in `.env`.
+
+- **A revoked credential is refused at the next request**, also by another process that reads the same store. The server compares one small record for that at each request. The server that writes to the store has this record in memory, so it does not ask the database. While the database does not answer and the record is not in memory, a request with a token gets the status 503 and the code `STORE_UNAVAILABLE`, not 401.
+- **To replace the signing key**, use the steps for keys in variables in [Replace a leaked key](#replace-a-leaked-key). `identity rotate` and `identity import-key` need the identity in files.
+- **A backup of the store contains these records.** They are signed public proofs and addresses, and no secrets. An older backup can accept a credential that you revoked later, so look at `identity accepted` after a restore and revoke it again.
+- **OAuth clients** in `workflowOauth` still name a file. The server also keeps the ID of the client in the store, and its secret encrypted, so a later start works without the file.
+- **The owner** of `ownerClaim` stays in the store. To give the server to another account, name that account in `authorization.admins`.
+
+**To go back to files**, stop the server, delete the `.moved` files and remove the setting. Before you start it again, sign in and approve the credentials again. A `.moved` file does not know what you revoked since. So the server does not start with files while there is only a `credentials.json.moved`, or while only the store has an identity.
+
+The desktop app always keeps its identity in files and refuses this setting.
 
 ### Key files on Windows
 
@@ -508,7 +557,7 @@ A server combines these layers. Each layer wins over the layers above it in the 
 | Shell | Environment variables |
 | Command-line options | See `ph-switchboard --help` |
 
-This applies to `ph-switchboard`, and to `ph-rs switchboard`, `run`, `dev`, `import-server`, `identity rotate`, `workflow secrets rotate` and every `ph-rs` command with `--switchboard-config`. `ph-rs run` and `ph-rs dev` read both project files from the project root, and the host file takes the place of the `--config` file. For the protocol, the storage and `reactor.workflows`, a host file also wins over `.env`, as in TypeScript. The variables of `.env` win over its [`config.switchboard`](#settings-of-a-host-file). `ph-switchboard` and these commands, except `run` and `dev`, also take the path of the `--config` file from `PH_SWITCHBOARD_CONFIG`. Other `ph-rs` commands and the desktop app read neither project file.
+This applies to `ph-switchboard`, and to `ph-rs switchboard`, `run`, `dev`, `import-server`, `identity rotate`, `workflow secrets rotate` and every `ph-rs` command with `--switchboard-config`. With `PH_IDENTITY_STORE` in the shell or in `.env`, it also applies to the commands for the documents, the store and the identity of a server. `ph-rs run` and `ph-rs dev` read both project files from the project root, and the host file takes the place of the `--config` file. For the protocol, the storage and `reactor.workflows`, a host file also wins over `.env`, as in TypeScript. The variables of `.env` win over its [`config.switchboard`](#settings-of-a-host-file). `ph-switchboard` and these commands, except `run` and `dev`, also take the path of the `--config` file from `PH_SWITCHBOARD_CONFIG`. Other `ph-rs` commands and the desktop app read neither project file.
 
 Inspect the environment before maintenance. A global `PH_DATA_DIR` can override the CLI's intended destination.
 
@@ -2118,7 +2167,7 @@ ph-rs --switchboard-config team.json identity login
 
 If a command stops in the middle, start the server or repeat the command. Either one finishes the change or drops it. The server then has the old key or the new key, never parts of both. A repeated command that only finished the change prints `"resumed": true`. After a crash, the store stays reserved for the stopped command for up to `node.leaseMs`, 30 seconds by default.
 
-**Keys in variables.** `identity rotate` cannot change `PH_RENOWN_PRIVATE_KEY`, and it does not list the protected documents in that case. Check them yourself. Then save the old credential as a proof for the history, create a key pair, put it into the variable, and remove the old identity:
+**Keys in variables.** `identity rotate` cannot change `PH_RENOWN_PRIVATE_KEY`, and it does not list the protected documents in that case. Check them yourself. The credential in `PH_ACCOUNT_CREDENTIAL` is only valid with the old key, so replace it together with the key. While this variable is set, the command refuses to replace a key in a file too. Save the old credential as a proof for the history, create a key pair, put it into the variable, and remove the old identity:
 
 ```sh
 ph-rs --switchboard-config team.json identity credential > old-credential.json
@@ -2134,7 +2183,7 @@ For the secrets key, keep the current key in `PH_WORKFLOWS_SECRETS_MASTER_KEY` a
 
 The new key does not stop the old one elsewhere. Do this on every server that trusted it, while that server runs:
 
-1. Revoke the old key with `ph-rs --data-dir <server> identity revoke '<wallet address>' '<old app DID>'`. If a Renown service manages the credentials, revoke the credential there.
+1. Revoke the old key with `ph-rs --data-dir <server> identity revoke '<wallet address>' '<old app DID>'`. For a server with [its identity in the store](#keep-the-identity-in-the-store), use `--url` instead of `--data-dir`. If a Renown service manages the credentials, revoke the credential there.
 2. Trust the new key. Run `identity credential` on the server with the new key, and `identity grant` with that file on the other server.
 3. Remove the old credential file from `node.issuedCredentials`, add the new one, and restart the server. Do this on your own server too, if it lists its own credential. Operations that a server already stores stay valid. A new server that starts without a backup needs the old file for them. See [Add a replica after a credential ended](#add-a-replica-after-a-credential-ended).
 4. Replace the old key in `authorization.purgeAuthorities`.
@@ -2166,7 +2215,7 @@ ph-rs --switchboard-config team.json backup ./snapshot
 The snapshot holds `manifest.json`, the logical store in `store.json` and all available attachment objects. The command streams and verifies bytes even for configured S3 or external file directories. A missing or corrupt object fails the operation. Treat the entire snapshot as sensitive. On Linux and macOS only your user can read a new snapshot folder. `restore` warns about one that every user can read. Checksums detect accidental corruption. Authenticate and protect the archive independently.
 
 1. Prepare a new server configuration named `recovery.json`. Set a **different, empty** data directory and attachment destination. Keep the model settings, including `node.examples` if the store has example documents. When using PostgreSQL, also point to a separate empty database and check for URL overrides in the environment. Leave peer connections and external effects off.
-2. To recover the original application identity, restore its private `app-key.der` using the deployment's key recovery procedure **before the first start**. Restore applicable `member.json`, `credentials.json`, keystore, historical proofs, approved packages, external databases and secret keys separately. Never start two independent writers using a cloned application identity. A rehearsal can use a new key.
+2. To recover the original application identity, restore its private `app-key.der` using the deployment's key recovery procedure **before the first start**. Restore applicable `member.json`, `credentials.json`, keystore, historical proofs, approved packages, external databases and secret keys separately. With [the identity in the store](#keep-the-identity-in-the-store), the snapshot already has the account and the accepted credentials. With another signing key, `restore` leaves the account out, because its credential belongs to the first key. Never start two independent writers using a cloned application identity. A rehearsal can use a new key.
 3. Run the recovery commands below. The CLI verifies snapshot integrity, all file digests and a replay on a temporary store before importing the database. It refuses an occupied store. During a retry it revalidates any existing attachment before using it. `sameIdentity: false` means a different signing DID. Re-enroll a replacement identity before reconnecting.
 4. Compare authorized reads, drive memberships, held work, file bytes and the reported head. Reconcile outboxes and pending processors before enabling external effects. Old backups may contain data since purged. Apply current erasure records before restoring access.
 

@@ -521,6 +521,10 @@ async fn authenticate(State(host): State<Host>, mut request: Request, next: Next
         Err(error) if error.to_string() == ph_api::gate::NO_LICENCE => {
             return rpc_failure(StatusCode::FORBIDDEN, "FORBIDDEN", ph_api::gate::NO_LICENCE);
         }
+        Err(error) if let Some(reason) = ph_api::store_unavailable(&error) => {
+            let status = StatusCode::SERVICE_UNAVAILABLE;
+            return rpc_failure(status, ph_api::STORE_UNAVAILABLE, reason);
+        }
         Err(_) => {
             let message = if headers.contains_key(AUTHORIZATION) {
                 "Authentication failed. The token is invalid, expired or for another server. `ph-rs access-token` prints a new one."

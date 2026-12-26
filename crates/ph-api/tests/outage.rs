@@ -107,3 +107,46 @@ async fn a_new_document_appears_with_its_owner_after_a_lost_answer() -> Result<(
     assert!(!stored.can_manage(id, Some(GUEST)));
     Ok(())
 }
+
+/// A client that gets 401 throws its sign-in away. So an outage must say that
+/// nobody could check it.
+#[tokio::test]
+async fn an_outage_is_not_an_answer_about_a_credential() -> Result<()> {
+    let store = Outage::new();
+    let credentials = Credentials::in_store(store.clone()).await?;
+    let app = AppKey::generate();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let claims = Claims {
+        address: OWNER.into(),
+        app_key: app.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    credentials.change(|all| all.grant(&claims, None)).await?;
+    let auth = Authorization::new(AuthorizationPolicy::AdminOnly, [OWNER.into()], false);
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let host = Host::new(reactor, auth, credentials.clone());
+    let api = ph_api::ApiBuilder::new(host).build()?;
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/graphql", socket.local_addr()?);
+    tokio::spawn(axum::serve(socket, ph_api::router(api)).into_future());
+    let token = app.bearer(OWNER, "eip155", 1, now, 120, None)?;
+    let client = reqwest::Client::new();
+    let ask = async || -> Result<(u16, String)> {
+        let request = client.post(&url).header("authorization", &token);
+        let request = request.json(&serde_json::json!({"query":"{__typename}"}));
+        let answer = request.send().await?;
+        Ok((answer.status().as_u16(), answer.text().await?))
+    };
+    assert_eq!(ask().await?.0, 200);
+    store.down.store(true, SeqCst);
+    let (status, body) = ask().await?;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("STORE_UNAVAILABLE"), "{body}");
+    store.down.store(false, SeqCst);
+    assert_eq!(ask().await?.0, 200);
+    credentials.change(|all| all.revoke(&claims)).await?;
+    assert_eq!(ask().await?.0, 401);
+    Ok(())
+}

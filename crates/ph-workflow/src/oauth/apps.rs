@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::Map;
-use std::path::{Path, PathBuf};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 /// Deployment-only client registrations. Client secrets live in files and in
 /// the local encrypted vault. They never enter a workflow definition.
@@ -50,6 +53,10 @@ pub struct Settings {
     pub apps: Vec<App>,
     /// The connections that an account can authorize.
     pub connections: Vec<Connection>,
+    /// Keep the IDs of the clients in the store too, so that a later start
+    /// works without their files. The host sets it.
+    #[serde(skip)]
+    pub keep_clients: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -237,10 +244,14 @@ pub(super) struct Registration {
     pub mode: &'static str,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Client {
     client_id: String,
     label: Option<String>,
 }
+/// The clients of an earlier start. Their secrets are in the vault.
+const KEPT: &str = "identity.oauth-clients";
 pub(super) struct Publisher {
     desktop: Option<Client>,
     web: Option<Client>,
@@ -266,19 +277,25 @@ impl Publisher {
         );
         Ok(())
     }
-    pub async fn load(app: App, vault: &Vault) -> Result<Self> {
+    /// With `kept`, a client whose file is gone comes from this store.
+    pub async fn load(app: App, vault: &Vault, kept: Option<&dyn Store>) -> Result<Self> {
         async fn load_client(
             path: Option<PathBuf>,
             id: &str,
             kind: &str,
             vault: &Vault,
+            kept: Option<&dyn Store>,
         ) -> Result<Option<Client>> {
             let Some(path) = path else { return Ok(None) };
-            let bytes = zeroize::Zeroizing::new(
-                tokio::fs::read(&path)
-                    .await
-                    .context("cannot read OAuth client file")?,
-            );
+            let key = format!("{id}:{kind}");
+            let bytes = match tokio::fs::read(&path).await {
+                Err(error) if error.kind() == ErrorKind::NotFound && kept.is_some() => {
+                    let kept = kept.expect("checked").get(KEPT, &key).await?.value;
+                    let kept = kept.context("there is no OAuth client file, and the store has no client of an earlier start")?;
+                    return Ok(Some(serde_json::from_value(kept)?));
+                }
+                read => zeroize::Zeroizing::new(read.context("cannot read OAuth client file")?),
+            };
             ensure!(bytes.len() <= 1024 * 1024, "OAuth client file too large");
             let v: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| anyhow::anyhow!("invalid OAuth client file"))?;
@@ -309,14 +326,23 @@ impl Publisher {
                 ensure!(kind == "desktop", "web OAuth client requires a secret");
                 vault.set(&label, None, None).await?;
             }
-            Ok(Some(Client {
+            let client = Client {
                 client_id,
                 label: secret.map(|_| label),
-            }))
+            };
+            if let Some(store) = kept {
+                let (found, client) = (store.get(KEPT, &key).await?.value, json!(client));
+                if found.as_ref() != Some(&client) {
+                    let mut commit = Commit::default();
+                    commit.put(KEPT, &key, client);
+                    store.commit(commit).await?;
+                }
+            }
+            Ok(Some(client))
         }
         Ok(Self {
-            desktop: load_client(app.clients.desktop, &app.id, "desktop", vault).await?,
-            web: load_client(app.clients.web, &app.id, "web", vault).await?,
+            desktop: load_client(app.clients.desktop, &app.id, "desktop", vault, kept).await?,
+            web: load_client(app.clients.web, &app.id, "web", vault, kept).await?,
             relay: app.relay,
             token_hosts: app.token_hosts,
         })
@@ -370,5 +396,35 @@ mod tests {
         ] {
             assert!(!accepts(host), "{host}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_kept_client_works_without_its_file() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("web.json");
+        let store: Arc<dyn Store> = Arc::new(ph_store::MemoryStore::default());
+        let vault = Vault::open(store.clone(), ph_secrets::MasterKey::generate()).await?;
+        let load = async |keep: bool| {
+            let app = json!({"id":"mail","clients":{"web":file},"tokenHosts":[]});
+            let kept = keep.then_some(store.as_ref());
+            Publisher::load(serde_json::from_value(app)?, &vault, kept).await
+        };
+        assert!(load(true).await.is_err(), "there is no client yet");
+        let client = json!({"web":{"client_id":"one","client_secret":"hidden-value"}});
+        std::fs::write(&file, client.to_string())?;
+        load(true).await?;
+        std::fs::remove_file(&file)?;
+        assert!(load(false).await.is_err(), "a file is still needed");
+        let callback = Url::parse("https://app.example/callback")?;
+        let publisher = load(true).await?;
+        let found = publisher.registration(&callback, "https://mail.example/token");
+        let found = found.context("no client")?;
+        assert_eq!(found.client_id, "one");
+        let label = found.secret_label.context("no secret")?;
+        let (_, secret) = vault.setting(&label).await?.context("no secret")?;
+        assert_eq!(secret.expose(), "hidden-value");
+        let kept = store.get(KEPT, "mail:web").await?.value;
+        assert!(!kept.context("no record")?.to_string().contains("hidden"));
+        Ok(())
     }
 }

@@ -57,57 +57,69 @@ impl Subgraph for Directory {
         ctx.valid()?;
         let directory = self.0.clone();
         let caller = ctx.user().cloned();
-        tokio::task::spawn_blocking(move || {
-            let now = chrono::Utc::now();
-            let args = request.arguments;
-            let input = &args["input"];
-            Ok(match request.field.as_str() {
-                "renownCredentials" => {
-                    let records = directory.records(
-                        required(input, "ethAddress")?,
-                        required(input, "did")?,
-                        input["includeRevoked"].as_bool().unwrap_or_default(),
-                    )?;
-                    Value::Array(records.into_iter().map(row).collect())
-                }
-                "renownUsers" => {
-                    let accounts: Vec<String> =
-                        serde_json::from_value(input["ethAddresses"].clone())?;
-                    serde_json::to_value(directory.profiles(&accounts)?)?
-                }
-                "renown_issueCredential" => {
-                    ensure!(
-                        ["username", "userImage", "userDocId"]
-                            .iter()
-                            .all(|k| args[*k].is_null()),
-                        "update a profile with renown_upsertProfile"
-                    );
-                    let mut proof = input.clone();
-                    let obj = proof.as_object_mut().context("invalid credential")?;
-                    let context = obj.remove("context").context("missing issuer context")?;
-                    obj.insert("@context".into(), context);
-                    Value::String(directory.issue(proof, now.timestamp())?)
-                }
-                "renown_upsertProfile" => {
-                    let update = ProfileUpdate {
-                        username: string(&args, "username"),
-                        user_image: string(&args, "userImage"),
-                    };
-                    Value::String(directory.upsert_profile(
-                        required(&args, "address")?,
-                        update,
-                        method(caller.as_ref(), &args)?,
-                        now.timestamp_millis(),
-                    )?)
-                }
-                "renown_revokeCredential" => Value::Bool(directory.revoke_issued(
-                    required(&args, "credentialId")?,
-                    method(caller.as_ref(), &args)?,
-                    now.timestamp_millis(),
-                )?),
-                _ => bail!("unknown Renown field"),
-            })
-        })
-        .await?
+        if directory.blocks() {
+            let answer = move || answer(&directory, &request, caller.as_ref());
+            return tokio::task::spawn_blocking(answer).await?;
+        }
+        if request.parent_type == "Query" {
+            directory.refresh().await?;
+            return answer(&directory, &request, caller.as_ref());
+        }
+        let edit = |directory: &Credentials| answer(directory, &request, caller.as_ref());
+        directory.change(edit).await
     }
+}
+fn answer(
+    directory: &Credentials,
+    request: &FieldRequest,
+    caller: Option<&Claims>,
+) -> Result<Value> {
+    let now = chrono::Utc::now();
+    let args = &request.arguments;
+    let input = &args["input"];
+    Ok(match request.field.as_str() {
+        "renownCredentials" => {
+            let records = directory.records(
+                required(input, "ethAddress")?,
+                required(input, "did")?,
+                input["includeRevoked"].as_bool().unwrap_or_default(),
+            )?;
+            Value::Array(records.into_iter().map(row).collect())
+        }
+        "renownUsers" => {
+            let accounts: Vec<String> = serde_json::from_value(input["ethAddresses"].clone())?;
+            serde_json::to_value(directory.profiles(&accounts)?)?
+        }
+        "renown_issueCredential" => {
+            ensure!(
+                ["username", "userImage", "userDocId"]
+                    .iter()
+                    .all(|k| args[*k].is_null()),
+                "update a profile with renown_upsertProfile"
+            );
+            let mut proof = input.clone();
+            let obj = proof.as_object_mut().context("invalid credential")?;
+            let context = obj.remove("context").context("missing issuer context")?;
+            obj.insert("@context".into(), context);
+            Value::String(directory.issue(proof, now.timestamp())?)
+        }
+        "renown_upsertProfile" => {
+            let update = ProfileUpdate {
+                username: string(args, "username"),
+                user_image: string(args, "userImage"),
+            };
+            Value::String(directory.upsert_profile(
+                required(args, "address")?,
+                update,
+                method(caller, args)?,
+                now.timestamp_millis(),
+            )?)
+        }
+        "renown_revokeCredential" => Value::Bool(directory.revoke_issued(
+            required(args, "credentialId")?,
+            method(caller, args)?,
+            now.timestamp_millis(),
+        )?),
+        _ => bail!("unknown Renown field"),
+    })
 }

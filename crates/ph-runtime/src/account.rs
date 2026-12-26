@@ -43,10 +43,18 @@ impl Config {
     }
     pub fn activate(&self, key: &AppKey, proof: &Value) -> Result<Claims> {
         ensure!(!self.memory, "sign-in requires a persistent profile");
+        self.in_files()?;
+        self.owns_account()?;
         self.check_binding(key, &verify_credential(proof, now())?)?;
         self.profile()
             .activate(proof, key.did(), now())
             .map_err(Into::into)
+    }
+    /// Remove the account of the file. The app key and its own account stay.
+    pub fn deactivate(&self) -> Result<()> {
+        self.in_files()?;
+        self.owns_account()?;
+        Ok(self.profile().deactivate()?)
     }
     pub fn delegate(&self, key: &AppKey, wallet: &Wallet, days: u32) -> Result<Value> {
         Ok(wallet.delegate(key.did(), &self.app_name, self.chain_id.into(), days)?)
@@ -72,7 +80,7 @@ impl Config {
         let cancel = session.clone();
         let identity = self.signing_identity(key, account);
         let expires = account.expires_at;
-        let member = (!self.memory).then(|| self.profile_path());
+        let member = self.watches_account().then(|| self.profile_path());
         let stamp = || {
             member
                 .as_ref()
@@ -116,7 +124,7 @@ impl Runtime {
     /// the app key and versioned remote history are independent.
     pub fn sign_out(&mut self) -> Result<()> {
         if !self.config.memory {
-            self.config.profile().deactivate()?;
+            self.config.deactivate()?;
         }
         self.switch_account(self.config.local_account(&self.key));
         Ok(())
@@ -135,7 +143,7 @@ impl Runtime {
         let before = self.config.profile().read()?;
         match proof {
             Some(proof) => drop(self.config.activate(&self.key, proof)?),
-            None => self.config.profile().deactivate()?,
+            None => self.config.deactivate()?,
         }
         let parts = &self.parts;
         let builder = Builder {
@@ -150,6 +158,7 @@ impl Runtime {
             trust: parts.trust.clone(),
             wait: Default::default(),
             installed,
+            trial: false,
         };
         let opened = builder.open().await;
         if opened.is_err() {
@@ -180,10 +189,10 @@ impl Runtime {
     }
 }
 impl Config {
-    /// A token of the identity in the data directory. It does not open the
-    /// store, so it also works while a server uses this directory.
-    pub fn bearer(&self, lifetime: u64, audience: Option<&str>) -> Result<String> {
-        let (key, account) = self.identity()?;
+    /// A token of the identity of this server. It also works while the server
+    /// runs.
+    pub async fn bearer(&self, lifetime: u64, audience: Option<&str>) -> Result<String> {
+        let (key, account) = self.current_identity().await?;
         bearer(&key, &account, lifetime, audience)
     }
 }

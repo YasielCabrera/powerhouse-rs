@@ -44,8 +44,9 @@ impl Manager {
         settings.validate()?;
         let mut issuers = BTreeMap::new();
         let strict = !settings.apps.is_empty();
+        let kept = settings.keep_clients.then_some(store.as_ref());
         for app in settings.apps {
-            issuers.insert(app.id.clone(), Publisher::load(app, &vault).await?);
+            issuers.insert(app.id.clone(), Publisher::load(app, &vault, kept).await?);
         }
         let path = format!("{prefix}{CALLBACK}");
         let callback = match public_url {

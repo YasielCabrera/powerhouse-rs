@@ -518,11 +518,12 @@ impl Default for Access {
 }
 impl Access {
     /// With `owner_claim`, the owner of an earlier start is the administrator.
-    pub(crate) fn with_owner(&self, file: &Path) -> Result<Self> {
+    pub(crate) async fn with_owner(&self, records: &ph_identity::Records) -> Result<Self> {
         let mut settings = self.clone();
         if self.owner_claim && self.admins.is_empty() {
-            let owner = ph_identity::local_owner(file)
-                .with_context(|| format!("could not read the owner in {}", file.display()))?;
+            let owner = records.owner().await.with_context(|| {
+                format!("could not read the owner in {}", records.owner_place())
+            })?;
             if owner.is_none() {
                 tracing::warn!(
                     "this server has no administrator. The first verified account becomes its administrator"
