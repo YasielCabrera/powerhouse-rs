@@ -40,6 +40,7 @@ async fn an_idle_processor_leaves_the_store_alone() -> Result<()> {
         // It settles after the first step.
         tokio::time::sleep(Duration::from_secs(1)).await;
         store.take();
+        store.take_reads();
         store.commits.store(0, SeqCst);
         tokio::time::sleep(Duration::from_secs(10)).await;
         let spent = store.take();
@@ -49,6 +50,7 @@ async fn an_idle_processor_leaves_the_store_alone() -> Result<()> {
             bytes: 0,
         };
         assert_eq!(spent, nothing);
+        assert_eq!(store.take_reads(), 0);
         store.commits.store(usize::MAX, SeqCst);
         // It still reacts at once.
         let file = client.create_named(FILE, "File").await?.key();

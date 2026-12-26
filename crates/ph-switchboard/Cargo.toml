@@ -60,7 +60,7 @@ s3 = ["ph-attachments/s3"]
 mimalloc.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "net", "process"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "test-util"] }
 # It reads the settings types for docs/settings.md.
 syn = { version = "2", features = ["full"] }
 async-trait.workspace = true
