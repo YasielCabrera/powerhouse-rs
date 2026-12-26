@@ -936,6 +936,9 @@ async fn the_processor_context_reads_everything_and_changes_nothing_more() -> Re
         let error = &answer["errors"][0];
         let error = json!({"message": error["message"], "code": error["extensions"]["code"]});
         assert_eq!(error, missing);
+        let deep = format!("{{a(b:{}1{})}}", "[".repeat(200), "]".repeat(200));
+        let refused = server.query_index("r", &deep, &Value::Null).await;
+        assert!(refused.unwrap_err().to_string().contains("nested levels"));
     }
     Ok(())
 }

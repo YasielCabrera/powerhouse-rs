@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "async_graphql_parser::parse_query", reason = "it overflows the stack on nested text, use `ph_api::parse_query`" },
+    { path = "async_graphql_parser::parse_schema", reason = "it overflows the stack on nested text, use `parse_schema` of `ph-api`" },
+    { path = "async_graphql::Request::parsed_query", reason = "it overflows the stack on nested text, use `parse` in `text.rs` of `ph-api`" },
+]

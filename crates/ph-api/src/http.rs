@@ -468,7 +468,7 @@ async fn execute(
 fn creating_drive(request: &mut Request, id: &str) -> bool {
     use async_graphql_parser::types::{OperationType, Selection};
     let (variables, chosen) = (request.variables.clone(), request.operation_name.clone());
-    let Ok(doc) = crate::weight::parse(request) else {
+    let Ok(doc) = crate::text::parse(request) else {
         return false;
     };
     let mut selected = doc.operations.iter().filter(|(name, _)| {

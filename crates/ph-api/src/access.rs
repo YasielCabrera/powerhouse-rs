@@ -728,7 +728,7 @@ impl RequestContext {
             !route.is_empty() && allowed.contains(route),
             "index not granted"
         );
-        let document = async_graphql_parser::parse_query(query)?;
+        let document = crate::parse_query(query).map_err(|error| anyhow::anyhow!(error.message))?;
         let mut operations = document.operations.iter();
         ensure!(
             operations

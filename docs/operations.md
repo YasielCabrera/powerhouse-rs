@@ -1382,6 +1382,7 @@ Other limits have their own place:
 | Attachments without a document | `attachments.unusedDays` or `PH_ATTACHMENT_UNUSED_DAYS`. Off (`0`) by default. See [Remove unused attachments](#remove-unused-attachments) |
 | Workflow webhook with its body, headers and query | `workflowLimits.inputBytes` |
 | Package route without `maxBodyBytes` | 1 MiB, as in TypeScript. Routes with `body: "stream"` have no limit |
+| Nested `{`, `[` and `(` in the text of a GraphQL document | 64. A deeper document gets `QUERY_TOO_COMPLEX` before it is parsed. The schema of a package has the same limit and is refused with an error. Brackets in strings and comments do not count. Send deeper values as variables |
 | Actions in one MCP call | 256 |
 | Size of one job, jobs that wait and the time of a read | [`node.limits`](#job-and-model-limits) |
 | Memory, time and message size of a package model | [`node.modelLimits`](#job-and-model-limits) |
