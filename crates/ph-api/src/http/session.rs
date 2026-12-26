@@ -62,8 +62,15 @@ pub struct Close {
     pub reason: Cow<'static, str>,
 }
 impl Close {
+    /// The most bytes of a reason that fit into a close frame.
+    const LONGEST: usize = 123;
+    /// A longer reason is cut, because no socket would send it.
     pub fn new(code: u16, reason: impl Into<Cow<'static, str>>) -> Self {
-        let reason = reason.into();
+        let mut reason = reason.into();
+        if reason.len() > Self::LONGEST {
+            let end = reason.floor_char_boundary(Self::LONGEST);
+            reason.to_mut().truncate(end);
+        }
         Self { code, reason }
     }
 }
@@ -493,6 +500,24 @@ mod tests {
         );
         let again = shown(session.receive(INIT.as_bytes()));
         assert_eq!(again, ["close 4429 Too many initialisation requests."]);
+    }
+
+    #[test]
+    fn the_reason_of_a_close_fits_into_its_frame() {
+        let reason = |text: String| Close::new(1002, text).reason.into_owned();
+        assert_eq!(reason("a".repeat(123)), "a".repeat(123));
+        assert_eq!(reason("a".repeat(124)), "a".repeat(123));
+        // The last sign has two bytes and starts at the last place.
+        assert_eq!(reason("a".repeat(122) + "éé"), "a".repeat(122));
+
+        // The error of the parser repeats what the client sent.
+        let unknown = format!(r#"{{"type":"{}"}}"#, "é".repeat(200));
+        let outputs = Session::new(Transport, 8).receive(unknown.as_bytes());
+        let [Output::Close(Some(close))] = &outputs[..] else {
+            panic!("{outputs:?}");
+        };
+        assert_eq!(close.code, 1002);
+        assert!((120..=123).contains(&close.reason.len()), "{close:?}");
     }
 
     #[test]
