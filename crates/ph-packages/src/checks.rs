@@ -8,8 +8,9 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 /// A start can wait for another server for hours. A check is not for so long.
 const START: Duration = Duration::from_secs(120);

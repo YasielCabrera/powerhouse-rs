@@ -1,8 +1,15 @@
 //! One startup and recovery path for native applications, CLI and Switchboard.
 //! Server transport is deliberately outside the embedded runtime.
+//!
+//! A native program starts with `Builder::open`: it reads the files, opens the
+//! database and takes the writer lease. Then it calls [`Runtime::assemble`],
+//! which is also the start of a host without a disk or processes. Such a host
+//! leaves the feature `native` out and makes the [`Parts`] itself.
 mod authority;
 pub use authority::{Renown, Source as RenownSource};
 mod account;
+mod assemble;
+pub use assemble::Parts;
 pub mod drives;
 pub use drives::{DriveDeclaration, DriveReport, RemoteDrive, SharingType};
 mod identity;
@@ -10,47 +17,60 @@ pub use identity::IdentityStore;
 mod limits;
 pub use limits::Limits;
 mod management;
-pub use ph_identity::{Profile, Wallet, verify_credential, verify_issued_credential};
+#[cfg(feature = "native")]
+pub use ph_identity::{Profile, Wallet};
+pub use ph_identity::{verify_credential, verify_issued_credential};
 mod network;
+#[cfg(feature = "native")]
+mod open;
+#[cfg(feature = "native")]
+pub use open::Builder;
+#[cfg(feature = "native")]
 mod owner;
-pub use owner::{StoreInUse, Writer};
+#[cfg(feature = "native")]
+pub use owner::StoreInUse;
+#[cfg(feature = "native")]
 mod records;
 mod registry;
+#[cfg(feature = "native")]
 mod rotation;
+#[cfg(feature = "native")]
 mod shutdown;
+#[cfg(feature = "native")]
 pub use shutdown::{shutdown_signal, unless_stopped};
+#[cfg(feature = "native")]
 mod storage;
+mod writer;
 use anyhow::{Result, ensure};
 pub use management::{
     Approval, Approved, Available, Development, Installed, PackageChange, PackageInUse,
     PackageManager,
 };
-pub use network::{Peer, PeerSession, SyncReport};
-pub use ph_attachments::{self as attachments, TransferMode};
+pub use network::Peer;
+#[cfg(feature = "native")]
+pub use network::{PeerSession, SyncReport};
+pub use ph_attachment_sync::TransferMode;
+#[cfg(feature = "native")]
+pub use ph_attachments as attachments;
 pub use ph_identity::{AppKey, Claims, Credentials};
-use ph_identity::{IssuedCredentials, private};
 pub use ph_packages::{ModelLimits, PackageLimits};
 pub use ph_reactor::keyframes::Settings as KeyframeSettings;
+use ph_rt::time::{SystemTime, UNIX_EPOCH};
 pub use ph_sdk::{self as sdk, CancellationToken, Client, Reactor, Registry};
 pub use ph_sdk::{FeatureFlags, Protocol, ReplayOptions};
 pub use ph_store::{Snapshot, Store};
 pub use registry::{Catalog, Packages, load_packages};
+#[cfg(feature = "native")]
 pub use rotation::{Rotation, StoppedStore};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::watch;
-
-/// The key pair that signs for this process, in place of the stored key.
-const KEY_ENV: &str = "PH_RENOWN_PRIVATE_KEY";
-/// The signed credential of the own account, in place of the stored one.
-const ACCOUNT_ENV: &str = "PH_ACCOUNT_CREDENTIAL";
+pub use writer::Writer;
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -324,29 +344,6 @@ impl Config {
         );
         Ok(())
     }
-    /// Create the data directory if it is missing. Git ignores a new one,
-    /// because it holds signing keys.
-    pub fn directory(&self) -> Result<()> {
-        self.refuse_foreign_folder()?;
-        if !self.memory && !self.data_dir.exists() {
-            private::create_folder(&self.data_dir)?;
-            match std::fs::File::create_new(self.data_dir.join(".gitignore")) {
-                Ok(mut file) => file.write_all(b"*\n")?,
-                // Another process created the directory at the same time.
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        if let Some(folder) = self.documents.as_ref().filter(|_| !self.memory) {
-            private::create_folder(folder)?;
-        }
-        // The folder of a volume or of a user can belong to somebody else, so
-        // its permissions stay.
-        if cfg!(windows) && !self.memory {
-            private::warn_exposed(&self.data_dir, "the documents");
-        }
-        Ok(())
-    }
     /// The folder with the keys of this server, unless its store can also
     /// serve another folder.
     pub fn local_keys(&self) -> Option<&Path> {
@@ -374,78 +371,19 @@ pub struct Runtime {
     pub key: AppKey,
     pub account: Claims,
     pub config: Config,
-    /// Each function that holds a runtime needs room for it on the stack.
-    parts: Box<Parts>,
-    owner: owner::Owner,
+    /// Only `Builder::open` has it. Each function that holds a runtime needs
+    /// room for it on the stack.
+    #[cfg(feature = "native")]
+    native: Option<Box<open::Native>>,
+    writing: writer::Writing,
     session: CancellationToken,
-    cleanup: Cleanup,
-}
-
-/// What a runtime was built with, to open another store in the same way.
-struct Parts {
-    config: Config,
-    registry: Registry,
-    loader: ph_packages::PackageLoader,
-    reactor: ph_reactor::Config,
-    trust: Option<Arc<dyn ph_sdk::reactor::SignerTrust>>,
 }
 
 /// What a server prints when `Runtime::lost` ends it.
 pub const LOST: &str = "the writer lease of the store is lost, and another process can have it. The log tells more. Start this server again";
 
-/// Deletes expired job receipts while the runtime is open, and runs the jobs
-/// that an outage of the store interrupted. Dropping it asks the task to stop
-/// before the next commit, never inside one.
-struct Cleanup {
-    task: tokio::task::JoinHandle<()>,
-    stop: CancellationToken,
-}
-impl Cleanup {
-    const FIRST: Duration = Duration::from_secs(60);
-    const INTERVAL: Duration = Duration::from_secs(60 * 60);
-
-    fn start(
-        reactor: Reactor,
-        mut regained: watch::Receiver<u64>,
-        session: &CancellationToken,
-    ) -> Self {
-        let stop = session.child_token();
-        let stopped = stop.clone();
-        let task = tokio::spawn(async move {
-            let mut next = tokio::time::Instant::now() + Self::FIRST;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = stopped.cancelled() => return,
-                    _ = tokio::time::sleep_until(next) => {}
-                    Ok(()) = regained.changed() => {
-                        if let Err(e) = reactor.recover().await {
-                            tracing::warn!("accepted writes still wait after the outage: {e:#}");
-                            if ph_sdk::reactor::is_outage(&e) {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                                regained.mark_changed();
-                            }
-                        }
-                        continue;
-                    }
-                }
-                match reactor.prune_receipts(|| stopped.is_cancelled()).await {
-                    Ok(0) => {}
-                    Ok(count) => tracing::debug!(count, "deleted expired job receipts"),
-                    Err(e) => tracing::warn!("expired job receipts were not deleted: {e:#}"),
-                }
-                next = tokio::time::Instant::now() + Self::INTERVAL;
-            }
-        });
-        Self { task, stop }
-    }
-}
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
-}
 impl Runtime {
+    #[cfg(feature = "native")]
     pub async fn open(config: Config) -> Result<Self> {
         Builder::new(config).open().await
     }
@@ -458,17 +396,17 @@ impl Runtime {
     /// Cancelled when this process may not write any more. An outage of the
     /// store alone does not cancel it: see `Store::writable`.
     pub fn lost(&self) -> CancellationToken {
-        self.owner.lost()
+        self.writing.lost.clone()
     }
     /// Changes after each outage that this process survived. A commit without
     /// an answer can have reached the store, so read caches again.
     pub fn regained(&self) -> watch::Receiver<u64> {
-        self.owner.regained()
+        self.writing.regained.clone()
     }
     /// Changes when this process loses its store or has it again. The last
     /// value stays after [`Self::lost`].
     pub fn writer(&self) -> watch::Receiver<Writer> {
-        self.owner.state()
+        self.writing.state.clone()
     }
     pub fn bearer(&self, duration: u64, audience: Option<&str>) -> Result<String> {
         self.token_provider(duration, audience.map(str::to_owned))()
@@ -479,268 +417,54 @@ impl Runtime {
     }
     /// As [`Runtime::close`], but leave the accepted writes that need longer
     /// than `limit` in the store. They run at the next start.
-    pub async fn close_within(mut self, limit: Duration) -> Result<()> {
-        self.session.cancel();
-        let _ = (&mut self.cleanup.task).await;
+    pub async fn close_within(self, limit: Duration) -> Result<()> {
+        let Self {
+            client,
+            authority,
+            session,
+            #[cfg(feature = "native")]
+            native,
+            ..
+        } = self;
+        session.cancel();
+        #[cfg(feature = "native")]
+        let owner = match native {
+            Some(native) => Some(native.stop().await),
+            None => None,
+        };
+        let reactor = client.reactor();
         // Without a store, this would only delay the stop.
-        let drained = if self.store().writable() {
-            let reactor = self.reactor().clone();
+        let drained = if reactor.store().writable() {
+            let running = reactor.clone();
+            let stop = CancellationToken::new();
+            let stopped = stop.clone();
             // A task of its own, because a long reducer does not yield.
-            let mut writes = tokio::spawn(async move { reactor.finish().await });
-            match tokio::time::timeout(limit, &mut writes).await {
+            let writes = ph_rt::spawn(async move {
+                let writes = stopped.run_until_cancelled(running.finish());
+                writes.await.unwrap_or(Ok(0))
+            });
+            match ph_rt::time::timeout(limit, writes).await {
                 Ok(count) => count.map_err(Into::into).flatten(),
                 Err(_) => {
-                    self.reactor().pause_queue();
-                    writes.abort();
+                    reactor.pause_queue();
+                    stop.cancel();
                     Ok(0)
                 }
             }
         } else {
             Ok(0)
         };
-        if let Some(authority) = &self.authority {
+        if let Some(authority) = &authority {
             authority.flush().await;
         }
-        let released = self.owner.close().await;
+        #[cfg(feature = "native")]
+        if let Some(owner) = owner {
+            let released = owner.close().await;
+            drained?;
+            return Ok(released?);
+        }
+        let released = reactor.store().close().await;
         drained?;
-        released?;
-        Ok(())
-    }
-}
-pub struct Builder {
-    pub config: Config,
-    pub registry: Registry,
-    pub loader: ph_packages::PackageLoader,
-    pub backend: Option<Arc<dyn Store>>,
-    pub reactor: ph_reactor::Config,
-    trust: Option<Arc<dyn ph_sdk::reactor::SignerTrust>>,
-    wait: owner::Wait,
-    /// The installed packages of another store, for this one.
-    installed: Option<Value>,
-    trial: bool,
-}
-impl Builder {
-    pub fn new(config: Config) -> Self {
-        let mut loader = ph_packages::PackageLoader::default();
-        if let (Some(runtime), Some(node)) = (&config.node_binary, loader.node.as_mut()) {
-            node.node = runtime.as_os_str().to_owned();
-        }
-        loader.limits = config.model_limits.clone();
-        Self {
-            config,
-            registry: Registry::new(),
-            loader,
-            backend: None,
-            reactor: Default::default(),
-            trust: None,
-            wait: Default::default(),
-            installed: None,
-            trial: false,
-        }
-    }
-    /// Decide here which account a key signs for, not with the credentials and
-    /// the Renown authority of this runtime. An import uses it to keep the
-    /// accounts that the earlier server accepted.
-    pub fn trust(mut self, trust: impl ph_sdk::reactor::SignerTrust + 'static) -> Self {
-        self.trust = Some(Arc::new(trust));
-        self
-    }
-    /// Open a copy of a store only to check it. An identity in the store stays
-    /// out of the trial, and the files of the data folder stay where they are.
-    pub fn trial(mut self) -> Self {
-        self.trial = true;
-        self
-    }
-    /// Wait this long for another process that has the store. `started` runs
-    /// once, when the wait begins. The default is not to wait.
-    pub fn wait_for_store(
-        mut self,
-        time: Duration,
-        started: impl FnOnce() + Send + 'static,
-    ) -> Self {
-        self.wait = owner::Wait {
-            time,
-            started: Some(Box::new(started)),
-        };
-        self
-    }
-    pub fn model(mut self, m: ph_model::Model) -> Result<Self> {
-        self.registry.register(m)?;
-        Ok(self)
-    }
-    pub fn store(mut self, store: Arc<dyn Store>) -> Self {
-        self.backend = Some(store);
-        self
-    }
-    pub fn catalog(&self) -> Result<Catalog> {
-        load_packages(&self.config, self.registry.clone(), &self.loader)
-    }
-    pub async fn open(self) -> Result<Runtime> {
-        // This future is too large for the stack of the caller.
-        Box::pin(self.open_now()).await
-    }
-    async fn open_now(self) -> Result<Runtime> {
-        self.config.validate()?;
-        let parts = Box::new(Parts {
-            config: self.config.clone(),
-            registry: self.registry.clone(),
-            loader: self.loader.clone(),
-            reactor: self.reactor.clone(),
-            trust: self.trust.clone(),
-        });
-        let mut cfg = self.config;
-        if self.backend.is_none() {
-            cfg.check_storage().await?;
-        }
-        cfg.drives = cfg.resolve_drives()?;
-        cfg.document_drive |= cfg
-            .drives
-            .iter()
-            .any(|d| d.model() == ph_system_models::document_drive::ID);
-        let registry = self.registry;
-        let loader = self.loader.clone();
-        let source = cfg.clone();
-        let catalog =
-            tokio::task::spawn_blocking(move || load_packages(&source, registry, &loader))
-                .await??;
-        let key = cfg.signing_key()?;
-        // The other form needs the store, and only its writer may use it.
-        let local = if self.trial && cfg.stores_identity() {
-            let (account, credentials) = cfg.trial_identity(&key)?;
-            Some((account, Some(credentials)))
-        } else if !cfg.stores_identity() {
-            // A folder without files can belong to a server that has its
-            // identity in the store. Create no file before that is known.
-            let known = self.trial || cfg.memory || cfg.has_identity_files();
-            let account = cfg.account(&key)?;
-            let credentials = known.then(|| cfg.credentials()).transpose()?;
-            Some((account, credentials))
-        } else {
-            None
-        };
-        let authority = cfg.renown.as_ref().map(Renown::authority).transpose()?;
-        let historical = IssuedCredentials::default();
-        for file in &cfg.issued_credentials {
-            let json: Value = serde_json::from_slice(&std::fs::read(file)?)?;
-            if let Some(items) = json.as_array() {
-                for item in items {
-                    historical.record(item)?;
-                }
-            } else {
-                historical.record(&json)?;
-            }
-        }
-        // A store in memory has its records there already.
-        let megabytes = match &self.backend {
-            None if cfg.memory => 0,
-            _ => cfg.record_cache_mb.unwrap_or(32),
-        };
-        let records = (megabytes as usize).saturating_mul(1024 * 1024);
-        let (backend, name) = match self.backend {
-            Some(store) => (store, "the store".into()),
-            None => (cfg.database().await?, cfg.store_name()),
-        };
-        let owner = owner::Owner::acquire(backend, name, cfg.lease_ms, records, self.wait).await?;
-        let session = CancellationToken::new();
-        let startup = async {
-            let (account, credentials) = match local {
-                Some((account, Some(credentials))) => (account, credentials),
-                Some((account, None)) => {
-                    cfg.not_in(owner.store().as_ref()).await?;
-                    (account, cfg.credentials()?)
-                }
-                None => cfg.stored_identity(&key, owner.store()).await?,
-            };
-            if let Some(installed) = self.installed {
-                management::install(owner.store().as_ref(), installed).await?;
-            }
-            let (catalog, manager) =
-                PackageManager::restore(&cfg, catalog, self.loader, owner.store()).await?;
-            // This start could have waited for `identity rotate`.
-            ensure!(
-                cfg.memory || cfg.signing_key()?.did() == key.did(),
-                "the signing key changed during this start. Start again"
-            );
-            let strict = cfg.require_credentials;
-            let mut settings = self.reactor;
-            if cfg.protocol.feature_flags.is_some() {
-                settings.replay = cfg.protocol.resolve()?;
-            }
-            settings.keyframes = cfg.keyframes.clone();
-            if let Some(workers) = cfg.workers {
-                settings.executors = workers.max(1);
-            }
-            settings.projection_worker |= cfg.projection_worker;
-            if let Some(limit) = cfg.max_rewind {
-                settings.max_rewind = limit;
-            }
-            cfg.limits.apply(&mut settings);
-            settings.state_cache = (cfg.state_cache_mb as usize).saturating_mul(1024 * 1024);
-            settings.job_retention = (cfg.job_retention_days > 0)
-                .then(|| Duration::from_secs(u64::from(cfg.job_retention_days) * 24 * 60 * 60));
-            settings.withhold_uninitialized |= cfg.withhold_uninitialized;
-            let trust: Arc<dyn ph_sdk::reactor::SignerTrust> = self.trust.unwrap_or_else(|| {
-                Arc::new(authority::Trust {
-                    local: cfg.renown_directory.as_ref().map(|_| credentials.clone()),
-                    strict,
-                    historical,
-                    remote: authority.clone(),
-                })
-            });
-            let reactor = Reactor::builder(catalog.registry)
-                .identity(cfg.signing_identity(&key, &account))
-                .config(settings)
-                .trust(trust)
-                .store(owner.store())
-                .build()?;
-            let reactor = cfg.session(&reactor, &key, &account, &session);
-            reactor.verify_profile().await?;
-            let policy = ph_sdk::ModelPolicy {
-                strict: cfg.strict_models,
-                ..Default::default()
-            };
-            let report = ph_sdk::check_models(&reactor, &policy).await?;
-            registry::log_changes(&report);
-            registry::log_missing(&report, cfg.examples);
-            reactor.recover().await?;
-            if cfg.rebuild {
-                reactor.rebuild_all().await?;
-            }
-            manager.check_names(cfg.model_limits.packages.keys());
-            let client = Client::new(reactor);
-            let drives = cfg.provision(&client).await?;
-            let packages = (catalog.packages, catalog.starting);
-            let identity = (account, credentials);
-            Ok::<_, anyhow::Error>((client, packages, manager, drives, identity))
-        }
-        .await;
-        let (client, (packages, starting), manager, drives, (account, credentials)) = match startup
-        {
-            Ok(started) => started,
-            Err(e) => {
-                let _ = owner.close().await;
-                return Err(e);
-            }
-        };
-        Ok(Runtime {
-            cleanup: Cleanup::start(client.reactor().clone(), owner.regained(), &session),
-            records: match cfg.stores_identity() {
-                true => ph_identity::Records::Store(owner.store()),
-                false => ph_identity::Records::Folder(cfg.data_dir.clone()),
-            },
-            owner,
-            session,
-            client,
-            drives,
-            parts,
-            config: cfg,
-            key,
-            account,
-            credentials,
-            authority,
-            packages,
-            starting,
-            manager,
-        })
+        Ok(released?)
     }
 }

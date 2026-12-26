@@ -1,0 +1,205 @@
+//! Sessions with a peer that also exchange files.
+use super::Peer;
+use crate::Runtime;
+use anyhow::{Result, ensure};
+use ph_attachments::{Replica, Service, TransferMode, TransferReport};
+use ph_sync::{Exchange, Remote, SyncManager};
+use ph_sync_graphql::Graphql;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::Mutex, task::JoinHandle};
+
+/// The name in the log, which filters of operators use.
+const LOG: &str = "ph_runtime::network";
+
+impl Peer {
+    pub fn session(
+        &self,
+        runtime: &Runtime,
+        manager: &SyncManager,
+        service: Option<&Service>,
+    ) -> Result<PeerSession> {
+        let token = || runtime.token_provider(60, self.audience.clone());
+        let token = self.authenticated.then(token);
+        self.connect(self.transport(runtime)?, token, manager, service)
+    }
+    /// A session with a peer that needs no token, and so no identity.
+    pub fn anonymous_session(
+        &self,
+        manager: &SyncManager,
+        service: Option<&Service>,
+    ) -> Result<PeerSession> {
+        ensure!(!self.authenticated, "this peer needs a token");
+        let token = None::<fn() -> Result<String>>;
+        self.connect(self.channel()?, token, manager, service)
+    }
+    fn connect(
+        &self,
+        transport: Graphql,
+        token: Option<impl Fn() -> Result<String> + Send + Sync + 'static>,
+        manager: &SyncManager,
+        service: Option<&Service>,
+    ) -> Result<PeerSession> {
+        if transport.is_insecure() {
+            tracing::warn!(target: LOG,
+                peer = self.id,
+                "this peer uses plain HTTP, so everybody on the network can read its documents and tokens"
+            );
+        }
+        let mut attachments = None;
+        if let Some(service) = service
+            && self.attachments != TransferMode::Off
+        {
+            let remote = ph_attachments::Remote::from_graphql(&self.url);
+            match remote {
+                Ok(mut remote) => {
+                    if let Some(token) = token {
+                        remote = remote.authorization(token);
+                    }
+                    attachments = Some(Replica::new(service.clone(), remote, self.attachments));
+                }
+                Err(e) if self.attachments != TransferMode::Auto => return Err(e),
+                Err(_) => (),
+            }
+        }
+        Ok(PeerSession {
+            remote: self.remote(),
+            transport,
+            manager: manager.clone(),
+            attachments,
+            transfers: Default::default(),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct PeerSession {
+    pub remote: Remote,
+    pub transport: Graphql,
+    manager: SyncManager,
+    attachments: Option<Replica>,
+    transfers: Arc<Mutex<Option<Transfers>>>,
+}
+/// A large file can take longer than one exchange of operations.
+struct Transfers(JoinHandle<Result<TransferReport>>);
+impl Drop for Transfers {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncReport {
+    #[serde(flatten)]
+    pub operations: Exchange,
+    pub attachments: TransferReport,
+}
+impl std::ops::Deref for SyncReport {
+    type Target = Exchange;
+    fn deref(&self) -> &Exchange {
+        &self.operations
+    }
+}
+
+impl PeerSession {
+    /// The documents that the server does not send, because this version does not
+    /// support their protocol. `None` if the server does not tell this caller.
+    pub async fn held_by_server(&self) -> Option<Vec<Value>> {
+        const QUERY: &str = "query Holds($name:String){syncHolds(remoteName:$name){documentId branch reason{protocol version peerSupports}}}";
+        let variables = json!({"name":self.remote.name});
+        let holds = self
+            .transport
+            .request::<Vec<Value>>(QUERY, variables, "syncHolds")
+            .await
+            .inspect_err(|e| {
+                tracing::debug!(target: LOG, "the server does not list its holds: {}", ph_wire::reason(e))
+            })
+            .ok()?;
+        let describe = |mut hold: Value| {
+            let reason = hold["reason"].take();
+            let protocol = reason["protocol"].as_str().unwrap_or_default();
+            hold["reason"] = json!(format!(
+                "the document has {protocol} {}, and this version supports {}. {}",
+                reason["version"],
+                reason["peerSupports"],
+                ph_wire::PROTOCOL_GUIDE
+            ));
+            hold
+        };
+        Some(holds.into_iter().map(describe).collect())
+    }
+    /// Exchange operations, then files. Transfers that take longer continue
+    /// between the calls, as long as this session exists.
+    pub async fn sync(&self, timeout: Duration) -> Result<SyncReport> {
+        self.sync_beside_files(timeout, timeout).await
+    }
+    /// As [`PeerSession::sync`], but wait only this long for the files, so that
+    /// the next operations do not wait for a large one.
+    pub async fn sync_beside_files(
+        &self,
+        timeout: Duration,
+        files: Duration,
+    ) -> Result<SyncReport> {
+        let started = tokio::time::Instant::now();
+        let operations = self
+            .manager
+            .sync(&self.remote, &self.transport, timeout)
+            .await?;
+        let attachments = if let Some(service) = &self.attachments {
+            let channel = self
+                .manager
+                .load(ph_sync::Role::Request, &self.remote.id)
+                .await?;
+            let mut transfers = self.transfers.lock().await;
+            // The operations do not wait for transfers of an earlier call.
+            let wait = match &*transfers {
+                None => timeout.saturating_sub(started.elapsed()).min(files),
+                Some(_) => Duration::ZERO,
+            };
+            let running = transfers.get_or_insert_with(|| {
+                let service = service.clone();
+                Transfers(tokio::spawn(
+                    async move { service.reconcile(&channel).await },
+                ))
+            });
+            match tokio::time::timeout(wait, &mut running.0).await {
+                Ok(report) => {
+                    *transfers = None;
+                    report??
+                }
+                Err(_) => TransferReport {
+                    pending: 1,
+                    ..Default::default()
+                },
+            }
+        } else {
+            TransferReport::default()
+        };
+        Ok(SyncReport {
+            operations,
+            attachments,
+        })
+    }
+}
+
+impl PeerSession {
+    /// End the transfers that still run.
+    pub async fn stop(&self) {
+        if let Some(mut running) = self.transfers.lock().await.take() {
+            running.0.abort();
+            let _ = (&mut running.0).await;
+        }
+    }
+}
+
+impl Runtime {
+    /// The native desktop and CLI share this per-profile content cache.
+    pub fn attachment_cache(&self) -> Result<Service> {
+        if self.config.memory {
+            Ok(Service::memory(self.reactor().clone()))
+        } else {
+            Service::filesystem(self.reactor().clone(), self.config.attachments())
+        }
+    }
+}

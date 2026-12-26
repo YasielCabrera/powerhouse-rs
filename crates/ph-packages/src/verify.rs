@@ -8,8 +8,8 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
 };
+use web_time::Instant;
 
 const MAX_MANIFEST: u64 = 1024 * 1024;
 const MAX_ARTIFACT: u64 = 64 * 1024 * 1024;

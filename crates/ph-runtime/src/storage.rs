@@ -3,9 +3,11 @@
 //! moved server would otherwise start empty beside its own documents.
 use crate::{Config, StoreInUse};
 use anyhow::{Context, Result, bail, ensure};
+use ph_identity::private;
 use ph_store::Store;
 use serde_json::Value;
 use std::{
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -34,7 +36,7 @@ fn refuse_pglite(folder: &Path) -> Result<()> {
 /// It is no error if there is nothing to delete.
 fn remove(result: std::io::Result<()>) -> Result<()> {
     match result {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
             Err(error).context("could not delete the old store")
         }
         _ => Ok(()),
@@ -50,6 +52,29 @@ impl Config {
         self.hypercore.as_deref().map_or(Ok(()), refuse_pglite)
     }
 
+    /// Create the data directory if it is missing. Git ignores a new one,
+    /// because it holds signing keys.
+    pub fn directory(&self) -> Result<()> {
+        self.refuse_foreign_folder()?;
+        if !self.memory && !self.data_dir.exists() {
+            private::create_folder(&self.data_dir)?;
+            match std::fs::File::create_new(self.data_dir.join(".gitignore")) {
+                Ok(mut file) => file.write_all(b"*\n")?,
+                // Another process created the directory at the same time.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(folder) = self.documents.as_ref().filter(|_| !self.memory) {
+            private::create_folder(folder)?;
+        }
+        // The folder of a volume or of a user can belong to somebody else, so
+        // its permissions stay.
+        if cfg!(windows) && !self.memory {
+            private::warn_exposed(&self.data_dir, "the documents");
+        }
+        Ok(())
+    }
     #[cfg(feature = "postgres")]
     fn postgres(&self) -> Result<Option<(ph_store_pg::Source, ph_store_pg::PoolLimits)>> {
         let Some(name) = self.postgres_env.as_ref().filter(|_| !self.memory) else {

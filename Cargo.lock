@@ -6065,6 +6065,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "wat",
+ "web-time",
  "zip",
 ]
 
@@ -6260,12 +6261,14 @@ dependencies = [
  "base64 0.22.1",
  "dunce",
  "hex",
+ "ph-attachment-sync",
  "ph-attachments",
  "ph-examples",
  "ph-identity",
  "ph-model",
  "ph-packages",
  "ph-reactor",
+ "ph-rt",
  "ph-sdk",
  "ph-signing",
  "ph-store",
@@ -6413,10 +6416,12 @@ dependencies = [
 name = "ph-store-object"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "js-sys",
  "ph-examples",
  "ph-reactor",
  "ph-rt",
+ "ph-runtime",
  "ph-store",
  "send_wrapper",
  "serde_json",

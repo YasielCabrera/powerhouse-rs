@@ -19,6 +19,7 @@ pub(crate) const STATE: &str = "runtime.packages";
 pub(crate) const KEY: &str = "catalog-v1";
 /// Give the store this list of installed packages before it starts. It keeps
 /// its other ones, because its documents can need them.
+#[cfg(feature = "native")]
 pub(crate) async fn install(store: &dyn Store, mut installed: serde_json::Value) -> Result<()> {
     let before = store.get(STATE, KEY).await?;
     let own = before.value.as_ref().and_then(|value| value.as_object());
@@ -314,7 +315,7 @@ impl PackageManager {
         let approved = cfg.catalog.clone();
         let development = cfg.development.as_ref().map(|d| d.name.clone());
         let factory = loader.clone();
-        let (allowed, catalog, records, changed) = tokio::task::spawn_blocking(move || {
+        let (allowed, catalog, records, changed) = ph_rt::spawn_blocking(move || {
             let fixed = catalog.packages.iter().map(|p| p.name.clone()).collect();
             let (allowed, starting) = sources(approved, &fixed)?;
             let (mut catalog, records) = reopen(catalog, &allowed, &prior, &factory)?;
@@ -413,7 +414,7 @@ impl PackageManager {
         let records = self.state().records;
         let fixed = records.values().filter(|p| !p.managed);
         let fixed = fixed.map(|p| p.name.clone()).collect();
-        let (next, waiting) = tokio::task::spawn_blocking(move || {
+        let (next, waiting) = ph_rt::spawn_blocking(move || {
             // The next start checks these files. Here only the names matter.
             let names = approval.packages.iter().filter_map(|path| {
                 let bytes = std::fs::read(path).ok()?;
@@ -498,7 +499,7 @@ impl PackageManager {
     ) -> Result<Option<PackageChange>> {
         let guard = self.gate.clone().lock_owned().await;
         let manifest = manifest.to_owned();
-        let package = tokio::task::spawn_blocking(move || verify(&manifest)).await??;
+        let package = ph_rt::spawn_blocking(move || verify(&manifest)).await??;
         let name = self.development.as_ref();
         ensure!(
             name == Some(&package.name),
@@ -554,7 +555,7 @@ impl PackageManager {
         if let Some(package) = &new {
             let loader = self.loader.clone();
             let draft = package.clone();
-            registry = tokio::task::spawn_blocking(move || {
+            registry = ph_rt::spawn_blocking(move || {
                 draft.recheck()?;
                 loader.install_verified(&mut registry, &draft)?;
                 Ok::<_, anyhow::Error>(registry)

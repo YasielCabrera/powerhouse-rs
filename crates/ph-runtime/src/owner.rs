@@ -4,7 +4,7 @@
 //! The database checks the lease inside each commit. This side only decides
 //! when to renew it, when to stop asking for commits, and whether the store is
 //! still the same after an outage.
-use crate::records::Records;
+use crate::{records::Records, writer::Writer};
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use ph_sdk::CancellationToken;
@@ -35,19 +35,6 @@ const UNUSED: Duration = Duration::from_secs(30);
 #[derive(thiserror::Error, Debug)]
 #[error("{0}")]
 pub struct StoreInUse(pub(crate) String);
-
-/// Whether this process can write to its store.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Writer {
-    #[default]
-    Ready,
-    /// The store gives no answer. The process asks again on its own.
-    Waiting,
-    /// Another process was the writer, so this one never writes again.
-    Taken,
-    /// The store works again only after it is opened again, if at all.
-    Broken,
-}
 
 fn lost() -> StoreError {
     StoreError::LeaseLost(NAME.into())

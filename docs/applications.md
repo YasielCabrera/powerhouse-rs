@@ -272,6 +272,22 @@ This example creates a new drive on each run. Reuse its ID for subsequent edits.
 
 For dashboards without an offline store, see the [online Rust client](../crates/ph-remote/examples/online.rs). It exercises the GraphQL client against both server implementations. A remote client needs a reachable endpoint.
 
+### Start without a disk or processes
+
+`Builder::open` reads files, opens the database and takes the writer lease. A host that has none of these, such as a Cloudflare Worker, leaves out the default features of `ph-runtime` and gives the parts itself:
+
+```rust
+let key = ph_runtime::AppKey::from_key_pair(&secret)?;
+let parts = ph_runtime::Parts::in_store(store, key, account, registry, settings).await?;
+let runtime = ph_runtime::Runtime::assemble(parts).await?;
+```
+
+- `store` is any open `ph_store::Store`, such as the one of [ph-store-object](../crates/ph-store-object) in a Durable Object. **Nobody else may write to it.** There is no lease here, so the platform must guarantee this.
+- `secret` and `account` are the values of [`PH_RENOWN_PRIVATE_KEY` and `PH_ACCOUNT_CREDENTIAL`](operations.md#keep-the-identity-in-the-store), the second one as parsed JSON. This start reads no environment variable. Without `account`, the account in the store counts. The accepted credentials and the owner are always in the store.
+- `registry` has the models of the application. The settings add the bundled ones and the declared drives, as in a native program. Settings for a database, the lease or `recordCacheMb` have no effect, so each repeated read goes to the store. The files that the settings list, such as `packages`, must be readable.
+- The runtime starts no timer, because a timer keeps a serverless host awake. Call `runtime.reactor().prune_receipts(…)` now and then to [delete old job receipts](operations.md#storage-growth-and-cleanup). A native program does this by itself.
+- Without the feature `native`, no package can run in Node, and there are no sessions that exchange files with a peer. `Peer::sync` exchanges operations.
+
 ### Follow changes without a gap
 
 A server ends a subscription for a reason that it tells. `subscribe` of `ph_remote::Graphql` then gives an error that is a `ph_remote::Refused`, and its `code` has the reason:
