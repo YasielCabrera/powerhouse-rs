@@ -35,7 +35,8 @@ pub trait Task: Send + Sync + 'static {
     fn name(&self) -> &str;
     async fn run(&self, stop: CancellationToken) -> Result<()>;
     /// The same work in passes, for a host that calls them itself and does not
-    /// use [`Task::run`]. Empty for work that only a running program has.
+    /// use [`Task::run`]. The host asks once and keeps them, because they
+    /// remember where they were. Empty for work that only a running program has.
     fn duties(&self) -> Vec<Arc<dyn Duty>> {
         vec![]
     }
