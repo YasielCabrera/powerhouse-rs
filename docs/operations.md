@@ -943,6 +943,7 @@ The log has what package code writes to its console, line by line:
 
 - `console.debug`, `console.warn` and `console.error` set the level of a line. `console.log`, `console.info` and `process.stdout` give `INFO`. `process.stderr` and Node itself give `ERROR`.
 - `RUST_LOG=info,package=debug` shows the debug lines of packages without those of the server. `package=off` hides all output of packages. `ph-rs` commands show package output from `INFO`.
+- `extension` names the export that wrote the line. Node itself writes for all exports in its process, so such a line names all of them.
 - An uncaught error ends the process of the package. Except for a piece, the log has its stack and then the reason for the end. The next call starts a new process. Only the process of a host plugin does not start again.
 - The error of a call that lost its process has the exit code or the signal. The log and `ph-rs` commands also show the last errors that the process wrote. A client of the server does not get these lines, because they can name files and values.
 - A line has at most 8 KiB. Colors and control characters are removed, and values from `extensionEnvironment` are replaced with their names.
@@ -951,25 +952,62 @@ The log has what package code writes to its console, line by line:
 
 ### Limit the code of packages
 
-Each export of a package runs in its own Node process, which also runs all of its subscriptions. A workflow piece has [one process for each call](#settle-a-step-whose-outcome-is-unknown). TypeScript has no limits for this code. Set the limits of each process in `extensionLimits`, or with a variable:
+Package code runs in [Node processes of its package](#processes-of-a-package). TypeScript has no limits for this code. Set the limits in `extensionLimits`, or with a variable:
 
 | `extensionLimits` | Variable | Default | Applies to |
 | --- | --- | --- | --- |
 | `callSeconds` | `PH_EXTENSION_CALL_SECONDS` | 59. With another `server.requestSeconds`, one second less than that, or 90% of it below 10 seconds | One call of a resolver, a route or a plugin hook, and one run of a job. From 1 to 3,600 |
 | `processorSeconds` | `PH_EXTENSION_PROCESSOR_SECONDS` | 20 | One operation in a processor. A batch has this time for each of its operations, up to 5 minutes or one longer operation. After a crash of the server, a processor continues when this time and 10 seconds are over |
-| `workerMemoryMb` | `PH_EXTENSION_WORKER_MEMORY_MB` | 256 | The JavaScript heap. From 128 to 65,536 |
+| `workerMemoryMb` | `PH_EXTENSION_WORKER_MEMORY_MB` | 256 | The JavaScript heap for each export. A process with three exports can use three times as much. From 128 to 65,536 |
 | `maxMessageBytes` | `PH_EXTENSION_MAX_MESSAGE_BYTES` | 16 MiB | One message between the server and the process, such as the answer of a resolver. From 1 MiB to 256 MiB |
+| `idleSeconds` | `PH_EXTENSION_IDLE_SECONDS` | 300 | How long a process without work stays. From 0 to 86,400, where 0 keeps each process |
 
 An invalid value stops startup.
 
 - **A call that takes too long** gets an error with the code `TIMEOUT`, and a package route gives status 504. The log names the package. The request itself ends after `server.requestSeconds`, so also raise that setting for a slower resolver.
-- After the limit, `ctx.signal` is aborted and the call can use no service of the host. Its open transaction in [the default database](#store-the-tables-of-packages) is rolled back. Other calls of the package continue. If the code does not let go, for example in an endless loop, the server ends the process and starts a new one for the next call. It always ends the process of a late processor, job or piece, so that the old call cannot run beside its next try.
+- After the limit, `ctx.signal` is aborted and the call can use no service of the host. Its open transaction in [the default database](#store-the-tables-of-packages) is rolled back. Other calls of the package continue. If the code does not let go, for example in an endless loop, the server ends the process and starts a new one for the next call. It always ends the process of a late processor, job or piece, so that the old call cannot run beside its next try. The other exports in the process lose their calls then, and [run apart from it](#processes-of-a-package) from then on.
 - **A process that needs too much memory** ends. The log names the package and `workerMemoryMb`, and the next call starts a new process.
 - The process of a **host plugin** never starts again on its own. Restart the server after it ended.
-- One process runs at most 128 calls at a time.
+- One export runs at most 128 calls at a time.
 - A process has at least 2 minutes to load its package.
 - The server compares all files of a package, with its `node_modules`, with the approved digests before its code runs. A start of the server does this once for each package, and once more for a package with a host plugin. When a process starts again later, the server checks the files again. Requests continue during a check.
 - Up to four packages load at the same time. The exports of one package start one after the other, in the order of the package. The order of `node.packages` still decides [a conflict](#packages-that-fail-at-startup).
+
+### Processes of a package
+
+The subgraphs, processors and jobs of a package share one Node process, so it loads their common modules once. As in TypeScript, they also share the variables of these modules. Different packages never share a process.
+
+These parts do not share it:
+
+- **Models.** The code of a subgraph waits for the answer of a model without giving up its thread, so a model in the same process could never answer. A reducer also must not see the variables of `extensionEnvironment`.
+- **Host plugins**, because their process never starts again on its own.
+- **Workflow pieces**, which have [one process for each call](#settle-a-step-whose-outcome-is-unknown).
+- **The PGlite tables** of the package, because only one process can open their directory.
+
+**When the process ends because of an error, all calls in it get an error.** The server makes none of them again, except that a processor gets its operations again and a job runs again, as after any error. The next call starts the process. An export that ended the process has a process of its own from then on, until the server starts again, so it cannot stop the others a second time. If nobody can see which export it was, as after an endless loop or too much memory, each export gets its own. A process that the system or a person killed starts again with all its exports. On Windows the server cannot tell this from an error.
+
+**A process that nobody used for `idleSeconds` ends.** First the server calls `onDisconnect`, and a new process waits for its end. The next call starts the process and calls `onSetup` again. What the package kept in its variables is lost, so keep it in [a table](packages.md#store-tables), or set `idleSeconds` to 0. The process stays while one of these is true:
+
+- It has a processor or a job, a call that still runs, or an open subscription.
+- It watches [a source of analytics](packages.md#watch-an-analytics-source).
+- Its code waits for something: a timer, a file, a connection or a worker thread. In Node, `unref()` says that it need not wait for a timer.
+- It has the package option `database: "memory"`.
+
+A subgraph that fails at the start can leave a timer or a connection behind. As in TypeScript, these go on beside the other exports of the package, and the process then does not end.
+
+The processes of models and of pieces end after the same time. The process of the PGlite tables ends a few seconds after the last process that used it. With `node.memory` it stays, because the tables would be lost.
+
+The memory of a process depends on what the package imports. These numbers are from macOS with Node 24:
+
+| Process | Memory |
+| --- | --- |
+| Node alone | 42 MB |
+| A model | 98 MB |
+| A subgraph that imports `@powerhousedao/reactor-api` | 184 MB, also together with a processor |
+| A package with three exports: a model, a subgraph and a processor | 282 MB in two processes. With one process for each export it was 636 MB |
+| Ten such packages | 2,823 MB in 20 processes. With one process for each export it was 5,473 MB |
+
+After the idle time, the first call of a subgraph took 0.6 to 1.1 seconds and the first call of a model 0.1 seconds. The [measurement](../crates/ph-switchboard/examples/package_processes.rs) runs with `cargo run --release -p ph-switchboard --example package_processes -- memory 10`.
 
 ### Packages that fail at startup
 
@@ -1962,7 +2000,7 @@ A step that is safe to repeat never gets this state. It fails like any other ste
 
 Every other action of a piece counts as `EXTERNAL`. At a start, the log names each such step that has a retry or an `error` branch.
 
-A piece has one Node process for each call that is at work, as in TypeScript. A call that times out ends its own process, and the other calls continue. One process of each piece keeps running for the next call. The others end about a minute after a busy time. Each needs its own memory, so lower `maxParallel` in `workflowLimits` if the server has little. Calls outside a run, for example for the options of a field in the editor, use at most four more processes of each piece.
+A piece has one Node process for each call that is at work, as in TypeScript. A call that times out ends its own process, and the other calls continue. One process of each piece waits for the next call for [`idleSeconds`](#processes-of-a-package). The others end about a minute after a busy time. Each needs its own memory, so lower `maxParallel` in `workflowLimits` if the server has little. Calls outside a run, for example for the options of a field in the editor, use at most four more processes of each piece.
 
 To go on after an `INDETERMINATE` step, first look at the target, for example the list of payments. Then an administrator uses `/graphql/workflows`. `path` is the `path` of the step in the run, or its `stepId` if `path` is empty.
 

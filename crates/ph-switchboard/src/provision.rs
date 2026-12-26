@@ -2,7 +2,7 @@
 //! without any variable of this server, and only the settings add to it.
 use crate::{Config, dotenv};
 use anyhow::{Context, Result, bail, ensure};
-use ph_extensions::{Database, Modules, NodeOptions, PackageEntry, Storage};
+use ph_extensions::{Database, Modules, NodeOptions, PackageEntry, SharedProcess, Storage};
 use ph_packages::VerifiedPackage;
 use ph_sdk::Fault;
 use serde::{Deserialize, Serialize};
@@ -31,10 +31,12 @@ pub struct ExtensionLimits {
     pub call_seconds: Option<u64>,
     /// One operation in a processor.
     pub processor_seconds: Option<u64>,
-    /// The JavaScript heap of the process in MiB.
+    /// The JavaScript heap for each export of a package in MiB.
     pub worker_memory_mb: Option<u32>,
     /// One message between the server and the process, in each direction.
     pub max_message_bytes: Option<usize>,
+    /// How long a process without work stays. 300 by default, and `0` keeps each process. The next call starts it again.
+    pub idle_seconds: Option<u64>,
 }
 impl ExtensionLimits {
     fn validate(&self) -> Result<()> {
@@ -58,7 +60,21 @@ impl ExtensionLimits {
                 .is_none_or(|n| (1 << 20..=256 << 20).contains(&n)),
             "extensionLimits.maxMessageBytes must be between 1048576 and 268435456"
         );
+        ensure!(
+            self.idle_seconds.is_none_or(|n| n <= 86_400),
+            "extensionLimits.idleSeconds must be between 0 and 86400"
+        );
         Ok(())
+    }
+}
+
+/// How long a process without work stays.
+const IDLE: u64 = 300;
+impl ExtensionLimits {
+    /// None keeps each process.
+    pub(crate) fn idle(&self) -> Option<Duration> {
+        let seconds = self.idle_seconds.unwrap_or(IDLE);
+        (seconds > 0).then(|| Duration::from_secs(seconds))
     }
 }
 
@@ -90,7 +106,11 @@ pub(crate) struct Provision {
     tables: Tables,
     /// The databases in use. The processes of a package share one.
     open: Arc<Mutex<BTreeMap<String, Weak<Database>>>>,
+    /// The process of each package that runs. An update has its own.
+    processes: Arc<Mutex<BTreeMap<String, Build>>>,
 }
+/// One build of a package, with the process of its exports.
+type Build = (Weak<VerifiedPackage>, Arc<SharedProcess>);
 /// Where packages without a database of their own have their tables.
 #[derive(Clone)]
 enum Tables {
@@ -164,6 +184,7 @@ impl Provision {
         if let Some(bytes) = limits.max_message_bytes {
             base.max_frame_bytes = bytes;
         }
+        base.idle = limits.idle();
         let mut environment = BTreeMap::new();
         for (package, names) in &config.extension_environment {
             let mut variables = Variables::new();
@@ -183,6 +204,7 @@ impl Provision {
             processor_time,
             tables: Tables::new(config)?,
             open: Default::default(),
+            processes: Default::default(),
         })
     }
     /// Name a package that uses the analytics store while it is off. Its code
@@ -206,7 +228,18 @@ impl Provision {
         if !own && matches!(entry.kind(), "subgraph" | "processor" | "plugin") {
             entry = entry.database(self.database(package));
         }
-        Ok((entry, options))
+        Ok((entry.shared(self.process(package)), options))
+    }
+    fn process(&self, package: &Arc<VerifiedPackage>) -> Arc<SharedProcess> {
+        let mut processes = self.processes.lock().unwrap_or_else(|e| e.into_inner());
+        let build = Arc::downgrade(package);
+        let known = processes.get(&package.name);
+        if let Some((_, process)) = known.filter(|(known, _)| known.ptr_eq(&build)) {
+            return process.clone();
+        }
+        let process = SharedProcess::new(package);
+        processes.insert(package.name.clone(), (build, process.clone()));
+        process
     }
     fn database(&self, package: &Arc<VerifiedPackage>) -> Arc<Database> {
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());

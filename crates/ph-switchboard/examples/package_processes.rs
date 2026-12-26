@@ -4,8 +4,9 @@
 //!     cargo run --release -p ph-switchboard --example package_processes -- memory 10
 //!     cargo run --release -p ph-switchboard --example package_processes -- start
 //!
-//! `memory` starts packages with a model, a subgraph and a processor. A second
-//! number is the idle time in seconds. `start` has one package with six
+//! `memory` starts packages with a model, a subgraph and a processor. With a
+//! second number, the idle time in seconds, they have no processor, because
+//! that needs its process all the time. `start` has one package with six
 //! subgraphs and 4,400 files of dependencies.
 use anyhow::{Context, Result, ensure};
 use ph_packages::{Artifact, Capture, ExtensionEntry, NodeTree, PackageManifest};
@@ -48,7 +49,7 @@ fn save(folder: &Path, manifest: &PackageManifest) -> Result<PathBuf> {
     std::fs::write(&file, serde_json::to_vec(manifest)?)?;
     Ok(file)
 }
-fn usual(folder: &Path, n: usize) -> Result<PathBuf> {
+fn usual(folder: &Path, n: usize, processor: bool) -> Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
     let model = std::fs::read_to_string(root()?.join("interop/sprint.ts"))?;
     let model = model
@@ -70,10 +71,11 @@ fn usual(folder: &Path, n: usize) -> Result<PathBuf> {
         ..Default::default()
     }
     .build(folder)?;
-    manifest.extensions = vec![
-        extension("subgraph", "extensions.ts", "graph"),
-        extension("processor", "extensions.ts", "processorFactory"),
-    ];
+    manifest.extensions = vec![extension("subgraph", "extensions.ts", "graph")];
+    if processor {
+        let factory = extension("processor", "extensions.ts", "processorFactory");
+        manifest.extensions.push(factory);
+    }
     save(folder, &manifest)
 }
 fn large(folder: &Path) -> Result<PathBuf> {
@@ -126,8 +128,10 @@ fn processes() -> Result<Vec<(u32, f64)>> {
 }
 fn report(when: &str) -> Result<()> {
     let found = processes()?;
-    let memory: f64 = found.iter().map(|p| p.1).sum();
-    println!("{when}: {} Node processes, {memory:.0} MB", found.len());
+    let memory: f64 = found.iter().map(|p| p.1).fold(0.0, |sum, one| sum + one);
+    let each: Vec<_> = found.iter().map(|p| format!("{:.0}", p.1)).collect();
+    let (count, each) = (found.len(), each.join(" + "));
+    println!("{when}: {count} Node processes, {memory:.0} MB ({each})");
     Ok(())
 }
 async fn ask(url: &str, query: &str) -> Result<Value> {
@@ -142,7 +146,7 @@ async fn serve(packages: Vec<PathBuf>, idle: Option<u64>) -> Result<(Switchboard
     config.node.memory = true;
     config.node.packages = packages;
     config.server.port = 0;
-    let _ = idle;
+    config.extension_limits.idle_seconds = idle;
     let started = Instant::now();
     let server = Switchboard::start(config).await?;
     Ok((server, started.elapsed()))
@@ -151,13 +155,21 @@ async fn serve(packages: Vec<PathBuf>, idle: Option<u64>) -> Result<(Switchboard
 async fn memory(count: usize, idle: Option<u64>) -> Result<()> {
     let folder = tempfile::tempdir_in(root()?.join("target"))?;
     let packages = (0..count)
-        .map(|n| usual(&folder.path().join(n.to_string()), n))
+        .map(|n| usual(&folder.path().join(n.to_string()), n, idle.is_none()))
         .collect::<Result<Vec<_>>>()?;
     let (server, start) = serve(packages, idle).await?;
     println!("{count} packages, start in {:.2} s", start.as_secs_f64());
+    let mut edits = vec![];
     for n in 0..count {
         let query = format!("mutation{{Sprint{n}{{createDocument(name:\"Team\"){{id}}}}}}");
-        ask(&server.url(), &query).await?;
+        let id = ask(&server.url(), &query).await?[format!("Sprint{n}")]["createDocument"]["id"]
+            .as_str()
+            .context("no document")?
+            .to_owned();
+        edits.push(format!(
+            "mutation{{Sprint{n}{{setGoal(documentIdOrSlug:\"{id}\",input:{{goal:\"Ship\"}}){{id state{{global{{goal}}}}}}}}}}"
+        ));
+        ask(&server.url(), &edits[n]).await?;
         ask(&server.url(), &format!("{{answer{n}}}")).await?;
     }
     tokio::time::sleep(Duration::from_secs(4)).await;
@@ -165,12 +177,14 @@ async fn memory(count: usize, idle: Option<u64>) -> Result<()> {
     if let Some(idle) = idle {
         tokio::time::sleep(Duration::from_secs(idle + 3)).await;
         report("after the idle time")?;
-        let started = Instant::now();
-        ask(&server.url(), "{answer0}").await?;
-        println!(
-            "next call of a subgraph: {} ms",
-            started.elapsed().as_millis()
-        );
+        for (part, query) in [("subgraph", "{answer0}"), ("model", edits[0].as_str())] {
+            for call in ["first", "second"] {
+                let started = Instant::now();
+                ask(&server.url(), &query.replace("Ship", call)).await?;
+                let time = started.elapsed().as_millis();
+                println!("{call} call of a {part}: {time} ms");
+            }
+        }
     }
     server.stop().await
 }

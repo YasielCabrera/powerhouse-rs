@@ -13,7 +13,11 @@ fn probe() -> Result<Probe> {
     probe.env("RUST_LOG", "info,package=debug");
     probe.env("PROBE_SECRET", SECRET);
     probe.settings["extensionEnvironment"] = json!({"@team/probe": ["PROBE_SECRET"]});
-    probe.package("@team/probe", &[("subgraph", "Probe")])?;
+    // The job shares the process, and the log still names the right export.
+    probe.package(
+        "@team/probe",
+        &[("subgraph", "Probe"), ("job", "jobObject")],
+    )?;
     Ok(probe)
 }
 

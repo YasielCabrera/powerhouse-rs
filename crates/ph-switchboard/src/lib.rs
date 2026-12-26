@@ -207,6 +207,10 @@ impl Builder {
             // Plugins can already create tables.
             self.config.node.check_storage().await?;
         }
+        if let Some(node) = &mut self.runtime.loader.node {
+            // The desktop app has its own time.
+            node.idle = node.idle.or(self.config.extension_limits.idle());
+        }
         let reporter = match self.config.error_reports.clone() {
             Some(options) => Some(ph_telemetry::Reporter::open(options).await?),
             None => None,

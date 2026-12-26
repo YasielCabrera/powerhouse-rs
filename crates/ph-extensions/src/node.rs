@@ -1,8 +1,9 @@
 mod changes;
 mod connection;
-pub(crate) use connection::forward;
 mod http;
 mod pool;
+mod process;
+mod source;
 mod streams;
 use crate::{Database, Result, Value, json};
 use anyhow::{Context, bail, ensure};
@@ -12,6 +13,9 @@ use ph_api::RequestContext;
 pub use ph_model_js::{NodeOptions, Output};
 use ph_packages::VerifiedPackage;
 pub use pool::PieceProcess;
+pub use process::SharedProcess;
+pub(crate) use process::forward;
+use process::{Lease, Process};
 use std::{collections::BTreeSet, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -59,6 +63,7 @@ pub struct PackageEntry {
     pub(crate) options: Value,
     pub(crate) package: Option<Arc<VerifiedPackage>>,
     pub(crate) database: Option<Arc<Database>>,
+    pub(crate) shared: Option<Arc<SharedProcess>>,
 }
 impl PackageEntry {
     pub fn approved(package: Arc<VerifiedPackage>, index: usize) -> Result<Self> {
@@ -77,6 +82,7 @@ impl PackageEntry {
             options: entry.options.clone(),
             package: Some(package),
             database: None,
+            shared: None,
         })
     }
     /// Set a host-controlled option on top of the package's own.
@@ -92,6 +98,11 @@ impl PackageEntry {
         self.database = Some(database);
         self
     }
+    /// Run in one process with the other exports of the package.
+    pub fn shared(mut self, process: Arc<SharedProcess>) -> Self {
+        self.shared = Some(process);
+        self
+    }
     /// Explicit development use only. No path in a received document is
     /// ever passed here. Importing JavaScript executes trusted application code.
     pub fn trusted(specifier: &str, export: &str, kind: &str, options: Value) -> Self {
@@ -102,6 +113,7 @@ impl PackageEntry {
             options,
             package: None,
             database: None,
+            shared: None,
         }
     }
     pub fn kind(&self) -> &str {
@@ -179,7 +191,7 @@ impl Connection {
         entry: &PackageEntry,
         options: &NodeOptions,
         host: Option<&ph_api::Host>,
-    ) -> Result<(Arc<Self>, Value)> {
+    ) -> Result<(Lease, Value)> {
         let limit = options.startup_timeout.max(options.timeout);
         tokio::time::timeout(limit, Self::start(entry, options, host))
             .await
@@ -189,87 +201,45 @@ impl Connection {
         entry: &PackageEntry,
         options: &NodeOptions,
         host: Option<&ph_api::Host>,
-    ) -> Result<(Arc<Self>, Value)> {
-        let mut approved = options.approved_sources.clone();
-        let mut cwd = options.project_root.as_path();
-        if let Some(package) = &entry.package {
-            check(package).await?;
-            approved = Some(package.approved_paths());
-            cwd = package.directory();
+    ) -> Result<(Lease, Value)> {
+        loop {
+            let session = Process::join(entry, options).await?;
+            match session.open(entry, options, host).await {
+                Ok(description) => return Ok((session, description)),
+                // Another export can have ended the process. The one that did
+                // has its own process from now on, so this ends.
+                Err(_) if session.lost_to_another().await => {}
+                Err(error) => return Err(error),
+            }
         }
+    }
+    async fn open(
+        self: &Arc<Self>,
+        entry: &PackageEntry,
+        options: &NodeOptions,
+        host: Option<&ph_api::Host>,
+    ) -> Result<Value> {
+        let session = self;
+        let approved = match &entry.package {
+            Some(package) => Some(package.approved_paths()),
+            None => options.approved_sources.clone(),
+        };
         let approved = approved.as_ref().map(|paths| {
             paths
                 .iter()
                 .map(|p| dunce::simplified(p))
                 .collect::<Vec<_>>()
         });
-        ensure!(
-            (1024..=256 * 1024 * 1024).contains(&options.max_frame_bytes) && options.heap_mb >= 16,
-            "invalid resource limit"
-        );
-        let module = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            ph_model_js::SOURCE_LOADER,
-            include_str!("../http.mjs"),
-            include_str!("../../ph-model-wasm/js/materialize.mjs"),
-            include_str!("../../ph-attachments/js/streams.mjs"),
-            include_str!("../analytics.mjs"),
-            include_str!("../services.mjs"),
-            include_str!("../federation.mjs"),
-            include_str!("../database-client.mjs"),
-            include_str!("../access.mjs"),
-            include_str!("../processor-session.mjs"),
-            include_str!("../processor.mjs"),
-            include_str!("../piece-props.mjs"),
-            include_str!("../piece-context.mjs"),
-            include_str!("../piece-descriptor.mjs"),
-            include_str!("../piece.mjs"),
-            include_str!("../plugin.mjs"),
-            include_str!("../extension.mjs")
-        );
-        let source = if entry.kind == "function" {
-            module
-        } else {
-            format!(
-                "{}\nrun({});",
-                include_str!("../transport.mjs"),
-                serde_json::to_string(&module)?
-            )
-        };
-        let mut child = Command::from(ph_model_js::node_command(options.node.as_ref()))
-            .current_dir(dunce::simplified(cwd))
-            .env_clear()
-            .envs(ph_model_js::inherited_environment())
-            .envs(&options.environment)
-            .args([
-                "--input-type=module",
-                "--experimental-import-meta-resolve",
-                "--disable-warning=ExperimentalWarning",
-            ])
-            .arg(format!("--max-old-space-size={}", options.heap_mb))
-            .arg("--eval")
-            .arg(ph_model_js::NODE_BOOTSTRAP)
-            .arg(source.len().to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(options.stderr())
-            .kill_on_drop(true)
-            .spawn()
-            .context("could not start Node extension worker")?;
-        let mut stdin = child.stdin.take().context("extension input")?;
-        stdin.write_all(source.as_bytes()).await?;
-        let stdout = child.stdout.take().context("extension output")?;
-        let session = Self::spawn(entry, options, child, stdin, stdout);
         // A piece has no analytics, and it must be idle between its calls.
         if let Some(host) = host.filter(|_| entry.kind() != "piece") {
             let context = setup_context(host, entry.kind());
             session.serve_background(context, entry.kind() != "processor");
-            changes::forward(&session, host, options.timeout);
+            changes::forward(session, host, options.timeout);
         }
         let setup = host.map(|h| setup_context(h, entry.kind()));
-        let description = session
+        session
             .exchange(
-                json!({"method":"open","kind":entry.kind,"specifier":entry.specifier,
+                json!({"method":"open","background":session.background(),"kind":entry.kind,"specifier":entry.specifier,
             "export":entry.export,"options":entry.options,"approvedSources":approved,
             "package":entry.package.as_ref().map(|p|&p.name),"prefix":host.map(|h|&h.prefix),
             "database":entry.database.as_ref().map(|d|d.description()),
@@ -277,8 +247,7 @@ impl Connection {
                 setup.as_ref(),
                 false,None,
             )
-            .await?;
-        Ok((session, description))
+            .await
     }
 }
 /// The setup of a processor reads like its deliveries. Everything else starts
@@ -312,11 +281,12 @@ impl Node {
     ) -> Result<Self> {
         let (session, description) =
             Connection::start_in_time(&entry, &options, setup.as_ref()).await?;
+        let session = session.0.clone();
         let (live, idle) = match entry.kind() {
             "piece" => (None, Some(session)),
             _ => (Some(session), None),
         };
-        Ok(Self(Arc::new(Worker {
+        let worker = Arc::new(Worker {
             setup,
             entry,
             options,
@@ -324,7 +294,9 @@ impl Node {
             live: Mutex::new(live),
             pool: pool::Pool::new(idle),
             closing: Default::default(),
-        })))
+        });
+        pool::watch(&worker);
+        Ok(Self(worker))
     }
     pub fn description(&self) -> &Value {
         &self.0.description
@@ -395,29 +367,33 @@ impl Node {
     }
     /// The running worker, or a new one. A start imports the package again, so
     /// it has the startup deadline and not the deadline of the waiting call.
-    async fn connection(&self) -> Result<Arc<Connection>> {
+    async fn connection(&self) -> Result<Lease> {
         tokio::select! {
             result = self.connect() => result,
             _ = self.0.closing.cancelled() => bail!("extension has retired"),
         }
     }
-    async fn connect(&self) -> Result<Arc<Connection>> {
+    async fn connect(&self) -> Result<Lease> {
         let mut live = self.0.live.lock().await;
         ensure!(!self.0.closing.is_cancelled(), "extension has retired");
-        if let Some(connection) = live.as_ref().filter(|c| c.alive()) {
-            return Ok(connection.clone());
+        if let Some(lease) = live.as_ref().and_then(Process::lease) {
+            return Ok(lease);
         }
         ensure!(
             self.0.entry.kind() != "plugin",
             "lifecycle plugin stopped, restart the host"
         );
-        let (connection, desc) = self.restart().await?;
+        if let Some(connection) = &*live {
+            // Its code cleans up before another process starts.
+            connection.process.ended.cancelled().await;
+        }
+        let (lease, desc) = self.restart().await?;
         ensure!(desc == self.0.description, "extension changed on restart");
-        *live = Some(connection.clone());
-        Ok(connection)
+        *live = Some(lease.0.clone());
+        Ok(lease)
     }
     /// Another process of the same package, and how it describes itself.
-    async fn restart(&self) -> Result<(Arc<Connection>, Value)> {
+    async fn restart(&self) -> Result<(Lease, Value)> {
         Connection::start_in_time(&self.0.entry, &self.0.options, self.0.setup.as_ref()).await
     }
     /// Start the process if it does not run.
@@ -435,6 +411,13 @@ impl Node {
     pub(crate) async fn lost(&self) -> bool {
         !self.0.closing.is_cancelled()
             && self.0.live.lock().await.as_ref().is_none_or(|c| !c.alive())
+    }
+    /// Whether the process ended, and maybe not because of this export.
+    pub(crate) async fn lost_to_another(&self) -> bool {
+        match &*self.0.live.lock().await {
+            Some(connection) => connection.lost_to_another().await,
+            None => false,
+        }
     }
     /// Run a processor handler with the time that its batch needs.
     pub(crate) async fn run(
@@ -499,15 +482,10 @@ impl Node {
         let mut sessions = self.0.pool.drain();
         sessions.extend(self.0.live.lock().await.take());
         let limit = self.0.options.timeout.min(Duration::from_secs(5));
-        let closed = sessions.iter().filter(|s| s.alive()).map(|session| async {
-            session.closing();
-            let request = json!({"method":"close"});
-            let work = session.exchange(request, None, false, None);
-            let result = tokio::time::timeout(limit, work).await;
-            session.finish().await;
-            result.context("extension did not drain")??;
-            anyhow::Ok(())
-        });
+        let closed = sessions
+            .iter()
+            .filter(|s| s.alive())
+            .map(|s| s.close(limit));
         let closed = futures::future::join_all(closed).await;
         closed.into_iter().collect()
     }

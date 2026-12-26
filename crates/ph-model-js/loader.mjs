@@ -17,13 +17,15 @@ import {
 
 const output = process.stdout.write.bind(process.stdout);
 // The host reads other output from stderr for its log. Each line starts with a
-// mark for its level. A package that writes too much loses a part of its output,
+// mark for its level, after the part of the package that wrote it if several
+// share the process. A package that writes too much loses a part of its output,
 // so it never waits for the log and never fills its memory.
 if (process.report) process.report.excludeEnv = true;
 const outputSize = 64 * 1024;
 const outputBurst = 1024 * 1024;
 const outputLog = {
   level: undefined,
+  part: () => "",
   allowance: outputBurst,
   refilled: performance.now(),
   newLine: true,
@@ -39,14 +41,15 @@ function writeLog(level, chunk) {
     log.lost = true;
     return;
   }
+  const start = "\x01" + log.part() + level;
   // End at a line, so that no part of a secret stays without its rest.
   const cut = chunk.length > outputSize && chunk.lastIndexOf("\n", outputSize);
   const part = chunk.slice(0, cut > 0 ? cut : outputSize);
   const text = (typeof part === "string" ? part : Buffer.from(part).toString())
     .replaceAll("\x01", "")
-    .replace(/\n(?=[^])/g, "\n\x01" + level);
+    .replace(/\n(?=[^])/g, "\n" + start);
   const lost = log.lost ? "\n\x01x\n" : "";
-  const mark = lost || log.newLine ? "\x01" + level : "";
+  const mark = lost || log.newLine ? start : "";
   const bytes = Buffer.from(lost + mark + text);
   log.allowance -= bytes.length;
   log.newLine = text.endsWith("\n");
@@ -151,6 +154,8 @@ function installSourceLoader(entry, approvedSources) {
   const standalone = approved?.has(join(root, "node_modules"));
   function verifySource(url) {
     if (!approved || !url.startsWith("file:")) return;
+    // The host has no file for its own modules.
+    if (url.split("?")[0] === import.meta.url.split("?")[0]) return;
     const path = realpathSync(fileURLToPath(url));
     if (approved.has(path)) return;
     const rel = relative(root, path);

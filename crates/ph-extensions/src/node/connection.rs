@@ -1,18 +1,14 @@
-//! One reader and one writer per process. Route replies by request id.
-//! A cancelled resolver cannot leave a partial line on the pipe or consume
-//! somebody else's service response. The worker owns no Rust service handles.
-use super::{changes::Watched, *};
-use ph_model_js::{Forwarder, LAST_OUTPUT, LOG_TARGET, LastErrors, Secrets};
+//! The requests of one part of a package, and what its code asks the server.
+//! The worker owns no Rust service handles.
+use super::{
+    changes::Watched,
+    process::{Packet, Process, Route},
+    *,
+};
+use ph_model_js::Secrets;
 use ph_processors::HandlerFailed;
 use ph_sdk::CancellationToken;
-use std::{
-    collections::HashMap,
-    sync::{
-        Mutex as StdMutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc};
 
 /// The requests that run for the caller in their context.
 const CALLER_METHODS: [&str; 8] = [
@@ -38,17 +34,9 @@ const STREAM_METHODS: [&str; 7] = [
     // One at a time, and nobody would send it again.
     "changed",
 ];
-/// Other calls that one process runs at once.
+/// Other calls that one part of a package runs at once.
 const MAX_CALLS: usize = 128;
-/// The least memory that a waiting service call counts for.
-const CALL_BYTES: usize = 2048;
 
-enum Packet {
-    Call(Value, OwnedSemaphorePermit),
-    /// The number of a service call that found no memory to wait in.
-    Overflow(u64),
-    Answer(Value),
-}
 /// What answers the service calls of one request.
 #[derive(Clone, Copy, Default)]
 struct Services<'a> {
@@ -58,31 +46,23 @@ struct Services<'a> {
     listeners: Option<&'a super::streams::Listeners>,
     piece: Option<&'a dyn PieceHost>,
 }
-struct Route {
-    packets: mpsc::UnboundedSender<Packet>,
-    stream: bool,
-}
-type Table = HashMap<u64, Route>;
-type Routes = Arc<StdMutex<Table>>;
 
+/// One part of a package in its process.
 pub(super) struct Connection {
+    pub(super) process: Arc<Process>,
+    part: u32,
+    /// The id of what its listeners ask, which belongs to no request.
+    background: u64,
     owner: Option<String>,
-    limit: usize,
     secrets: Secrets,
-    sequence: AtomicU64,
-    routes: Routes,
-    writer: mpsc::Sender<Vec<u8>>,
-    stop: CancellationToken,
-    ended: CancellationToken,
+    queued: Arc<Semaphore>,
     watched: Arc<Watched>,
-    closing: AtomicBool,
     /// How long a cancelled request may take to stop.
     grace: Duration,
     /// When the process last gave a sign of life to a subscription.
     checked: Mutex<Option<tokio::time::Instant>>,
-    /// Why the process ended, unless the host closed it.
-    reason: Arc<OnceLock<String>>,
-    last_errors: LastErrors,
+    /// The process ended, or this part of it.
+    ended: CancellationToken,
 }
 struct Reply<'a> {
     transport: &'a Connection,
@@ -90,60 +70,54 @@ struct Reply<'a> {
     rx: mpsc::UnboundedReceiver<Packet>,
 }
 
-fn lock(routes: &Routes) -> std::sync::MutexGuard<'_, Table> {
-    routes.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 impl Drop for Reply<'_> {
     fn drop(&mut self) {
-        let connection = self.transport;
-        if !lock(&connection.routes).contains_key(&self.id) {
+        let process = &self.transport.process;
+        if !process.routes.lock().contains_key(&self.id) {
             return;
         }
         // A normal terminal reply already removed this slot. Otherwise tell
         // the package to abort its request. Retire unresponsive JS on timeout.
         let id = self.id;
         let message = format!("{{\"id\":{id},\"cancel\":true}}\n").into_bytes();
-        let reason = connection.reason.clone();
-        let stop = connection.stop.clone();
-        let retire = move || {
-            let _ = reason.set("it did not stop a call that the host ended".into());
-            stop.cancel();
-        };
         // Many streams can end at once and fill the queue.
-        let waiting = match connection.writer.try_send(message) {
+        let waiting = match process.writer.try_send(message) {
             Ok(()) => None,
             Err(mpsc::error::TrySendError::Full(message)) => Some(message),
-            Err(mpsc::error::TrySendError::Closed(_)) => return retire(),
+            Err(mpsc::error::TrySendError::Closed(_)) => return process.retire(id),
         };
-        let writer = connection.writer.clone();
-        let grace = connection.grace;
-        let routes = connection.routes.clone();
-        let stop = connection.stop.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let send = async {
-                    if let Some(message) = waiting {
-                        let _ = writer.send(message).await;
-                    }
-                    std::future::pending::<()>().await
-                };
-                tokio::select! {
-                    _=stop.cancelled()=>{},
-                    _=send=>{},
-                    _=tokio::time::sleep(grace)=>{
-                        if lock(&routes).contains_key(&id){retire()}
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return process.retire(id);
+        };
+        let writer = process.writer.clone();
+        let grace = self.transport.grace;
+        let stop = process.stop.clone();
+        let process = Arc::downgrade(process);
+        runtime.spawn(async move {
+            let send = async {
+                if let Some(message) = waiting {
+                    let _ = writer.send(message).await;
+                }
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                _=stop.cancelled()=>{},
+                _=send=>{},
+                _=tokio::time::sleep(grace)=>{
+                    if let Some(process) = process.upgrade()
+                        && process.routes.lock().contains_key(&id) {
+                        process.retire(id)
                     }
                 }
-            });
-        } else {
-            retire()
-        }
+            }
+        });
     }
 }
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.stop.cancel()
+        self.process.routes.lock().remove(&self.background);
+        self.process.left(self.part);
+        self.ended.cancel();
     }
 }
 
@@ -152,157 +126,22 @@ fn lost(message: &str) -> anyhow::Error {
     ph_api::Consequence(message.to_owned()).into()
 }
 
-/// Answer a call that belongs to the process and to no request of it.
-fn answer_process(
-    packet: &Value,
-    database: Option<&Arc<Database>>,
-    writer: &mpsc::Sender<Vec<u8>>,
-    running: &Arc<Semaphore>,
-) -> Result<()> {
-    let call = packet["call"].as_u64().context("missing call id")?;
-    let database = database.context("this process has no database")?.clone();
-    let permit = running.clone().try_acquire_owned();
-    let permit = permit.context("too many process calls")?;
-    let writer = writer.clone();
-    tokio::spawn(async move {
-        let answer = match database.address().await {
-            Ok(value) => json!({"id":0,"call":call,"value":value}),
-            Err(error) => json!({"id":0,"call":call,"error":error.to_string()}),
-        };
-        drop(permit);
-        // The process may have ended in the meantime.
-        let _ = writer.send(format!("{answer}\n").into_bytes()).await;
-    });
-    Ok(())
-}
-
-async fn read(
-    stdout: ChildStdout,
-    limit: usize,
-    routes: Routes,
-    database: Option<Arc<Database>>,
-    watched: Arc<Watched>,
-    writer: mpsc::Sender<Vec<u8>>,
-    gone: &AtomicBool,
-) -> Result<()> {
-    let running = Arc::new(Semaphore::new(4));
-    let mut reader = BufReader::new(stdout);
-    let queued = Arc::new(Semaphore::new((64 * 1024 * 1024).max(limit)));
-    loop {
-        let mut frame = Vec::with_capacity(4096);
-        let length = (&mut reader)
-            .take(limit as u64)
-            .read_until(b'\n', &mut frame)
-            .await?;
-        ensure!(
-            length > 0 && frame.last() == Some(&b'\n'),
-            "extension closed or exceeded response limit"
-        );
-        let packet: Value = serde_json::from_slice(&frame).context("invalid extension response")?;
-        let id = packet["id"].as_u64().context("missing response id")?;
-        // Nobody waits for what a process asked before its end, and the next
-        // try asks for it again.
-        if gone.load(Ordering::Relaxed) && (id == 0 || !packet["call"].is_null()) {
-            continue;
-        }
-        if id == 0 && packet["method"] == "watch" {
-            watched.update(&packet)?;
-            continue;
-        }
-        if id == 0 && packet["method"] == "database" {
-            answer_process(&packet, database.as_ref(), &writer, &running)?;
-            continue;
-        }
-        let call = packet["call"].as_u64();
-        let tx = {
-            let mut table = lock(&routes);
-            if call.is_some() {
-                table.get(&id).map(|route| route.packets.clone())
-            } else {
-                table.remove(&id).map(|route| route.packets)
-            }
-        }
-        .context("unexpected extension response id")?;
-        // A request has one answer. It may have any number of calls at once,
-        // so only these share a limit, and only the request over it fails.
-        let packet = if let Some(call) = call {
-            let size = length.max(CALL_BYTES) as u32;
-            match queued.clone().try_acquire_many_owned(size) {
-                Ok(permit) => Packet::Call(packet, permit),
-                Err(_) => Packet::Overflow(call),
-            }
-        } else {
-            Packet::Answer(packet)
-        };
-        // The host may have dropped the request.
-        let _ = tx.send(packet);
-    }
-}
-
-async fn write(mut stdin: ChildStdin, mut queue: mpsc::Receiver<Vec<u8>>) -> Result<()> {
-    while let Some(frame) = queue.recv().await {
-        stdin.write_all(&frame).await?;
-        stdin.flush().await?;
-    }
-    stdin.shutdown().await?;
-    Ok(())
-}
-/// Read all output, so that a full pipe never stops the package.
-pub(crate) async fn forward(mut stderr: ChildStderr, mut log: Forwarder) {
-    let mut bytes = vec![0; 16 * 1024];
-    while let Ok(length @ 1..) = stderr.read(&mut bytes).await {
-        log.push(&bytes[..length]);
-    }
-    log.finish();
-}
-/// The exit code of `transport.mjs`, and of Node itself on some systems.
-const OUT_OF_MEMORY: i32 = 134;
-
-fn describe(status: std::process::ExitStatus, heap: u32) -> String {
-    match status.code() {
-        Some(OUT_OF_MEMORY) => format!("it used more memory than its workerMemoryMb of {heap}"),
-        Some(code) => format!("exit code {code}"),
-        // For example a signal, which Node also uses for an internal error.
-        None => status.to_string(),
-    }
-}
-
 impl Connection {
-    pub(super) fn spawn(
+    pub(super) fn new(
+        process: Arc<Process>,
+        part: u32,
         entry: &PackageEntry,
         options: &NodeOptions,
-        mut child: Child,
-        stdin: ChildStdin,
-        stdout: ChildStdout,
+        watched: Arc<Watched>,
     ) -> Arc<Self> {
-        let owner = entry.package.as_ref().map(|p| p.name.clone());
-        let limit = options.max_frame_bytes;
-        let package = entry.owner().to_owned();
-        let heap = options.heap_mb;
-        let extension = entry.export.clone();
-        let log = options.forwarder(&package, &extension);
-        let last_errors = log.last_errors();
-        let output = child.stderr.take().map(|e| tokio::spawn(forward(e, log)));
-        let (writer, rx) = mpsc::channel(32);
-        let process_writer = writer.clone();
-        let database = entry.database.clone();
-        let crashed = options.crashed.clone();
-        let routes = Routes::default();
-        let stop = CancellationToken::new();
-        let ended = CancellationToken::new();
-        let watched = Arc::new(Watched::default());
-        let reason = Arc::new(OnceLock::new());
-        let data = Arc::new(Self {
-            owner,
-            limit,
+        let limit = process.limit;
+        Arc::new(Self {
+            part,
+            background: process.number(),
+            owner: entry.package.as_ref().map(|p| p.name.clone()),
             secrets: Secrets::new(&options.environment),
-            sequence: AtomicU64::new(0),
-            routes: routes.clone(),
-            writer,
-            stop: stop.clone(),
-            ended: ended.clone(),
-            watched: watched.clone(),
-            closing: AtomicBool::new(false),
+            queued: Arc::new(Semaphore::new((64 * 1024 * 1024).max(limit))),
+            watched,
             // These kinds answer a cancelled request themselves, unless their
             // code blocks. The end of the process would end all their streams.
             // For the others the host ends the process, because the old call
@@ -312,73 +151,13 @@ impl Connection {
                 _ => Duration::from_millis(750),
             },
             checked: Mutex::new(None),
-            reason: reason.clone(),
-            last_errors,
-        });
-        let session = Arc::downgrade(&data);
-        tokio::spawn(async move {
-            let gone = AtomicBool::new(false);
-            let reading = read(
-                stdout,
-                limit,
-                routes.clone(),
-                database,
-                watched,
-                process_writer,
-                &gone,
-            );
-            tokio::pin!(reading);
-            let mut unread = true;
-            let failure = tokio::select! {
-                _=stop.cancelled()=>None,
-                status=child.wait()=>status.ok().map(|s|describe(s,heap)),
-                result=&mut reading=>{
-                    unread = false;
-                    result.err().map(|e|e.to_string())
-                }
-                result=write(stdin,rx)=>result.err().map(|e|e.to_string()),
-            };
-            let stopped = stop.is_cancelled();
-            stop.cancel();
-            // The process can end right after an answer. The host then learns
-            // both at once, and the answer still waits in the pipe.
-            if unread && !stopped {
-                gone.store(true, Ordering::Relaxed);
-                let _ = tokio::time::timeout(LAST_OUTPUT, &mut reading).await;
-            }
-            let closing = session
-                .upgrade()
-                .is_none_or(|s| s.closing.load(Ordering::Relaxed));
-            if let Some(failure) = failure.filter(|_| !closing) {
-                // The pipes of a process close a moment before it ends.
-                let status = tokio::time::timeout(LAST_OUTPUT, child.wait()).await;
-                let _ = reason.set(match status {
-                    Ok(Ok(status)) => describe(status, heap),
-                    _ => failure,
-                });
-            }
-            let _ = child.kill().await;
-            if reason.get().is_some()
-                && let Some(output) = output
-            {
-                // Its last words explain the reason.
-                let _ = tokio::time::timeout(LAST_OUTPUT, output).await;
-            }
-            lock(&routes).clear();
-            ended.cancel();
-            if let Some(reason) = reason.get() {
-                tracing::error!(target: LOG_TARGET, package, extension,
-                    "the process of the package ended: {reason}");
-                if let Some(crashed) = crashed {
-                    crashed.report(&package, &extension);
-                }
-            }
-        });
-        data
+            ended: process.ended.child_token(),
+            process,
+        })
     }
 
     pub(super) fn alive(&self) -> bool {
-        !self.stop.is_cancelled() && !self.writer.is_closed()
+        self.process.alive()
     }
     pub(super) fn ended(&self) -> CancellationToken {
         self.ended.clone()
@@ -389,22 +168,35 @@ impl Connection {
     pub(super) fn package(&self) -> Option<&str> {
         self.owner.as_deref()
     }
+    pub(super) fn background(&self) -> u64 {
+        self.background
+    }
+    /// Whether the process ended, and maybe not because of this part.
+    pub(super) async fn lost_to_another(&self) -> bool {
+        !self.alive() && self.process.ended_by_another(self.part).await
+    }
     /// Whether it runs and works on nothing.
     pub(super) fn idle(&self) -> bool {
-        self.alive() && lock(&self.routes).is_empty()
+        self.alive() && self.process.routes.lock().is_empty()
     }
     /// End the process now. The token says when it has ended.
     pub(super) fn end(&self) -> CancellationToken {
-        self.stop.cancel();
-        self.ended.clone()
+        self.process.stop.cancel();
+        self.process.ended.clone()
     }
-    /// The end of the process is no fault from now on.
-    pub(super) fn closing(&self) {
-        self.closing.store(true, Ordering::Relaxed);
-    }
-    pub(super) async fn finish(&self) {
-        self.stop.cancel();
-        self.ended.cancelled().await;
+    /// Let the code of this part clean up. The last part ends the process.
+    pub(super) async fn close(&self, limit: Duration) -> Result<()> {
+        if !self.process.leaves(self.part) {
+            self.process.ended.cancelled().await;
+            return Ok(());
+        }
+        let work = self.exchange(json!({"method":"close"}), None, false, None);
+        let result = tokio::time::timeout(limit, work).await;
+        if self.process.left(self.part) {
+            self.process.ended.cancelled().await;
+        }
+        result.context("extension did not drain")??;
+        Ok(())
     }
     /// Answer a service call. An answer that does not fit becomes the error
     /// of that call. Returns whether it did fit.
@@ -413,7 +205,7 @@ impl Connection {
         // `json!` would copy the value, which can be a large document.
         packet["value"] = value;
         let mut frame = serde_json::to_vec(&packet)?;
-        let fits = frame.len() < self.limit;
+        let fits = frame.len() < self.process.limit;
         if !fits {
             let error = "service answer too large, read fewer documents or operations";
             frame = serde_json::to_vec(&json!({"id":id,"call":call,"error":error}))?;
@@ -423,15 +215,18 @@ impl Connection {
     }
     async fn send(&self, packet: Value) -> Result<()> {
         let frame = serde_json::to_vec(&packet)?;
-        ensure!(frame.len() < self.limit, "extension request too large");
+        ensure!(
+            frame.len() < self.process.limit,
+            "extension request too large"
+        );
         self.write(frame).await
     }
     async fn write(&self, mut frame: Vec<u8>) -> Result<()> {
         frame.push(b'\n');
-        self.writer
-            .send(frame)
-            .await
-            .map_err(|_| self.ended_before_the_answer())
+        if self.process.writer.send(frame).await.is_err() {
+            return Err(self.ended_before_the_answer().await);
+        }
+        Ok(())
     }
 
     /// Ask the process for a sign of life. Its streams share one question.
@@ -573,15 +368,13 @@ impl Connection {
         Ok(true)
     }
     /// Answer the calls of listeners, which belong to no request, one after
-    /// another until the process ends. Their id is 0.
+    /// another until the process ends.
     pub(super) fn serve_background(self: &Arc<Self>, context: RequestContext, write: bool) {
         let (packets, mut calls) = mpsc::unbounded_channel();
         // A process that has listeners is not busy.
-        let route = Route {
-            packets,
-            stream: true,
-        };
-        lock(&self.routes).insert(0, route);
+        let route = self.route(packets, true);
+        let id = self.background;
+        self.process.routes.lock().insert(id, route);
         let connection = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some(packet) = calls.recv().await {
@@ -592,7 +385,7 @@ impl Connection {
                     Packet::Call(packet, budget) => (packet, budget),
                     Packet::Overflow(call) => {
                         let error = anyhow::anyhow!("too many service calls wait at once");
-                        let _ = connection.respond(0, call, "", Err(error)).await;
+                        let _ = connection.respond(id, call, "", Err(error)).await;
                         continue;
                     }
                     Packet::Answer(_) => return,
@@ -607,9 +400,17 @@ impl Connection {
                 let value = connection.serve(&method, &mut packet["args"], services);
                 let value = value.await;
                 // The process may have ended in the meantime.
-                let _ = connection.respond(0, call, &method, value).await;
+                let _ = connection.respond(id, call, &method, value).await;
             }
         });
+    }
+    fn route(&self, packets: mpsc::UnboundedSender<Packet>, stream: bool) -> Route {
+        Route {
+            packets,
+            stream,
+            part: self.part,
+            queued: self.queued.clone(),
+        }
     }
     pub(super) async fn exchange_in(&self, request: Value, scope: Scope<'_>) -> Result<Value> {
         // The other answers are data that the package returns on purpose.
@@ -626,20 +427,19 @@ impl Connection {
         if let Some(ctx) = context {
             ctx.valid()?
         }
-        let id = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = self.process.number();
         let (tx, rx) = mpsc::unbounded_channel();
         let stream = STREAM_METHODS.contains(&method);
         // It serves its stream for as long as the client listens.
         let endless = method == "live";
-        let permit = self
-            .writer
-            .reserve()
-            .await
-            .map_err(|_| self.ended_before_the_answer())?;
+        let Ok(permit) = self.process.writer.reserve().await else {
+            return Err(self.ended_before_the_answer().await);
+        };
         // The HTTP route has already limited its own body. A webhook sends it
         // twice, as base64 and parsed, where an escape takes up to six bytes.
         let text = |value: &Value| value.as_str().map_or(0, str::len);
-        let limit = self.limit + text(&request["body"]) + 6 * text(&request["input"]["raw"]);
+        let limit =
+            self.process.limit + text(&request["body"]) + 6 * text(&request["input"]["raw"]);
         // Setup, lifecycle hooks and processors run for nobody. They learn the
         // settings of the host, but they get no answer about a caller.
         let caller = context.filter(|_| {
@@ -659,7 +459,7 @@ impl Connection {
             None => Value::Null,
         };
         let mut frame = serde_json::to_vec(
-            &json!({"id":id,"request":request,"user":subject,"write":write,"access":access}),
+            &json!({"id":id,"part":self.part,"request":request,"user":subject,"write":write,"access":access}),
         )?;
         if frame.len() >= limit {
             return Err(HandlerFailed("extension request too large".into()).into());
@@ -667,17 +467,21 @@ impl Connection {
         frame.push(b'\n');
         // A processor batch has the allowance of its operations.
         let rows = request["rows"].as_array().map_or(1, |r| r.len().max(1));
-        {
-            let mut routes = lock(&self.routes);
-            if !self.alive() {
-                return Err(self.ended_before_the_answer());
-            }
+        let alive = {
+            let mut routes = self.process.routes.lock();
+            let own = |route: &&Route| !route.stream && route.part == self.part;
             ensure!(
-                stream || routes.values().filter(|route| !route.stream).count() < MAX_CALLS,
+                stream || routes.values().filter(own).count() < MAX_CALLS,
                 "extension concurrency limit reached"
             );
-            let packets = tx;
-            routes.insert(id, Route { packets, stream });
+            let alive = self.alive();
+            if alive {
+                routes.insert(id, self.route(tx, stream));
+            }
+            alive
+        };
+        if !alive {
+            return Err(self.ended_before_the_answer().await);
         }
         permit.send(frame);
         let mut reply = Reply {
@@ -767,16 +571,18 @@ impl Connection {
                 return Ok(value);
             }
         }
-        Err(self.ended_before_the_answer())
+        Err(self.ended_before_the_answer().await)
     }
     /// A client reads the first text. The output of the package is only for
     /// the operator, because it can name files and values.
-    fn ended_before_the_answer(&self) -> anyhow::Error {
-        let Some(reason) = self.reason.get() else {
+    async fn ended_before_the_answer(&self) -> anyhow::Error {
+        // Its reason is known then.
+        self.process.ended.cancelled().await;
+        let Some(reason) = self.process.reason.get() else {
             return lost("the server closed the process of the package before it answered");
         };
         let message = format!("the process of the package ended: {reason}");
-        match self.last_errors.text() {
+        match self.process.last_errors.text() {
             output if output.is_empty() => lost(&message),
             output => anyhow::anyhow!("its last output was: {output}")
                 .context(ph_api::Consequence(message)),
