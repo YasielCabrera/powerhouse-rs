@@ -5,7 +5,7 @@ use crate::background::Follower;
 use anyhow::{Context, Result, ensure};
 use ph_api::{async_trait, json};
 use ph_attachments::Service;
-use ph_extensions::{Monitor, Supervisor, Task};
+use ph_extensions::{Duties, Monitor, Supervisor, Task};
 use ph_mcp::{Code, ToolError};
 use ph_runtime::{Client, Peer};
 use ph_sdk::DocumentKey;
@@ -138,10 +138,12 @@ impl RemoteDrives {
         let session = peer.anonymous_session(&self.sync, self.attachments.as_ref())?;
         let source = Transport::source(&session.transport);
         self.sync.register(&session.remote, source).await?;
-        Ok(Arc::new(Follower {
+        let follower = Follower {
             session,
             interval: Duration::from_millis(peer.interval_ms),
-        }))
+        };
+        let changes = self.client.reactor().growth();
+        Ok(Arc::new(Duties::one(follower, changes)))
     }
     /// End the connection of a drive, also after a restart. The drive and its
     /// documents stay here and on the other server.

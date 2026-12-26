@@ -1,7 +1,7 @@
 //! Native RSS sampling. We deliberately do not report OS memory as a V8 heap.
 use super::*;
-use ph_extensions::{CancellationToken, Task};
 use ph_identity::private;
+use ph_rt::duty::{Budget, Duty, Next};
 use ph_wire::Fault;
 use std::{collections::VecDeque, io::Write, path::PathBuf};
 use tokio::sync::Notify;
@@ -190,24 +190,24 @@ impl Memory {
     }
 }
 #[async_trait]
-impl Task for Memory {
+impl Duty for Memory {
     fn name(&self) -> &str {
         "switchboard.memory"
     }
-    async fn run(&self, stop: CancellationToken) -> Result<()> {
-        loop {
-            let (enabled, interval, version) = {
-                let s = self.state();
-                (s.enabled, s.interval, s.version)
-            };
-            if enabled {
-                self.sample(version).await?
-            }
-            tokio::select! {
-                _=stop.cancelled()=>return Ok(()),
-                _=self.wake.notified()=>{},
-                _=tokio::time::sleep(Duration::from_millis(interval)),if enabled=>{}
-            }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let (enabled, interval, version) = {
+            let s = self.state();
+            (s.enabled, s.interval, s.version)
+        };
+        if !enabled {
+            // An operator wakes it.
+            return Ok(Next::Change(None));
         }
+        self.sample(version).await?;
+        budget.item();
+        Ok(Next::after(Duration::from_millis(interval)))
+    }
+    async fn woken(&self) {
+        self.wake.notified().await
     }
 }

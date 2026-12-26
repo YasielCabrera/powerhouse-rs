@@ -40,9 +40,10 @@ use ph_analytics::Analytics;
 pub use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
 use ph_attachments::{DownloadSigner, Progress, Routes, Service};
 pub use ph_extensions::{self as extensions, Processor, Task};
-use ph_extensions::{Crashed, Node, NodeGraph, NodeOptions, Runner, Supervisor};
+use ph_extensions::{Crashed, Duties, Node, NodeGraph, NodeOptions, Runner, Supervisor};
 pub use ph_mcp as mcp;
 pub use ph_privacy as privacy;
+use ph_rt::duty::Duty;
 pub use ph_runtime::{self as runtime, Runtime, shutdown_signal, unless_stopped};
 pub use ph_sdk as sdk;
 use ph_sdk::CancellationToken;
@@ -489,6 +490,7 @@ impl Installation {
         let records = &runtime.records;
         let settings = &config.authorization.with_owner(records).await?;
         let reactor = runtime.reactor().clone();
+        let changes = reactor.growth();
         let mut host = Host::new(
             reactor.clone(),
             settings.permissions(),
@@ -911,8 +913,8 @@ impl Installation {
         }
         let connections = Arc::new(std::sync::OnceLock::new());
         if config.server.inspection_admin {
-            tasks.push(Arc::new(inspection.memory.clone()));
-            tasks.push(Arc::new(inspection.keyframes.clone()));
+            tasks.push(Arc::new(Duties::one(inspection.memory.clone(), changes)));
+            tasks.push(Arc::new(Duties::one(inspection.keyframes.clone(), changes)));
             builder.mount(Arc::new(inspection::SyncAdmin {
                 host: host.clone(),
                 remotes: connections.clone(),
@@ -952,7 +954,8 @@ impl Installation {
         let attachments = if let Some(routes) = attachment_routes {
             let service = routes.service.clone();
             router = router.merge(ph_attachments::router(routes));
-            tasks.push(Arc::new(background::Sweeper(service.clone())));
+            let name = "powerhouse/attachments";
+            tasks.push(Arc::new(Duties::new(name, changes, service.duties())));
             Some(service)
         } else {
             None
@@ -972,10 +975,11 @@ impl Installation {
                     ph_sync::Transport::source(&session.transport),
                 )
                 .await?;
-            tasks.push(Arc::new(background::Follower {
+            let follower = background::Follower {
                 session,
                 interval: Duration::from_millis(peer.interval_ms),
-            }));
+            };
+            tasks.push(Arc::new(Duties::one(follower, changes)));
         }
         // A desktop app has its own way to connect a drive.
         let remotes = if desktop.is_none() {
@@ -1199,6 +1203,14 @@ impl Embedded {
     }
     pub fn monitor(&self) -> extensions::Monitor {
         self.workers.monitor()
+    }
+    /// The background work in passes, for a host that calls them itself and
+    /// starts no server. It has no work of packages that an operator installed
+    /// and of drives that `addRemoteDrive` connected.
+    pub fn duties(&self) -> Vec<Arc<dyn Duty>> {
+        let processors = self.processors.iter().flat_map(Task::duties);
+        let tasks = self.tasks.iter().flat_map(|task| task.duties());
+        processors.chain(tasks).collect()
     }
     async fn activate(&mut self) -> Result<()> {
         self.plugins.observe(Hook::OnDrivesReady).await?;
