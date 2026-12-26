@@ -969,6 +969,8 @@ An invalid value stops startup.
 - The process of a **host plugin** never starts again on its own. Restart the server after it ended.
 - One process runs at most 128 calls at a time.
 - A process has at least 2 minutes to load its package.
+- The server compares all files of a package, with its `node_modules`, with the approved digests before its code runs. A start of the server does this once for each package, and once more for a package with a host plugin. When a process starts again later, the server checks the files again. Requests continue during a check.
+- Up to four packages load at the same time. The exports of one package start one after the other, in the order of the package. The order of `node.packages` still decides [a conflict](#packages-that-fail-at-startup).
 
 ### Packages that fail at startup
 

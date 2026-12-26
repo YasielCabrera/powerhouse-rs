@@ -399,6 +399,9 @@ pub struct Runtime {
     pub client: Client,
     pub drives: DriveReport,
     pub packages: Packages,
+    /// Drop these after the other parts of the packages have started. Until
+    /// then all of them share the check of their files.
+    pub starting: Vec<ph_packages::Starting>,
     pub manager: PackageManager,
     pub credentials: Credentials,
     pub authority: Option<ph_identity::Authority>,
@@ -708,10 +711,11 @@ impl Builder {
             manager.check_names(cfg.model_limits.packages.keys());
             let client = Client::new(reactor);
             let drives = cfg.provision(&client).await?;
-            Ok::<_, anyhow::Error>((client, catalog.packages, manager, drives))
+            let packages = (catalog.packages, catalog.starting);
+            Ok::<_, anyhow::Error>((client, packages, manager, drives))
         }
         .await;
-        let (client, packages, manager, drives) = match startup {
+        let (client, (packages, starting), manager, drives) = match startup {
             Ok(client) => client,
             Err(e) => {
                 let _ = owner.close().await;
@@ -731,6 +735,7 @@ impl Builder {
             credentials,
             authority,
             packages,
+            starting,
             manager,
         })
     }

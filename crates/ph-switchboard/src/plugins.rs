@@ -133,6 +133,7 @@ impl Pipeline {
 
         let mut digests = BTreeMap::new();
         let mut available = BTreeMap::new();
+        let mut starting = vec![];
         let mut defaults = vec![];
         for manifest in &config.node.packages {
             let path = manifest.clone();
@@ -140,12 +141,12 @@ impl Pipeline {
                 let meta = ph_packages::PackageManifest::read(&path)?;
                 let digest = meta.digest()?;
                 let package = if meta.extensions.iter().any(|e| e.kind == "plugin") {
-                    let package = ph_packages::verify(&path)?;
+                    let (package, checked) = ph_packages::verify_to_start(&path)?;
                     ensure!(
                         package.digest()? == digest,
                         "manifest changed during plugin discovery"
                     );
-                    Some(Arc::new(package))
+                    Some((Arc::new(package), checked))
                 } else {
                     None
                 };
@@ -156,7 +157,10 @@ impl Pipeline {
                 digests.insert(name.clone(), digest).is_none(),
                 "duplicate package {name}"
             );
-            let Some(package) = package else { continue };
+            let Some((package, checked)) = package else {
+                continue;
+            };
+            starting.push(checked);
             for (i, ext) in package
                 .extensions
                 .iter()
@@ -208,6 +212,7 @@ impl Pipeline {
                 Implementation::Node(plugin),
             );
         }
+        drop(starting);
         let composition = Composition::new("switchboard", &declarations)?;
         let options = Options {
             port: config.server.port,

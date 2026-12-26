@@ -322,7 +322,9 @@ pub(crate) async fn never_deleted(client: &ph_sdk::Client, peer: &Peer) -> Resul
     Ok(())
 }
 impl Workspace {
-    pub async fn open(runtime: Runtime) -> Result<Self> {
+    pub async fn open(mut runtime: Runtime) -> Result<Self> {
+        // The packages have no other parts that start here.
+        runtime.starting.clear();
         match Self::read(&runtime).await {
             Ok((sync, attachments, prefs, revision)) => {
                 Ok(Self::with(runtime, sync, attachments, prefs, revision))

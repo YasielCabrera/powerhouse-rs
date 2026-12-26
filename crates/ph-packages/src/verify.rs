@@ -1,10 +1,14 @@
-use crate::{Binding, ModelPin, PackageManifest, manifest::valid_digest, sha256};
+use crate::{
+    Binding, ModelPin, PackageManifest, Starting, checks::Checks, manifest::valid_digest, sha256,
+};
 use ph_model::{ModelError, Result, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
 };
 
 const MAX_MANIFEST: u64 = 1024 * 1024;
@@ -28,6 +32,7 @@ pub struct VerifiedPackage {
     pub(crate) root: PathBuf,
     pub(crate) manifest: PackageManifest,
     bytes: BTreeMap<String, Vec<u8>>,
+    pub(crate) checks: Arc<Checks>,
 }
 
 impl VerifiedPackage {
@@ -85,43 +90,37 @@ impl VerifiedPackage {
             .ok_or_else(|| ModelError::Invalid(format!("unapproved artifact {path}")))
     }
 
-    /// Recheck the tree before launching a host that resolves its own imports.
+    /// Check the files again before a host starts that resolves its own
+    /// imports. This reads all of them, so call it on a thread that may block.
+    /// Callers at the same moment share one check.
     pub fn recheck(&self) -> Result<()> {
-        self.approval().check()
+        self.checks.check()
     }
-
-    /// The approved digests, without the contents of the files.
-    pub(crate) fn approval(&self) -> Approval {
-        Approval {
-            root: self.root.clone(),
-            node_tree: self.manifest.node_tree.clone(),
-            artifacts: self.manifest.artifacts.clone(),
-        }
+    /// Let everything that starts from now on share one check.
+    pub fn starting(&self) -> Starting {
+        self.checks.starting(None)
+    }
+    /// How often the files were read completely.
+    pub fn checks(&self) -> u64 {
+        self.checks.count()
     }
 }
 
-pub(crate) struct Approval {
-    root: PathBuf,
-    node_tree: Option<crate::NodeTree>,
-    artifacts: Vec<crate::Artifact>,
-}
-
-impl Approval {
-    pub fn check(&self) -> Result<()> {
-        if let Some(tree) = &self.node_tree {
-            tree.verify(&self.root)?;
-        }
-        for artifact in &self.artifacts {
-            let path = resolve(&self.root, &artifact.path)?;
-            if sha256(&read(&path, MAX_ARTIFACT)?) != artifact.sha256 {
-                return Err(ModelError::Invalid(format!(
-                    "artifact changed: {}",
-                    artifact.path
-                )));
-            }
-        }
-        Ok(())
+/// Compare the files with the approved digests.
+pub(crate) fn unchanged(approved: &Checks) -> Result<()> {
+    if let Some(tree) = &approved.node_tree {
+        tree.verify(&approved.root)?;
     }
+    for artifact in &approved.artifacts {
+        let path = resolve(&approved.root, &artifact.path)?;
+        if sha256(&read(&path, MAX_ARTIFACT)?) != artifact.sha256 {
+            return Err(ModelError::Invalid(format!(
+                "artifact changed: {}",
+                artifact.path
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn inaccessible(path: &Path, error: std::io::Error) -> ModelError {
@@ -201,6 +200,13 @@ impl PackageManifest {
 /// Verify a locally trusted manifest and all declared files. This API never
 /// executes an entrypoint, even to determine its available exports.
 pub fn verify(path: &Path) -> Result<VerifiedPackage> {
+    Ok(verify_to_start(path)?.0)
+}
+
+/// Verify a package that starts now. Its start needs no other check of the
+/// files while the caller keeps the second value.
+pub fn verify_to_start(path: &Path) -> Result<(VerifiedPackage, Starting)> {
+    let begin = Instant::now();
     let manifest = PackageManifest::read(path)?;
     if !matches!(
         (manifest.format_version, manifest.node_tree.is_some()),
@@ -326,13 +332,22 @@ pub fn verify(path: &Path) -> Result<VerifiedPackage> {
             options: e.options.clone(),
         });
     }
-    Ok(VerifiedPackage {
+    let checks = Checks::new(
+        root.clone(),
+        manifest.node_tree.clone(),
+        manifest.artifacts.clone(),
+    );
+    checks.verified(begin);
+    let starting = checks.starting(Some(begin));
+    let package = VerifiedPackage {
         name: manifest.name.clone(),
         root,
         extensions,
         manifest,
         bytes,
-    })
+        checks,
+    };
+    Ok((package, starting))
 }
 
 impl crate::Artifact {

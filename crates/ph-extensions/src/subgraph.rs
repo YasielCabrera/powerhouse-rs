@@ -149,7 +149,6 @@ impl NodeProcessor {
             let mut sha = Sha256::new();
             sha.update(settings.to_string());
             if let Some(package) = &entry.package {
-                package.recheck()?;
                 sha.update(package.digest()?);
                 sha.update(entry.export());
             }
