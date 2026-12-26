@@ -3,10 +3,20 @@ use anyhow::{Context, Result};
 use ph_extensions::{NodeOptions, PackageEntry};
 use ph_workflow::{pieces::Access, *};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use tokio::sync::Semaphore;
 #[allow(dead_code)]
 mod support;
 use support::*;
 
+/// A step that works until somebody lets it end.
+struct Gate(Arc<Semaphore>);
+#[async_trait]
+impl Action for Gate {
+    async fn execute(&self, _: Call<'_>) -> std::result::Result<Outcome, Failure> {
+        self.0.acquire().await.expect("the gate is open").forget();
+        Ok(Outcome::next(Value::Null))
+    }
+}
 struct Connections;
 #[async_trait]
 impl Secrets for Connections {
@@ -24,8 +34,15 @@ fn trigger(piece: &str, trigger: &str, config: Value) -> Value {
     json!({"id":"start","pieceName":name(piece),"pieceVersion":"1","triggerName":trigger,"config":config})
 }
 async fn builder(pieces: &[(&str, &str)], addresses: &[&str]) -> Result<Builder> {
+    on(memory(), pieces, addresses).await
+}
+async fn on(
+    store: Arc<dyn ph_store::Store>,
+    pieces: &[(&str, &str)],
+    addresses: &[&str],
+) -> Result<Builder> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut builder = Builder::new(memory()).secrets(Connections);
+    let mut builder = Builder::new(store).secrets(Connections);
     for (piece, export) in pieces {
         let options = NodeOptions {
             project_root: root.canonicalize()?,
@@ -225,7 +242,7 @@ fn feed() -> axum::Router {
                     .map(|n| {
                         format!(
                             "<item><title>Item {n}</title><guid>item-{n}</guid>\
-                             <pubDate>Mon, 0{} Dec 2025 10:00:00 GMT</pubDate></item>",
+                             <pubDate>{:02} Dec 2025 10:00:00 GMT</pubDate></item>",
                             n + 1
                         )
                     })
@@ -297,6 +314,88 @@ async fn a_feed_is_polled_and_a_request_is_sent_to_allowed_addresses() -> Result
     let run = engine.run("send", "1", json!({"title":"no"})).await?;
     let error = run.error.context("the request went out")?;
     assert!(error.contains("127.0.0.1"), "{error}");
+    site.stop().await?;
+    Ok(())
+}
+
+/// The position of the feed moves only when each item gets a run, and an edit
+/// that keeps the trigger keeps it.
+#[tokio::test]
+#[ignore = "run npm ci first, it uses the published Activepieces packages"]
+async fn a_busy_or_edited_workflow_gets_each_item_of_its_feed() -> Result<()> {
+    let site = ph_api::serve_router(feed(), "127.0.0.1:0".parse()?).await?;
+    let url = format!("http://{}/feed", site.address);
+    let client = reqwest::Client::new();
+    let more = async || -> Result<()> {
+        client.post(&url).send().await?.error_for_status()?;
+        Ok(())
+    };
+    let (store, gate) = (memory(), Arc::new(Semaphore::new(0)));
+    let open = async |trigger: &Value, policy: &str| -> Result<Engine> {
+        let work = json!({"id":"work","key":"work","actionName":"work","pieceName":"example",
+            "pieceVersion":"1","config":{}});
+        let mut news = flow("news", trigger.clone(), vec![work])?;
+        news.policy = serde_json::from_value(json!({"concurrency":policy}))?;
+        on(store.clone(), &[("rss", "rssFeed")], &["127.0.0.1"])
+            .await?
+            .action("example", "1", "work", Gate(gate.clone()))?
+            .workflow(news)?
+            .build()
+    };
+    let mut trigger = trigger("rss", "new-item", json!({"rss_feed_url":url}));
+    open(&trigger, "SINGLETON").await?.tick().await?;
+    let mut items = 2;
+    let edits = [
+        ("SINGLETON", json!({})),
+        ("QUEUE", json!({"connectionId":"other"})),
+        (
+            "SINGLETON",
+            json!({"config":{"rss_feed_url":url,"pollEverySeconds":600}}),
+        ),
+    ];
+    for (policy, edit) in edits {
+        // An item that nobody saw before the edit.
+        more().await?;
+        let fields = edit.as_object().context("edit")?.clone();
+        trigger.as_object_mut().context("trigger")?.extend(fields);
+        let engine = open(&trigger, policy).await?;
+        let stop = ph_extensions::CancellationToken::new();
+        let task = tokio::spawn({
+            let (engine, stop) = (engine.clone(), stop.clone());
+            async move { ph_extensions::Task::run(&engine, stop).await }
+        });
+        let titles = async || -> Result<Vec<(String, Status)>> {
+            let runs = engine.list(None, 100).await?;
+            let title = |run: &Run| run.trigger["title"].as_str().unwrap_or_default().to_owned();
+            let mut titles: Vec<_> = runs.iter().map(|run| (title(run), run.status)).collect();
+            titles.sort_by_key(|(title, _)| (title.len(), title.clone()));
+            Ok(titles)
+        };
+        engine.poll_now("news").await?;
+        until("the first run", async || {
+            let last = titles().await?.pop();
+            Ok(last.filter(|last| *last == (format!("Item {items}"), Status::Running)))
+        })
+        .await?;
+        // The workflow is busy, so the next items stay in the feed.
+        more().await?;
+        more().await?;
+        for _ in 0..3 {
+            engine.poll_now("news").await?;
+            assert_eq!(titles().await?.len(), items - 1, "{edit}");
+        }
+        items += 3;
+        gate.add_permits(3);
+        let expected: Vec<_> = (2..items)
+            .map(|item| (format!("Item {item}"), Status::Succeeded))
+            .collect();
+        until("a run of each item", async || {
+            Ok((titles().await? == expected).then_some(()))
+        })
+        .await?;
+        stop.cancel();
+        task.await??;
+    }
     site.stop().await?;
     Ok(())
 }

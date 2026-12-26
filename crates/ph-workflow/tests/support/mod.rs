@@ -13,7 +13,7 @@ use std::{
 };
 
 pub fn flow(id: &str, trigger: Value, steps: Vec<Value>) -> Result<Workflow> {
-    let mut previous = "start".to_owned();
+    let mut previous = trigger["id"].as_str().unwrap_or("start").to_owned();
     let mut edges = vec![];
     for step in &steps {
         let next = step["id"].as_str().context("step id")?;

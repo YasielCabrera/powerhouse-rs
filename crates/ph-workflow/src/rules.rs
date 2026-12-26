@@ -1,8 +1,11 @@
 //! Compares the rules of the engine with TypeScript. The record comes from
 //! `interop/workflow-rules.mjs`.
 use crate::{
-    Action, Builder, Call, Failure, Outcome, Result, Step, StepStatus, Value, Workflow,
-    async_trait, conditions, json, manual, template::step_input,
+    Action, Builder, Call, Failure, Outcome, Result, Step, StepStatus, Trigger, Value, Workflow,
+    async_trait, conditions, json, manual,
+    services::{accepts_position, is_position, plausible},
+    sources::same_trigger,
+    template::step_input,
 };
 use ph_store::MemoryStore;
 use std::{sync::Arc, time::Duration};
@@ -196,6 +199,37 @@ async fn a_run_ends_at_its_deadline_as_in_typescript() -> Result<()> {
     futures::future::try_join_all(checks)
         .await
         .map(|_: Vec<()>| ())
+}
+
+#[test]
+fn a_position_is_stored_as_in_typescript() {
+    let now = 1_800_000_000_000;
+    let record = record();
+    for case in record["positions"].as_array().unwrap() {
+        let (key, kept, new) = (case[0].as_str().unwrap(), case[1].get(0), &case[2]);
+        let found = if !is_position(key) || accepts_position(kept, new, now) {
+            Some(new)
+        } else {
+            kept.filter(|kept| plausible(kept, now))
+        };
+        assert_eq!(found, case[3].get(0), "{case}");
+    }
+}
+
+#[test]
+fn an_edit_keeps_a_trigger_as_in_typescript() {
+    let record = &record()["edits"];
+    let trigger = |edit: &Value| -> Trigger {
+        let mut trigger = record["trigger"].clone();
+        trigger["id"] = json!("start");
+        let fields = edit.as_object().unwrap().clone();
+        trigger.as_object_mut().unwrap().extend(fields);
+        serde_json::from_value(trigger).unwrap()
+    };
+    for case in record["cases"].as_array().unwrap() {
+        let same = same_trigger(&trigger(&json!({})), &trigger(&case[0]));
+        assert_eq!(json!(same), case[1], "{case}");
+    }
 }
 
 #[tokio::test]

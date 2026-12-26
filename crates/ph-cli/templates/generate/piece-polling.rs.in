@@ -23,7 +23,11 @@ impl PieceTrigger for Block {
     }
 
     // A person switched the workflow on. Only what comes later starts a run.
+    // After a republish, the trigger goes on from the time of its last poll.
     async fn enable(&self, call: TriggerCall<'_>) -> Result<(), Failure> {
+        if call.republish {
+            return Ok(());
+        }
         keep(&call).await
     }
 

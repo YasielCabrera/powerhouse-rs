@@ -1,7 +1,7 @@
 //! What a polling trigger does with its position and with the items it finds.
 use anyhow::{Context, Result};
 use ph_extensions::{NodeOptions, PackageEntry};
-use ph_store::Store;
+use ph_store::{Commit, Store};
 use ph_workflow::{pieces::Access, *};
 use std::{
     collections::BTreeMap,
@@ -37,6 +37,7 @@ struct Mailbox {
     folder: tempfile::TempDir,
     store: Arc<dyn Store>,
     gate: Arc<Semaphore>,
+    lease_ms: u64,
 }
 impl Mailbox {
     fn new() -> Result<Self> {
@@ -44,6 +45,7 @@ impl Mailbox {
             folder: tempfile::tempdir()?,
             store: memory(),
             gate: Arc::new(Semaphore::new(0)),
+            lease_ms: 60_000,
         };
         mailbox.has(&[])?;
         Ok(mailbox)
@@ -82,12 +84,27 @@ impl Mailbox {
         let mut flow = flow("mail", trigger, vec![work])?;
         flow.policy = serde_json::from_value(policy)?;
         Builder::new(self.store.clone())
+            .limits(Limits {
+                lease_ms: self.lease_ms,
+                ..Default::default()
+            })
             .secrets(Connections)
             .piece(entry, options, access)
             .await?
             .action("example", "1", "work", Gate(self.gate.clone()))?
             .workflow(flow)?
             .build()
+    }
+    /// Leave a position as an earlier version stored it.
+    async fn lose_position(&self, engine: &Engine, bad: Value) -> Result<()> {
+        const VALUES: &str = "workflow.piece.values";
+        let good = stored(engine, "lastPoll").await?;
+        let rows = self.store.scan(VALUES, "", None, 10).await?;
+        let row = rows.into_iter().find(|row| row.value == good);
+        let mut batch = Commit::default();
+        batch.put(VALUES, row.context("row")?.key, bad);
+        self.store.commit(batch).await?;
+        Ok(())
     }
     async fn now(&self) -> Result<u64> {
         Ok(self.store.now_ms().await?)
@@ -174,4 +191,118 @@ async fn a_trigger_does_not_poll_while_its_workflow_is_busy() -> Result<()> {
     futures::future::try_join_all(checks)
         .await
         .map(|_: Vec<()>| ())
+}
+
+/// As in TypeScript, a trigger is its piece, its name and its settings.
+#[tokio::test]
+async fn an_edit_that_keeps_the_trigger_keeps_its_position() -> Result<()> {
+    let edits: [(&str, Value, bool); 5] = [
+        ("/connectionId", json!("monday"), true),
+        ("/pieceVersion", json!("1.0.1"), true),
+        ("/config/pollEverySeconds", json!(1800), true),
+        ("/id", json!("other"), true),
+        ("/config/folder", json!("spam"), false),
+    ];
+    for (path, value, keeps) in edits {
+        let mailbox = Mailbox::new()?;
+        let mut trigger = mailbox.trigger();
+        trigger["config"]["folder"] = json!("inbox");
+        let engine = mailbox.engine(trigger.clone(), json!({})).await?;
+        engine.tick().await?;
+        let position = stored(&engine, "lastPoll").await?;
+        assert_eq!(stored(&engine, "republished").await?, false);
+        // It arrives while nobody can poll.
+        let at = mailbox.now().await?.max(position.as_u64().unwrap_or(0) + 1);
+        mailbox.has(&[("weekend", json!(at))])?;
+        while mailbox.now().await? <= at {
+            tokio::task::yield_now().await;
+        }
+
+        *trigger.pointer_mut(path).context("path")? = value;
+        let engine = mailbox.engine(trigger, json!({})).await?;
+        engine.tick().await?;
+        assert_eq!(stored(&engine, "republished").await?, keeps, "{path}");
+        let same = stored(&engine, "lastPoll").await? == position;
+        assert_eq!(same, keeps, "{path}");
+        engine.poll_now("mail").await?;
+        assert_eq!(mails(&engine).await?.len(), usize::from(keeps), "{path}");
+    }
+    Ok(())
+}
+
+/// One item without a proper date must not stop the trigger.
+#[tokio::test]
+async fn a_position_that_makes_no_sense_is_not_stored() -> Result<()> {
+    let mailbox = Mailbox::new()?;
+    let engine = mailbox.engine(mailbox.trigger(), json!({})).await?;
+    engine.tick().await?;
+    let day = 86_400_000;
+    let start = mailbox.now().await?;
+    mailbox.has(&[("good", json!(start + 1))])?;
+    engine.poll_now("mail").await?;
+    let good = json!(start + 1);
+    assert_eq!(stored(&engine, "lastPoll").await?, good);
+    for bad in [Value::Null, json!(start + 2 * day)] {
+        mailbox.has(&[("bad", bad.clone())])?;
+        engine.poll_now("mail").await?;
+        assert_eq!(stored(&engine, "lastPoll").await?, good, "{bad}");
+    }
+    // The trigger goes on after it.
+    mailbox.has(&[("next", json!(start + 2))])?;
+    engine.poll_now("mail").await?;
+    let last = mails(&engine).await?.pop().context("run")?;
+    assert_eq!(last.0, "next");
+    Ok(())
+}
+
+/// Earlier versions stored every position, and no poll could go on from it.
+#[tokio::test]
+async fn a_trigger_with_a_lost_position_starts_again() -> Result<()> {
+    for bad in [Value::Null, json!(32_503_680_000_000_u64)] {
+        let mailbox = Mailbox::new()?;
+        let engine = mailbox.engine(mailbox.trigger(), json!({})).await?;
+        engine.tick().await?;
+        mailbox.lose_position(&engine, bad.clone()).await?;
+        engine.poll_now("mail").await?;
+        let at = mailbox.now().await? + 1;
+        mailbox.has(&[("later", json!(at))])?;
+        engine.poll_now("mail").await?;
+        assert_eq!(mails(&engine).await?.len(), 1, "{bad}");
+    }
+    Ok(())
+}
+
+/// The position is gone before the piece stores a new one.
+#[tokio::test]
+async fn a_server_that_stops_during_the_repair_of_a_position_goes_on() -> Result<()> {
+    let mut mailbox = Mailbox::new()?;
+    mailbox.lease_ms = 1000;
+    let engine = mailbox.engine(mailbox.trigger(), json!({})).await?;
+    engine.tick().await?;
+    mailbox.lose_position(&engine, Value::Null).await?;
+    let hold = mailbox.folder.path().join("mails.json.wait");
+    std::fs::write(&hold, "")?;
+    let poll = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.poll_now("mail").await }
+    });
+    until("the repair", async || {
+        let position = engine.stored_value("mail", "lastPoll").await?;
+        Ok(position.is_none().then_some(()))
+    })
+    .await?;
+    poll.abort();
+    std::fs::remove_file(&hold)?;
+
+    let engine = mailbox.engine(mailbox.trigger(), json!({})).await?;
+    until("a position", async || {
+        engine.tick().await?;
+        engine.stored_value("mail", "lastPoll").await
+    })
+    .await?;
+    let at = mailbox.now().await? + 1;
+    mailbox.has(&[("later", json!(at))])?;
+    engine.poll_now("mail").await?;
+    assert_eq!(mails(&engine).await?.len(), 1);
+    Ok(())
 }
