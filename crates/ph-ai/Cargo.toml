@@ -8,13 +8,18 @@ license.workspace = true
 [dependencies]
 futures.workspace=true
 anyhow.workspace = true
-axum = { workspace = true, features = ["default", "ws"] }
+axum = { workspace = true, features = ["json"] }
 serde.workspace = true
 serde_json.workspace = true
 ph-http = { path = "../ph-http" }
 zeroize.workspace = true
 ph-secrets = { path = "../ph-secrets" }
 ph-api = { path = "../ph-api" }
-tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio = { workspace = true, features = ["fs", "io-util"], optional = true }
 async-stream.workspace = true
 regex = "1"
+
+[features]
+default = ["native"]
+# The key of a demo in a file.
+native = ["dep:tokio"]

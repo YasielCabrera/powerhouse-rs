@@ -114,6 +114,11 @@ impl Gateway {
             .map(|(_, v)| v.expose().to_owned())
             .unwrap_or_else(|| self.options.default_model.clone()))
     }
+    #[cfg(not(feature = "native"))]
+    async fn demo(&self) -> Option<Secret> {
+        None
+    }
+    #[cfg(feature = "native")]
     async fn demo(&self) -> Option<Secret> {
         use tokio::io::AsyncReadExt;
         use zeroize::Zeroizing;
