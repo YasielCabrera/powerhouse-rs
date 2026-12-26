@@ -39,6 +39,8 @@ extern crate self as ph_rt;
 
 pub use ph_rt_macros::async_trait;
 
+pub mod duty;
+
 /// For the attribute only.
 #[doc(hidden)]
 pub mod __private {
