@@ -27,15 +27,31 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+use watched::Watched;
+
 const OWNER: &str = "0x000000000000000000000000000000000000aaaa";
 
 fn registry() -> Result<ph_sdk::Registry> {
-    let mut registry = ph_examples::registry()?;
+    // The other examples have a type with the name of the document-drive.
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(ph_examples::sprint()?)?;
     system_models::register(&mut registry)?;
+    if registry.latest(system_models::document_drive::ID).is_none() {
+        registry.register(system_models::document_drive::model()?)?;
+    }
     Ok(registry)
 }
 /// Fill a store in memory, because a disk needs milliseconds for each commit.
 async fn seed(drives: usize, children: usize) -> Result<(Client, Vec<Document>)> {
+    seed_named(drives, children, |n, i| format!("File {n}.{i}")).await
+}
+async fn seed_named(
+    drives: usize,
+    children: usize,
+    name: impl Fn(usize, usize) -> String,
+) -> Result<(Client, Vec<Document>)> {
     let client = Client::new(Reactor::memory(registry()?)?);
     let mut created = Vec::new();
     for n in 0..drives {
@@ -44,9 +60,7 @@ async fn seed(drives: usize, children: usize) -> Result<(Client, Vec<Document>)>
             .await?;
         let files = client.drive(&drive.key());
         for i in 0..children {
-            files
-                .create(ph_examples::SPRINT, &format!("File {n}.{i}"), None)
-                .await?;
+            files.create(ph_examples::SPRINT, &name(n, i), None).await?;
         }
         created.push(drive);
     }
@@ -88,41 +102,153 @@ fn report(value: Value) {
     println!("{value}");
 }
 
-async fn children(count: usize) -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = Arc::new(SqliteStore::open(dir.path().join("scale.sqlite")).await?);
-    let reactor = Reactor::builder(registry()?).store(store.clone()).build()?;
-    let api = open(reactor.clone())?;
-    let who = Identity::default();
-    let drive = Client::new(reactor)
-        .create_named(system_models::DRIVE, "Imports")
-        .await?;
-    let create = format!(
-        r#"mutation{{createEmptyDocument(documentType:"{}",parentIdOrSlug:"{}"){{id}}}}"#,
-        ph_examples::SPRINT,
-        drive.header.id
-    );
-    let mut groups = Vec::new();
-    let mut start = Instant::now();
-    for n in 1..=count {
-        ask(&api, &who, &create).await?;
-        if n % 100 == 0 {
-            groups.push(ms(start.elapsed()) / 100.0);
-            start = Instant::now();
+const DRIVES: [&str; 2] = [system_models::DRIVE, system_models::document_drive::ID];
+
+/// A server on SQLite that counts what it reads and writes, and one empty drive.
+struct Counted {
+    _dir: tempfile::TempDir,
+    store: Arc<Watched>,
+    api: Api,
+    client: Client,
+    drive: Document,
+}
+impl Counted {
+    async fn new(kind: &str) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteStore::open(dir.path().join("scale.sqlite")).await?;
+        let store = Watched::new(Arc::new(store));
+        let reactor = Reactor::builder(registry()?).store(store.clone()).build()?;
+        let models = registry()?;
+        let sprint = models.latest(ph_examples::SPRINT).context("no model")?;
+        let api = ApiBuilder::new(Host::open(reactor.clone()));
+        let api = api.graph(ModelGraph::new(sprint)?)?.build()?;
+        let client = Client::new(reactor);
+        let drive = client.create_named(kind, "Imports").await?;
+        Ok(Self {
+            _dir: dir,
+            store,
+            api,
+            client,
+            drive,
+        })
+    }
+    /// Create documents in the drive, one after the other. The milliseconds
+    /// and the work of each.
+    async fn create(&self, count: usize) -> Result<Value> {
+        let who = Identity::default();
+        self.store.take();
+        self.store.take_heads();
+        self.store.take_documents();
+        let start = Instant::now();
+        for n in 0..count {
+            let query = format!(
+                r#"mutation{{Sprint{{createDocument(name:"File {n}",parentIdOrSlug:"{}"){{id}}}}}}"#,
+                self.drive.header.id
+            );
+            // The typed mutations are in the graph of the complete server.
+            let request = Request::new(query);
+            let response = self.api.execute("", who.clone(), request).await?;
+            ensure!(response.errors.is_empty(), "{:?}", response.errors);
         }
+        let each = |n: usize| (n as f64 / count as f64 * 10.0).round() / 10.0;
+        let time = ms(start.elapsed() / count as u32);
+        let work = self.store.take();
+        let name = self.drive.key().storage_key();
+        let drive = |keys: Vec<String>| keys.into_iter().filter(|key| *key == name).count();
+        Ok(
+            json!({"ms":time,"reads":each(work.read),"writes":each(work.written),
+            "bytes":each(work.bytes),"driveHeadReads":each(drive(self.store.take_heads())),
+            "driveViewReads":each(drive(self.store.take_documents()))}),
+        )
     }
-    let mut sizes = BTreeMap::new();
-    for namespace in ["reactor.head", "reactor.view"] {
-        let record = store.get(namespace, &drive.key().storage_key()).await?;
-        let value = record.value.context("missing drive record")?;
-        sizes.insert(namespace, value.to_string().len());
+}
+fn ratio(first: &Value, last: &Value) -> Option<f64> {
+    Some((last.as_f64()? / first.as_f64()? * 100.0).round() / 100.0)
+}
+
+async fn children(count: usize) -> Result<()> {
+    for kind in DRIVES {
+        let server = Counted::new(kind).await?;
+        let mut groups = Vec::new();
+        for _ in 0..count / 100 {
+            groups.push(server.create(100).await?);
+        }
+        let mut sizes = BTreeMap::new();
+        for namespace in ["reactor.head", "reactor.view"] {
+            let key = server.drive.key().storage_key();
+            let record = server.store.get(namespace, &key).await?;
+            let value = record.value.context("missing drive record")?;
+            sizes.insert(namespace, value.to_string().len());
+        }
+        let (first, last) = (&groups[0], &groups[groups.len() - 1]);
+        let sampled = groups.iter().step_by((groups.len() / 10).max(1));
+        let sampled: Vec<_> = sampled.map(|group| &group["ms"]).collect();
+        report(
+            json!({"case":"children","drive":kind,"count":count,"first100":first,"last100":last,
+            "ratio":ratio(&first["ms"], &last["ms"]),"msPer100":sampled,"driveBytes":sizes}),
+        );
     }
-    let (first, last) = (groups[0], groups[groups.len() - 1]);
-    let sampled: Vec<_> = groups.iter().step_by((groups.len() / 10).max(1)).collect();
-    report(
-        json!({"case":"children","count":count,"msFirst100":first,"msLast100":last,
-        "ratio":(last / first * 100.0).round() / 100.0,"msPer100":sampled,"driveBytes":sizes}),
+    Ok(())
+}
+
+/// The drive reaches another server for the first time. The milliseconds, and
+/// the bytes that this server writes.
+async fn arrival(from: &Counted) -> Result<(f64, usize)> {
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(dir.path().join("scale.sqlite")).await?;
+    let store = Watched::new(Arc::new(store));
+    let to = Reactor::builder(registry()?).store(store.clone()).build()?;
+    let peer = SyncManager::new(from.client.reactor().clone()).peer(Subject::default());
+    let channel = Remote::drive("scale", &from.drive.header.id);
+    let start = Instant::now();
+    let sync = SyncManager::new(to.clone());
+    sync.sync(&channel, &peer, Duration::from_secs(600)).await?;
+    let spent = ms(start.elapsed());
+    let key = from.drive.key();
+    let here = from.client.read().require(&key).await?;
+    let there = to.local().require(&key).await?;
+    ensure!(
+        here.hashes == there.hashes,
+        "the peers have different states"
     );
+    Ok((spent, store.take().bytes))
+}
+/// Files that enter a drive in jobs of 250, then their first sync to another
+/// server, and then 20 new documents.
+async fn import(files: usize) -> Result<()> {
+    for kind in DRIVES {
+        let server = Counted::new(kind).await?;
+        let key = server.drive.key();
+        let pages = server.client.read();
+        let pages = pages
+            .drive_pages(&key, |_| true)
+            .await?
+            .context("no drive")?;
+        let layout = pages.layout(&[], None).await?;
+        server.store.take();
+        let start = Instant::now();
+        let mut left = files;
+        while left > 0 {
+            let mut actions = vec![];
+            for n in 0..left.min(250) {
+                let id = uuid::Uuid::new_v4().to_string();
+                let name = format!("File {}", left - n);
+                actions.extend(layout.attach(&id, &name, ph_examples::SPRINT, None)?);
+            }
+            left -= left.min(250);
+            let job = server.client.execute(&key, actions).await?;
+            job.readable().await?.ensure_applied()?;
+        }
+        let spent = ms(start.elapsed());
+        let bytes = server.store.take().bytes;
+        let (synced, received) = arrival(&server).await?;
+        let after = server.create(20).await?;
+        report(
+            json!({"case":"import","drive":kind,"files":files,"ms":spent,
+            "bytesPerFile":bytes / files,"msSync":synced,"syncBytesPerFile":received / files,
+            "next":after}),
+        );
+    }
     Ok(())
 }
 
@@ -136,6 +262,12 @@ fn cpu() -> Option<f64> {
 /// Many clients that create documents in one drive. Each creation also edits
 /// the drive, and these edits must not replay its history.
 async fn parallel(count: usize) -> Result<()> {
+    for kind in DRIVES {
+        parallel_in(kind, count).await?;
+    }
+    Ok(())
+}
+async fn parallel_in(kind: &str, count: usize) -> Result<()> {
     const AT_ONCE: usize = 8;
     const SAMPLE: usize = 200;
     let dir = tempfile::tempdir()?;
@@ -143,7 +275,7 @@ async fn parallel(count: usize) -> Result<()> {
     let reactor = Reactor::builder(registry()?).store(store.clone()).build()?;
     let api = open(reactor.clone())?;
     let drive = Client::new(reactor.clone())
-        .create_named(system_models::DRIVE, "Imports")
+        .create_named(kind, "Imports")
         .await?;
     let create = format!(
         r#"mutation{{createEmptyDocument(documentType:"{}",parentIdOrSlug:"{}"){{id}}}}"#,
@@ -189,7 +321,7 @@ async fn parallel(count: usize) -> Result<()> {
     }
     let ratio = |a: f64, b: f64| (a / b * 100.0).round() / 100.0;
     report(
-        json!({"case":"parallel","count":count,"msFirst100":first,"msLast100":last,
+        json!({"case":"parallel","drive":kind,"count":count,"msFirst100":first,"msLast100":last,
         "ratio":ratio(last, first),"cpuMsOneAtATime":one,"cpuMsEightAtOnce":eight,
         "cpuRatio":eight.zip(one).map(|(eight, one)| ratio(eight, one)),"replayedRows":replays}),
     );
@@ -245,6 +377,38 @@ async fn list(documents: usize) -> Result<()> {
         times.insert(*name, spent);
     }
     report(json!({"case":"list","documents":documents,"ms":times}));
+    Ok(())
+}
+
+/// The page of a drive whose files all have one name.
+async fn names(files: usize) -> Result<()> {
+    let mut times = BTreeMap::new();
+    for equal in [false, true] {
+        let name = |_, i| {
+            if equal {
+                "File".into()
+            } else {
+                format!("File {i}")
+            }
+        };
+        let (source, drives) = seed_named(1, files, name).await?;
+        let dir = tempfile::tempdir()?;
+        let api = open(on_disk(&source, dir.path()).await?)?;
+        let query = format!(
+            r#"{{found:driveNodes(driveId:"{}",paging:{{limit:50}}){{results{{... on DriveFileNode{{id name}}}}}}}}"#,
+            drives[0].header.id
+        );
+        let who = Identity::default();
+        let spent = median(async || {
+            let found = ask(&api, &who, &query).await?;
+            let last = &found["found"]["results"][49]["name"];
+            let expected = if equal { "File (50)" } else { "File 49" };
+            ensure!(last == expected, "{last}");
+            Ok(())
+        });
+        times.insert(if equal { "equal" } else { "different" }, spent.await?);
+    }
+    report(json!({"case":"names","files":files,"ms":times}));
     Ok(())
 }
 
@@ -444,8 +608,8 @@ impl FactoryHost for Guest<'_> {
                     let key = DocumentKey::main(context["documentId"].as_str().unwrap_or_default());
                     let at = context["ordinal"].as_u64();
                     let document = view.processor_state(&key, at).await?;
-                    let state = document.context("missing state")?.state;
-                    std::hint::black_box(state.to_string());
+                    let document = document.context("missing state")?;
+                    std::hint::black_box(document.state_text()?);
                 }
                 json!({})
             }
@@ -496,12 +660,10 @@ async fn processors(drives: usize) -> Result<()> {
 const LINKS: usize = 20;
 /// An empty processor runs while one drive gets many documents.
 async fn live(documents: usize) -> Result<()> {
-    for kind in [system_models::DRIVE, system_models::document_drive::ID] {
+    for kind in DRIVES {
         let dir = tempfile::tempdir()?;
         let store = Arc::new(SqliteStore::open(dir.path().join("scale.sqlite")).await?);
-        let mut registry = registry()?;
-        registry.register(system_models::document_drive::model()?)?;
-        let reactor = Reactor::builder(registry).store(store.clone()).build()?;
+        let reactor = Reactor::builder(registry()?).store(store.clone()).build()?;
         let every = Every {
             reactor: reactor.clone(),
             driver: DriveFactory::new(&Value::Null)?,
@@ -667,8 +829,10 @@ async fn run(case: &str, size: usize) -> Result<()> {
     match case {
         "children" => children(size).await,
         "parallel" => parallel(size).await,
+        "import" => import(size).await,
         "list" => list(size).await,
         "pages" => pages(size).await,
+        "names" => names(size).await,
         "operations" => operations(size).await,
         "processors" => processors(size).await,
         "live" => live(size).await,
@@ -692,8 +856,10 @@ async fn main() -> Result<()> {
     for (case, sizes) in [
         ("children", &[5_000][..]),
         ("parallel", &[1_000, 5_000, 10_000]),
+        ("import", &[500, 5_000]),
         ("list", &[1_000, 10_000]),
         ("pages", &[500, 2_000]),
+        ("names", &[100, 500]),
         ("operations", &[1_000, 20_000]),
         ("processors", &[20, 200]),
         ("live", &[100, 1_000]),

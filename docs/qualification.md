@@ -139,15 +139,22 @@ cargo run --release -p ph-switchboard --example scale
 cargo run --release -p ph-switchboard --example scale -- children 5000
 ```
 
-Without arguments, every case runs with the sizes of this table. The times are from one Apple Silicon Mac, except those of `parallel`, `analytics`, `processors` and `live`, which are from a Linux x64 machine, and those of `pages`, which are from a Windows x64 machine. Compare the two sizes, not the times with those of another machine.
+Without arguments, every case runs with the sizes of this table. The times are from one Apple Silicon Mac, except those of `parallel`, `analytics`, `processors` and `live`, which are from a Linux x64 machine, and those of `children`, `import`, `names` and `pages`, which are from a Windows x64 machine. Compare the two sizes, not the times with those of another machine.
 
 | Case | Smaller | Larger |
 | --- | --- | --- |
-| `children`: create a document in a drive | 53 ms, the first 100 | 57 ms, the last 100 of 5,000 |
-| `parallel`: create a document in a drive, eight at once | 31 ms, the first 100 | 37 ms, the last 100 of 10,000 |
+| `children`: create a document in a `powerhouse/reactor-drive` | 43 ms, the first 100 | 58 ms, the last 100 of 5,000 |
+| `children`: create a document in a `powerhouse/document-drive` | 49 ms, the first 100 | 65 ms, the last 100 of 5,000 |
+| `import`: one file of an imported `powerhouse/reactor-drive` | 0.9 ms, 500 files | 1.4 ms, 5,000 files |
+| `import`: one file of an imported `powerhouse/document-drive` | 1.7 ms, 500 files | 2.6 ms, 5,000 files |
+| `import`: one file in the first sync of a `powerhouse/reactor-drive` | 1.7 ms, 500 files | 1.7 ms, 5,000 files |
+| `import`: one file in the first sync of a `powerhouse/document-drive` | 2.1 ms, 500 files | 3.4 ms, 5,000 files |
+| `parallel`: create a document in a `powerhouse/reactor-drive`, eight at once | 31 ms, the first 100 | 37 ms, the last 100 of 10,000 |
 | `list`: 50 children of one drive | 2.8 ms, 1,000 documents on the server | 3.3 ms, 10,000 documents |
 | `pages`: one node of a drive | 1.6 ms, 500 files | 1.5 ms, 2,000 files |
 | `pages`: 50 nodes of a drive | 11 ms, 500 files | 10 ms, 2,000 files |
+| `names`: 50 files of a drive where every file has another name | 8.6 ms, 100 files | 9.7 ms, 500 files |
+| `names`: 50 files of a drive where all files have the same name | 7.1 ms, 100 files | 12 ms, 500 files |
 | `pages`: all nodes, 100 in a page | 0.09 s, 500 files | 0.38 s, 2,000 files |
 | `pages`: 10 documents of a type | 4.5 ms, 500 files | 5.6 ms, 2,000 files |
 | `pages`: 10 relationships with their documents | 7.1 ms, 500 files | 8.9 ms, 2,000 files |
@@ -163,6 +170,8 @@ Without arguments, every case runs with the sizes of this table. The times are f
 In `live`, a processor without a filter reads the state after each operation while 1,000 documents are created in one drive, 20 in each job. The state of a `document-drive` has an entry for each file, so it grows, and that of a `reactor-drive` does not. Before the states were kept in memory, the same processor was 18 s behind in the `reactor-drive`.
 
 The query for one day also needs the balance of everything before that day. It reads one sum for each earlier day and set of paths, 12,500 here, and not the 100,000 rows.
+
+A creation writes 18 KB in a `powerhouse/reactor-drive` and 21 KB in a `powerhouse/document-drive`, for the first file and for the 5,000th. `parallel` also runs for a `powerhouse/document-drive`, which needs about as long. One part of the time still grows in a `powerhouse/document-drive`: its hash covers the complete state, as in TypeScript, so each edit hashes the list of all files once. The list of 5,000 files has about 0.7 MB. The time of the hash is in the 10 ms between the two types of drive at 5,000 files.
 
 ### Long histories in a browser
 
