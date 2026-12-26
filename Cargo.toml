@@ -30,7 +30,10 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 hmac = "0.12"
 zeroize = "1"
-mimalloc = "0.1.52"
+# Huge pages do not go back to the system while a small part is in use. Without
+# them, the server had 133 MB instead of 174 MB under the same load, and was as
+# fast.
+mimalloc = { version = "0.1.52", features = ["no_thp"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
