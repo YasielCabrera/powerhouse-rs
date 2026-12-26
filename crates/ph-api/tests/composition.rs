@@ -1,10 +1,10 @@
 //! Packages that define the same type, and packages that do not fit together.
+use crate::common;
 use anyhow::{Context, Result, ensure};
 use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Identity, RequestContext, Subgraph, Value, async_trait,
     json,
 };
-use ph_reactor::Reactor;
 use std::sync::Arc;
 
 /// A subgraph `<name>` of the package `@team/<name>`.
@@ -56,7 +56,7 @@ fn package(name: &'static str, sdl: impl Into<String>) -> Package {
 /// Serve these packages next to the graphs of the host, and return what the
 /// host leaves out.
 fn compose(packages: Vec<Package>) -> Result<(Api, Vec<(usize, String)>)> {
-    let host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    let host = Host::open(common::memory(ph_examples::registry()?)?);
     let packages = packages
         .into_iter()
         .map(|package| Arc::new(package) as Arc<dyn Subgraph>)

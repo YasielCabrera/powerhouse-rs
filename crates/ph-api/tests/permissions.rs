@@ -1,10 +1,11 @@
 //! How the store keeps who may use each document.
+use crate::common;
 use anyhow::Result;
 use ph_api::{Host, Identity};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
-use ph_sdk::{Creation, Reactor, Relationship};
+use ph_sdk::{Creation, Relationship};
 use ph_store::{Commit, MemoryStore, Store};
 use ph_wire::Fault;
 use serde_json::{Value, json};
@@ -22,7 +23,7 @@ const SETTINGS: &str = "switchboard.authorization";
 const DOCUMENTS: &str = "switchboard.permissions";
 
 fn open(store: &Arc<dyn Store>) -> Result<Host> {
-    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = common::builder(ph_examples::registry()?).store(store.clone());
     let auth = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], false);
     Ok(Host::new(reactor.build()?, auth, Credentials::default()))
 }
@@ -137,7 +138,7 @@ async fn the_one_record_of_an_earlier_version_becomes_one_for_each_document() ->
 #[tokio::test]
 async fn the_first_change_of_one_document_keeps_the_others() -> Result<()> {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
-    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = common::builder(ph_examples::registry()?).store(store.clone());
     let mut auth = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], false);
     auth.initialize("first", OWNER, Some(true));
     auth.initialize("second", OWNER, Some(true));

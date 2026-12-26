@@ -13,7 +13,7 @@ use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use ph_sdk::CancellationToken;
 use ph_store::{
-    Commit, Deleted, Entry, Event, Keys, Lease, Receipt, Record, Result, Snapshot, Store,
+    AtOnce, Commit, Deleted, Entry, Event, Keys, Lease, Receipt, Record, Result, Snapshot, Store,
     StoreError, Stream, Visitor,
 };
 use std::{
@@ -564,6 +564,9 @@ pub(crate) async fn released() {
 impl Store for GuardedStore {
     fn writable(&self) -> bool {
         self.term().is_some_and(|term| term.valid())
+    }
+    fn at_once(&self) -> Option<&dyn AtOnce> {
+        self.backend.at_once()
     }
     fn shared(&self) -> Option<u64> {
         (self.sharing == Sharing::Many).then(|| self.terms.load(Relaxed))

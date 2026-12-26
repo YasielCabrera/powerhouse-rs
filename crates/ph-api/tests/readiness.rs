@@ -1,5 +1,6 @@
+use crate::common;
 use anyhow::Result;
-use ph_api::{Api, Host, Limits, sdk::Reactor, serve_with};
+use ph_api::{Api, Host, Limits, serve_with};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -17,7 +18,7 @@ async fn a_model_that_cannot_run_makes_the_server_not_ready() -> Result<()> {
         }))?;
     }
     let limits = Limits::default();
-    let host = Host::open(Reactor::memory(registry)?);
+    let host = Host::open(common::memory(registry)?);
     let router = ph_api::router(Api::new(host)?);
     let server = serve_with(router, "127.0.0.1:0".parse()?, &limits).await?;
     let get = async |path: &str| -> Result<(u16, String)> {

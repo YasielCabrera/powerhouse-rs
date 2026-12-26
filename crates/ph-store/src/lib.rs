@@ -21,7 +21,11 @@ pub use lease::{Lease, acquire as acquire_lease, stored as stored_lease};
 pub use memory::MemoryStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::{
+    pin::pin,
+    sync::Arc,
+    task::{Context, Poll, Waker},
+};
 use thiserror::Error;
 
 pub const MAX_PAGE: u32 = 10_000;
@@ -320,6 +324,32 @@ pub struct Deleted {
 /// Receives the entries of [`Store::visit`].
 pub type Visitor<'a> = &'a mut (dyn FnMut(usize, Entry) + Send);
 
+/// The end of work that never waits.
+fn at_once<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    match pin!(work).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => result,
+        Poll::Pending => Err(StoreError::Backend(
+            "the store waits where nothing may wait".into(),
+        )),
+    }
+}
+
+/// Reads of a store that has its data in this process. They return at once, so
+/// also code that cannot wait may ask, such as a rule that decides about one
+/// document of a list. They see every commit that returned.
+pub trait AtOnce: Send + Sync {
+    /// Like [`Store::lookup`].
+    fn lookup_now(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>>;
+    /// Like [`Store::scan`].
+    fn scan_now(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Entry>>;
+}
+
 #[async_trait]
 pub trait Store: Send + Sync {
     fn pool_stats(&self) -> Option<PoolStats> {
@@ -337,6 +367,10 @@ pub trait Store: Send + Sync {
     /// Shared connection pools keep their ordinary reference-counted lifetime.
     async fn close(&self) -> Result<()> {
         Ok(())
+    }
+    /// None if a read of this store can wait, as for a server or a disk.
+    fn at_once(&self) -> Option<&dyn AtOnce> {
+        None
     }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record>;
     /// Like a scan limited to an explicit set of keys. Only live entries,

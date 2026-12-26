@@ -1,9 +1,10 @@
 //! The status, code and text of a failed request.
+use crate::common;
 use anyhow::{Context, Result, ensure};
 use futures::{SinkExt, StreamExt};
 use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Identity, ModelGraph, Request, RequestContext, Server,
-    Subgraph, Value, async_trait, json, sdk::Reactor,
+    Subgraph, Value, async_trait, json,
 };
 use ph_identity::IdentityError;
 use ph_sdk::{Action, Creation, reactor::Config};
@@ -49,7 +50,7 @@ fn api() -> Result<Api> {
     let mut registry = ph_examples::registry()?;
     let intake = ph_examples::intake()?;
     registry.register(intake.clone())?;
-    ApiBuilder::new(Host::open(Reactor::memory(registry)?))
+    ApiBuilder::new(Host::open(common::memory(registry)?))
         .graph(ModelGraph::new(&intake)?)?
         .graph(Broken)?
         .build()
@@ -300,7 +301,7 @@ async fn a_signer_that_nobody_can_check_now_is_a_temporary_failure() -> Result<(
         true => Err(IdentityError::Unavailable.into()),
         false => Ok(None),
     };
-    let reactor = Reactor::builder(ph_examples::registry()?)
+    let reactor = common::builder(ph_examples::registry()?)
         .trust(Arc::new(trust))
         .config(Config {
             trust_retry: Duration::from_millis(100),

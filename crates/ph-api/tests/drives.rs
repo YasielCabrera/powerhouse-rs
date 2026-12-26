@@ -1,12 +1,13 @@
 //! The pages of a drive, in the Reactor graph and in the optional subgraph, and
 //! the pages of a search.
+use crate::common;
 use crate::watched;
 use anyhow::{Context, Result, ensure};
 use async_graphql::Variables;
 use ph_api::{Api, ApiBuilder, DriveGraph, Host, Identity, ModelGraph, Request, Value, json};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use ph_reactor::{MemoryStore, Store};
-use ph_sdk::{Client, Creation, Document, Drive, Reactor, Relationship, system_models};
+use ph_sdk::{Client, Creation, Document, Drive, Relationship, system_models};
 use std::{
     collections::BTreeMap,
     sync::Arc,
@@ -55,7 +56,7 @@ fn build_with(store: Arc<dyn Store>, policy: AuthorizationPolicy) -> Result<Api>
     let sprint = registry.latest(ph_examples::SPRINT).context("no model")?;
     let sprint = ModelGraph::new(sprint)?;
     let host = Host::new(
-        Reactor::builder(registry).store(store).build()?,
+        common::builder(registry).store(store).build()?,
         Authorization::new(policy, [], true),
         Credentials::default(),
     );
@@ -454,7 +455,7 @@ async fn every_answer_has_the_nodes_of_a_document_drive() -> Result<()> {
     let mut registry = ph_sdk::Registry::new();
     registry.register(document_drive::model()?)?;
     let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
-    let reactor = Reactor::builder(registry).store(store).build()?;
+    let reactor = common::builder(registry).store(store).build()?;
     let client = Client::new(reactor.clone());
     let drive = client.create_named(document_drive::ID, "Files").await?;
     let api = Api::new(Host::open(reactor))?;
@@ -504,7 +505,7 @@ async fn a_document_without_a_name_can_be_a_file_of_both_drives() -> Result<()> 
     registry.register(document_drive::model()?)?;
     registry.register(ph_examples::sprint()?)?;
     system_models::register(&mut registry)?;
-    let client: Client = Reactor::memory(registry)?.into();
+    let client: Client = common::memory(registry)?.into();
     let api = Api::new(Host::open(client.reactor().clone()))?;
     let create = "mutation($id:String!,$type:String!){found:createEmptyDocument(
         documentType:$type,parentIdentifier:$id){id name}}";

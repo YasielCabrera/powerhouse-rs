@@ -1,0 +1,323 @@
+//! The parent links of a host that has no memory for all of them. It keeps the
+//! ones that were used last and reads the others from the store when a decision
+//! needs them. This is only right while no other process writes to the store and
+//! the store answers at once, see [`Reactor::access_cache`]. A decision then
+//! never has to say that it does not know a parent.
+//!
+//! [`Reactor::access_cache`]: crate::Reactor::access_cache
+use super::{Links, unavailable};
+use crate::{
+    DocumentKey, HEAD, LastUsed,
+    links::{INCOMING, Incoming},
+};
+use ph_store::{AtOnce, Commit, Result, Store, StoreError};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+/// What a head says about the grants that its document passes on.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Parent {
+    /// The revision of the head.
+    revision: u64,
+    generation: u64,
+    live: bool,
+    /// Whether it can have children, now or in an earlier generation.
+    linked: bool,
+}
+impl Parent {
+    fn from_head(revision: u64, value: Option<&Value>) -> Self {
+        let Some(head) = value else {
+            return Self {
+                revision,
+                ..Default::default()
+            };
+        };
+        let links = &head["links"];
+        let number = |field: &str| links[field].as_u64().unwrap_or_default();
+        Self {
+            revision,
+            generation: number("generation"),
+            live: super::is_live(&head["document"]),
+            linked: number("count") > 0 || number("generation") > 0,
+        }
+    }
+    /// Whether the relationships that change in this commit are all that it
+    /// does to the children.
+    fn extends(&self, old: &Self) -> bool {
+        !(self.linked || old.linked) || self.live && old.live && self.generation == old.generation
+    }
+}
+
+struct State {
+    /// The documents that name this one as their child, also those that are
+    /// deleted or have no version yet.
+    named: LastUsed<Vec<String>>,
+    parents: LastUsed<Parent>,
+    /// The documents whose relationships a commit changes now.
+    pending: BTreeMap<String, usize>,
+    /// The documents that a commit deletes, brings back or replays now.
+    changing: BTreeMap<String, usize>,
+    version: u64,
+}
+pub(super) struct Limited {
+    store: Arc<dyn Store>,
+    state: Mutex<State>,
+}
+
+/// What a commit can change for others, from before it until after it.
+pub(super) struct Marked {
+    children: BTreeSet<String>,
+    parents: BTreeMap<String, Parent>,
+    changing: BTreeSet<String>,
+}
+
+fn count(counts: &mut BTreeMap<String, usize>, ids: &BTreeSet<String>) {
+    for id in ids {
+        *counts.entry(id.clone()).or_default() += 1;
+    }
+}
+fn uncount(counts: &mut BTreeMap<String, usize>, ids: &BTreeSet<String>) {
+    for id in ids {
+        if let Some(count) = counts.get_mut(id) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(id);
+            }
+        }
+    }
+}
+/// The ID of a document on the main branch.
+fn main(key: &str) -> Option<String> {
+    let key = DocumentKey::from_storage_key(key).ok()?;
+    (key.branch == "main").then_some(key.document_id)
+}
+
+impl Limited {
+    pub fn new(store: Arc<dyn Store>, limit: usize) -> Self {
+        Self {
+            store,
+            state: Mutex::new(State {
+                named: LastUsed::new(limit),
+                parents: LastUsed::new(limit),
+                pending: BTreeMap::new(),
+                changing: BTreeMap::new(),
+                version: 0,
+            }),
+        }
+    }
+    fn state(&self) -> Result<MutexGuard<'_, State>> {
+        self.state.lock().map_err(|_| unavailable())
+    }
+    fn now(&self) -> Result<&dyn AtOnce> {
+        let store = self.store.at_once();
+        store.ok_or_else(|| StoreError::Backend("the store does not answer at once".into()))
+    }
+    pub fn version(&self) -> Result<u64> {
+        Ok(self.state()?.version)
+    }
+    /// Forget everything, for example after an outage of the store.
+    pub fn clear(&self) -> Result<()> {
+        let mut state = self.state()?;
+        state.named.clear();
+        state.parents.clear();
+        state.version += 1;
+        Ok(())
+    }
+    /// The parents of a document and of each of its ancestors. `None` while a
+    /// commit changes one of them.
+    pub fn ancestors(&self, id: &str) -> Result<Option<Links>> {
+        let mut state = self.state()?;
+        let mut links = Links::new();
+        let mut done = BTreeSet::new();
+        let mut todo = vec![id.to_owned()];
+        while let Some(id) = todo.pop() {
+            if !done.insert(id.clone()) {
+                continue;
+            }
+            let Some(parents) = self.parents_of(&mut state, &id)? else {
+                return Ok(None);
+            };
+            if !parents.is_empty() {
+                todo.extend(parents.iter().cloned());
+                links.insert(id, parents);
+            }
+        }
+        Ok(Some(links))
+    }
+    /// The live parents of one document.
+    pub fn parents(&self, id: &str) -> Result<Option<BTreeSet<String>>> {
+        self.parents_of(&mut *self.state()?, id)
+    }
+    /// The live documents of the main branch, by a look at every head.
+    pub async fn documents(&self) -> Result<Vec<String>> {
+        /// A head has the whole state of its document.
+        const PAGE: u32 = 64;
+        let mut ids = vec![];
+        let mut after = None;
+        loop {
+            let page = self.store.scan(HEAD, "", after.as_deref(), PAGE).await?;
+            let done = page.len() < PAGE as usize;
+            after = page.last().map(|row| row.key.clone());
+            let live = page
+                .iter()
+                .filter(|row| super::is_live(&row.value["document"]));
+            ids.extend(live.filter_map(|row| main(&row.key)));
+            if done {
+                return Ok(ids);
+            }
+        }
+    }
+    /// All parents, by a look at every relationship.
+    pub fn snapshot(&self) -> Result<Links> {
+        const PAGE: u32 = 256;
+        let mut links = Links::new();
+        let mut last = None;
+        let mut after = None;
+        loop {
+            let page = self.now()?.scan_now(INCOMING, "", after.as_deref(), PAGE)?;
+            let done = page.len() < PAGE as usize;
+            after = page.last().map(|row| row.key.clone());
+            for row in page {
+                let id = row.key.rsplit_once(':').and_then(|(key, _)| main(key));
+                let Some(id) = id.filter(|id| last.as_ref() != Some(id)) else {
+                    continue;
+                };
+                let parents = self.parents(&id)?;
+                if let Some(parents) = parents.filter(|parents| !parents.is_empty()) {
+                    links.insert(id.clone(), parents);
+                }
+                last = Some(id);
+            }
+            if done {
+                return Ok(links);
+            }
+        }
+    }
+    fn parents_of(&self, state: &mut State, id: &str) -> Result<Option<BTreeSet<String>>> {
+        if state.pending.contains_key(id) {
+            return Ok(None);
+        }
+        let named = self.named(state, id)?;
+        if named.iter().any(|id| state.changing.contains_key(id)) {
+            return Ok(None);
+        }
+        let mut live = BTreeSet::new();
+        for id in named {
+            let known = state.parents.get(&id).copied();
+            let parent = match known {
+                Some(parent) => parent,
+                None => {
+                    let parent = self.read(&id)?;
+                    state.parents.insert(&id, parent, 1);
+                    parent
+                }
+            };
+            if parent.live {
+                live.insert(id);
+            }
+        }
+        Ok(Some(live))
+    }
+    fn read(&self, id: &str) -> Result<Parent> {
+        let key = DocumentKey::main(id).storage_key();
+        let row = self.now()?.lookup_now(HEAD, &[&key])?.pop();
+        Ok(row.map_or_else(Parent::default, |row| {
+            Parent::from_head(row.revision, Some(&row.value))
+        }))
+    }
+    fn named(&self, state: &mut State, id: &str) -> Result<Vec<String>> {
+        if let Some(named) = state.named.get(id) {
+            return Ok(named.clone());
+        }
+        // Somebody can ask about any text, and the store refuses some.
+        if ph_wire::validate_name(id).is_err() {
+            return Ok(vec![]);
+        }
+        const PAGE: u32 = 256;
+        let prefix = format!("{}:", DocumentKey::main(id).storage_key());
+        let mut named = vec![];
+        let mut after = None;
+        loop {
+            let page = self
+                .now()?
+                .scan_now(INCOMING, &prefix, after.as_deref(), PAGE)?;
+            let done = page.len() < PAGE as usize;
+            after = page.last().map(|row| row.key.clone());
+            for row in page {
+                let row: Incoming = serde_json::from_value(row.value)
+                    .map_err(|error| StoreError::Backend(error.to_string()))?;
+                if row.kind == "child" && row.edge.is_some() {
+                    named.push(row.source.document_id);
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        state.named.insert(id, named.clone(), 1 + named.len());
+        Ok(named)
+    }
+    /// Call this before a commit. Until `end`, nobody gets an answer about the
+    /// documents whose parents the commit changes.
+    pub fn begin(&self, batch: &Commit) -> Result<Marked> {
+        let children = batch.changes.iter().filter(|change| change.0 == INCOMING);
+        let children = children.filter_map(|(_, key, _)| main(key.rsplit_once(':')?.0));
+        let children: BTreeSet<_> = children.collect();
+        let mut state = self.state()?;
+        let mut parents = BTreeMap::new();
+        let mut changing = BTreeSet::new();
+        for (namespace, key, value) in &batch.changes {
+            let Some(id) = (namespace == HEAD).then(|| main(key)).flatten() else {
+                continue;
+            };
+            let guard = |(ns, name, _): &&(_, _, _)| ns == HEAD && name == key;
+            let from = batch.guards.iter().find(guard).map(|guard| guard.2);
+            let next = Parent::from_head(from.unwrap_or_default() + 1, value.as_ref());
+            // Without links now and in the past it was never a parent.
+            if from != Some(0) && (value.is_none() || next.linked) {
+                let known = state.parents.get(&id).copied();
+                let old = match known.filter(|known| Some(known.revision) == from) {
+                    Some(known) => known,
+                    None => self.read(&id)?,
+                };
+                if !next.extends(&old) {
+                    changing.insert(id.clone());
+                }
+            }
+            parents.insert(id, next);
+        }
+        count(&mut state.pending, &children);
+        count(&mut state.changing, &changing);
+        if !children.is_empty() || !changing.is_empty() {
+            state.version += 1;
+        }
+        Ok(Marked {
+            children,
+            parents,
+            changing,
+        })
+    }
+    /// The commit is durable, or it failed. A failed one can have reached the
+    /// store too, so the next decision reads what it named.
+    pub fn end(&self, marked: Marked, done: bool) -> Result<()> {
+        let mut state = self.state()?;
+        for (id, next) in &marked.parents {
+            match state.parents.get(id) {
+                Some(known) if done && known.revision + 1 == next.revision => *known = *next,
+                _ => state.parents.remove(id),
+            }
+        }
+        for id in &marked.children {
+            state.named.remove(id);
+        }
+        uncount(&mut state.pending, &marked.children);
+        uncount(&mut state.changing, &marked.changing);
+        if !marked.children.is_empty() || !marked.changing.is_empty() {
+            state.version += 1;
+        }
+        Ok(())
+    }
+}

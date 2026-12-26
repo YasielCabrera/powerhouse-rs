@@ -169,8 +169,26 @@ fn events(rows: Vec<Arc<Row>>) -> Result<Vec<Event>> {
     rows.iter().map(|row| row.event()).collect()
 }
 
+impl AtOnce for MemoryStore {
+    fn lookup_now(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
+        at_once(self.lookup(namespace, keys))
+    }
+    fn scan_now(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Entry>> {
+        at_once(self.scan(namespace, prefix, after, limit))
+    }
+}
+
 #[async_trait]
 impl Store for MemoryStore {
+    fn at_once(&self) -> Option<&dyn AtOnce> {
+        Some(self)
+    }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
         validation::key(namespace, key)?;
         let cell = self.read()?.record(namespace, key).cloned();

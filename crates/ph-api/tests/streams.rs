@@ -1,9 +1,10 @@
+use crate::common;
 use anyhow::{Context, Result, ensure};
 use futures::StreamExt;
 use ph_api::{
     Api, ApiBuilder, Events, FieldRequest, Host, Identity, Request, RequestContext, Subgraph,
     Value, async_trait, json,
-    sdk::{Action, Client, Reactor},
+    sdk::{Action, Client},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
@@ -31,7 +32,7 @@ impl Subgraph for Feed {
     }
 }
 fn open() -> Result<Api> {
-    ApiBuilder::new(Host::open(Reactor::memory(ph_examples::registry()?)?))
+    ApiBuilder::new(Host::open(common::memory(ph_examples::registry()?)?))
         .graph(Feed("red", 1))?
         .graph(Feed("blue", 2))?
         .build()
@@ -99,7 +100,7 @@ async fn retired_graph_ends_only_its_own_events_and_shutdown_drains_idle_streams
 
 #[tokio::test]
 async fn a_subscription_that_falls_behind_ends_with_a_code() -> Result<()> {
-    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let reactor = common::memory(ph_examples::registry()?)?;
     let client = Client::new(reactor.clone());
     let key = client.create_named("lab/sprint", "Plan").await?.key();
     let edit = async || {

@@ -242,7 +242,7 @@ async fn context(host: &Host, headers: &HeaderMap, auth: Auth) -> Result<(Reques
         return Ok((host.request(Default::default()), false));
     }
     let enabled =
-        host.read_permissions(|auth| auth.policy())? != ph_identity::AuthorizationPolicy::Open;
+        host.read_settings(|auth| auth.policy())? != ph_identity::AuthorizationPolicy::Open;
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let raw = values.next().map(|v| v.to_str()).transpose()?;
     ensure!(values.next().is_none(), "duplicate authorization");

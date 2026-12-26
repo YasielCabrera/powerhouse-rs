@@ -61,7 +61,7 @@ If a setting or a secret is wrong, each request gets the status 503 with the cod
 - **The server does not start if nobody can be an administrator.** One of these is enough:
   - an account in `authorization.admins`. The policy `ADMIN_ONLY` always needs this
   - with `DOCUMENT_PERMISSIONS`, a Renown service. Everybody who signs in can create documents, and administers these
-  - with `DOCUMENT_PERMISSIONS`, an owner or administrator of a document that is already in the database
+  - with `DOCUMENT_PERMISSIONS`, an owner or administrator of a document that is already in the database. The server looks at about 1,000 documents. If none of them has one and there are more, it starts with a warning in its log
   - the policy `OPEN` with `server.allowPublicOpen`, where everybody can do everything
 - `authorization.ownerClaim` is refused. On the internet, the first stranger who signs in would own the server.
 
@@ -73,6 +73,7 @@ These are the limits of requests. [Uploads](#install-a-package), [models](#limit
 - `server.limits.maxMessageBytes`, for one message over a WebSocket, is 4 MiB too if you do not set it. A longer message closes the socket with 1009. If all messages that wait have more together, for example during the sign-in, it closes with 1013.
 - `server.limits.maxConnections` counts only event streams and WebSockets here, because the platform owns the connections. Seven eighths of the number can be open. The next one gets status 503 with the code `TOO_MANY_STREAMS`.
 - [The subscriptions](#subscriptions-while-the-object-sleeps) of one WebSocket can have 1 MiB together, with their variables. The next one gets the error `PAYLOAD_TOO_LARGE`. An event stream can have 512 KiB, and a larger one gets status 413.
+- **The server keeps the permissions and the parents of 4,096 documents in memory**, each grant and each parent counted as one more. Without a limit, a database with many documents would not fit. The server reads the others from its own database at the moment when a request needs them, so nobody gets a wrong answer. A list for somebody who can read few of many documents then takes more time.
 
 ## How it works
 

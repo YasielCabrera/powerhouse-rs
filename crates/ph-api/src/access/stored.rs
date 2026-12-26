@@ -22,9 +22,25 @@ pub(super) fn is_policy(place: &str) -> bool {
     namespace.is_some_and(|name| name == POLICY || name == DOCUMENTS)
 }
 
+/// Whether the store can have permissions for this ID.
+pub(super) fn is_key(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 2048 && !id.contains('\0')
+}
+/// The error about the stored permissions of a document.
+pub(super) fn invalid(id: &str) -> String {
+    format!("invalid permissions of {id}")
+}
+
+/// The stored permissions of this document.
+pub(super) fn parse(id: &str, value: Value) -> Result<DocumentPermissions> {
+    serde_json::from_value(value).with_context(|| invalid(id))
+}
+
 /// Which documents a change reads.
 #[derive(Clone, Copy)]
 pub(super) enum Reach<'a> {
+    /// Only the settings for all documents.
+    Settings,
     Document(&'a str),
     All,
 }
@@ -60,10 +76,9 @@ impl Stored {
             let mut settings: Authorization = serde_json::from_value(value)?;
             // The one record could have any text as an ID. No document has
             // such an ID, so nobody can use these permissions.
-            let invalid = |id: &str| id.is_empty() || id.len() > 2048 || id.contains('\0');
             let ids = settings.permission_rows().map(|(id, _)| id);
             for id in ids
-                .filter(|id| invalid(id))
+                .filter(|id| !is_key(id))
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
             {
@@ -76,6 +91,7 @@ impl Stored {
             return Ok(stored);
         }
         match reach {
+            Reach::Settings => {}
             Reach::Document(id) => {
                 let row = store.get(DOCUMENTS, id).await?;
                 stored.add(id.into(), row.revision, row.value)?;
@@ -104,16 +120,14 @@ impl Stored {
     ) -> Result<BTreeMap<String, DocumentPermissions>> {
         let rows = store.lookup(DOCUMENTS, ids).await?.into_iter();
         rows.map(|row| {
-            let permissions = serde_json::from_value(row.value);
-            let permissions =
-                permissions.with_context(|| format!("invalid permissions of {}", row.key))?;
+            let permissions = parse(&row.key, row.value)?;
             Ok((row.key, permissions))
         })
         .collect()
     }
     fn add(&mut self, id: String, revision: u64, value: Option<Value>) -> Result<()> {
         let row = value.map(serde_json::from_value).transpose();
-        let row = row.with_context(|| format!("invalid permissions of {id}"))?;
+        let row = row.with_context(|| invalid(&id))?;
         self.rows.insert(id, (revision, row));
         Ok(())
     }
@@ -136,8 +150,7 @@ impl Stored {
         batch: &mut Commit,
     ) -> Result<()> {
         batch.guard(POLICY, CURRENT, self.revision);
-        let mut settings = Authorization::new(next.policy(), [], next.default_protection());
-        settings.configure(next);
+        let settings = next.rules();
         let known = !self.single && self.settings.as_ref() == Some(&settings);
         if !known {
             let mut value = json!(settings);

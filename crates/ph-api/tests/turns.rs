@@ -1,8 +1,9 @@
 //! A long query lets other requests run in between.
+use crate::common;
 use anyhow::{Result, ensure};
 use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Identity, Request, RequestContext, Subgraph, Value,
-    async_trait, json, sdk::Reactor,
+    async_trait, json,
 };
 use std::sync::{
     Arc,
@@ -53,7 +54,7 @@ async fn turns(api: &Api, query: &str) -> Result<usize> {
 /// In a Worker, only the amount of work can tell that a query runs long.
 #[tokio::test(start_paused = true)]
 async fn a_stopped_clock_does_not_stop_the_others() -> Result<()> {
-    let host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    let host = Host::open(common::memory(ph_examples::registry()?)?);
     let api = ApiBuilder::new(host).graph(Table)?.build()?;
     let short = turns(&api, "{after}").await?;
     let long = turns(&api, "{rows{id}}").await?;

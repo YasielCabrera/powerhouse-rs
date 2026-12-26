@@ -1,14 +1,23 @@
 //! Live parent links for hosts that inherit grants through `child`. Derive
 //! from the committed main branch, never from a caller's filtered projection.
 //! Registration is optional. A local-only Reactor pays no indexing cost.
+mod limited;
 use crate::{DocumentKey, HEAD, MAX_TRIES, PARENTS, Reactor, execution::Head, links, news::Told};
-use ph_store::{Commit, Receipt, StoreError, changes};
+use ph_store::{Commit, Receipt, Store, StoreError, changes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock, RwLockWriteGuard},
 };
+
+/// Only a live document on the main branch passes grants on.
+fn is_live(document: &Value) -> bool {
+    let state = &document["state"]["document"];
+    document["header"]["branch"] == "main"
+        && state["isDeleted"] != true
+        && state["version"].as_u64().unwrap_or(0) > 0
+}
 
 type Links = BTreeMap<String, BTreeSet<String>>;
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -18,7 +27,6 @@ struct Image {
     /// The replay that the targets come from.
     generation: u64,
     id: String,
-    /// Only a live document on the main branch passes grants on.
     live: bool,
     #[serde(skip)]
     targets: BTreeSet<String>,
@@ -33,8 +41,7 @@ impl Image {
         if doc["header"]["branch"] != "main" {
             return Self::default();
         }
-        let live = doc["state"]["document"]["isDeleted"] != true
-            && doc["state"]["document"]["version"].as_u64().unwrap_or(0) > 0;
+        let live = is_live(doc);
         Self {
             generation: head["links"]["generation"].as_u64().unwrap_or_default(),
             id: if live {
@@ -168,8 +175,12 @@ impl State {
 
 /// A read-only, live view of the canonical inheritance graph.
 #[derive(Clone, Default)]
-pub struct ParentIndex(Arc<RwLock<State>>);
+pub struct ParentIndex(Arc<RwLock<State>>, Option<Arc<limited::Limited>>);
 impl ParentIndex {
+    pub(crate) fn new(store: &Arc<dyn Store>, limit: Option<usize>) -> Self {
+        let limited = limit.map(|limit| Arc::new(limited::Limited::new(store.clone(), limit)));
+        Self(Default::default(), limited)
+    }
     fn edit(&self) -> ph_store::Result<RwLockWriteGuard<'_, State>> {
         self.0.write().map_err(|_| unavailable())
     }
@@ -189,22 +200,33 @@ impl ParentIndex {
     }
     /// This number moves with each change that can affect a decision.
     pub fn version(&self) -> anyhow::Result<u64> {
+        if let Some(limited) = &self.1 {
+            return Ok(limited.version()?);
+        }
         Ok(self.0.read().map_err(|_| unavailable())?.version)
     }
     /// Decisions fail closed for a target or ancestor changing parents until
     /// storage reports whether its transaction was durable.
     pub fn check(&self, id: &str, decision: impl FnOnce(&Links) -> bool) -> bool {
-        self.0
-            .read()
-            .is_ok_and(|s| !s.blocked(id) && decision(&s.links))
+        match self.decide(id, decision) {
+            Ok(answer) => answer == Some(true),
+            Err(error) => {
+                tracing::error!("nobody can use {id} now: {error:#}");
+                false
+            }
+        }
     }
     /// Like `check`, but tells a refusal from a question that cannot be
-    /// answered yet. `None` means that a commit is changing the parents.
+    /// answered yet. `None` means that a commit is changing the parents. The
+    /// links can be only those of the document and its ancestors.
     pub fn decide(
         &self,
         id: &str,
         decision: impl FnOnce(&Links) -> bool,
     ) -> anyhow::Result<Option<bool>> {
+        if let Some(limited) = &self.1 {
+            return Ok(limited.ancestors(id)?.map(|links| decision(&links)));
+        }
         let state = self.0.read().map_err(|_| unavailable())?;
         Ok((!state.blocked(id)).then(|| decision(&state.links)))
     }
@@ -223,16 +245,28 @@ impl ParentIndex {
     }
     /// Whether a document already names this one as its child.
     pub fn has_parents(&self, id: &str) -> anyhow::Result<bool> {
+        if let Some(limited) = &self.1 {
+            // During a commit a document can get its first parent.
+            return Ok(limited
+                .parents(id)?
+                .is_none_or(|parents| !parents.is_empty()));
+        }
         let state = self.0.read().map_err(|_| unavailable())?;
         Ok(state.links.contains_key(id))
     }
     /// Every document that exists on the main branch.
-    pub fn documents(&self) -> anyhow::Result<Vec<String>> {
+    pub async fn documents(&self) -> anyhow::Result<Vec<String>> {
+        if let Some(limited) = &self.1 {
+            return Ok(limited.documents().await?);
+        }
         let state = self.0.read().map_err(|_| unavailable())?;
         let ids = state.sources.values().map(|image| &image.id);
         Ok(ids.filter(|id| !id.is_empty()).cloned().collect())
     }
     pub fn snapshot(&self) -> anyhow::Result<Links> {
+        if let Some(limited) = &self.1 {
+            return Ok(limited.snapshot()?);
+        }
         self.0
             .read()
             .map(|s| s.links.clone())
@@ -244,7 +278,16 @@ fn unavailable() -> StoreError {
 }
 impl Reactor {
     pub fn parent_index(&self) -> ParentIndex {
-        self.0.parents.get_or_init(Default::default).clone()
+        let new = || ParentIndex::new(&self.0.store, self.access_cache());
+        self.0.parents.get_or_init(new).clone()
+    }
+    /// How many documents keep their parents and permissions in memory, see
+    /// [`Config::access_cache`]. `None` for all, also if the store can not work
+    /// with less: other processes write to it, or its answers take time.
+    pub fn access_cache(&self) -> Option<usize> {
+        let store = self.store();
+        let limited = store.at_once().is_some() && store.shared().is_none();
+        self.0.config.access_cache.filter(|_| limited)
     }
     /// Call during startup, after installing the observer and before serving.
     /// Version checks also cover a recovery writer racing with the scan.
@@ -253,6 +296,9 @@ impl Reactor {
             return Ok(());
         };
         self.verify_profile().await?;
+        if let Some(limited) = &index.1 {
+            return Ok(limited.clear()?);
+        }
         if self.shares() {
             let revision = self
                 .store()
@@ -450,6 +496,22 @@ impl Reactor {
         };
         ph_rt::spawn(retry);
     }
+    async fn commit_limited(
+        &self,
+        batch: Commit,
+        told: &[Told],
+        index: Arc<limited::Limited>,
+    ) -> ph_store::Result<Receipt> {
+        let (reactor, told) = (self.clone(), told.to_vec());
+        let apply = async move {
+            let marked = index.begin(&batch)?;
+            let result = reactor.commit_told(batch, &told, None).await;
+            index.end(marked, result.is_ok())?;
+            result
+        };
+        // As below, a caller that goes away must not split the two.
+        ph_rt::spawn(apply).await.map_err(|_| unavailable())?
+    }
     /// `told` are the events of this commit that no job has.
     pub(crate) async fn commit_heads(
         &self,
@@ -459,6 +521,9 @@ impl Reactor {
         let index = self.0.parents.get().cloned();
         if index.is_none() && !self.shares() {
             return self.store().commit(batch).await;
+        }
+        if let Some(limited) = index.as_ref().and_then(|index| index.1.clone()) {
+            return self.commit_limited(batch, told, limited).await;
         }
         let mut children = links::inherited(&batch);
         let steps = batch
@@ -615,7 +680,8 @@ mod tests {
             index.decide("leaf", |links| links.contains_key("leaf"))?,
             Some(true)
         );
-        assert_eq!(index.documents()?, ["root", "child"]);
+        let documents = futures::executor::block_on(index.documents())?;
+        assert_eq!(documents, ["root", "child"]);
         Ok(())
     }
 }

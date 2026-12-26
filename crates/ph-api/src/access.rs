@@ -20,6 +20,7 @@ use std::sync::{
 mod caller;
 mod creation;
 mod follow;
+mod rows;
 mod stored;
 pub use caller::Right;
 use stored::{POLICY, Reach, Stored};
@@ -93,7 +94,11 @@ struct Permissions(
     Option<ph_reactor::ParentIndex>,
     /// Moves with each change of the first two.
     Arc<AtomicU64>,
+    /// The permissions of the documents, if the first part has only the
+    /// settings.
+    Option<Arc<rows::Rows>>,
 );
+type Links = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
 impl Permissions {
     /// The version moves while the lock is held. A reader that saw the new
     /// version waits for the lock, so it also decides with the new rules.
@@ -114,23 +119,90 @@ impl Permissions {
     }
 }
 impl Permissions {
+    /// Replace everything after a read of the store or a change of the settings.
+    fn install(&self, next: Authorization) -> Result<()> {
+        let mut live = self.edit()?;
+        *live = match &self.4 {
+            Some(rows) => {
+                rows.clear()?;
+                next.rules()
+            }
+            None => next,
+        };
+        Ok(())
+    }
+    /// The store has a change of one document.
+    fn set(&self, id: &str, row: Option<ph_identity::DocumentPermissions>) -> Result<()> {
+        let mut live = self.edit()?;
+        let row = match &self.4 {
+            Some(rows) => {
+                rows.set(id, row)?;
+                None
+            }
+            None => row,
+        };
+        live.set_permissions(id, row);
+        Ok(())
+    }
+    /// The permissions of this document alone, whatever its parents are.
+    fn of<T>(&self, id: &str, read: impl FnOnce(&Authorization) -> T) -> Result<T> {
+        let auth = self.0.read().map_err(caller::unavailable)?;
+        Ok(match &self.4 {
+            Some(rows) => read(&rows.with(&auth, &[id].into())?),
+            None => read(&auth),
+        })
+    }
+    /// Decide about a document with the permissions of it and its ancestors.
+    /// `None` while a commit changes its parents.
+    fn judge(
+        &self,
+        id: &str,
+        user: Option<&str>,
+        decision: impl FnOnce(&Authorization, Option<&Links>) -> bool,
+    ) -> Result<Option<bool>> {
+        let auth = self.0.read().map_err(caller::unavailable)?;
+        let Some(index) = &self.2 else {
+            return Ok(Some(decision(&auth, None)));
+        };
+        let Some(rows) = &self.4 else {
+            return index.decide(id, |parents| decision(&auth, Some(parents)));
+        };
+        if auth.is_supreme_admin(user) {
+            return Ok(Some(decision(&auth, None)));
+        }
+        loop {
+            let version = index.version()?;
+            let mut links = None;
+            index.decide(id, |found| {
+                links = Some(found.clone());
+                true
+            })?;
+            let Some(links) = links else {
+                return Ok(None);
+            };
+            let parents = links.values().flatten().map(String::as_str);
+            let found = rows.with(&auth, &parents.chain([id]).collect())?;
+            // The links and the permissions must belong to the same moment.
+            if index.version()? == version {
+                return Ok(Some(decision(&found, Some(&links))));
+            }
+        }
+    }
     fn decide(
         &self,
         id: &str,
-        decision: impl FnOnce(
-            &Authorization,
-            Option<&std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
-        ) -> bool,
+        user: Option<&str>,
+        decision: impl FnOnce(&Authorization, Option<&Links>) -> bool,
     ) -> bool {
         if !self.ready(id) {
             return false;
         }
-        let Ok(auth) = self.0.read() else {
-            return false;
-        };
-        match &self.2 {
-            None => decision(&auth, None),
-            Some(index) => index.check(id, |parents| decision(&auth, Some(parents))),
+        match self.judge(id, user, decision) {
+            Ok(answer) => answer == Some(true),
+            Err(error) => {
+                tracing::error!("nobody can use {id} now: {error:#}");
+                false
+            }
         }
     }
     /// Whether this server can decide about the document, see
@@ -164,13 +236,15 @@ impl Access for Permissions {
         if !self.knows(id) {
             return false;
         }
-        self.decide(id, |auth, parents| {
-            auth.access_via(id, actor.address.as_deref(), PermissionLevel::Read, parents)
+        let user = actor.address.as_deref();
+        self.decide(id, user, |auth, parents| {
+            auth.access_via(id, user, PermissionLevel::Read, parents)
         })
     }
     fn write(&self, actor: &Subject, id: &str, op: &str) -> bool {
-        self.decide(id, |auth, parents| {
-            auth.can_mutate_via(id, op, actor.address.as_deref(), parents)
+        let user = actor.address.as_deref();
+        self.decide(id, user, |auth, parents| {
+            auth.can_mutate_via(id, op, user, parents)
         })
     }
     fn can_link(&self, actor: &Subject, id: &str, inherits: bool) -> bool {
@@ -179,8 +253,9 @@ impl Access for Permissions {
         } else {
             PermissionLevel::Read
         };
-        self.decide(id, |auth, parents| {
-            auth.access_via(id, actor.address.as_deref(), needed, parents)
+        let user = actor.address.as_deref();
+        self.decide(id, user, |auth, parents| {
+            auth.access_via(id, user, needed, parents)
         })
     }
 }
@@ -276,6 +351,7 @@ impl Host {
             Default::default(),
             links,
             Default::default(),
+            rows::Rows::new(&reactor).map(Arc::new),
         );
         let host = Self {
             credentials,
@@ -545,8 +621,13 @@ impl Host {
         path.push_str(suffix);
         self.auth_exempt_paths.contains(&path)
     }
+    /// Everything about who may do what. This is a copy of all permissions, and
+    /// a host that does not have them in memory reads them for it.
     pub fn authorization(&self) -> Result<Authorization> {
         let mut auth = self.permissions.snapshot()?;
+        if self.permissions.4.is_some() {
+            self.visit_permissions(|id, row| auth.set_permissions(id, Some(row.clone())))?;
+        }
         if let Some(links) = &self.permissions.2 {
             auth.replace_parents(links.snapshot()?);
         }
@@ -629,9 +710,15 @@ impl Host {
             return self.renew().await;
         }
         let _lock = self.policy_lock.lock().await;
-        let current = self.stored_permissions(Reach::All).await?.1;
-        *self.permissions.edit()? = current;
-        Ok(())
+        let current = self.stored_permissions(self.kept()).await?.1;
+        self.permissions.install(current)
+    }
+    /// What this process keeps in memory all the time.
+    fn kept(&self) -> Reach<'static> {
+        match self.permissions.4 {
+            Some(_) => Reach::Settings,
+            None => Reach::All,
+        }
     }
     /// The stored grants under the settings of this start.
     async fn stored_permissions(&self, reach: Reach<'_>) -> Result<(Stored, Authorization)> {
@@ -639,7 +726,7 @@ impl Host {
         let current = match stored.settings {
             // Only this process has the permissions before its first commit.
             None => self.permissions.snapshot()?,
-            Some(_) => self.read_permissions(|settings| {
+            Some(_) => self.read_settings(|settings| {
                 let mut current = stored.permissions(settings);
                 current.configure(settings);
                 current
@@ -647,12 +734,64 @@ impl Host {
         };
         Ok((stored, current))
     }
-    /// Look at the permissions without a copy of all of them. Their parents
-    /// can be old, so ask `RequestContext` who can read or write a document.
-    pub fn read_permissions<T>(&self, read: impl FnOnce(&Authorization) -> T) -> Result<T> {
+    /// Look at the settings for all documents without a copy. The permissions
+    /// of a document can be missing here, so ask `RequestContext` who can use it.
+    pub fn read_settings<T>(&self, read: impl FnOnce(&Authorization) -> T) -> Result<T> {
         let guard = self.permissions.0.read();
         let guard = guard.map_err(|_| anyhow::anyhow!("authorization unavailable"))?;
         Ok(read(&guard))
+    }
+    /// Whether the store names an administrator of a document, see
+    /// [`Authorization::has_document_administrator`]. This looks at no more
+    /// than `limit` documents. `None` if there are more and none of these has
+    /// one.
+    pub async fn stored_administrator(&self, limit: usize) -> Result<Option<bool>> {
+        let store = self.reactor.store();
+        let (mut after, mut seen, mut page) = (None, 0, 16);
+        while seen < limit {
+            let rows = store
+                .scan(stored::DOCUMENTS, "", after.as_deref(), page)
+                .await?;
+            let last = rows.len() < page as usize;
+            seen += rows.len();
+            after = rows.last().map(|row| row.key.clone());
+            let mut found = self.read_settings(Authorization::rules)?;
+            for row in rows {
+                found.set_permissions(&row.key, Some(stored::parse(&row.key, row.value)?));
+            }
+            if found.has_document_administrator() {
+                return Ok(Some(true));
+            }
+            if last {
+                return Ok(Some(false));
+            }
+            // Nearly always the first document has an owner.
+            page = 256;
+        }
+        Ok(None)
+    }
+    /// The settings and the permissions of this one document.
+    pub(crate) fn permissions_of<T>(
+        &self,
+        id: &str,
+        read: impl FnOnce(&Authorization) -> T,
+    ) -> Result<T> {
+        self.permissions.of(id, read)
+    }
+    /// The permissions of all documents, in the order of their IDs.
+    pub(crate) fn visit_permissions(
+        &self,
+        mut each: impl FnMut(&str, &ph_identity::DocumentPermissions),
+    ) -> Result<()> {
+        let auth = self.permissions.0.read().map_err(caller::unavailable)?;
+        auth.permission_rows().for_each(|(id, row)| each(id, row));
+        match &self.permissions.4 {
+            Some(rows) => rows.visit(|id, row| {
+                each(id, &row);
+                true
+            }),
+            None => Ok(()),
+        }
     }
     /// Combine the stored grants with the settings of this start. The settings
     /// are stored too, so that the next start can tell whether it opens
@@ -669,11 +808,16 @@ impl Host {
     }
     async fn try_restore(&self, settings: &Authorization) -> Result<()> {
         let store = self.reactor.store();
-        let stored = Stored::read(store.as_ref(), Reach::All).await?;
-        let previous = stored
-            .settings
-            .is_some()
-            .then(|| stored.permissions(settings));
+        let mut stored = Stored::read(store.as_ref(), self.kept()).await?;
+        let before = |stored: &Stored| {
+            let known = stored.settings.is_some();
+            known.then(|| stored.permissions(settings))
+        };
+        let mut previous = before(&stored);
+        if previous.as_ref().is_some_and(|p| settings.may_open(p)) {
+            stored = Stored::read(store.as_ref(), Reach::All).await?;
+            previous = before(&stored);
+        }
         let checks = store.get(POLICY, CALLERS).await?;
         let checked: Callers = checks
             .value
@@ -716,8 +860,7 @@ impl Host {
             && callers == Callers::default();
         let converts = previous.is_some() && !stored.is_partial();
         if !converts && callers == checked && (new || previous.as_ref() == Some(&next)) {
-            *self.permissions.edit()? = next;
-            return Ok(());
+            return self.permissions.install(next);
         }
         if converts {
             tracing::info!("each document gets a record of its own for its permissions");
@@ -730,7 +873,7 @@ impl Host {
         batch
             .guard(POLICY, CALLERS, checks.revision)
             .put(POLICY, CALLERS, json!(callers));
-        self.try_permissions(batch, Reach::All, |_| Ok(())).await
+        self.try_permissions(batch, self.kept(), |_| Ok(())).await
     }
     pub async fn edit_permissions(&self, mut update: impl FnMut(&mut Authorization)) -> Result<()> {
         self.change_permissions(Reach::All, |auth| {
@@ -802,19 +945,20 @@ impl Host {
             let _lock = lock;
             let store = host.reactor.store().as_ref();
             if let Err(error) = follow::commit(store, batch).await {
+                if let Some(rows) = &host.permissions.4 {
+                    rows.clear()?;
+                }
                 // The store can still have the change. If it does not answer
                 // now, `resume` reads it later.
-                if let Ok((_, stored)) = host.stored_permissions(Reach::All).await {
-                    *host.permissions.edit()? = stored;
+                if let Ok((_, stored)) = host.stored_permissions(host.kept()).await {
+                    host.permissions.install(stored)?;
                 }
                 return Err(error.into());
             }
-            let mut live = host.permissions.edit()?;
             match one {
-                Some((id, row)) => live.set_permissions(&id, row),
-                None => *live = current,
+                Some((id, row)) => host.permissions.set(&id, row),
+                None => host.permissions.install(current),
             }
-            Ok::<_, anyhow::Error>(())
         })
         .await
         .context("permission update stopped")??;
@@ -1013,9 +1157,9 @@ impl RequestContext {
     pub fn can_change(&self, id: &str, operation: &str) -> bool {
         self.valid().is_ok()
             && if operation == "CREATE_DOCUMENT" {
-                self.host
-                    .permissions
-                    .decide(id, |a, _| a.can_create(self.subject.address.as_deref()))
+                let user = self.subject.address.as_deref();
+                let permissions = &self.host.permissions;
+                permissions.decide(id, user, |auth, _| auth.can_create(user))
             } else {
                 self.host.permissions.write(&self.subject, id, operation)
             }
@@ -1023,13 +1167,13 @@ impl RequestContext {
     pub fn can_admin(&self, id: &str) -> Result<bool> {
         self.valid()?;
         let user = self.subject.address.as_deref();
-        self.host.read_permissions(|auth| auth.can_manage(id, user))
+        let permissions = &self.host.permissions;
+        permissions.of(id, |auth| auth.can_manage(id, user))
     }
     pub fn is_admin(&self) -> Result<bool> {
         self.valid()?;
         let user = self.subject.address.as_deref();
-        self.host
-            .read_permissions(|auth| auth.is_supreme_admin(user))
+        self.host.read_settings(|auth| auth.is_supreme_admin(user))
     }
     /// Server management endpoints require a verified administrator even
     /// when ordinary document operations are open to everyone.
@@ -1189,7 +1333,7 @@ impl RequestContext {
         self.valid()?;
         let user = self.subject.address.as_deref();
         ensure!(
-            self.host.read_permissions(|auth| auth.can_create(user))?,
+            self.host.read_settings(|auth| auth.can_create(user))?,
             Fault::FORBIDDEN
         );
         let registry = self.host.reactor.registry();

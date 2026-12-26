@@ -1,7 +1,11 @@
+use crate::common;
 use anyhow::{Result, ensure};
 use ph_api::{Api, Host, Identity, Value, json};
-use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
+use ph_identity::{
+    AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, DocumentPermissions,
+};
 use ph_sdk::{Creation, Reactor};
+use ph_store::Commit;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ALICE: &str = "0x000000000000000000000000000000000000aaaa";
@@ -38,7 +42,7 @@ async fn run(api: &Api, identity: &Identity, query: &str) -> Result<Value> {
 #[tokio::test]
 async fn authoritative_grants_follow_the_canonical_document_across_restart_and_transfer()
 -> Result<()> {
-    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let reactor = common::memory(ph_examples::registry()?)?;
     let credentials = Credentials::default();
     let open = || {
         Host::new(
@@ -132,7 +136,7 @@ async fn authoritative_grants_follow_the_canonical_document_across_restart_and_t
 
 #[tokio::test(flavor = "current_thread")]
 async fn dropped_permissions_response_cannot_preserve_a_revoked_grant() -> Result<()> {
-    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let reactor = common::memory(ph_examples::registry()?)?;
     let open = || {
         Host::new(
             reactor.clone(),
@@ -170,7 +174,7 @@ async fn dropped_permissions_response_cannot_preserve_a_revoked_grant() -> Resul
 async fn signed_batch_requires_each_parent_and_installs_child_rights_exactly_once() -> Result<()> {
     use ph_identity::PermissionLevel;
     use ph_sdk::{Action, DOCUMENT, Plan};
-    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let reactor = common::memory(ph_examples::registry()?)?;
     let host = Host::new(
         reactor.clone(),
         Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true),
@@ -279,7 +283,7 @@ async fn signed_batch_requires_each_parent_and_installs_child_rights_exactly_onc
 async fn creation_receipts_survive_loss_before_and_after_the_write() -> Result<()> {
     use ph_reactor::{Admission, CREATED};
     for committed in [false, true] {
-        let reactor = Reactor::memory(ph_examples::registry()?)?;
+        let reactor = common::memory(ph_examples::registry()?)?;
         let draft = Creation::default().prepare(&ph_examples::sprint()?, reactor.identity())?;
         let handle = reactor
             .accept_creation(
@@ -345,11 +349,39 @@ async fn creation_receipts_survive_loss_before_and_after_the_write() -> Result<(
 }
 
 #[tokio::test]
+async fn the_store_names_an_administrator_also_with_few_documents_in_memory() -> Result<()> {
+    let mut config = common::config();
+    config.access_cache = Some(8);
+    let reactor = Reactor::builder(ph_examples::registry()?).config(config);
+    let host = Host::new(
+        reactor.build()?,
+        Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true),
+        Credentials::default(),
+    );
+    host.recover().await?;
+    assert_eq!(host.stored_administrator(1000).await?, Some(false));
+    let mut row = DocumentPermissions::default();
+    let mut batch = Commit::default();
+    for n in 0..40 {
+        batch.put("switchboard.permissions", format!("a-{n}"), json!(row));
+    }
+    host.reactor.store().commit(batch).await?;
+    assert_eq!(host.stored_administrator(1000).await?, Some(false));
+    row.owner = Some(ALICE.into());
+    let mut batch = Commit::default();
+    batch.put("switchboard.permissions", "b", json!(row));
+    host.reactor.store().commit(batch).await?;
+    assert_eq!(host.stored_administrator(1000).await?, Some(true));
+    assert_eq!(host.stored_administrator(10).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn inheritance_tracks_committed_links_even_before_projection_or_after_restart() -> Result<()>
 {
     use ph_identity::PermissionLevel;
     use ph_sdk::Relationship;
-    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let reactor = common::memory(ph_examples::registry()?)?;
     let open = |r, protected| {
         Host::new(
             r,
@@ -443,7 +475,7 @@ async fn inheritance_tracks_committed_links_even_before_projection_or_after_rest
         .execute(&root, vec![edge.action("ADD_RELATIONSHIP")])
         .await?;
     let reopen = || {
-        Reactor::builder(ph_examples::registry()?)
+        common::builder(ph_examples::registry()?)
             .store(reactor.store().clone())
             .build()
     };
@@ -466,7 +498,7 @@ async fn synced_link_needs_target_access_and_retries_after_an_explicit_grant() -
     use ph_sdk::Relationship;
     use ph_sync::{Remote, Role, SyncManager};
     use std::time::Duration;
-    let r = Reactor::memory(ph_examples::registry()?)?;
+    let r = common::memory(ph_examples::registry()?)?;
     let host = Host::new(
         r.clone(),
         Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true),
@@ -489,7 +521,7 @@ async fn synced_link_needs_target_access_and_retries_after_an_explicit_grant() -
         .grant(&hidden.document_id, BOB, PermissionLevel::Read)
         .await?;
     let peer = host.sync.peer(bob.subject.clone());
-    let node = Reactor::memory(ph_examples::registry()?)?;
+    let node = common::memory(ph_examples::registry()?)?;
     let sync = SyncManager::new(node.clone());
     let remote = Remote::drive("network", &root.document_id);
     let limit = Duration::from_secs(4);
@@ -521,7 +553,7 @@ async fn synced_link_needs_target_access_and_retries_after_an_explicit_grant() -
 async fn preflighting_new_drafts_checks_the_parent_and_every_existing_target() -> Result<()> {
     use ph_identity::PermissionLevel;
     use ph_sdk::{DriveLayout, Relationship};
-    let r = Reactor::memory(ph_examples::registry()?)?;
+    let r = common::memory(ph_examples::registry()?)?;
     let host = Host::new(
         r.clone(),
         Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true),
@@ -577,10 +609,10 @@ async fn preflighting_new_drafts_checks_the_parent_and_every_existing_target() -
 #[tokio::test]
 async fn batch_id_lists_respect_selection_and_are_budgeted_before_writing() -> Result<()> {
     use ph_reactor::{Action, Plan};
-    let r = Reactor::builder(ph_examples::registry()?)
+    let r = common::builder(ph_examples::registry()?)
         .config(ph_reactor::Config {
             max_job_bytes: 8192,
-            ..Default::default()
+            ..common::config()
         })
         .build()?;
     let doc = r
@@ -647,7 +679,7 @@ struct Stored {
 }
 impl Stored {
     async fn new() -> Result<Self> {
-        let reactor = Reactor::memory(ph_examples::registry()?)?;
+        let reactor = common::memory(ph_examples::registry()?)?;
         let first = Host::new(
             reactor.clone(),
             Authorization::new(
@@ -801,7 +833,7 @@ async fn a_policy_change_keeps_grants_and_opens_only_when_confirmed() -> Result<
 
 #[tokio::test]
 async fn a_protected_store_without_permissions_is_not_opened_by_missing_settings() -> Result<()> {
-    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let reactor = common::memory(ph_examples::registry()?)?;
     let protected = Host::new(
         reactor.clone(),
         Authorization::new(AuthorizationPolicy::AdminOnly, [CAROL.into()], true),
@@ -817,7 +849,7 @@ async fn a_protected_store_without_permissions_is_not_opened_by_missing_settings
 
 #[tokio::test]
 async fn an_interrupted_creation_keeps_its_owner_under_an_open_policy() -> Result<()> {
-    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let reactor = common::memory(ph_examples::registry()?)?;
     let draft = Creation::default().prepare(&ph_examples::sprint()?, reactor.identity())?;
     reactor
         .accept_creation(
@@ -854,7 +886,7 @@ async fn a_lost_caller_requirement_does_not_open_the_server() -> Result<()> {
     let required: Setup = |host| host.require_authenticated = true;
     let licensed: Setup = |host| host.access_gate = Some(std::sync::Arc::new(Licence));
     for setup in [required, licensed] {
-        let reactor = Reactor::memory(ph_examples::registry()?)?;
+        let reactor = common::memory(ph_examples::registry()?)?;
         let mut closed = Host::open(reactor.clone());
         setup(&mut closed);
         closed.recover().await?;
@@ -874,7 +906,7 @@ async fn a_lost_caller_requirement_does_not_open_the_server() -> Result<()> {
 async fn the_processor_context_reads_everything_and_changes_nothing_more() -> Result<()> {
     let mut registry = ph_examples::registry()?;
     ph_sdk::system_models::register(&mut registry)?;
-    let reactor = Reactor::memory(registry)?;
+    let reactor = common::memory(registry)?;
     for policy in [
         AuthorizationPolicy::DocumentPermissions,
         AuthorizationPolicy::AdminOnly,

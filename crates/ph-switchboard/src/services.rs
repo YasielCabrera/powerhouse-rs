@@ -431,7 +431,8 @@ impl Installation {
         let mut workflow_nodes = vec![];
         if has_flows {
             ensure!(
-                !host.authorization()?.is_supreme_admin(None) && !settings.admins.is_empty(),
+                !host.read_settings(|auth| auth.is_supreme_admin(None))?
+                    && !settings.admins.is_empty(),
                 "{}",
                 config.workflow_setup()
             );

@@ -1,18 +1,18 @@
 //! The arguments that a resolver receives, with the defaults of the schema.
+use crate::common;
 use anyhow::{Context, Result, ensure};
 use async_graphql::Variables;
 use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Identity, ModelGraph, Request, RequestContext, Subgraph,
     Value, async_trait, json,
 };
-use ph_reactor::Reactor;
 use std::sync::Arc;
 
 fn api() -> Result<Api> {
     let mut registry = ph_examples::registry()?;
     let intake = ph_examples::intake()?;
     registry.register(intake.clone())?;
-    ApiBuilder::new(Host::open(Reactor::memory(registry)?))
+    ApiBuilder::new(Host::open(common::memory(registry)?))
         .graph(ModelGraph::new(&intake)?)?
         .build()
 }

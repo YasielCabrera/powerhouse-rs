@@ -1,10 +1,13 @@
 use async_trait::async_trait;
 use ph_store::{
-    Commit, Entry, Event, Receipt, Record, Result, Snapshot, Store, StoreError, Stream,
+    AtOnce, Commit, Entry, Event, Receipt, Record, Result, Snapshot, Store, StoreError, Stream,
 };
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst},
+    },
 };
 use tokio::sync::Notify;
 
@@ -16,6 +19,8 @@ pub struct Watched {
     read: AtomicUsize,
     /// How often a caller asked for records or events, also without a result.
     asked: AtomicUsize,
+    /// The number of these records for each namespace.
+    namespaces: Mutex<BTreeMap<String, usize>>,
     /// The keys of the documents whose state a read returned.
     documents: Mutex<Vec<String>>,
     /// The keys of the heads that a read returned. They have the state too.
@@ -74,6 +79,7 @@ impl Watched {
             inner,
             read: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
+            namespaces: Mutex::default(),
             documents: Mutex::default(),
             heads: Mutex::default(),
             pause: Mutex::default(),
@@ -116,7 +122,14 @@ impl Watched {
     pub fn take_heads(&self) -> Vec<String> {
         std::mem::take(&mut self.heads.lock().unwrap())
     }
+    /// The records that were read since the last call, by their namespace.
+    pub fn take_namespaces(&self) -> BTreeMap<String, usize> {
+        std::mem::take(&mut self.namespaces.lock().unwrap())
+    }
     fn note(&self, namespace: &str, key: &str) {
+        let mut namespaces = self.namespaces.lock().unwrap();
+        *namespaces.entry(namespace.into()).or_default() += 1;
+        drop(namespaces);
         let read = match namespace {
             "reactor.view" => &self.documents,
             "reactor.head" => &self.heads,
@@ -143,8 +156,30 @@ impl Watched {
     }
 }
 
+impl AtOnce for Watched {
+    fn lookup_now(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
+        self.ask();
+        let inner = self.inner.at_once().expect("a store in this process");
+        Ok(self.entries(namespace, inner.lookup_now(namespace, keys)?))
+    }
+    fn scan_now(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Entry>> {
+        self.ask();
+        let inner = self.inner.at_once().expect("a store in this process");
+        Ok(self.entries(namespace, inner.scan_now(namespace, prefix, after, limit)?))
+    }
+}
+
 #[async_trait]
 impl Store for Watched {
+    fn at_once(&self) -> Option<&dyn AtOnce> {
+        self.inner.at_once().map(|_| self as _)
+    }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
         self.ask();
         if self.slow.load(SeqCst) {

@@ -15,17 +15,13 @@
 
 pub use crate::engine::Param;
 use crate::{
-    Commit, Deleted, Entry, Event, Keys, Receipt, Record, Result, Snapshot, Store, StoreError,
-    Stream, Visitor,
+    AtOnce, Commit, Deleted, Entry, Event, Keys, Receipt, Record, Result, Snapshot, Store,
+    StoreError, Stream, Visitor, at_once,
     engine::{self, Dialect, Migration, Row, SQLITE_MIGRATIONS, Session, Statement},
     validation,
 };
 use async_trait::async_trait;
-use std::{
-    pin::pin,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
-    task::{Context, Poll, Waker},
-};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// A value of an answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,14 +225,6 @@ fn wrong(what: &str) -> StoreError {
     StoreError::Backend(format!("the database of the host {what}"))
 }
 
-/// The end of work that only uses an [`Open`] session, which never waits.
-fn at_once<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
-    match pin!(work).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(result) => result,
-        Poll::Pending => Err(wrong("waits inside a transaction")),
-    }
-}
-
 struct Open<'a, S>(&'a EmbeddedStore<S>);
 
 impl<S: Sql> Session for Open<'_, S> {
@@ -271,8 +259,27 @@ impl Row for Vec<Cell> {
     }
 }
 
+/// These count as work, so the next call that can wait gives others a turn.
+impl<S: Sql> AtOnce for EmbeddedStore<S> {
+    fn lookup_now(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
+        at_once(engine::lookup(&mut Open(self), ns, keys))
+    }
+    fn scan_now(
+        &self,
+        ns: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Entry>> {
+        at_once(engine::scan(&mut Open(self), ns, prefix, after, limit))
+    }
+}
+
 #[async_trait]
 impl<S: Sql> Store for EmbeddedStore<S> {
+    fn at_once(&self) -> Option<&dyn AtOnce> {
+        Some(self)
+    }
     async fn get(&self, ns: &str, key: &str) -> Result<Record> {
         engine::get(&mut self.session().await, ns, key).await
     }

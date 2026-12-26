@@ -971,7 +971,7 @@ These parts of the server stay in memory between two requests. All have a limit 
 | Answers of the licence gate | 10,000 | `authorization.access.cacheEntries` or `PH_GATE_CACHE_ENTRIES` |
 | Traces of running jobs, only with telemetry | 16,384 | None |
 | Callers that wait for their turn | 1,024 without a request at the moment | None |
-| Permissions and links of documents | One entry for each document that has them. The server needs all of them to answer | None |
+| Permissions and links of documents | One entry for each document that has them. The server needs all of them to answer. [A server in a Durable Object](worker.md#limits) keeps the ones that were used last | None |
 
 **A smaller limit never deletes data.** The server reads or asks again.
 

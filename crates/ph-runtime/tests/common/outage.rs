@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use ph_store::{
-    Commit, Entry, Event, Lease, MemoryStore, Receipt, Record, Result, Snapshot, Store, StoreError,
-    Stream,
+    AtOnce, Commit, Entry, Event, Lease, MemoryStore, Receipt, Record, Result, Snapshot, Store,
+    StoreError, Stream,
 };
 use std::sync::{
     Arc, Mutex,
@@ -82,8 +82,30 @@ impl<S: Store> Outage<S> {
     }
 }
 
+impl<S: Store> AtOnce for Outage<S> {
+    fn lookup_now(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
+        let inner = self.connect()?.at_once();
+        let inner = inner.expect("a store in this process");
+        inner.lookup_now(namespace, keys)
+    }
+    fn scan_now(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Entry>> {
+        let inner = self.connect()?.at_once();
+        let inner = inner.expect("a store in this process");
+        inner.scan_now(namespace, prefix, after, limit)
+    }
+}
+
 #[async_trait]
 impl<S: Store> Store for Outage<S> {
+    fn at_once(&self) -> Option<&dyn AtOnce> {
+        self.inner.at_once().map(|_| self as _)
+    }
     fn takes_many(&self) -> bool {
         self.inner.takes_many()
     }
