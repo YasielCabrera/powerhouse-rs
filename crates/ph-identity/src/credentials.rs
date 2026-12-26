@@ -173,6 +173,13 @@ impl Credentials {
             Storage::Memory(_) | Storage::Disk(..) => Ok(()),
         }
     }
+    /// Moves with each change of credentials that are in a store.
+    pub fn revision(&self) -> u64 {
+        match self.0.as_ref() {
+            Storage::Stored(stored) => stored.known(),
+            Storage::Memory(_) | Storage::Disk(..) => 0,
+        }
+    }
     /// Change the registry, wherever it is. In a store, `edit` gets a copy. All
     /// that it changed there is saved with one commit, and nothing after an
     /// error. If somebody else changed the store meanwhile, `edit` runs again.

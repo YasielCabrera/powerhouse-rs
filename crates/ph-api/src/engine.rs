@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     pin::Pin,
-    sync::{Arc, RwLock, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
 };
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -957,6 +957,29 @@ fn field(
     field
 }
 
+/// Tells when all fields of a subscription listen. Put it into the request.
+#[derive(Clone, Default)]
+pub(crate) struct Listening(Arc<Mutex<(usize, usize)>>);
+struct Beginning(Listening);
+impl Listening {
+    fn counts(&self) -> std::sync::MutexGuard<'_, (usize, usize)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn begin(&self) -> Beginning {
+        self.counts().0 += 1;
+        Beginning(self.clone())
+    }
+    pub fn all(&self) -> bool {
+        let (begun, done) = *self.counts();
+        begun > 0 && begun == done
+    }
+}
+impl Drop for Beginning {
+    fn drop(&mut self) {
+        self.0.counts().1 += 1;
+    }
+}
+
 /// Why the server ends a subscription.
 fn ended(code: &str) -> Error {
     graphql_error(Refusal::new(code, code.into()).into())
@@ -978,6 +1001,7 @@ fn subscription(
         let catalog = catalog.clone();
         let lifetime = lifetime.clone();
         SubscriptionFieldFuture::new(async move {
+            let listening = ctx.data_opt::<Listening>().map(Listening::begin);
             let (session, request) =
                 context(&ctx, "Subscription", &name, &catalog.inputs, &declared)?;
             let failed = {
@@ -1002,6 +1026,7 @@ fn subscription(
             let stream = stream
                 .take_until(lifetime.cancelled_owned())
                 .take_until(session.host.shutdown.clone().cancelled_owned());
+            drop(listening);
             Ok(stream.map(move |result| {
                 session.valid().map_err(graphql_error)?;
                 catalog.field(&ty, result.map_err(&failed)?, &graph)

@@ -24,6 +24,7 @@ struct Inner {
     limit: usize,
     entries: Mutex<Cache>,
     keep: OnceLock<Keep>,
+    invalidations: AtomicU64,
 }
 
 #[derive(Default)]
@@ -40,7 +41,9 @@ struct Slot {
 }
 #[derive(Clone)]
 struct Answer {
-    checked: Instant,
+    /// None for an answer of an earlier run of the program. The next
+    /// [`RemoteGrant::refresh`] then always asks.
+    checked: Option<Instant>,
     expires: Option<i64>,
     allowed: bool,
 }
@@ -84,7 +87,7 @@ impl RemoteGrant {
             .lock()
             .map_err(|_| IdentityError::Unavailable)?
             .as_ref()
-            && v.checked.elapsed() < self.issuer.ttl
+            && v.checked.is_some_and(|at| at.elapsed() < self.issuer.ttl)
             && v.expires.is_none_or(|exp| exp > now)
         {
             return v.allowed.then_some(()).ok_or(IdentityError::NotAdmitted);
@@ -109,13 +112,13 @@ impl RemoteGrant {
         *answer = match &result {
             Ok(proof) => Some(Answer {
                 allowed: true,
-                checked: Instant::now(),
+                checked: Some(Instant::now()),
                 expires: proof.expires_at,
             }),
             Err(IdentityError::Unavailable) => None,
             Err(_) => Some(Answer {
                 allowed: false,
-                checked: Instant::now(),
+                checked: Some(Instant::now()),
                 expires: None,
             }),
         };
@@ -181,6 +184,7 @@ impl Authority {
             limit: entries.max(1),
             entries: Mutex::default(),
             keep: OnceLock::new(),
+            invalidations: AtomicU64::new(0),
         }))
     }
     /// Keep confirmed credentials here and accept them while the authority
@@ -238,6 +242,30 @@ impl Authority {
         Ok((claims, grant))
     }
 
+    /// The proof for claims that this program accepted before it lost its
+    /// memory. It counts until the first [`RemoteGrant::refresh`], which asks the
+    /// authority. Do that before the client gets anything.
+    pub fn resume(&self, claims: &Claims) -> Result<RemoteGrant> {
+        let binding = Binding::from(claims);
+        let slot = self.slot(&binding)?;
+        let mut answer = slot.answer.lock().map_err(|_| IdentityError::Unavailable)?;
+        answer.get_or_insert(Answer {
+            checked: None,
+            expires: None,
+            allowed: true,
+        });
+        drop(answer);
+        Ok(RemoteGrant {
+            slot,
+            issuer: self.0.clone(),
+            binding,
+        })
+    }
+    /// Moves with each call of [`Authority::invalidate`].
+    pub fn revision(&self) -> u64 {
+        self.0.invalidations.load(Ordering::Relaxed)
+    }
+
     /// Historical proof establishes the app-to-account binding at issuance.
     /// It never grants a live connection. Only verified successes are kept.
     pub async fn issued(&self, action: &Value) -> Result<Claims> {
@@ -274,6 +302,7 @@ impl Authority {
             .lock()
             .map_err(|_| IdentityError::Unavailable)?;
         let keep = self.0.keep.get();
+        self.0.invalidations.fetch_add(1, Ordering::Relaxed);
         let mut affected = 0;
         for (binding, slot) in &index.entries {
             if binding.address.eq_ignore_ascii_case(address)
@@ -331,5 +360,30 @@ mod tests {
         assert!(host.slot(&key("0x4")).is_err());
         drop((used, third));
         assert!(host.slot(&key("0x4")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_resumed_proof_counts_until_the_first_check() {
+        let client = RenownClient::rest("http://127.0.0.1:1").unwrap();
+        let host = Authority::new(client, Duration::from_secs(60));
+        let claims = Claims {
+            address: "0x1".into(),
+            app_key: "did:key:z".into(),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            expires_at: Some(100),
+        };
+        let grant = host.resume(&claims).unwrap();
+        assert!(grant.is_current(&host, &claims, 99));
+        assert!(!grant.is_current(&host, &claims, 100));
+        // Nobody answers at this address.
+        assert!(grant.refresh(&host, &claims, 99).await.is_err());
+        assert!(!grant.is_current(&host, &claims, 99));
+
+        let revision = host.revision();
+        host.resume(&claims).unwrap();
+        host.invalidate("0x1", None, None).await.unwrap();
+        assert!(!grant.is_current(&host, &claims, 99));
+        assert!(host.revision() > revision);
     }
 }

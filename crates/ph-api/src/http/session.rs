@@ -11,8 +11,8 @@
 //! | Time passed | [`Session::waited`] |
 //!
 //! A host that loses its memory starts with [`Session::keep_messages`], saves
-//! the messages of [`Session::operations`] and continues with
-//! [`Session::resume`].
+//! what [`Session::take_message`] gives for each operation that opens, and
+//! continues with [`Session::resume`].
 use crate::text::parse;
 use crate::weight::{operation, refusal};
 use async_graphql::{Request, Response, http::ClientMessage};
@@ -143,18 +143,22 @@ impl Session {
         self
     }
     /// Continue a connection whose client is still signed in, with the saved
-    /// messages of its subscriptions. The host checks the credentials first.
-    /// The client gets no answer to these messages, because it already has one.
+    /// messages of its subscriptions and their keys, the oldest first. The keys
+    /// stay the same. The client gets no event before the host checked its
+    /// credentials, and no answer to these messages, because it has one.
     pub fn resume<T: AsRef<str>>(
         protocol: Protocol,
         limit: usize,
-        messages: impl IntoIterator<Item = T>,
+        messages: impl IntoIterator<Item = (u64, T)>,
     ) -> (Self, Vec<Output>) {
         let mut session = Self::new(protocol, limit).keep_messages();
         session.stage = Stage::Ready;
         let outputs = messages
             .into_iter()
-            .flat_map(|message| session.receive(message.as_ref().as_bytes()))
+            .flat_map(|(key, message)| {
+                session.opened = key;
+                session.receive(message.as_ref().as_bytes())
+            })
             .collect();
         (session, outputs)
     }
@@ -175,6 +179,13 @@ impl Session {
         self.operations
             .iter()
             .map(|(key, operation)| (*key, operation))
+    }
+
+    /// The message to save for an operation that began. None if it cannot run
+    /// again: then the host has to stay awake until its end. The session does
+    /// not keep the message after this.
+    pub fn take_message(&mut self, key: u64) -> Option<String> {
+        self.operations.get_mut(&key)?.message.take()
     }
 
     /// The client sent this message.
@@ -271,6 +282,13 @@ impl Session {
         let Operation { id, .. } = self.operations.remove(&key)?;
         self.keys.remove(&id);
         Some(text(&Reply::Complete { id: &id }))
+    }
+    /// The host cannot run this operation. The client gets the reason, and the
+    /// operation ends.
+    pub fn refuse(&mut self, key: u64, message: String, code: &str) -> Vec<Output> {
+        let refused = Response::from_errors(vec![refusal(message, code, None)]);
+        let answer = self.event(key, Some(refused));
+        answer.into_iter().chain(self.event(key, None)).collect()
     }
     /// The connection is open for this long. A client that has not signed in
     /// after [`INIT_TIME`] has to go.
@@ -479,20 +497,21 @@ mod tests {
             .operations()
             .map(|(_, operation)| operation.id.clone());
         assert_eq!(ids.collect::<Vec<_>>(), ["a", "b", "c", "n", "m"]);
-        let saved: Vec<_> = session
-            .operations()
-            .filter_map(|(_, operation)| operation.message.clone())
+        let saved: Vec<_> = (0..5)
+            .filter_map(|key| Some((key, session.take_message(key)?)))
             .collect();
-        assert_eq!(saved, [WATCH, named]);
+        assert_eq!(saved, [(0, WATCH.into()), (3, named.to_string())]);
+        assert_eq!(session.take_message(0), None);
 
-        let (mut session, outputs) = Session::resume(Transport, 8, &saved);
+        let (mut session, outputs) = Session::resume(Transport, 8, saved);
         assert_eq!(
             shown(outputs),
             [
                 "open 0 subscription{x}",
-                "open 1 mutation m{y} subscription s{x}"
+                "open 3 mutation m{y} subscription s{x}"
             ]
         );
+        assert_eq!(shown(session.receive(THIRD.as_bytes())), ["open 4 {z}"]);
         assert!(session.waited(INIT_TIME).is_none());
         let event = session.event(0, Some(Response::new(async_graphql::Value::Null)));
         assert_eq!(

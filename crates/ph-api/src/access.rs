@@ -227,6 +227,10 @@ pub struct Host {
     /// Ends a query or mutation on a WebSocket or an event stream. The HTTP
     /// server applies the same time to ordinary requests itself.
     pub request_timeout: Option<std::time::Duration>,
+    /// A host that opens its connections itself tells this when a credential of
+    /// an open one can have ended, and after it began connections again. All of
+    /// them then check theirs. A native server does this each second.
+    pub recheck: ph_rt::duty::Changes,
     pub(crate) callers: crate::limits::Callers,
     subscriptions: crate::limits::Subscriptions,
     /// The subgraphs of packages that this server runs without.
@@ -269,6 +273,7 @@ impl Host {
             trust: Default::default(),
             limits: Default::default(),
             request_timeout: None,
+            recheck: Default::default(),
             callers: Default::default(),
             subscriptions: Default::default(),
             omitted: Default::default(),
@@ -336,6 +341,23 @@ impl Host {
             }
             self.authenticate(header)
         }
+    }
+    /// The identity of claims that this server accepted before it lost its
+    /// memory. Nothing here proves them, so call [`Host::admit`] before the
+    /// client gets anything.
+    pub(crate) fn resumed(&self, claims: Option<Claims>) -> Result<Identity> {
+        let remote = match (&self.authority, &claims) {
+            (Some(authority), Some(claims)) => Some(authority.resume(claims)?),
+            _ => None,
+        };
+        Ok(Identity { claims, remote })
+    }
+    /// Moves when a credential or the permissions change here. Another server
+    /// that decides about credentials does not move it.
+    pub fn access_version(&self) -> (u64, u64) {
+        let remote = self.authority.as_ref().map_or(0, |known| known.revision());
+        let version = self.permission_version().unwrap_or(u64::MAX);
+        (self.credentials.revision() + remote, version)
     }
     pub async fn invalidate_credential(
         &self,

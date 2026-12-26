@@ -1,27 +1,77 @@
 //! GraphQL over SSE, distinct connections mode. Use async-graphql's
 //! execution stream and Axum's SSE framing for data and EOF. Axum has a timer
 //! for keepalives only on native hosts.
-use super::*;
-use crate::Identity;
+use super::{
+    socket::{ByHost, Connection, Protocol, Saved},
+    *,
+};
+use crate::{Identity, engine::Listening};
 use async_graphql::Response as Payload;
 use async_graphql_parser::types::OperationType;
 use axum::{
-    Extension,
     extract::RawQuery,
     response::sse::{Event, Sse},
 };
 use futures::{
     StreamExt,
-    stream::{BoxStream, once},
+    stream::{self, BoxStream, once},
 };
+use ph_rt::time::{Instant, Interval, interval_at};
 use ph_sdk::CancellationToken;
-use std::sync::Arc;
+use std::{
+    future::{pending, poll_fn},
+    sync::Arc,
+    task::Poll,
+};
+use tokio::sync::watch;
 
 /// A silent event stream says that it is still alive after this time.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub(super) struct Stop(pub CancellationToken);
+
+/// Who serves an event stream.
+pub(super) struct Server {
+    stop: CancellationToken,
+    by_host: bool,
+}
+impl<S: Send + Sync> FromRequestParts<S> for Server {
+    type Rejection = Infallible;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        let stop = parts.extensions.get::<Stop>();
+        Ok(Self {
+            stop: stop.map(|stop| stop.0.clone()).unwrap_or_default(),
+            by_host: parts.extensions.get::<ByHost>().is_some(),
+        })
+    }
+}
+
+/// When a running operation checks its credential, also without an event.
+enum Check {
+    EachSecond(Interval),
+    /// The host tells it, because a timer would keep the host awake.
+    ByHost(watch::Receiver<()>),
+}
+impl Check {
+    fn new(host: &crate::Host, by_host: bool) -> Self {
+        const SECOND: Duration = Duration::from_secs(1);
+        match by_host {
+            true => Self::ByHost(host.recheck.listen()),
+            false => Self::EachSecond(interval_at(Instant::now() + SECOND, SECOND)),
+        }
+    }
+    async fn due(&mut self) {
+        match self {
+            Self::EachSecond(interval) => drop(interval.tick().await),
+            Self::ByHost(news) => {
+                if news.changed().await.is_err() {
+                    pending().await
+                }
+            }
+        }
+    }
+}
 
 fn problem(message: &'static str) -> Payload {
     Payload::from_errors(vec![crate::weight::refusal(message, message, None)])
@@ -59,36 +109,87 @@ impl Api {
                 && selected.next().is_none(),
             "expected a single GraphQL subscription"
         );
-        Ok(run(self.schema(route)?, self, identity, request, None))
+        Ok(run(
+            self.schema(route)?,
+            self,
+            identity,
+            request,
+            Mode::Inside,
+        ))
     }
 }
-/// The answers to one operation of a WebSocket.
+/// Who runs an operation.
+enum Mode {
+    /// The application itself, which has no client.
+    Inside,
+    Client {
+        client: Arc<Client>,
+        by_host: bool,
+        /// It runs again after the host slept. A check that asks another server
+        /// must not hold it up, so it listens first.
+        again: Option<Listening>,
+    },
+}
+/// The answers to one operation of a client.
 pub(super) fn operation(
-    api: &Api,
-    route: &str,
-    client: Arc<Client>,
+    connection: &Connection,
+    identity: Identity,
+    request: Request,
+    again: Option<Listening>,
+) -> BoxStream<'static, Payload> {
+    let api = &connection.api;
+    let mode = Mode::Client {
+        client: connection.client.clone(),
+        by_host: connection.by_host,
+        again,
+    };
+    let request = request.data(connection.headers.clone());
+    match api.schema(&connection.route) {
+        Ok(schema) => run(schema, api, identity, request, mode),
+        Err(_) => once(async { problem("SUBGRAPH_NOT_FOUND") }).boxed(),
+    }
+}
+/// The same for a subscription that ran before the host slept. It listens when
+/// this returns. It asks nobody about the credential until its first event or
+/// until the host tells it.
+pub(super) async fn again(
+    connection: &Connection,
     identity: Identity,
     request: Request,
 ) -> BoxStream<'static, Payload> {
-    match api.schema(route) {
-        Ok(schema) => run(schema, api, identity, request, Some(client)),
-        Err(_) => once(async { problem("SUBGRAPH_NOT_FOUND") }).boxed(),
-    }
+    let listening = Listening::default();
+    let events = operation(connection, identity, request, Some(listening.clone()));
+    let mut events = events.fuse();
+    let first = poll_fn(|cx| match events.poll_next_unpin(cx) {
+        Poll::Pending if listening.all() => Poll::Ready(None),
+        event => event,
+    });
+    let first = first.await;
+    stream::iter(first).chain(events).boxed()
 }
 fn run(
     schema: async_graphql::dynamic::Schema,
     api: &Api,
     identity: Identity,
     mut request: Request,
-    client: Option<Arc<Client>>,
+    mode: Mode,
 ) -> BoxStream<'static, Payload> {
     let signed = identity.claims().is_some();
+    let (client, by_host, again) = match mode {
+        Mode::Inside => (None, false, None),
+        Mode::Client {
+            client,
+            by_host,
+            again,
+        } => (Some(client), by_host, again),
+    };
     let caller = client.as_ref().map(|client| client.caller(&identity));
+    let mut check = Check::new(&api.host, by_host);
     let mut ctx = api.host.request(identity);
     ctx.caller = caller;
     let shutdown = api.host.shutdown.clone();
     async_stream::stream!{
-        if signed&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);return;}
+        if again.is_none()&&signed&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);return;}
         // A subscription holds its connection's place. Only other operations
         // count as running queries.
         let once=!subscribes(&mut request);
@@ -101,20 +202,23 @@ fn run(
             },
             _=>None,
         };
-        let mut events=schema.execute_stream(request.data(ctx.clone()));
-        let mut check=ph_rt::time::interval_at(ph_rt::time::Instant::now()+Duration::from_secs(1),Duration::from_secs(1));
+        let mut request=request.data(ctx.clone());
+        if let Some(listening)=again{
+            request=request.data(listening);
+        }
+        let mut events=schema.execute_stream(request);
         loop{
             tokio::select!{
                 biased;
                 _=shutdown.cancelled()=>break,
                 _=&mut deadline,if limit.is_some()=>{yield late(limit);break;}
-                _=check.tick(),if signed=>{
-                    if let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
-                }
                 next=events.next()=>{
                     let Some(event)=next else{break};
                     if signed&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
                     yield event;
+                }
+                _=check.due(),if signed=>{
+                    if let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
                 }
             }
         }
@@ -153,11 +257,88 @@ fn accepts(headers: &HeaderMap) -> bool {
         })
 }
 
+/// A subscription over server-sent events that the host serves itself.
+#[derive(Clone)]
+pub struct Events {
+    connection: Connection,
+    identity: Identity,
+    /// As JSON, because it can run several times.
+    request: String,
+}
+impl Events {
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+    /// What to keep while the host sleeps: the client and the request.
+    pub fn save(&self) -> (Saved, &str) {
+        (self.connection.save(&self.identity), &self.request)
+    }
+    pub fn restore(api: &Api, saved: Saved, request: String) -> anyhow::Result<Self> {
+        let (connection, identity) = Connection::restore(api, saved)?;
+        Ok(Self {
+            connection,
+            identity,
+            request,
+        })
+    }
+    fn request(&self) -> anyhow::Result<Request> {
+        Ok(serde_json::from_str(&self.request)?)
+    }
+    /// The parts of the body, each with one event. They end after a refusal of
+    /// the credentials too. The host writes a comment from time to time, which
+    /// shows whether the client is still there.
+    pub fn open(&self) -> anyhow::Result<BoxStream<'static, Bytes>> {
+        let events = operation(
+            &self.connection,
+            self.identity.clone(),
+            self.request()?,
+            None,
+        );
+        let hello = Event::default().comment("connected");
+        Ok(bytes(once(async { Ok(hello) }).chain(written(events))))
+    }
+    /// The rest of the body after a sleep, as [`Connection::listen`] does it.
+    pub async fn listen(&self) -> anyhow::Result<BoxStream<'static, Bytes>> {
+        let events = again(&self.connection, self.identity.clone(), self.request()?).await;
+        Ok(bytes(written(events)))
+    }
+}
+type Written = Result<Event, Infallible>;
+fn bytes(events: impl Stream<Item = Written> + Send + 'static) -> BoxStream<'static, Bytes> {
+    let body = Sse::new(events).into_response().into_body();
+    let parts = body.into_data_stream();
+    parts.filter_map(async |part| part.ok()).boxed()
+}
+fn written(events: impl Stream<Item = Payload> + Send + 'static) -> impl Stream<Item = Written> {
+    let events = events.map(|event| {
+        let message = serde_json::to_string(&event)
+            .unwrap_or_else(|_| r#"{"errors":[{"message":"SERIALIZATION_FAILED"}]}"#.into());
+        Ok(Event::default().event("next").data(message))
+    });
+    events.chain(once(async {
+        Ok(Event::default().event("complete").data(""))
+    }))
+}
+/// Say that a silent stream is still alive.
+fn kept_alive(events: impl Stream<Item = Written> + Send + 'static) -> impl Stream<Item = Written> {
+    let mut events = Box::pin(events);
+    async_stream::stream! {
+        yield Ok(Event::default().comment("connected"));
+        loop {
+            match ph_rt::time::timeout(KEEP_ALIVE, events.next()).await {
+                Ok(Some(event)) => yield event,
+                Ok(None) => break,
+                Err(_) => yield Ok(Event::DEFAULT_KEEP_ALIVE),
+            }
+        }
+    }
+}
+
 async fn stream(
     api: Api,
     route: &str,
     client: Client,
-    stop: Option<Extension<Stop>>,
+    server: Server,
     headers: HeaderMap,
     mut request: Request,
 ) -> Response {
@@ -168,28 +349,35 @@ async fn stream(
         Ok(i) => i,
         Err(response) => return response,
     };
-    let Ok(schema) = api.schema(route) else {
+    if api.schema(route).is_err() {
         return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
     };
-    let request = request.data(crate::Headers::new(&headers));
-    let lifetime = stop.map(|Extension(Stop(token))| token).unwrap_or_default();
-    let mut events = run(schema, &api, identity, request, Some(Arc::new(client)))
-        .take_until(lifetime.cancelled_owned())
-        .boxed();
-    let stream = async_stream::stream! {
-        yield Ok::<_,Infallible>(Event::default().comment("connected"));
-        loop{
-            let event=match ph_rt::time::timeout(KEEP_ALIVE,events.next()).await{
-                Ok(Some(event))=>event,
-                Ok(None)=>break,
-                Err(_)=>{yield Ok(Event::DEFAULT_KEEP_ALIVE);continue;}
-            };
-            let message=serde_json::to_string(&event).unwrap_or_else(|_|r#"{"errors":[{"message":"SERIALIZATION_FAILED"}]}"#.into());
-            yield Ok(Event::default().event("next").data(message));
-        }
-        yield Ok(Event::default().event("complete").data(""));
+    let connection = Connection {
+        api,
+        route: route.to_owned(),
+        protocol: Protocol::Transport,
+        client: Arc::new(client),
+        headers: crate::Headers::new(&headers),
+        header: identity.clone(),
+        by_host: server.by_host,
     };
-    let mut response = Sse::new(stream).into_response();
+    let left = server.by_host && subscribes(&mut request);
+    let mut response = match left.then(|| serde_json::to_string(&request)) {
+        Some(Ok(text)) => {
+            let mut response = Sse::new(stream::empty::<Written>()).into_response();
+            response.extensions_mut().insert(Events {
+                connection,
+                identity,
+                request: text,
+            });
+            response
+        }
+        _ => {
+            let events = operation(&connection, identity, request, None);
+            let events = events.take_until(server.stop.cancelled_owned());
+            Sse::new(kept_alive(written(events))).into_response()
+        }
+    };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store, no-transform"),
@@ -202,21 +390,21 @@ async fn stream(
 pub(super) async fn post(
     State(api): State<Api>,
     client: Client,
-    stop: Option<Extension<Stop>>,
+    server: Server,
     headers: HeaderMap,
     Asked(request): Asked,
 ) -> Response {
-    stream(api, "", client, stop, headers, request).await
+    stream(api, "", client, server, headers, request).await
 }
 pub(super) async fn graph_post(
     State(api): State<Api>,
     Path(route): Path<String>,
     client: Client,
-    stop: Option<Extension<Stop>>,
+    server: Server,
     headers: HeaderMap,
     Asked(request): Asked,
 ) -> Response {
-    stream(api, &route, client, stop, headers, request).await
+    stream(api, &route, client, server, headers, request).await
 }
 
 async fn query(
@@ -225,8 +413,8 @@ async fn query(
     client: Client,
     headers: HeaderMap,
     raw: Option<String>,
-    sse: bool,
-    stop: Option<Extension<Stop>>,
+    // Only for an event stream.
+    server: Option<Server>,
 ) -> Response {
     let raw = raw.unwrap_or_default();
     let browser = headers
@@ -236,7 +424,7 @@ async fn query(
             v.split(',')
                 .any(|part| part.trim().starts_with("text/html"))
         });
-    if !sse && (browser || !raw.split('&').any(|p| p.starts_with("query="))) {
+    if server.is_none() && (browser || !raw.split('&').any(|p| p.starts_with("query="))) {
         if route.is_empty() {
             return render(&api.host.prefix, "");
         }
@@ -267,8 +455,8 @@ async fn query(
     }) {
         return denial(StatusCode::METHOD_NOT_ALLOWED, "MUTATION_REQUIRES_POST");
     }
-    if sse {
-        stream(api, route, client, stop, headers, request).await
+    if let Some(server) = server {
+        stream(api, route, client, server, headers, request).await
     } else {
         execute(api, route, client, headers, request).await
     }
@@ -276,21 +464,21 @@ async fn query(
 pub(super) async fn get(
     State(api): State<Api>,
     client: Client,
-    stop: Option<Extension<Stop>>,
+    server: Server,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    query(api, "", client, headers, raw, true, stop).await
+    query(api, "", client, headers, raw, Some(server)).await
 }
 pub(super) async fn graph_get(
     State(api): State<Api>,
     Path(route): Path<String>,
     client: Client,
-    stop: Option<Extension<Stop>>,
+    server: Server,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    query(api, &route, client, headers, raw, true, stop).await
+    query(api, &route, client, headers, raw, Some(server)).await
 }
 pub(super) async fn get_query(
     State(api): State<Api>,
@@ -298,7 +486,7 @@ pub(super) async fn get_query(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    query(api, "", client, headers, raw, false, None).await
+    query(api, "", client, headers, raw, None).await
 }
 pub(super) async fn get_subgraph_query(
     State(api): State<Api>,
@@ -307,5 +495,5 @@ pub(super) async fn get_subgraph_query(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    query(api, &route, client, headers, raw, false, None).await
+    query(api, &route, client, headers, raw, None).await
 }

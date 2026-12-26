@@ -2,8 +2,10 @@
 //! [`Session`] speaks the protocol, and a [`Connection`] knows the client and
 //! runs its operations. Only the socket itself belongs to the host.
 pub use super::session::{Close, INIT_TIME, Operation, Output, Protocol, Session};
+pub use super::stream::Events;
 use super::{Client, denial, resolve, stream, unauthenticated};
 use crate::{Api, Host, Identity, Request};
+use anyhow::Context;
 #[cfg(feature = "native")]
 use axum::extract::WebSocketUpgrade;
 use axum::{
@@ -11,9 +13,16 @@ use axum::{
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use futures::stream::BoxStream;
+use futures::{StreamExt, stream::BoxStream};
+use ph_identity::Claims;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::poll_fn,
+    sync::Arc,
+    task::Poll,
+};
 
 const REQUIRED: &str = "authentication-required";
 const REJECTED: &str = "bearer-rejected";
@@ -40,6 +49,15 @@ fn failed(error: &anyhow::Error, reason: &'static str) -> Close {
 /// yourself. The router makes the same checks as for its own sockets. Then its
 /// answer has the status 101, the selected protocol, and a [`Connection`] in
 /// its extensions.
+///
+/// In a request for an event stream it changes the answer to a subscription,
+/// after the same checks. The answer then has its status and its headers, an
+/// empty body, and the [`Events`] for the body in its extensions. Other
+/// operations are answered as usual.
+///
+/// Nothing here then checks a credential from time to time. Call
+/// [`Connection::admit`] before each message, and tell [`Host::recheck`] when a
+/// credential can have ended.
 #[derive(Clone, Copy, Debug)]
 pub struct ByHost;
 
@@ -48,6 +66,7 @@ pub(super) struct Upgrade {
     protocol: Protocol,
     /// The protocol as the client wrote it.
     name: String,
+    by_host: bool,
     /// None if the host does it.
     #[cfg(feature = "native")]
     socket: Option<WebSocketUpgrade>,
@@ -70,6 +89,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Upgrade {
         return Ok(Self {
             protocol,
             name,
+            by_host,
             socket: match by_host {
                 true => None,
                 false => Some(
@@ -81,7 +101,11 @@ impl<S: Send + Sync> FromRequestParts<S> for Upgrade {
         });
         #[cfg(not(feature = "native"))]
         by_host
-            .then_some(Self { protocol, name })
+            .then_some(Self {
+                protocol,
+                name,
+                by_host,
+            })
             .ok_or_else(|| StatusCode::UPGRADE_REQUIRED.into_response())
     }
 }
@@ -110,6 +134,7 @@ impl Upgrade {
             client: Arc::new(client),
             headers: crate::Headers::new(&headers),
             header,
+            by_host: self.by_host,
         };
         #[cfg(feature = "native")]
         if let Some(socket) = self.socket {
@@ -122,17 +147,61 @@ impl Upgrade {
     }
 }
 
+/// What a host keeps of a connection while it sleeps. It has no token, but it
+/// names the client and has some of its headers, so treat it as private.
+#[derive(Serialize, Deserialize)]
+pub struct Saved {
+    route: String,
+    /// The name of the protocol.
+    protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claims: Option<Claims>,
+}
+
+/// The operations of a connection that run, by their keys in the [`Session`].
+#[derive(Default)]
+pub struct Running(HashMap<u64, BoxStream<'static, crate::Response>>);
+impl Running {
+    pub fn begin(&mut self, key: u64, answers: BoxStream<'static, crate::Response>) {
+        self.0.insert(key, answers);
+    }
+    pub fn end(&mut self, key: u64) {
+        self.0.remove(&key);
+    }
+    /// The next answer of any operation. None at the end of the operation.
+    pub async fn next(&mut self) -> (u64, Option<crate::Response>) {
+        let (key, answer) = poll_fn(|cx| {
+            for (key, answers) in &mut self.0 {
+                if let Poll::Ready(answer) = answers.poll_next_unpin(cx) {
+                    return Poll::Ready((*key, answer));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        if answer.is_none() {
+            self.end(key);
+        }
+        (key, answer)
+    }
+}
+
 /// The client of an accepted WebSocket.
 #[derive(Clone)]
 pub struct Connection {
-    api: Api,
-    route: String,
-    protocol: Protocol,
-    client: Arc<Client>,
+    pub(super) api: Api,
+    pub(super) route: String,
+    pub(super) protocol: Protocol,
+    pub(super) client: Arc<Client>,
     /// Of the request that opened the connection.
-    headers: crate::Headers,
+    pub(super) headers: crate::Headers,
     /// Who that request came from.
-    header: Identity,
+    pub(super) header: Identity,
+    pub(super) by_host: bool,
 }
 impl Connection {
     pub fn protocol(&self) -> Protocol {
@@ -149,9 +218,38 @@ impl Connection {
     /// [`Session::resume`].
     pub fn resume<T: AsRef<str>>(
         &self,
-        messages: impl IntoIterator<Item = T>,
+        messages: impl IntoIterator<Item = (u64, T)>,
     ) -> (Session, Vec<Output>) {
         Session::resume(self.protocol, self.limit(), messages)
+    }
+    /// What to keep of this connection after [`Connection::verify`] gave this
+    /// identity.
+    pub fn save(&self, identity: &Identity) -> Saved {
+        Saved {
+            route: self.route.clone(),
+            protocol: self.protocol.name().into(),
+            address: self.client.0.clone(),
+            headers: (*self.headers).clone(),
+            claims: identity.claims().cloned(),
+        }
+    }
+    /// The connection again, after the host lost its memory. The credentials
+    /// can have ended meanwhile, so tell [`Host::recheck`] when the host can send
+    /// requests again. An event is never sent without a check.
+    pub fn restore(api: &Api, saved: Saved) -> anyhow::Result<(Self, Identity)> {
+        let identity = api.host.resumed(saved.claims)?;
+        let connection = Self {
+            api: api.clone(),
+            route: saved.route,
+            protocol: Protocol::select(&saved.protocol)
+                .context("an unknown protocol")?
+                .0,
+            client: Arc::new(Client(saved.address)),
+            headers: crate::Headers::selected(saved.headers),
+            header: identity.clone(),
+            by_host: true,
+        };
+        Ok((connection, identity))
     }
     fn limit(&self) -> usize {
         self.host().limits.max_subscriptions
@@ -198,8 +296,16 @@ impl Connection {
         identity: &Identity,
         request: Request,
     ) -> BoxStream<'static, crate::Response> {
-        let request = request.data(self.headers.clone());
-        let client = self.client.clone();
-        stream::operation(&self.api, &self.route, client, identity.clone(), request)
+        stream::operation(self, identity.clone(), request, None)
+    }
+    /// Run a saved subscription again. This returns as soon as it listens, so
+    /// the host can then take the request that woke it. The check of the
+    /// credentials can take longer, but no answer comes before its end.
+    pub async fn listen(
+        &self,
+        identity: &Identity,
+        request: Request,
+    ) -> BoxStream<'static, crate::Response> {
+        stream::again(self, identity.clone(), request).await
     }
 }

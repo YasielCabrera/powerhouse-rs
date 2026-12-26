@@ -54,6 +54,16 @@ fn open() -> Result<Router> {
     open_with(|_| {})
 }
 fn open_with(change: impl FnOnce(&mut Host)) -> Result<Router> {
+    let change = |host: &mut Host| {
+        change(host);
+        Ok::<_, anyhow::Error>(())
+    };
+    open_api(change, &mut None)
+}
+fn open_api<E: Into<anyhow::Error>>(
+    change: impl FnOnce(&mut Host) -> Result<(), E>,
+    opened: &mut Option<Api>,
+) -> Result<Router> {
     // Two crates with a model cannot be linked into one WebAssembly module.
     let mut models = Registry::new();
     models.register(ph_sprint_example::model()?)?;
@@ -63,13 +73,14 @@ fn open_with(change: impl FnOnce(&mut Host)) -> Result<Router> {
         max_body_bytes: 100_000,
         ..Default::default()
     });
-    change(&mut host);
+    change(&mut host).map_err(Into::into)?;
     let mut builder = ApiBuilder::new(host);
     for model in reactor.registry().iter() {
         builder.mount(Arc::new(ModelGraph::new(model)?))?;
     }
     builder.mount(Arc::new(Table))?;
     let api: Api = builder.build()?;
+    *opened = Some(api.clone());
     Ok(Trust::default().protect(ph_api::router(api)))
 }
 async fn call(router: &Router, request: Request<Body>) -> Result<(StatusCode, HeaderMap, String)> {
@@ -263,18 +274,23 @@ async fn a_host_can_open_the_sockets_itself() -> Result<()> {
     let watch = r#"{"id":"1","type":"subscribe","payload":{"query":"subscription{documentChanges{type}}"}}"#;
     let mut open = session.receive(watch.as_bytes());
     // The memory of the host is lost here. The subscription goes on.
-    let saved: Vec<_> = session
-        .operations()
-        .filter_map(|(_, operation)| operation.message.clone())
-        .collect();
-    for _ in 0..2 {
+    let message = session.take_message(0).context("no message")?;
+    let saved = [(0, &message)];
+    for slept in [false, true] {
         let Some(Output::Open { key, request }) = open.pop() else {
             anyhow::bail!("nothing runs");
         };
-        let mut events = connection.run(&identity, *request);
+        let mut events = match slept {
+            false => connection.run(&identity, *request),
+            true => connection.listen(&identity, *request).await,
+        };
         let create = async {
             loop {
                 ask(&router, CREATE).await?;
+                if slept {
+                    // A subscription that goes on misses nothing.
+                    return futures::future::pending::<Result<()>>().await;
+                }
                 ph_rt::time::sleep(ph_rt::time::Duration::from_millis(5)).await;
             }
         };
@@ -287,7 +303,110 @@ async fn a_host_can_open_the_sockets_itself() -> Result<()> {
             .context("an unknown operation")?;
         ensure!(text(vec![told])?.starts_with(r#"{"type":"next","id":"1","payload":{"data":{"#));
         assert_eq!(connection.admit(&identity).await, Ok(()));
-        (session, open) = connection.resume(&saved);
+        (session, open) = connection.resume(saved);
     }
+    Ok(())
+}
+
+/// A client with a token, whose credential ends while the host sleeps.
+#[test]
+async fn a_revoked_client_gets_no_event_after_a_sleep() -> Result<()> {
+    use ph_api::socket::Events;
+    use ph_identity::AppKey;
+    use ph_rt::time::{Duration, SystemTime, UNIX_EPOCH, sleep};
+    const ACCOUNT: &str = "0x000000000000000000000000000000000000aaaa";
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let app = AppKey::generate();
+    let token = app.bearer(ACCOUNT, "eip155", 1, now, 120, None)?;
+    let claims = ph_identity::verify_bearer(&token, now, &Default::default())?;
+    let mut api = None;
+    let router = open_api(
+        |host| host.credentials.grant(&claims, None).map(drop),
+        &mut api,
+    )?;
+    let api = api.context("no API")?;
+
+    let signed = |mut request: Request<Body>| -> Result<Request<Body>> {
+        let token = token.parse()?;
+        request.headers_mut().insert(header::AUTHORIZATION, token);
+        request.headers_mut().insert("x-tenant", "a".parse()?);
+        request.extensions_mut().insert(ByHost);
+        Ok(request)
+    };
+    const WATCH: &str = "subscription{documentChanges{type}}";
+    let stream = signed(post("/graphql/stream", WATCH)?)?;
+    let mut answer = router.clone().oneshot(stream).await?;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(answer.headers()[header::CONTENT_TYPE], "text/event-stream");
+    let events = answer.extensions_mut().remove::<Events>();
+    let events = events.context("no events")?;
+    assert!(to_bytes(answer.into_body(), 1).await?.is_empty());
+    // Only a subscription is left to the host.
+    let query = signed(post("/graphql/stream", "{__typename}")?)?;
+    let answer = router.clone().oneshot(query).await?;
+    assert!(answer.extensions().get::<Events>().is_none());
+
+    let upgrade = signed(upgrade("/subscriptions", "graphql-ws")?)?;
+    let mut answer = router.clone().oneshot(upgrade).await?;
+    let connection = answer.extensions_mut().remove::<Connection>();
+    let connection = connection.context("no connection")?;
+    // This client signed in only with the header of the upgrade.
+    let identity = connection.verify(Value::Null).await;
+    let identity = identity.map_err(|close| anyhow::anyhow!("{close:?}"))?;
+    assert_eq!(identity.claims(), Some(&claims));
+
+    let sleeps = || -> Result<_> {
+        let kept = serde_json::to_string(&connection.save(&identity))?;
+        let secret = token.trim_start_matches("Bearer ");
+        ensure!(!kept.contains(secret), "the token is kept");
+        ensure!(kept.contains(r#""x-tenant":"a""#), "{kept}");
+        let (saved, request) = events.save();
+        let stream = serde_json::to_string(&saved)?;
+        ensure!(!stream.contains(secret), "the token is kept");
+        let stream = Events::restore(&api, serde_json::from_str(&stream)?, request.into())?;
+        let (connection, identity) = Connection::restore(&api, serde_json::from_str(&kept)?)?;
+        Ok((connection, identity, stream))
+    };
+    let (connection, identity, stream) = sleeps()?;
+    let mut answers = connection.listen(&identity, WATCH.into()).await;
+    let mut parts = stream.listen().await?;
+    ask(&router, CREATE).await?;
+    let event = answers.next().await.context("no event")?;
+    ensure!(event.errors.is_empty(), "{event:?}");
+    let part = parts.next().await.context("no part")?;
+    ensure!(
+        part.starts_with(b"event: next\ndata: {\"data\""),
+        "{part:?}"
+    );
+
+    let (connection, identity, stream) = sleeps()?;
+    api.host.credentials.revoke(&claims)?;
+    let mut answers = connection.listen(&identity, WATCH.into()).await;
+    let parts = stream.listen().await?;
+    ask(&router, CREATE).await?;
+    let error = answers.next().await.context("no error")?;
+    assert_eq!(error.errors[0].message, "UNAUTHENTICATED");
+    assert!(answers.next().await.is_none());
+    let close = connection
+        .admit(&identity)
+        .await
+        .expect_err("still admitted");
+    assert_eq!((close.code, &*close.reason), (4403, "credential-revoked"));
+    let parts: Vec<_> = parts.collect().await;
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    let text = String::from_utf8(parts.concat())?;
+    ensure!(!text.contains("documentChanges"), "{text}");
+
+    // Without an event, the host tells when to look again.
+    api.host.credentials.grant(&claims, None)?;
+    let mut answers = connection.run(&identity, WATCH.into());
+    tokio::select! {
+        answer = answers.next() => anyhow::bail!("{answer:?}"),
+        () = sleep(Duration::from_millis(50)) => {}
+    }
+    api.host.credentials.revoke(&claims)?;
+    api.host.recheck.tell();
+    let error = answers.next().await.context("no error")?;
+    assert_eq!(error.errors[0].message, "UNAUTHENTICATED");
     Ok(())
 }
