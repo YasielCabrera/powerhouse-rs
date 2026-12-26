@@ -232,7 +232,8 @@ fn the_replacements_for_node_give_the_same_bytes() {
                 attempt(() => bytes[find](part, from));
           attempt(() => bytes.indexOf("61", "hex"));
           attempt(() => bytes.includes("61", 0, "hex"));
-          attempt(() => Buffer.from("aba", "utf16le").indexOf("a", 1, "utf16le"));
+          // An odd start gives other results in earlier versions of Node.
+          attempt(() => Buffer.from("aba", "utf16le").indexOf("a", 2, "utf16le"));
           for (const args of [[], [1], [1, 3], [0, 4], ["hex"], ["latin1"], [2, "utf16le"], [1, 3, "latin1"], [9, 1]])
             attempt(() => { const all = Buffer.alloc(9); return all.write(text, ...args) + all.toString("hex"); });
           for (const args of [[], [1], [1, 3], ["latin1"], [2, "utf16le"], [1, 3, "utf8"]])
