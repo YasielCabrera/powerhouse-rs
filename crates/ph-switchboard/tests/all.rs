@@ -6,6 +6,8 @@ mod attachments;
 mod drives;
 mod error_reports;
 mod fleet;
+#[path = "support/group.rs"]
+mod group;
 mod http;
 mod identity_store;
 mod idle;
