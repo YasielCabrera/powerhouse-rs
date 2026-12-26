@@ -14,7 +14,7 @@ mod checked;
 pub use check::{Check, Problem};
 mod client;
 mod compaction;
-pub use compaction::Compaction;
+pub use compaction::{Compaction, Pruning};
 mod deletion;
 pub use client::{
     ActionCandidate, ActionEvaluations, Evaluation, UndoRedoAvailability, WriteTargetDescription,

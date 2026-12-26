@@ -19,6 +19,7 @@ ph-sdk = { path = "../ph-sdk" }
 ph-sync = { path = "../ph-sync" }
 ph-sync-graphql = { path = "../ph-sync-graphql" }
 ph-attachment-sync = { path = "../ph-attachment-sync" }
+futures = { workspace = true, optional = true }
 ph-attachments = { path = "../ph-attachments", optional = true }
 ph-identity = { path = "../ph-identity", features = ["renown-http"] }
 ph-packages = { path = "../ph-packages" }
@@ -43,6 +44,7 @@ default = ["native", "postgres", "quickjs"]
 # What needs a disk, a process or a socket: `Builder::open` with the files, the
 # local databases and the lease. Without it, `Runtime::assemble` is the start.
 native = [
+    "dep:futures",
     "dep:ph-attachments",
     "dep:ph-store-hypercore",
     "dep:ph-store-sqlite",

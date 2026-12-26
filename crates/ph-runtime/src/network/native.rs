@@ -3,6 +3,7 @@ use super::Peer;
 use crate::Runtime;
 use anyhow::{Result, ensure};
 use ph_attachments::{Replica, Service, TransferMode, TransferReport};
+use ph_rt::duty::Budget;
 use ph_sync::{Exchange, Remote, SyncManager};
 use ph_sync_graphql::Graphql;
 use serde::Serialize;
@@ -134,6 +135,12 @@ impl PeerSession {
     pub async fn sync(&self, timeout: Duration) -> Result<SyncReport> {
         self.sync_beside_files(timeout, timeout).await
     }
+    /// As [`PeerSession::sync`], with a limit for the operations. The files
+    /// follow when all operations are here. If the host stops, this ends soon,
+    /// and [`PeerSession::stop`] ends the transfers.
+    pub async fn sync_within(&self, timeout: Duration, budget: &Budget) -> Result<SyncReport> {
+        self.exchange(timeout, timeout, budget).await
+    }
     /// As [`PeerSession::sync`], but wait only this long for the files, so that
     /// the next operations do not wait for a large one.
     pub async fn sync_beside_files(
@@ -141,12 +148,21 @@ impl PeerSession {
         timeout: Duration,
         files: Duration,
     ) -> Result<SyncReport> {
+        self.exchange(timeout, files, &Budget::unlimited()).await
+    }
+    async fn exchange(
+        &self,
+        timeout: Duration,
+        files: Duration,
+        budget: &Budget,
+    ) -> Result<SyncReport> {
         let started = tokio::time::Instant::now();
         let operations = self
             .manager
-            .sync(&self.remote, &self.transport, timeout)
+            .sync_within(&self.remote, &self.transport, timeout, budget)
             .await?;
-        let attachments = if let Some(service) = &self.attachments {
+        let service = self.attachments.as_ref();
+        let attachments = if let Some(service) = service.filter(|_| !operations.paused) {
             let channel = self
                 .manager
                 .load(ph_sync::Role::Request, &self.remote.id)
@@ -163,12 +179,13 @@ impl PeerSession {
                     async move { service.reconcile(&channel).await },
                 ))
             });
-            match tokio::time::timeout(wait, &mut running.0).await {
-                Ok(report) => {
+            let ended = tokio::time::timeout(wait, &mut running.0);
+            match budget.stop().run_until_cancelled(ended).await {
+                Some(Ok(report)) => {
                     *transfers = None;
                     report??
                 }
-                Err(_) => TransferReport {
+                _ => TransferReport {
                     pending: 1,
                     ..Default::default()
                 },
