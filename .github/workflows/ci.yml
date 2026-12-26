@@ -36,7 +36,7 @@ jobs:
       - run: npm run check
       - run: npm run docs
 
-  # `servers`, `crates` and `hosts` are the parts of `npm run verify -- core`.
+  # `servers`, `apps`, `crates` and `hosts` are the parts of `npm run verify -- core`.
   rust:
     name: Rust tests (${{ matrix.part }})
     runs-on: ubuntu-26.04
@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [servers, crates]
+        part: [servers, apps crates]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,7 +52,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: tests
-          save-cache: ${{ matrix.part == 'crates' }}
+          save-cache: ${{ matrix.part != 'servers' }}
       - run: npm run verify -- ${{ matrix.part }} --keep-going
 
   hosts:
@@ -95,7 +95,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [servers, crates]
+        part: [servers, apps, crates]
+    # The linker of Rust is several times faster than the one of Visual Studio.
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,7 +106,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: workspace
-          save-cache: ${{ matrix.part == 'crates' }}
+          save-cache: ${{ matrix.part == 'apps' }}
       # The usual folder is on a drive that writes small files much more slowly.
       # Tests of credentials need one that other accounts cannot read.
       - name: Temporary files on the fast drive
