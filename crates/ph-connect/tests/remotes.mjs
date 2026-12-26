@@ -552,16 +552,26 @@ try {
     async () => assert.equal(await clients(), 2 * alone),
     "only the connections of the two open tabs",
   );
-  // A poll without news sends no event about the server to any tab.
-  const events = await page.evaluate(async () => {
-    const found = [];
+  // A poll without news sends no event about the server to any tab. The first
+  // download sends many, and it takes longer on a slow computer.
+  await page.evaluate(() => {
+    globalThis.heard = [];
     for (const port of workers)
       port.addEventListener("message", ({ data }) => {
-        if (data?.k === "bus-event") found.push(data.eventType);
+        if (data?.k === "bus-event") heard.push(data.eventType);
       });
-    await new Promise((resolve) => setTimeout(resolve, 10_000));
-    return found;
   });
+  const during = (ms) =>
+    page.evaluate(async (ms) => {
+      heard.length = 0;
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      return heard;
+    }, ms);
+  await until(
+    async () => assert.deepEqual(await during(3000), []),
+    "the end of the first download",
+  );
+  const events = await during(10_000);
   assert.deepEqual(events, []);
   await reloaded.close();
   await until(
