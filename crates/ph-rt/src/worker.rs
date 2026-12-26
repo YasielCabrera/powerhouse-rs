@@ -48,6 +48,14 @@ where
     JoinHandle(rx)
 }
 
+/// Makes work usable in a future that must be `Send`, without a task of its
+/// own. The work ends when nobody waits for it any more.
+pub fn sendable<F: Future>(work: F) -> impl Future<Output = F::Output> + Send {
+    // There is one thread, so the wrapper never sees another one.
+    let mut work = send_wrapper::SendWrapper::new(Box::pin(work));
+    std::future::poll_fn(move |cx| work.as_mut().poll(cx))
+}
+
 /// Runs the work now, before this function returns.
 pub fn spawn_blocking<T: 'static>(work: impl FnOnce() -> T + 'static) -> JoinHandle<T> {
     let (tx, rx) = oneshot::channel();
@@ -135,19 +143,30 @@ pub mod time {
     }
     impl std::error::Error for Elapsed {}
 
+    /// Work with a limit. A type with a name, because the compiler cannot tell
+    /// whether a future without one is `Send` in some async traits.
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
+    pub struct Timeout<F> {
+        limit: Sleep,
+        work: Pin<Box<F>>,
+    }
+    impl<F: Future> Future for Timeout<F> {
+        type Output = Result<F::Output, Elapsed>;
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if let Poll::Ready(done) = self.work.as_mut().poll(cx) {
+                return Poll::Ready(Ok(done));
+            }
+            Pin::new(&mut self.limit)
+                .poll(cx)
+                .map(|()| Err(Elapsed(())))
+        }
+    }
     /// Stops the work after `limit`. Work without a pause cannot be stopped.
     /// The time starts now, and not when somebody waits for the result.
-    pub fn timeout<F: IntoFuture>(
-        limit: Duration,
-        work: F,
-    ) -> impl Future<Output = Result<F::Output, Elapsed>> {
-        let (limit, work) = (sleep(limit), work.into_future());
-        async move {
-            tokio::select! {
-                biased;
-                done = work => Ok(done),
-                () = limit => Err(Elapsed(())),
-            }
+    pub fn timeout<F: IntoFuture>(limit: Duration, work: F) -> Timeout<F::IntoFuture> {
+        Timeout {
+            limit: sleep(limit),
+            work: Box::pin(work.into_future()),
         }
     }
 
