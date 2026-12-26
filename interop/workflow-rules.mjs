@@ -1,6 +1,6 @@
 // The rules of the TypeScript workflow engine: conditions, assertions, dates,
-// inputs of a manual trigger, what a step can read of the steps before it, and
-// the time limit of a run.
+// inputs of a manual trigger, what a step can read of the steps before it, the
+// time limit of a run, and when a trigger keeps its position.
 // `--record` writes the results of TypeScript to workflow-rules.json. Without
 // it, the script checks that record.
 // crates/ph-workflow/src/rules.rs compares Rust with the record.
@@ -13,6 +13,7 @@ import { build } from "esbuild";
 const source = process.env.PH_TS_SOURCE;
 assert(source, "Set PH_TS_SOURCE to the TypeScript checkout");
 const pieces = resolve(source, "packages/reactor-workflow/src/pieces");
+const reactor = resolve(source, "packages/reactor-workflow/src/reactor");
 const framework = resolve(source, "packages/pieces-framework/src");
 const from = (names, ...path) =>
   `export { ${names} } from ${JSON.stringify(resolve(...path))};`;
@@ -29,6 +30,9 @@ const result = await build({
         framework,
         "workflow/manual-inputs.ts",
       ),
+      from("createPieceStorePort", reactor, "piece-store-port.ts"),
+      from("configHash", reactor, "trigger-binding.ts"),
+      from("splitPollInterval", reactor, "service.ts"),
     ].join("\n"),
     resolveDir: resolve("."),
   },
@@ -39,7 +43,7 @@ const result = await build({
   logLevel: "error",
   nodePaths: [resolve("node_modules")],
   banner: {
-    js: 'import { createRequire } from "node:module"; const require = createRequire(process.cwd() + "/");',
+    js: 'import { createRequire as requires } from "node:module"; const require = requires(process.cwd() + "/");',
   },
 });
 const text = Buffer.from(result.outputFiles[0].contents).toString("base64");
@@ -607,6 +611,65 @@ async function limited(flow) {
   }
 }
 
+/** What a trigger has as its position after it stores a value. TypeScript warns
+ * about each value that it refuses. */
+const now = 1_800_000_000_000;
+const day = 86_400_000;
+async function positions() {
+  const values = [null, 0, -5, 5, now, now + day, now + day + 1, "text", {}];
+  const observed = [];
+  const { warn } = console;
+  console.warn = () => {};
+  for (const key of ["lastPoll", "feed/lastPoll", "my-lastPoll"])
+    for (const kept of [undefined, null, now - day, now + 2 * day, "text"])
+      for (const value of values) {
+        let row = kept;
+        const store = {
+          getPieceStoreValue: async () => row,
+          setPieceStoreValue: async (...args) => (row = args[3]),
+          deletePieceStoreValue: async () => (row = undefined),
+        };
+        const port = ts.createPieceStorePort(
+          store,
+          () => "flow",
+          false,
+          () => now,
+        );
+        await port.put(key, value, "FLOW");
+        const show = (value) => (value === undefined ? [] : [value]);
+        observed.push([key, show(kept), value, show(row)]);
+      }
+  console.warn = warn;
+  return observed;
+}
+
+/** Whether a trigger is the same after an edit, and keeps its position. */
+function edits() {
+  const trigger = {
+    pieceName: "piece-mail",
+    pieceVersion: "1.0.0",
+    triggerName: "new-mail",
+    connectionId: "one",
+    config: { folder: "inbox", pollEverySeconds: 60 },
+  };
+  const hash = ({ pieceName, pieceVersion, triggerName, config }) => {
+    const block = { pieceName, version: pieceVersion, name: triggerName };
+    return ts.configHash(block, ts.splitPollInterval(config ?? {}).config);
+  };
+  const cases = [
+    {},
+    { pieceVersion: "1.0.1" },
+    { connectionId: "two" },
+    { config: { folder: "inbox", pollEverySeconds: 90 } },
+    { config: { folder: "inbox" } },
+    { config: { folder: "spam", pollEverySeconds: 60 } },
+    { config: {} },
+    { pieceName: "piece-post" },
+    { triggerName: "new-letter" },
+  ].map((edit) => [edit, hash(trigger) === hash({ ...trigger, ...edit })]);
+  return { trigger, cases };
+}
+
 async function run(flow) {
   const journal = {};
   const bodies = new Set();
@@ -761,6 +824,8 @@ const observed = plain({
     })),
   ),
   late: [],
+  positions: await positions(),
+  edits: edits(),
   truncation: await truncation(),
   mistakes,
   dates: dates(),

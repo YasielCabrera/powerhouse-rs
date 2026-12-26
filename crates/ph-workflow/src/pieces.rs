@@ -132,6 +132,10 @@ pub struct TriggerCall<'a> {
     pub payload: Option<&'a Value>,
     /// Where the provider sends its events to a webhook trigger.
     pub webhook_url: Option<&'a str>,
+    /// Only for `enable`: the trigger was on until now, and it has another
+    /// connection, version or time between two polls. It keeps its values, so
+    /// it must go on from its position.
+    pub republish: bool,
     pub now_ms: u64,
     pub services: &'a Services<'a>,
 }
@@ -145,7 +149,7 @@ pub trait PieceTrigger: Send + Sync + 'static {
         json!({})
     }
     /// A workflow with this trigger was switched on or changed. Its earlier
-    /// values are gone.
+    /// values are gone, except if the call is a `republish`.
     async fn enable(&self, _call: TriggerCall<'_>) -> std::result::Result<(), Failure> {
         Ok(())
     }
@@ -408,6 +412,7 @@ async fn rust(
         credential: services.secret,
         payload: Some(&context["payload"]).filter(|payload| !payload.is_null()),
         webhook_url: context["webhookUrl"].as_str(),
+        republish: context["isRepublish"] == true,
         now_ms: now_ms.map_err(|error| failed(error.into()))?,
         services,
     };

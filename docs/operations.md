@@ -1887,6 +1887,8 @@ An asynchronous webhook answers with its `responseStatus`, which is 202 by defau
 - While the workflow cannot take another run, the trigger does not poll. This is the case for `SINGLETON` and `QUEUE` while a run is in the line, works or waits for its next attempt, and for `PARALLEL` while there are `maxParallelRuns` of them. Also a full line of the workflow or of the server holds the poll. `pollNow` then waits too. The items stay at the service, and the next poll finds them. A run that waits for an approval, a webhook or a delay does not hold the poll.
 - If one poll finds more items for a `SINGLETON` workflow, they start their runs one after the other. TypeScript cancels all but the first. If you disable or remove the workflow, the items that still wait start no run.
 - For a `QUEUE` workflow, all items of a poll go into the line. If one poll finds more than `maxQueuedPerWorkflow` items, the others leave a `CANCELLED` run, as in TypeScript.
+- A new version of the workflow with another connection, piece version or `pollEverySeconds` keeps the position. Items that arrived before the change still start their runs. Another piece, another trigger or another field of its `config` starts from the time of the change. So does a workflow that was disabled.
+- An item with a date that cannot be read, or that is more than a day in the future, does not change the position. The log has a warning. While the service still lists such an item, each poll finds it and the items after the position again, as in TypeScript. If an earlier version stored such a position, the trigger starts again from the time of its next poll.
 
 ### Upgrade a server with workflow runs
 

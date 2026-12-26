@@ -12,7 +12,7 @@ use crate::{
     pieces::{Block, Reply},
     redact::{Known, is_marked},
     sealed::{Given, missing, texts},
-    services::VALUES,
+    services::{POSITION, VALUES, is_lost},
 };
 use anyhow::{Context, bail, ensure};
 use ph_extensions::CancellationToken;
@@ -126,7 +126,7 @@ struct Hook<'a> {
     person: Option<&'a Subject>,
     /// Gets the documents that the trigger has data of, also if it fails.
     documents: Option<&'a mut BTreeSet<String>>,
-    /// Another version of the piece takes over the registration.
+    /// The trigger was on until now and keeps its position.
     republish: bool,
 }
 impl Hook<'_> {
@@ -185,6 +185,17 @@ fn backoff(interval: u64, failures: u32) -> u64 {
     interval
         .saturating_mul(1 << failures.min(20))
         .min(MAX_BACKOFF)
+}
+/// Whether both are the same trigger, as TypeScript compares them: its piece,
+/// its name and its settings. Its connection, its version and the time between
+/// two polls can differ.
+pub(crate) fn same_trigger(a: &Trigger, b: &Trigger) -> bool {
+    let settings = |t: &Trigger| {
+        let mut config = t.config.as_object().cloned().unwrap_or_default();
+        config.remove("pollEverySeconds");
+        digest(&(&t.piece_name, &t.trigger_name, config)).ok()
+    };
+    settings(a) == settings(b)
 }
 /// Trying again can't help until somebody edits the workflow or the host.
 fn permanent(failure: &Failure) -> bool {
@@ -662,11 +673,14 @@ impl Engine {
             .as_ref()
             .filter(|p| p.version == version)
             .map_or(0, |p| p.failures);
-        // The same trigger, with another version of its piece. It keeps its
-        // cursor and its registration, and the piece brings them up to date.
-        let republish = previous
-            .as_ref()
-            .is_some_and(|p| p.version == version && p.status == SourceStatus::Enabled);
+        // The same trigger, maybe with another version of its piece. It keeps
+        // its cursor and its registration, and the piece brings them up to date.
+        let republish = match &previous {
+            Some(p) if p.status == SourceStatus::Enabled => {
+                p.version == version || self.keeps_position(flow, p, t, block)?
+            }
+            _ => false,
+        };
         if !republish {
             if let Some(previous) = &previous {
                 self.release(flow, previous, lease).await?;
@@ -775,6 +789,15 @@ impl Engine {
         self.put_source(flow, &source, lease).await?;
         Ok(source)
     }
+    /// Whether an edit left a polling trigger the same. A webhook trigger has
+    /// no position to keep, and its provider has to hear of the change.
+    fn keeps_position(&self, flow: &str, p: &Source, t: &Trigger, block: &Block) -> Result<bool> {
+        Ok(!p.webhook
+            && !block.webhook()
+            && same_trigger(&p.trigger, t)
+            // Nobody disabled the workflow since then.
+            && p.version == self.source_version(flow, &p.trigger, block)?)
+    }
     fn asked_interval(&self, asked: &Value, now: u64) -> u64 {
         let floor = MIN_INTERVAL.as_millis() as u64;
         if let Some(ms) = asked["intervalMs"].as_u64() {
@@ -840,6 +863,28 @@ impl Engine {
         source: &mut Source,
         lease: &mut Lease,
     ) -> Result<()> {
+        if let Some(position) = self.stored_value(flow, POSITION).await?
+            && is_lost(&position, self.store.now_ms().await?)
+            && let Some(block) = self.trigger_block(t)
+        {
+            // An earlier version stored it. The piece starts again from now, as
+            // in TypeScript after a restart.
+            tracing::warn!(workflow = flow, %position, "a trigger lost its position");
+            let mut batch = Commit::default();
+            // No version of the piece. If this server stops before the piece
+            // has a new position, the next one enables the trigger again.
+            source.piece_version = Some(String::new());
+            batch
+                .fence(lease)
+                .delete(VALUES, self.value_key(flow, POSITION)?)
+                .put(SOURCES, flow, json!(source));
+            self.store.commit(batch).await?;
+            let version = source.version.clone();
+            *source = Box::pin(self.enable(flow, t, block, version, lease)).await?;
+            if source.status != SourceStatus::Enabled {
+                return Ok(());
+            }
+        }
         let result = self
             .run_hook(flow, t, source, Value::Null, None, lease)
             .await?;

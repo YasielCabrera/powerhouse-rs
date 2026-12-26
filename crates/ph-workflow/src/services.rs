@@ -195,6 +195,32 @@ impl Engine {
         Ok(partition(flow, None, false)? + &digest(&key)?)
     }
 }
+/// The key in which the polling helper of Activepieces keeps the date of the
+/// newest item.
+pub(crate) const POSITION: &str = "lastPoll";
+/// The clock of a provider can be ahead, but not by more than a day.
+const MAX_AHEAD_MS: u64 = 24 * 60 * 60_000;
+
+pub(crate) fn is_position(key: &str) -> bool {
+    let name = key.strip_suffix(POSITION);
+    name.is_some_and(|before| before.is_empty() || before.ends_with('/'))
+}
+pub(crate) fn plausible(value: &Value, now: u64) -> bool {
+    let limit = now.saturating_add(MAX_AHEAD_MS) as f64;
+    value.as_f64().is_some_and(|at| at > 0.0 && at <= limit)
+}
+/// A position after which no item can come, or that no poll can go on from. A
+/// date that nobody can read arrives as null.
+pub(crate) fn is_lost(value: &Value, now: u64) -> bool {
+    (value.is_null() || value.is_number()) && !plausible(value, now)
+}
+/// Whether a value can take the place of another one as the position of a
+/// trigger. As in TypeScript, a piece can keep a text or an object there.
+pub(crate) fn accepts_position(kept: Option<&Value>, new: &Value, now: u64) -> bool {
+    let foreign = !new.is_null() && !new.is_number();
+    plausible(new, now) || foreign && !kept.is_some_and(|kept| plausible(kept, now))
+}
+
 impl Services<'_> {
     fn address(&self, key: &str, project: bool) -> Result<String> {
         Ok(partition(self.flow, self.sandbox, project)? + &digest(&key)?)
@@ -241,6 +267,24 @@ impl Services<'_> {
                 serde_json::to_vec(value)?.len() <= self.engine.limits.output_bytes,
                 "stored value is too large"
             );
+        }
+        let mut value = value;
+        if let Some(new) = &value
+            && is_position(key)
+        {
+            let now = self.engine.store.now_ms().await?;
+            let kept = self.value(key, project).await?;
+            if !accepts_position(kept.as_ref(), new, now) {
+                let kept = kept.filter(|kept| plausible(kept, now));
+                tracing::warn!(
+                    workflow = self.flow,
+                    key,
+                    refused = %new,
+                    kept = ?kept.as_ref().map(ToString::to_string),
+                    "a trigger tried to store a position that makes no sense"
+                );
+                value = kept;
+            }
         }
         let address = self.address(key, project)?;
         if let Some(pending) = &self.pending {
