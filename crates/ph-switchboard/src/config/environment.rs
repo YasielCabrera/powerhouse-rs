@@ -384,10 +384,9 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
             .context("PH_STATE_CACHE_MB must be a number of megabytes, or 0")?;
     }
     if let Some(size) = read("PH_RECORD_CACHE_MB") {
-        config.node.record_cache_mb = size
-            .trim()
-            .parse()
-            .context("PH_RECORD_CACHE_MB must be a number of megabytes, or 0")?;
+        let size = size.trim().parse();
+        let size = size.context("PH_RECORD_CACHE_MB must be a number of megabytes, or 0")?;
+        config.node.record_cache_mb = Some(size);
     }
     if let Some(raw) = read("PH_KEYFRAMES") {
         config.node.keyframes =

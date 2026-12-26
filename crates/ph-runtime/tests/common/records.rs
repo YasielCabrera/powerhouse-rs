@@ -17,7 +17,10 @@ fn change(value: &str) -> Commit {
 pub async fn never_older_than<S: Store>(store: &Outage<S>, node: &Runtime) -> Result<()> {
     let read = async || node.store().get("test", "value").await;
     node.store().commit(change("before")).await?;
-    read().await?;
+    // The second read keeps it.
+    for _ in 0..2 {
+        read().await?;
+    }
     let reads = store.reads.load(SeqCst);
     assert_eq!(read().await?.value, Some(json!("before")));
     assert_eq!(store.reads.load(SeqCst), reads, "it is not in memory");

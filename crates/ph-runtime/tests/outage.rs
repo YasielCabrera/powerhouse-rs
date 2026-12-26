@@ -227,7 +227,9 @@ async fn a_commit_without_an_answer_leaves_no_record_in_memory() -> Result<()> {
         Ok(record.value.unwrap_or_default())
     };
     put(&node, "before").await?;
-    assert_eq!(read().await?, "before");
+    for _ in 0..3 {
+        assert_eq!(read().await?, "before");
+    }
     // This one reached the store, and nobody told the writer.
     store.lose("test");
     assert!(put(&node, "unknown").await.is_err());
