@@ -200,8 +200,6 @@ await check(
       [
         "extensionDatabase",
         "extensionDatabases",
-        "extensionEnvironment",
-        "extensionLimits",
         "mcp",
         "node.dataDir",
         "node.identityStore",
@@ -212,7 +210,6 @@ await check(
         "server.leaseWaitMs",
         "server.limits.headerSeconds",
         "server.port",
-        "strictExtensions",
         "workflowAccess",
         "workflowLimits.workerMemoryMb",
       ],
@@ -222,6 +219,7 @@ await check(
     PH_WORKFLOWS_SECRETS_MASTER_KEY: "11".repeat(32),
     PH_PRIVACY_DEPLOYMENT_SECRET: "a-secret-for-the-erasure-of-documents",
     PH_METRICS_TOKEN: "a-token-for-the-metrics-of-this-test",
+    TASKS_TOKEN: "a-variable-for-a-package",
   },
 );
 

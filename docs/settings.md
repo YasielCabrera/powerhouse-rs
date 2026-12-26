@@ -283,7 +283,7 @@ A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` f
 | --- | --- |
 | `SWITCHBOARD` | The namespace of the class `Switchboard` |
 | `PH_CONFIG` | The settings as JSON, like the file below |
-| `PH_ATTACHMENTS` | The R2 bucket for the attachments |
+| `PH_ATTACHMENTS` | The R2 bucket for the attachments and [the packages](worker.md#install-a-package) |
 | `LOADER` | Loads [the code of packages](worker.md#code-of-packages). Without it, a package has only its models |
 | `PH_SWITCHBOARD_NAME` | The name of the object. The default is `switchboard` |
 
@@ -320,12 +320,12 @@ The store, the identity and the models. `ph-rs --config` and the desktop app rea
 | `node.examples` | `true` or `false` | `false` | Works | Offer the `lab/*` example models of the tutorials. |
 | `node.systemModels` | `true` or `false` | `true` | Works | Offer the models of drives and groups. |
 | `node.documentDrive` | `true` or `false` | `false` | Works | Opt in to the drive that TypeScript's `client.drives.create` and Connect make. It takes the GraphQL name of the example drive. |
-| `node.packages` | list of path |  | Refused: a Worker has no files, and it cannot install a package yet | Manifests of the model packages to load, `powerhouse.json`. |
-| `node.catalog` | list of object |  | Refused: a Worker has no files, and it cannot install a package yet | Optional, operator-approved manifests that are available on demand. |
-| `node.catalog[].manifest` | path | Required | Refused: a Worker has no files, and it cannot install a package yet | The `powerhouse.json` of the package. |
-| `node.catalog[].registryUrl` | text | `"ph+local://approved"` | Refused: a Worker has no files, and it cannot install a package yet | The registry that the package came from. |
-| `node.catalog[].version` | text |  | Refused: a Worker has no files, and it cannot install a package yet | The version to expect. |
-| `node.catalog[].digest` | text |  | Refused: a Worker has no files, and it cannot install a package yet | The digest to expect. Another package is refused. |
+| `node.packages` | list of path |  | Refused: a Worker has no files. Upload the package to the server instead | Manifests of the model packages to load, `powerhouse.json`. |
+| `node.catalog` | list of object |  | Refused: a Worker has no files. Upload the package to the server instead | Optional, operator-approved manifests that are available on demand. |
+| `node.catalog[].manifest` | path | Required | Refused: a Worker has no files. Upload the package to the server instead | The `powerhouse.json` of the package. |
+| `node.catalog[].registryUrl` | text | `"ph+local://approved"` | Refused: a Worker has no files. Upload the package to the server instead | The registry that the package came from. |
+| `node.catalog[].version` | text |  | Refused: a Worker has no files. Upload the package to the server instead | The version to expect. |
+| `node.catalog[].digest` | text |  | Refused: a Worker has no files. Upload the package to the server instead | The digest to expect. Another package is refused. |
 | `node.strictModels` | `true` or `false` | `false` | Works | Refuse to start when stored documents need a model that is missing, or that changed in a way that can change stored results. |
 | `node.identityStore` | `file`, `store` |  | No meaning: the identity is always in the database of the object | Where the server keeps its account, its owner and the credentials that it accepts. Without this setting, they are files in `dataDir`. The signing key and the key of the workflow secrets never get into the store. |
 | `node.actor` | text |  | Works | The account that the application key acts for. Without proof of a sign-in, other peers do not accept it. |
@@ -423,7 +423,7 @@ The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-b
 | `server.limits.maxConnections` | number | `1024` | Works | Open connections, including WebSocket and event streams. |
 | `server.limits.headerSeconds` | number | `60` | No meaning: the platform has the connections | How long a connection may wait for a complete request header. |
 | `server.limits.maxSubscriptions` | number | `256` | Works | Running operations on one WebSocket, and open subscriptions of package subgraphs for one caller. |
-| `server.limits.maxPackageSubscriptions` | number | `1024` | No meaning: the code of packages does not run in a Worker yet | Open subscriptions of package subgraphs, for all clients together. |
+| `server.limits.maxPackageSubscriptions` | number | `1024` | Works | Open subscriptions of package subgraphs, for all clients together. |
 | `server.limits.maxRunningQueries` | number | `64` | Works | Running queries and mutations of one caller. Others wait in line. |
 | `server.limits.maxQueryCost` | number | `1000000` | Works | Estimated work in one operation. |
 | `server.prefix` | text |  | Works | The path below which all routes are, such as `/api`. |
@@ -543,24 +543,24 @@ Report failures to a service that understands the Sentry protocol. See [metrics,
 
 ### `hostPlugins`
 
-The lifecycle plugins to run, in this order. Without a list, all plugins of the packages run. Value: list of object. See [lifecycle plugins](packages.md#mount-a-lifecycle-plugin). In a Worker: Refused: the code of packages does not run in a Worker yet.
+The lifecycle plugins to run, in this order. Without a list, all plugins of the packages run. Value: list of object. See [lifecycle plugins](packages.md#mount-a-lifecycle-plugin). In a Worker: Refused: it needs a process of Node, which a Worker does not have.
 
 | Setting | Value | Default | In a Worker | Purpose |
 | --- | --- | --- | --- | --- |
-| `hostPlugins[].module` | text | Required | Refused: the code of packages does not run in a Worker yet | The name of the plugin module. |
-| `hostPlugins[].config` | object |  | Refused: the code of packages does not run in a Worker yet | The settings of the plugin. |
+| `hostPlugins[].module` | text | Required | Refused: it needs a process of Node, which a Worker does not have | The name of the plugin module. |
+| `hostPlugins[].config` | object |  | Refused: it needs a process of Node, which a Worker does not have | The settings of the plugin. |
 
 ### `extensionDatabases`
 
-The variable with the PostgreSQL URL for the tables of a package, by package name. The code of the package can read this URL. Value: text by name. In a Worker: No meaning: the code of packages does not run in a Worker yet.
+The variable with the PostgreSQL URL for the tables of a package, by package name. The code of the package can read this URL. Value: text by name. In a Worker: No meaning: the code of packages has no database for tables in a Worker yet.
 
 ### `extensionDatabase`
 
-The variable with the PostgreSQL URL for the tables of all packages that `extensionDatabases` does not name. Value: text. See [the tables of packages](operations.md#store-the-tables-of-packages). In a Worker: No meaning: the code of packages does not run in a Worker yet.
+The variable with the PostgreSQL URL for the tables of all packages that `extensionDatabases` does not name. Value: text. See [the tables of packages](operations.md#store-the-tables-of-packages). In a Worker: No meaning: the code of packages has no database for tables in a Worker yet.
 
 ### `extensionEnvironment`
 
-The variables of this server that the code of a package can read, by package name. This holds names, never values. Value: list of text by name. See [variables for a package](operations.md#give-variables-to-a-package). In a Worker: No meaning: the code of packages does not run in a Worker yet.
+The variables of this server that the code of a package can read, by package name. This holds names, never values. Value: list of text by name. See [variables for a package](operations.md#give-variables-to-a-package).
 
 ### `extensionNetwork`
 
@@ -568,19 +568,19 @@ The hosts that the code of a package may reach, by package name, such as `api.ex
 
 ### `strictExtensions`
 
-Stop the start when a package subgraph fails. Without it the server leaves such a subgraph out. Value: `true` or `false`. Default: `false`. In a Worker: No meaning: the code of packages does not run in a Worker yet.
+Stop the start when a package subgraph fails. Without it the server leaves such a subgraph out. Value: `true` or `false`. Default: `false`.
 
 ### `extensionLimits`
 
-Limits of each process of package code. See [limits of package code](operations.md#limit-the-code-of-packages). In a Worker: No meaning: the code of packages does not run in a Worker yet.
+Limits of each process of package code. See [limits of package code](operations.md#limit-the-code-of-packages).
 
 | Setting | Value | Default | In a Worker | Purpose |
 | --- | --- | --- | --- | --- |
-| `extensionLimits.callSeconds` | number |  | No meaning: the code of packages does not run in a Worker yet | One call of a resolver, a route, a hook or a piece, or one run of a job. |
-| `extensionLimits.processorSeconds` | number |  | No meaning: the code of packages does not run in a Worker yet | One operation in a processor. |
-| `extensionLimits.workerMemoryMb` | number |  | No meaning: the code of packages does not run in a Worker yet | The JavaScript heap for each export of a package in MiB. |
-| `extensionLimits.maxMessageBytes` | number |  | No meaning: the code of packages does not run in a Worker yet | One message between the server and the process, in each direction. |
-| `extensionLimits.idleSeconds` | number |  | No meaning: the code of packages does not run in a Worker yet | How long a process without work stays. 300 by default, and `0` keeps each process. The next call starts it again. |
+| `extensionLimits.callSeconds` | number |  | Works | One call of a resolver, a route, a hook or a piece, or one run of a job. |
+| `extensionLimits.processorSeconds` | number |  | Works | One operation in a processor. |
+| `extensionLimits.workerMemoryMb` | number |  | No meaning: the platform gives 128 MB to each part of a package | The JavaScript heap for each export of a package in MiB. |
+| `extensionLimits.maxMessageBytes` | number |  | Works | One message between the server and the process, in each direction. |
+| `extensionLimits.idleSeconds` | number |  | No meaning: the platform ends an idle part of a package | How long a process without work stays. 300 by default, and `0` keeps each process. The next call starts it again. |
 
 ### `workflows`
 
@@ -631,13 +631,13 @@ The other workflows that may use a secret, by the reference of the secret. The w
 
 ### `workflowAccess`
 
-What each workflow can use, by workflow ID. See [pieces of packages](packages.md#use-a-published-workflow-piece). In a Worker: No meaning: the code of packages does not run in a Worker yet.
+What each workflow can use, by workflow ID. See [pieces of packages](packages.md#use-a-published-workflow-piece). In a Worker: No meaning: workflow pieces need Node, which a Worker does not have.
 
 | Setting | Value | Default | In a Worker | Purpose |
 | --- | --- | --- | --- | --- |
-| `workflowAccess.NAME.connectionId` | text |  | No meaning: the code of packages does not run in a Worker yet | The connection that the pieces of the workflow can use. |
-| `workflowAccess.NAME.write` | `true` or `false` | `false` | No meaning: the code of packages does not run in a Worker yet | Let the pieces change documents. |
-| `workflowAccess.NAME.indexes` | list of text |  | No meaning: the code of packages does not run in a Worker yet | The package routes that the pieces can query. |
+| `workflowAccess.NAME.connectionId` | text |  | No meaning: workflow pieces need Node, which a Worker does not have | The connection that the pieces of the workflow can use. |
+| `workflowAccess.NAME.write` | `true` or `false` | `false` | No meaning: workflow pieces need Node, which a Worker does not have | Let the pieces change documents. |
+| `workflowAccess.NAME.indexes` | list of text |  | No meaning: workflow pieces need Node, which a Worker does not have | The package routes that the pieces can query. |
 
 ### `workflowLimits`
 
@@ -660,7 +660,7 @@ Limits of workflow runs. See [workflow limits](operations.md#workflow-limits-and
 | `workflowLimits.webhookReconcileMs` | number | `900000` | Works | Webhook triggers also poll, to find deliveries their sender dropped. |
 | `workflowLimits.retentionDays` | number | `30` | Works | Days to keep a finished run. `null` keeps every run. |
 | `workflowLimits.allowAddresses` | list of text |  | Works | Private addresses every piece may connect to, as IPs or CIDR ranges. |
-| `workflowLimits.workerMemoryMb` | number |  | No meaning: the code of packages does not run in a Worker yet | JavaScript heap of each piece worker. |
+| `workflowLimits.workerMemoryMb` | number |  | No meaning: workflow pieces need Node, which a Worker does not have | JavaScript heap of each piece worker. |
 
 ### `peers`
 
