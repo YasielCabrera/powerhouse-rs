@@ -211,7 +211,7 @@ try {
   );
   await assert.rejects(add("bad", "/trap"), /RemoteDenied/);
   await add("redirect", "/redirect");
-  await assert.rejects(sync("redirect"), /browser peer request failed/);
+  await assert.rejects(sync("redirect"), /sent a redirect/);
   assert.equal(redirects, 0);
   assert.equal(sent, 1);
   await page.evaluate(() => session.sync("remove", "redirect"));
