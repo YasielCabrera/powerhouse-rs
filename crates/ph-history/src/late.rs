@@ -92,6 +92,7 @@ impl Replay<'_> {
             || !actions.iter().all(follows)
             || !tail.iter().all(|row| follows(&row.action))
             || !checkpoint.valid(doc, targets)
+            || !doc.fits(self.registry)
             || !checkpoint.groups().keys().eq(evidence.groups.keys())
         {
             return Ok(None);
@@ -193,6 +194,7 @@ impl Replay<'_> {
                     membership: first.membership,
                     links: first.links,
                     continues: second.continues,
+                    hashed: second.hashed,
                 }
             }
         };

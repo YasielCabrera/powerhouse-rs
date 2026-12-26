@@ -14,6 +14,7 @@ mod checked;
 pub use check::{Check, Problem};
 mod client;
 mod compaction;
+mod contents;
 pub use compaction::{Compaction, Pruning};
 mod deletion;
 pub use client::{
@@ -256,6 +257,8 @@ struct Inner {
     parents: std::sync::OnceLock<ParentIndex>,
     read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
     held: std::sync::RwLock<readonly::Held>,
+    /// The nodes of the drives that changed last.
+    contents: contents::Recent,
 }
 
 pub struct Builder {
@@ -324,6 +327,7 @@ impl Builder {
                 parents: Default::default(),
                 read_only: Default::default(),
                 held: Default::default(),
+                contents: Default::default(),
             }),
             Arc::new(LocalAuthor {
                 identity: self.identity.unwrap_or_else(Identity::ephemeral),

@@ -164,3 +164,78 @@ async fn an_erased_document_has_no_state() -> Result<()> {
     }
     Ok(())
 }
+
+/// The store keeps the nodes of a document-drive apart from its state, and a
+/// processor needs them.
+#[tokio::test]
+async fn the_state_of_a_document_drive_has_its_nodes() -> Result<()> {
+    use ph_system_models::document_drive;
+    for limit in [0, 60_000, 32 * 1024 * 1024] {
+        let mut registry = ph_model::Registry::new();
+        registry.register(ph_examples::sprint()?)?;
+        registry.register(document_drive::model()?)?;
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let config = Config {
+            state_cache: limit,
+            ..Default::default()
+        };
+        let builder = Reactor::builder(registry).store(store.clone());
+        let r = builder.config(config).build()?;
+        let job = r.create(document_drive::ID, Creation::default()).await?;
+        let drive = job.document().await?;
+        let key = drive.key();
+        let start = parse_millis(&drive.header.created_at_utc_iso)?;
+        let file = |n: usize, time: i64| -> Result<Action> {
+            let input = json!({"id":format!("file-{n}"),"name":"Same name","documentType":ph_examples::SPRINT});
+            let mut action = Action::new("ADD_FILE", input);
+            action.timestamp_utc_ms = millis_iso(start + time)?;
+            Ok(action)
+        };
+        let view = r.local().unrestricted();
+        view.processor_state(&key, Some(1)).await?;
+        let mut costs = Vec::new();
+        for n in 1..=60 {
+            let action = file(n, n as i64 * 10)?;
+            r.execute(&key, vec![action]).await?.ensure_applied()?;
+            let head = r.store().head().await?;
+            store.take();
+            let state = view.processor_state(&key, Some(head)).await?;
+            costs.push(store.take().read);
+            let nodes = state.context("no state")?.joined()?.state["global"]["nodes"].clone();
+            assert_eq!(nodes.as_array().map(Vec::len), Some(n));
+        }
+        if limit > 60_000 {
+            assert_eq!(costs, [0; 60]);
+        }
+        // This job does not need the nodes.
+        let child = sprint(&r).await?;
+        let edge = json!({"sourceId":key.document_id,"targetId":child.document_id,"relationshipType":"child"});
+        let mut edge = Action::scoped("document", "ADD_RELATIONSHIP", edge);
+        edge.timestamp_utc_ms = millis_iso(start + 700)?;
+        r.execute(&key, vec![edge]).await?.ensure_applied()?;
+        let head = r.store().head().await?;
+        let state = view.processor_state(&key, Some(head)).await?;
+        let nodes = state.context("no state")?.joined()?.state["global"]["nodes"].clone();
+        assert_eq!(nodes.as_array().map(Vec::len), Some(60));
+        r.execute(&key, vec![file(99, 55)?])
+            .await?
+            .ensure_applied()?;
+        let undo = vec![Action::new("UNDO", json!({"count":2}))];
+        let undo = r.local().expand_retractions(&key, undo).await?;
+        let undo = undo.into_iter().flatten().collect();
+        r.execute(&key, undo).await?.ensure_applied()?;
+        for event in r.store().document(&key.document_id, "main", 0, 500).await? {
+            let ordinal = event.ordinal;
+            let state = view.processor_state(&key, Some(ordinal)).await?;
+            let full = r.replay_through(&key, ordinal).await?.document;
+            let state = state.context("no state")?;
+            let text = serde_json::from_str::<serde_json::Value>(&state.state_text()?)?;
+            assert_eq!(text, full.state, "ordinal {ordinal}");
+            let state = state.joined()?;
+            assert_eq!(state.state, full.state, "ordinal {ordinal}");
+            assert_eq!(state.initial_state, full.initial_state);
+            assert_eq!(state.hashes, full.hashes);
+        }
+    }
+    Ok(())
+}

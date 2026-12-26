@@ -3,6 +3,7 @@
 //! link in the record of the document, and that had no index.
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use ph_model::Model;
 use ph_reactor::{
     Action, Config, Creation, DocumentKey, DriveLayout, Filter, MemoryStore, OperationFilter,
     Propagation, Reactor, Store,
@@ -31,11 +32,12 @@ const FILE: &str = ph_examples::SPRINT;
 const CHILD: &str = ph_drive::CHILD;
 
 fn open(store: Arc<dyn Store>) -> Result<Reactor> {
+    open_with(store, ph_system_models::document_drive::model()?)
+}
+fn open_with(store: Arc<dyn Store>, tree: Model) -> Result<Reactor> {
     let mut registry = ph_examples::registry()?;
     ph_system_models::register(&mut registry)?;
-    if registry.latest(TREE).is_none() {
-        registry.register(ph_system_models::document_drive::model()?)?;
-    }
+    registry.register(tree)?;
     let config = Config {
         keyframes: serde_json::from_value(json!({"default":{"interval":4}}))?,
         ..Config::default()
@@ -227,6 +229,9 @@ async fn write_fixture() -> Result<()> {
     )? {
         send(&r, tree, clock.stamp(action)?).await?;
     }
+    let wide = wide_tree(&r, &mut clock).await?;
+    keys.insert("wide".into(), wide);
+    let id = |name: &str| keys[name].document_id.clone();
     for name in ["gone", "closed"] {
         let input = json!({"documentId":id(name)});
         let action = Action::scoped(DOCUMENT, "DELETE_DOCUMENT", input);
@@ -242,9 +247,55 @@ async fn write_fixture() -> Result<()> {
     Ok(())
 }
 
+/// A document-drive with nodes in its initial state, late and undone rows, and
+/// more nodes than one entry holds.
+async fn wide_tree(r: &Reactor, clock: &mut Clock) -> Result<DocumentKey> {
+    let model = r.registry().latest(TREE).context("no model")?.clone();
+    let mut state = Creation::shared_snapshot(&model);
+    let folder = |id: &str, name: &str| json!({"id":id,"name":name,"kind":"folder","parentFolder":null,"color":{"r":0.5}});
+    // Not in the order of the IDs.
+    state["global"]["nodes"] = json!([folder("z", "Zoo"), folder("B", "Bay"), folder("a", "Ant")]);
+    state["local"] = model.initial("local").clone();
+    let options = Creation {
+        name: "wide".into(),
+        initial_state: Some(state),
+        ..Default::default()
+    };
+    let key = r.create(TREE, options).await?.document().await?.key();
+    let input = |id: &str| json!({"id":id,"name":"Same","parentFolder":"z"});
+    let late = clock.stamp(Action::new("ADD_FOLDER", input("late")))?;
+    let mut added = vec![];
+    for n in 0..40 {
+        added.push(clock.stamp(Action::new("ADD_FOLDER", input(&format!("n{n}"))))?);
+    }
+    let undone = added[7].id.clone();
+    let job = r.submit(&key, added).await?.readable().await?;
+    job.ensure_applied()?;
+    for (kind, input) in [
+        ("RETRACT", json!({"target":undone})),
+        (
+            "MOVE_NODE",
+            json!({"srcFolder":"n1","targetParentFolder":"a"}),
+        ),
+        ("SET_DRIVE_ICON", json!({"icon":"box"})),
+        ("DELETE_NODE", json!({"id":"n2"})),
+        (
+            "COPY_NODE",
+            json!({"srcId":"n3","targetId":"copy","targetParentFolder":"n1"}),
+        ),
+    ] {
+        send(r, &key, clock.stamp(Action::new(kind, input))?).await?;
+    }
+    send(r, &key, late).await?;
+    Ok(key)
+}
+
 const EARLIER: &str = include_str!("fixtures/inline-links.json");
 /// The version before the entries for the pages of a drive wrote this one.
 const WITHOUT_PAGES: &str = include_str!("fixtures/records-3.json");
+/// These versions kept the nodes of a document-drive in its state.
+const WITHOUT_SUMMARIES: &str = include_str!("fixtures/records-4.json");
+const WITH_NODES: &str = include_str!("fixtures/records-5.json");
 /// The records of the links, which an earlier version does not have.
 const APART: [&str; 4] = [
     "reactor.link",
@@ -321,7 +372,12 @@ impl Journal for Tape {
 
 #[tokio::test]
 async fn an_earlier_store_reads_the_same() -> Result<()> {
-    tokio::try_join!(every_store(EARLIER), every_store(WITHOUT_PAGES))?;
+    tokio::try_join!(
+        every_store(EARLIER),
+        every_store(WITHOUT_PAGES),
+        every_store(WITHOUT_SUMMARIES),
+        every_store(WITH_NODES)
+    )?;
     Ok(())
 }
 async fn every_store(fixture: &str) -> Result<()> {
@@ -355,6 +411,11 @@ async fn reads_the_same(fixture: &str, store: Arc<dyn Store>) -> Result<()> {
     for (key, value) in records(&image, &["reactor.head", "reactor.view"]) {
         assert!(value["document"].get("relationships").is_none(), "{key:?}");
         assert!(value.get("relationships").is_none(), "{key:?}");
+        for state in ["state", "initialState"] {
+            let nodes = value["document"][state]["global"].get("nodes");
+            let native = value["document"]["header"]["documentType"] == TREE;
+            assert!(!native || nodes.is_none(), "{key:?}");
+        }
     }
     // Each document continues from its checkpoint, so nothing replays.
     for key in fixture.keys.values() {
@@ -369,13 +430,20 @@ async fn reads_the_same(fixture: &str, store: Arc<dyn Store>) -> Result<()> {
 
 #[tokio::test]
 async fn a_conversion_can_stop_anywhere_and_run_again() -> Result<()> {
-    tokio::try_join!(stop_anywhere(EARLIER), stop_anywhere(WITHOUT_PAGES))?;
+    tokio::try_join!(
+        stop_anywhere(EARLIER),
+        stop_anywhere(WITHOUT_PAGES),
+        stop_anywhere(WITHOUT_SUMMARIES),
+        stop_anywhere(WITH_NODES)
+    )?;
     Ok(())
 }
 async fn stop_anywhere(earlier: &str) -> Result<()> {
     let (_, whole) = read(earlier)?;
     open(whole.clone())?.verify_profile().await?;
-    let whole = records(&whole.export().await?, &ADDED);
+    let whole = whole.export().await?;
+    let added = records(&whole, &ADDED);
+    let documents = |image: &Snapshot| records(image, &["reactor.head", "reactor.view"]);
     let mut stops = 0;
     loop {
         let (fixture, store) = read(earlier)?;
@@ -385,8 +453,14 @@ async fn stop_anywhere(earlier: &str) -> Result<()> {
         store.page.store(u32::MAX, SeqCst);
         store.commits.store(usize::MAX, SeqCst);
         let r = open(store.clone())?;
-        assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen, "{stops}");
-        assert_eq!(records(&store.export().await?, &ADDED), whole, "{stops}");
+        r.verify_profile().await?;
+        let image = store.export().await?;
+        assert_eq!(records(&image, &ADDED), added, "{stops}");
+        assert_eq!(documents(&image), documents(&whole), "{stops}");
+        // The same records read the same, and this store has many edits.
+        if finished || ![WITHOUT_SUMMARIES, WITH_NODES].contains(&earlier) {
+            assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen, "{stops}");
+        }
         if finished {
             break;
         }
@@ -443,7 +517,12 @@ async fn a_damaged_document_does_not_stop_the_conversion() -> Result<()> {
 
 #[tokio::test]
 async fn two_processes_can_convert_the_same_store() -> Result<()> {
-    tokio::try_join!(two_processes(EARLIER), two_processes(WITHOUT_PAGES))?;
+    tokio::try_join!(
+        two_processes(EARLIER),
+        two_processes(WITHOUT_PAGES),
+        two_processes(WITHOUT_SUMMARIES),
+        two_processes(WITH_NODES)
+    )?;
     Ok(())
 }
 async fn two_processes(earlier: &str) -> Result<()> {
@@ -753,6 +832,117 @@ async fn the_work_does_not_grow_with_the_drive() -> Result<()> {
         // Only the digits of the counters can grow.
         let more = large.bytes.saturating_sub(small.bytes);
         assert!(more < 100, "{name}: {small:?} to {large:?}");
+    }
+    Ok(())
+}
+
+/// What each change costs in a document-drive with this many files.
+async fn tree_work(files: usize) -> Result<BTreeMap<&'static str, Work>> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open(store.clone())?;
+    let mut clock = Clock::new()?;
+    let tree = create(&r, TREE, "tree", "main").await?;
+    let file = |id: &str| json!({"id":id,"name":id,"documentType":FILE});
+    let folder = Action::new("ADD_FOLDER", json!({"id":"folder","name":"Folder"}));
+    send(&r, &tree, clock.stamp(folder)?).await?;
+    let mut added = vec![];
+    for n in 0..files {
+        let id = format!("file-{n:05}");
+        added.push(clock.stamp(Action::new("ADD_FILE", file(&id)))?);
+    }
+    for actions in added.chunks(100) {
+        let job = r.submit(&tree, actions.to_vec()).await?;
+        job.readable().await?.ensure_applied()?;
+    }
+    let mut work = BTreeMap::new();
+    for (name, kind, input) in [
+        ("add", "ADD_FILE", file("new")),
+        ("rename", "UPDATE_NODE", json!({"id":"new","name":"Other"})),
+        (
+            "move",
+            "MOVE_NODE",
+            json!({"srcFolder":"new","targetParentFolder":"folder"}),
+        ),
+        ("icon", "SET_DRIVE_ICON", json!({"icon":"box"})),
+        ("delete", "DELETE_NODE", json!({"id":"new"})),
+    ] {
+        store.take();
+        send(&r, &tree, clock.stamp(Action::new(kind, input))?).await?;
+        work.insert(name, store.take());
+    }
+    // The nodes are complete, and a server that starts reads them once.
+    let expected = r.replay(&tree).await?.document;
+    assert_eq!(
+        expected.state["global"]["nodes"].as_array().map(Vec::len),
+        Some(files + 1)
+    );
+    assert_eq!(r.local().require(&tree).await?, expected);
+    let again = open(store.clone())?;
+    let next = clock.stamp(Action::new("ADD_FILE", file("next")))?;
+    send(&again, &tree, next).await?;
+    let written = store.take().written;
+    assert!(written < 40, "{written}");
+    r.check().await?.passed()?;
+    Ok(work)
+}
+
+#[tokio::test]
+async fn the_work_does_not_grow_with_the_document_drive() -> Result<()> {
+    let (small, large) = (tree_work(100).await?, tree_work(1500).await?);
+    for (name, small) in small {
+        let large = large[name];
+        let difference = large.read.abs_diff(small.read);
+        assert!(difference <= 3, "{name}: {small:?} to {large:?}");
+        assert_eq!(large.written, small.written, "{name}");
+        let more = large.bytes.saturating_sub(small.bytes);
+        assert!(more < 100, "{name}: {small:?} to {large:?}");
+    }
+    Ok(())
+}
+
+/// A package can bring its own model for this type. It gets the complete state,
+/// and the same store then works without the package again.
+#[tokio::test]
+async fn a_package_can_replace_the_model_of_a_drive() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let mut clock = Clock::new()?;
+    let mut key = None;
+    let nodes = |document: &Value| {
+        document["state"]["global"]["nodes"]
+            .as_array()
+            .map(Vec::len)
+    };
+    for (round, package) in [false, true, false].into_iter().enumerate() {
+        let native = ph_system_models::document_drive::model()?;
+        let model = if package {
+            let definition = native.definition().clone();
+            Model::new(definition, 1, move |state, action, context| {
+                assert!(state.get("nodes").is_some(), "the state has no nodes");
+                native.reduce(state, action, context)
+            })?
+            .with_raw_dispatch()
+        } else {
+            native
+        };
+        let r = open_with(store.clone(), model)?;
+        let tree = match &key {
+            Some(key) => DocumentKey::clone(key),
+            None => create(&r, TREE, "tree", "main").await?,
+        };
+        assert!(r.validate_document(&tree).await?.is_consistent, "{round}");
+        for n in 0..3 {
+            let id = format!("{round}-{n}");
+            let add = Action::new("ADD_FOLDER", json!({"id":id,"name":"Same"}));
+            send(&r, &tree, clock.stamp(add)?).await?;
+            let seen = json!(r.local().require(&tree).await?);
+            assert_eq!(nodes(&seen), Some(round * 3 + n + 1));
+        }
+        assert_eq!(
+            r.local().require(&tree).await?,
+            r.replay(&tree).await?.document
+        );
+        assert!(r.validate_document(&tree).await?.is_consistent, "{round}");
+        key = Some(tree);
     }
     Ok(())
 }

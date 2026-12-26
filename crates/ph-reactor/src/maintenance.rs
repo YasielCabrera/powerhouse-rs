@@ -168,7 +168,7 @@ impl Reactor {
         let [(_, head)] = made else {
             return Ok(None);
         };
-        let document = &head.document;
+        let document = &head.document.without_links();
         if !self.projections_enabled()
             || self.config().projection_worker
             || document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
@@ -331,7 +331,7 @@ impl Reactor {
                     // Without its links a damaged view says nothing about them.
                     if self.link(document, *links).await? {
                         let edges = difference(&document.relationships, &p.document.relationships);
-                        document.take_links();
+                        *document = document.without_links();
                         edges
                     } else {
                         ChangedEdges::new()
@@ -370,7 +370,7 @@ impl Reactor {
                     if regrouped {
                         self.refresh_later().await;
                     }
-                    return Ok(p.document);
+                    return p.document.joined();
                 }
             }
         }

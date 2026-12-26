@@ -843,6 +843,8 @@ The first start also converts the rows of analytics sources, if analytics is on.
 
 **The first start also writes the indexes for the pages of drives and searches.** They need about 1.6 KB for each file in a drive, and about 0.3 KB more for each document since the index has its ID, slug, type, revision and times. A store that already has these indexes gets the new part at its first start. The server does this before it accepts requests, and Connect before it opens the store. The log says `preparing the pages of the stored drives`. It reads each document once and writes small commits. After a stop, the next start goes on. No operation, name or permission changes.
 
+**The nodes of each `powerhouse/document-drive` have records of their own now.** An earlier version stored the complete list of files and folders again for each change of such a drive, so a change took longer as the drive grew. The first start of this version moves the lists out of the stored state, before the server accepts requests, and Connect does it before it opens the store. It reads each of these drives once and writes small commits. After a stop, the next start goes on. No operation, hash or name changes, and other peers notice nothing. If the server logs `cannot prepare the drive`, the old record is damaged. The other documents work, and `ph-rs rebuild` makes the record of this drive again. The states that an earlier version saved for old versions of a drive stay as they are.
+
 **The permissions of each document have a record of their own now.** The first start of this version divides the one record of the earlier version, and the log says so. It keeps every permission and takes less than a second for some thousand documents. The start works for a server with document permissions and for all others.
 
 **The processors of packages receive the operations of the whole server now.** In earlier versions, a processor received only the operations of its drive and of the documents in it. The first start converts the stored positions in small commits, and it continues where it stopped after a crash. Then:
@@ -852,7 +854,7 @@ The first start also converts the rows of analytics sources, if analytics is on.
 - A package that counted on seeing one drive only must [select the documents itself](packages.md#write-a-processor).
 - Processors exist once for each drive, and not for each branch of a drive. The positions of other branches are dropped, and the log names them.
 
-**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` ``, `this version cannot read the stored records, version 5` or an unsupported schema version. This holds from the first step of the conversion on. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
+**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` ``, `this version cannot read the stored records, version 6` or an unsupported schema version. This holds from the first step of the conversion on. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
 
 ### Tested load
 
@@ -931,6 +933,7 @@ These parts of the server stay in memory between two requests. All have a limit 
 | The documents of each client that synchronizes | Forgotten 10 to 20 minutes after the last exchange. The next exchange reads the drive again | `node.channelCacheMinutes` or `PH_CHANNEL_CACHE_MINUTES` |
 | Document states for the processors of packages | 32 MB. Nothing until a processor asks for a state. The server builds a state again that is not there | `node.stateCacheMb` or `PH_STATE_CACHE_MB` |
 | Records of the store that the server uses again and again | 32 MB. A record that is only read comes with its second use, so a list of all documents does not fill it. It leaves after 30 seconds without a use, and all of them leave with the writer lease | `node.recordCacheMb` or `PH_RECORD_CACHE_MB` |
+| The files and folders of each `powerhouse/document-drive` that changed last | 32 MiB for all of them. The next change of another drive reads its records | None |
 | Answers of Renown | 10,000 | `node.renown.cacheEntries` or `PH_RENOWN_CACHE_ENTRIES` |
 | Answers of the licence gate | 10,000 | `authorization.access.cacheEntries` or `PH_GATE_CACHE_ENTRIES` |
 | Traces of running jobs, only with telemetry | 16,384 | None |

@@ -474,3 +474,65 @@ async fn a_late_edit_after_another_reducer_replays_everything() -> Result<()> {
     }
     Ok(())
 }
+
+/// The nodes of this drive are apart from its state, also in a keyframe.
+#[tokio::test]
+async fn late_edits_of_a_document_drive_give_the_result_of_a_full_replay() -> Result<()> {
+    use ph_system_models::document_drive;
+    let open = |interval: u32| {
+        let mut registry = Registry::new();
+        registry.register(document_drive::model()?)?;
+        let config = Config {
+            keyframes: serde_json::from_value(json!({"default":{"interval":interval}}))?,
+            ..Config::default()
+        };
+        Reactor::builder(registry).config(config).build()
+    };
+    let who = Identity::ephemeral();
+    for seed in 0..4 {
+        let mut dice = Dice(seed);
+        let (r, plain) = (open(4)?, open(u32::MAX)?);
+        let made = r.create(document_drive::ID, Creation::default()).await?;
+        let key = made.document().await?.key();
+        let origin = r.history(&key).await?;
+        let first = origin.streams.values().flatten();
+        let first = first.map(|op| op.action.clone()).collect();
+        plain.execute(&key, first).await?;
+        let start = parse_millis(&timestamp())? + 1_000;
+        for n in 0..60 {
+            let id = format!("n{}", dice.roll(12));
+            let name = format!("Name {}", dice.roll(3));
+            // Long times without a new node have late edits after a keyframe.
+            let (kind, input) = match dice.roll(if n % 20 < 10 { 10 } else { 40 }) {
+                0..=3 => ("ADD_FOLDER", json!({"id":id,"name":name})),
+                4 | 5 => ("UPDATE_NODE", json!({"id":id,"name":name})),
+                6 => ("DELETE_NODE", json!({"id":id})),
+                _ => ("SET_DRIVE_NAME", json!({"name":name})),
+            };
+            let mut action = Action::new(kind, input);
+            let at = start + 10 * n + dice.roll(60) - 30;
+            action.timestamp_utc_ms = millis_iso(at.max(start))?;
+            who.sign(&key.document_id, &mut action, "")?;
+            for reactor in [&r, &plain] {
+                let job = reactor.submit(&key, vec![action.clone()]).await?;
+                job.readable().await?;
+            }
+            let document = r.local().require(&key).await?;
+            assert_eq!(document, plain.local().require(&key).await?, "{seed} {n}");
+            if n % 7 == 0 {
+                let (got, expected) = (r.history(&key).await?, plain.history(&key).await?);
+                assert_eq!(got.streams, expected.streams, "{seed} {n}");
+            }
+        }
+        let before = r.local().require(&key).await?;
+        assert!(
+            before.state[GLOBAL]["nodes"]
+                .as_array()
+                .is_some_and(|n| !n.is_empty())
+        );
+        r.check().await?.passed()?;
+        assert_eq!(r.rebuild(&key).await?, before);
+        r.check().await?.passed()?;
+    }
+    Ok(())
+}

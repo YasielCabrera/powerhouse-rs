@@ -198,6 +198,11 @@ impl Model {
         self
     }
 
+    /// Whether both are copies of one model, with the same reducer.
+    pub fn runs_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.reducer, &other.reducer)
+    }
+
     /// Report why the model's host cannot run it now, or `None` when it can.
     pub fn with_health(
         mut self,

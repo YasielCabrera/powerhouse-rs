@@ -87,7 +87,7 @@ async fn deadline<T>(duration: std::time::Duration, run: impl Future<Output = T>
 /// state that cannot be rebuilt, for example without its model, is left out.
 /// The operation itself still has to arrive.
 pub fn resulting_state(document: Result<Option<ph_sdk::Document>>) -> Result<Value> {
-    let document = match document {
+    let mut document = match document {
         Ok(Some(document)) => document,
         Ok(None) => return Ok(Value::Null),
         Err(error) if ph_sdk::reactor::is_outage(&error) => return Err(error),
@@ -97,9 +97,8 @@ pub fn resulting_state(document: Result<Option<ph_sdk::Document>>) -> Result<Val
         }
     };
     let header = document.header_snapshot();
-    let mut state = document.state;
-    state["header"] = header;
+    document.state["header"] = header;
     // A processor gets text. So the way there does not take a large state apart
     // and build it again.
-    Ok(json!({"state":state.to_string(),"indexes":document.revisions}))
+    Ok(json!({"state":document.state_text()?,"indexes":document.revisions}))
 }

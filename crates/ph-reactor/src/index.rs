@@ -10,8 +10,8 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ph_drive::{About, Child, Kind, Node, Step};
-use ph_history::{DriveLayout, Edge, EdgeChange, Link, declared_node};
+use ph_drive::{About, Child, Kind, Node, Step, document_drive::NodeChange};
+use ph_history::{DriveLayout, Edge, EdgeChange, Link, declared_node, record};
 use ph_store::{Commit, StoreError};
 use ph_wire::{AUTH, GLOBAL, parse_millis, validate_name};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -130,6 +130,9 @@ pub(crate) struct Drive {
     /// A row changes several nodes, so only all rows together give a node.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     whole: bool,
+    /// The links gave the nodes of a document-drive, and not its state.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    apart: bool,
 }
 fn is_zero(count: &u32) -> bool {
     *count == 0
@@ -138,6 +141,15 @@ impl Drive {
     /// Whether the entries of its nodes give the same result as all rows.
     pub fn is_split(&self) -> bool {
         !self.whole && self.loose == 0
+    }
+    /// These entries after the nodes left the state for the last links. `None`
+    /// if they do not have what the drive had before.
+    pub fn with_apart(mut self, before: Linked, links: Linked) -> Option<Self> {
+        if !self.whole {
+            self.links = (self.links == before).then_some(links)?;
+        }
+        self.apart = true;
+        Some(self)
     }
     /// Also whether they include exactly these links.
     pub fn in_parts(&self, links: Linked) -> bool {
@@ -165,6 +177,10 @@ impl Rows {
     /// Whether the drive has or had a relationship to this document.
     pub fn is_file(&self) -> bool {
         !self.edges.is_empty() || self.steps.iter().any(|step| step.row.is_link())
+    }
+    /// What the state of a document-drive declares about this node.
+    pub fn declared(&self, drive: &str, id: &str) -> Option<Node> {
+        Some(full(self.record.as_ref()?, drive, id, 0))
     }
     fn is_loose(&self) -> bool {
         self.loose && !self.is_file()
@@ -482,14 +498,17 @@ impl<'a> Index<'a> {
         if !is_drive(model) {
             return Ok(true);
         }
+        // An inline list of nodes can change without a link.
+        let apart = document.is_apart();
         let declares = model == ph_drive::document_drive::ID;
+        let inline = declares && !apart;
         let name = document.key().storage_key();
         let (revision, old) = self.reactor.record::<Drive>(DRIVE, &name).await?;
         let known = old.as_ref().filter(|old| old.model == *model && !repair);
         let whole = known.filter(|known| known.whole);
         if let Some(whole) = whole
             && whole.links.generation == links.generation
-            && (!declares || self::records(document).is_err())
+            && (!inline || self::records(document).is_err())
         {
             return Ok(true);
         }
@@ -504,6 +523,7 @@ impl<'a> Index<'a> {
                 generation: links.generation,
             },
             seen: i64::MIN,
+            apart,
             ..Drive::default()
         };
         let before = match (&old, known) {
@@ -511,22 +531,24 @@ impl<'a> Index<'a> {
             _ => known,
         };
         let before = before.filter(|before| {
-            before.links.generation == links.generation && before.links.count <= links.count
+            before.links.generation == links.generation
+                && before.links.count <= links.count
+                && before.apart == apart
         });
         let mut drive = before.unwrap_or(&empty).clone();
-        let first = drive.links.count;
-        drive.links.count = match before.is_some() && !declares {
+        let mut first = drive.links.count;
+        drive.links.count = match before.is_some() && !inline {
             true => links.count.min(first.saturating_add(limit)),
             false => links.count,
         };
         if known.is_some() && known == before && first == links.count {
             // Only the state of a document-drive can say something new.
             let global = |document: &Document| document.state[GLOBAL]["nodes"].clone();
-            if !declares || previous.is_some_and(|old| global(old) == global(document)) {
+            if !inline || previous.is_some_and(|old| global(old) == global(document)) {
                 return Ok(true);
             }
         }
-        let slots: Vec<Link> = match all {
+        let mut slots: Vec<Link> = match all {
             Some(all) => all.to_vec(),
             None => {
                 let changed = || StoreError::Conflict("the links changed".into());
@@ -536,8 +558,37 @@ impl<'a> Index<'a> {
             }
         };
 
+        // An entry with many nodes is more work than one relationship.
+        let mut work = 0;
+        let few = slots.iter().take_while(|link| {
+            let nodes = link.nodes.as_ref().map_or(0, NodeChange::len);
+            let next = work < limit as usize;
+            work += 1 + nodes;
+            next
+        });
+        let few = few.count();
+        let mut before = before.is_some();
+        if before && few < slots.len() {
+            slots.truncate(few);
+            drive.links.count = first + few as u32;
+        }
+        let starts = |link: &Link| matches!(link.nodes, Some(NodeChange::List { fresh: true, .. }));
+        if before && first > 0 && slots.iter().any(starts) {
+            // This list replaces all nodes, also those of earlier links.
+            before = false;
+            drive = Drive {
+                links,
+                ..empty.clone()
+            };
+            first = 0;
+            let changed = || StoreError::Conflict("the links changed".into());
+            let all = self.reactor.slots_from(&name, links, 0).await?;
+            let all = all.ok_or_else(changed)?.into_iter();
+            slots = all.map(|slot| slot.link).collect();
+        }
+
         let mut ids = BTreeSet::new();
-        if before.is_none() {
+        if !before {
             // Another replay, or a repair: every node starts again.
             let prefix = format!("{}:", part_of(&name));
             let parts = self.parts.entry(name.clone()).or_default();
@@ -551,7 +602,7 @@ impl<'a> Index<'a> {
                 staged.new.get_or_insert_default().rows = Rows::default();
             }
         }
-        let mut records = match declares.then(|| self::records(document)) {
+        let mut records = match inline.then(|| self::records(document)) {
             None => BTreeMap::new(),
             Some(Ok(records)) => records,
             Some(Err(_)) => {
@@ -560,9 +611,9 @@ impl<'a> Index<'a> {
             }
         };
         let mut removed = BTreeSet::new();
-        if declares
+        if inline
             && known.is_some()
-            && before.is_some()
+            && before
             && let Some(old) = previous.and_then(|old| self::records(old).ok())
         {
             for (id, record) in old {
@@ -575,6 +626,18 @@ impl<'a> Index<'a> {
         }
         ids.extend(records.keys().chain(&removed).cloned());
         for link in &slots {
+            let (put, cut) = match &link.nodes {
+                Some(NodeChange::List { nodes, .. }) => (nodes.as_slice(), [].as_slice()),
+                Some(NodeChange::Edit { put, cut }) => (put.as_slice(), cut.as_slice()),
+                None => Default::default(),
+            };
+            for node in put {
+                match node.id().filter(|_| record("", node).is_ok()) {
+                    Some(id) => drop(ids.insert(id.into_owned())),
+                    None => drive.whole = true,
+                }
+            }
+            ids.extend(cut.iter().cloned());
             match link.row.as_ref().map(|row| (row.added(), row.about())) {
                 Some((Some(id), _)) if declares => drop(ids.insert(id.into())),
                 Some((_, About::Node(id))) => drop(ids.insert(id.into())),
@@ -599,6 +662,32 @@ impl<'a> Index<'a> {
                 rows(parts, &id).record = Some(full(&record, "", "", 0));
             }
             for (position, link) in (first..).zip(slots) {
+                match &link.nodes {
+                    Some(NodeChange::List { nodes, fresh, .. }) => {
+                        if *fresh {
+                            for staged in parts.values_mut() {
+                                staged.new.get_or_insert_default().rows.record = None;
+                            }
+                        }
+                        for node in nodes {
+                            let node = record("", node)?;
+                            let known = &mut rows(parts, &node.id).record;
+                            // Two nodes with one ID have no entry of their own.
+                            drive.whole |= known.is_some();
+                            *known = Some(full(&node, "", "", 0));
+                        }
+                    }
+                    Some(NodeChange::Edit { put, cut }) => {
+                        for id in cut {
+                            rows(parts, id).record = None;
+                        }
+                        for node in put {
+                            let node = record("", node)?;
+                            rows(parts, &node.id).record = Some(full(&node, "", "", 0));
+                        }
+                    }
+                    None => {}
+                }
                 let kinds = ph_history::edges(model);
                 if let Some(change) = &link.edge
                     && kinds.contains(&change.edge().relationship_type.as_str())
@@ -635,6 +724,7 @@ impl<'a> Index<'a> {
                 model: model.clone(),
                 links: empty.links,
                 whole: true,
+                apart,
                 ..Drive::default()
             };
         } else {

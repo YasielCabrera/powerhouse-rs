@@ -1,4 +1,4 @@
-use crate::EdgeChange;
+use crate::{Apart, EdgeChange};
 use anyhow::{Context, Result, bail, ensure};
 use ph_model::{Model, Registry};
 use ph_signing::Identity;
@@ -151,6 +151,10 @@ pub struct Document {
     /// hashed document scope or the serialized PHDocument.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_slug: bool,
+    /// Whether `state` and `initial_state` lack the nodes of a document-drive.
+    /// Only the store and the replay use such a document.
+    #[serde(default, skip_serializing_if = "Apart::is_no")]
+    pub apart: Apart,
 }
 
 /// The stored history is intact, but this host has no model to run it with.
@@ -283,6 +287,7 @@ impl Document {
             folders: ph_drive::Tree::default(),
             renames: vec![],
             keep_slug: false,
+            apart: Apart::No,
         })
     }
 

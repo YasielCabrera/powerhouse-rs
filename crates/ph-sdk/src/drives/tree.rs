@@ -124,7 +124,7 @@ impl Drive {
                 .clone();
             WriteSet::for_batch(self.client.delete_batch(plans).await?, &primary)?
         } else {
-            let layout = pages.planned(nodes.iter().cloned())?;
+            let layout = pages.planned(nodes.iter().cloned()).await?;
             let mut changes = vec![];
             for node in nodes.iter().rev() {
                 if node.kind == Kind::Folder {
