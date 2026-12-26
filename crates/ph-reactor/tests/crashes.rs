@@ -36,8 +36,12 @@ impl Host {
     /// A reducer ends the program. Here it has a thread of its own, but on a
     /// host with one thread it runs inside its job.
     fn end_in_reducer(&self) {
-        self.end();
-        *self.current.lock().unwrap() = self.latest.lock().unwrap().clone();
+        let mut current = self.current.lock().unwrap();
+        self.ended.store(true, SeqCst);
+        *current = self.latest.lock().unwrap().clone();
+        drop(current);
+        // The next run reads what this one was busy with.
+        self.news.notify_one();
     }
 }
 #[async_trait::async_trait]
@@ -50,11 +54,12 @@ impl Restarts for Host {
         Ok(())
     }
     fn runs(&self, work: Option<&str>) {
+        let mut current = self.current.lock().unwrap();
         if !self.ended.load(SeqCst) {
             if work.is_some() {
                 *self.latest.lock().unwrap() = work.map(str::to_owned);
             }
-            *self.current.lock().unwrap() = work.map(str::to_owned);
+            *current = work.map(str::to_owned);
         }
     }
 }
