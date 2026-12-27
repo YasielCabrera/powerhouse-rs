@@ -128,6 +128,7 @@ impl Services<'_> {
             notice,
             platform,
             connects: true,
+            sleeps: true,
             #[cfg(feature = "native")]
             files: false,
         };
@@ -860,26 +861,22 @@ impl Installation {
         } else {
             None
         };
-        let declared = if place.connects {
-            runtime.declared_peers().await?
-        } else {
-            vec![]
-        };
+        let followers =
+            background::Followers::new(&host.sync, attachments.as_ref(), changes, place.sleeps);
+        let (mut declared, mut unknown) = (vec![], vec![]);
+        if place.connects {
+            for link in runtime.drive_links()? {
+                match link.known().await? {
+                    Some(peer) => declared.push(peer),
+                    None => unknown.push(link),
+                }
+            }
+        }
         let mut ids = std::collections::BTreeSet::new();
         for peer in config.peers.iter().chain(&declared) {
             ensure!(ids.insert(&peer.id), "duplicate peer id");
             let session = peer.session(runtime, &host.sync, attachments.as_ref())?;
-            host.sync
-                .register(
-                    &session.remote,
-                    ph_sync::Transport::source(&session.transport),
-                )
-                .await?;
-            let follower = background::Follower {
-                session,
-                interval: Duration::from_millis(peer.interval_ms),
-            };
-            tasks.push(Arc::new(Duties::one(follower, changes)));
+            tasks.push(Arc::new(followers.follow(peer, Some(session)).await?));
         }
         let channels = background::Channels::new(host.sync.clone());
         tasks.push(Arc::new(Duties::one(channels, changes)));
@@ -894,11 +891,16 @@ impl Installation {
                 runtime.client.clone(),
                 sync,
                 store,
-                attachments.clone(),
+                followers.clone(),
+                unknown.clone(),
                 configured,
             )
             .await?;
             let remotes = Arc::new(remotes);
+            for link in unknown {
+                let discovery = background::Discovery::new(link, &remotes, &followers);
+                tasks.push(Arc::new(Duties::one(discovery, changes)));
+            }
             let _ = connections.set(remotes.clone());
             Some(remotes)
         } else {

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use ph_runtime::{DriveDeclaration, RemoteDrive};
+use ph_runtime::{DriveDeclaration, Peer, RemoteDrive};
 use ph_sdk::{Action, DocumentKey, system_models};
 use ph_store::Commit;
 use ph_switchboard::{Config, Switchboard};
@@ -204,6 +204,123 @@ async fn a_link_of_an_earlier_version_keeps_its_channel() -> Result<()> {
     let after = sent(&origin).await?;
     assert_eq!(after.len(), 1);
     assert_eq!(after[&channel] - before[&channel], new, "sent twice");
+    copy.stop().await?;
+    origin.stop().await
+}
+
+/// Until this port has a server, nobody answers there.
+async fn free_port() -> Result<u16> {
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    Ok(socket.local_addr()?.port())
+}
+
+#[tokio::test]
+async fn a_server_starts_without_the_server_of_a_declared_drive() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let port = free_port().await?;
+    let mut config = Config::default();
+    config.server.port = 0;
+    config.node.data_dir = dir.path().join("copy");
+    let mut drive = DriveDeclaration::new("copy");
+    drive.remote = Some(RemoteDrive {
+        url: format!("http://127.0.0.1:{port}/d/projects"),
+        allow_insecure_http: false,
+    });
+    config.node.drives.push(drive);
+    let copy = Switchboard::start(config).await?;
+    let health = reqwest::get(format!("{}/health", copy.url())).await?;
+    assert!(health.status().is_success());
+    assert!(copy.app.runtime.known_peers().await?.is_empty());
+
+    let mut config = Config::default();
+    config.server.port = port;
+    config.node.data_dir = dir.path().join("origin");
+    let mut drive = DriveDeclaration::new("projects");
+    drive.document_type = Some(system_models::DRIVE.into());
+    config.node.drives.push(drive);
+    let origin = Switchboard::start(config).await?;
+    add_file(&origin, 0).await?;
+    let id = origin.app.runtime.drives.ids["projects"].clone();
+    has_files(&copy, &id, 1).await?;
+    copy.stop().await?;
+    origin.stop().await
+}
+
+/// The time of the last exchange of a server with its only peer.
+async fn exchanged(server: &Switchboard) -> Result<Option<i64>> {
+    let states = server.app.services.api.host.sync.states().await?;
+    let own = states.into_iter().find(|state| state.role == Role::Request);
+    Ok(own.context("no channel")?.last_exchange_at)
+}
+
+/// Stop a server that has everything from its only peer. At its next start,
+/// nothing changed for an hour.
+pub async fn stop_for_an_hour(server: Switchboard, config: &Config) -> Result<()> {
+    // The documents can be here before their exchange ends, and only its end
+    // stores the time of the change.
+    let ended = async {
+        for _ in 0..3 {
+            let last = exchanged(&server).await?;
+            while exchanged(&server).await? == last {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        anyhow::Ok(())
+    };
+    let time = Duration::from_secs(30);
+    tokio::time::timeout(time, ended).await??;
+    server.stop().await?;
+
+    let store = config.node.database().await?;
+    let row = store.scan("sync.channel", "", None, 1).await?.remove(0);
+    let mut channel = row.value;
+    let changed = channel["changedAt"].as_i64().context("no time")?;
+    channel["changedAt"] = json!(changed - 3_600_000);
+    channel["lastExchangeAt"] = json!(null);
+    let mut batch = Commit::default();
+    batch.put("sync.channel", &row.key, channel);
+    store.commit(batch).await?;
+    Ok(store.close().await?)
+}
+
+#[tokio::test]
+async fn an_edit_ends_the_pause_of_a_quiet_peer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let origin = origin(dir.path()).await?;
+    let drive = origin.app.runtime.drives.ids["projects"].clone();
+    let mut config = Config::default();
+    config.server.port = 0;
+    config.node.data_dir = dir.path().join("copy");
+    let url = format!("{}/graphql/r", origin.url());
+    let mut peer = Peer::new("origin", &url, &drive);
+    (peer.interval_ms, peer.idle_ms) = (50, Some(3_600_000));
+    config.peers.push(peer);
+    let copy = Switchboard::start(config.clone()).await?;
+    has_files(&copy, &drive, FILES).await?;
+    stop_for_an_hour(copy, &config).await?;
+    let copy = Switchboard::start(config).await?;
+    // Without a pause, an exchange would end each 50 ms.
+    let quiet = Duration::from_millis(500);
+    let rest = async {
+        loop {
+            let last = exchanged(&copy).await?;
+            tokio::time::sleep(quiet).await;
+            if last.is_some() && exchanged(&copy).await? == last {
+                return anyhow::Ok(last);
+            }
+        }
+    };
+    let last = tokio::time::timeout(Duration::from_secs(30), rest).await??;
+    let client = &copy.app.runtime.client;
+    client.create_named(system_models::DRIVE, "Another").await?;
+    tokio::time::sleep(quiet).await;
+    assert_eq!(exchanged(&copy).await?, last);
+
+    let files = client.drive(&DocumentKey::main(&drive));
+    files
+        .create(system_models::DRIVE, "From here", None)
+        .await?;
+    has_files(&origin, &drive, FILES + 1).await?;
     copy.stop().await?;
     origin.stop().await
 }

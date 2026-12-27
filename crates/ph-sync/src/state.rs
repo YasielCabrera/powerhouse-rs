@@ -114,6 +114,9 @@ pub struct Channel {
     /// The time of the last exchange in the store.
     #[serde(skip)]
     pub(crate) saved_exchange_at: Option<i64>,
+    /// The last exchange that this side asked for and that moved an operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) changed_at: Option<i64>,
     /// Whether a scan met events. A later scan must not read them again.
     #[serde(skip)]
     pub(crate) scanned_events: bool,
@@ -300,6 +303,7 @@ impl Channel {
             announced: None,
             last_exchange_at: None,
             saved_exchange_at: None,
+            changed_at: None,
             scanned_events: false,
             staged: 0,
             parts: 0,

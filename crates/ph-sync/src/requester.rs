@@ -3,7 +3,7 @@ use crate::{Channel, Envelope, Filter, Manifest, Page, Poll, Role, SyncManager, 
 use anyhow::{Context, Result, ensure};
 use ph_rt::async_trait;
 use ph_rt::duty::{Budget, CancellationToken};
-use ph_rt::time::Instant;
+use ph_rt::time::{Instant, SystemTime, UNIX_EPOCH};
 use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::protocols;
@@ -96,8 +96,24 @@ pub struct Exchange {
     /// The budget ended first, so another exchange has to follow now.
     #[serde(skip)]
     pub paused: bool,
+    /// The time since the last exchange that moved an operation. It counts over
+    /// restarts.
+    #[serde(skip)]
+    pub quiet: Duration,
 }
 impl Exchange {
+    /// Note in the channel whether something moved. Save it after this.
+    fn note_change(&mut self, ch: &mut Channel) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
+        if self.received + self.pushed > 0 {
+            ch.changed_at = Some(now);
+        }
+        // Somebody can set the clock back.
+        let changed = ch.changed_at.map_or(now, |at| at.min(now));
+        ch.changed_at = Some(changed);
+        self.quiet = Duration::from_millis((now - changed) as u64);
+        Ok(())
+    }
     fn describe(&mut self, ch: &Channel) {
         self.pending = ch.unsettled();
         self.held = ch.holds.len();
@@ -357,6 +373,17 @@ impl SyncManager {
         result
     }
 
+    /// Whether something waits for the peer, for example an edit after the last
+    /// exchange. This asks only the store.
+    pub async fn has_news(&self, remote: &Remote) -> Result<bool> {
+        let _guard = self.lock(&Role::Request.key(&remote.id)).await;
+        let (_, Some(mut ch)) = self.maybe(Role::Request, &remote.id).await? else {
+            return Ok(true);
+        };
+        self.derive_pending(&mut ch).await?;
+        Ok(!ch.catch_up.is_empty() || ch.outbox.iter().any(|p| !p.taken))
+    }
+
     /// First exchange after opening a saved profile or restoring a backup.
     /// A previously negotiated peer may have progressed beyond that image.
     /// In that case restart on a new empty transport channel, keeping the
@@ -411,6 +438,7 @@ impl SyncManager {
             // document that the peer never confirms.
             let waits = awaiting > ch.progress.acknowledged;
             if heard && !waits && budget.spent() {
+                result.note_change(&mut ch)?;
                 self.save(&mut ch, Commit::default()).await?;
                 result.paused = true;
                 result.describe(&ch);
@@ -576,6 +604,7 @@ impl SyncManager {
                 continue;
             }
             ch.settle_offers();
+            result.note_change(&mut ch)?;
             self.save(&mut ch, Commit::default()).await?;
             result.describe(&ch);
             return Ok(result);

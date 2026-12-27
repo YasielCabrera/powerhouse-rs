@@ -103,6 +103,9 @@ pub struct SyncReport {
     #[serde(flatten)]
     pub operations: Exchange,
     pub attachments: TransferReport,
+    /// Files are still on their way. The next exchange tells how they ended.
+    #[serde(skip)]
+    pub transferring: bool,
 }
 impl std::ops::Deref for SyncReport {
     type Target = Exchange;
@@ -170,6 +173,7 @@ impl PeerSession {
             .sync_within(&self.remote, &self.transport, timeout, budget)
             .await?;
         let service = self.attachments.as_ref();
+        let mut transferring = false;
         let attachments = if let Some(service) = service.filter(|_| !operations.paused) {
             let channel = self
                 .manager
@@ -200,10 +204,13 @@ impl PeerSession {
                     *transfers = None;
                     report?.context("the transfers were stopped")??
                 }
-                _ => TransferReport {
-                    pending: 1,
-                    ..Default::default()
-                },
+                _ => {
+                    transferring = true;
+                    TransferReport {
+                        pending: 1,
+                        ..Default::default()
+                    }
+                }
             }
         } else {
             TransferReport::default()
@@ -211,6 +218,7 @@ impl PeerSession {
         Ok(SyncReport {
             operations,
             attachments,
+            transferring,
         })
     }
 }

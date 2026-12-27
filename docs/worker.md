@@ -246,6 +246,18 @@ An object has one alarm. The platform wakes the object at its time, also after t
 - If the server does not start, for example because of a wrong secret, a waiting alarm tries again every 10 minutes.
 - An edit that comes alone changes the alarm twice. The platform counts each change as a written row.
 
+### Other Switchboards
+
+The server exchanges documents with [other servers](operations.md#enroll-a-client-and-synchronize-a-private-drive) as a native one does, also with another Worker: with each peer in `peers`, with the drives in `node.drives` that have a `remote`, and with those of `addRemoteDrive`.
+
+- **A quiet peer waits longer.** After an exchange with changes, the next one comes after `peers[].intervalMs`, 2 seconds by default. Without changes, the pause is as long as the time since the last change. So it doubles, up to `peers[].idleMs`, one minute by default. The object sleeps in between. Attached files that are still missing do not wait for this pause. An edit on the other server can need this time to arrive here. Set a smaller `idleMs` if that is too long, but an object that never rests for 10 seconds never sleeps, and the platform counts all of that time.
+- **An edit here goes out at once**, also in a pause. More edits within `intervalMs` leave together. An edit of a document that the peer does not get changes nothing.
+- **Each start asks each peer once**, for example when a request wakes the object, unless the peer did not answer before.
+- **At most four exchanges run at the same time.** The others wait for a place.
+- **A server that does not answer holds up nothing.** This server starts and works without it, and tries again like [other work after an error](#the-alarm): after 10 seconds, and then after twice as long each time, up to an hour. A start or an edit does not shorten this pause.
+- **The configuration needs the compatibility flag `global_fetch_strictly_public`**, which `ph-rs cloud init` writes. Without it, a Worker cannot reach another one in the same zone, for example two under one `workers.dev` name. The log then names the error 1042. The same error comes when no Worker runs at the address.
+- A start is no news for the peers. They negotiate again only after `ph-rs restore`, or a change of the version, the models, the replay rules or the limit for a request.
+
 ### Workflows
 
 [Workflows](operations.md#run-the-first-workflow) run in the object, with their schedules, pauses, retries, webhooks and approvals. They need no request: the [alarm](#the-alarm) wakes the object for the next one.
@@ -584,7 +596,7 @@ The other tests look inside the object:
 - [edit.mjs](../crates/ph-worker/tests/edit.mjs) creates, edits and reads a document, also after a restart.
 - [models.mjs](../crates/ph-worker/tests/models.mjs) runs the [model cases](../contracts/models) with models in Rust, WebAssembly and JavaScript and compares their hashes. It also has reducers that never end or fill the memory.
 - [crash.mjs](../crates/ph-worker/tests/crash.mjs) kills the process 20 times while edits arrive, and 200 times each night. No accepted edit is lost, and none is there twice.
-- [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
+- [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow. It also lets one Worker follow another one that is away at first, with a quiet time and many edits.
 - [workflows.mjs](../crates/ph-worker/tests/workflows.mjs) runs a schedule without a request, a run with a delay over five kills, the page of an approval after a sleep, and requests that wait for their run. Some of these tests run with a faster clock.
 - [pieces.mjs](../crates/ph-worker/tests/pieces.mjs) runs a trigger that polls over a sleep and kills, and ends the object during calls with an effect outside. [Another script](../interop/pieces.mjs) runs [published pieces](packages.md#pieces-in-a-worker). It needs the network, so CI does not run it.
 - [archive.mjs](../crates/ph-worker/tests/archive.mjs) moves a store from a native server into an object and back, and compares every line. Kills, lost answers and wrong archives come in between.
