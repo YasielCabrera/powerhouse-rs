@@ -41,6 +41,7 @@ ph-packages = { path = "../ph-packages", features = ["quickjs"] }
 ph-runtime = { path = "../ph-runtime", default-features = false }
 ph-store-object = { path = "../ph-store-object" }
 ph-switchboard = { path = "../ph-switchboard", default-features = false }
+ph-sync = { path = "../ph-sync" }
 ph-wire = { path = "../ph-wire" }
 send_wrapper = { version = "0.6", features = ["futures"] }
 tower = { version = "0.5", features = ["util"] }

@@ -21,6 +21,7 @@ use ph_switchboard::{
     Embedded, Parts, Services, Variables,
     archive::{Fill, Filled, GiveUp, filling},
 };
+use ph_sync::SyncManager;
 use send_wrapper::SendWrapper;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
@@ -42,6 +43,7 @@ const START: &[&str] = &[
     // The packages of the deployment. An uploaded one has other entries too.
     "runtime.packages",
     "switchboard.authorization",
+    "sync.manifest",
 ];
 
 /// Close the store and end the object. Its next start is a [`Restore`].
@@ -215,7 +217,8 @@ impl Fill for Archive {
         while !reader.is_ended() {
             // Each page is a transaction, and the store lets others go on between
             // them.
-            let page = ph_store::Export::next(&mut reader).await?;
+            let mut page = ph_store::Export::next(&mut reader).await?;
+            page.lines.retain(|line| !SyncManager::is_manifest(line));
             let place = serde_json::to_value(reader.place())?;
             import.add_noted(page.lines, place).await?;
             if let Some(head) = page.head {

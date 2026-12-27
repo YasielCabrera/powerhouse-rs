@@ -319,3 +319,25 @@ async fn a_request_does_not_wait_for_one_that_nobody_polls() -> Result<()> {
     next.await.context("it waits forever")??;
     left.await
 }
+
+/// Each start of either version would else be news for all peers, and a peer
+/// that reaches both in turns would negotiate without an end.
+#[tokio::test]
+async fn two_versions_with_one_store_announce_the_same_manifest() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let key = common::memory(ph_examples::registry()?)?.identity().clone();
+    let start = async |models| {
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let reactor = common::builder(models).store(Member::of(&store));
+        let reactor = reactor.identity(key.clone()).build()?;
+        let auth = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], false);
+        let host = Host::new(reactor, auth, Credentials::default());
+        host.sync.join().await?;
+        anyhow::Ok(host.sync.manifest().clone())
+    };
+    let old = start(ph_examples::registry()?).await?;
+    let new = start(ph_sdk::Registry::new()).await?;
+    ensure!(old == new, "the upgrade is news");
+    ensure!(start(ph_examples::registry()?).await? == old);
+    Ok(())
+}
