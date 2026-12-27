@@ -71,6 +71,7 @@ impl Bench {
             error: None,
         })
     }
+    /// The widgets of the next frame, from the top to the bottom.
     fn frame(&mut self, events: Vec<Event>) -> Vec<(accesskit::NodeId, Node)> {
         while let Ok(update) = self.session.updates.try_recv() {
             match update {
@@ -103,7 +104,11 @@ impl Bench {
             CentralPanel::default().show(ui, |ui| editor.show(ui, &ctx));
         });
         output.textures_delta.clear();
-        output.platform_output.accesskit_update.unwrap().nodes
+        let mut nodes = output.platform_output.accesskit_update.unwrap().nodes;
+        let top = |node: &Node| node.bounds().map_or(f64::MAX, |place| place.y0);
+        // They come in any order.
+        nodes.sort_by(|(_, a), (_, b)| top(a).total_cmp(&top(b)));
+        nodes
     }
     fn click(&mut self, at: impl Fn(&Node) -> bool) -> Result<()> {
         let nodes = self.frame(vec![]);
@@ -124,7 +129,7 @@ impl Bench {
         }
         Ok(())
     }
-    /// Put this text into the only field.
+    /// Put this text into the first field.
     fn write(&mut self, text: &str) -> Result<()> {
         self.click(is_field)?;
         self.frame(vec![Event::Key {
@@ -137,7 +142,7 @@ impl Bench {
         self.frame(vec![Event::Text(text.into())]);
         Ok(())
     }
-    /// What the only field has.
+    /// What the first field has.
     fn field(&mut self) -> Option<String> {
         let nodes = self.frame(vec![]);
         let field = nodes.iter().find(|(_, node)| is_field(node))?;
