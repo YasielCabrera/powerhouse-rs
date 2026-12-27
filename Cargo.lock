@@ -6024,6 +6024,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "web-time",
  "windows-sys 0.61.2",
 ]
