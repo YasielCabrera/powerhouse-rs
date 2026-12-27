@@ -727,6 +727,9 @@ impl Store for GuardedStore {
             None => read.await,
         }
     }
+    async fn purge_rest(&self) -> Result<bool> {
+        self.backend.purge_rest().await
+    }
     async fn now_ms(&self) -> Result<u64> {
         self.backend.now_ms().await
     }

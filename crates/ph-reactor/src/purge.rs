@@ -129,23 +129,27 @@ impl Reactor {
         let mut entries = BTreeMap::<String, PurgeCandidate>::new();
         let mut closed = Vec::new();
         let mut live = BTreeSet::new();
-        for row in self.entries(HEAD).await? {
-            let head: Head = serde_json::from_value(row.value)?;
-            let doc = head.document;
-            let id = &doc.header.id;
-            let entry = entries.entry(id.clone()).or_default();
-            entry.document_type.clone_from(&doc.header.document_type);
-            entry.live |= !doc.deleted();
-            entry.operation_count += doc.revisions.values().map(|v| u64::from(*v)).sum::<u64>();
-            for group in head.groups {
-                entries
-                    .entry(group)
-                    .or_default()
-                    .group_referencers
-                    .insert(id.clone());
-            }
-            if !doc.deleted() {
-                live.insert(row.key);
+        self.verify_profile().await?;
+        let mut after = Some(String::new());
+        while let Some(page) = self.next_entries(HEAD, &mut after).await? {
+            for row in page {
+                let head: Head = serde_json::from_value(row.value)?;
+                let doc = head.document;
+                let id = &doc.header.id;
+                let entry = entries.entry(id.clone()).or_default();
+                entry.document_type.clone_from(&doc.header.document_type);
+                entry.live |= !doc.deleted();
+                entry.operation_count += doc.revisions.values().map(|v| u64::from(*v)).sum::<u64>();
+                for group in head.groups {
+                    entries
+                        .entry(group)
+                        .or_default()
+                        .group_referencers
+                        .insert(id.clone());
+                }
+                if !doc.deleted() {
+                    live.insert(row.key);
+                }
             }
         }
         for (_, link) in self.all_incoming().await? {
@@ -196,11 +200,33 @@ impl Reactor {
         Ok(())
     }
     pub async fn purge_with(&self, id: &str, options: PurgeOptions) -> Result<PurgeRecord> {
+        let record = self.purge_in_pages(id, options).await?;
+        self.finish_purges().await?;
+        Ok(record)
+    }
+    /// The first step of a purge, for a host whose passes are short. The
+    /// document is then gone for everybody. The store can still have rows of a
+    /// long one, so call [`ph_store::Store::purge_rest`] until it is false.
+    pub async fn purge_in_pages(&self, id: &str, options: PurgeOptions) -> Result<PurgeRecord> {
         validate_name(&options.request_id)?;
         self.erase(id, &options, None).await
     }
+    /// Delete all rows that purges left.
+    pub async fn finish_purges(&self) -> Result<()> {
+        while self.store().purge_rest().await? {}
+        Ok(())
+    }
+    /// Leave them to the background work of this host.
+    pub fn purge_later(&self) {
+        self.0.purges.notify_one();
+    }
+    /// Ends when a purge left rows for the background work.
+    pub async fn purge_waits(&self) {
+        self.0.purges.notified().await;
+    }
     /// Only a trusted host calls this method after verifying the channel and
     /// pinning the authority. A receiver may be missing the delete or genesis.
+    /// Then call [`Reactor::finish_purges`] or [`Reactor::purge_later`].
     pub async fn accept_marker(
         &self,
         id: &str,
@@ -217,19 +243,13 @@ impl Reactor {
                 .is_some_and(|key| authorities.contains(key)),
             "UntrustedPurgeAuthorityError"
         );
-        let mut collections = BTreeSet::new();
-        collections.insert(drive.to_owned());
-        self.erase(
-            id,
-            &PurgeOptions::default(),
-            Some(PurgeRecord {
-                ordinal: 0,
-                marker: operation.clone(),
-                source_peer: Some(channel.to_owned()),
-                collections,
-            }),
-        )
-        .await
+        let record = PurgeRecord {
+            ordinal: 0,
+            marker: operation.clone(),
+            source_peer: Some(channel.to_owned()),
+            collections: BTreeSet::from([drive.to_owned()]),
+        };
+        self.erase(id, &PurgeOptions::default(), Some(record)).await
     }
     /// Take a marker from a store that the operator moves here. The operator
     /// trusts that store, so no authority is pinned. `drives` are the ones that
@@ -247,7 +267,10 @@ impl Reactor {
             source_peer: None,
             collections: drives,
         };
-        self.erase(id, &PurgeOptions::default(), Some(record)).await
+        let options = PurgeOptions::default();
+        let record = self.erase(id, &options, Some(record)).await?;
+        self.finish_purges().await?;
+        Ok(record)
     }
     async fn erase(
         &self,
@@ -361,51 +384,54 @@ impl Reactor {
         let mut historical = BTreeMap::<String, BTreeSet<String>>::new();
         let mut index = Index::new(self);
         let mut branches = vec![];
-        for entry in self.entries(HEAD).await? {
-            let head: Head = serde_json::from_value(entry.value)?;
-            let doc = &head.document;
-            let other = &doc.header.id;
-            if !doc.deleted() {
-                live.insert(entry.key.clone());
-            }
-            if other != id {
-                if local {
-                    ensure!(
-                        !head.groups.contains(id),
-                        Fault::GROUP_IN_USE.because(other.to_string())
-                    );
+        let mut after = Some(String::new());
+        while let Some(page) = self.next_entries(HEAD, &mut after).await? {
+            for entry in page {
+                let head: Head = serde_json::from_value(entry.value)?;
+                let doc = &head.document;
+                let other = &doc.header.id;
+                if !doc.deleted() {
+                    live.insert(entry.key.clone());
                 }
-                continue;
-            }
-            ensure!(
-                !local || doc.deleted(),
-                Fault::DOCUMENT_NOT_DELETED.because("delete all branches before purge")
-            );
-            applied_deletion |= doc.ready() && !doc.deleted();
-            kind = Some(doc.header.document_type.clone());
-            head.index_references(&mut batch, true);
-            self.purge_keyframes(&doc.key(), &mut batch).await?;
-            self.purge_links(doc, &mut batch).await?;
-            self.0.contents.forget(&entry.key);
-            index.purge(doc, &mut batch).await?;
-            branches.push(doc.header.branch.clone());
-            count += doc.revisions.values().map(|n| u64::from(*n)).sum::<u64>();
-            let q = self.store().get(QUEUE, &entry.key).await?;
-            ensure!(q.value.is_none(), "PurgeBusyError: pending writes");
-            batch
-                .guard(QUEUE, &entry.key, q.revision)
-                .guard(HEAD, &entry.key, entry.revision)
-                .delete(HEAD, &entry.key)
-                .delete(ACCOUNTS, &entry.key)
-                .delete(UNNAMED, &entry.key)
-                .delete(VIEW, &entry.key);
-            let slug = DocumentKey::new(&doc.header.slug, &doc.header.branch).storage_key();
-            let (rev, bound) = self.record::<String>(SLUG, &slug).await?;
-            if bound.as_deref() == Some(id) {
-                batch.guard(SLUG, &slug, rev).delete(SLUG, &slug);
-            }
-            if doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE {
-                self.purge_members(id, &mut batch).await?;
+                if other != id {
+                    if local {
+                        ensure!(
+                            !head.groups.contains(id),
+                            Fault::GROUP_IN_USE.because(other.to_string())
+                        );
+                    }
+                    continue;
+                }
+                ensure!(
+                    !local || doc.deleted(),
+                    Fault::DOCUMENT_NOT_DELETED.because("delete all branches before purge")
+                );
+                applied_deletion |= doc.ready() && !doc.deleted();
+                kind = Some(doc.header.document_type.clone());
+                head.index_references(&mut batch, true);
+                self.purge_keyframes(&doc.key(), &mut batch).await?;
+                self.purge_links(doc, &mut batch).await?;
+                self.0.contents.forget(&entry.key);
+                index.purge(doc, &mut batch).await?;
+                branches.push(doc.header.branch.clone());
+                count += doc.revisions.values().map(|n| u64::from(*n)).sum::<u64>();
+                let q = self.store().get(QUEUE, &entry.key).await?;
+                ensure!(q.value.is_none(), "PurgeBusyError: pending writes");
+                batch
+                    .guard(QUEUE, &entry.key, q.revision)
+                    .guard(HEAD, &entry.key, entry.revision)
+                    .delete(HEAD, &entry.key)
+                    .delete(ACCOUNTS, &entry.key)
+                    .delete(UNNAMED, &entry.key)
+                    .delete(VIEW, &entry.key);
+                let slug = DocumentKey::new(&doc.header.slug, &doc.header.branch).storage_key();
+                let (rev, bound) = self.record::<String>(SLUG, &slug).await?;
+                if bound.as_deref() == Some(id) {
+                    batch.guard(SLUG, &slug, rev).delete(SLUG, &slug);
+                }
+                if doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE {
+                    self.purge_members(id, &mut batch).await?;
+                }
             }
         }
         index.finish(&mut batch).await?;

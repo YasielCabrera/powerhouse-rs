@@ -43,6 +43,10 @@ pub const SQLITE_MIGRATIONS: &[Migration] = &[
         "0004_analytics_rows",
         include_str!("../migrations/sqlite/0004_analytics_rows.sql"),
     ),
+    Migration::new(
+        "0005_purges_in_pages",
+        include_str!("../migrations/sqlite/0005_purges_in_pages.sql"),
+    ),
 ];
 
 // Each build has only some of the adapters.
@@ -275,11 +279,17 @@ const LOCKED_HEAD: &str = "SELECT head,version FROM ph_store_clock WHERE singlet
 /// Entries that a visit holds in memory at once.
 const VISIT: usize = 1000;
 
+/// The rows of operations that one transaction of a purge deletes.
+const PURGE_PAGE: u32 = 500;
+
+/// The operations, without those that a purge has yet to delete. The list of
+/// these purges is almost always empty, and then it costs no row.
 macro_rules! events {
     ($rest:literal) => {
         concat!(
             "SELECT ordinal,document_id,branch,scope,stream_index,operation_id,payload,source_peer
-             FROM ph_store_events",
+             FROM ph_store_events WHERE document_id NOT IN
+             (SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges')",
             $rest
         )
     };
@@ -324,7 +334,7 @@ pub(crate) async fn migrate<S: Session>(s: &mut S) -> Result<()> {
     }
     for sql in [
         "SELECT namespace,entry_key,revision,payload FROM ph_store_kv WHERE 1=0",
-        events!(" WHERE 1=0"),
+        events!(" AND 1=0"),
         "SELECT document_id FROM ph_store_purges WHERE 1=0",
     ] {
         s.rows(Statement::new(sql)).await?;
@@ -532,7 +542,7 @@ pub(crate) async fn stream<S: Session>(
     stream.validate()?;
     let statement = Statement::fixed(
         events!(
-            " WHERE document_id=$1 AND branch=$2 AND scope=$3 AND stream_index >= $4
+            " AND document_id=$1 AND branch=$2 AND scope=$3 AND stream_index >= $4
              ORDER BY stream_index LIMIT $5"
         ),
         [
@@ -558,7 +568,7 @@ pub(crate) async fn document<S: Session>(
     validation::page(after, limit)?;
     let statement = Statement::fixed(
         events!(
-            " WHERE document_id=$1 AND branch=$2 AND ordinal > $3
+            " AND document_id=$1 AND branch=$2 AND ordinal > $3
              ORDER BY ordinal LIMIT $4"
         ),
         [
@@ -587,7 +597,11 @@ pub(crate) async fn has_operations<S: Session>(
         .filter(|id| validation::operation_id(id).is_ok())
         .collect::<Vec<_>>();
     for list in S::DIALECT.lists(&ids, |id| id.len()) {
-        let mut statement = Statement::new("SELECT 1 FROM ph_store_events WHERE document_id=");
+        let mut statement = Statement::new(
+            "SELECT 1 FROM ph_store_events WHERE document_id NOT IN
+             (SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges')
+             AND document_id=",
+        );
         statement
             .bind(id)
             .push(" AND branch=")
@@ -605,7 +619,7 @@ pub(crate) async fn has_operations<S: Session>(
 pub(crate) async fn feed<S: Session>(s: &mut S, after: u64, limit: u32) -> Result<Vec<Event>> {
     validation::page(after, limit)?;
     let statement = Statement::fixed(
-        events!(" WHERE ordinal > $1 ORDER BY ordinal LIMIT $2"),
+        events!(" AND ordinal > $1 ORDER BY ordinal LIMIT $2"),
         [(after as i64).into(), limit.into()],
     );
     events(s, statement).await
@@ -631,7 +645,7 @@ pub(crate) async fn collection<S: Session>(
     let mut found = Vec::new();
     let mut upper = through;
     for list in &lists {
-        let mut statement = Statement::new(events!(" WHERE branch="));
+        let mut statement = Statement::new(events!(" AND branch="));
         statement
             .bind(branch)
             .push(" AND ordinal > ")
@@ -664,7 +678,7 @@ pub(crate) async fn events_at<S: Session>(s: &mut S, ordinals: &[u64]) -> Result
         .collect::<Vec<_>>();
     let mut found = Vec::with_capacity(positions.len());
     for list in S::DIALECT.lists(&positions, |_| 20) {
-        let mut statement = Statement::new(events!(" WHERE ordinal"));
+        let mut statement = Statement::new(events!(" AND ordinal"));
         statement
             .within(S::DIALECT, list)?
             .push(" ORDER BY ordinal");
@@ -791,6 +805,9 @@ pub(crate) async fn write<S: Session>(
         .collect::<Vec<_>>();
     let new_head = (head != receipt.head).then_some(receipt.head);
     write_rows(s, &records, &events, &batch.purges, new_head).await?;
+    for id in &batch.purges {
+        purge_page(s, id).await?;
+    }
     // Two parameters for each, and an index looks up every pair.
     for chunk in batch.forgotten.chunks(S::DIALECT.rows(2)) {
         let mut q = Statement::new("DELETE FROM ph_store_kv WHERE ");
@@ -854,12 +871,6 @@ async fn write_rows<S: Session>(
         q.values(chunk, |id| [id.as_str().into()]);
         q.push(" ON CONFLICT(document_id) DO NOTHING");
         s.rows(q).await?;
-        let mut q = Statement::new("DELETE FROM ph_store_events WHERE document_id IN (");
-        q.separated(chunk, |q, id| {
-            q.bind(id.as_str());
-        });
-        q.push(")");
-        s.rows(q).await?;
     }
     if let Some(head) = new_head {
         s.rows(Statement::fixed(
@@ -871,12 +882,52 @@ async fn write_rows<S: Session>(
     Ok(())
 }
 
+/// Delete the first rows of a purged document. While others can be left,
+/// `store.purges` has a row for it, which hides them from every reader. So a
+/// program that ends between two pages goes on with the rows that are there.
+///
+/// An archive of old operations outside of these tables joins the purge here:
+/// its row in this namespace may go only after its copies are gone.
+async fn purge_page<S: Session>(s: &mut S, id: &str) -> Result<()> {
+    // The order of the index, so that a page reads only its own rows.
+    let page = Statement::fixed(
+        "DELETE FROM ph_store_events WHERE ordinal IN (
+             SELECT ordinal FROM ph_store_events WHERE document_id=$1
+             ORDER BY branch,ordinal LIMIT $2
+         ) RETURNING ordinal",
+        [id.into(), PURGE_PAGE.into()],
+    );
+    let more = s.rows(page).await?.len() == PURGE_PAGE as usize;
+    let mark = if more {
+        "INSERT INTO ph_store_kv(namespace,entry_key,revision,payload)
+         VALUES('store.purges',$1,1,'true') ON CONFLICT(namespace,entry_key) DO NOTHING"
+    } else {
+        "DELETE FROM ph_store_kv WHERE namespace='store.purges' AND entry_key=$1"
+    };
+    s.rows(Statement::fixed(mark, [id.into()])).await?;
+    Ok(())
+}
+
+/// One more page of a purge that has rows left. False if there is none. The
+/// caller holds the transaction of a writer.
+pub(crate) async fn purge_rest<S: Session>(s: &mut S) -> Result<bool> {
+    let left = Statement::new(
+        "SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges'
+         ORDER BY entry_key LIMIT 1",
+    );
+    let Some(mut row) = s.first(left).await? else {
+        return Ok(false);
+    };
+    purge_page(s, &row.name(0)?).await?;
+    Ok(true)
+}
+
 /// The caller holds a transaction, so that all tables show the same commit.
 pub(crate) async fn export<S: Session>(s: &mut S) -> Result<Snapshot> {
     let head = head(s).await?;
     let records = Statement::new(
         "SELECT namespace,entry_key,revision,payload
-         FROM ph_store_kv ORDER BY namespace,entry_key",
+         FROM ph_store_kv WHERE namespace<>'store.purges' ORDER BY namespace,entry_key",
     );
     let records = s.rows(records.payload(3)).await?;
     let records = records

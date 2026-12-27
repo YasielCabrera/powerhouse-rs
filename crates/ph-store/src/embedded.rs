@@ -350,6 +350,11 @@ impl<S: Sql> Store for EmbeddedStore<S> {
             })
         })
     }
+    async fn purge_rest(&self) -> Result<bool> {
+        let mut session = self.session().await;
+        self.work.fetch_add(COMMIT, Relaxed);
+        self.transaction(|| at_once(engine::purge_rest(&mut session)))
+    }
     async fn export(&self) -> Result<Snapshot> {
         let mut session = self.session().await;
         self.transaction(|| at_once(engine::export(&mut session)))

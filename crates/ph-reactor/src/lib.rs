@@ -304,6 +304,8 @@ struct Inner {
     contents: contents::Recent,
     careful: Option<careful::Careful>,
     erasure: std::sync::OnceLock<Arc<dyn Erasure>>,
+    /// See [`Reactor::purge_waits`].
+    purges: tokio::sync::Notify,
 }
 
 pub struct Builder {
@@ -388,6 +390,7 @@ impl Builder {
                 contents: Default::default(),
                 careful: self.restarts.map(careful::Careful::new),
                 erasure: Default::default(),
+                purges: Default::default(),
             }),
             Arc::new(LocalAuthor {
                 identity: self.identity.unwrap_or_else(Identity::ephemeral),
@@ -526,18 +529,28 @@ impl Reactor {
     }
     async fn entries(&self, namespace: &str) -> Result<Vec<Entry>> {
         self.verify_profile().await?;
-        let mut result: Vec<Entry> = vec![];
-        loop {
-            let page = self
-                .store()
-                .scan(namespace, "", result.last().map(|e| e.key.as_str()), 512)
-                .await?;
-            let done = page.len() < 512;
+        let (mut result, mut after) = (vec![], Some(String::new()));
+        while let Some(page) = self.next_entries(namespace, &mut after).await? {
             result.extend(page);
-            if done {
-                return Ok(result);
-            }
         }
+        Ok(result)
+    }
+    /// The entries of a namespace in parts, because all of them can be more
+    /// than the memory. `after` begins with an empty key.
+    async fn next_entries(
+        &self,
+        namespace: &str,
+        after: &mut Option<String>,
+    ) -> Result<Option<Vec<Entry>>> {
+        const PAGE: usize = 512;
+        let Some(from) = after.take() else {
+            return Ok(None);
+        };
+        let page = self.store().scan(namespace, "", Some(&from), PAGE as u32);
+        let page = page.await?;
+        let last = page.last().filter(|_| page.len() == PAGE);
+        *after = last.map(|entry| entry.key.clone());
+        Ok(Some(page))
     }
     /// The type of a stored document that is not deleted. This does not ask who
     /// may read the document, so do not pass the answer on to a caller.

@@ -382,10 +382,18 @@ impl Privacy {
                     Ok(false) => {
                         let purges = [ItemStatus::Purging, ItemStatus::Failed];
                         turn.purging |= purges.contains(&item.status);
-                        self.held(lease, self.step(&req, item, now)).await?
+                        self.held(lease, self.step(&req, item, now, budget)).await?
                     }
                     Err(error) => Err(error),
                 };
+                if matches!(&step, Ok(Some(step)) if step.unfinished) {
+                    // The next pass goes on with the same document.
+                    let name = (req.request_id.clone(), item.document_id.clone());
+                    turn.done.remove(&name);
+                    turn.purging = false;
+                    spent = true;
+                    continue;
+                }
                 let at = millis_iso(self.now().await?)?;
                 let id = item.document_id.clone();
                 let item = &mut req.items[index];
@@ -496,6 +504,7 @@ impl Privacy {
         req: &ErasureRequest,
         item: &ErasureItem,
         now: i64,
+        budget: &Budget,
     ) -> Result<Option<Step>> {
         let id = &item.document_id;
         let sync = &self.host.sync;
@@ -524,12 +533,32 @@ impl Privacy {
                     max_operations: self.options.max_purge_operations,
                     allow_large: item.allow_large,
                 };
-                // A lost commit reply is ambiguous. Re-entering purge_with
-                // first checks for a committed marker.
+                // A lost commit reply is ambiguous. Re-entering the purge first
+                // checks for a committed marker.
                 let limit = Duration::from_millis(self.options.purge_timeout_ms);
-                let marker = ph_rt::time::timeout(limit, self.host.reactor.purge_with(id, options))
+                let reactor = &self.host.reactor;
+                let purge = async {
+                    let marker = reactor.purge_in_pages(id, options).await?;
+                    // Nobody sees the document any more. Its operations go in
+                    // pages, and the store knows which ones are left.
+                    while reactor.store().purge_rest().await? {
+                        budget.item();
+                        budget.rows(PURGE_ROWS);
+                        if budget.spent() {
+                            return Ok(None);
+                        }
+                    }
+                    anyhow::Ok(Some(marker))
+                };
+                let marker = ph_rt::time::timeout(limit, purge)
                     .await
                     .context("PurgeTimeoutError")??;
+                let Some(marker) = marker else {
+                    return Ok(Some(Step {
+                        unfinished: true,
+                        ..Step::new(item.status, vec![])
+                    }));
+                };
                 sync.scrub_purged(id).await?;
                 let detail = json!({"markerOrdinal":marker.ordinal});
                 Ok(Some(Step {
@@ -650,6 +679,8 @@ impl Privacy {
 
 const AWAITING: &str = "awaiting delete acknowledgement";
 const LONGEST_DELAY_MS: u64 = 6 * 60 * 60_000;
+/// About the rows of one page of a purge, for the budget.
+const PURGE_ROWS: usize = 500;
 
 /// The erasure in passes. In one turn, each item takes at most one step.
 pub(crate) struct Erasure {
@@ -745,6 +776,8 @@ struct Step {
     waits: Option<&'static str>,
     marker: Option<u64>,
     events: Vec<(&'static str, Value)>,
+    /// The budget ended in the middle of the step.
+    unfinished: bool,
 }
 impl Step {
     fn new(status: ItemStatus, events: Vec<(&'static str, Value)>) -> Self {
@@ -753,6 +786,7 @@ impl Step {
             waits: None,
             marker: None,
             events,
+            unfinished: false,
         }
     }
 }

@@ -228,6 +228,27 @@ async fn long_lists_of_names_fit_into_statements() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_purge_deletes_pages_of_500_rows() -> Result<()> {
+    let (host, store) = open().await;
+    let mut batch = Commit::default();
+    for index in 0..1200 {
+        batch.append(common::append("doc", "main", "global", index));
+    }
+    store.commit(batch).await?;
+    let mut purge = Commit::default();
+    store.commit(purge.purge("doc").clone()).await?;
+    let mut left = vec![host.count("ph_store_events")];
+    // The next program of the host finds the place in the database.
+    let store = EmbeddedStore::open(host.clone())?;
+    while store.purge_rest().await? {
+        left.push(host.count("ph_store_events"));
+    }
+    assert_eq!(left, [700, 200, 0]);
+    assert_eq!(host.count("ph_store_kv"), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_later_version_is_refused_and_kept() -> Result<()> {
     let (host, store) = open().await;
     host.change("UPDATE ph_store_clock SET version=99");

@@ -703,6 +703,10 @@ impl SyncManager {
             receipt.rejected += rows;
             return Ok(());
         }
+        match self.waiting {
+            Some(_) => self.reactor.purge_later(),
+            None => self.reactor.finish_purges().await?,
+        }
         self.discard(state, Some(id)).await?;
         state.quarantined.remove(id);
         state.rejected.remove(id);
