@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::{Context, bail, ensure};
 use futures::future::BoxFuture;
-use ph_extensions::CancellationToken;
+use ph_extensions::{CancellationToken, PieceProcess};
 use ph_rt::{duty::Changes, time::Instant};
 use ph_sdk::reactor::{Observation, Observer, is_outage};
 use ph_store::{Lease, Store};
@@ -958,6 +958,15 @@ impl Engine {
         // The answer is all that a built-in step still needs.
         let answered = resumed && record.piece_name == CORE;
         let gone = missing(&record.input, None).filter(|_| !answered);
+        // Nothing was sent while a step waits for its place. So the journal must
+        // not know the attempt yet, or the end of the server makes it unknown.
+        let ready = match &gone {
+            Some(_) => Ok(None),
+            None => {
+                let ready = self.holding(lease, Duration::MAX, block.prepare()).await?;
+                ready.transpose().map(Option::flatten)
+            }
+        };
         // The intent, resolved input and stable key are durable before calling out.
         self.phase("journal.step", self.save(job, lease)).await?;
         let started = Instant::now();
@@ -966,7 +975,8 @@ impl Engine {
             Some(failure) => Err(failure),
             None => {
                 let used = Mutex::new(job.known.clone());
-                let outcome = self.invoke(job, step, block.as_ref(), lease, &used).await;
+                let invoked = self.invoke(job, step, block.as_ref(), ready, lease, &used);
+                let outcome = invoked.await;
                 job.learn(&used.into_inner().unwrap_or_else(|e| e.into_inner()));
                 outcome?
             }
@@ -1142,15 +1152,15 @@ impl Engine {
         job: &Job,
         step: &Step,
         action: &dyn Action,
+        ready: Result<Option<PieceProcess>>,
         lease: &mut Lease,
         used: &Mutex<Known>,
     ) -> Result<std::result::Result<Outcome, Failure>> {
         let run = &job.entry.run;
         let record = &run.steps[job.entry.working.context("missing active step")?];
         // Nothing was sent yet, so this failure is no unknown outcome.
-        let ready = self.holding(lease, Duration::MAX, action.prepare()).await?;
-        let process = match ready.transpose() {
-            Ok(process) => process.flatten(),
+        let process = match ready {
+            Ok(process) => process,
             Err(error) => return Ok(Err(Failure::new("WorkerError", error.to_string()))),
         };
         let now = self.store.now_ms().await?;
