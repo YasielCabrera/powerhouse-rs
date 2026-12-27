@@ -257,3 +257,128 @@ async fn a_package_extends_a_type_of_a_later_one() -> Result<()> {
     }
     Ok(())
 }
+
+const MONEY: &str = "type Money { amount: Int! }";
+/// The schema of the package `shop`, with this type in the main endpoint.
+fn shop(sdl: &str) -> Vec<Arc<dyn Subgraph>> {
+    let sdl = format!("{sdl} extend type Query {{ shopMoney: [Money!]! }}");
+    vec![Arc::new(package("shop", sdl))]
+}
+/// Another package, whose definition of `Money` must be the same.
+fn bank(sdl: &str) -> Arc<dyn Subgraph> {
+    let sdl = format!("{sdl} extend type Query {{ bankMoney: [Money!]! }}");
+    Arc::new(package("bank", sdl))
+}
+/// A start of a server on this store. Returns how many packages it left out.
+async fn start(
+    reactor: &ph_reactor::Reactor,
+    packages: &[Arc<dyn Subgraph>],
+) -> Result<(Api, usize)> {
+    let host = Host::open(reactor.clone());
+    let (api, refused) = ApiBuilder::new(host).build_stored(packages).await?;
+    Ok((api, refused.len()))
+}
+async fn remembered(reactor: &ph_reactor::Reactor) -> Result<Option<Value>> {
+    let record = reactor.store().get("runtime.checked", "schemas").await?;
+    Ok(record.value)
+}
+
+#[tokio::test]
+async fn another_version_of_a_package_is_checked_again() -> Result<()> {
+    let reactor = common::memory(ph_examples::registry()?)?;
+    let mut packages = shop(MONEY);
+    packages.push(bank(MONEY));
+    let (_, refused) = start(&reactor, &packages).await?;
+    ensure!(refused == 0, "both packages fit");
+    let first = remembered(&reactor).await?;
+    ensure!(first.is_some(), "the store has no record of the check");
+
+    // The same start again changes nothing.
+    let (api, _) = start(&reactor, &packages).await?;
+    ask(&api, "", "{ shopMoney { amount } bankMoney { amount } }").await?;
+    ask(&api, "bank", "{ bankMoney { amount } }").await?;
+    ensure!(remembered(&reactor).await? == first, "an equal set changed");
+
+    // A new version has a field more in the type that both define.
+    let other = "type Money { amount: Int! currency: String }";
+    packages[1] = bank(other);
+    let (api, refused) = start(&reactor, &packages).await?;
+    ensure!(refused == 1, "the packages do not fit together any more");
+    ask(&api, "", "{ shopMoney { amount } }").await?;
+    ensure!(
+        remembered(&reactor).await? == first,
+        "a set that does not fit is no good news for the next start"
+    );
+
+    // The other package follows. Everybody gets the text of the new version.
+    packages = shop(other);
+    packages.push(bank(other));
+    let (api, refused) = start(&reactor, &packages).await?;
+    ensure!(refused == 0, "both new versions fit");
+    ask(&api, "", "{ shopMoney { amount currency } }").await?;
+    ensure!(api.source("bank")?.contains("currency"), "an old text");
+    ensure!(remembered(&reactor).await? != first, "a new set is new");
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_models_or_rules_are_checked_again() -> Result<()> {
+    let reactor = common::memory(ph_examples::registry()?)?;
+    let packages = shop(MONEY);
+    start(&reactor, &packages).await?;
+    let first = remembered(&reactor).await?;
+
+    let mut registry = ph_model::Registry::new();
+    for model in ph_examples::registry()?.iter().skip(1) {
+        registry.register(model.clone())?;
+    }
+    let fewer = common::memory(registry)?;
+    start(&fewer, &packages).await?;
+    ensure!(remembered(&fewer).await? != first, "the models count");
+
+    // Another program wrote this record for a set that does not fit.
+    let mut both = packages.clone();
+    both.push(bank("type Money { amount: String }"));
+    let (_, refused) = start(&reactor, &both).await?;
+    ensure!(refused == 1, "a record of another set was used");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_schema_is_built_at_its_first_request() -> Result<()> {
+    /// Counts the reads of its schema.
+    struct Counted(Package, Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait]
+    impl Subgraph for Counted {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn sdl(&self) -> &str {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.sdl()
+        }
+        async fn resolve(&self, ctx: &RequestContext, field: FieldRequest) -> Result<Value> {
+            self.0.resolve(ctx, field).await
+        }
+    }
+    let reactor = common::memory(ph_examples::registry()?)?;
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sdl = format!("{MONEY} type Query {{ shopMoney: [Money!]! }}");
+    let graph = Counted(package("shop", sdl), reads.clone());
+    let packages: Vec<Arc<dyn Subgraph>> = vec![Arc::new(graph)];
+    let count = || reads.swap(0, std::sync::atomic::Ordering::SeqCst);
+
+    start(&reactor, &packages).await?;
+    ensure!(count() == 3, "the digest, its own route and the main one");
+    let (api, _) = start(&reactor, &packages).await?;
+    ensure!(count() == 1, "the second start only needs the digest");
+    ask(&api, "system", "{ __typename }").await?;
+    ensure!(count() == 0, "another route does not need it");
+    for _ in 0..2 {
+        ask(&api, "shop", "{ shopMoney { amount } }").await?;
+    }
+    ensure!(count() == 1, "its route is built once");
+    let unknown = api.execute("nowhere", Identity::default(), "{ a }").await;
+    ensure!(unknown.is_err(), "a route that nobody has");
+    Ok(())
+}

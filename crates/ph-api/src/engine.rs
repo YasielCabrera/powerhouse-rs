@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     pin::Pin,
-    sync::{Arc, Mutex, RwLock, Weak},
+    sync::{Arc, Mutex, OnceLock, RwLock, Weak},
 };
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -76,6 +76,10 @@ pub trait Subgraph: Send + Sync + 'static {
 }
 
 type Lifetimes = BTreeMap<String, ph_sdk::CancellationToken>;
+/// The record of the subgraphs that fit together.
+const CHECKED: &str = "runtime.checked";
+const SCHEMAS: &str = "schemas";
+type Subgraphs = Vec<Arc<dyn Subgraph>>;
 type Graphs = BTreeMap<String, Arc<dyn Subgraph>>;
 #[derive(Clone)]
 pub struct Api {
@@ -129,9 +133,7 @@ impl GraphChange {
 struct Compiled {
     lifetimes: Lifetimes,
     graphs: Graphs,
-    schemas: BTreeMap<String, gql::Schema>,
-    /// The shared types that the schema of a package names.
-    shared: BTreeMap<String, Arc<dyn Subgraph>>,
+    schemas: Arc<Schemas>,
     revision: u64,
 }
 pub struct ApiBuilder {
@@ -164,22 +166,16 @@ impl ApiBuilder {
         self,
         optional: &[Arc<dyn Subgraph>],
     ) -> Result<(Api, Vec<(usize, anyhow::Error)>)> {
-        let Self { host, graphs } = self;
-        let registry = host.reactor.registry();
-        let compile =
-            |graphs| Compiled::new(graphs, 1, Default::default(), &registry, &host.limits);
-        let with = |graphs: &Graphs, more: &[Arc<dyn Subgraph>]| {
-            let mut graphs = graphs.clone();
-            for graph in more {
-                mount(&mut graphs, graph.clone())?;
-            }
-            compile(graphs)
+        let checked = |graphs| {
+            let compiled = self.compile(graphs);
+            compiled.schemas.check().map(|()| compiled)
         };
+        let with = |graphs: &Graphs, more: &[Arc<dyn Subgraph>]| checked(add(graphs, more)?);
         let mut refused = vec![];
-        let compiled = match with(&graphs, optional) {
+        let compiled = match with(&self.graphs, optional) {
             Ok(compiled) => compiled,
             Err(_) => {
-                let mut compiled = compile(graphs)?;
+                let mut compiled = checked(self.graphs.clone())?;
                 for (index, graph) in optional.iter().enumerate() {
                     match with(&compiled.graphs, std::slice::from_ref(graph)) {
                         Ok(next) => compiled = next,
@@ -189,15 +185,78 @@ impl ApiBuilder {
                 compiled
             }
         };
-        let api = Api {
-            host,
+        Ok((self.finish(compiled), refused))
+    }
+    /// As [`ApiBuilder::build_with`], but the store remembers subgraphs that fit
+    /// together. The next start with the same ones then builds the schema of a
+    /// route at its first request.
+    pub async fn build_stored(
+        self,
+        optional: &[Arc<dyn Subgraph>],
+    ) -> Result<(Api, Vec<(usize, anyhow::Error)>)> {
+        let digest = json!(self.digest(optional)?);
+        let store = self.host.reactor.store().clone();
+        if store.get(CHECKED, SCHEMAS).await?.value.as_ref() == Some(&digest) {
+            return Ok((self.build_known(optional)?, vec![]));
+        }
+        let (api, refused) = self.build_with(optional)?;
+        if refused.is_empty() {
+            let mut batch = ph_store::Commit::default();
+            batch.put(CHECKED, SCHEMAS, digest);
+            // Without the record, only the next start takes longer.
+            if let Err(error) = store.commit(batch).await {
+                tracing::warn!("could not remember the check of the schemas: {error:#}");
+            }
+        }
+        Ok((api, refused))
+    }
+    fn build_known(self, optional: &[Arc<dyn Subgraph>]) -> Result<Api> {
+        let compiled = self.compile(add(&self.graphs, optional)?);
+        Ok(self.finish(compiled))
+    }
+    /// Names everything that decides whether these subgraphs fit together: their
+    /// schemas, the installed models, and the rules of this program.
+    fn digest(&self, optional: &[Arc<dyn Subgraph>]) -> Result<String> {
+        let registry = self.host.reactor.registry();
+        let types = crate::shared_types(&registry)?;
+        let graphs = self.graphs.values().chain(optional).map(|graph| {
+            let custom = if graph.shared_types() {
+                crate::shared::custom_fields(&types, graph.as_ref())?
+            } else {
+                vec![]
+            };
+            Ok(json!([
+                graph.name(),
+                graph.sdl(),
+                graph.document_catalog(),
+                graph.shared_types(),
+                custom
+            ]))
+        });
+        let graphs = graphs.collect::<Result<Vec<_>>>()?;
+        ph_wire::digest(&json!([env!("PH_SCHEMA_RULES"), types, graphs]))
+    }
+    fn compile(&self, graphs: Graphs) -> Compiled {
+        let registry = self.host.reactor.registry();
+        let limits = &self.host.limits;
+        Compiled::new(graphs, 1, Default::default(), &registry, limits)
+    }
+    fn finish(self, compiled: Compiled) -> Api {
+        Api {
+            host: self.host,
             compiled: Arc::new(RwLock::new(compiled)),
             updates: Default::default(),
-        };
-        Ok((api, refused))
+        }
     }
 }
 
+fn add(graphs: &Graphs, more: &[Arc<dyn Subgraph>]) -> Result<Graphs> {
+    let mut graphs = graphs.clone();
+    for graph in more {
+        mount(&mut graphs, graph.clone())?;
+    }
+    Ok(graphs)
+}
 fn mount(graphs: &mut Graphs, graph: Arc<dyn Subgraph>) -> Result<()> {
     let name = graph.name();
     validate_route(name)?;
@@ -259,27 +318,33 @@ impl Api {
         let mut graphs = compiled.graphs.values().filter(|graph| graph.holds_state());
         graphs.any(|graph| names.iter().any(|n| graph.custom_field("Subscription", n)))
     }
+    /// The schema of this route. The first request of a route builds it.
     pub fn schema(&self, route: &str) -> Result<gql::Schema> {
-        self.compiled
-            .read()
-            .map_err(|_| anyhow::anyhow!("schema unavailable"))?
-            .schemas
-            .get(route)
-            .cloned()
-            .context("SubgraphNotFoundError")
+        let schemas = self.schemas()?;
+        let schema = schemas.get(route);
+        if let Err(error) = &schema
+            && schemas.built.contains_key(route)
+        {
+            tracing::error!(route, "a schema could not be built: {error:#}");
+        }
+        schema
+    }
+    pub(crate) fn has_route(&self, route: &str) -> bool {
+        let schemas = self.schemas();
+        schemas.is_ok_and(|schemas| schemas.built.contains_key(route))
+    }
+    fn schemas(&self) -> Result<Arc<Schemas>> {
+        let compiled = self.compiled.read();
+        let compiled = compiled.map_err(|_| anyhow::anyhow!("schema unavailable"))?;
+        Ok(compiled.schemas.clone())
     }
     /// Return the source validated at mount time. Reprinting an SDL through
     /// the dynamic registry can lose escaping in quoted deprecation reasons.
     pub fn source(&self, route: &str) -> Result<String> {
-        let compiled = self
-            .compiled
-            .read()
-            .map_err(|_| anyhow::anyhow!("schema unavailable"))?;
-        let graph = compiled
-            .graphs
-            .get(route)
-            .context("SubgraphNotFoundError")?;
-        Ok(match compiled.shared.get(route) {
+        let schemas = self.schemas()?;
+        let graph = schemas.graphs.get(route);
+        let graph = graph.context("SubgraphNotFoundError")?;
+        Ok(match schemas.shared()?.routes.get(route) {
             Some(shared) => format!("{}\n{}", graph.sdl(), shared.sdl()),
             None => graph.sdl().to_owned(),
         })
@@ -399,7 +464,8 @@ impl Api {
             graphs.insert(name, graph);
         }
         let replacement =
-            Compiled::new(graphs, revision + 1, lifetimes, registry, &self.host.limits)?;
+            Compiled::new(graphs, revision + 1, lifetimes, registry, &self.host.limits);
+        replacement.schemas.check()?;
         Ok(GraphChange {
             target: self.compiled.clone(),
             replacement,
@@ -415,57 +481,113 @@ impl Compiled {
         mut lifetimes: Lifetimes,
         registry: &ph_model::Registry,
         limits: &crate::Limits,
-    ) -> Result<Self> {
-        let cost = limits.max_query_cost;
+    ) -> Self {
         lifetimes.retain(|route, _| graphs.contains_key(route));
         for route in graphs.keys() {
             lifetimes.entry(route.clone()).or_default();
         }
-        let mut schemas = BTreeMap::new();
-        let mut shared = BTreeMap::new();
-        // The aggregate has one definition of each type. A model graph
-        // already defines the types of its own model.
-        let (packages, hosted): (Vec<_>, Vec<_>) =
-            graphs.values().cloned().partition(|g| g.shared_types());
-        let mut common = None;
+        let routes = graphs.keys().cloned().chain([String::new()]);
+        let schemas = Arc::new(Schemas {
+            built: routes.map(|route| (route, OnceLock::new())).collect(),
+            graphs: graphs.clone(),
+            lifetimes: lifetimes.clone(),
+            registry: registry.clone(),
+            cost: limits.max_query_cost,
+            shared: OnceLock::new(),
+            building: Mutex::default(),
+        });
+        Self {
+            graphs,
+            lifetimes,
+            schemas,
+            revision,
+        }
+    }
+}
+
+/// The schemas of one set of subgraphs, each from its first use.
+struct Schemas {
+    graphs: Graphs,
+    lifetimes: Lifetimes,
+    registry: ph_model::Registry,
+    cost: u64,
+    shared: OnceLock<SharedTypes>,
+    built: BTreeMap<String, OnceLock<gql::Schema>>,
+    /// Two first requests at the same time need only one build.
+    building: Mutex<()>,
+}
+/// The document types that the subgraphs of packages name.
+#[derive(Default)]
+struct SharedTypes {
+    routes: BTreeMap<String, Arc<dyn Subgraph>>,
+    common: Option<Arc<dyn Subgraph>>,
+}
+impl Schemas {
+    /// Build all of them, to find the ones that do not fit together.
+    fn check(&self) -> Result<()> {
+        let routes = self.graphs.keys().map(String::as_str);
+        for route in routes.chain([""]) {
+            self.get(route)?;
+        }
+        Ok(())
+    }
+    fn get(&self, route: &str) -> Result<gql::Schema> {
+        let built = self.built.get(route).context("SubgraphNotFoundError")?;
+        if let Some(schema) = built.get() {
+            return Ok(schema.clone());
+        }
+        let shared = self.shared()?;
+        let _building = self.building.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(schema) = built.get() {
+            return Ok(schema.clone());
+        }
+        let schema = self.build(route, shared)?;
+        Ok(built.get_or_init(|| schema).clone())
+    }
+    /// The subgraphs of packages, and the others. The aggregate has one
+    /// definition of each type. A model graph already defines the types of its
+    /// own model.
+    fn parts(&self) -> (Subgraphs, Subgraphs) {
+        let graphs = self.graphs.values().cloned();
+        graphs.partition(|graph| graph.shared_types())
+    }
+    fn shared(&self) -> Result<&SharedTypes> {
+        if let Some(shared) = self.shared.get() {
+            return Ok(shared);
+        }
+        let _building = self.building.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(shared) = self.shared.get() {
+            return Ok(shared);
+        }
+        let mut shared = SharedTypes::default();
+        let (packages, hosted) = self.parts();
         if !packages.is_empty() {
-            let types = crate::shared::Shared::new(registry)?;
+            let types = crate::shared::Shared::new(&self.registry)?;
             let mut all = BTreeSet::new();
             for graph in &packages {
                 let names = types.needed(graph.as_ref())?;
                 all.extend(names.iter().cloned());
                 if let Some(source) = types.source(graph.name(), names, std::iter::empty())? {
-                    shared.insert(graph.name().to_owned(), source);
+                    shared.routes.insert(graph.name().to_owned(), source);
                 }
             }
-            common = types.source("", all, hosted.iter())?;
+            shared.common = types.source("", all, hosted.iter())?;
         }
-        for (route, g) in &graphs {
-            let discovery = g
-                .document_catalog()
-                .then(|| crate::discovery::Discovery::new(g.as_ref(), registry))
-                .transpose()?;
-            let own = shared.get(route).into_iter().chain([g]).cloned();
-            let schema = compile(own, &lifetimes, discovery, cost)
-                .with_context(|| format!("{} has an invalid schema", label(g.as_ref())))?;
-            schemas.insert(route.clone(), schema);
-        }
-        schemas.insert(
-            String::new(),
-            compile(
-                hosted.into_iter().chain(common).chain(packages),
-                &lifetimes,
-                None,
-                cost,
-            )?,
-        );
-        Ok(Self {
-            graphs,
-            lifetimes,
-            schemas,
-            shared,
-            revision,
-        })
+        Ok(self.shared.get_or_init(|| shared))
+    }
+    fn build(&self, route: &str, shared: &SharedTypes) -> Result<gql::Schema> {
+        let Some(graph) = self.graphs.get(route) else {
+            let (packages, hosted) = self.parts();
+            let all = hosted.into_iter().chain(shared.common.clone());
+            return compile(all.chain(packages), &self.lifetimes, None, self.cost);
+        };
+        let discovery = graph
+            .document_catalog()
+            .then(|| crate::discovery::Discovery::new(graph.as_ref(), &self.registry))
+            .transpose()?;
+        let own = shared.routes.get(route).into_iter().chain([graph]).cloned();
+        compile(own, &self.lifetimes, discovery, self.cost)
+            .with_context(|| format!("{} has an invalid schema", label(graph.as_ref())))
     }
 }
 

@@ -75,6 +75,22 @@ pub fn shared_types(registry: &ph_model::Registry) -> Result<String> {
     Ok(document_types(registry)?.sdl)
 }
 
+/// The fields of the shared types, in `types`, that this package resolves
+/// itself. [`Shared::needed`] refuses them.
+pub(crate) fn custom_fields(types: &str, graph: &dyn Subgraph) -> Result<Vec<String>> {
+    let mut found = vec![];
+    for def in definitions(types)? {
+        let TypeKind::Object(object) = &def.kind else {
+            continue;
+        };
+        let name = &def.name.node;
+        let fields = object.fields.iter().map(|field| &field.node.name.node);
+        let custom = fields.filter(|field| graph.custom_field(name, field));
+        found.extend(custom.map(|field| format!("{name}.{field}")));
+    }
+    Ok(found)
+}
+
 pub(crate) struct Shared {
     known: BTreeMap<String, TypeDefinition>,
     printed: Vec<Definition>,
