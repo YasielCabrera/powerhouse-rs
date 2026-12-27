@@ -34,7 +34,7 @@ mod workflows;
 pub use config::Options;
 pub use config::{
     Access, AccessControl, AccessMode, Approvals, Attachments, Config, ConfigFile, Connect,
-    PACKAGES_FOLDER, ServerConfig, WorkerSettings, project_catalog,
+    Missing, PACKAGES_FOLDER, ServerConfig, WorkerSettings, project_catalog,
 };
 pub use package_http::Scope;
 pub use packages::starts_live;

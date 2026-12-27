@@ -37,6 +37,8 @@ The Worker reads these bindings:
 | `SWITCHBOARD` | Durable Object namespace | The class `Switchboard`, with SQLite |
 | `LOADER` | Worker Loader | Optional. Loads [the code of packages](#code-of-packages). Without it, a package has only its models |
 | `PH_CONFIG` | JSON | The settings, with the names of a [settings file](settings.md) |
+| `PH_SWITCHBOARD_PUBLIC_URL` | Text | The address for the clients. It wins over `server.publicUrl` |
+| `ADMINS` | Text | The administrators, with commas. It wins over `authorization.admins` |
 | `PH_RENOWN_PRIVATE_KEY` | Secret | Required. The signing key, as [for a server with its identity in the store](operations.md#keep-the-identity-in-the-store) |
 | `PH_ACCOUNT_CREDENTIAL` | Secret | Optional. The signed credential of the account of the server, as JSON |
 | `PH_ATTACHMENTS` | R2 bucket | Optional. The bucket for the [attachments](#attachments) and the [packages](#install-a-package). Without it, the server has no attachment routes and takes no packages, and its log has a warning |
@@ -51,15 +53,19 @@ Every other secret has the name of the [environment variable](settings.md#enviro
   - A setting with its default value counts as absent.
 - The server counts as one with a public address. So it refuses the policy `OPEN` without `server.allowPublicOpen`, and it gives no rights to callers from the same computer.
 
-If a setting or a secret is wrong, each request gets the status 503 with the code `SERVER_NOT_STARTED`. The reason is only in the log. It names the missing part and never a secret.
+If a setting or a secret is wrong, each request gets the status 503 with the code `SERVER_NOT_STARTED`. The answer names the key, the address and the administrators [if one of them is missing](#if-something-is-missing). Every other reason is only in the log, which never has a secret.
+
+### If something is missing
+
+A deployment without a key, an address or an administrator does not start a server. **It never makes a key by itself**, because nobody would have a copy. A browser gets a page that names what is missing, and can make a key that stays in the browser. Every other request gets the status 503.
 
 ### The address and the administrators
 
-- **`server.publicUrl` is required**, for example `"https://docs.example.org"`. The server writes it into links, and a request with another `Host` gets status 403 with the code `HOST_NOT_ALLOWED`. `/health` and `/ready` answer under each name. `server.allowedHosts` adds more names. An IP address and a name without a dot [always pass](operations.md#addresses-browsers-and-proxies), as on a native server.
+- **`server.publicUrl` is required**, for example `"https://docs.example.org"`, here or in the binding `PH_SWITCHBOARD_PUBLIC_URL`. The server writes it into links, and a request with another `Host` gets status 403 with the code `HOST_NOT_ALLOWED`. `/health` and `/ready` answer under each name. `server.allowedHosts` adds more names. An IP address and a name without a dot [always pass](operations.md#addresses-browsers-and-proxies), as on a native server.
 - **Without a policy, the server uses `DOCUMENT_PERMISSIONS`**, and not `OPEN` as a native server does.
 - For sign-in, set `node.renown` to a [Renown service](operations.md#sign-in-with-a-renown-service).
-- **The server does not start if nobody can be an administrator.** One of these is enough:
-  - an account in `authorization.admins`. The policy `ADMIN_ONLY` always needs this
+- **The server does not start if nobody can be an administrator.** An empty binding `ADMINS` counts as a forgotten one. Without this binding, one of these is enough:
+  - an account in `ADMINS` or `authorization.admins`. The policy `ADMIN_ONLY` always needs this
   - with `DOCUMENT_PERMISSIONS`, a Renown service. Everybody who signs in can create documents, and administers these
   - with `DOCUMENT_PERMISSIONS`, an owner or administrator of a document that is already in the database. The server looks at about 1,000 documents. If none of them has one and there are more, it starts with a warning in its log
   - the policy `OPEN` with `server.allowPublicOpen`, where everybody can do everything
@@ -309,7 +315,7 @@ The second row grows with the document, because the server hashes the whole stat
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
-- [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, another `Host`, the settings of a native server, a start without a key or an administrator, streams, limits, sign-in, a drive that two Workers keep in sync, and peers that never answer.
+- [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, another `Host`, the settings of a native server, a start without a key or an administrator, the page that this gives, streams, limits, sign-in, a drive that two Workers keep in sync, and peers that never answer.
 - [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server. It also uses the attachment client of TypeScript, and a TypeScript Reactor that follows a drive with files.
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.
 - [packages.mjs](../crates/ph-worker/tests/packages.mjs) runs the code of 12 packages at once, and packages that cannot start. It checks what a package can reach, with and without `extensionNetwork`, a call that never ends, jobs and processors after a restart, and subscriptions that keep the object awake.

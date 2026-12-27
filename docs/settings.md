@@ -288,6 +288,7 @@ A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` f
 | --- | --- |
 | `SWITCHBOARD` | The namespace of the class `Switchboard` |
 | `PH_CONFIG` | The settings as JSON, like the file below |
+| `PH_SWITCHBOARD_PUBLIC_URL`, `ADMINS` | As the variables above. They win over `PH_CONFIG` |
 | `PH_ATTACHMENTS` | The R2 bucket for the attachments and [the packages](worker.md#install-a-package) |
 | `LOADER` | Loads [the code of packages](worker.md#code-of-packages). Without it, a package has only its models |
 | `PH_SWITCHBOARD_NAME` | The name of the object. The default is `switchboard` |

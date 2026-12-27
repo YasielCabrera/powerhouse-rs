@@ -234,7 +234,7 @@ pub(super) fn renown(read: Read<'_>, hosted: bool) -> Result<(Option<String>, Op
 }
 
 /// A list with commas between its items.
-fn items(list: &str) -> Vec<String> {
+pub(super) fn items(list: &str) -> Vec<String> {
     let items = list.split(',').map(str::trim);
     items.filter(|v| !v.is_empty()).map(str::to_owned).collect()
 }

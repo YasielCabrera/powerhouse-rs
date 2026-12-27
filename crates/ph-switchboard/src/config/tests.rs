@@ -813,7 +813,7 @@ fn several_servers_refuse_what_only_one_can_have() -> Result<()> {
 fn worker(settings: Value) -> Result<WorkerSettings> {
     let mut all = json!({"server": {"publicUrl": "https://docs.example.org"}});
     ph_connect::merge(&mut all, &settings);
-    Config::for_worker(&all.to_string())
+    Config::for_worker(&all.to_string(), |_| None)
 }
 
 #[test]
@@ -890,8 +890,53 @@ fn a_worker_is_a_closed_server_with_one_address() -> Result<()> {
     assert_eq!(more.public_url.as_deref(), Some("https://docs.example.org"));
     assert_eq!(more.allowed_hosts, ["*"]);
 
-    let error = Config::for_worker("{}").err().map(|e| e.to_string());
-    assert!(error.is_some_and(|e| e.contains("server.publicUrl is not set")));
+    let error = Config::for_worker("{}", |_| None).err();
+    assert!(error.is_some_and(|e| e.to_string().contains("server.publicUrl is not set")));
+    Ok(())
+}
+
+#[test]
+fn text_bindings_of_a_worker_win_over_its_settings() -> Result<()> {
+    let bindings = |address: &'static str, admins: &'static str| {
+        move |name: &str| match name {
+            "PH_SWITCHBOARD_PUBLIC_URL" => Some(address.to_owned()),
+            "ADMINS" => Some(admins.to_owned()),
+            _ => None,
+        }
+    };
+    let settings = json!({
+        "server": {"publicUrl": "https://old.example.org"},
+        "authorization": {"admins": ["0x0000000000000000000000000000000000000001"]},
+    })
+    .to_string();
+    let upper = "0x00000000000000000000000000000000000012AB";
+    let own = Config::for_worker(&settings, bindings("docs.example.org", upper))?.config;
+    assert_eq!(
+        own.server.public_url.as_deref(),
+        Some("https://docs.example.org")
+    );
+    assert_eq!(own.server.allowed_hosts, ["docs.example.org"]);
+    assert_eq!(own.authorization.admins, [upper.to_lowercase()]);
+    let old = Config::for_worker(&settings, bindings("", " "))?.config;
+    assert_eq!(
+        old.server.public_url.as_deref(),
+        Some("https://old.example.org")
+    );
+    assert_eq!(old.authorization.admins.len(), 1);
+
+    // An empty text is a question of a template without an answer.
+    let missing = |settings: Value| {
+        let error = Config::for_worker(&settings.to_string(), bindings("", "")).err();
+        error
+            .and_then(|e| e.downcast::<Missing>().ok())
+            .map(|m| m.0)
+    };
+    assert_eq!(
+        missing(json!({})),
+        Some(vec!["PH_SWITCHBOARD_PUBLIC_URL", "ADMINS"])
+    );
+    let open = json!({"authorization": {"policy": "OPEN"}});
+    assert_eq!(missing(open), Some(vec!["PH_SWITCHBOARD_PUBLIC_URL"]));
     Ok(())
 }
 

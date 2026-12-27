@@ -59,7 +59,7 @@ pub fn variable(name: &str) -> Option<String> {
 /// The rules of the `dotenv` 16 package, which the TypeScript server uses.
 /// Its expressions are kept as they are, so that both servers read the same
 /// value from quotes, comments, `export` and multi-line text.
-fn parse(text: &str) -> BTreeMap<String, String> {
+pub fn parse(text: &str) -> BTreeMap<String, String> {
     let line = Regex::new(
         r#"(?m)^\s*(?:export\s+)?([0-9A-Za-z_.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?$"#,
     )
