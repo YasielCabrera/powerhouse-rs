@@ -265,12 +265,12 @@ if (profiles.has("crates") && process.platform !== "win32")
   );
 lane = "rust";
 if (rust) {
-  cargo(
+  js(
     "Rust workspace",
-    "test",
+    "scripts/test-programs.mjs",
+    "--locked",
     ...tested,
     ...everyTest,
-    "--no-fail-fast",
     ...(ignored ? ["--", "--include-ignored"] : []),
   );
   cargo(
