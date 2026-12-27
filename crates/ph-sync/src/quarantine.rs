@@ -6,7 +6,7 @@ use crate::{
     received::{pack, unpack},
 };
 use anyhow::{Context, Result};
-use ph_store::{Commit, Entry};
+use ph_store::{Commit, Entry, Space};
 use ph_wire::{Fault, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -37,6 +37,9 @@ pub(crate) struct Quarantine {
     /// Newer rows of the document can repair the failure, so they retry it.
     #[serde(default)]
     retry: bool,
+    /// The document is new, and the store had no room for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    full: bool,
 }
 
 /// What a repair does with the document of a dead letter.
@@ -291,6 +294,7 @@ impl SyncManager {
             job: letter.job_id.clone(),
             next: 1,
             retry: repairable(&letter.error_type),
+            full: Fault::STORE_FULL.caused(&failure.error),
         };
         batch.put(QUARANTINE, ch.quarantine_key(&id, 0), pack(&failure.rows)?);
         ch.quarantined.insert(id, entry);
@@ -364,6 +368,7 @@ impl SyncManager {
     ) -> Result<bool> {
         let mut after = None;
         let mut failed: Option<DeadLetter> = None;
+        let mut full = false;
         let mut progress = false;
         'parts: loop {
             let parts = self.parts(ch, Some(id), after.as_deref()).await?;
@@ -393,7 +398,10 @@ impl SyncManager {
                         }
                         let letter = letter(&failure.rows, &failure.error)?;
                         stop = !repairable(&letter.error_type);
-                        failed.get_or_insert(letter);
+                        if failed.is_none() {
+                            full = Fault::STORE_FULL.caused(&failure.error);
+                            failed = Some(letter);
+                        }
                     }
                 }
                 self.save(ch, batch).await?;
@@ -411,6 +419,7 @@ impl SyncManager {
                 }
                 if let Some(entry) = ch.quarantined.get_mut(id) {
                     entry.retry = repairable(&letter.error_type);
+                    entry.full = full;
                     entry.job = letter.job_id;
                 }
             }
@@ -424,9 +433,25 @@ impl SyncManager {
     }
     /// Give each waiting document one more attempt, in both directions.
     pub(crate) async fn retry_documents(&self, ch: &mut Channel) -> Result<usize> {
+        self.retry_where(ch, |_| true).await
+    }
+    /// The same at a start. Many documents can wait for room, and without room
+    /// each start would try all of them for nothing.
+    pub(crate) async fn retry_at_start(&self, ch: &mut Channel) -> Result<usize> {
+        let space = self.reactor.store().space();
+        let full = space.is_some_and(|space| space.is_over(Space::FULL));
+        self.retry_where(ch, |entry| !(full && entry.full)).await
+    }
+    async fn retry_where(
+        &self,
+        ch: &mut Channel,
+        wanted: impl Fn(&Quarantine) -> bool,
+    ) -> Result<usize> {
         ch.offer_again();
         let mut count = 0;
-        for id in ch.quarantined.keys().cloned().collect::<Vec<_>>() {
+        let waiting = ch.quarantined.iter().filter(|(_, entry)| wanted(entry));
+        let waiting: Vec<_> = waiting.map(|(id, _)| id.clone()).collect();
+        for id in waiting {
             let done = self.release(ch, &id, &mut Default::default()).await?;
             count += usize::from(done);
         }

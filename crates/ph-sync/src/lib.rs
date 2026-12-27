@@ -348,7 +348,7 @@ impl SyncManager {
             let mut state = self.load(role, id).await?;
             let result = match self.settle(&mut state, false).await {
                 Ok(resumed) => self
-                    .retry_documents(&mut state)
+                    .retry_at_start(&mut state)
                     .await
                     .map(|documents| usize::from(resumed) + documents),
                 Err(error) => Err(error),

@@ -187,6 +187,9 @@ mod platform {
         fn now_ms(&self) -> u64 {
             self.database.now_ms()
         }
+        fn space(&self) -> Option<ph_store::Space> {
+            self.database.space()
+        }
     }
 }
 

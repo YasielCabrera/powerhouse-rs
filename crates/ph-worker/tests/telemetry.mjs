@@ -286,6 +286,19 @@ const full = check(
     const answer = await host.fetch("/ready");
     assert.equal(answer.status, 200);
     assert.match(await answer.text(), /the database has 7\.0 GB.* 10 GB/);
+    // The one document that is here can still change.
+    const id = await host.create();
+    host.secrets.TEST_SIZE = "9500000000";
+    host.files = false;
+    await host.restart();
+    const notice = await host.text("/ready");
+    assert.match(notice, /takes no new documents.*PH_ATTACHMENTS/);
+    await until("the warning", () => host.count(/PH_ATTACHMENTS, so all old/));
+    const refused = await host.create().catch((error) => error);
+    assert.match(String(refused?.message), /StoreFullError/);
+    await host.edit(id, "Still here");
+    assert.equal((await host.read(id)).name, "Still here");
+    host.files = true;
     host.secrets.TEST_SIZE = "6900000000";
     await host.restart();
     assert.equal(await host.text("/ready"), "OK");

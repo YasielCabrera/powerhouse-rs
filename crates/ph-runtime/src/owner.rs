@@ -621,6 +621,9 @@ impl Store for GuardedStore {
     fn at_once(&self) -> Option<&dyn AtOnce> {
         self.backend.at_once()
     }
+    fn space(&self) -> Option<ph_store::Space> {
+        self.backend.space()
+    }
     /// A move changes nothing that a reader sees, and it checks its rows itself.
     fn segments(&self) -> Option<&dyn ph_store::segments::Segments> {
         self.backend.segments()

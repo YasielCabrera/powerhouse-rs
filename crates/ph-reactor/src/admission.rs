@@ -497,6 +497,7 @@ impl Reactor {
             !self.store().is_purged(&key.document_id).await?,
             Fault::purged(&key.document_id)
         );
+        self.check_space(key, &actions).await?;
         let mut bindings = SubjectBindings::new();
         let local = matches!(admission, Admission::Local);
         let peer = matches!(admission, Admission::Peer { .. });

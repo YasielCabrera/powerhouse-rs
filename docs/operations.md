@@ -1471,7 +1471,7 @@ One host at a time does this work. It renews its lease during a long purge, and 
 
 ### Repair one document of a channel
 
-A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, it is also tried again with each new operation.
+A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, it is also tried again with each new operation. A new document that failed with `StoreFullError` waits until the [database has room](worker.md#a-database-that-is-nearly-full).
 
 An operation whose signature does not verify is dropped, and the other operations of the page are applied. Its dead letter has the type `SIGNATURE_INVALID` and names the document, the scope and the operation. Only the peer that received the operation has this report. The report stays until the valid operation arrives or someone clears it. When the message has the code `SIGNER_UNAUTHORIZED`, the operations were not dropped. The signature is valid, but the server does not trust the signer, so the document waits as described above.
 

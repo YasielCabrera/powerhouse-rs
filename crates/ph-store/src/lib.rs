@@ -86,6 +86,28 @@ pub fn fits(value: &Value, around: u8) -> bool {
     validation::json(value, MAX_JSON_DEPTH.saturating_sub(around)).is_ok()
 }
 
+/// The bytes of a database that cannot grow without an end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    pub used: u64,
+    /// The host refuses to write more.
+    pub limit: u64,
+}
+impl Space {
+    /// From here on, the operator gets a warning.
+    pub const HIGH: u64 = 70;
+    /// From here on, old operations leave the database earlier.
+    pub const TIGHT: u64 = 80;
+    /// From here on, the store takes no new documents, so that the ones that it
+    /// has can still change.
+    pub const FULL: u64 = 95;
+
+    /// Whether this many percent are used.
+    pub fn is_over(self, percent: u64) -> bool {
+        self.used >= self.limit / 100 * percent
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     /// Never written = 0. Every mutation, including a delete, increases this.
@@ -416,6 +438,10 @@ pub trait Store: Send + Sync {
     }
     /// None if a read of this store can wait, as for a server or a disk.
     fn at_once(&self) -> Option<&dyn AtOnce> {
+        None
+    }
+    /// How full the place of the store is, if somebody limits it.
+    fn space(&self) -> Option<Space> {
         None
     }
     /// None if this store keeps all operations in its database.

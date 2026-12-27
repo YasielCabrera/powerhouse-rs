@@ -22,8 +22,8 @@ mod old;
 
 pub use crate::engine::Param;
 use crate::{
-    AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Store,
-    StoreError, Stream, Visitor, at_once,
+    AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Space,
+    Store, StoreError, Stream, Visitor, at_once,
     engine::{self, Dialect, Migration, Reading, Row, SQLITE_MIGRATIONS, Session, Statement},
     segments::{Files, Segments},
     transfer::{Checks, Line, Page},
@@ -58,6 +58,11 @@ pub trait Sql: Send + Sync + 'static {
     fn transaction(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()>;
     /// Milliseconds since 1970. Leases compare it.
     fn now_ms(&self) -> u64;
+    /// The size of the database, if the host limits it. It is asked often, so
+    /// it must cost nothing.
+    fn space(&self) -> Option<Space> {
+        None
+    }
 }
 
 /// Bytes of one part of a long JSON text. A row can have 8 MB in production,
@@ -401,6 +406,9 @@ impl<S: Sql> AtOnce for EmbeddedStore<S> {
 impl<S: Sql> Store for EmbeddedStore<S> {
     fn at_once(&self) -> Option<&dyn AtOnce> {
         Some(self)
+    }
+    fn space(&self) -> Option<Space> {
+        self.sql.space()
     }
     fn segments(&self) -> Option<&dyn Segments> {
         self.files.is_some().then_some(self as &dyn Segments)
