@@ -1,6 +1,8 @@
 // The clients of Connect: a Reactor that keeps a copy of a drive, and the
 // client that reads and writes on the server. Both are the ones of TypeScript.
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { connect, createServer } from "node:net";
 import { GraphQLReactorClient } from "@powerhousedao/reactor-browser/graphql-client";
 import {
   MemoryKeyStorage,
@@ -8,7 +10,7 @@ import {
   RenownCryptoSigner,
 } from "@renown/sdk/node";
 import { WebSocket } from "ws";
-import { agree } from "../histories.mjs";
+import { agree } from "../histories.ts";
 import { startConnect, startServer } from "../server.ts";
 import { Sprint } from "../sprint.ts";
 import { OPEN, until } from "../target.mjs";
@@ -25,6 +27,44 @@ function listen(client, id, seen) {
   } finally {
     globalThis.WebSocket = own;
   }
+}
+/** An address where a client waits while its server is away. It gives up after
+ * one try that finds no server, and a slow computer needs longer to start it. */
+async function doorway(url) {
+  const { hostname, port } = new URL(url);
+  const open = new Set();
+  let ready = Promise.resolve();
+  let release;
+  const door = createServer(async (socket) => {
+    open.add(socket);
+    socket.on("error", () => socket.destroy());
+    socket.on("close", () => open.delete(socket));
+    await ready;
+    if (socket.destroyed) return;
+    const peer = connect(port, hostname);
+    peer.on("error", () => socket.destroy());
+    peer.on("close", () => socket.destroy());
+    socket.on("close", () => peer.destroy());
+    socket.pipe(peer).pipe(socket);
+  });
+  door.listen(0, "127.0.0.1");
+  await once(door, "listening");
+  return {
+    url: "http://127.0.0.1:" + door.address().port,
+    /** New connections wait until the end of this. */
+    async during(work) {
+      ready = new Promise((go) => (release = go));
+      try {
+        await work();
+      } finally {
+        release();
+      }
+    },
+    close() {
+      door.close();
+      for (const socket of open) socket.destroy();
+    },
+  };
 }
 /** Waits until this throws no more. */
 async function settled(what, check) {
@@ -44,7 +84,7 @@ async function settled(what, check) {
 
 export const tests = [
   [
-    "A server between two TypeScript Reactors ends while all three edit",
+    "A server between two TypeScript Reactors ends during their exchange",
     { own: true },
     async ({ start }) => {
       const office = await startServer();
@@ -125,6 +165,7 @@ export const tests = [
     async ({ start }) => {
       const server = await start({ node: { examples: true } });
       await server.publish();
+      const door = await doorway(server.url);
       const { address, secrets, token } = server.people.first;
       const storage = new MemoryKeyStorage();
       await storage.saveKeyPair(JSON.parse(secrets.PH_RENOWN_PRIVATE_KEY));
@@ -138,7 +179,7 @@ export const tests = [
       });
       const client = (signedIn) =>
         new GraphQLReactorClient({
-          url: server.url + "/graphql",
+          url: door.url + "/graphql",
           documentModels: [Sprint],
           signer,
           tokenProvider: async () =>
@@ -164,10 +205,10 @@ export const tests = [
           });
         await heard("Listen");
         await mine.execute(id, "main", [task("a"), setGoal({ goal: "Ship" })]);
-        // The client gives up after a try that finds no server. A server that
-        // was killed can wait longer for its store.
-        await server.stop();
-        await server.start();
+        await door.during(async () => {
+          await server.kill();
+          await server.start();
+        });
         await heard("Connected again");
         await mine.execute(id, "main", [setGoal({ goal: "Later" })]);
         await mine.undo(id);
@@ -183,6 +224,7 @@ export const tests = [
       } finally {
         mine.dispose();
         guest.dispose();
+        door.close();
       }
     },
   ],

@@ -14,6 +14,7 @@ import {
   setGrant,
 } from "@powerhousedao/shared/document-model";
 import { loadRustModels } from "../crates/ph-model-wasm/js/model.mjs";
+import { agree } from "./histories.ts";
 import { rust, until } from "./mesh-peer.mjs";
 import { startServer } from "./server.ts";
 
@@ -177,6 +178,7 @@ class Case {
     );
     const theirs = verdicts(await native.call("rows", { id: this.id }));
     assert.deepEqual(theirs, own);
+    await agree(this.id, ts, native);
     const actions = new Map(rows.map((row) => [row.id, row.action]));
     return Object.keys(own)
       .filter((id) => own[id])

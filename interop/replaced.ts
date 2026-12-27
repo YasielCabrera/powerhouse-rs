@@ -11,8 +11,10 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { requestStop } from "@powerhousedao/host-core";
+import { agree } from "./histories.ts";
 import { startConnect, startServer } from "./server.ts";
 import { Sprint } from "./sprint.ts";
+import { operations as rows } from "./target.mjs";
 
 type Client = Awaited<ReturnType<typeof startConnect>>;
 type Rust = Awaited<ReturnType<typeof startRust>>;
@@ -88,6 +90,7 @@ async function startRust(data: string, port: number, peers: object[] = []) {
   }
   return track({
     url: graphql,
+    query,
     async create(type: string, parent?: string): Promise<string> {
       const created = await query(
         `mutation($type:String!,$parent:String){
@@ -137,6 +140,11 @@ async function operations(client: Client, id: string) {
   assert.equal(new Set(ids).size, ids.length, "an operation was applied twice");
   return ids.length;
 }
+/** Both peers have the same hashes and signatures. */
+const same = (client: Client, server: Rust, id: string) =>
+  agree(id, client, {
+    operations: (id: string) => rows(server.query, id),
+  });
 /** Both peers receive the next edit of the other one. */
 async function talk(client: Client, server: Rust, id: string, name: string) {
   const before = await operations(client, id);
@@ -191,6 +199,7 @@ async function restoredAndNew() {
     "the first download",
   );
   await talk(client, server, id, "before");
+  await same(client, server, id);
 
   await server.close();
   server = await startRust(backup, port);
@@ -243,6 +252,7 @@ async function afterTypeScript() {
   await ts.close();
   const server = await startRust(data, Number(new URL(ts.url).port));
   await talk(client, server, id, "takeover");
+  await same(client, server, id);
   console.log("PASS  A TypeScript client after Rust replaced its server");
   await client.close();
   await server.close();
@@ -281,7 +291,10 @@ async function backlog() {
   // a debug build then needs half a minute for the push.
   await until(() => channel.outbox.items.length === 0, "the backlog", 240_000);
   assert.deepEqual(channel.deadLetter.items, []);
-  for (const id of ids) assert.equal(await server.goal(id), "9-99");
+  for (const id of ids) {
+    assert.equal(await server.goal(id), "9-99");
+    await same(client, server, id);
+  }
   console.log("PASS  A TypeScript client with 10,000 offline operations");
   await client.close();
   await server.close();

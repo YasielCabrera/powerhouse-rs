@@ -12,6 +12,7 @@ import {
   removeGrant,
   setGrant,
 } from "@powerhousedao/shared/document-model";
+import { agree } from "./histories.ts";
 import { startConnect, startServer } from "./server.ts";
 import { Sprint } from "./sprint.ts";
 import { rust, until } from "./mesh-peer.mjs";
@@ -342,6 +343,7 @@ try {
     assert.equal(exchange.deadLetters, 0);
     assert.equal((await host.get(task)).state.goal, "Restricted draft");
   }, "TypeScript re-grant");
+  await agree(task, hub, host);
   console.log(
     "PASS  Protected TypeScript server withholds a new edit then backfills it to Rust",
   );

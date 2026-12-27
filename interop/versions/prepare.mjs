@@ -39,7 +39,7 @@ export async function prepare(reuse = false) {
     "wasm-model.ts",
     "mesh.mjs",
     "mesh-peer.mjs",
-    "histories.mjs",
+    "histories.ts",
     "versions/peer.mjs",
   ])
     await copyFile(

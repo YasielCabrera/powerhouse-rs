@@ -45,7 +45,7 @@ export async function operations(query, id) {
   const text = `query ($id: String!, $after: String) {
     documentOperations(filter: { documentId: $id },
       paging: { limit: 100, cursor: $after }) {
-      items { id index skip hash error action {
+      items { id index skip hash error deniedReason action {
         id type scope input timestampUtcMs context { signer {
           app { name key } user { address networkId chainId } signatures
         } }

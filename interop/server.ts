@@ -40,7 +40,7 @@ import { ConsoleLogger, inspectDocumentModelDefinition } from "document-model";
 import { labDrive } from "./drive.ts";
 import { Sprint } from "./sprint.ts";
 import { ledger } from "./ledger.ts";
-import { stored } from "./histories.mjs";
+import { stored } from "./histories.ts";
 
 // Disposable loopback fixture, with an open host policy. The reactor still
 // checks v2 signatures. No access to a user's drives or credentials is needed.
