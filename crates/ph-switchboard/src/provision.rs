@@ -10,7 +10,13 @@ use ph_extensions::{Background, Hosts, NodeOptions, PackageEntry};
 use ph_packages::VerifiedPackage;
 use ph_sdk::Fault;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ffi::OsString, sync::Arc, time::Duration};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    sync::Arc,
+    time::Duration,
+};
 
 /// The host sets these itself, or they change how it starts the process.
 const RESERVED: [&str; 3] = ["PATH", "NODE_OPTIONS", DATABASE_URL];
@@ -25,8 +31,44 @@ const PROCESSOR_TIME: Duration = Duration::from_secs(20);
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Extensions {
-    /// Run the code that needs Node itself in a companion, which is another program with Node beside the Worker. Without it, a Worker refuses such code. Only a server in a Worker reads this.
-    pub companion: bool,
+    /// Run the code that needs Node itself, and the host plugins, in a companion, which is another program with Node beside the Worker. Without it, a Worker refuses such code. It runs only while something calls it. With `"always"`, the plugins also run in between. Only a server in a Worker reads this.
+    pub companion: Companion,
+}
+/// When the companion of a Worker runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Companion {
+    #[default]
+    Off,
+    /// While something calls its code.
+    On,
+    /// The host plugins never stop, because they work without a call.
+    Always,
+}
+impl Companion {
+    pub fn on(self) -> bool {
+        self != Self::Off
+    }
+}
+impl Serialize for Companion {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => to.serialize_bool(false),
+            Self::On => to.serialize_bool(true),
+            Self::Always => to.serialize_str("always"),
+        }
+    }
+}
+impl<'de> Deserialize<'de> for Companion {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        match Value::deserialize(from)? {
+            Value::Bool(false) => Ok(Self::Off),
+            Value::Bool(true) => Ok(Self::On),
+            Value::String(text) if text == "always" => Ok(Self::Always),
+            _ => Err(serde::de::Error::custom(
+                "extensions.companion is true, false or \"always\"",
+            )),
+        }
+    }
 }
 
 /// What a process of package code can use. An absent value has a default.
@@ -136,6 +178,8 @@ pub(crate) struct Provision {
     code: Code,
     /// Who does the work of the packages.
     pub background: Background,
+    /// The packages whose plugins the pipeline of the host cares for.
+    pub plugins: BTreeSet<String>,
     /// Only on a host without processes, and with the workflow runtime.
     pub pieces: Option<Pieces>,
     /// What the processes of this computer share.
@@ -188,6 +232,7 @@ impl Provision {
             variables: place.variables.clone(),
             code: place.code.clone(),
             background: place.background.clone(),
+            plugins: BTreeSet::new(),
             pieces: None,
             #[cfg(feature = "native")]
             processes: match place.code {

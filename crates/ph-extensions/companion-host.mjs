@@ -148,10 +148,22 @@ export class Companion {
       return session.sink.message(data.slice(end + 1));
     }
     const message = JSON.parse(data);
+    if (message.op === "leaving") return this.#farewell();
     if (message.op === "read") return this.#read(message);
     const session = this.#sessions.get(message.session);
     if (message.op === "log") session?.sink.log(message.level, message.text);
     if (message.op === "ended") session?.sink.lost(message.reason);
+  }
+  #farewell() {
+    for (const { sink } of [...this.#sessions.values()]) sink.leave();
+  }
+  /** Ends the processes that no call uses, before the server ends. A host plugin
+   * can clean up first. */
+  async leave(limit = 7000) {
+    const end = Date.now() + limit;
+    this.#farewell();
+    while (this.#sessions.size && Date.now() < end)
+      await new Promise((go) => setTimeout(go, 50));
   }
   /** Sends a file of a package: its digest, and then its content. */
   #read({ package: digest, file }) {

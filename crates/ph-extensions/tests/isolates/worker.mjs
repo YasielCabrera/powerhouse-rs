@@ -35,6 +35,7 @@ export class Bridge extends DurableObject {
           },
           message: (text) => send({ op: "message", isolate, text }),
           rest: () => send({ op: "rest", isolate }),
+          leave: () => send({ op: "leave", isolate }),
           note: (text) => send({ op: "note", isolate, text }),
           log: (level, text) => send({ op: "log", isolate, level, text }),
           away: (text) => send({ op: "away", isolate, text }),

@@ -83,6 +83,7 @@ pub(crate) async fn start(
                 let piece = pieces.open(entry, options).await.context(part)?;
                 Export::Piece(Box::new(piece))
             }
+            "plugin" if provision.plugins.contains(&package.name) => continue,
             "piece" | "plugin" if provision.hosted() => {
                 Export::Unsupported(extension.kind.clone(), extension.export.clone())
             }

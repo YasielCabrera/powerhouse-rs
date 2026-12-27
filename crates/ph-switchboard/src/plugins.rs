@@ -3,14 +3,15 @@
 use crate::{Config, Host, Runtime, Services, config, place::Place, provision::Provision};
 use anyhow::{Context, Result, ensure};
 use ph_api::async_trait;
-use ph_extensions::{NodePlugin, PluginServices};
+use ph_extensions::{NodeOptions, NodePlugin, PackageEntry, PluginServices};
 pub use ph_host::plugins::{
     Composition, Contribution, Contributions, Manifest, Order, Provenance, Source,
 };
+use ph_packages::VerifiedPackage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
         Arc, OnceLock,
@@ -31,7 +32,7 @@ pub enum Hook {
 
 /// The public subset of StartServerOptions. An unrecognized change is a
 /// boot error. A package cannot transform store credentials or trust roots.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Options {
     pub port: u16,
@@ -44,6 +45,21 @@ pub struct Options {
     /// The project file, which need not exist. A plugin finds the project by
     /// it, because its own process runs in the folder of its package.
     pub config_file: PathBuf,
+}
+
+impl Options {
+    fn of(config: &Config, digests: &BTreeMap<String, String>) -> Result<Self> {
+        Ok(Self {
+            port: config.server.port,
+            mcp: config.mcp.is_some(),
+            enable_document_model_subgraphs: config.server.model_graphs,
+            inspection: config.server.inspection_admin,
+            metrics: config.server.metrics,
+            analytics: config.analytics != Some(false),
+            packages: digests.keys().cloned().collect(),
+            config_file: project_file()?,
+        })
+    }
 }
 
 pub struct ContextView<'a> {
@@ -68,15 +84,38 @@ pub trait Plugin: Send + Sync + 'static {
     }
 }
 
+mod remote;
+use remote::{Answers, Remote};
+
 enum Implementation {
     BuiltIn,
     Native(Arc<dyn Plugin>),
     Node(NodePlugin),
+    /// Its process starts for a call, and the server knows its answers.
+    Remote(NodePlugin, Box<Answers>),
+}
+/// An approved plugin that the server has to load.
+#[derive(Clone)]
+struct Module {
+    name: String,
+    entry: PackageEntry,
+    options: NodeOptions,
 }
 struct Entry {
     name: String,
+    /// The module of a package.
+    module: String,
     code: Implementation,
     initialized: AtomicBool,
+}
+/// What the start of the plugins needs.
+#[derive(Clone, Copy)]
+struct Start<'a> {
+    plugins: &'a [Arc<dyn Plugin>],
+    digests: &'a BTreeMap<String, String>,
+    /// An application owns the runtime.
+    owned: bool,
+    variables: &'a crate::place::Variables,
 }
 pub(super) struct Pipeline {
     entries: Vec<Entry>,
@@ -87,6 +126,10 @@ pub(super) struct Pipeline {
     host: OnceLock<Host>,
     closed: AtomicBool,
     digests: BTreeMap<String, String>,
+    /// What the plugins of the packages answered in this run.
+    answers: std::sync::Mutex<BTreeMap<String, Answers>>,
+    /// Only on a host without processes, if it has plugins.
+    remote: Option<Arc<Remote>>,
 }
 fn project_file() -> Result<std::path::PathBuf> {
     match std::env::current_dir() {
@@ -106,11 +149,142 @@ impl Pipeline {
         embedded: Option<&Runtime>,
         place: &Place,
     ) -> Result<Arc<Self>> {
+        let mut digests = BTreeMap::new();
+        let mut available = BTreeMap::new();
+        let mut starting = vec![];
+        let mut defaults = vec![];
+        let mut offer = |package: &Arc<VerifiedPackage>| -> Result<()> {
+            let plugins = package.extensions.iter().enumerate();
+            for (i, ext) in plugins.filter(|(_, ext)| ext.kind == "plugin") {
+                let module = match ext.options.get("module") {
+                    Some(value) => value
+                        .as_str()
+                        .context("plugin module must be a string")?
+                        .to_owned(),
+                    None if ext.export == "default" => package.name.clone(),
+                    None => format!("{}/{}", package.name, ext.export),
+                };
+                ensure!(
+                    !module.is_empty()
+                        && available
+                            .insert(module.clone(), (package.clone(), i))
+                            .is_none(),
+                    "ambiguous plugin module {module}"
+                );
+                defaults.push((module, None));
+            }
+            Ok(())
+        };
+        for manifest in &config.node.packages {
+            let path = manifest.clone();
+            let (name, digest, package) = ph_rt::spawn_blocking(move || -> Result<_> {
+                let meta = ph_packages::PackageManifest::read(&path)?;
+                let digest = meta.digest()?;
+                let package = if meta.extensions.iter().any(|e| e.kind == "plugin") {
+                    let (package, checked) = ph_packages::verify_to_start(&path)?;
+                    ensure!(
+                        package.digest()? == digest,
+                        "manifest changed during plugin discovery"
+                    );
+                    Some((Arc::new(package), checked))
+                } else {
+                    None
+                };
+                Ok((meta.name, digest, package))
+            })
+            .await??;
+            ensure!(
+                digests.insert(name.clone(), digest).is_none(),
+                "duplicate package {name}"
+            );
+            let Some((package, checked)) = package else {
+                continue;
+            };
+            starting.push(checked);
+            offer(&package)?;
+        }
+        // The packages that come with the deployment of a host without folders.
+        let remote = provision.hosted() && config.extensions.companion.on();
+        let runtime = embedded.filter(|_| remote);
+        for package in runtime.iter().flat_map(|runtime| &runtime.packages) {
+            let fixed = !runtime.is_some_and(|r| r.manager.replaceable(&package.name));
+            if fixed && package.in_memory() {
+                digests.insert(package.name.clone(), package.digest()?);
+                offer(package)?;
+            }
+        }
+        // A Worker without the binding for the code of packages, or one that
+        // waits for its archive.
+        let nobody = config.extensions.companion.on() && !provision.runs_code();
+        let selected = match &config.host_plugins {
+            Some(_) if nobody => {
+                tracing::warn!("this server cannot run code, so it leaves out hostPlugins");
+                vec![]
+            }
+            None => defaults,
+            Some(entries) => entries
+                .iter()
+                .map(|e| (e.module.clone(), Some(&e.config)))
+                .collect(),
+        };
+        let mut modules = vec![];
+        let mut seen = BTreeSet::new();
+        for (module, settings) in &selected {
+            ensure!(seen.insert(module), "duplicate plugin module {module}");
+            let (package, index) = available
+                .get(module)
+                .with_context(|| format!("missing approved plugin module {module}"))?;
+            let (mut entry, options) = provision.entry(package, *index)?;
+            if let Some(settings) = settings {
+                entry = entry.plugin_config(settings)?;
+            }
+            modules.push(Module {
+                name: module.clone(),
+                entry,
+                options,
+            });
+        }
+        let start = Start {
+            plugins,
+            digests: &digests,
+            owned: embedded.is_some(),
+            variables: &place.variables,
+        };
+        if remote && !modules.is_empty() {
+            let store = runtime.context("no runtime")?.reactor().store().clone();
+            let base = Options::of(config, &digests)?;
+            let remote = Remote::new(modules, config, &digests, base, place, store)?;
+            return Remote::start(remote, config, start).await;
+        }
+        let mut loaded = vec![];
+        for module in modules {
+            let plugin = NodePlugin::open(module.entry, module.options)
+                .await
+                .with_context(|| format!("loading plugin {}", module.name))?;
+            loaded.push((module.name, Implementation::Node(plugin)));
+        }
+        drop(starting);
+        Ok(Arc::new(Self::assemble(config, start, loaded).await?))
+    }
+
+    /// Run the hooks before the server.
+    async fn assemble(
+        config: &mut Config,
+        start: Start<'_>,
+        modules: Vec<(String, Implementation)>,
+    ) -> Result<Self> {
+        let Start {
+            plugins,
+            digests,
+            owned,
+            variables,
+        } = start;
         let mut declarations = vec![];
         let mut entries = vec![];
         let mut add = |source, manifest: Manifest, code| {
             entries.push(Entry {
                 name: manifest.name.clone(),
+                module: String::new(),
                 code,
                 initialized: AtomicBool::new(false),
             });
@@ -142,112 +316,36 @@ impl Pipeline {
             );
         }
 
-        let mut digests = BTreeMap::new();
-        let mut available = BTreeMap::new();
-        let mut starting = vec![];
-        let mut defaults = vec![];
-        for manifest in &config.node.packages {
-            let path = manifest.clone();
-            let (name, digest, package) = ph_rt::spawn_blocking(move || -> Result<_> {
-                let meta = ph_packages::PackageManifest::read(&path)?;
-                let digest = meta.digest()?;
-                let package = if meta.extensions.iter().any(|e| e.kind == "plugin") {
-                    let (package, checked) = ph_packages::verify_to_start(&path)?;
-                    ensure!(
-                        package.digest()? == digest,
-                        "manifest changed during plugin discovery"
-                    );
-                    Some((Arc::new(package), checked))
-                } else {
-                    None
-                };
-                Ok((meta.name, digest, package))
-            })
-            .await??;
-            ensure!(
-                digests.insert(name.clone(), digest).is_none(),
-                "duplicate package {name}"
-            );
-            let Some((package, checked)) = package else {
+        for (module, code) in modules {
+            let (Implementation::Node(plugin) | Implementation::Remote(plugin, _)) = &code else {
                 continue;
             };
-            starting.push(checked);
-            for (i, ext) in package
-                .extensions
-                .iter()
-                .enumerate()
-                .filter(|(_, ext)| ext.kind == "plugin")
-            {
-                let module = match ext.options.get("module") {
-                    Some(value) => value
-                        .as_str()
-                        .context("plugin module must be a string")?
-                        .to_owned(),
-                    None if ext.export == "default" => name.clone(),
-                    None => format!("{name}/{}", ext.export),
-                };
-                ensure!(
-                    !module.is_empty()
-                        && available
-                            .insert(module.clone(), (package.clone(), i))
-                            .is_none(),
-                    "ambiguous plugin module {module}"
-                );
-                defaults.push((module, None));
-            }
+            let manifest: Manifest = serde_json::from_value(plugin.description().clone())?;
+            entries.push(Entry {
+                name: manifest.name.clone(),
+                module,
+                code,
+                initialized: AtomicBool::new(false),
+            });
+            declarations.push((Provenance::Dependency, manifest));
         }
-        let selected = match &config.host_plugins {
-            None => defaults,
-            Some(entries) => entries
-                .iter()
-                .map(|e| (e.module.clone(), Some(&e.config)))
-                .collect(),
-        };
-        let mut seen = std::collections::BTreeSet::new();
-        for (module, settings) in &selected {
-            ensure!(seen.insert(module), "duplicate plugin module {module}");
-            let (package, index) = available
-                .get(module)
-                .with_context(|| format!("missing approved plugin module {module}"))?;
-            let (mut entry, options) = provision.entry(package, *index)?;
-            if let Some(settings) = settings {
-                entry = entry.plugin_config(settings)?;
-            }
-            let plugin = NodePlugin::open(entry, options)
-                .await
-                .with_context(|| format!("loading plugin {module}"))?;
-            let manifest = serde_json::from_value(plugin.description().clone())?;
-            add(
-                Provenance::Dependency,
-                manifest,
-                Implementation::Node(plugin),
-            );
-        }
-        drop(starting);
         let composition = Composition::new("switchboard", &declarations)?;
-        let options = Options {
-            port: config.server.port,
-            mcp: config.mcp.is_some(),
-            enable_document_model_subgraphs: config.server.model_graphs,
-            inspection: config.server.inspection_admin,
-            metrics: config.server.metrics,
-            analytics: config.analytics != Some(false),
-            packages: digests.keys().cloned().collect(),
-            config_file: project_file()?,
-        };
+        let options = Options::of(config, digests)?;
         let mut pipeline = Self {
             entries,
             composition,
             options,
-            digests,
+            digests: digests.clone(),
             settings: json!({"features":{"pluginHost":true}}),
             server: json!({"prefix":config.server.prefix,"port":config.server.port,"publicOrigin":config.server.public_url}),
             host: OnceLock::new(),
             closed: AtomicBool::new(false),
+            answers: Default::default(),
+            remote: None,
         };
         let result = async {
-            pipeline.transform(config, embedded).await?;
-            config.check(&place.variables)?;
+            pipeline.transform(config, owned).await?;
+            config.check(variables)?;
             pipeline.observe(Hook::OnReadModelsRegistering).await
         }
         .await;
@@ -255,16 +353,21 @@ impl Pipeline {
             let _ = pipeline.close().await;
             return Err(error);
         }
-        Ok(Arc::new(pipeline))
+        Ok(pipeline)
     }
 
+    /// The packages whose plugins this pipeline cares for. The settings can
+    /// leave a plugin out.
+    pub fn packages(&self) -> BTreeSet<String> {
+        self.digests.keys().cloned().collect()
+    }
     pub fn names(&self) -> Vec<&str> {
         self.ordered().map(|entry| entry.name.as_str()).collect()
     }
     fn ordered(&self) -> impl Iterator<Item = &Entry> {
         self.composition.order.iter().map(|i| &self.entries[*i])
     }
-    async fn transform(&mut self, config: &mut Config, embedded: Option<&Runtime>) -> Result<()> {
+    async fn transform(&mut self, config: &mut Config, owned: bool) -> Result<()> {
         let before = self.options.clone();
         for index in &self.composition.order {
             let entry = &self.entries[*index];
@@ -277,20 +380,24 @@ impl Pipeline {
                     .with_context(|| format!("transformServerOptions for {}", entry.name))?,
                 Implementation::Node(plugin) => {
                     let transformed = plugin
-                        .hook(
-                            json!({
-                                "hook":"transformServerOptions",
-                                "options":self.options,
-                                "contributions":self.composition.contributions,
-                                "settings":self.settings
-                            }),
-                            None,
-                        )
+                        .hook(self.question(&self.options), None)
                         .await
                         .with_context(|| format!("transformServerOptions for {}", entry.name))?;
-                    self.options = serde_json::from_value(transformed).with_context(|| {
-                        format!("unsupported server option from {}", entry.name)
-                    })?;
+                    let options: Options =
+                        serde_json::from_value(transformed).with_context(|| {
+                            format!("unsupported server option from {}", entry.name)
+                        })?;
+                    let given = std::mem::replace(&mut self.options, options.clone());
+                    let answers = Answers::new(given, options);
+                    self.answers().insert(entry.module.clone(), answers);
+                }
+                Implementation::Remote(_, answers) => {
+                    ensure!(
+                        answers.given == self.options,
+                        "{} answered for other options",
+                        entry.name
+                    );
+                    self.options = answers.options.clone();
                 }
             }
         }
@@ -347,7 +454,7 @@ impl Pipeline {
                 continue;
             }
             ensure!(
-                embedded.is_none(),
+                !owned,
                 "the owning application must declare plugin drive {}",
                 decl.slug
             );
@@ -396,11 +503,42 @@ impl Pipeline {
         self.observe(Hook::OnSubgraphsRegistering).await?;
         let mut services = Vec::new();
         for entry in self.ordered() {
-            if let Implementation::Node(plugin) = &entry.code {
-                services.push(plugin.services().await?);
+            match &entry.code {
+                Implementation::Node(plugin) => {
+                    let inventory = plugin.inventory().await?;
+                    services.push(plugin.offer(&inventory)?);
+                    if let Some(answers) = self.answers().get_mut(&entry.module) {
+                        answers.inventory = inventory;
+                    }
+                }
+                Implementation::Remote(plugin, answers) => {
+                    services.push(self.replay(plugin, answers, host)?);
+                }
+                Implementation::BuiltIn | Implementation::Native(_) => {}
             }
         }
         Ok(services)
+    }
+    /// The request for `transformServerOptions`.
+    fn question(&self, options: &Options) -> Value {
+        json!({
+            "hook":"transformServerOptions",
+            "options":options,
+            "contributions":self.composition.contributions,
+            "settings":self.settings
+        })
+    }
+    /// The request for another hook.
+    fn call(&self, hook: Hook, host: Option<&Host>) -> Value {
+        json!({
+            "hook":hook,
+            "options":self.options,
+            "server":self.server,
+            "requireAuthenticatedCaller":host.map(Host::requires_identity)
+        })
+    }
+    fn answers(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Answers>> {
+        self.answers.lock().unwrap_or_else(|e| e.into_inner())
     }
     async fn run(&self, hook: Hook, entry: &Entry) -> Result<()> {
         if !entry.initialized.load(Ordering::Acquire) {
@@ -413,22 +551,13 @@ impl Pipeline {
             contributions: &self.composition.contributions,
         };
         match &entry.code {
-            Implementation::BuiltIn => Ok(()),
+            // Each process of a remote one runs its hooks itself.
+            Implementation::BuiltIn | Implementation::Remote(..) => Ok(()),
             Implementation::Native(plugin) => plugin.observe(hook, &view).await,
             Implementation::Node(plugin) => {
                 let context = host.map(|h| h.request(Default::default()));
-                plugin
-                    .hook(
-                        json!({
-                            "hook":hook,
-                            "options":self.options,
-                            "server":self.server,
-                            "requireAuthenticatedCaller":host.map(Host::requires_identity)
-                        }),
-                        context.as_ref(),
-                    )
-                    .await
-                    .map(|_| ())
+                let call = plugin.hook(self.call(hook, host), context.as_ref());
+                call.await.map(|_| ())
             }
         }
         .with_context(|| format!("{hook:?} for plugin {}", entry.name))
@@ -465,7 +594,7 @@ impl Pipeline {
         }
         let mut result = self.observe(Hook::OnShutdown).await;
         for entry in self.ordered() {
-            if let Implementation::Node(plugin) = &entry.code {
+            if let Implementation::Node(plugin) | Implementation::Remote(plugin, _) = &entry.code {
                 result = result.and(plugin.close().await);
             }
         }

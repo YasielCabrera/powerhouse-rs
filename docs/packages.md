@@ -604,7 +604,7 @@ A real provider can still behave differently than its stand-in. The script needs
 
 A plugin runs in the folder of its package. `ctx.options.configFile` is the path of `powerhouse.config.json` in the working directory of the server, also if the file does not exist. Use its folder to find the project. The [plugin tests](../crates/ph-switchboard/tests/package_plugin.rs) register a subgraph and read the authorization settings, and a [check with the official Portle plugin](../interop/portle.mjs) does so with the published source.
 
-For a trusted plugin with a `default` export, use `ph-rs package import SOURCE OUTPUT --no-models --plugin default` or choose a named export and configuration in a recipe. Use `hostPlugins` in Switchboard settings to select registered modules and override their configuration. An empty list disables package plugins. If the list is absent, the host activates the statically approved plugin exports.
+For a trusted plugin with a `default` export, use `ph-rs package import SOURCE OUTPUT --no-models --plugin default` or choose a named export and configuration in a recipe. Use `hostPlugins` in Switchboard settings to select registered modules and override their configuration. An empty list disables package plugins. If the list is absent, the host activates the statically approved plugin exports. [A server in a Worker](worker.md#host-plugins) runs plugins in its companion, and their hooks can run many times there.
 
 ```json
 {

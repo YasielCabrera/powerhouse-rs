@@ -254,7 +254,13 @@ impl Bridge {
             "note" => events.note(text).unwrap(),
             "log" => events.log(message["level"].as_str().unwrap(), text),
             "message" => events.message(text),
-            "rest" => drop(events.rest()),
+            "rest" | "leave" => {
+                let _runtime = runtime.enter();
+                match message["op"] == "rest" {
+                    true => drop(events.rest()),
+                    false => events.leave(),
+                }
+            }
             "away" => events.away(text),
             "lost" => events.lost(text),
             "reopen" => {

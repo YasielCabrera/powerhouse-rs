@@ -73,6 +73,10 @@ export class Switchboard extends DurableObject {
   #calls = 0;
   /** The object starts again when it has more bytes and nothing to do. */
   #most = FULL_MEMORY;
+  /** The processes of Node beside this object. */
+  #processes;
+  /** The program wants to start again. */
+  #stale = false;
 
   constructor(ctx, env) {
     super(ctx, env);
@@ -102,6 +106,7 @@ export class Switchboard extends DurableObject {
       const { Server, Restore, exports } = instance(module, abort);
       this.exports = exports;
       const settings = JSON.stringify(env.PH_CONFIG ?? {});
+      this.#processes = companion(env, name);
       const host = {
         sockets: ctx
           .getWebSockets()
@@ -117,10 +122,11 @@ export class Switchboard extends DurableObject {
         name,
         // The program must not wait for a call that comes back into it.
         wake: () => this.#work(),
+        renew: () => (this.#stale = true),
         quickjs: this.engines,
         isolates: env.LOADER && new Isolates(env.LOADER, this.#network(name)),
         // It connects when a call needs it, and only if the settings ask for it.
-        companion: companion(env, name),
+        companion: this.#processes,
         packages: await this.packages(),
         runs: (now) => (this.#current = now),
         alarm: alarm ?? undefined,
@@ -194,7 +200,9 @@ export class Switchboard extends DurableObject {
   /** Nothing would miss this program if it ended now. */
   #idle() {
     const open = ({ readyState }) => readyState === WebSocket.OPEN;
-    const used = this.#running || this.ctx.getWebSockets().some(open);
+    // Clients can keep their sockets open for ever, and they connect again.
+    const watched = !this.#stale && this.ctx.getWebSockets().some(open);
+    const used = this.#running || watched;
     return !used && this.server.idle();
   }
 
@@ -221,10 +229,12 @@ export class Switchboard extends DurableObject {
     this.ctx.waitUntil(rest.then(() => this.#renew()));
   }
 
-  /** Ends the object if it holds too much memory. The next call starts it. */
+  /** Ends the object if it holds too much memory, or if the program wants that.
+   * The next call starts it. */
   async #renew() {
     // An object that restores an archive needs little memory for each part.
-    if (this.restore || this.#memory() <= this.#most) return;
+    if (this.restore) return;
+    if (!this.#stale && this.#memory() <= this.#most) return;
     // The end of that rest comes here again.
     this.server.hurry();
     if (!this.#idle()) return;
@@ -234,11 +244,16 @@ export class Switchboard extends DurableObject {
     const calls = this.#calls;
     await this.ctx.storage.sync();
     await new Promise((go) => setTimeout(go, 1000));
-    if (calls !== this.#calls || !this.#idle()) return;
+    // A server with many clients is never quiet for so long.
+    const quiet = this.#stale || calls === this.#calls;
+    if (!quiet || !this.#idle()) return;
+    await this.#processes?.leave();
+    if (!this.#idle()) return;
     const size = Math.round(this.#memory() / 2 ** 20);
-    log.info(`The server starts again, because it holds ${size} MB`);
+    const reason = this.#stale ? "has new host plugins" : `holds ${size} MB`;
+    log.info(`The server starts again, because it ${reason}`);
     crashes.set(this.ctx.id.toString(), { renewed: true });
-    this.ctx.abort("the server starts again to give memory back");
+    this.ctx.abort(`the server starts again, because it ${reason}`);
   }
 
   /** The same answer. The object counts as used until the client has it. */

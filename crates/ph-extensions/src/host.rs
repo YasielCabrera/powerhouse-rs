@@ -58,6 +58,11 @@ pub trait Code: Send + Sync + 'static {
     fn on_demand(&self) -> Option<String> {
         None
     }
+    /// Each process of the code that starts from now on replays this before its
+    /// first call. False if the code has one process for its whole life.
+    fn replays(&self, _: Arc<crate::Replay>) -> bool {
+        false
+    }
     /// Start the code again if it ended.
     async fn ready(&self) -> Result<()> {
         Ok(())
@@ -301,6 +306,9 @@ impl Node {
     }
     pub(crate) fn on_demand(&self) -> Option<String> {
         self.0.code.on_demand()
+    }
+    pub(crate) fn replays(&self, replay: Arc<crate::Replay>) -> bool {
+        self.0.code.replays(replay)
     }
     /// Start the code if it does not run.
     pub(crate) async fn start(&self) -> Result<()> {

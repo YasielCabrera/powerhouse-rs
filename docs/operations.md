@@ -1214,7 +1214,7 @@ An invalid value stops startup.
 - **A call that takes too long** gets an error with the code `TIMEOUT`, and a package route gives status 504. The log names the package. The request itself ends after `server.requestSeconds`, so also raise that setting for a slower resolver.
 - After the limit, `ctx.signal` is aborted and the call can use no service of the host. Its open transaction in [the default database](#store-the-tables-of-packages) is rolled back. Other calls of the package continue. If the code does not let go, for example in an endless loop, the server ends the process and starts a new one for the next call. It always ends the process of a late processor, job or piece, so that the old call cannot run beside its next try. The other exports in the process lose their calls then, and [run apart from it](#processes-of-a-package) from then on.
 - **A process that needs too much memory** ends. The log names the package and `workerMemoryMb`, and the next call starts a new process.
-- The process of a **host plugin** never starts again on its own. Restart the server after it ended.
+- The process of a **host plugin** never starts again on its own. Restart the server after it ended. Only [in a Worker](worker.md#host-plugins) it starts for each call.
 - One export runs at most 128 calls at a time.
 - A process has at least 2 minutes to load its package.
 - The server compares all files of a package, with its `node_modules`, with the approved digests before its code runs. A start of the server does this once for each package, and once more for a package with a host plugin. When a process starts again later, the server checks the files again. Requests continue during a check.
@@ -1222,7 +1222,7 @@ An invalid value stops startup.
 
 ### Run code that needs Node beside a Worker
 
-A native server starts Node itself and needs nothing of this. A server [in a Worker](worker.md#code-that-needs-node) cannot, so it gives such code to the program `ph-extension-host`.
+A native server starts Node itself and needs nothing of this. A server [in a Worker](worker.md#code-that-needs-node) cannot, so it gives such code and the host plugins to the program `ph-extension-host`.
 
 **On Cloudflare**, the program runs in a container. No image is published, so build it from a checkout of this repository with the version of your server. Then make the project with it:
 
@@ -1283,7 +1283,7 @@ node crates/ph-worker/js/local.mjs --config settings.json --companion 127.0.0.1:
 - The server does not send the token. It proves with each connection that it has it, and a proof works once. The code of a package cannot read the token on Linux.
 - One server has one connection. A new one ends the earlier one with its processes and the programs that they started, so nothing of a server that crashed works on. Only a program that a package starts as `detached` can stay, and on Windows each one.
 - The program keeps the files of packages in a temporary folder until it ends. It needs no volume and no backup.
-- End it with `SIGTERM` or Ctrl+C. The open calls fail, and the next one finds the new start.
+- End it with `SIGTERM` or Ctrl+C. The open calls fail, and the next one finds the new start. Before that, the host plugins get `onShutdown`, for at most seven seconds.
 
 ### Processes of a package
 

@@ -344,7 +344,7 @@ async fn code_that_needs_node_is_refused_with_its_reason() -> Result<()> {
     let (_folder, path) = write(source)?;
     for (kind, options, reason) in [
         ("subgraph", json!({}), "needs node:child_process"),
-        ("plugin", json!({}), "needs a process"),
+        ("plugin", json!({}), "Set extensions.companion to true"),
         ("subgraph", json!({"database":"memory"}), "needs a database"),
     ] {
         let entry = Place::Isolate.entry(&path, "Shell", kind, options)?;

@@ -568,12 +568,12 @@ Report failures to a service that understands the Sentry protocol. See [metrics,
 
 ### `hostPlugins`
 
-The lifecycle plugins to run, in this order. Without a list, all plugins of the packages run. Value: list of object. See [lifecycle plugins](packages.md#mount-a-lifecycle-plugin). In a Worker: Refused: it needs a process of Node, which a Worker does not have.
+The lifecycle plugins to run, in this order. Without a list, all plugins of the packages run. Value: list of object. See [lifecycle plugins](packages.md#mount-a-lifecycle-plugin). In a Worker: Refused: it needs a process of Node, which a Worker has only with `extensions.companion`.
 
 | Setting | Value | Default | In a Worker | Purpose |
 | --- | --- | --- | --- | --- |
-| `hostPlugins[].module` | text | Required | Refused: it needs a process of Node, which a Worker does not have | The name of the plugin module. |
-| `hostPlugins[].config` | object |  | Refused: it needs a process of Node, which a Worker does not have | The settings of the plugin. |
+| `hostPlugins[].module` | text | Required | Refused: it needs a process of Node, which a Worker has only with `extensions.companion` | The name of the plugin module. |
+| `hostPlugins[].config` | object |  | Refused: it needs a process of Node, which a Worker has only with `extensions.companion` | The settings of the plugin. |
 
 ### `extensionDatabases`
 
@@ -601,7 +601,7 @@ Where the code of packages runs in a Worker. See [code that needs Node](operatio
 
 | Setting | Value | Default | In a Worker | Purpose |
 | --- | --- | --- | --- | --- |
-| `extensions.companion` | `true` or `false` | `false` | Works | Run the code that needs Node itself in a companion, which is another program with Node beside the Worker. Without it, a Worker refuses such code. Only a server in a Worker reads this. |
+| `extensions.companion` | `true`, `false` or `"always"` | `false` | Works | Run the code that needs Node itself, and the host plugins, in a companion, which is another program with Node beside the Worker. Without it, a Worker refuses such code. It runs only while something calls it. With `"always"`, the plugins also run in between. Only a server in a Worker reads this. |
 
 ### `extensionLimits`
 

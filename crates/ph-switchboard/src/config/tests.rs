@@ -850,7 +850,7 @@ fn a_companion_gives_the_limits_of_processes_a_meaning() -> Result<()> {
         "workflowLimits": {"workerMemoryMb": 400},
     });
     let without = worker(limits.clone())?;
-    assert!(!without.config.extensions.companion);
+    assert!(!without.config.extensions.companion.on());
     let [first, second] = &without.warnings[..] else {
         panic!("{:?}", without.warnings);
     };
@@ -860,9 +860,22 @@ fn a_companion_gives_the_limits_of_processes_a_meaning() -> Result<()> {
     let mut settings = limits;
     settings["extensions"] = json!({"companion": true});
     let with = worker(settings)?;
-    assert!(with.config.extensions.companion);
+    assert!(with.config.extensions.companion.on());
     assert_eq!(with.warnings, Vec::<String>::new());
     assert_eq!(with.config.extension_limits.worker_memory_mb, Some(300));
+
+    let plugins = json!([{"module": "@team/plugin"}]);
+    let refused = |settings: Value| match worker(settings) {
+        Ok(_) => panic!("these settings do not work in a Worker"),
+        Err(error) => format!("{error:#}"),
+    };
+    let error = refused(json!({"hostPlugins": plugins}));
+    assert!(error.contains("extensions.companion"), "{error}");
+    let always = json!({"hostPlugins": plugins, "extensions": {"companion": "always"}});
+    let always = worker(always)?.config.extensions;
+    assert_eq!(json!(always), json!({"companion": "always"}));
+    let error = refused(json!({"extensions": {"companion": "sometimes"}}));
+    assert!(error.contains("\"always\""), "{error}");
     Ok(())
 }
 

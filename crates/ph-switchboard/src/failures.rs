@@ -51,6 +51,9 @@ impl Failures {
             "piece" => anyhow!(
                 "a piece needs the workflow runtime. That needs an administrator, a policy other than OPEN, and workflowDocuments or workflowRuntime"
             ),
+            "plugin" => anyhow!(
+                "a plugin needs a process of Node. In a Worker, extensions.companion gives it one, if the package comes with the deployment"
+            ),
             _ => anyhow!("a {kind} needs a process of Node, which this server does not have"),
         };
         if self.strict {
@@ -74,6 +77,30 @@ impl Failures {
             tracing::warn!("a subgraph that is left out did not stop: {error:#}");
         }
         Ok(())
+    }
+    /// The plugins whose HTTP routes fit to the server and to the plugins before
+    /// them.
+    pub fn plugins(
+        &self,
+        nodes: &[Node],
+        plugins: Vec<PluginServices>,
+        max_body: usize,
+    ) -> Result<Vec<PluginServices>> {
+        let mut fit = vec![];
+        for plugin in plugins {
+            fit.push(plugin);
+            let Err(error) = Catalog::with_plugins(nodes, &[], &fit, max_body) else {
+                continue;
+            };
+            if let Some(PluginServices { worker, .. }) = fit.pop() {
+                let (package, export) = (worker.package().unwrap_or_default(), worker.export());
+                if self.strict {
+                    return Err(error.context(format!("plugin {export} of {package}")));
+                }
+                self.record(Omission::export(package, "plugin", export, &error));
+            }
+        }
+        Ok(fit)
     }
     /// The subgraphs whose HTTP routes fit to the others, and all routes.
     pub async fn routes(

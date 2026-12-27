@@ -14,8 +14,8 @@ mod code;
 mod pieces;
 mod places;
 use crate::{
-    ByteStream, CallScope, Code, HttpReply, NodeOptions, PackageEntry, PackageHost, Result, Value,
-    json,
+    ByteStream, CallScope, Code, HttpReply, NodeOptions, PackageEntry, PackageHost, Replay, Result,
+    Value, json,
     link::{self, Connection, Export, Frame, Kind, Place, Scope, Watched, Wire, number},
 };
 use anyhow::{Context, bail, ensure};
@@ -216,6 +216,8 @@ impl PackageHost for IsolateHost {
             server: server.cloned(),
             description: Value::Null,
             live: Default::default(),
+            replay: Default::default(),
+            begun: Default::default(),
             away: Default::default(),
             closing: Default::default(),
         };
@@ -260,7 +262,8 @@ impl PackageHost for IsolateHost {
         if let Known::Works { description } = known {
             running.description = description;
         }
-        running.live = Mutex::new(Some(connection));
+        running.live = Arc::new(Mutex::new(Some(connection)));
+        running.begun = AtomicBool::new(true);
         Ok(finish(running))
     }
 }
@@ -314,6 +317,7 @@ fn millis(at: SystemTime) -> u64 {
     since.as_millis() as u64
 }
 
+type Live = Mutex<Option<Arc<Connection>>>;
 struct Running {
     /// A piece has several isolates.
     slot: usize,
@@ -327,7 +331,12 @@ struct Running {
     options: NodeOptions,
     server: Option<ph_api::Host>,
     description: Value,
-    live: Mutex<Option<Arc<Connection>>>,
+    live: Arc<Live>,
+    /// Only a plugin has it.
+    replay: Arc<OnceLock<Arc<Replay>>>,
+    /// A session has begun. A plugin without a replay has only one, because the
+    /// next one would miss the hooks before it.
+    begun: AtomicBool,
     /// The last session ended because the companion could not be reached.
     away: Arc<AtomicBool>,
     closing: CancellationToken,
@@ -347,9 +356,15 @@ impl Running {
             server: self.server.clone(),
             description: Value::Null,
             live: Default::default(),
+            replay: self.replay.clone(),
+            begun: Default::default(),
             away: Default::default(),
             closing: self.closing.clone(),
         }
+    }
+    /// The next start of the server asks the code again.
+    async fn forget(&self) -> Result<()> {
+        Known::Nothing.write(&self.store, &self.code).await
     }
     /// The next session gets another isolate, because this one can still work.
     fn renew(&self) {
@@ -365,6 +380,11 @@ impl Running {
         if let Some(connection) = live.as_ref().filter(|live| live.alive()) {
             return Ok(connection.clone());
         }
+        let again = self.begun.swap(true, Ordering::Relaxed);
+        ensure!(
+            !(again && self.entry.kind() == "plugin" && self.replay.get().is_none()),
+            "the process of the plugin ended during the start of the server"
+        );
         let (connection, description) = self.connect().await?;
         accepts(description).await?;
         *live = Some(connection.clone());
@@ -392,7 +412,21 @@ impl Running {
         );
         let opened = ph_rt::time::timeout(limit, isolate.open()).await;
         let opened = opened.map_err(|_| self.entry.overdue("start", limit))?;
-        Ok((connection, opened?))
+        let description = opened?;
+        if let Some(replay) = self.replay.get() {
+            let begun = replay.begin(&connection, self.options.timeout).await;
+            if !matches!(begun, Ok(true)) {
+                // Some of its hooks have run.
+                let _ = replay.end(&connection).await;
+            }
+            if !begun? {
+                self.forget().await?;
+                bail!(
+                    "the plugin registered other routes or graphs than before, and works again after the next start of the server"
+                );
+            }
+        }
+        Ok((connection, description))
     }
 }
 
@@ -431,7 +465,7 @@ impl Local {
         let stay = running.usage.enter(stream).await?;
         let same = async |description| {
             if description != running.description {
-                Known::Nothing.write(&running.store, &running.code).await?;
+                running.forget().await?;
                 bail!(
                     "the package describes itself in another way than before, and works again after the next start of the server"
                 );
@@ -477,6 +511,9 @@ impl Code for Local {
         let code = &self.0.code;
         code.companion().then(|| code.identity().to_owned())
     }
+    fn replays(&self, replay: Arc<Replay>) -> bool {
+        self.0.code.companion() && self.0.replay.set(replay).is_ok()
+    }
     async fn ready(&self) -> Result<()> {
         self.connection(false).await?;
         Ok(())
@@ -500,7 +537,10 @@ impl Code for Local {
         let limit = self.0.options.timeout.min(Duration::from_secs(5));
         // Without a turn, its code cannot clean up any more.
         let _stay = ph_rt::time::timeout(limit, self.0.usage.enter(false)).await;
-        live.close(limit).await
+        match self.0.replay.get() {
+            Some(replay) => replay.end(&live).await,
+            None => live.close(limit).await,
+        }
     }
 }
 
@@ -518,6 +558,9 @@ struct Isolate {
     generation: Arc<AtomicU64>,
     away: Arc<AtomicBool>,
     code: Arc<IsolateCode>,
+    replay: Arc<OnceLock<Arc<Replay>>>,
+    /// The session that new calls of the export get.
+    live: Weak<Live>,
 }
 impl Drop for Isolate {
     fn drop(&mut self) {
@@ -541,6 +584,8 @@ impl Isolate {
             generation: running.generation.clone(),
             away: running.away.clone(),
             code: code.clone(),
+            replay: running.replay.clone(),
+            live: Arc::downgrade(&running.live),
         });
         isolate.away.store(false, Ordering::Relaxed);
         let events = IsolateEvents(Arc::downgrade(&isolate));
@@ -631,6 +676,29 @@ impl Isolate {
             self.watched.update(packet)?;
         }
         Ok(())
+    }
+    /// End the process of a plugin after `onShutdown`. Without `now`, this
+    /// ends only one without a call.
+    async fn leave(&self, replay: &Replay, now: bool) {
+        let Some(live) = self.live.upgrade() else {
+            return;
+        };
+        // A new call waits here, and then starts another process.
+        let mut live = live.lock().await;
+        let own = self.connection.get().and_then(Weak::upgrade);
+        let same = |live: &Arc<Connection>| own.is_some_and(|own| Arc::ptr_eq(&own, live));
+        if !live.as_ref().is_some_and(same) || !(now || self.usage.unused(|| {})) {
+            return;
+        }
+        let Some(connection) = live.take().filter(|live| live.alive()) else {
+            return;
+        };
+        if let Err(error) = replay.end(&connection).await {
+            let (package, extension) = (self.entry.owner(), self.entry.export());
+            let reason = self.secrets.redact(&format!("{error:#}"));
+            tracing::warn!(target: LOG_TARGET, package, extension,
+                "the plugin did not stop cleanly: {reason}");
+        }
     }
     fn lost(&self, reason: &str) {
         let platform = |text| reason.contains(text);
@@ -765,7 +833,27 @@ impl IsolateEvents {
         let Ok(isolate) = self.isolate() else {
             return true;
         };
-        isolate.usage.unused(|| isolate.wire.stop.cancel())
+        match isolate.replay.get().cloned() {
+            // The server starts, and calls the next hook later.
+            None if isolate.entry.kind() == "plugin" => false,
+            None => isolate.usage.unused(|| isolate.wire.stop.cancel()),
+            Some(replay) if !replay.stays && isolate.usage.unused(|| {}) => {
+                ph_rt::spawn(async move { isolate.leave(&replay, false).await });
+                true
+            }
+            Some(_) => false,
+        }
+    }
+    /// The program of the companion is about to end, and waits a few seconds
+    /// for its processes. The next call starts another one.
+    pub fn leave(&self) {
+        let Ok(isolate) = self.isolate() else { return };
+        match isolate.replay.get().cloned() {
+            None => drop(isolate.usage.unused(|| isolate.wire.stop.cancel())),
+            Some(replay) => {
+                ph_rt::spawn(async move { isolate.leave(&replay, true).await });
+            }
+        }
     }
     /// The platform began a new isolate, which did not open the export yet.
     pub async fn reopen(&self) -> Result<()> {
