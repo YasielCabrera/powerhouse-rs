@@ -44,6 +44,7 @@ mod unconfirmed;
 mod variables;
 mod versions;
 mod waits;
+mod watching;
 pub use anyhow::Result;
 pub use async_trait::async_trait;
 pub use blocks::{

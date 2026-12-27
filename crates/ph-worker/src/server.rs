@@ -47,6 +47,9 @@ const FILE: &str = "ph-file";
 /// Bytes of a removed file stay for this time, because the platform can take
 /// the database back to any moment of the last 30 days.
 const KEPT_DAYS: u32 = 35;
+/// The longest step of a workflow. An alarm keeps the object awake for it, and
+/// the platform can end the object at any time.
+const STEP: Duration = Duration::from_secs(10 * 60);
 
 #[wasm_bindgen]
 extern "C" {
@@ -58,6 +61,9 @@ extern "C" {
     /// Remember which work runs now, until the next start.
     #[wasm_bindgen(method)]
     fn runs(this: &Host, work: Option<&str>);
+    /// Call [`Server::work`] soon. The caller does not wait for it.
+    #[wasm_bindgen(method)]
+    fn wake(this: &Host);
     /// Runs the models in JavaScript.
     #[wasm_bindgen(method, getter)]
     fn quickjs(this: &Host) -> models::Engines;
@@ -471,6 +477,9 @@ async fn open(
         service.follow_erasures();
         service
     });
+    parts.step_limit = Some(STEP);
+    let waits = host.clone();
+    parts.wake = Some(Arc::new(move || waits.wake()));
     let isolates = host.isolates();
     let isolates = isolates.map(|loader| packages::host(loader, host.name(), store.clone()));
     parts.packages = isolates.clone().map(|isolates| isolates as _);

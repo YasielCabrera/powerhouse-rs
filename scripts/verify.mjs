@@ -619,6 +619,7 @@ if (cell) {
     ["Files of the Worker", "files"],
     ["Crash of the Worker", "crash"],
     ["Alarm of the Worker", "alarm"],
+    ["Workflows of the Worker", "workflows"],
     ["Large store of the Worker", "large"],
     ["Crash loop in the Worker", "loop"],
     ["Deployment of the Worker", "cloud"],
