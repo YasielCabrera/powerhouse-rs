@@ -287,13 +287,15 @@ if (rust) {
     ...everyTest,
     ...(ignored ? ["--", "--include-ignored"] : []),
   );
-  cargo(
-    "Examples in the documentation",
-    "test",
-    ...tested,
-    "--all-features",
-    "--doc",
-  );
+  // Cargo fails here for a package without a library.
+  if (tested.join(" ") !== "-p ph-cli")
+    cargo(
+      "Examples in the documentation",
+      "test",
+      ...tested,
+      "--all-features",
+      "--doc",
+    );
 }
 // The same tests again, on a host that keeps the permissions of 8 documents in
 // memory. With the features of the step above, nothing has to be built again.

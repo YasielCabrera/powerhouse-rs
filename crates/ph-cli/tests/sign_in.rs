@@ -146,6 +146,7 @@ impl Server {
     fn status(&self, authorization: Option<String>) -> u16 {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
+            ph_http::use_ring();
             let mut request = reqwest::Client::new()
                 .post(format!("{}/graphql", self.1))
                 .json(&json!({"query":"{findDocuments(search:{type:\"none\"}){items{id}}}"}));
