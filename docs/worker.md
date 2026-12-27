@@ -143,18 +143,44 @@ If a setting or a secret is wrong, each request gets the status 503 with the cod
 
 These are the limits of requests. [Uploads](#install-a-package), [models](#limits-of-a-model) and [code](#limits-of-package-code) of packages have others. An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
 
-- **`server.limits.maxBodyBytes` is 4 MiB if you do not set it**, and not 50 MiB. A request needs several times the size of its body. The limit does not count for [the pushes of a sync client](#large-pushes), for files and for [the archive of a package](#install-a-package). Measure the memory before you raise the limit.
+- **`server.limits.maxBodyBytes` is 4 MiB if you do not set it**, and not 50 MiB. A request needs several times the size of its body. The limit does not count for [the pushes of a sync client](#large-pushes), for files and for [the archive of a package](#install-a-package). A higher limit helps only up to [what fits into the memory](#memory).
 - `server.limits.maxMessageBytes`, for one message over a WebSocket, is 4 MiB too if you do not set it. A longer message closes the socket with 1009. If all messages that wait have more together, for example during the sign-in, it closes with 1013.
 - `server.limits.maxConnections` counts only event streams and WebSockets here, because the platform owns the connections. Seven eighths of the number can be open. The next one gets status 503 with the code `TOO_MANY_STREAMS`.
 - [The subscriptions](#subscriptions-while-the-object-sleeps) of one WebSocket can have 1 MiB together, with their variables. The next one gets the error `PAYLOAD_TOO_LARGE`. An event stream can have 512 KiB, and a larger one gets status 413.
 - **The server keeps the permissions and the parents of 4,096 documents in memory**, each grant and each parent counted as one more. Without a limit, a database with many documents would not fit. The server reads the others from its own database at the moment when a request needs them, so nobody gets a wrong answer. A list for somebody who can read few of many documents then takes more time.
 
+#### Memory
+
+The platform ends an object that needs more memory than it has. The clients then get no answer, or [an error that does not say what happened](#how-it-works). So a Worker refuses what is too large before it runs:
+
+| What | Limit | Answer |
+| --- | --- | --- |
+| One request, such as an edit with its variables or one operation of a push | 5 MiB as a weight, below the 4 MiB of its body | 413 with `PAYLOAD_TOO_LARGE`. A WebSocket closes with 1009 |
+| All requests that run at the same time | 5 MiB as a weight, together | 503 with `SERVER_BUSY` and `Retry-After`. A WebSocket closes with 1013 |
+| The actions of one job | 4 MiB as JSON, and 2,048 actions | The error of the edit names the setting |
+| The state of one document | 4 MiB as a weight | `WriteRefusedError` |
+| The state of a document and an edit of it | 6 MiB as a weight, together | `WriteRefusedError` |
+
+**The weight of JSON is its size in bytes, 32 more for each value and 320 for each object.** A list of 100,000 small numbers has 0.2 MB as text, and its weight is 3.4 MB. A text is one value.
+
+- An answer with 503 is about this moment, and the same request can work a few seconds later. All others stay. Send less at once, or put large data into [an attachment](#attachments).
+- The first 64 KiB of each request are free, so small requests go on while the object works at large ones.
+- A request above 1 MiB can wait up to 30 seconds for others before it gets the answer 503. A smaller one gets it at once.
+- A client that sends nothing for 10 seconds in the middle of a large body loses its place, and gets status 504 with `REQUEST_TIMEOUT`.
+- **A push can weigh more than the 5 MiB**, because the server reads it [in pieces](#large-pushes). Only one operation of it with its envelope must fit.
+- The body of a package route counts only with its bytes. The limits are for requests and not for answers.
+- You can change the limits of jobs and states with `maxActions`, `maxJobBytes` and `maxStateBytes` in [`node.limits`](operations.md#job-and-model-limits). The state and an edit can always have half as much again as `maxStateBytes`. The 5 MiB for requests are fixed. **An object with higher limits can end during an edit**, so measure them with your own documents.
+- A document that a peer made larger elsewhere does not take the operation that goes over the limit. It becomes a [dead letter](operations.md#repair-one-document-of-a-channel), and other documents go on. A state that is larger already can still get smaller, with edits of up to 512 KiB. You can also delete such a document and change its permissions.
+- Only what the model keeps counts for the state of a document, so its `global` and `local` scope. The nodes of a `powerhouse/document-drive` do not count, because the server keeps them apart.
+
+**The object starts again when it holds more than 80 MB and nobody uses it.** A program in WebAssembly never gives memory back, so one large edit would otherwise stay for as long as the object lives. The object waits until no request, no answer and no WebSocket is open, all due work is done, and no step of a workflow runs. The next request starts it, as after a sleep. The log then has the line `The server starts again, because it holds`. This is no crash, and everything that got an answer is stored. A request that comes in this moment can get status 503 with `SERVER_RESTARTED`. An object with a client that never leaves keeps its memory.
+
 #### Large pushes
 
-A TypeScript peer sends what it wrote offline in pushes of up to 10,000 operations, and one long job can make a push larger. **If you do not set `server.limits.maxBodyBytes`, such a push can have 50 MiB and 100,000 operations**, as on a native server. A push above 1 MiB goes into the database of the object first, and the server reads it from there in pieces. The answer comes when all operations are stored, and it is the answer of a native server. The object applies the operations after it.
+A TypeScript peer sends what it wrote offline in pushes of up to 10,000 operations, and one long job can make a push larger. **If you do not set `server.limits.maxBodyBytes`, such a push can have 50 MiB and 100,000 operations**, as on a native server. A push above 1 MiB, or with a larger [weight](#memory) than a request can have, goes into the database of the object first, and the server reads it from there in pieces. The answer comes when all operations are stored, and it is the answer of a native server. The object applies the operations after it.
 
 - If you set `maxBodyBytes` or `routeBodyBytes`, a push has that limit too.
-- One operation of a push can have as much as any other body, so 4 MiB. An envelope can have 64 KiB besides its operations, and all of them 16 MiB. A push with more gets status 413, and nothing of it is stored.
+- One operation of a push can have as much as any other body, so 4 MiB, and the same [weight](#memory). An envelope can have 64 KiB besides its operations, and all of them 16 MiB. A push with more gets status 413, and nothing of it is stored.
 - **The object takes three large pushes at the same time, and one of each caller.** The third place is only for callers with an account. The next one gets status 503 with the code `SERVER_BUSY` and the header `Retry-After`. The object gives the same answer while it still applies the last large push. Peers in TypeScript and Rust wait and send again.
 - If the object ends before the answer, it stores nothing of the push, and the peer sends it again. If it ends after the answer, it continues with the operations at the next start.
 - `server.requestSeconds` counts from the last progress. So a large push can take longer than 60 seconds, but a client that needs more than that for 1 MB of it gets status 504 and loses its place.
@@ -431,8 +457,10 @@ These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd`
 | Sleep after the last event | Between 9 and 10 seconds later |
 | Growth of the database | About 3 KB for each edit |
 | A push of 47 MB with 50,000 signed edits of a TypeScript peer | The answer comes after 51 s, and all edits are there after 191 s. The program has 32 MB of memory. For each edit the database writes 4 rows and reads 8 |
+| Highest memory of the program for one edit | A text of 3.9 MB: 78 MB. 150,000 small numbers: 71 MB. 14,000 small objects: 75 MB. 2,000 actions: 57 MB |
+| Highest memory for ten edits of 3.9 MB at once | 75 to 82 MB. One or two get their answer, and the others 503 |
 
-Measure them again with `node crates/ph-worker/tests/edit.mjs 1000`, `node crates/ph-worker/tests/large.mjs` and `node crates/ph-worker/tests/push.mjs 50000 960`. The nightly workflow has the size, the times and the rows in the summary of each run.
+Measure them again with `node crates/ph-worker/tests/edit.mjs 1000`, `node crates/ph-worker/tests/large.mjs`, `node crates/ph-worker/tests/memory.mjs` and `node crates/ph-worker/tests/push.mjs 50000 960`. The nightly workflow has the size, the times and the rows in the summary of each run.
 
 Models of packages need more time. These numbers are from a Linux laptop, with `node crates/ph-worker/tests/models.mjs`:
 
@@ -467,6 +495,7 @@ The other tests look inside the object:
 - [pieces.mjs](../crates/ph-worker/tests/pieces.mjs) runs a trigger that polls over a sleep and kills, and ends the object during calls with an effect outside. [Another script](../interop/pieces.mjs) runs [published pieces](packages.md#pieces-in-a-worker). It needs the network, so CI does not run it.
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
 - [push.mjs](../crates/ph-worker/tests/push.mjs) sends a large push from a TypeScript peer, ends the object in the middle of it and after its answer, and sends ten large pushes at once. Give it the number of edits and the size of each one for more than its 3 MB.
+- [memory.mjs](../crates/ph-worker/tests/memory.mjs) sends the largest edits that are allowed, larger ones, and many at once. The program must stay below 90 MB. It also checks that a full object starts again, but not under an open WebSocket or an answer that a client reads slowly.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
 - [purge.mjs](../crates/ph-worker/tests/purge.mjs) erases a document with 20,000 operations, and kills the process three times in the middle of a page. Nobody sees the document in between.
 - [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, the settings of a native server, a start without a key or an administrator, the page that this gives, streams, and peers that never answer.
