@@ -5,8 +5,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use ph_api::{ApiBuilder, Host, Identity};
 use ph_extensions::{
-    ByteStream, Node, NodeGraph, NodeOptions, NodeTask, PackageEntry, Value,
-    isolate::{IsolateCode, IsolateEvents, IsolateHost, IsolatePort, Isolates, StartsLater},
+    ByteStream, Node, NodeGraph, NodeOptions, NodeTask, Value,
+    isolate::{IsolateCode, IsolateEvents, IsolateHost, IsolatePort, Isolates},
     json,
 };
 use ph_rt::{
@@ -14,10 +14,15 @@ use ph_rt::{
     time::SystemTime,
 };
 use ph_sdk::Reactor;
-use ph_store::{MemoryStore, Store};
+use ph_store::MemoryStore;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
+};
+#[cfg(not(windows))]
+use {
+    ph_extensions::{PackageEntry, isolate::StartsLater},
+    ph_store::Store,
 };
 
 on_each_host! {
