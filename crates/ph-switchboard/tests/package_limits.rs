@@ -25,7 +25,8 @@ async fn a_slow_call_ends_alone_and_a_stuck_process_starts_again() -> Result<()>
     let process = server.ask("probe", "process", "").await?;
     let sibling = async {
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-        server.ask("probe", "wait", "1900").await
+        // It ends after the slow call, and far below the limit.
+        server.ask("probe", "wait", "1400").await
     };
     let (slow, sibling) = tokio::join!(refused(&server, "wait", "60000"), sibling);
     let slow = slow?;
