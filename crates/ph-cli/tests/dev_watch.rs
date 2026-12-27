@@ -102,6 +102,7 @@ impl Server {
         })
     }
     async fn send(&self, query: &str) -> Result<Value> {
+        ph_http::use_ring();
         let request = reqwest::Client::new().post(format!("{}/graphql", self.url));
         let request = request.json(&json!({ "query": query }));
         Ok(request.send().await?.json().await?)
