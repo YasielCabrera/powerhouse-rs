@@ -622,6 +622,7 @@ if (cell) {
     ["Alarm of the Worker", "alarm"],
     ["Workflows of the Worker", "workflows"],
     ["Large store of the Worker", "large"],
+    ["Large pushes to the Worker", "push"],
     ["Crash loop in the Worker", "loop"],
     ["Deployment of the Worker", "cloud"],
   ]) {

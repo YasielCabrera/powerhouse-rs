@@ -884,6 +884,7 @@ fn a_worker_is_a_closed_server_with_one_address() -> Result<()> {
         AuthorizationPolicy::DocumentPermissions
     );
     assert_eq!(config.server.limits.max_body_bytes, 4 << 20);
+    assert_eq!(config.server.limits.max_push_bytes, Some(50 << 20));
     assert_eq!(config.server.allowed_hosts, ["docs.example.org"]);
     let more = json!({"server": {"publicUrl": "docs.example.org", "allowedHosts": ["*"]}});
     let more = worker(more)?.config.server;

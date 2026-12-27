@@ -82,6 +82,7 @@ impl Services<'_> {
             packages,
             wake,
             step_limit,
+            large,
             setup,
         } = parts;
         ensure!(
@@ -114,6 +115,7 @@ impl Services<'_> {
             background: Background::Host(Passes::default()),
             wake,
             step_limit,
+            large,
             connects: true,
             #[cfg(feature = "native")]
             files: false,
@@ -277,6 +279,10 @@ impl Installation {
             .with_channel_cache(std::time::Duration::from_secs(
                 u64::from(runtime.config.channel_cache_minutes) * 60,
             ));
+        if let Some(large) = &place.large {
+            host.large = Some(large.clone());
+            host.sync = host.sync.with_steps();
+        }
         host.require_authenticated = settings.require_authenticated_caller;
         host.auth_exempt_paths = settings
             .require_authenticated_caller_exempt_paths
@@ -937,12 +943,16 @@ impl Installation {
                 let progress = Progress::default();
                 // An upload may take as long as its bytes keep coming.
                 let uploads = req.method() == Method::PUT && path_of_upload(req.uri().path());
-                let req = match uploads {
+                let mut req = match uploads {
                     true => {
                         req.map(|body| Body::from_stream(progress.follow(body.into_data_stream())))
                     }
                     false => req,
                 };
+                // So may a large push while its operations are read.
+                let moves = progress.clone();
+                let moves = api::Moves(Arc::new(move || moves.moved()));
+                req.extensions_mut().insert(moves);
                 let result = match progress.watch(timeout, next.run(req)).await {
                     Some(response) if plain_too_large(&response) => api::failure(
                         StatusCode::PAYLOAD_TOO_LARGE,

@@ -64,6 +64,10 @@ pub struct Parts<'a> {
     pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The longest time for one attempt of a workflow step on this host.
     pub step_limit: Option<Duration>,
+    /// Where large request bodies go, for a host with little memory. The
+    /// server then also applies a large push in small steps in its background
+    /// work, after its answer.
+    pub large: Option<ph_api::Large>,
     pub(crate) setup: Vec<Setup>,
 }
 impl<'a> Parts<'a> {
@@ -77,6 +81,7 @@ impl<'a> Parts<'a> {
             packages: None,
             wake: None,
             step_limit: None,
+            large: None,
             setup: vec![],
         }
     }
@@ -107,6 +112,7 @@ pub(crate) struct Place {
     pub background: Background,
     pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub step_limit: Option<Duration>,
+    pub large: Option<ph_api::Large>,
     /// Whether the server connects the drives on other servers. A desktop app
     /// has its own way.
     pub connects: bool,
@@ -131,6 +137,7 @@ impl Place {
             },
             wake: None,
             step_limit: None,
+            large: None,
             connects: true,
             files: true,
         }
