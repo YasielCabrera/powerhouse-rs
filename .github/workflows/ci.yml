@@ -175,6 +175,30 @@ jobs:
 
   # The only check that main requires. Add a job to `needs` to make it block a
   # pull request.
+  # A change of Cargo.toml gives each Cargo cache a new name, and all of them
+  # together fill the 10 GB of the repository. GitHub then removes the caches
+  # that nobody used for the longest time, also ones that are still good.
+  caches:
+    name: Remove the old Cargo caches
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    needs: [check, rust, hosts, windows, worker, macos]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Keep the newest one of each name
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh cache list --key v0-rust- --ref refs/heads/main --limit 100 --json id,key,createdAt \
+            --jq 'group_by(.key | sub("-[0-9a-f]+-[0-9a-f]+$"; ""))[] | sort_by(.createdAt) | .[:-1][] | "\(.id) \(.key)"' |
+            while read -r id key; do
+              echo "$key"
+              gh cache delete "$id" || echo "It is gone already."
+            done
+
   required:
     name: required
     if: always()
