@@ -88,8 +88,9 @@ enum Route {
 
 /// Mount inside a Renown-authenticated package scope. Reject unauthenticated
 /// admins except for an explicitly opted-in, local development instance.
-pub fn router(options: Options, keys: Vault) -> anyhow::Result<Router> {
-    let state = Gateway::new(options, keys)?;
+/// `demo` is the value of the variable that `demo_key_env` names.
+pub fn router(options: Options, demo: Option<String>, keys: Vault) -> anyhow::Result<Router> {
+    let state = Gateway::new(options, demo.map(Secret::new), keys)?;
     macro_rules! route{
         ($kind:ident)=>{ |State(g):State<Gateway>,Extension(ctx):Extension<RequestContext>,req:Request|async move{g.serve(Route::$kind,ctx,req).await} }
     }

@@ -30,6 +30,9 @@ pub struct Options {
     pub allow_without_auth: bool,
     /// A file with a key that an operator can take over.
     pub demo_key_file: Option<PathBuf>,
+    /// The name of the variable with such a key. It is for a server without
+    /// files, and wins over `demoKeyFile`.
+    pub demo_key_env: Option<String>,
 }
 
 impl Default for Options {
@@ -42,6 +45,7 @@ impl Default for Options {
             max_output_tokens: 4096,
             allow_without_auth: false,
             demo_key_file: None,
+            demo_key_env: None,
         }
     }
 }
@@ -85,11 +89,13 @@ impl Options {
 #[derive(Clone)]
 struct Gateway {
     options: Options,
+    /// The value of `demo_key_env`.
+    demo: Option<Arc<Secret>>,
     keys: Vault,
     http: Arc<dyn Client>,
 }
 impl Gateway {
-    fn new(mut options: Options, keys: Vault) -> Result<Self> {
+    fn new(mut options: Options, demo: Option<Secret>, keys: Vault) -> Result<Self> {
         options.validate()?;
         options.upstream_url = options.upstream_url.trim_end_matches('/').to_owned();
         // A long answer can take any time while it moves.
@@ -102,6 +108,7 @@ impl Gateway {
         })?;
         Ok(Self {
             options,
+            demo: demo.map(Arc::new),
             keys,
             http,
         })
@@ -114,12 +121,16 @@ impl Gateway {
             .map(|(_, v)| v.expose().to_owned())
             .unwrap_or_else(|| self.options.default_model.clone()))
     }
-    #[cfg(not(feature = "native"))]
     async fn demo(&self) -> Option<Secret> {
-        None
+        #[cfg(feature = "native")]
+        if self.demo.is_none() {
+            return self.demo_file().await;
+        }
+        let key = self.demo.as_ref()?.expose().trim();
+        Some(Secret::new(key.to_owned()))
     }
     #[cfg(feature = "native")]
-    async fn demo(&self) -> Option<Secret> {
+    async fn demo_file(&self) -> Option<Secret> {
         use tokio::io::AsyncReadExt;
         use zeroize::Zeroizing;
         let path = self.options.demo_key_file.as_ref()?;

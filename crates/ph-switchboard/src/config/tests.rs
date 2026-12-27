@@ -957,26 +957,27 @@ fn somebody_must_be_able_to_be_an_administrator_of_a_worker() -> Result<()> {
 }
 
 #[test]
-fn a_worker_that_runs_workflows_needs_the_key_of_its_vault() -> Result<()> {
+fn a_worker_needs_the_secrets_that_its_services_name() -> Result<()> {
     const KEY: &str = "PH_WORKFLOWS_SECRETS_MASTER_KEY";
     let admin = "0x1111111111111111111111111111111111111111";
     for (settings, needed) in [
-        (json!({}), false),
+        (json!({}), vec![]),
         // The documents stay stored, because nobody administers the server.
-        (json!({"workflowDocuments": true}), false),
+        (json!({"workflowDocuments": true}), vec![]),
         (
             json!({"workflowDocuments": true, "authorization": {"admins": [admin]}}),
-            true,
+            vec![KEY],
         ),
         (
             json!({"workflowDocuments": true, "workflowRuntime": false, "authorization": {"admins": [admin]}}),
-            false,
+            vec![],
         ),
-        (json!({"ai": {}}), true),
+        (json!({"ai": {}}), vec![KEY]),
+        (json!({"ai": {"demoKeyEnv": "DEMO"}}), vec!["DEMO", KEY]),
+        (json!({"privacy": {}}), vec!["PH_PRIVACY_DEPLOYMENT_SECRET"]),
     ] {
         let config = worker(settings.clone())?.config;
-        let names = config.needed_variables();
-        assert_eq!(names.contains(&KEY), needed, "{settings}");
+        assert_eq!(config.needed_variables(), needed, "{settings}");
     }
     Ok(())
 }

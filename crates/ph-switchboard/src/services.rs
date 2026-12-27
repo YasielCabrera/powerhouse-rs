@@ -468,8 +468,14 @@ impl Installation {
             None
         };
         if let Some(options) = ai_config {
+            let demo = options.demo_key_env.as_deref().map(|name| {
+                let key = place.variables.text(name);
+                let key = key.filter(|key| !key.trim().is_empty());
+                key.with_context(|| format!("ai.demoKeyEnv needs a value in {name}"))
+            });
             let gateway = ai::router(
                 options.clone(),
+                demo.transpose()?,
                 vault.clone().context("missing AI credential store")?,
             )?;
             scopes.push(Scope::new(ai::PACKAGE, gateway));
@@ -589,8 +595,8 @@ impl Installation {
         if let Some(options) = &config.privacy {
             let secret = place
                 .variables
-                .string("PH_PRIVACY_DEPLOYMENT_SECRET")
-                .context("privacy requires PH_PRIVACY_DEPLOYMENT_SECRET")?;
+                .string(crate::config::PRIVACY_SECRET)
+                .with_context(|| format!("privacy requires {}", crate::config::PRIVACY_SECRET))?;
             let service = ph_privacy::Privacy::new(
                 host.clone(),
                 ph_privacy::Secret::new(secret)?,
