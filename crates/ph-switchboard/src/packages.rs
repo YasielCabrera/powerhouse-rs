@@ -135,6 +135,16 @@ impl Packages {
     pub fn priority(&self) -> &extensions::Priority {
         &self.0.priority
     }
+    /// Finds the runners of the packages at each call, but keeps no package.
+    pub fn watch_runners(&self) -> impl Fn() -> Vec<Runner> + Send + Sync + 'static {
+        let inner = Arc::downgrade(&self.0);
+        move || {
+            inner
+                .upgrade()
+                .map(Self)
+                .map_or_else(Vec::new, |p| p.runners())
+        }
+    }
     pub fn runners(&self) -> Vec<Runner> {
         self.active()
             .values()

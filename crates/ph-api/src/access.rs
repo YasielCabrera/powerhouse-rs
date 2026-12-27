@@ -342,6 +342,8 @@ pub struct Host {
     pub omitted: crate::Omitted,
     /// More lines for `/ready`. It answers 200 with them.
     pub notice: Option<Notice>,
+    /// The processors that have much to catch up.
+    pub behind: crate::Behind,
     permissions: Permissions,
     policy_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -398,6 +400,7 @@ impl Host {
             subscriptions: Default::default(),
             omitted: Default::default(),
             notice: None,
+            behind: Default::default(),
             permissions,
             policy_lock,
         }
