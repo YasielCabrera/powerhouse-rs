@@ -1,6 +1,7 @@
 // The settings of the server that all tests of the list share. The starter adds
 // the sign-in and the administrator.
 import { PUBLIC } from "../target.mjs";
+import { flow, step } from "../workflows.mjs";
 
 const core = { pieceName: "@powerhousedao/piece-core", pieceVersion: "1" };
 /** A workflow that a webhook starts. */
@@ -30,5 +31,6 @@ export const SETTINGS = {
   mcp: { allowWrites: true },
   workflows: [
     { id: "hook", definition: hook({ scheme: "none", dedupeField: "id" }) },
+    flow("tool", "manual", {}, step("check", "assert", { value: true })),
   ],
 };

@@ -33,7 +33,7 @@ export const tests = [
       const runs = async () =>
         (
           await server.query(
-            "{ workflowRuntime { runs { workflowId status } } }",
+            '{ workflowRuntime { runs(workflowId: "hook") { status } } }',
           )
         ).workflowRuntime.runs;
       await until("the end of both runs", async () => {

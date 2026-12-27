@@ -75,7 +75,7 @@ export const tests = [
     {},
     ({ server }) =>
       connected(bridge(server), async (_, call) => {
-        const workflowId = "hook";
+        const workflowId = "tool";
         const fired = await call("fireWorkflow", { workflowId });
         assert.equal(fired.code, undefined, JSON.stringify(fired));
         const { runs } = await call("listWorkflowRuns", { workflowId });
