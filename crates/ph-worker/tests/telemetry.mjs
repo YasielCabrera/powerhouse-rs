@@ -158,12 +158,15 @@ const counters = check(
     assert.equal(refused.status, 403);
     await quiet(host);
     const before = await host.usage();
+    const began = Date.now();
     for (let n = 0; n < 20; n++) await host.text("/health");
+    // Each pause of a slow computer can cost one more.
+    const most = 2 + Math.floor((Date.now() - began) / 1000);
     await quiet(host);
     const after = await host.usage();
     assert.equal(after.alarms, before.alarms, "a counter moved the alarm");
     const rows = after.written - before.written;
-    assert(rows <= 2, `20 requests wrote ${rows} rows`);
+    assert(rows <= most, `20 requests wrote ${rows} rows`);
     const id = await host.create();
     // With the refused one, and the one that asks.
     const seen = await metrics(host);
@@ -252,7 +255,8 @@ const sent = check(
       assert.deepEqual(events(), []);
       await (await host.fetch("/test/panic")).text();
       assert.equal(await host.text("/health"), "OK");
-      await until("the event", () => events().length);
+      // The next panic could come at once, so the start sends it first.
+      assert.equal(events().length, 1);
       const event = JSON.parse(events()[0].split("\n")[2]);
       assert.equal(event.message, "The server panicked");
       assert.match(event.tags.place, /server\.rs:\d+$/);

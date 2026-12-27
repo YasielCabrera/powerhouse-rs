@@ -292,6 +292,10 @@ async fn an_event_has_the_place_and_never_the_message() {
     service.answers(&[200, 503]);
     reporter.send().await;
     assert!(!reporter.has_news());
+    // The service gets a pause after its error.
+    reporter.send().await;
+    assert_eq!(lock(&service.0).got.len(), 2);
+    *lock(&reporter.pause) = None;
     reporter.send().await;
     let got = service.got();
     let mut messages = vec![];

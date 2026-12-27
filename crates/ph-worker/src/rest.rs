@@ -188,7 +188,17 @@ mod platform {
                 ),
             ]
         }
-        fn keep(&self, totals: &Totals) -> Result<()> {
+        /// Store this start, for a program that perhaps cannot do it later.
+        pub fn begin(&self) {
+            self.keep(self.totals());
+        }
+        /// An error is no reason for a server to stop.
+        fn keep(&self, totals: &Totals) {
+            if let Err(error) = self.write(totals) {
+                tracing::warn!("the counters of the server are not stored: {error:#}");
+            }
+        }
+        fn write(&self, totals: &Totals) -> Result<()> {
             let kept = Kept {
                 totals: totals.clone(),
                 starts: self.earlier.starts,
@@ -229,6 +239,8 @@ mod platform {
     }
     struct State {
         waits: bool,
+        /// Nothing waits for a quiet moment.
+        hurries: bool,
         worked: Instant,
         kept: Pace,
         /// What the table has, and the written rows after that write.
@@ -242,6 +254,7 @@ mod platform {
                 vitals,
                 state: cell::RefCell::new(State {
                     waits: false,
+                    hurries: false,
                     worked: Instant::now(),
                     kept: Pace::default(),
                     stored: None,
@@ -253,6 +266,14 @@ mod platform {
         /// Whether a call of [`Rest::begin`] still has something to do.
         pub fn waits(&self) -> bool {
             self.state.borrow().waits
+        }
+        /// End the pause of the call that waits, if there is one.
+        pub fn hurry(&self) {
+            let mut state = self.state.borrow_mut();
+            if state.waits {
+                state.hurries = true;
+                self.news.notify_one();
+            }
         }
         /// Call this after each piece of work. One call waits for all others.
         pub async fn begin(&self) {
@@ -266,8 +287,9 @@ mod platform {
             }
             loop {
                 self.reports.send_events().await;
-                let counters = self.keep();
                 let telemetry = self.send().await;
+                // The last, because a request can end while the data leaves.
+                let counters = self.keep();
                 let Some(wait) = [counters, telemetry].into_iter().flatten().min() else {
                     // A failure can come while the last data leaves.
                     if self.reports.has_events() {
@@ -280,14 +302,18 @@ mod platform {
                     () = self.news.notified() => {}
                 }
             }
-            self.state.borrow_mut().waits = false;
+            let mut state = self.state.borrow_mut();
+            state.waits = false;
+            state.hurries = false;
         }
         /// Write the counters if it is time. Gives how long new values wait.
         fn keep(&self) -> Option<Duration> {
             if !self.reports.needs_numbers() {
                 return None;
             }
-            let totals = self.reports.totals().unwrap_or_default();
+            // Without `/metrics`, the earlier values stay for a later start.
+            let totals = self.reports.totals();
+            let totals = totals.unwrap_or_else(|| self.vitals.totals().clone());
             let mut state = self.state.borrow_mut();
             let now = (totals, self.vitals.written());
             if state.stored.as_ref() == Some(&now) {
@@ -295,13 +321,11 @@ mod platform {
             }
             let time = Instant::now();
             let wait = state.kept.wait(KEEP, state.worked, time);
-            if !wait.is_zero() {
+            if !wait.is_zero() && !state.hurries {
                 return Some(wait);
             }
             state.kept.done(KEEP, time);
-            if let Err(error) = self.vitals.keep(&now.0) {
-                tracing::warn!("the counters of the server are not stored: {error:#}");
-            }
+            self.vitals.keep(&now.0);
             // After an error too, or an object without a free row never sleeps.
             state.stored = Some((now.0, self.vitals.written()));
             None
@@ -313,7 +337,7 @@ mod platform {
                 let mut state = self.state.borrow_mut();
                 let time = Instant::now();
                 let wait = state.sent.wait(every, state.worked, time);
-                if !wait.is_zero() {
+                if !wait.is_zero() && !state.hurries {
                     return Some(wait);
                 }
                 state.sent.done(every, time);
