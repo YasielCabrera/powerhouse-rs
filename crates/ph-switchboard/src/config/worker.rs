@@ -2,8 +2,8 @@
 //! file, but the platform has no folder, no process and no listener.
 //!
 //! The same table marks the settings in `docs/settings.md`.
-use super::{Config, with_scheme};
-use anyhow::{Context, Result, bail, ensure};
+use super::{AccessMode, Config, with_scheme};
+use anyhow::{Context, Result, bail};
 use ph_identity::AuthorizationPolicy;
 use serde::Deserialize;
 use serde_json::Value;
@@ -214,6 +214,27 @@ impl Found {
     }
 }
 
+/// The names of text bindings that win over the settings, as the variables of a
+/// native server do. A template can ask for them one by one.
+const ADDRESS: &str = "PH_SWITCHBOARD_PUBLIC_URL";
+const ADMINS: &str = "ADMINS";
+
+/// What a deployment has to give to the server before it can start. It names
+/// bindings and never repeats a value, so everybody may read it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Missing(pub Vec<&'static str>);
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lines = self.0.iter().map(|name| match *name {
+            ADDRESS => "server.publicUrl is not set. A Worker needs the address that its clients use, such as https://docs.example.org, and refuses requests with another Host".to_owned(),
+            ADMINS => "ADMINS has no account. Name the first administrator there, or in authorization.admins of PH_CONFIG".to_owned(),
+            secret => format!("the secret {secret} is not set, or it is not a P-256 key pair in the JWK form"),
+        });
+        f.write_str(&lines.collect::<Vec<_>>().join("\n"))
+    }
+}
+impl std::error::Error for Missing {}
+
 /// The settings of a server in a Worker, and what has no effect there.
 pub struct WorkerSettings {
     pub config: Config,
@@ -222,8 +243,9 @@ pub struct WorkerSettings {
 }
 impl Config {
     /// Read the JSON of a settings file for a server in a Worker. It counts as
-    /// one with a public address, and needs `server.publicUrl`.
-    pub fn for_worker(text: &str) -> Result<WorkerSettings> {
+    /// one with a public address, and needs `server.publicUrl`. `read` gives the
+    /// text of a binding. If something is absent, the error is [`Missing`].
+    pub fn for_worker(text: &str, read: impl Fn(&str) -> Option<String>) -> Result<WorkerSettings> {
         // This also finds names and values that no server knows.
         let _: Config = serde_json::from_str(text)?;
         let mut given: Value = serde_json::from_str(text)?;
@@ -252,11 +274,28 @@ impl Config {
         let server = &mut config.server;
         // The Worker in front overwrites these headers.
         server.trust_forwarded_headers = true;
+        let mut missing = vec![];
+        let binding = |name| read(name).map(|text| text.trim().to_owned());
+        if let Some(address) = binding(ADDRESS).filter(|text| !text.is_empty()) {
+            server.public_url = Some(address);
+        }
         let address = server.public_url.as_deref().unwrap_or_default();
-        ensure!(
-            !address.is_empty(),
-            "server.publicUrl is not set. A Worker needs the address that its clients use, such as https://docs.example.org, and refuses requests with another Host"
-        );
+        if address.is_empty() {
+            missing.push(ADDRESS);
+        }
+        let access = &mut config.authorization;
+        if let Some(list) = binding(ADMINS) {
+            let accounts = super::environment::items(&list);
+            if !accounts.is_empty() {
+                access.admins = accounts.iter().map(|a| a.to_ascii_lowercase()).collect();
+            } else if access.admins.is_empty() && access.policy != AuthorizationPolicy::Open {
+                // The deployment asked for an account and got no answer.
+                missing.push(ADMINS);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(Missing(missing).into());
+        }
         let address = with_scheme(address);
         super::check_origin("server.publicUrl", &address)?;
         if server.allowed_hosts.is_empty() {
@@ -270,6 +309,15 @@ impl Config {
             config,
             warnings: found.warnings,
         })
+    }
+    /// The variables that must have a value, or the server does not start. The
+    /// signing key is not one of the settings.
+    pub fn needed_variables(&self) -> Vec<&str> {
+        let access = &self.authorization.access;
+        let gate = (access.mode == AccessMode::Licensed).then_some(&access.gate_token_env);
+        let packages = self.extension_environment.values().flatten();
+        let named = self.server.metrics_token_env.iter().chain(gate);
+        named.chain(packages).map(String::as_str).collect()
     }
     /// Whether the settings let nobody become an administrator, not even of a
     /// document. Then only a permission that is in the store already can help.

@@ -23,7 +23,7 @@ use ph_runtime::{AppKey, Runtime};
 use ph_sdk::reactor::{Ending, Restarts};
 use ph_store::embedded::EmbeddedStore;
 use ph_store_object::{DurableObjectStorage, ObjectDatabase};
-use ph_switchboard::{Config, Embedded, Parts, Services, Variables};
+use ph_switchboard::{Config, Embedded, Missing, Parts, Services, Variables};
 use send_wrapper::SendWrapper;
 use std::{
     cell::{Cell, RefCell},
@@ -120,7 +120,9 @@ type Extra = Arc<Mutex<Vec<Arc<dyn Duty>>>>;
 #[wasm_bindgen]
 impl Server {
     /// Open the store and start all services. `settings` is the JSON of the
-    /// settings of a server, and `bindings` has the secrets by their names.
+    /// settings of a server, and `bindings` has the secrets by their names. If
+    /// the deployment did not give something, the error has its names in
+    /// `missing`.
     ///
     /// A panic leaves the module in an unknown state, and every request that
     /// waits would wait forever. So it calls `abort` of the host, which has to
@@ -130,7 +132,7 @@ impl Server {
         settings: String,
         bindings: JsValue,
         host: Host,
-    ) -> Result<Server, JsError> {
+    ) -> Result<Server, JsValue> {
         let host = Arc::new(SendWrapper::new(host));
         let watcher = host.clone();
         std::panic::set_hook(Box::new(move |info| watcher.abort(&info.to_string())));
@@ -138,7 +140,16 @@ impl Server {
         // This future is too large for the stack of the caller.
         let bindings = SendWrapper::new(bindings);
         let server = Box::pin(open(storage, &settings, bindings, host));
-        server.await.map_err(|e| JsError::new(&format!("{e:#}")))
+        server.await.map_err(|e| {
+            let error = js_sys::Error::new(&format!("{e:#}"));
+            if let Some(Missing(names)) = e.downcast_ref() {
+                let names = names.iter().map(|&name| JsValue::from(name));
+                let names = names.collect::<Array>();
+                // This fails only for an object that is frozen.
+                let _ = Reflect::set(&error, &"missing".into(), &names);
+            }
+            error.into()
+        })
     }
 
     /// Answer one request.
@@ -393,15 +404,23 @@ async fn open(
     host: Arc<SendWrapper<Host>>,
 ) -> Result<Server> {
     let read = move |name: &str| Reflect::get(&bindings, &name.into()).ok()?.as_string();
-    let settings = Config::for_worker(settings).context("PH_CONFIG is not valid")?;
+    // A secret can also be a text that is not a key, for example the answer to
+    // a question of a template.
+    let key = read(KEY).and_then(|key| AppKey::from_key_pair(&key).ok());
+    let (settings, mut missing) = match Config::for_worker(settings, &read) {
+        Ok(settings) => (Some(settings), Missing::default()),
+        Err(error) => (None, error.downcast().context("PH_CONFIG is not valid")?),
+    };
+    if key.is_none() {
+        missing.0.insert(0, KEY);
+    }
+    let (Some(key), Some(settings)) = (key, settings) else {
+        return Err(missing.into());
+    };
     for warning in settings.warnings {
         tracing::warn!("{warning}");
     }
     let config = settings.config;
-    let key = read(KEY).with_context(|| format!("the secret {KEY} is not set"))?;
-    // The reason could show a part of the key.
-    let key = AppKey::from_key_pair(&key)
-        .map_err(|_| anyhow!("the secret {KEY} is not a P-256 key pair in the JWK form"))?;
     let account = read(ACCOUNT).filter(|text| !text.is_empty());
     let account = account.map(|text| serde_json::from_str(&text));
     let account = account

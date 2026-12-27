@@ -20,7 +20,7 @@ mod project;
 mod worker;
 pub use approvals::{Approvals, FOLDER as PACKAGES_FOLDER, project_catalog};
 pub(crate) use project::FILE as PROJECT_FILE;
-pub use worker::WorkerSettings;
+pub use worker::{Missing, WorkerSettings};
 #[cfg(test)]
 mod reference;
 #[cfg(test)]

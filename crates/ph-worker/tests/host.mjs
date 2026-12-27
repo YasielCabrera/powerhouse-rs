@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { createServer, get, request } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
+import { SCRIPT } from "../js/page.mjs";
 import {
   check,
   CREATE,
@@ -453,6 +454,46 @@ await renown(async (url, address, authorization) => {
     assert.equal(await host.text("/health"), "OK");
   });
 });
+
+/** Presses the button of the page, and gives the key that it shows. */
+async function pageKey() {
+  const elements = { button: {}, textarea: { select() {} } };
+  const document = { querySelector: (name) => elements[name] };
+  Function("document", SCRIPT)(document);
+  await elements.button.onclick();
+  return elements.textarea.value;
+}
+await check(
+  "A deployment that is not complete shows a page",
+  { ...OPEN, server: { ...OPEN.server, publicUrl: null } },
+  async (host) => {
+    const page = () => host.fetch("/", { headers: { accept: "text/html" } });
+    const answer = await page();
+    assert.equal(answer.status, 503);
+    const text = await answer.text();
+    for (const name of [
+      "PH_RENOWN_PRIVATE_KEY",
+      "PH_SWITCHBOARD_PUBLIC_URL",
+      host.server.url,
+    ])
+      assert(text.includes(name), name);
+    // The policy is OPEN, so nobody has to be an administrator.
+    assert(!text.includes("ADMINS"));
+    const nonce = /<script nonce="([^"]+)">/.exec(text)[1];
+    const policy = answer.headers.get("content-security-policy");
+    assert(policy.includes(`script-src 'nonce-${nonce}'`), policy);
+    // A program gets the names too, and nothing of the server answers.
+    const refused = await host.fetch("/graphql", { method: "POST" });
+    assert.equal(refused.status, 503);
+    assert.match(await refused.text(), /PRIVATE_KEY.*SERVER_NOT_STARTED/s);
+
+    host.secrets.PH_RENOWN_PRIVATE_KEY = await pageKey();
+    host.settings.server.publicUrl = PUBLIC;
+    await host.restart();
+    assert.equal(await host.text("/health"), "OK");
+  },
+  { PH_RENOWN_PRIVATE_KEY: undefined },
+);
 
 for (const [name, settings, secrets, reason] of [
   ["An open server", { authorization: { policy: "OPEN" } }, {}, /OPEN/],

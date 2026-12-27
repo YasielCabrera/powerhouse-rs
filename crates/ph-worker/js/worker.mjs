@@ -4,12 +4,14 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { Isolates } from "../../ph-extensions/isolate-host.mjs";
 import { Busy, Files, receive } from "./files.mjs";
 import { instance } from "./instance.js";
+import { missingPage } from "./page.mjs";
 import module from "./ph_worker.wasm";
 import quickjs from "./quickjs.wasm";
 import { Engines } from "./quickjs.mjs";
 
-/** What the Worker in front gets instead of the reason. */
-const NOT_STARTED = "the server did not start";
+/** What the Worker in front gets instead of the reason. After it come the names
+ * of what the deployment did not give, which are no secret. */
+const NOT_STARTED = "the server did not start:";
 
 /**
  * Why the last program of an object ended itself, and the work that ran then. The next one starts in the
@@ -87,7 +89,7 @@ export class Switchboard extends DurableObject {
           await ctx.storage.setAlarm(Date.now() + this.pause);
           await ctx.storage.sync();
         }
-        throw Error(NOT_STARTED);
+        throw Error([NOT_STARTED, ...(error?.missing ?? [])].join(" "));
       }
     });
   }
@@ -339,9 +341,20 @@ export async function forward(request, env, name, ctx) {
     return new Response(await events(object, ticket), { headers: own });
   } catch (error) {
     // The reason is for the operator, and the object wrote it into the log.
-    console.error(`No answer from the object: ${error?.message ?? error}`);
-    const [code, message, wait] =
-      error?.message === NOT_STARTED
+    const text = String(error?.message ?? error);
+    console.error(`No answer from the object: ${text}`);
+    const stopped = text.startsWith(NOT_STARTED);
+    const names = stopped ? text.slice(NOT_STARTED.length) : "";
+    const missing = names.split(" ").filter(Boolean);
+    if (missing.length && request.headers.get("accept")?.includes("text/html"))
+      return missingPage(missing, url.origin);
+    const [code, message, wait] = missing.length
+      ? [
+          "SERVER_NOT_STARTED",
+          `The server did not start. The deployment needs ${missing.join(", ")}.`,
+          "60",
+        ]
+      : stopped
         ? [
             "SERVER_NOT_STARTED",
             "The server did not start. Its log has the reason.",
