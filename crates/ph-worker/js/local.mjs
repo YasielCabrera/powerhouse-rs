@@ -45,7 +45,7 @@ export async function start({
   const names = Object.keys(secrets).map(
     (name) => `(name = ${text(name)}, fromEnvironment = ${text(name)})`,
   );
-  const stored = files && (await bucket(files, "files"));
+  const stored = files ? await bucket(files, "files") : undefined;
   const server = await serve(folder(examples), {
     ...rest,
     env: secrets,
