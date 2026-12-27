@@ -113,6 +113,12 @@ enum Command {
         record: PathBuf,
         project: PathBuf,
         output: PathBuf,
+        /// Another system than this one, such as wasm32-unknown-unknown.
+        #[arg(long)]
+        target: Option<String>,
+        /// Another Cargo project whose code is in the same files.
+        #[arg(long)]
+        also: Vec<PathBuf>,
     },
     /// Build the Connect-compatible Rust WebAssembly worker and its browser assets.
     Worker(worker::Options),
@@ -691,10 +697,18 @@ async fn execute(options: Options) -> Result<()> {
             record,
             project,
             output,
+            target,
+            also,
         } => {
             let mut notices = notices::Notices::default();
             notices.merge(record)?;
-            notices.cargo(project, &notices::compiler()?.0, &[])?;
+            let target = match target {
+                Some(target) => target.clone(),
+                None => notices::compiler()?.0,
+            };
+            for project in [project].into_iter().chain(also) {
+                notices.cargo(project, &target, &[])?;
+            }
             return notices.write(output, bundle::LICENSE);
         }
         Command::Worker(worker) => return print(&worker.build()?),
