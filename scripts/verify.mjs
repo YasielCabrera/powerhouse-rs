@@ -625,6 +625,7 @@ if (cell) {
     ["Large store of the Worker", "large"],
     ["Large pushes to the Worker", "push"],
     ["Crash loop in the Worker", "loop"],
+    ["Purge in the Worker", "purge"],
     ["Deployment of the Worker", "cloud"],
   ]) {
     lane = "worker " + file;

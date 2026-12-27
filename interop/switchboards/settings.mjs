@@ -22,6 +22,7 @@ const hook = (config) => ({
 export const SECRETS = {
   PH_WORKFLOWS_SECRETS_MASTER_KEY: "7".repeat(64),
   PH_ATTACHMENT_URL_SIGNING_SECRET: "example-attachment-key-for-test-only",
+  PH_PRIVACY_DEPLOYMENT_SECRET: "example-privacy-key-for-the-tests-only",
 };
 export const SETTINGS = {
   node: { examples: true },
@@ -29,6 +30,8 @@ export const SETTINGS = {
   server: { modelGraphs: true, allowedHosts: [new URL(PUBLIC).hostname] },
   authorization: { policy: "DOCUMENT_PERMISSIONS" },
   mcp: { allowWrites: true },
+  analytics: true,
+  privacy: { intervalMs: 200 },
   workflows: [
     { id: "hook", definition: hook({ scheme: "none", dedupeField: "id" }) },
     flow("tool", "manual", {}, step("check", "assert", { value: true })),

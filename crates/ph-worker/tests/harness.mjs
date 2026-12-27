@@ -55,17 +55,15 @@ export class Host extends Worker {
   waiting() {
     return this.rows("reactor.queue");
   }
-  /** The entries of this namespace on the disk. The server must not run. */
-  rows(namespace) {
+  /** What this function reads from or writes to each database of an object
+   * with a store. The server must not run. */
+  databases(use) {
     const files = globSync("**/*.sqlite", { cwd: this.disk });
     return files.flatMap((file) => {
       const database = new DatabaseSync(join(this.disk, file));
       try {
-        const query = `SELECT entry_key, payload FROM ph_store_kv
-          WHERE namespace = ? AND payload IS NOT NULL`;
         const own = `SELECT 1 FROM sqlite_schema WHERE name = 'ph_store_kv'`;
-        if (!database.prepare(own).get()) return [];
-        return database.prepare(query).all(namespace);
+        return database.prepare(own).get() ? use(database) : [];
       } finally {
         database.close();
       }
@@ -74,6 +72,12 @@ export class Host extends Worker {
   /** How often the log has this line. */
   count(line) {
     return this.server.log().split(`${line}\n`).length - 1;
+  }
+  /** The entries of this namespace on the disk. The server must not run. */
+  rows(namespace) {
+    const query = `SELECT entry_key, payload FROM ph_store_kv
+      WHERE namespace = ? AND payload IS NOT NULL`;
+    return this.databases((database) => database.prepare(query).all(namespace));
   }
   usage(object) {
     return this.json("/test/usage", { object });
