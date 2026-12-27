@@ -603,12 +603,16 @@ if (cell) {
   );
   if (!values["no-build"])
     js("Routes in WebAssembly", "crates/ph-rt/tests/hosts.mjs", "ph-api");
+}
+// Peers and browsers also talk to a Worker.
+if (cell || profiles.has("interop") || profiles.has("browser"))
   js(
     "Worker with the example models",
     "crates/ph-worker/js/build.mjs",
     "--examples",
     ...built,
   );
+if (cell) {
   js("Edits in the Worker", "crates/ph-worker/tests/edit.mjs");
   // Each of these has its own runtime, port and folder.
   for (const [name, file, ...args] of [
