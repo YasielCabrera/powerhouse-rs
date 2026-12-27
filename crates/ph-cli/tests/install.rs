@@ -323,7 +323,7 @@ async fn a_package_goes_to_a_running_server_without_folders() -> Result<()> {
         "dependencies": {"@team/words": "^1.0.0"}});
     let model = include_str!("fixtures/notes.js").replace("TITLE", "new");
     let pieces = "export const pieces = [{name:'mail',entry:'mail.js'}];";
-    let mail = "export default { actions: () => ({}), triggers: () => ({}) };";
+    let mail = "import { spawn } from 'node:child_process'; export default { actions: () => ({ spawn }), triggers: () => ({}) };";
     let files = [
         ("models.js", model.as_str()),
         ("pieces.js", pieces),
@@ -354,7 +354,7 @@ async fn a_package_goes_to_a_running_server_without_folders() -> Result<()> {
             .await?,
     )?;
     ensure!(
-        error.contains("the piece default needs a process of Node"),
+        error.contains("the piece default needs Node (child_process)"),
         "{error}"
     );
     assert_eq!(fs::read_dir(files.path())?.count(), 0);

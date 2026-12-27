@@ -224,7 +224,9 @@ fn the_manifest_names_each_part_that_needs_node() {
         export: "Mail".into(),
         options: Value::Null,
     };
-    manifest.extensions.extend([entry("job"), entry("piece")]);
+    manifest
+        .extensions
+        .extend([entry("job"), entry("piece"), entry("plugin")]);
     let bundle = |runs, node: &[&str]| Bundle {
         runs,
         node: node.iter().map(|name| (*name).to_owned()).collect(),
@@ -238,7 +240,8 @@ fn the_manifest_names_each_part_that_needs_node() {
         manifest.needs_node(),
         [
             "the job Mail needs Node (child_process)",
-            "the piece Mail needs a process of Node, like each piece",
+            "the piece Mail needs Node (child_process)",
+            "the plugin Mail needs a process of Node, like each plugin",
         ]
     );
 }
