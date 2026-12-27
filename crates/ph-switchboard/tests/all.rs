@@ -48,6 +48,7 @@ mod server;
 mod settings;
 #[path = "support/socket.rs"]
 mod socket;
+mod start;
 mod startup;
 mod startup_postgres;
 #[allow(dead_code, reason = "the other tests use the rest")]

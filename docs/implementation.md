@@ -84,6 +84,19 @@ An edit in the `global` or `local` scope continues from the checkpoint in the he
 
 The rules are the same code for both. [Generated trees and changes](../crates/ph-api/tests/generated.rs) compare the answers. A decision about a document whose parents a commit changes at that moment waits for the end of the commit.
 
+**A start does a fixed amount of work and leaves the rest to [duties](applications.md#call-the-background-work)**, each with limited passes and a name that stays the same:
+
+| Duty | Work | Code |
+| --- | --- | --- |
+| `powerhouse/jobs` | The queues of 256 documents in a pass. A start runs them itself if there are fewer than 32. The owner of a new document is stored before anybody can see it | [recovery.rs](../crates/ph-reactor/src/recovery.rs) |
+| `powerhouse/models` | The rest of the log, to find missing models. The record `runtime.used-models` has the position | [registry.rs](../crates/ph-sdk/src/registry.rs) |
+| `powerhouse/channels` | The channels that stopped inside a page. The first use of a channel does this for itself | [background.rs](../crates/ph-switchboard/src/background.rs) |
+| Each processor | Its part of the log | [processor.rs](../crates/ph-processors/src/processor.rs) |
+
+[The test](../crates/ph-switchboard/tests/start.rs) counts what a start reads, with 100 and with 2,000 documents.
+
+**A GraphQL schema is built at its first request** if [the store knows](../crates/ph-api/src/engine.rs) that the same subgraphs fitted together before. The record `runtime.checked` has a digest of their schemas, of the types of the installed models, and of the source of `ph-api` and `Cargo.lock`, which [the build](../crates/ph-api/build.rs) adds. It holds no schema: a schema needs the resolvers of the program, so the program always makes it from its present text.
+
 **The members of a group come from two places.** [Members](../crates/ph-reactor/src/members.rs) describes the records.
 
 - An access check, and an edit that is newer than every change of the group, use the present members in the head of the group. They never read the earlier changes.

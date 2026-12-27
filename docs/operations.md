@@ -19,7 +19,7 @@ The [example](../examples/switchboard.local.json) listens on `127.0.0.1:4001`, s
 
 | Path | Purpose |
 | --- | --- |
-| `/health` and `/ready` | Liveness and readiness for the loaded service. `/ready` answers 503 and names a JavaScript model whose [worker cannot restart](../crates/ph-model-js/README.md#failures-and-restarts). It also answers 503 while the server [waits for its store or cannot write to it](#one-writer-for-each-store), and `/health` still answers 200. It answers 200 and names each model that stored documents need and the server lacks, and each [package subgraph that is left out](#packages-that-fail-at-startup) |
+| `/health` and `/ready` | Liveness and readiness for the loaded service. `/ready` answers 503 and names a JavaScript model whose [worker cannot restart](../crates/ph-model-js/README.md#failures-and-restarts). It also answers 503 while the server [waits for its store or cannot write to it](#one-writer-for-each-store), and `/health` still answers 200. It answers 200 and names each model that stored documents need and the server lacks, each [package subgraph that is left out](#packages-that-fail-at-startup), and each processor that [has much to catch up](#what-a-start-does) |
 | `/graphql`, `/graphql/r`, `/graphql/{name}` | Composed API, Reactor API and individual subgraphs |
 | `/graphql/{name}/schema.graphql` | Schema for a named graph |
 | `/explorer`, `/explorer/{name}` | Open the browser explorer for a specific target |
@@ -692,6 +692,22 @@ A schedule and a change from another server can then be late by the time between
 
 **Run each server under a supervisor** that starts it again after an exit, such as systemd, Docker with a restart policy or Kubernetes. The exit code is 0 after a normal stop, and 1 if the server failed or another process took its store, so a policy such as `on-failure` works, too. A server with [its own `main`](applications.md#run-and-build-the-apps-of-a-project) from an earlier version can need a change for this. Use `/health` to decide about a restart and `/ready` to decide about traffic. A liveness check on `/ready` would restart a healthy server during every outage of the database.
 
+### What a start does
+
+**A start takes about the same time with few and with many documents.** The server listens as soon as it can answer correctly, and does the rest beside the requests, in small steps:
+
+| Work | What a request notices meanwhile |
+| --- | --- |
+| Accepted edits that the last server did not run. With fewer than 32 such documents, the start runs them itself | These documents still have their earlier state, and new ones are not there yet. A new edit of one of them runs after the old ones. The first write takes longer, because the server first looks for waiting edits whose model is missing |
+| The channels of peers that stopped in the middle of a page | Nothing. A peer that connects goes first |
+| A search for models that stored documents need and the server lacks, if the log grew much or a model is missing | A write to such a document is refused at once, but `/ready` names the model only later |
+| Processors that did not see the last changes, for example analytics | Their own results are old. Documents are not |
+
+- **`/ready` names each processor that is more than 1,000 entries of the log behind**, or that fails. An answer can be two seconds old. It still answers 200: every document is right, a restart would not help, and a new processor can need hours for a long log. If your clients must not see old results of a processor, let your own check read `powerhouse_processor_lag` from [the metrics](#scrape-the-metrics).
+- A processor that cannot run at all, for example because its tables cannot be made, still stops the start with an error.
+- **The first start after an update or with other packages takes longer.** The server then builds all GraphQL schemas, to find [packages that do not fit together](#packages-that-fail-at-startup). It stores a digest of everything that decides about this: the schemas, the installed models and its own version of these rules. The next start with the same digest builds the schema of a route at its first request.
+- A native server reads the permissions and links of all documents before it listens. This part still grows, by about half a second for each 20,000 protected documents.
+
 ### Work with a running server
 
 A server keeps its store for itself, so most `ph-rs` commands cannot open that store at the same time. **Add `--url` to send a document command to the server instead**:
@@ -1165,7 +1181,7 @@ After the idle time, the first call of a subgraph took 0.6 to 1.1 seconds and th
 
 A server starts without a package subgraph that fails to load, to set up or to compose with the schemas of the others. Everything else runs, also the other parts of the same package. The log and `omittedSubgraphs` in `/operations` name the package, the export and the reason. `/ready` still answers 200 and names the package and the export. It does not have the reason, because it needs no login. Restart the server after you fixed the cause.
 
-A model, a processor, a job or a plugin that fails still stops the start with an error that names it, because results would change without it.
+A model, a processor, a job or a plugin that cannot start still stops the server with an error that names it, because results would change without it. A processor that fails later, while it reads the log, [shows this in `/ready`](#what-a-start-does).
 
 **When two packages conflict, the one that comes first in `node.packages` is served.** The later subgraph is left out as a whole, on `/graphql` and on its own endpoint, and the reason names both packages. The schemas of the server, of models and of plugins come before all packages. Packages that an operator installed at run time come last. These are conflicts:
 
@@ -1274,7 +1290,7 @@ The server sends at most 60 reports in a minute, and at most 10 with the same na
 
 One channel, document or model with a problem does not stop the server. It makes only that part unavailable.
 
-* **A stored document has no installed model.** The document is read only. Queries and outgoing sync still serve it. Every write fails with `ModelUnavailable`, including a rename, a deletion and a change of the document's own access rules. Attachments of the document are not transferred. To erase the document, install the model first, because an erasure needs a deletion. `ph-rs doctor` and a restore replay every document, so they fail until the model is installed. The log and `/ready` name the model, and `/ready` still answers 200 because all other documents work.
+* **A stored document has no installed model.** The document is read only. Queries and outgoing sync still serve it. Every write fails with `ModelUnavailable`, including a rename, a deletion and a change of the document's own access rules. Attachments of the document are not transferred. To erase the document, install the model first, because an erasure needs a deletion. `ph-rs doctor` and a restore replay every document, so they fail until the model is installed. The log and `/ready` name the model, and `/ready` still answers 200 because all other documents work. With many documents, this takes [a moment after the start](#what-a-start-does).
 * **A peer sends an operation for such a document.** The operations of that document wait on the server, and the channel reports a dead letter with the type `MODEL_UNAVAILABLE`. A document that tightened access settings refuse has the type `FORBIDDEN`. The other documents of the page and all other channels continue. [Repair one document](#repair-one-document-of-a-channel) tells how to continue.
 * **The model is installed again.** Restart the server. It first applies the writes that it had accepted and not yet run, in their original order, and then the waiting operations of each channel. Until that restart the documents with such writes stay read only, also after a live package install. `/ready` counts these writes.
 * **A definition changed without a new version.** The server starts. It logs a warning if the edit can change the result of stored operations. [Model an edit](applications.md#model-an-edit) lists the edits that need a new version.
