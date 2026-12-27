@@ -31,6 +31,7 @@ use ph_identity::{Authorization, AuthorizationPolicy, TokenRules};
 use ph_runtime::{Config as NodeConfig, Peer};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -381,8 +382,7 @@ impl ServerConfig {
 
     /// The site to serve. An environment that this server shares with a
     /// Connect container has settings for it and no site.
-    #[cfg(feature = "native")]
-    pub(crate) fn site(&self) -> Option<Connect> {
+    pub fn site(&self) -> Option<Connect> {
         let site = self.connect.clone()?;
         if site.bundle.as_os_str().is_empty() {
             tracing::warn!(
@@ -443,7 +443,15 @@ impl Connect {
         }
         Ok(())
     }
+    /// Names these settings, so that nobody serves the files of other ones.
+    pub fn digest(&self) -> Result<String> {
+        let mut all = serde_json::to_value(self)?;
+        // Not every build of this library keeps the order of the keys.
+        all.sort_all_objects();
+        Ok(hex::encode(Sha256::digest(all.to_string())))
+    }
     /// Read the site and apply the settings of this deployment.
+    #[cfg(feature = "native")]
     pub fn open(&self) -> Result<ph_connect::Bundle> {
         let site = ph_connect::Bundle::open(&self.bundle, self.sha256.as_deref())?;
         let site = site

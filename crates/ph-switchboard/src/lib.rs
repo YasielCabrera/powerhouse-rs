@@ -47,6 +47,7 @@ pub use packages::starts_live;
 pub use ph_ai as ai;
 pub use ph_analytics as analytics;
 pub use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
+pub use ph_connect::{Page, Published};
 pub use ph_extensions::{self as extensions, Processor, Task};
 pub use ph_mcp as mcp;
 pub use ph_privacy as privacy;
@@ -56,7 +57,7 @@ pub use ph_runtime::{shutdown_signal, unless_stopped};
 pub use ph_sdk as sdk;
 pub use ph_secrets as secrets;
 pub use ph_workflow as workflow;
-pub use place::{Parts, Variables};
+pub use place::{Parts, Site, Variables};
 pub use provision::{ExtensionLimits, Extensions};
 pub use reports::{Number, Reports, Route};
 #[cfg(feature = "native")]

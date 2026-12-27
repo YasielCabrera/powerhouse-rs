@@ -24,6 +24,7 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    #[cfg_attr(not(feature = "bundle"), allow(dead_code))]
     pub(crate) fn read(input: &[u8]) -> Result<Self> {
         let v: Self = serde_json::from_slice(input)?;
         ensure!(
@@ -58,6 +59,18 @@ impl Catalog {
             ensure!(seen.is_empty(), "missing browser specification hashes");
         }
         Ok(v)
+    }
+
+    /// Whether a site with this inventory can work with a server that has these
+    /// models and this replay fingerprint.
+    pub fn fits(&self, registry: &Registry, replay: &str) -> Result<()> {
+        if let Some(browser) = &self.replay_fingerprint {
+            ensure!(
+                browser == replay,
+                "Connect and Switchboard disagree on replay settings (browser={browser:?}, server={replay:?})"
+            );
+        }
+        self.check(registry)
     }
 
     /// Called during startup and before atomically publishing package changes.

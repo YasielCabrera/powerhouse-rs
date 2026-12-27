@@ -2,12 +2,14 @@
 use crate::{Config, services::Setup};
 use anyhow::{Context, Result};
 use ph_attachments::Service;
+#[cfg(feature = "native")]
 use ph_connect::Bundle;
+use ph_connect::{Catalog, Published};
 use ph_extensions::{Background, Output, PackageHost};
 use ph_runtime::Runtime;
 use ph_secrets::{MASTER_ENV, MasterKey, Value, Vault};
 use ph_workflow::oauth::ClientSource;
-use std::{env::VarError, ffi::OsString, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, env::VarError, ffi::OsString, sync::Arc, time::Duration};
 
 /// The variables of the host, which have the secrets of the server.
 #[derive(Clone)]
@@ -41,6 +43,32 @@ impl Default for Variables {
     }
 }
 
+/// The browser application of a server.
+pub enum Site {
+    /// The server also answers its files.
+    #[cfg(feature = "native")]
+    Bundle(Bundle),
+    /// The host serves its files. See
+    /// [`Embedded::site`](crate::Embedded::site).
+    Published(Published),
+}
+impl Site {
+    pub(crate) fn with_drives(self, ids: &BTreeMap<String, String>) -> Result<Self> {
+        Ok(match self {
+            #[cfg(feature = "native")]
+            Self::Bundle(site) => Self::Bundle(site.with_drives(ids)?),
+            Self::Published(site) => Self::Published(site.with_drives(ids)?),
+        })
+    }
+    pub(crate) fn models(&self) -> Option<Arc<Catalog>> {
+        match self {
+            #[cfg(feature = "native")]
+            Self::Bundle(site) => site.models.clone(),
+            Self::Published(site) => site.models.clone().map(Arc::new),
+        }
+    }
+}
+
 /// Everything that a server is made of, for a host without a listener, files
 /// or processes. See [`Services::build`](crate::Services::build).
 ///
@@ -55,8 +83,8 @@ pub struct Parts<'a> {
     pub variables: Variables,
     /// The files of documents.
     pub attachments: Option<Service>,
-    /// The browser application.
-    pub site: Option<Bundle>,
+    /// The browser application. The settings cannot name one.
+    pub site: Option<Site>,
     /// Runs the code of packages. Without it, a package has only its models.
     pub packages: Option<Arc<dyn PackageHost>>,
     /// Called when a request begins to wait for the background work, such as a
@@ -130,7 +158,7 @@ pub(crate) enum Code {
 pub(crate) struct Place {
     pub variables: Variables,
     pub attachments: Option<Service>,
-    pub site: Option<Bundle>,
+    pub site: Option<Site>,
     pub code: Code,
     pub background: Background,
     pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -192,13 +220,13 @@ impl Place {
         let _ = runtime;
         Ok(given)
     }
-    pub async fn site(&mut self, config: &Config) -> Result<Option<Bundle>> {
+    pub async fn site(&mut self, config: &Config) -> Result<Option<Site>> {
         #[cfg(feature = "native")]
         if self.files
             && let Some(site) = config.server.site()
         {
             let opening = ph_rt::spawn_blocking(move || site.open());
-            return opening.await?.map(Some);
+            return opening.await?.map(|site| Some(Site::Bundle(site)));
         }
         #[cfg(not(feature = "native"))]
         let _ = config;

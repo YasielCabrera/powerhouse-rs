@@ -1,10 +1,11 @@
-use crate::policy;
+use crate::{
+    Inventory, Page, Published, policy,
+    published::{self, CONFIG, PLACE, RESERVED, digest, name_drives, reserved},
+};
 use anyhow::{Context, Result, ensure};
-use axum::http::HeaderValue;
+use axum::http::{HeaderMap, HeaderValue, header};
 use bytes::Bytes;
-use headers::ETag;
-use serde::Serialize;
-use sha2::{Digest, Sha256};
+use headers::{ETag, HeaderMapExt};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -19,36 +20,7 @@ const MAX_FILES: usize = 20_000;
 const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 pub(crate) const SHELL: &str = "index.html";
-const CONFIG: &str = "powerhouse.config.json";
 const BASE: &str = "connect.app.basePath";
-/// In the public configuration, `${drive:SLUG}` stands for the id of a drive.
-/// A server creates its drives, so nobody knows their ids earlier.
-const DRIVE: &str = "${drive:";
-
-/// Reserved namespaces always belong to the API, including during SPA navigation.
-pub(crate) fn reserved(name: &str) -> bool {
-    matches!(
-        name.split('/').next().unwrap_or_default(),
-        "api"
-            | "graphql"
-            | "subscriptions"
-            | "admin"
-            | "mcp"
-            | "metrics"
-            | "operations"
-            | "health"
-            | "ready"
-            | "attachments"
-            | "attachment"
-            | "webhooks"
-            | "explorer"
-            | "workflows"
-            | "ai"
-            | "oauth"
-            | ".well-known"
-    )
-}
-
 /// A path that starts and ends with `/`, as in TypeScript.
 pub(crate) fn normal(text: &str) -> Result<String> {
     let mut path = String::from("/");
@@ -140,23 +112,8 @@ fn validate(name: &str) -> Result<()> {
     );
     Ok(())
 }
-fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
 fn etag(bytes: &[u8]) -> Result<ETag> {
-    format!(r#"W/"{}""#, digest(bytes))
-        .parse()
-        .context("invalid etag")
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Inventory {
-    pub sha256: String,
-    pub compressed_bytes: u64,
-    pub public_bytes: u64,
-    pub files: usize,
+    published::etag(bytes).parse().context("invalid etag")
 }
 
 #[derive(Clone)]
@@ -168,6 +125,15 @@ pub(crate) struct Asset {
     pub(crate) policy: Option<HeaderValue>,
 }
 impl Asset {
+    /// A page has a policy, unless the operator turned it off.
+    fn is_page(&self) -> bool {
+        self.mime.starts_with("text/html")
+    }
+    fn etag(&self) -> Result<String> {
+        let mut headers = HeaderMap::new();
+        headers.typed_insert(self.etag.clone());
+        Ok(headers[header::ETAG].to_str()?.to_owned())
+    }
     pub(crate) fn new(name: &str, bytes: Vec<u8>) -> Result<Self> {
         let etag = etag(&bytes)?;
         let mime = match name.rsplit('.').next() {
@@ -232,6 +198,53 @@ impl Bundle {
         );
         self.files = Arc::new(files);
         Ok(self)
+    }
+
+    /// Write the files into `folder`, for a program that serves them without
+    /// this one, and the rest into [`PLACE`]. Nothing may be there already. A
+    /// file can have at most `limit` bytes. `settings` tells which settings of a
+    /// server the site belongs to.
+    pub fn publish(&self, folder: &Path, settings: String, limit: u64) -> Result<Published> {
+        let mut site = Published {
+            settings,
+            base: self.base.to_string(),
+            reserved: RESERVED.iter().map(|name| name.to_string()).collect(),
+            pages: BTreeMap::new(),
+            drives: false,
+            models: self.models.as_deref().cloned(),
+        };
+        let write = |name: &str, bytes: &[u8]| -> Result<()> {
+            let path = folder.join(name);
+            std::fs::create_dir_all(path.parent().context("no folder")?)?;
+            let file = File::create_new(path);
+            let mut file = file.with_context(|| format!("could not write the file {name}"))?;
+            Ok(file.write_all(bytes)?)
+        };
+        for (name, asset) in &*self.files {
+            if name != CONFIG && !asset.is_page() {
+                let size = asset.bytes.len() as u64;
+                ensure!(
+                    size <= limit,
+                    "the file {name} of the site has {size} bytes, and the platform takes at most {limit}"
+                );
+                write(&format!("{}{name}", &self.base[1..]), &asset.bytes)?;
+                continue;
+            }
+            let policy = asset.policy.as_ref().map(HeaderValue::to_str);
+            let page = Page {
+                text: String::from_utf8(asset.bytes.to_vec())?,
+                mime: asset.mime.clone(),
+                etag: asset.etag()?,
+                policy: policy.transpose()?.map(str::to_owned),
+            };
+            site.pages.insert(name.clone(), page);
+        }
+        site.drives = match self.configuration() {
+            Some(config) => published::needs_drives(&config),
+            None => false,
+        };
+        write(PLACE, &serde_json::to_vec(&site)?)?;
+        Ok(site)
     }
 
     /// The same site with another Content-Security-Policy. An object adds
@@ -306,55 +319,8 @@ impl Bundle {
     }
 }
 
-/// Replaces every `${drive:SLUG}`. Returns whether there was one.
-fn name_drives(value: &mut serde_json::Value, ids: &BTreeMap<String, String>) -> Result<bool> {
-    let fill = |text: &str| -> Result<Option<String>> {
-        let mut parts = text.split(DRIVE);
-        let mut filled = parts.next().unwrap_or_default().to_owned();
-        if filled.len() == text.len() {
-            return Ok(None);
-        }
-        for part in parts {
-            let (slug, rest) = part
-                .split_once('}')
-                .with_context(|| format!("invalid drive in {CONFIG}: {text}"))?;
-            let id = ids.get(slug).with_context(|| {
-                format!("this site needs the id of the drive {slug}, and its server does not have this drive. Serve the site with the Switchboard of its host")
-            })?;
-            filled.push_str(id);
-            filled.push_str(rest);
-        }
-        Ok(Some(filled))
-    };
-    let mut changed = false;
-    match value {
-        serde_json::Value::String(text) => {
-            if let Some(filled) = fill(text)? {
-                *text = filled;
-                changed = true;
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                changed |= name_drives(item, ids)?;
-            }
-        }
-        serde_json::Value::Object(object) => {
-            let entries = std::mem::take(object);
-            for (key, mut item) in entries {
-                let name = fill(&key)?;
-                changed |= name_drives(&mut item, ids)? || name.is_some();
-                object.insert(name.unwrap_or(key), item);
-            }
-        }
-        _ => {}
-    }
-    Ok(changed)
-}
-
 fn protect(files: &mut BTreeMap<String, Asset>, change: &serde_json::Value) -> Result<()> {
-    let pages = |asset: &&mut Asset| asset.mime.starts_with("text/html");
-    for page in files.values_mut().filter(pages) {
+    for page in files.values_mut().filter(|asset| asset.is_page()) {
         let html = policy::strip(&String::from_utf8_lossy(&page.bytes));
         page.policy = policy::header(&html, change)?;
         // A stored copy must not keep the previous policy.
