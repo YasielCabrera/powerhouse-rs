@@ -206,7 +206,7 @@ impl RuntimeGraph {
             {
                 here = self.arrives(ctx, id, drive).await?;
             }
-            ensure!(here, "workflow not available");
+            ensure!(here, hidden());
             // As in TypeScript, who can read a document needs no drive for it.
             if let Some(drive) = a["driveId"].as_str()
                 && !self.engine.is_document(id)
@@ -369,6 +369,11 @@ enum Change {
 /// settings no longer have.
 fn executes(ctx: &RequestContext, workflow: &str) -> bool {
     ctx.granted(workflow, Right::Read) && ctx.granted(workflow, Right::Execute("EXECUTE_WORKFLOW"))
+}
+
+/// Nobody learns whether a workflow that they cannot see exists.
+fn hidden() -> Fault {
+    Fault::FORBIDDEN.because("workflow not available")
 }
 
 #[async_trait]
