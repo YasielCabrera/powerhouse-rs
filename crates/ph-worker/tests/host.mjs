@@ -176,7 +176,6 @@ await check(
       [
         "extensionDatabase",
         "extensionDatabases",
-        "mcp",
         "node.dataDir",
         "node.identityStore",
         "node.leaseMs",

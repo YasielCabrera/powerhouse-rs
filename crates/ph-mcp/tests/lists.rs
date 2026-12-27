@@ -1,4 +1,5 @@
 //! A list for an agent has a fixed largest size, and says when it is cut.
+use crate::watched::Watched;
 use anyhow::Result;
 use ph_api::{Host, Identity};
 use ph_mcp::{Options, Tools};
@@ -6,9 +7,6 @@ use ph_sdk::{Client, Reactor, system_models};
 use ph_store::MemoryStore;
 use serde_json::json;
 use std::sync::Arc;
-#[path = "../../ph-store/tests/common/watched.rs"]
-mod watched;
-use watched::Watched;
 
 #[tokio::test]
 async fn a_long_list_stops_at_500_rows_and_says_so() -> Result<()> {

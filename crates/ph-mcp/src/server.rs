@@ -1,24 +1,15 @@
-//! The tools over HTTP and for a client that is a program on the same computer.
+//! The list of the tools and their calls.
 use crate::{Options, Remotes, ToolError, Workflows, actions, drives, schema, views, workflows};
 use anyhow::{Context, Result, bail, ensure};
-use axum::{
-    Router,
-    body::to_bytes,
-    extract::{Request, State},
-    http::{
-        StatusCode,
-        header::{ALLOW, AUTHORIZATION, CONTENT_TYPE},
-        request::Parts,
-    },
-    middleware::{self, Next},
-    response::Response,
-};
-use ph_api::{Host, Identity, authorization, rpc_failure};
+use ph_api::{Host, Identity};
 use ph_sdk::{
     Document, DocumentKey, Fault, Filter,
     system_models::{DRIVE, document_drive},
 };
-use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
+use rmcp::{
+    ErrorData,
+    model::{Tool, ToolAnnotations},
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -26,17 +17,15 @@ use std::sync::Arc;
 pub struct Tools {
     host: Host,
     options: Options,
-    local: Option<Identity>,
+    /// The only caller, if the client is a program on this computer.
+    pub(crate) local: Option<Identity>,
     remotes: Option<Remotes>,
     workflows: Option<Arc<dyn Workflows>>,
     catalog: Arc<Vec<Tool>>,
 }
 
-/// What the tools are for and how to combine them.
-pub const INSTRUCTIONS: &str = include_str!("instructions.md");
 /// The most rows of one list, as in TypeScript.
 const MAX_LISTED: usize = 500;
-const INSTRUCTIONS_URI: &str = "reactor://instructions";
 /// The tools that change documents, and whether they delete.
 const WRITES: [(&str, bool); 8] = [
     ("createDocument", false),
@@ -250,7 +239,7 @@ impl Tools {
     pub fn local(host: Host, identity: Identity, options: Options) -> Self {
         Self::new(host, Some(identity), options, None, None)
     }
-    fn new(
+    pub(crate) fn new(
         host: Host,
         local: Option<Identity>,
         options: Options,
@@ -294,17 +283,13 @@ impl Tools {
     pub fn tools(&self) -> &[Tool] {
         &self.catalog
     }
-    fn identity(&self, ctx: &RequestContext<RoleServer>) -> Result<Identity, ErrorData> {
-        self.local
-            .clone()
-            .or_else(|| {
-                ctx.extensions
-                    .get::<Parts>()?
-                    .extensions
-                    .get::<Identity>()
-                    .cloned()
-            })
-            .ok_or_else(|| ErrorData::invalid_request("missing request identity", None))
+    /// Refuse a caller whose access has ended.
+    pub(crate) fn check(&self, identity: Identity) -> Result<(), ErrorData> {
+        let valid = self.host.request(identity).valid();
+        valid.map_err(|error| match ph_api::store_unavailable(&error) {
+            Some(reason) => ErrorData::internal_error(reason, None),
+            None => ErrorData::invalid_request("unauthenticated", None),
+        })
     }
     pub async fn call(
         &self,
@@ -396,177 +381,4 @@ impl Tools {
         ctx.valid()?;
         Ok(result)
     }
-}
-
-impl ServerHandler for Tools {
-    fn get_info(&self) -> ServerConfig {
-        let capabilities = ServerCapabilities::builder()
-            .enable_tools()
-            .enable_resources()
-            .build();
-        // The name is that of TypeScript, which clients show and match.
-        let server = Implementation::new("reactor-mcp-server", env!("CARGO_PKG_VERSION"))
-            .with_description(INSTRUCTIONS);
-        ServerConfig::new(capabilities)
-            .with_server_info(server)
-            .with_instructions(INSTRUCTIONS)
-    }
-    async fn list_resources(
-        &self,
-        _: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
-    ) -> Result<ListResourcesResult, ErrorData> {
-        let resource = Resource::new(INSTRUCTIONS_URI, "instructions")
-            .with_title("Instructions")
-            .with_description("General instructions on how to use the tools of this MCP")
-            .with_mime_type("text/plain");
-        Ok(ListResourcesResult::with_all_items(vec![resource]))
-    }
-    async fn read_resource(
-        &self,
-        request: ReadResourceRequestParams,
-        _: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResponse, ErrorData> {
-        if request.uri != INSTRUCTIONS_URI {
-            let message = format!("Resource {} not found", request.uri);
-            return Err(ErrorData::resource_not_found(message, None));
-        }
-        let text = ResourceContents::text(INSTRUCTIONS, INSTRUCTIONS_URI);
-        Ok(ReadResourceResult::new(vec![text]).into())
-    }
-    fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.catalog.iter().find(|t| t.name == name).cloned()
-    }
-    async fn list_tools(
-        &self,
-        _: Option<PaginatedRequestParams>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        let id = self.identity(&ctx)?;
-        self.host
-            .request(id)
-            .valid()
-            .map_err(|error| match ph_api::store_unavailable(&error) {
-                Some(reason) => ErrorData::internal_error(reason, None),
-                None => ErrorData::invalid_request("unauthenticated", None),
-            })?;
-        Ok(ListToolsResult::with_all_items(self.tools().to_vec()))
-    }
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, ErrorData> {
-        let id = self.identity(&ctx)?;
-        let args = Value::Object(request.arguments.unwrap_or_default());
-        let result = match self.call(id, &request.name, args).await {
-            Ok(value) => CallToolResult::structured(value),
-            Err(error) => error.result(),
-        };
-        Ok(result.into())
-    }
-}
-
-/// Admit the callers that GraphQL admits, also without a token when the
-/// server takes one from nobody. The tools then apply the permissions.
-async fn authenticate(State(host): State<Host>, mut request: Request, next: Next) -> Response {
-    let headers = request.headers().clone();
-    if !host.trust.allows_page(&headers) {
-        return rpc_failure(
-            StatusCode::FORBIDDEN,
-            "ORIGIN_NOT_ALLOWED",
-            "This server does not accept requests of this web page. Add its origin to server.origins or PH_SWITCHBOARD_ORIGINS, if you trust it.",
-        );
-    }
-    let identity = async {
-        let identity = host.authenticate_request(authorization(&headers)?).await?;
-        host.admit(&identity).await?;
-        anyhow::Ok(identity)
-    };
-    match identity.await {
-        Ok(identity) => request.extensions_mut().insert(identity),
-        Err(error) if error.to_string() == ph_api::gate::NO_LICENCE => {
-            return rpc_failure(StatusCode::FORBIDDEN, "FORBIDDEN", ph_api::gate::NO_LICENCE);
-        }
-        Err(error) if let Some(reason) = ph_api::store_unavailable(&error) => {
-            let status = StatusCode::SERVICE_UNAVAILABLE;
-            return rpc_failure(status, ph_api::STORE_UNAVAILABLE, reason);
-        }
-        Err(_) => {
-            let message = if headers.contains_key(AUTHORIZATION) {
-                "Authentication failed. The token is invalid, expired or for another server. `ph-rs access-token` prints a new one."
-            } else {
-                "Authentication required. Send a token in the Authorization header. `ph-rs access-token` prints one."
-            };
-            return rpc_failure(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", message);
-        }
-    };
-    explain(next.run(request).await).await
-}
-
-/// The transport refuses some requests with plain text. An MCP client expects
-/// a JSON-RPC error, which TypeScript sends in these cases too.
-async fn explain(response: Response) -> Response {
-    let json = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
-    let status = response.status();
-    if json || !(status.is_client_error() || status.is_server_error()) {
-        return response;
-    }
-    let (parts, body) = response.into_parts();
-    let text = to_bytes(body, 4096).await.unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    let (code, message) = match status {
-        StatusCode::METHOD_NOT_ALLOWED => ("METHOD_NOT_ALLOWED", "Method not allowed."),
-        StatusCode::FORBIDDEN => (
-            "HOST_NOT_ALLOWED",
-            "MCP does not accept this host name. Add it to mcp.allowedHosts, if you trust it.",
-        ),
-        _ => ("INVALID_REQUEST", text.trim()),
-    };
-    let message = match message {
-        "" => status.canonical_reason().unwrap_or("request refused"),
-        text => text,
-    };
-    let mut answer = rpc_failure(status, code, message);
-    if let Some(allow) = parts.headers.get(ALLOW) {
-        answer.headers_mut().insert(ALLOW, allow.clone());
-    }
-    answer
-}
-
-/// Mount a stateless MCP endpoint for the callers of GraphQL. The origin check
-/// of the server applies in addition to its per-document policy. Serve this
-/// behind `Trust::protect`, which checks the host name. Without `remotes`,
-/// there is no `addRemoteDrive`, and without `workflows` no tool for them.
-pub fn router(
-    host: Host,
-    options: Options,
-    remotes: Option<Remotes>,
-    workflows: Option<Arc<dyn Workflows>>,
-) -> Router {
-    use rmcp::transport::streamable_http_server::{
-        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
-    };
-    let mut config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_json_response(true)
-        .with_max_request_body_bytes(host.limits.max_body_bytes)
-        // The server has checked the host name, and `authenticate` checks the page.
-        .disable_allowed_hosts()
-        .with_cancellation_token(host.shutdown.child_token());
-    if !options.allowed_hosts.is_empty() {
-        config = config.with_allowed_hosts(options.allowed_hosts.clone())
-    }
-    let handler = Tools::new(host.clone(), None, options, remotes, workflows);
-    let service = StreamableHttpService::new(
-        move || Ok(handler.clone()),
-        Arc::new(LocalSessionManager::default()),
-        config,
-    );
-    Router::new()
-        .route_service("/mcp", service)
-        .layer(middleware::from_fn_with_state(host, authenticate))
 }

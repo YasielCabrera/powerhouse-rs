@@ -5266,12 +5266,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4dcf6494b3c3efb17296ea83ed6b0040d857785b2806e66d61ef3f73f5e03ef"
 
 [[package]]
-name = "pastey"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
-
-[[package]]
 name = "pbkdf2"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5959,11 +5953,13 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "clap",
+ "futures",
  "ph-api",
  "ph-drive",
  "ph-examples",
- "ph-identity",
+ "ph-rt",
  "ph-runtime",
  "ph-sdk",
  "ph-store",
@@ -5974,6 +5970,7 @@ dependencies = [
  "serde_json_path",
  "tempfile",
  "tokio",
+ "tower",
  "tracing-subscriber",
 ]
 
@@ -7640,33 +7637,20 @@ version = "3.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0bd0df65c02a8f9ea22a93879a9dffb1636f1ec5fb248b932067c1f2d7e7e50"
 dependencies = [
- "async-trait",
- "base64 0.23.1",
- "bytes",
  "futures",
- "http 1.6.0",
- "http-body",
- "http-body-util",
  "indexmap",
  "jiff",
  "libc",
- "pastey",
  "percent-encoding",
  "pin-project-lite",
- "rand 0.10.5",
- "schemars",
  "serde",
  "serde_json",
- "sse-stream",
  "thiserror 2.0.21",
  "tokio",
- "tokio-stream",
  "tokio-util",
- "tower-service",
  "tracing",
  "unicode-general-category",
  "unicode-normalization",
- "uuid",
 ]
 
 [[package]]
@@ -8726,19 +8710,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "sse-stream"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c25ac7aff0abd1dbc474536e40416e1102c7dd9bfba0b9861c6d357f835dcfb4"
-dependencies = [
- "bytes",
- "futures-util",
- "http-body",
- "http-body-util",
- "pin-project-lite",
 ]
 
 [[package]]

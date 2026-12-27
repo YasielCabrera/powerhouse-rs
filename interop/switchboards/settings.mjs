@@ -27,6 +27,7 @@ export const SETTINGS = {
   // A Worker takes the name from the public address.
   server: { modelGraphs: true, allowedHosts: [new URL(PUBLIC).hostname] },
   authorization: { policy: "DOCUMENT_PERMISSIONS" },
+  mcp: { allowWrites: true },
   workflows: [
     { id: "hook", definition: hook({ scheme: "none", dedupeField: "id" }) },
   ],

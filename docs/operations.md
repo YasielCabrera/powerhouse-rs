@@ -646,7 +646,7 @@ The start is also refused with `privacy`, with `authorization.ownerClaim`, with 
 - **Background work runs on one server at a time**, such as schedules, workflow runs, processors, cleanup and links to remote drives. The record of each work guards its commits, so a server that lost the work cannot store a late result. The processes of packages run on each server that needs them.
 - **Every request reads the store.** The [cache for records and the one for the states of processors](#what-holds-memory) are off, because another server can change what they hold. So a query makes some more small reads. Keep the servers near their database.
 
-**What each server counts or keeps for itself:** the limits for requests and connections, the entries of the licence gate, the state of MCP sessions, the preview of a webhook, the progress of a running step, and the numbers of its memory and metrics. With 3 servers, a client can send up to 3 times its limit. Let the balancer send an MCP client to the same server, or the client has to start a new session. The priority of processors counts only in the server that runs them. Values of workflow steps that are too large for the store without a secrets key also stay in one server, so set the key.
+**What each server counts or keeps for itself:** the limits for requests and connections, the entries of the licence gate, the preview of a webhook, the progress of a running step, and the numbers of its memory and metrics. With 3 servers, a client can send up to 3 times its limit. The priority of processors counts only in the server that runs them. Values of workflow steps that are too large for the store without a secrets key also stay in one server, so set the key.
 
 **Clocks can differ.** Only the clock of PostgreSQL decides whether a lease has ended. A lease is 5 seconds long, or `node.leaseMs` if that is shorter.
 
@@ -1681,7 +1681,7 @@ A server offers its documents to MCP clients at `/mcp`, as in TypeScript. **It a
 | Setting | Variable | Default | Effect |
 | --- | --- | --- | --- |
 | `mcp: false` | `MCP_ENABLED=false` | On | Turns MCP off. If either one says so, MCP stays off, and `MCP_ENABLED=true` then logs a warning |
-| `mcp.allowWrites` | `PH_MCP_ALLOW_WRITES` | `true` if the server listens on a loopback address, otherwise `false` | Offers the tools that change documents. The variable wins over the setting. TypeScript always offers these tools |
+| `mcp.allowWrites` | `PH_MCP_ALLOW_WRITES` | `true` if the server listens on a loopback address, otherwise `false`, as in every [Worker](worker.md#mcp-tools) | Offers the tools that change documents. The variable wins over the setting. TypeScript always offers these tools |
 | `mcp.allowDelete` | None | As `allowWrites` | `false` leaves out the tools that delete. Earlier versions left them out by default |
 | `mcp.allowedActionTypes` | None | Every type | The action types that `addActions` accepts |
 | `mcp.allowedHosts` | None | The [names of the server](#addresses-browsers-and-proxies) | `/mcp` then answers only to these names, not even to `localhost` |

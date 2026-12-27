@@ -30,7 +30,6 @@ use ph_extensions::{
     self as extensions, Background, Duties, Node, NodeGraph, NodeOptions, Passes, Processor,
     Runner, Supervisor, Task,
 };
-#[cfg(feature = "native")]
 use ph_mcp as mcp;
 use ph_rt::duty::{Changes, Duty};
 use ph_runtime::{Role, Runtime};
@@ -389,7 +388,6 @@ impl Installation {
         }
         let mut workflow_routes = None;
         let mut workflow_engine = None;
-        #[cfg(feature = "native")]
         let mut workflow_tools = None;
         let piece_access = workflow::pieces::Access::new(
             config.workflow_access.clone(),
@@ -577,11 +575,8 @@ impl Installation {
                     shutdown: host.shutdown.clone(),
                 },
             );
-            #[cfg(feature = "native")]
-            {
-                let tools = workflows::Tools(graph.clone());
-                workflow_tools = Some(Arc::new(tools) as Arc<dyn mcp::Workflows>);
-            }
+            let tools = workflows::Tools(graph.clone());
+            workflow_tools = Some(Arc::new(tools) as Arc<dyn mcp::Workflows>);
             builder.mount(Arc::new(graph))?;
             let routes = workflow::webhooks(engine.clone());
             let callback = workflow::oauth::router(engine.clone());
@@ -860,7 +855,6 @@ impl Installation {
         } else {
             None
         };
-        #[cfg(feature = "native")]
         if let Some(options) = config.tools() {
             let remotes = remotes.clone().map(|drives| mcp::Remotes {
                 drives,

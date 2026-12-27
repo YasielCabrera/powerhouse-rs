@@ -500,14 +500,14 @@ The graph that erases documents. It is off without this object, and needs an adm
 
 ### `mcp`
 
-The tools for MCP clients at `/mcp`, which a server has unless this is `false`. `true` takes the defaults of an absent setting. See [MCP tools](operations.md#mcp-tools). In a Worker: No meaning: a Worker does not have the MCP tools yet.
+The tools for MCP clients at `/mcp`, which a server has unless this is `false`. `true` takes the defaults of an absent setting. See [MCP tools](operations.md#mcp-tools).
 
 | Setting | Value | Default | In a Worker | Purpose |
 | --- | --- | --- | --- | --- |
-| `mcp.allowWrites` | `true` or `false` |  | No meaning: a Worker does not have the MCP tools yet | Offer the tools that change documents. A server that leaves this out offers them only on a loopback address. |
-| `mcp.allowDelete` | `true` or `false` |  | No meaning: a Worker does not have the MCP tools yet | `false` leaves out the tools that delete. Otherwise they follow `allowWrites`. |
-| `mcp.allowedActionTypes` | list of text |  | No meaning: a Worker does not have the MCP tools yet | Only these action types, if set. |
-| `mcp.allowedHosts` | list of text |  | No meaning: a Worker does not have the MCP tools yet | More host names for `/mcp` alone. |
+| `mcp.allowWrites` | `true` or `false` |  | Works | Offer the tools that change documents. A server that leaves this out offers them only on a loopback address. |
+| `mcp.allowDelete` | `true` or `false` |  | Works | `false` leaves out the tools that delete. Otherwise they follow `allowWrites`. |
+| `mcp.allowedActionTypes` | list of text |  | Works | Only these action types, if set. |
+| `mcp.allowedHosts` | list of text |  | Works | More host names for `/mcp` alone. |
 
 ### `analytics`
 

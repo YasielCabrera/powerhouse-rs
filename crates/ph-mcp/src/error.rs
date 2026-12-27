@@ -1,9 +1,7 @@
 //! What a failed tool call reports. The codes are those of TypeScript, so a
 //! client can decide without reading the text.
 use ph_sdk::Fault;
-#[cfg(feature = "native")]
 use rmcp::model::{CallToolResult, ContentBlock, MetaObject};
-#[cfg(feature = "native")]
 use serde_json::{Value, json};
 use std::fmt;
 
@@ -134,7 +132,6 @@ impl ToolError {
         Self::new(code, ph_api::Refusal::of(error).to_string())
     }
 }
-#[cfg(feature = "native")]
 impl ToolError {
     fn json(&self) -> Value {
         let mut error = json!({"code":self.code.name(),"message":self.message});
