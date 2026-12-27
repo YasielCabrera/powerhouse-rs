@@ -137,6 +137,14 @@ impl<'a> Plan<'a> {
                 values.insert(name.clone(), (value, "the environment"));
             }
         }
+        for name in settings.database_bindings() {
+            if !values.contains_key(name)
+                && let Some(value) = dotenv::variable(name)
+            {
+                values.insert(name.to_owned(), (value, "the environment"));
+            }
+        }
+        worker.check_databases(&settings, |name| values.contains_key(name))?;
         names.extend(values.keys().cloned());
         names.retain(|name| !worker.vars.contains_key(name));
         Ok(Self {
