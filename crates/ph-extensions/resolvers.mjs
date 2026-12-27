@@ -244,9 +244,11 @@ class Reading {
     if (!isObject(value) && typeof value !== "function") return value;
     if (!Array.isArray(known))
       return this.object(type.name, value, field, path);
-    const { __typename } = value;
-    if (!known.includes(__typename)) return value;
-    return this.object(__typename, value, field, path);
+    const info = resolveInfo(this, parentType, field, type, path);
+    const name = await this.typeName(type.name, known, value, info);
+    if (!name) return value;
+    const object = await this.object(name, value, field, path);
+    return { ...object, __typename: name };
   }
   /** Whether this value of a scalar can go into the answer as it is. */
   isDone(type, value) {
@@ -261,6 +263,22 @@ class Reading {
     if (!isEnum(leaf)) return value;
     const found = Object.keys(leaf).find((key) => leaf[key] === value);
     return found ?? value;
+  }
+  /** The object type of a value of an interface or a union. */
+  async typeName(type, possible, value, info) {
+    const { __resolveType: resolve } = this.resolvers[type] ?? {};
+    if (resolve) {
+      const name = await resolve(value, this.context, info);
+      if (possible.includes(name)) return name;
+      throw new Error(
+        `The __resolveType of ${type} gave ${typeof name === "string" ? name : typeof name} for the field ${info.parentType}.${info.fieldName}. Return the name of one of its types: ${possible.join(", ")}`,
+      );
+    }
+    if (typeof value.__typename === "string") return value.__typename;
+    for (const name of possible)
+      if (await this.resolvers[name]?.__isTypeOf?.(value, this.context, info))
+        return name;
+    return undefined;
   }
   async object(name, value, { selection = [] }, path) {
     const types = this.facts.types[name] ?? {};

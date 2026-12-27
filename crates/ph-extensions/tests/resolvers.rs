@@ -10,6 +10,7 @@ on_each_host! {
     a_nested_mutation_field_can_write_and_a_query_cannot,
     the_fields_of_one_operation_share_their_context,
     a_result_can_have_promises_methods_and_iterables,
+    a_type_resolver_names_the_type_of_a_value,
     the_info_tells_about_the_operation_and_the_field,
     enums_and_scalars_have_the_values_of_the_package,
     a_call_without_await_does_not_lose_the_result,
@@ -130,6 +131,39 @@ async fn a_result_can_have_promises_methods_and_iterables(place: Place) -> Resul
     assert_eq!(data, json!({"failing": null, "count": 1}));
     assert_eq!(errors, ["\"INTERNAL_SERVER_ERROR\" broken"]);
     fixture.graph.close().await
+}
+
+async fn a_type_resolver_names_the_type_of_a_value(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    let query = r#"{
+        pet(name: "Tom") { __typename ... on Cat { lives friend { ... on Dog { name size } } } }
+        pets { ... on Named { name } ... on Dog { size(unit: SMALL) } }
+        named { __typename name }
+    }"#;
+    let expected = json!({
+        "pet": {"__typename": "Cat", "lives": 9, "friend": {"name": "Rex", "size": "LARGE"}},
+        "pets": [{"name": "Tom"}, {"name": "Rex", "size": "SMALL"}],
+        "named": [
+            {"__typename": "Cat", "name": "Tom"},
+            {"__typename": "Dog", "name": "Rex"},
+            {"__typename": "Cat", "name": "Kit"},
+        ],
+    });
+    assert_eq!(fixture.data(query).await?, expected);
+    let unknown = fixture.error("{ unknown { __typename } }").await?;
+    ensure!(unknown.contains("__resolveType of Pet"), "{unknown}");
+    fixture.graph.close().await?;
+
+    let classes = Fixture::open(place, "payments", "Payments").await?;
+    let card = "... on Card { last4 }";
+    let query =
+        format!("{{ payment {{ {card} }} payments {{ {card} ... on Transfer {{ reference }} }} }}");
+    let expected = json!({
+        "payment": {"last4": "4242"},
+        "payments": [{"last4": "4242"}, {"reference": "SEPA-1"}],
+    });
+    assert_eq!(classes.data(&query).await?, expected);
+    classes.graph.close().await
 }
 
 async fn the_info_tells_about_the_operation_and_the_field(place: Place) -> Result<()> {
