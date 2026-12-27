@@ -106,8 +106,9 @@ pub enum Package {
     /// --url` bundles a published package and sends it.
     ///
     /// The models run in QuickJS. Some modules of Node have a small replacement
-    /// there: the hashes of node:crypto, and Buffer. A model that needs another
-    /// one is refused. The command also runs the cases in the folder `cases`.
+    /// there: the hashes of node:crypto, and Buffer. Models that need
+    /// another one run only in Node, and a Worker needs a companion for them.
+    /// The command also runs the cases in the folder `cases`.
     Bundle {
         /// The folder of a package, an installed npm package, a source file, or
         /// the powerhouse.json of a package without Node.
@@ -405,10 +406,31 @@ impl Archive {
             bytes,
         })
     }
+    fn unpack(&self, folder: &Path) -> Result<ph_packages::VerifiedPackage> {
+        let manifest = folder.join("powerhouse.json");
+        std::fs::write(&manifest, self.package.manifest().canonical()?)?;
+        for (path, bytes) in self.package.files() {
+            let file = folder.join(path);
+            std::fs::create_dir_all(file.parent().context("no folder")?)?;
+            std::fs::write(file, bytes)?;
+        }
+        Ok(ph_packages::verify(&manifest)?)
+    }
     /// Run the cases with the models of the archive.
     fn verify(&self, cases: &[PathBuf]) -> Result<Vec<Value>> {
+        // Node reads the files from a folder, which has nothing else.
+        let folder = tempfile::tempdir()?;
         let mut registry = Registry::new();
-        ph_packages::PackageLoader::default().install_verified(&mut registry, &self.package)?;
+        let models = self.package.bindings();
+        let node = models
+            .iter()
+            .any(|model| matches!(model, ph_packages::Binding::Node { .. }));
+        let unpacked = match node {
+            true => Some(self.unpack(folder.path())?),
+            false => None,
+        };
+        let package = unpacked.as_ref().unwrap_or(&self.package);
+        ph_packages::PackageLoader::default().install_verified(&mut registry, package)?;
         if registry.iter().next().is_none() && cases.is_empty() {
             return Ok(vec![]);
         }

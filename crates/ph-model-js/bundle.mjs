@@ -1,6 +1,7 @@
 // Bundles the document models of a package into one file for QuickJS.
-//   node crates/ph-model-js/bundle.mjs MODULE EXPORT OUTFILE [SDK]
-// It takes esbuild from the project, or from the folder SDK.
+//   node crates/ph-model-js/bundle.mjs MODULE EXPORT OUTFILE [SDK] [OTHER]
+// It takes esbuild from the project, or from the folder SDK. If the models need
+// Node, it writes a module for Node into the file OTHER.
 // `ph-rs package bundle --models` runs this too, and then its cases.
 import { createRequire, isBuiltin } from "node:module";
 import { join, relative } from "node:path";
@@ -12,6 +13,9 @@ const here = (name) => fileURLToPath(new URL(name, import.meta.url));
 
 /** Something that the author of the package has to change. */
 export class Refused extends Error {}
+
+/** Something that QuickJS does not have. Node can run these models. */
+export class NeedsNode extends Refused {}
 
 /** A module of the first of these folders that has it. */
 function load(name, folders) {
@@ -124,7 +128,7 @@ export async function bundle(specifier, selected, outfile, sdk) {
       if (!/ matching export in ".*shims.(buffer|crypto)\.mjs"/.test(text))
         continue;
       const name = text.match(/[Ii]mport "(.*?)"/)?.[1];
-      throw new Refused(
+      throw new NeedsNode(
         `These models need Node: ${location?.file} uses ${name}, and QuickJS does not have it`,
       );
     }
@@ -139,16 +143,54 @@ export async function bundle(specifier, selected, outfile, sdk) {
     ([name]) => output.inputs[`node:${name}`]?.bytesInOutput,
   );
   if (used.length)
-    throw new Refused(
+    throw new NeedsNode(
       "These models need Node, and QuickJS does not have it: " +
         used.map(([name, from]) => `${from} uses node:${name}`).join(", "),
     );
 }
 
+/** Bundle the same for Node, with the version of document-model that the models
+ * use. `host.mjs` reads the two exports. */
+export async function bundleForNode(specifier, outfile, sdk) {
+  const esbuild = load("esbuild", [process.cwd(), sdk]);
+  await esbuild.build({
+    stdin: {
+      resolveDir: process.cwd(),
+      contents: `
+        import * as api from "document-model";
+        import { modelPackageScalars } from "document-model/scalars";
+        import * as models from "package:models";
+        export const documentModelRuntime = { api, modelPackageScalars };
+        export { models };
+      `,
+    },
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node24",
+    minify: true,
+    legalComments: "inline",
+    // Modules in the older format ask for the ones of Node.
+    banner: {
+      js: 'import { createRequire as nodeRequire } from "node:module"; const require = nodeRequire("/");',
+    },
+    plugins: [entry(specifier)],
+    logLevel: "silent",
+    outfile,
+  });
+}
+
+/** The status of this program if it wrote the file for Node. */
+const FOR_NODE = 3;
 if (import.meta.main) {
-  const [specifier, selected, outfile, sdk] = process.argv.slice(2);
+  const [specifier, selected, outfile, sdk, other] = process.argv.slice(2);
   if (!specifier || !outfile) throw new Error("Expected MODULE EXPORT OUTFILE");
-  await bundle(specifier, selected, outfile, sdk).catch((error) => {
+  await bundle(specifier, selected, outfile, sdk).catch(async (error) => {
+    if (error instanceof NeedsNode && other) {
+      await bundleForNode(specifier, other, sdk);
+      console.error(error.message);
+      process.exit(FOR_NODE);
+    }
     // The code of this script says nothing about a mistake in a package.
     console.error(error instanceof Refused ? error.message : error);
     process.exit(1);

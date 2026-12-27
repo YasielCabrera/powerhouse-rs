@@ -12,7 +12,7 @@ mod quickjs;
 mod remote;
 mod secrets;
 mod worker;
-pub use bundler::bundle;
+pub use bundler::{Bundled, bundle, bundle_or_node};
 pub use host::decode_reply;
 pub use output::{Forwarder, LAST_OUTPUT, LOG_TARGET, LastErrors, Names, Output};
 #[cfg(feature = "quickjs")]
