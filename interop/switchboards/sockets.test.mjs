@@ -96,7 +96,9 @@ export const tests = [
           { query: WATCH },
           {
             next: (event) => events.push(event),
-            error: assert.fail,
+            // `names` reports it. Thrown here, it would end the whole list,
+            // also when the server closes after a failure.
+            error: (error) => events.push({ errors: [String(error)] }),
             complete() {},
           },
         );
