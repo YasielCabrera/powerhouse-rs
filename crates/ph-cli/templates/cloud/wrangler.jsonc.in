@@ -24,16 +24,16 @@
         "systemModels": true,
         "renown": { "source": "rest", "url": "https://www.renown.id" }
       },
-      "server": { "modelGraphs": true },
+      "server": { "modelGraphs": true },@SETTING@
       "authorization": { "policy": "DOCUMENT_PERMISSIONS" }
     }
   },
   "durable_objects": {
-    "bindings": [{ "name": "SWITCHBOARD", "class_name": "Switchboard" }]
+    "bindings": [{ "name": "SWITCHBOARD", "class_name": "Switchboard" }@OBJECT@]
   },
   // The database with all documents belongs to this class. Do not change this
   // entry, and never add "deleted_classes".
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Switchboard"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Switchboard"] }@MIGRATION@],@CONTAINER@
   // The attachments and the uploaded packages.
   "r2_buckets": [
     { "binding": "PH_ATTACHMENTS", "bucket_name": "@NAME@-files" }
