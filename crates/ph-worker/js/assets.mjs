@@ -68,15 +68,14 @@ export function collect({ own, site, open, out }) {
   rmSync(out, { recursive: true, force: true, maxRetries: 10 });
   mkdirSync(out, { recursive: true });
   cpSync(own, out, { recursive: true });
-  if (site && existsSync(site))
-    try {
-      cpSync(site, out, { recursive: true, force: false, errorOnExist: true });
-    } catch (error) {
-      if (!/EXIST/.test(error.code)) throw error;
-      throw Error("The site has a file with the name of one of the server", {
-        cause: error,
-      });
-    }
+  if (site && existsSync(site)) {
+    // Not with `errorOnExist` of cpSync: some versions of Node also refuse a
+    // folder that exists.
+    for (const name of readdirSync(site, { recursive: true }))
+      if (isFile(join(site, name)) && existsSync(join(out, name)))
+        throw Error(`The server has the file ${name} of the site itself`);
+    cpSync(site, out, { recursive: true });
+  }
   const more = join(out, "_headers");
   if (open && existsSync(open)) {
     for (const name of readdirSync(open, { recursive: true }))
