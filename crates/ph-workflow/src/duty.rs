@@ -1,7 +1,7 @@
 //! The background work of the engine: the runs with their schedules, the
 //! triggers of pieces, and the clean-up. The store has everything that a pass
 //! needs, so a server can end between any two of them.
-use crate::{Engine, Result, Status, documents::RECHECK, index::Indexing, journal::Expiry};
+use crate::{Drive, Engine, Result, Status, documents::RECHECK, index::Indexing, journal::Expiry};
 use futures::FutureExt;
 use ph_extensions::Task;
 use ph_rt::{
@@ -33,6 +33,9 @@ pub(crate) fn pause(failures: u32) -> Duration {
         .saturating_mul(1 << failures.min(8))
         .min(MAX_PAUSE)
 }
+
+/// The name of the duty that executes the runs.
+pub const DUTY: &str = "workflows";
 
 #[ph_rt::async_trait]
 impl Task for Engine {
@@ -276,7 +279,8 @@ impl Runs {
     fn start(&self, id: String, stop: CancellationToken) {
         let (engine, ended) = (self.engine.clone(), self.ended.clone());
         let dropped = self.dropped.clone();
-        ph_rt::spawn(async move {
+        let around = self.engine.around.clone();
+        let task: Drive = Box::pin(async move {
             let work = async {
                 let status = engine.drive_until(&id, &stop).await?;
                 let rest = match status {
@@ -294,12 +298,16 @@ impl Runs {
             drop(runs);
             ended.news.notify_one();
         });
+        ph_rt::spawn(match around {
+            Some(around) => around(task),
+            None => task,
+        });
     }
 }
 #[ph_rt::async_trait]
 impl Duty for Runs {
     fn name(&self) -> &str {
-        "workflows"
+        DUTY
     }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         let mut state = self.state.lock().await;

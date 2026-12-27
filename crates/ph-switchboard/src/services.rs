@@ -491,6 +491,11 @@ impl Installation {
                     config.workflow_secrets.clone(),
                 ))
                 .limits(limits);
+            let runner = reactor.clone();
+            setup = setup.around_runs(move |run| {
+                let reactor = runner.clone();
+                Box::pin(async move { reactor.watch_rest(workflow::DUTY, run).await })
+            });
             if let Some(wake) = place.wake.clone() {
                 setup = setup.on_wait(wake);
             }
