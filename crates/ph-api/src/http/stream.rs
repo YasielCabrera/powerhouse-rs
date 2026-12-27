@@ -2,6 +2,7 @@
 //! execution stream and Axum's SSE framing for data and EOF. Axum has a timer
 //! for keepalives only on native hosts.
 use super::{
+    room::Ticket,
     socket::{ByHost, Connection, Protocol, Saved},
     *,
 };
@@ -9,6 +10,7 @@ use crate::{Identity, engine::Listening};
 use async_graphql::Response as Payload;
 use async_graphql_parser::types::OperationType;
 use axum::{
+    Extension,
     extract::RawQuery,
     response::sse::{Event, Sse},
 };
@@ -350,6 +352,7 @@ async fn stream(
     client: Client,
     server: Server,
     headers: HeaderMap,
+    place: Option<Extension<Ticket>>,
     mut request: Request,
 ) -> Response {
     if !accepts(&headers) {
@@ -371,7 +374,11 @@ async fn stream(
         header: identity.clone(),
         by_host: server.by_host,
     };
-    let left = server.by_host && subscribes(&mut request);
+    let lasts = subscribes(&mut request);
+    let left = server.by_host && lasts;
+    // The operation runs after the answer began, and needs its place until it
+    // has a result. A subscription would keep it for ever.
+    let mut place = place.filter(|_| !lasts);
     let mut response = match left.then(|| serde_json::to_string(&request)) {
         Some(Ok(text)) => {
             let mut response = Sse::new(stream::empty::<Written>()).into_response();
@@ -384,6 +391,7 @@ async fn stream(
         }
         _ => {
             let events = operation(&connection, identity, request, None);
+            let events = events.inspect(move |_| drop(place.take()));
             let events = events.take_until(server.stop.cancelled_owned());
             Sse::new(kept_alive(written(events))).into_response()
         }
@@ -402,9 +410,10 @@ pub(super) async fn post(
     client: Client,
     server: Server,
     headers: HeaderMap,
+    place: Option<Extension<Ticket>>,
     Asked(request): Asked,
 ) -> Response {
-    stream(api, "", client, server, headers, request).await
+    stream(api, "", client, server, headers, place, request).await
 }
 pub(super) async fn graph_post(
     State(api): State<Api>,
@@ -412,9 +421,10 @@ pub(super) async fn graph_post(
     client: Client,
     server: Server,
     headers: HeaderMap,
+    place: Option<Extension<Ticket>>,
     Asked(request): Asked,
 ) -> Response {
-    stream(api, &route, client, server, headers, request).await
+    stream(api, &route, client, server, headers, place, request).await
 }
 
 async fn query(
@@ -466,7 +476,7 @@ async fn query(
         return denial(StatusCode::METHOD_NOT_ALLOWED, "MUTATION_REQUIRES_POST");
     }
     if let Some(server) = server {
-        stream(api, route, client, server, headers, request).await
+        stream(api, route, client, server, headers, None, request).await
     } else {
         execute(api, route, client, headers, request).await
     }

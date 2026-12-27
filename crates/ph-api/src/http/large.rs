@@ -8,6 +8,7 @@
 use super::{
     Asked, Client, admission, answered, authenticate, failure, no_query,
     outline::{Item, List, Outline},
+    room::{Full, REST, ROOM, Room, Ticket},
     too_large, too_slow,
 };
 use crate::{Api, Identity, Request};
@@ -23,7 +24,7 @@ use axum::{
 };
 use futures::StreamExt;
 use ph_sync::{Envelope, Place, Row, Rows};
-use ph_wire::Fault;
+use ph_wire::{Fault, Weight};
 use std::{
     collections::BTreeSet,
     ops::Range,
@@ -46,9 +47,9 @@ pub trait StoredBody: Send + Sync {
 /// Larger bodies go into the storage.
 const INLINE: usize = 1024 * 1024;
 const PART: usize = 1_000_000;
-/// The text and the operations of one piece. Its values need many times the
-/// size of the text.
-const PIECE: (usize, usize) = (256 * 1024, 256);
+/// The text, the operations and the weight of one piece. Its values need many
+/// times the size of the text.
+const PIECE: (usize, usize, usize) = (256 * 1024, 256, 1536 * 1024);
 /// What an envelope and all of them can have without their operations. A
 /// TypeScript peer needs about 200 bytes for each.
 const SHELL: (usize, usize) = (64 * 1024, 16 * 1024 * 1024);
@@ -57,8 +58,6 @@ const SHELL: (usize, usize) = (64 * 1024, 16 * 1024 * 1024);
 const PLACES: usize = 3;
 /// How long a client can take for each part.
 const PATIENCE: Duration = Duration::from_secs(60);
-/// How long a refused client can go on sending before it gets its answer.
-const REST: Duration = Duration::from_secs(30);
 /// When a refused client should come back.
 const LATER: HeaderValue = HeaderValue::from_static("5");
 
@@ -91,6 +90,8 @@ pub struct Large {
     callers: Arc<Mutex<BTreeSet<String>>>,
     /// Only one of them is read at a time.
     reading: Arc<tokio::sync::Semaphore>,
+    /// The memory for everything that is read as a whole.
+    pub room: Room,
 }
 impl Large {
     pub fn new(bodies: Arc<dyn Bodies>) -> Self {
@@ -98,6 +99,7 @@ impl Large {
             bodies,
             callers: Arc::default(),
             reading: Arc::new(tokio::sync::Semaphore::new(1)),
+            room: Room::default(),
         }
     }
     fn enter(&self, caller: String, account: bool) -> Option<Entered> {
@@ -225,13 +227,24 @@ pub(super) async fn answer(
     request: axum::extract::Request,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    let mut body = Arriving::new(body);
+    let ticket = parts.extensions.get::<Ticket>().cloned();
+    let mut body = Arriving::new(body, ticket.clone());
     let headers = &parts.headers;
     let moves = parts.extensions.get::<Moves>().cloned();
     let moves = moves.unwrap_or_else(|| Moves(Arc::new(|| ())));
     match body.hold(INLINE.min(limits.usual)).await {
-        Ok(true) => {}
-        Ok(false) => return super::asked(api, route, client, whole(headers, body.held)).await,
+        // Until it is stored, a part of it is in the memory.
+        Ok(true) => {
+            if let Some(ticket) = &ticket {
+                ticket.stop();
+            }
+        }
+        Ok(false) => match ticket.as_ref().map_or(Ok(()), Ticket::weigh) {
+            Ok(()) => return super::asked(api, route, client, whole(headers, body.held)).await,
+            // A push with many values fits in pieces.
+            Err(Full::Never(_)) => {}
+            Err(full) => return full.answer(),
+        },
         Err(refusal) => return refusal,
     }
     // The body of a caller who may not ask at all is never stored.
@@ -241,7 +254,7 @@ pub(super) async fn answer(
     };
     let account = identity.subject().address.is_some();
     let Some(place) = large.enter(client.caller(&identity), account) else {
-        return body.refuse(busy()).await;
+        return body.refuse(Full::Busy.answer()).await;
     };
     let stored = match large.bodies.open() {
         Ok(stored) => stored,
@@ -258,6 +271,9 @@ pub(super) async fn answer(
         }
     };
     drop(body);
+    if let Some(ticket) = ticket {
+        ticket.release();
+    }
     if !outline.is_whole() {
         return no_query();
     }
@@ -269,10 +285,18 @@ pub(super) async fn answer(
             if text.length() > limits.usual {
                 return too_large(limits.usual);
             }
+            let mut place = match large.room.wait(text.length()).await {
+                Ok(place) => place,
+                Err(full) => return full.answer(),
+            };
             let mut held = String::new();
             return match text.copy(0..text.length(), &mut held) {
                 Ok(()) => {
                     drop(text);
+                    let weight = Weight::of(held.as_bytes()).total();
+                    if let Err(full) = large.room.grow(&mut place, weight) {
+                        return full.answer();
+                    }
                     super::asked(api, route, client, whole(headers, held.into_bytes())).await
                 }
                 Err(error) => broken(&error),
@@ -299,16 +323,6 @@ pub(super) struct Sizes {
     pub push: usize,
 }
 
-fn busy() -> Response {
-    let text = "The server works at other large requests. Try again later.";
-    let mut answer = failure(
-        StatusCode::SERVICE_UNAVAILABLE,
-        Fault::SERVER_BUSY.name(),
-        text,
-    );
-    later(&mut answer);
-    answer
-}
 pub(super) fn later(answer: &mut Response) {
     answer.headers_mut().insert(header::RETRY_AFTER, LATER);
 }
@@ -328,12 +342,17 @@ fn broken(error: &anyhow::Error) -> Response {
 struct Arriving {
     blocks: axum::body::BodyDataStream,
     held: Vec<u8>,
+    ticket: Option<Ticket>,
 }
 impl Arriving {
-    fn new(body: Body) -> Self {
+    fn new(body: Body, ticket: Option<Ticket>) -> Self {
+        if let Some(ticket) = &ticket {
+            ticket.count_bytes();
+        }
         Self {
             blocks: body.into_data_stream(),
             held: vec![],
+            ticket,
         }
     }
     /// Wait until more than this many bytes are held, or return false at the end.
@@ -364,6 +383,11 @@ impl Arriving {
     }
     /// A client that still sends would miss the answer.
     async fn refuse(self, answer: Response) -> Response {
+        // Others can have its place meanwhile.
+        drop(self.held);
+        if let Some(ticket) = self.ticket {
+            ticket.release();
+        }
         let _ = ph_rt::time::timeout(REST, super::drain(self.blocks)).await;
         answer
     }
@@ -412,6 +436,7 @@ struct Pushed {
     headers: crate::Headers,
     origin: Option<String>,
     limits: Sizes,
+    room: Room,
     text: Text,
     /// The variable with the envelopes, and where they are.
     list: List,
@@ -445,6 +470,12 @@ impl Pushed {
         let read = text.copy(before, &mut around.0);
         let read = read.and_then(|()| text.copy(after, &mut around.1));
         read.map_err(|error| refused(broken(&error)))?;
+        let mut weight = Weight::of(around.0.as_bytes());
+        weight.add(around.1.as_bytes());
+        // Every piece has this text too.
+        if weight.total() + PIECE.2 > ROOM {
+            return Err(Unusual::Other(text));
+        }
         let request = whole(headers, around.0.clone() + &around.1);
         let Asked(mut request) = Asked::from_request(request, &()).await.map_err(refused)?;
         if !pushes(&mut request, &list.name) {
@@ -454,8 +485,11 @@ impl Pushed {
             Ok(_) => identity,
             Err(refusal) => return Err(refused(refusal)),
         };
+        let large = api.host.large.as_ref();
+        let room = large.map(|large| large.room.clone()).unwrap_or_default();
         Ok(Self {
             api,
+            room,
             route: route.into(),
             identity,
             headers: crate::Headers::new(headers),
@@ -544,11 +578,15 @@ impl Pushed {
     fn excess(&self, all: bool) -> Option<String> {
         let (each, together) = SHELL;
         let usual = self.limits.usual;
-        let row = self.list.rows.iter().map(ExactSizeIterator::len).max();
+        let row = self.list.rows.iter().map(|row| row.end - row.start).max();
         let shells = || self.list.items.iter().filter(|_| all).map(Item::shell);
         let (shell, sum) = (shells().max(), shells().sum::<usize>());
         let checks = [
-            ("One operation of the push has", row.unwrap_or(0), usual),
+            (
+                "One operation of the push has",
+                row.unwrap_or(0) as usize,
+                usual,
+            ),
             (
                 "One envelope of the push has, without its operations,",
                 shell.unwrap_or(0),
@@ -608,6 +646,8 @@ impl Pushed {
     /// Run the request with this part of the push.
     async fn execute(&self, handover: &Arc<Handover>, piece: &[Slice]) -> Result<Answer, Response> {
         let text = self.text(piece).map_err(|error| broken(&error))?;
+        let place = self.room.wait(Weight::of(text.as_bytes()).total());
+        let _place = self.text.moves.during(place).await.map_err(Full::answer)?;
         let request: Request = serde_json::from_str(&text).map_err(|_| no_query())?;
         drop(text);
         let request = request.data(self.headers.clone()).data(handover.clone());
@@ -642,6 +682,8 @@ struct Piece {
     bytes: usize,
     /// The text of its envelopes around them.
     shells: usize,
+    /// What all of it weighs.
+    weight: usize,
 }
 impl Piece {
     /// Add an operation of an envelope, or an envelope without any. It begins
@@ -656,14 +698,23 @@ impl Piece {
         let item = &list.items[envelope];
         let last = self.slices.last_mut();
         let last = last.filter(|last| last.envelope == envelope && Some(last.rows.end) == row);
-        let bytes = row.map_or(0, |row| {
+        let (bytes, weight) = row.map_or((0, 0), |row| {
             let at = item.rows.start + row;
             let before = last.is_some().then(|| list.rows[at - 1].end);
-            (list.rows[at].end - before.unwrap_or(list.rows[at].start)) as usize
+            let row = &list.rows[at];
+            let bytes = row.end - before.unwrap_or(row.start);
+            (bytes as usize, row.weight as usize)
         });
-        let shell = if last.is_some() { 0 } else { item.shell() };
-        let (most, rows) = PIECE;
-        let fits = self.rows < rows && self.bytes + bytes <= most && self.shells + shell <= most;
+        let (shell, around) = match last {
+            Some(_) => (0, 0),
+            None => (item.shell(), item.weight),
+        };
+        let weight = weight + around;
+        let (most, rows, heaviest) = PIECE;
+        let fits = self.rows < rows
+            && self.bytes + bytes <= most
+            && self.shells + shell <= most
+            && self.weight + weight <= heaviest;
         if self.rows > 0 && !fits {
             full.push(std::mem::take(self).slices);
             return self.add(full, list, envelope, row);
@@ -671,6 +722,7 @@ impl Piece {
         self.rows += 1;
         self.bytes += bytes;
         self.shells += shell;
+        self.weight += weight;
         match last {
             Some(last) => last.rows.end += 1,
             None => self.slices.push(Slice {

@@ -3,6 +3,7 @@ mod connections;
 mod discovery;
 pub(crate) mod large;
 mod outline;
+pub(crate) mod room;
 #[cfg(feature = "native")]
 pub(crate) mod server;
 mod session;

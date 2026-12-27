@@ -362,11 +362,18 @@ async fn route(
     };
     let mut upload: Option<ph_extensions::ByteStream> = None;
     let body = if write && spec.body == "stream" {
+        if let Some(place) = parts.extensions.get::<ph_api::Ticket>() {
+            place.release();
+        }
         upload = Some(Box::pin(
             stream.into_data_stream().map(|p| p.map_err(Into::into)),
         ));
         String::new()
     } else if write && spec.body != "none" {
+        // The package gets these bytes as they are.
+        if let Some(place) = parts.extensions.get::<ph_api::Ticket>() {
+            place.count_bytes();
+        }
         let limit = spec.max_body_bytes;
         let Some(stream) = ph_api::within_limit(&parts.headers, stream, limit).await else {
             return too_large();

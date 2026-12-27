@@ -2,6 +2,7 @@
 //! passes through once, and only positions stay. Nothing here says that the
 //! text is valid: each part of it is parsed later, together with all that is
 //! around it.
+use ph_wire::Weight;
 use serde_json::Value;
 use std::ops::Range;
 
@@ -17,11 +18,17 @@ pub(super) struct List {
     /// The text between its brackets.
     pub inner: Range<usize>,
     pub items: Vec<Item>,
-    /// The elements of all lists in `operations`, by their position.
-    pub rows: Vec<Range<u32>>,
+    /// The elements of all lists in `operations`.
+    pub rows: Vec<Row>,
     /// All of them, also those that are not in `items` and `rows`, because
     /// there are too many.
     pub counts: (usize, usize),
+}
+/// An operation: where it is, and its weight.
+pub(super) struct Row {
+    pub start: u32,
+    pub end: u32,
+    pub weight: u32,
 }
 /// An element of the list.
 #[derive(Clone, Default)]
@@ -31,6 +38,8 @@ pub(super) struct Item {
     pub inner: Option<Range<usize>>,
     /// The part of `List::rows` that belongs to it.
     pub rows: Range<usize>,
+    /// What it weighs without them.
+    pub weight: usize,
 }
 impl Item {
     /// Its bytes without its operations.
@@ -45,6 +54,7 @@ pub(super) struct Outline {
     most: usize,
     /// How many bytes came.
     pub length: usize,
+    weight: Weight,
     /// The open brackets.
     open: Vec<u8>,
     string: bool,
@@ -56,9 +66,10 @@ pub(super) struct Outline {
     /// and `operations`.
     variables: bool,
     operations: bool,
-    /// The begin of the open element of the list, and of `operations`.
-    item: Option<usize>,
-    row: Option<usize>,
+    /// The begin of the open element of the list, and of `operations`, and
+    /// what the text before it weighs.
+    item: Option<(usize, usize)>,
+    row: Option<(usize, usize)>,
     /// The end of the last sign that is not a space.
     last: usize,
     comma: bool,
@@ -73,6 +84,7 @@ impl Outline {
         Self {
             most,
             length: 0,
+            weight: Weight::default(),
             open: vec![],
             string: false,
             escaped: false,
@@ -97,6 +109,7 @@ impl Outline {
         for &byte in text {
             if !self.broken {
                 self.byte(byte);
+                self.weight.add(&[byte]);
             }
             self.length += 1;
         }
@@ -158,7 +171,7 @@ impl Outline {
         };
         // Two elements without a comma are a mistake, and could be large.
         self.broken |= value && begin.is_some();
-        begin.get_or_insert(self.length);
+        begin.get_or_insert((self.length, self.weight.total()));
     }
     fn in_rows(&self) -> bool {
         self.operations && self.in_list() && self.open.ends_with(b"{[")
@@ -167,6 +180,7 @@ impl Outline {
     fn element_ends(&mut self, comma: bool) {
         let most = self.most;
         let end = self.last;
+        let weight = self.weight.total();
         // `[1,,2]` and `[1,]` are mistakes in every list and object. The parser
         // finds them where nothing is cut.
         let cut = self.open.len() == 3 && self.in_list() || self.open.len() == 5 && self.in_rows();
@@ -175,27 +189,34 @@ impl Outline {
         }
         match self.open.len() {
             3 if self.in_list() => {
-                if let (Some(start), Some(list)) = (self.item.take(), self.list.as_mut()) {
+                if let (Some((start, before)), Some(list)) = (self.item.take(), self.list.as_mut())
+                {
                     list.counts.0 += 1;
+                    let weight = weight - before;
                     if let Some(item) = list.items.last_mut().filter(|item| item.text.end == 0) {
                         item.text = start..end;
+                        let rows = list.rows[item.rows.clone()].iter();
+                        let rows = rows.map(|row| row.weight as usize).sum();
+                        item.weight = weight.saturating_sub(rows);
                     } else if list.items.len() <= most {
                         let rows = list.rows.len()..list.rows.len();
                         list.items.push(Item {
                             text: start..end,
                             inner: None,
                             rows,
+                            weight,
                         });
                     }
                 }
             }
             5 if self.in_rows() => match (self.row.take(), self.list.as_mut()) {
-                (Some(start), Some(list)) => {
+                (Some((start, before)), Some(list)) => {
                     list.counts.1 += 1;
                     if list.rows.len() <= most
                         && let (Ok(start), Ok(end)) = (start.try_into(), end.try_into())
                     {
-                        list.rows.push(start..end);
+                        let weight = u32::try_from(weight - before).unwrap_or(u32::MAX);
+                        list.rows.push(Row { start, end, weight });
                     }
                 }
                 _ if comma || self.comma => self.broken = true,
@@ -273,9 +294,8 @@ impl Outline {
                 {
                     let rows = list.rows.len()..list.rows.len();
                     list.items.push(Item {
-                        text: 0..0,
-                        inner: None,
                         rows,
+                        ..Item::default()
                     });
                 }
             }
