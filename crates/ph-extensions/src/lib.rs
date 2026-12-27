@@ -28,8 +28,8 @@ pub use calls::{Listeners, Services};
 pub use database::{Database, Modules, Storage};
 pub use entry::PackageEntry;
 pub use host::{
-    ByteStream, CallScope, Code, Ended, HttpReply, Node, PackageHost, PieceCall, PieceHost,
-    PieceProcess, execute_package, invoke,
+    ByteStream, CallScope, Code, Crowded, Ended, HttpReply, Node, PackageHost, PieceCall,
+    PieceHost, PieceProcess, execute_package, invoke,
 };
 pub use network::Hosts;
 #[cfg(feature = "native")]

@@ -13,21 +13,26 @@ const RUNNING: usize = 8;
 const STREAMING: usize = 4;
 /// A step of a workflow can last for minutes. The calls of clients need the
 /// rest.
-pub(super) const PIECES: usize = 3;
+pub(super) const STEPS: usize = 3;
+/// Calls of pieces outside a step, such as a trigger. A step that calls another
+/// workflow waits for the trigger of that one, so steps must not take these.
+pub(super) const HOOKS: usize = 2;
 /// The time until the turn of a package.
 pub(super) const TURN: Duration = Duration::from_secs(30);
 
 pub(super) struct Places {
     running: Arc<Semaphore>,
     streaming: Arc<Semaphore>,
-    pieces: Arc<Semaphore>,
+    steps: Arc<Semaphore>,
+    hooks: Arc<Semaphore>,
 }
 impl Places {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             running: Arc::new(Semaphore::new(RUNNING)),
             streaming: Arc::new(Semaphore::new(STREAMING)),
-            pieces: Arc::new(Semaphore::new(PIECES)),
+            steps: Arc::new(Semaphore::new(STEPS)),
+            hooks: Arc::new(Semaphore::new(HOOKS)),
         })
     }
 }
@@ -100,10 +105,13 @@ impl Usage {
     pub fn beside(&self) -> Self {
         Self::new(self.places.clone())
     }
-    /// Wait for the turn of a piece, however long that takes. A step of a
-    /// workflow has time.
-    pub async fn piece(&self) -> Result<OwnedSemaphorePermit> {
-        Ok(self.places.pieces.clone().acquire_owned().await?)
+    /// Wait for the turn of a piece, however long that takes.
+    pub async fn piece(&self, step: bool) -> Result<OwnedSemaphorePermit> {
+        let turns = match step {
+            true => &self.places.steps,
+            false => &self.places.hooks,
+        };
+        Ok(turns.clone().acquire_owned().await?)
     }
     /// The same for the place of a call or a subscription.
     pub async fn wait(&self, stream: bool) -> Result<Stay> {
@@ -148,6 +156,20 @@ mod tests {
         assert!(futures::poll!(&mut waiting).is_pending());
         stays.remove(0);
         assert!(futures::poll!(&mut waiting).is_ready());
+        Ok(())
+    }
+
+    /// The trigger of a called workflow needs a place while the steps that
+    /// call it have theirs.
+    #[tokio::test]
+    async fn steps_leave_places_for_the_triggers() -> Result<()> {
+        let usage = Usage::new(Places::new());
+        let mut turns = vec![];
+        for _ in 0..STEPS {
+            turns.push(usage.piece(true).await?);
+        }
+        assert!(futures::poll!(Box::pin(usage.piece(true))).is_pending());
+        assert!(futures::poll!(Box::pin(usage.piece(false))).is_ready());
         Ok(())
     }
 

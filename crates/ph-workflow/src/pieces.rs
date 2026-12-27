@@ -189,6 +189,8 @@ pub(crate) struct Block {
 }
 /// The longest time for the check of a connection.
 const CHECK: Duration = Duration::from_secs(30);
+/// The name of the failure of a call that found no place and did not begin.
+pub(crate) const CROWDED: &str = "NoPlace";
 /// The longest time for one attempt of a step.
 pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
 /// The published piece for HTTP requests, and its action that sends one.
@@ -380,6 +382,10 @@ impl Block {
                 let refusal = error.downcast_ref::<ph_api::Refusal>();
                 match timeout.filter(|_| refusal.is_some_and(|r| r.code() == "TIMEOUT")) {
                     Some(limit) => Failure::timeout(limit),
+                    // The piece has not begun.
+                    None if error.is::<ph_extensions::Crowded>() => {
+                        Failure::new(CROWDED, error.to_string())
+                    }
                     None => Failure {
                         indeterminate: true,
                         ..Failure::new("WorkerError", error.to_string())
