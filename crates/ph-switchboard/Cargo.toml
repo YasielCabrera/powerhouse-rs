@@ -13,7 +13,7 @@ required-features = ["native"]
 
 [dependencies]
 dunce = "1"
-ph-connect={path="../ph-connect"}
+ph-connect={path="../ph-connect", default-features=false}
 ph-ai={path="../ph-ai", default-features=false}
 ph-secrets={path="../ph-secrets"}
 ph-telemetry={path="../ph-telemetry", default-features=false, features=["json"]}
@@ -64,7 +64,7 @@ default = ["native", "s3"]
 # Without it, another host calls `Services::build`.
 native = [
     "axum/default", "axum/ws", "dep:clap", "dep:memory-stats", "dep:tracing-subscriber",
-    "ph-ai/native", "ph-api/native", "ph-attachments/native", "ph-extensions/native",
+    "ph-ai/native", "ph-api/native", "ph-attachments/native", "ph-connect/bundle", "ph-extensions/native",
     "ph-host/native", "ph-privacy/native", "ph-runtime/default",
     "ph-telemetry/native", "ph-workflow/native", "tokio/rt-multi-thread", "tokio/time",
 ]

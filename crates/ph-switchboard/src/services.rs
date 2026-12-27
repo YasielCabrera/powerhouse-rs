@@ -8,7 +8,7 @@ use crate::{
     failures::Failures,
     fleet, inspection, maintenance, metrics, package_http, packages,
     pieces::Pieces,
-    place::{Code, Parts, Place},
+    place::{Code, Parts, Place, Site},
     plugins::{Hook, Pipeline, Plugin},
     provision::{self, Provision},
     remotes, renown,
@@ -171,6 +171,8 @@ pub struct Embedded {
     plugins: Arc<Pipeline>,
     request_timeout: Duration,
     pub connect: Option<ph_connect::Inventory>,
+    /// The site that the host serves, with the ids of its drives.
+    pub site: Option<ph_connect::Published>,
     pub api: Api,
     pub attachments: Option<Service>,
     pub processors: Vec<Runner>,
@@ -742,22 +744,14 @@ impl Installation {
             true => place.site(config).await?,
             false => None,
         };
-        let site = if let Some(bundle) = site {
-            let bundle = bundle.with_drives(&runtime.drives.ids)?;
-            if let Some(catalog) = &bundle.models {
-                if let Some(browser) = &catalog.replay_fingerprint {
-                    let server = reactor.config().replay.fingerprint();
-                    ensure!(
-                        browser == &server,
-                        "Connect and Switchboard disagree on replay settings (browser={browser:?}, server={server:?})"
-                    );
-                }
-                catalog.check(&reactor.registry())?;
-            }
-            Some(bundle)
-        } else {
-            None
-        };
+        let site = site
+            .map(|site| site.with_drives(&runtime.drives.ids))
+            .transpose()?;
+        let site_models = site.as_ref().and_then(Site::models);
+        if let Some(catalog) = &site_models {
+            let replay = reactor.config().replay.fingerprint();
+            catalog.fits(&reactor.registry(), &replay)?;
+        }
         let mut own = provision.clone();
         own.pieces = piece_host;
         let managed = packages::Packages::new(
@@ -766,7 +760,7 @@ impl Installation {
             own,
             priority.clone(),
             host.clone(),
-            site.as_ref().and_then(|s| s.models.clone()),
+            site_models,
             failures.clone(),
         );
         let (mut graphs, fixed) = failures
@@ -995,12 +989,15 @@ impl Installation {
             router = complete;
             scrape_router = Some(api.host.trust.protect(scrape));
         }
-        let connect = if let Some(bundle) = site {
-            let inventory = bundle.inventory.clone();
-            router = ph_connect::mount(router, bundle);
-            Some(inventory)
-        } else {
-            None
+        let (connect, site) = match site {
+            #[cfg(feature = "native")]
+            Some(Site::Bundle(bundle)) => {
+                let inventory = bundle.inventory.clone();
+                router = ph_connect::mount(router, bundle);
+                (Some(inventory), None)
+            }
+            Some(Site::Published(site)) => (None, Some(site)),
+            None => (None, None),
         };
         let lost = runtime.lost();
         let cancelled = host.shutdown.clone();
@@ -1099,6 +1096,7 @@ impl Installation {
             request_timeout: Duration::from_secs(config.server.request_seconds),
             drain: config.drain(),
             connect,
+            site,
             api,
             remotes,
             workers,

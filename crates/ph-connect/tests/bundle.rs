@@ -577,6 +577,54 @@ fn a_site_names_the_drives_of_its_server() -> Result<()> {
     Ok(())
 }
 
+/// Another program can serve the files, but not what needs a header or an id.
+#[test]
+fn a_published_site_has_the_files_and_names_the_rest() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("site");
+    fs::create_dir_all(dir.join("assets"))?;
+    fs::write(dir.join("index.html"), "<script src=\"/connect/main.js\">")?;
+    fs::write(dir.join("main.js"), "main")?;
+    fs::write(dir.join("assets/large.bin"), [0; 100])?;
+    let config = r#"{"connect":{"app":{"basePath":"/connect"},"home":"${drive:one}"}}"#;
+    fs::write(dir.join("powerhouse.config.json"), config)?;
+    let path = temp.path().join("site.zip");
+    pack(&dir, &path)?;
+    let bundle = Bundle::open(&path, None)?;
+    let out = temp.path().join("out");
+
+    let error = bundle.publish(&out, "one".into(), 99).err();
+    let error = error.context("accepted")?.to_string();
+    assert!(
+        error.contains("assets/large.bin") && error.contains("99"),
+        "{error}"
+    );
+
+    let site = bundle.publish(&out, "one".into(), 100)?;
+    assert_eq!(fs::read(out.join("connect/main.js"))?, b"main");
+    assert!(out.join("connect/assets/large.bin").exists());
+    let stored: ph_connect::Published =
+        serde_json::from_slice(&fs::read(out.join("__ph/site.json"))?)?;
+    for site in [&site, &stored] {
+        assert_eq!((&*site.settings, &*site.base), ("one", "/connect/"));
+        assert!(site.drives && site.reserved.iter().any(|name| name == "graphql"));
+        let names: Vec<_> = site.pages.keys().collect();
+        assert_eq!(names, ["index.html", "powerhouse.config.json"]);
+        assert!(site.pages["index.html"].policy.is_some());
+        for name in names {
+            assert!(!out.join("connect").join(name).exists(), "{name}");
+        }
+    }
+    let ids = [("one".to_owned(), "id-1".to_owned())].into();
+    let filled = stored.with_drives(&ids)?;
+    let page = filled.configuration().context("no configuration")?;
+    assert!(page.text.contains("\"id-1\"") && !filled.drives);
+    assert_ne!(page.etag, site.pages["powerhouse.config.json"].etag);
+    // A second site never mixes with the first one.
+    assert!(bundle.publish(&out, "two".into(), 100).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_open_page_of_a_live_site_learns_about_the_next_build() -> Result<()> {
     let temp = tempfile::tempdir()?;
