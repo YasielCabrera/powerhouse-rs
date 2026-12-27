@@ -139,12 +139,20 @@ export class Switchboard extends DurableObject {
     this.ctx.waitUntil(this.server.work());
   }
 
-  webSocketClose(socket) {
-    this.server.closed(this.ctx.getTags(socket)[0]);
+  webSocketClose(socket, code, reason) {
+    this.webSocketError(socket);
+    // The platform does not answer the client, whose socket would stay open.
+    try {
+      // This code says that the client named none, and nobody can send it.
+      if (code === 1005) socket.close();
+      else socket.close(code, reason);
+    } catch {
+      // The connection is gone already.
+    }
   }
 
   webSocketError(socket) {
-    this.webSocketClose(socket);
+    this.server.closed(this.ctx.getTags(socket)[0]);
   }
 }
 
