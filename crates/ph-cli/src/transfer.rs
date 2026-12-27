@@ -1,0 +1,362 @@
+//! `ph-rs backup --url` and `ph-rs restore --url`: the archive of a server that
+//! runs. The files of the attachments move apart from it.
+use crate::{
+    backup::{self, HEADERS, Source},
+    online::Server,
+};
+use anyhow::{Context, Result, bail, ensure};
+use ph_identity::private;
+use ph_store::{
+    Export,
+    archive::{Cutter, End, Header, Reader},
+    transfer::Line,
+};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, header};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// The packages that a Worker has in its bucket.
+const PACKAGES: &str = "runtime.package-uploads";
+const ROUTE: &str = "/operator/archive";
+/// The lines of one part before their compression.
+const PART: usize = 16_000_000;
+/// The most that anything here can take. What stops earlier has other limits.
+const LONG: Duration = Duration::from_secs(24 * 60 * 60);
+/// A server that starts again after each request does not get further.
+const TRIES: u32 = 8;
+
+struct Remote {
+    client: Client,
+    server: Server,
+    /// Never print it. An open server on this computer needs none.
+    authorization: Option<header::HeaderValue>,
+}
+
+/// What an archive has, after a check of all its lines.
+struct Checked {
+    header: Header,
+    end: End,
+    attachments: usize,
+    /// Those that somebody uploaded to a Worker.
+    packages: usize,
+}
+async fn check(path: &Path) -> Result<Checked> {
+    let mut archive = Reader::new(File::open(path)?)?;
+    // A later line can replace an earlier one.
+    let (mut files, mut packages) = (BTreeSet::new(), BTreeSet::new());
+    loop {
+        let page = archive.next().await?;
+        for line in &page.lines {
+            if let Line::Record(record) = line {
+                let (kind, there) = match &*record.namespace {
+                    HEADERS => (&mut files, backup::attachment(record)?.is_some()),
+                    PACKAGES => (&mut packages, record.value.is_some()),
+                    _ => continue,
+                };
+                match there {
+                    true => kind.insert(record.key.clone()),
+                    false => kind.remove(&record.key),
+                };
+            }
+        }
+        if page.head.is_some() {
+            return Ok(Checked {
+                header: archive.header().clone(),
+                end: archive.end().clone(),
+                attachments: files.len(),
+                packages: packages.len(),
+            });
+        }
+    }
+}
+
+fn tell_packages(checked: &Checked) {
+    if checked.packages > 0 {
+        eprintln!(
+            "The files of {} packages are not in the archive. Copy them in the bucket from `packages/<id>/` of the old Worker to `packages/<id>/` of the new one, or install the packages again",
+            checked.packages
+        );
+    }
+}
+
+/// Write the store of the server into a new file.
+pub async fn save(server: Server, path: &Path) -> Result<Value> {
+    ensure!(!path.try_exists()?, "backup destination already exists");
+    let remote = Remote::new(server)?;
+    let request = remote.client.get(remote.server.endpoint(ROUTE));
+    let mut answer = remote.send(request).await?;
+    if !answer.status().is_success() {
+        bail!(remote.refusal(answer).await.text);
+    }
+    let files = answer.headers().get("ph-attachments");
+    let files = files.and_then(|place| Some(place.to_str().ok()?.to_owned()));
+    let temp = private::temporary_in(backup::parent(path))?;
+    let mut out = BufWriter::new(temp.as_file());
+    // An archive without its end says so itself.
+    while let Ok(Some(block)) = answer.chunk().await {
+        out.write_all(&block)?;
+    }
+    out.flush()?;
+    drop(out);
+    let checked = check(temp.path()).await.context(
+        "the server ended the archive early. The connection broke, or somebody erased a document meanwhile. Run the command again. The log of the server has more",
+    )?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path)?;
+    eprintln!("{}", backup::PRIVATE);
+    if checked.attachments > 0 {
+        let place = files.as_deref().map_or_else(
+            || "the folder or the bucket for the attachments of the server".to_owned(),
+            |files| format!("`{files}` in the bucket of the server"),
+        );
+        eprintln!(
+            "The files of {} attachments are not in the archive. Copy everything from {place} into a folder `attachments` beside {}",
+            checked.attachments,
+            path.display()
+        );
+    }
+    tell_packages(&checked);
+    let End {
+        head,
+        events,
+        sha256,
+        ..
+    } = checked.end;
+    Ok(json!({
+        "backup": path,
+        "head": head,
+        "operations": events,
+        "sha256": sha256,
+        "key": checked.header.identity,
+        "attachments": 0,
+        "missingAttachments": checked.attachments,
+        "includesApplicationKey": false,
+        "includesSecretsKey": false,
+    }))
+}
+
+/// Fill the store of a new server.
+pub async fn restore(server: Server, path: &Path) -> Result<Value> {
+    let remote = Remote::new(server)?;
+    let source = Source::find(path)?;
+    let scratch;
+    let archive = match &source {
+        Source::Archive(path) => path.clone(),
+        // It has private data. The folder of the input is on a disk with room.
+        _ => {
+            scratch = private::temporary_in(backup::parent(path))?;
+            convert(&source, scratch.as_file()).await?;
+            PathBuf::from(scratch.path())
+        }
+    };
+    // The server must never get a part of an archive that is damaged.
+    let checked = check(&archive).await?;
+    let files = remote.fill(&archive, checked.end.head).await?;
+    if checked.attachments > 0 {
+        let place = files.as_deref().unwrap_or("the place for its files");
+        eprintln!(
+            "The files of {} attachments are not in the server yet. Copy the contents of the folder `attachments`, such as `content/ab/abcdef...`, to `{place}` in its bucket",
+            checked.attachments
+        );
+    }
+    tell_packages(&checked);
+    remote.wait().await?;
+    Ok(json!({
+        "restored": path,
+        "head": checked.end.head,
+        "operations": checked.end.events,
+        "sha256": checked.end.sha256,
+        "originalKey": checked.header.identity,
+        "missingAttachments": checked.attachments,
+    }))
+}
+async fn convert(source: &Source, out: &File) -> Result<()> {
+    let out = source.write_to(BufWriter::new(out)).await?;
+    let out = out.into_inner().map_err(|error| error.into_error())?;
+    out.sync_all()?;
+    Ok(())
+}
+
+struct Refused {
+    status: StatusCode,
+    code: String,
+    text: String,
+    head: Option<u64>,
+}
+/// Where the server is in the archive.
+struct At {
+    position: u64,
+    digest: String,
+    head: Option<u64>,
+    files: Option<String>,
+}
+impl Remote {
+    fn new(server: Server) -> Result<Self> {
+        let mut authorization = server
+            .authorization()
+            .map(header::HeaderValue::from_str)
+            .transpose()?;
+        if let Some(token) = &mut authorization {
+            token.set_sensitive(true);
+        }
+        let client = server.http()?;
+        Ok(Self {
+            client: client.read_timeout(Duration::from_secs(300)).build()?,
+            server,
+            authorization,
+        })
+    }
+    async fn send(&self, request: RequestBuilder) -> Result<Response> {
+        let request = match &self.authorization {
+            Some(token) => request.header(header::AUTHORIZATION, token.clone()),
+            None => request,
+        };
+        let answer = request.timeout(LONG).send().await;
+        let answer = answer.map_err(reqwest::Error::without_url);
+        answer.with_context(|| format!("no answer from {}", self.server.endpoint("")))
+    }
+    async fn refusal(&self, answer: Response) -> Refused {
+        let status = answer.status();
+        let body: Value = answer.json().await.unwrap_or_default();
+        let error = &body["errors"][0];
+        let reason = error["message"].as_str().unwrap_or_default();
+        let text = match status {
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                "this server has no archive over the network. Check the address and the version of the server"
+            }
+            StatusCode::UNAUTHORIZED => {
+                "the server refused the token. It can have ended. With a new one, this command goes on where it was"
+            }
+            StatusCode::FORBIDDEN if self.authorization.is_none() => {
+                "name the variable with the token of an administrator with `--token-env`. `ph-rs access-token` prints a token"
+            }
+            StatusCode::FORBIDDEN => {
+                "the account of the token must be one of the administrators of the server"
+            }
+            _ if status.is_redirection() => self.server.advice(status.as_u16()).unwrap_or_default(),
+            _ => reason,
+        };
+        Refused {
+            status,
+            code: error["extensions"]["code"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            head: error["extensions"]["head"].as_u64(),
+            text: match text {
+                "" => format!("the server answered with HTTP {status}"),
+                text => text.to_owned(),
+            },
+        }
+    }
+    /// Send a part, or only ask with an empty one.
+    async fn put(&self, lines: u64, digest: &str, data: Vec<u8>) -> Result<Result<At, Refused>> {
+        let request = self.client.put(self.server.endpoint(ROUTE));
+        let position = lines.to_string();
+        let request = request.query(&[("position", &*position), ("digest", digest)]);
+        let answer = self.send(request.body(data)).await?;
+        if !answer.status().is_success() {
+            return Ok(Err(self.refusal(answer).await));
+        }
+        let answer: Value = answer.json().await.map_err(reqwest::Error::without_url)?;
+        let position = answer["position"].as_u64();
+        Ok(Ok(At {
+            position: position.context("the server gave no position")?,
+            digest: answer["digest"].as_str().unwrap_or_default().into(),
+            head: answer["head"].as_u64(),
+            files: answer["attachments"].as_str().map(str::to_owned),
+        }))
+    }
+    /// Send the parts that the server does not have. It can end at any time, and
+    /// an answer can get lost, so after each failure this asks for the position.
+    async fn fill(&self, archive: &Path, head: u64) -> Result<Option<String>> {
+        let (mut tries, mut last, mut ended, mut reached) = (0, None, false, false);
+        loop {
+            let failure = match self.put(0, "", vec![]).await {
+                Ok(Ok(at)) if at.head == Some(head) => return Ok(at.files),
+                Ok(Ok(at)) => {
+                    // Something arrived since the last failure.
+                    if last.as_ref().is_some_and(|last| *last != at.digest) {
+                        tries = 0;
+                    }
+                    last = Some(at.digest.clone());
+                    match self.parts(archive, at, &mut ended).await {
+                        Ok(Ok(at)) => return Ok(at.files),
+                        Ok(Err(refused)) => Ok(refused),
+                        Err(error) => Err(error),
+                    }
+                }
+                // The answer to the last part got lost, and the server runs.
+                Ok(Err(refused)) if ended && refused.head.is_some_and(|now| now >= head) => {
+                    return Ok(None);
+                }
+                Ok(Err(refused)) => Ok(refused),
+                Err(error) => Err(error),
+            };
+            tries += 1;
+            // A wrong address does not get better.
+            reached |= last.is_some() || failure.is_ok();
+            let again = reached && tries < TRIES;
+            match failure {
+                Ok(refused)
+                    if again
+                        && (refused.status.is_server_error()
+                            || refused.code == "ARCHIVE_POSITION") => {}
+                Ok(refused) => bail!(refused.text),
+                Err(_) if again => {}
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(Duration::from_millis(250 << tries.min(5))).await;
+        }
+    }
+    async fn parts(&self, archive: &Path, at: At, ended: &mut bool) -> Result<Result<At, Refused>> {
+        let mut cutter = Cutter::new(File::open(archive)?);
+        if at.position > 0 {
+            match cutter.skip_to(at.position, &at.digest)? {
+                true => eprintln!("The server has {} lines already.", at.position),
+                false => {
+                    eprintln!("The server has a part of another archive, so this begins again.");
+                    cutter = Cutter::new(File::open(archive)?);
+                }
+            }
+        }
+        while let Some(part) = cutter.next(PART)? {
+            *ended = cutter.is_ended()?;
+            match self.put(part.lines, &part.digest, part.data).await? {
+                Ok(at) if at.head.is_some() => return Ok(Ok(at)),
+                Ok(at) => eprintln!("The server has {} lines.", at.position),
+                Err(refused) => {
+                    // Only a lost answer can hide that this part arrived.
+                    *ended &= refused.status.is_server_error();
+                    return Ok(Err(refused));
+                }
+            }
+        }
+        bail!("the server did not open the store after the last line")
+    }
+    /// The store is complete, and now the server starts on it.
+    async fn wait(&self) -> Result<()> {
+        let url = self.server.endpoint("/ready");
+        let mut last = String::new();
+        for _ in 0..TRIES {
+            match self.client.get(url.clone()).send().await {
+                Ok(answer) if answer.status().is_success() => return Ok(()),
+                Ok(answer) => {
+                    let text = answer.text().await.unwrap_or_default();
+                    last = text.chars().filter(|c| !c.is_control()).take(500).collect();
+                }
+                Err(error) => last = error.without_url().to_string(),
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        bail!(
+            "the server has the whole store, but it is not ready: {last}. Correct its settings, and look into its log. Do not send the archive again"
+        )
+    }
+}

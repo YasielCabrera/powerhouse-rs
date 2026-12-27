@@ -4,7 +4,7 @@ use crate::{
     Claims, IdentityError, Result, authorization::Owner, stored::failed, verify_credential,
     verify_issued_credential,
 };
-use ph_store::{Commit, Store};
+use ph_store::{Commit, Store, StoredRecord, transfer::Line};
 use serde_json::{Value, json};
 use std::{fmt, path::PathBuf, sync::Arc};
 
@@ -112,6 +112,20 @@ pub async fn store_account(
         .push((RECORDS.into(), ACCOUNT.into(), proof.cloned()));
     store.commit(commit).await.map_err(failed)?;
     Ok(())
+}
+/// The line that deletes the stored account from an import, if it belongs to
+/// another key. It could not sign this server in.
+pub async fn foreign_account(store: &dyn Store, app_did: &str) -> Result<Option<Line>> {
+    let found = store.get(RECORDS, ACCOUNT).await.map_err(failed)?;
+    let foreign = |proof: Value| proof["credentialSubject"]["id"] != app_did;
+    Ok(found.value.is_some_and(foreign).then(|| {
+        Line::Record(StoredRecord {
+            namespace: RECORDS.into(),
+            key: ACCOUNT.into(),
+            revision: found.revision + 1,
+            value: None,
+        })
+    }))
 }
 /// Whether this proof can sign in the app key now.
 pub(crate) fn check_account(proof: &Value, app_did: &str, now: i64) -> Result<Claims> {

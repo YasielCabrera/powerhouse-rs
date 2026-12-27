@@ -74,6 +74,10 @@ pub const REPLACE: &[Names] = &[SETTINGS, MODELS];
 pub const PERSISTENT: &[Names] = &[SETTINGS, MODELS, STORAGE];
 pub const RUNTIME: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory"]];
 pub const DOCUMENTS: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory", "branch"]];
+/// The whole store, or the one of a running server.
+pub const SAVED: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory"], CONNECTION];
+/// The same for a database that outlives the command.
+pub const RESTORED: &[Names] = &[SETTINGS, MODELS, STORAGE, CONNECTION];
 /// The store, or a running server that has it.
 pub const ONLINE: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory", "branch"], CONNECTION];
 pub const REMOTE: &[Names] = &[CONNECTION];
@@ -258,11 +262,11 @@ mod tests {
             ("cs--p--en---", "cases x.json"),
             ("csdmp--en---", "hypercore check x"),
             ("csd-pghen---", "hypercore import x"),
-            ("csd-pghen---", "restore x"),
+            ("csd-pghen--u", "restore x"),
             ("csd-pghen---", "import-server --from x"),
             ("csdmpghen---", "doctor"),
             ("csdmpghen---", "document import x"),
-            ("csdmpghen---", "backup x"),
+            ("csdmpghen--u", "backup x"),
             ("csdmpghen---", "channels"),
             ("csdmpghen---", "rebuild"),
             ("csdmpghen---", "compact"),

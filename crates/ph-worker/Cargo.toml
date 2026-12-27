@@ -19,7 +19,7 @@ anyhow.workspace = true
 futures.workspace = true
 ph-rt = { path = "../ph-rt" }
 ph-sdk = { path = "../ph-sdk" }
-ph-store = { path = "../ph-store" }
+ph-store = { path = "../ph-store", features = ["archive"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
@@ -34,6 +34,7 @@ ph-api = { path = "../ph-api", default-features = false }
 ph-attachments = { path = "../ph-attachments", default-features = false, features = ["routes"] }
 ph-extensions = { path = "../ph-extensions", default-features = false }
 ph-http = { path = "../ph-http" }
+ph-identity = { path = "../ph-identity", default-features = false }
 ph-model = { path = "../ph-model" }
 ph-model-js = { path = "../ph-model-js", features = ["quickjs"] }
 ph-packages = { path = "../ph-packages", features = ["quickjs"] }

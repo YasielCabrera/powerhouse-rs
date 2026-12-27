@@ -5,6 +5,7 @@ use crate::{
     files::{Bucket, Files, Uploads},
     log, models, packages,
     rest::{Rest, Vitals, limit_notice},
+    restore,
     sockets::Sockets,
     work::{Work, was_cut},
 };
@@ -26,9 +27,11 @@ use ph_rt::{
 };
 use ph_runtime::{AppKey, Runtime};
 use ph_sdk::reactor::{Ending, Restarts};
-use ph_store::embedded::EmbeddedStore;
+use ph_store::{StoreError, embedded::EmbeddedStore};
 use ph_store_object::{DurableObjectStorage, ObjectDatabase};
-use ph_switchboard::{Config, Embedded, Missing, Parts, Reports, Route, Services, Variables};
+use ph_switchboard::{
+    Config, Embedded, Missing, Parts, Reports, Route, Services, Variables, archive::Platform,
+};
 use ph_wire::redact;
 use send_wrapper::SendWrapper;
 use std::{
@@ -66,6 +69,9 @@ extern "C" {
     /// End the object, because of this error.
     #[wasm_bindgen(method)]
     fn abort(this: &Host, reason: &str);
+    /// End the object without a fault.
+    #[wasm_bindgen(method)]
+    pub fn restart(this: &Host);
     /// Remember which work runs now, until the next start.
     #[wasm_bindgen(method)]
     fn runs(this: &Host, work: Option<&str>);
@@ -74,10 +80,10 @@ extern "C" {
     fn wake(this: &Host);
     /// Runs the models in JavaScript.
     #[wasm_bindgen(method, getter)]
-    fn quickjs(this: &Host) -> models::Engines;
+    pub fn quickjs(this: &Host) -> models::Engines;
     /// The packages of the deployment, with their files.
     #[wasm_bindgen(method, getter)]
-    fn packages(this: &Host) -> Vec<models::Files>;
+    pub fn packages(this: &Host) -> Vec<models::Files>;
     /// Loads the isolates for the code of packages. Without it, a package has
     /// only its models.
     #[wasm_bindgen(method, getter)]
@@ -140,7 +146,8 @@ impl Server {
     /// Open the store and start all services. `settings` is the JSON of the
     /// settings of a server, and `bindings` has the secrets by their names. If
     /// the deployment did not give something, the error has its names in
-    /// `missing`.
+    /// `missing`. If an archive has to fill the store first, the error has
+    /// `unfinished`, and [`crate::Restore`] takes the archive.
     ///
     /// A panic leaves the module in an unknown state, and every request that
     /// waits would wait forever. So it calls `abort` of the host, which has to
@@ -151,25 +158,11 @@ impl Server {
         bindings: JsValue,
         host: Host,
     ) -> Result<Server, JsValue> {
-        let host = Arc::new(SendWrapper::new(host));
-        let watcher = host.clone();
-        std::panic::set_hook(Box::new(move |info| {
-            watcher.abort(&redact(&info.to_string()))
-        }));
-        log::start();
+        let host = watched(host);
         // This future is too large for the stack of the caller.
         let bindings = SendWrapper::new(bindings);
         let server = Box::pin(open(storage, &settings, bindings, host));
-        server.await.map_err(|e| {
-            let error = js_sys::Error::new(&format!("{e:#}"));
-            if let Some(Missing(names)) = e.downcast_ref() {
-                let names = names.iter().map(|&name| JsValue::from(name));
-                let names = names.collect::<Array>();
-                // This fails only for an object that is frozen.
-                let _ = Reflect::set(&error, &"missing".into(), &names);
-            }
-            error.into()
-        })
+        server.await.map_err(thrown)
     }
 
     /// Answer one request.
@@ -394,12 +387,40 @@ impl Server {
 }
 /// One line for each request. The path can be the secret of a webhook, so the
 /// line has only the pattern of the route.
-fn tell(method: &str, answer: &Response, began: Instant) {
+pub(crate) fn tell(method: &str, answer: &Response, began: Instant) {
     let route = answer.extensions().get::<Route>();
     let route = route.map_or("(no route)", Route::pattern);
     let status = answer.status().as_u16();
     let ms = began.elapsed().as_millis() as u64;
     tracing::info!(target: "ph_worker::request", method, route, status, ms, "{method} {route} {status}");
+}
+/// The place of the attachments in the bucket.
+pub(crate) fn files_of(host: &Host) -> Option<String> {
+    host.files().map(|_| format!("files/{}/", host.name()))
+}
+/// The host, which learns about each panic.
+pub(crate) fn watched(host: Host) -> Arc<SendWrapper<Host>> {
+    let host = Arc::new(SendWrapper::new(host));
+    let watcher = host.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        watcher.abort(&redact(&info.to_string()))
+    }));
+    log::start();
+    host
+}
+/// Why the object did not start.
+pub(crate) fn thrown(e: anyhow::Error) -> JsValue {
+    let error = js_sys::Error::new(&format!("{e:#}"));
+    // These fail only for an object that is frozen.
+    if let Some(Missing(names)) = e.downcast_ref() {
+        let names = names.iter().map(|&name| JsValue::from(name));
+        let names = names.collect::<Array>();
+        let _ = Reflect::set(&error, &"missing".into(), &names);
+    }
+    if let Some(StoreError::Unfinished) = e.downcast_ref() {
+        let _ = Reflect::set(&error, &"unfinished".into(), &true.into());
+    }
+    error.into()
 }
 /// Whether the answer goes on for as long as the client likes.
 fn lasts(answer: &Response) -> bool {
@@ -449,12 +470,16 @@ impl Restarts for Object {
     }
 }
 
-async fn open(
-    storage: DurableObjectStorage,
-    settings: &str,
-    bindings: SendWrapper<JsValue>,
-    host: Arc<SendWrapper<Host>>,
-) -> Result<Server> {
+/// Gives a secret by its name.
+type Secrets = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// What the deployment gives to a server.
+pub(crate) struct Deployment {
+    pub key: AppKey,
+    pub account: Option<serde_json::Value>,
+    pub config: Config,
+    pub read: Secrets,
+}
+pub(crate) fn deployment(settings: &str, bindings: SendWrapper<JsValue>) -> Result<Deployment> {
     let read = move |name: &str| Reflect::get(&bindings, &name.into()).ok()?.as_string();
     // A secret can also be a text that is not a key, for example the answer to
     // a question of a template.
@@ -478,7 +503,26 @@ async fn open(
     let account = account
         .transpose()
         .with_context(|| format!("{ACCOUNT} is not valid"))?;
+    Ok(Deployment {
+        key,
+        account,
+        config,
+        read: Box::new(read),
+    })
+}
 
+async fn open(
+    storage: DurableObjectStorage,
+    settings: &str,
+    bindings: SendWrapper<JsValue>,
+    host: Arc<SendWrapper<Host>>,
+) -> Result<Server> {
+    let Deployment {
+        key,
+        account,
+        config,
+        read,
+    } = deployment(settings, bindings)?;
     let timer = Timer::new(&storage, host.alarm());
     let store = Arc::new(EmbeddedStore::open(Armed {
         database: ObjectDatabase::new(storage),
@@ -539,6 +583,10 @@ async fn open(
     parts.notice = Some(Arc::new(move || {
         std::future::ready(limit_notice(&full)).boxed()
     }));
+    parts.platform = Some(Platform {
+        give_up: restore::give_up(store.clone(), timer.clone(), host.clone()),
+        files: files_of(&host),
+    });
     let waits = host.clone();
     parts.wake = Some(Arc::new(move || waits.wake()));
     parts.large = Some(Large::new(Arc::new(bodies::Table::open(store.clone())?)));

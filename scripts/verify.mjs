@@ -628,6 +628,7 @@ if (cell) {
     ["Memory of the Worker", "memory"],
     ["Crash loop in the Worker", "loop"],
     ["Purge in the Worker", "purge"],
+    ["Archives of the Worker", "archive"],
     ["Deployment of the Worker", "cloud"],
   ]) {
     lane = "worker " + file;

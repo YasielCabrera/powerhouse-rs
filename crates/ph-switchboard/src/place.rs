@@ -78,6 +78,8 @@ pub struct Parts<'a> {
     pub reports: Option<crate::Reports>,
     /// One more line for `/ready`, which answers 200 with it.
     pub notice: Option<ph_api::Notice>,
+    /// For a host without a command line and without folders.
+    pub platform: Option<crate::archive::Platform>,
     pub(crate) setup: Vec<Setup>,
 }
 impl<'a> Parts<'a> {
@@ -95,6 +97,7 @@ impl<'a> Parts<'a> {
             recovery: None,
             reports: None,
             notice: None,
+            platform: None,
             setup: vec![],
         }
     }
@@ -129,6 +132,7 @@ pub(crate) struct Place {
     pub recovery: Option<Duration>,
     pub reports: Option<crate::Reports>,
     pub notice: Option<ph_api::Notice>,
+    pub platform: Option<crate::archive::Platform>,
     /// Whether the server connects the drives on other servers. A desktop app
     /// has its own way.
     pub connects: bool,
@@ -157,6 +161,7 @@ impl Place {
             recovery: None,
             reports: None,
             notice: None,
+            platform: None,
             connects: true,
             files: true,
         }

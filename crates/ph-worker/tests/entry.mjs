@@ -169,6 +169,7 @@ export class Switchboard extends Base {
   }
   /** Adds the duties of the test after each start. */
   begin() {
+    if (this.restore || !this.server) return;
     const names = this.begun ? undefined : this.env.TEST_DUTIES;
     if (!this.begun && this.env.TEST_PURGE) {
       const work = this.server.work.bind(this.server);
@@ -191,7 +192,7 @@ export class Switchboard extends Base {
     const { pathname } = new URL(request.url);
     if (pathname === "/test/usage")
       return Response.json({
-        ...JSON.parse(this.server.usage()),
+        ...JSON.parse((this.restore ?? this.server).usage()),
         database: this.ctx.storage.sql.databaseSize,
         number: this.number,
         timers: timers.size,

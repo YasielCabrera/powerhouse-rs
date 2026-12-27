@@ -70,7 +70,7 @@ async fn upload(
         Err(error) => refused(&error),
     }
 }
-async fn caller(host: &Host, headers: &HeaderMap) -> Result<RequestContext> {
+pub(crate) async fn caller(host: &Host, headers: &HeaderMap) -> Result<RequestContext> {
     let temporary = |error: &anyhow::Error| ph_api::store_unavailable(error).is_some();
     let header = ph_api::authorization(headers).map_err(|_| Fault::UNAUTHENTICATED)?;
     let identity = host.authenticate_request(header).await;
@@ -85,7 +85,7 @@ async fn caller(host: &Host, headers: &HeaderMap) -> Result<RequestContext> {
     })?;
     Ok(host.request(identity))
 }
-fn refused(error: &anyhow::Error) -> Response {
+pub(crate) fn refused(error: &anyhow::Error) -> Response {
     let refusal = Refusal::of(error);
     let status = match refusal.code() {
         "BAD_USER_INPUT" => StatusCode::BAD_REQUEST,

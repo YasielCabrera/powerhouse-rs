@@ -4,6 +4,7 @@
 /// The name of the server in its log, which operators can filter by.
 const LOG: &str = "ph_switchboard";
 
+pub mod archive;
 mod background;
 mod config;
 pub mod dotenv;
