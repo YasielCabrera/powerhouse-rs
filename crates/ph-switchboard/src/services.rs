@@ -649,9 +649,7 @@ impl Installation {
         let fixed = fixed
             .filter(|package| !provision.hosted() && !runtime.manager.replaceable(&package.name));
         let fixed = fixed.cloned().collect();
-        for (package, started) in
-            Box::pin(exports::start_all(&provision, &host, fixed, None)).await?
-        {
+        for (package, started) in Box::pin(exports::start_all(&provision, &host, fixed)).await? {
             let Started::Runs(started) = started else {
                 continue;
             };
@@ -726,15 +724,16 @@ impl Installation {
         } else {
             None
         };
+        let mut own = provision.clone();
+        own.pieces = piece_host;
         let managed = packages::Packages::new(
             config,
             runtime,
-            provision.clone(),
+            own,
             priority.clone(),
             host.clone(),
             site.as_ref().and_then(|s| s.models.clone()),
             failures.clone(),
-            piece_host,
         );
         let max_body = host.limits.max_body_bytes;
         let (mut graphs, fixed) = failures

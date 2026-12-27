@@ -6,7 +6,6 @@ use crate::{
     failures::Failures,
     late::Late,
     package_http,
-    pieces::Pieces,
     provision::Provision,
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -83,8 +82,6 @@ struct State {
     /// What the settings approved at the start, for a server without files.
     approved: Vec<Approved>,
     provision: Provision,
-    /// Only on a host without processes, and with the workflow runtime.
-    pieces: Option<Pieces>,
     priority: extensions::Priority,
     api: OnceLock<WeakApi>,
     running: AtomicBool,
@@ -106,7 +103,6 @@ impl Packages {
         host: Host,
         site: Option<Arc<ph_connect::Catalog>>,
         failures: Failures,
-        pieces: Option<Pieces>,
     ) -> Self {
         Self(Arc::new(State {
             site,
@@ -122,7 +118,6 @@ impl Packages {
             timeout: config.drain(),
             models: config.server.model_graphs,
             failures,
-            pieces,
             provision,
             priority,
             api: Default::default(),
@@ -212,8 +207,7 @@ impl Packages {
         if !state.provision.hosted() {
             supports_live(&package)?;
         }
-        let pieces = state.pieces.as_ref();
-        let started = exports::start(&state.provision, &state.host, &package, pieces).await?;
+        let started = exports::start(&state.provision, &state.host, &package).await?;
         self.mount(package, started, failures).await
     }
     /// Prepare what the started exports of a package do in the server.
@@ -257,7 +251,7 @@ impl Packages {
                     .is_none_or(|p| p.is_disjoint(&running.names)),
             "duplicate package worker"
         );
-        if let Some(pieces) = &self.0.pieces {
+        if let Some(pieces) = &self.0.provision.pieces {
             pieces.check(&package.name, &running.pieces)?;
         }
         let graphs = std::mem::take(&mut running.graphs);
@@ -290,8 +284,8 @@ impl Packages {
             }
         }
         let failures = &self.0.failures;
-        let pieces = self.0.pieces.as_ref();
-        let started = exports::start_all(&self.0.provision, &self.0.host, packages, pieces);
+        let pieces = self.0.provision.pieces.as_ref();
+        let started = exports::start_all(&self.0.provision, &self.0.host, packages);
         for (p, started) in Box::pin(started).await? {
             let mounted = match started {
                 Started::Runs(started) => self.mount(p.clone(), started, failures).await,
@@ -336,7 +330,7 @@ impl Packages {
     /// The workflows use the pieces of this package, and no older ones of it.
     fn publish_pieces(&self, package: &str, running: &mut Running) {
         let next = std::mem::take(&mut running.pieces);
-        if let Some(pieces) = &self.0.pieces
+        if let Some(pieces) = &self.0.provision.pieces
             && let Err(error) = pieces.replace(package, next)
         {
             // They fitted a moment ago.
@@ -371,13 +365,7 @@ impl Packages {
         }
         let state = &self.0;
         // Code that hangs must not hold up the other packages.
-        let started = exports::start(
-            &state.provision,
-            &state.host,
-            package,
-            state.pieces.as_ref(),
-        )
-        .await;
+        let started = exports::start(&state.provision, &state.host, package).await;
         let _serial = state.changes.lock().await;
         self.open()?;
         if !self.waits(package) {
@@ -419,7 +407,7 @@ impl Packages {
         running.service.release();
         self.publish_pieces(&package.name, &mut running);
         self.active().insert(package.name.clone(), running);
-        if let Some(pieces) = &state.pieces {
+        if let Some(pieces) = &state.provision.pieces {
             pieces.report();
         }
         Ok(())
@@ -429,7 +417,7 @@ impl Packages {
         self.0.host.omitted.forget(&package.name);
         // It cannot fail, because the server runs.
         let _ = self.0.failures.running().set_aside(&package.name, error);
-        if let Some(pieces) = &self.0.pieces {
+        if let Some(pieces) = &self.0.provision.pieces {
             pieces.set_aside(package);
         }
     }
@@ -732,7 +720,7 @@ impl Packages {
             })
             .await?;
         self.0.host.omitted.forget(&name);
-        if let Some(pieces) = &self.0.pieces {
+        if let Some(pieces) = &self.0.provision.pieces {
             pieces.report();
         }
         if let Some(old) = stopped
