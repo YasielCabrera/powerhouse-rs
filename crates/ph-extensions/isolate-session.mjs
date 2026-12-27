@@ -5,12 +5,25 @@
 // message names the session that opened the part, and a new isolate knows none.
 // A timer or a request that no call waits for ends with its call.
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { ClientRequest } from "node:http";
 import { format } from "node:util";
 
 // Another package could read what this one puts there.
 for (let on = globalThis; on; on = Object.getPrototypeOf(on))
   if (Object.hasOwn(on, "caches"))
     Object.defineProperty(on, "caches", { value: undefined });
+
+// The platform leaves `rawHeaders` of an answer empty, and node-fetch reads no
+// others. Clients of Google get their JSON as text then.
+const { emit } = ClientRequest.prototype;
+ClientRequest.prototype.emit = function (event, ...values) {
+  const [answer] = values;
+  if (event === "response" && !answer.rawHeaders.length)
+    answer.rawHeaders = Object.entries(answer.headersDistinct).flatMap(
+      ([name, all]) => all.flatMap((value) => [name, value]),
+    );
+  return emit.call(this, event, ...values);
+};
 
 /** What belongs to the call that runs now: the server gives each request an
  * object of its own, and only that one accepts the calls of the request. */
