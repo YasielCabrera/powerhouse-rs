@@ -283,7 +283,7 @@ const VISIT: usize = 1000;
 const PURGE_PAGE: u32 = 500;
 
 /// The operations, without those that a purge has yet to delete. The list of
-/// these purges is almost always empty, and then it costs no row.
+/// these purges is almost always empty, and then it costs at most one row.
 macro_rules! events {
     ($rest:literal) => {
         concat!(

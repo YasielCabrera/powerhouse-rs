@@ -123,7 +123,7 @@ await check("A complete server, and its next start", async (ask, restart) => {
 // Each row costs money on the platform. Lower a limit when an edit gets
 // cheaper, and explain a higher one.
 await check("The rows of one signed edit", async (ask) => {
-  const limit = { read: 44, written: 28 };
+  const limit = { read: 45, written: 28 };
   const rows = JSON.parse(await ask("edit/20"));
   const most = (name) => Math.max(...rows.map((row) => row[name]));
   const found = { read: most("read"), written: most("written") };
