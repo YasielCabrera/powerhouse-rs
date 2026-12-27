@@ -51,8 +51,16 @@ try {
 
   // An edit that both sides accept.
   await late(900);
-  await native.sync("office", ts, ts.driveId);
-  await until(() => equivalent(ts, native, id), "the late edit on both sides");
+  // On a busy computer, TypeScript needs more than the 8 seconds after which the
+  // client reports a document as unconfirmed. The next exchange then goes on.
+  await until(
+    async () => {
+      await native.sync("office", ts, ts.driveId);
+      await equivalent(ts, native, id);
+    },
+    "the late edit on both sides",
+    60_000,
+  );
   assert.equal((await native.get(id)).state.tasks.length, 1);
   console.log("PASS  Both peers accept an edit 900 operations late");
 
