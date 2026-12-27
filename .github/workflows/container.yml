@@ -1,6 +1,6 @@
 name: Container
 
-# Runs only for changes to the image, because the build is slow. The nightly
+# Runs only for changes to the images, because the build is slow. The nightly
 # workflow builds every change of a day for amd64 and arm64. Nothing is
 # published.
 on:
@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   amd64:
-    name: Image for amd64
+    name: Images for amd64
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:

@@ -26,6 +26,9 @@ const ITEMS = {
   ADMINS:
     () => `<p>The first administrator is missing. It is the address of an account, such as <code>0x</code> with 40 digits.</p>
 <p>Write it into <code>wrangler.jsonc</code> and deploy again. Without it, nobody could administer this server.</p>`,
+  COMPANION:
+    () => `<p>The settings have <code>extensions.companion</code>, but there is no container for code of packages that needs Node.</p>
+<p>Add the class <code>Companion</code> to <code>durable_objects</code>, <code>migrations</code> and <code>containers</code> of <code>wrangler.jsonc</code> and deploy again.</p>`,
 };
 
 /** `origin` comes from the URL of the request, which cannot have a `<`. */

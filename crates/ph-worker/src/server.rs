@@ -511,11 +511,14 @@ pub(crate) struct Deployment {
     pub read: Secrets,
 }
 pub(crate) fn deployment(settings: &str, bindings: SendWrapper<JsValue>) -> Result<Deployment> {
+    let companion = Reflect::get(&bindings, &COMPANION.into());
+    let lacks_companion = companion.is_ok_and(|binding| binding.is_undefined());
     let read = move |name: &str| Reflect::get(&bindings, &name.into()).ok()?.as_string();
     // A secret can also be a text that is not a key, for example the answer to
     // a question of a template.
     let key = read(KEY).and_then(|key| AppKey::from_key_pair(&key).ok());
-    let (settings, mut missing) = match Config::for_worker(settings, &read) {
+    let text = settings;
+    let (settings, mut missing) = match Config::for_worker(text, &read) {
         Ok(settings) => (Some(settings), Missing::default()),
         Err(error) => (None, error.downcast().context("PH_CONFIG is not valid")?),
     };
@@ -523,6 +526,12 @@ pub(crate) fn deployment(settings: &str, bindings: SendWrapper<JsValue>) -> Resu
         missing.0.insert(0, KEY);
     }
     let (Some(key), Some(settings)) = (key, settings) else {
+        // A complete server also starts without it, and says so at /ready.
+        let text: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+        let wanted = &text["extensions"]["companion"];
+        if lacks_companion && *wanted == true {
+            missing.0.push(COMPANION);
+        }
         return Err(missing.into());
     };
     for warning in settings.warnings {
@@ -692,7 +701,9 @@ async fn open(
         runtime,
     })
 }
-const NO_COMPANION: &str = "extensions.companion is true, but the deployment has no binding COMPANION with the secret PH_COMPANION_TOKEN, so code of packages that needs Node does not start";
+/// The binding of the processes for Node.
+const COMPANION: &str = "COMPANION";
+const NO_COMPANION: &str = "extensions.companion is on, but the deployment has no binding COMPANION for the class Companion, or for a service with the secret PH_COMPANION_TOKEN, so code of packages that needs Node does not start";
 /// What a package prints can have a secret, and everybody with access to the
 /// platform reads the log. The tests need it.
 const OUTPUT: Output = match cfg!(feature = "examples") {

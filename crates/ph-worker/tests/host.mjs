@@ -392,7 +392,11 @@ async function pageKey() {
 }
 await check(
   "A deployment that is not complete shows a page",
-  { ...OPEN, server: { ...OPEN.server, publicUrl: null } },
+  {
+    ...OPEN,
+    server: { ...OPEN.server, publicUrl: null },
+    extensions: { companion: true },
+  },
   async (host) => {
     const page = () => host.fetch("/", { headers: { accept: "text/html" } });
     const answer = await page();
@@ -401,6 +405,7 @@ await check(
     for (const name of [
       "PH_RENOWN_PRIVATE_KEY",
       "PH_SWITCHBOARD_PUBLIC_URL",
+      "COMPANION",
       host.server.url,
     ])
       assert(text.includes(name), name);

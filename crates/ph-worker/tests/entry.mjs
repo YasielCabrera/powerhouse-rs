@@ -1,9 +1,61 @@
 // The Worker, with a class that also shows its inside and breaks on request.
 // Only the tests have this entry. A test gives the names of the bindings
 // `TEST_...` to its host.
-import worker, { Switchboard as Base, forward } from "../js/worker.mjs";
+import worker, {
+  Companion as Container,
+  Switchboard as Base,
+  forward,
+} from "../js/worker.mjs";
 
 export { Gateway } from "../js/worker.mjs";
+
+/** `TEST_SLEEP` has the milliseconds until its container sleeps. With
+ * `TEST_CONTAINER`, a server at this address plays the container. */
+export class Companion extends Container {
+  sleepAfter = Number(this.env.TEST_SLEEP ?? 300_000);
+  #fake = this.env.TEST_CONTAINER && new FakeContainer(this.env.TEST_CONTAINER);
+  get container() {
+    return this.#fake || super.container;
+  }
+}
+class FakeContainer {
+  running = false;
+  #last = Promise.resolve();
+  #address;
+  constructor(address) {
+    this.#address = address;
+  }
+  start(options) {
+    if (this.running) throw Error("start() for a container that runs");
+    this.running = true;
+    this.#call("start", { method: "POST", body: JSON.stringify(options) });
+  }
+  async destroy() {
+    await this.#call("destroy");
+    this.running = false;
+  }
+  async setInactivityTimeout(time) {
+    if (!(time > 0)) throw Error("not a time");
+  }
+  getTcpPort(port) {
+    return {
+      fetch: async (_, options) => {
+        try {
+          return await fetch(await this.#call(`port/${port}`), options);
+        } finally {
+          // The platform sees the end of a container without a call.
+          this.running = (await this.#call("running")) === "true";
+        }
+      },
+    };
+  }
+  /** Nobody waits for the start, but the calls after it do. */
+  #call(name, options) {
+    const call = async () =>
+      (await fetch(`${this.#address}/${name}`, options)).text();
+    return (this.#last = this.#last.then(call));
+  }
+}
 
 // Equal for all objects of one isolate.
 const isolate = Math.random();

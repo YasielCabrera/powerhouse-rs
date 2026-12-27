@@ -1,7 +1,11 @@
 // The Worker in front, which has no state, and the class of the object, which
 // is one Switchboard. build.mjs puts both into one file.
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { Companion, dialer } from "../../ph-extensions/companion-host.mjs";
+import {
+  Companion as Processes,
+  dialer,
+  open,
+} from "../../ph-extensions/companion-host.mjs";
 import { Isolates } from "../../ph-extensions/isolate-host.mjs";
 import { Busy, Files, receive } from "./files.mjs";
 import { instance } from "./instance.js";
@@ -10,6 +14,8 @@ import { missingPage } from "./page.mjs";
 import module from "./ph_worker.wasm";
 import quickjs from "./quickjs.wasm";
 import { Engines } from "./quickjs.mjs";
+
+export { Companion } from "./companion.mjs";
 
 /** What the Worker in front gets instead of the reason. After it come the names
  * of what the deployment did not give, which are no secret. */
@@ -33,6 +39,20 @@ const GROWTH = 24 * 2 ** 20;
 
 /** The platform takes so much of an answer at once. */
 const SMALL = 64 * 1024;
+
+/** The processes of Node for this object, if the deployment has a container or
+ * another program for them. */
+function companion(env, name) {
+  const own = env.COMPANION;
+  const token = env.PH_COMPANION_TOKEN;
+  // The object of the container has the token. A service also seems to have
+  // each method.
+  if (own?.constructor.name === "DurableObjectNamespace")
+    return new Processes((protocol) =>
+      open(own.get(own.idFromName(name)), protocol),
+    );
+  return own && token ? new Processes(dialer(own, token)) : undefined;
+}
 
 /** One Switchboard. Its store is the SQLite database of the object. */
 export class Switchboard extends DurableObject {
@@ -100,10 +120,7 @@ export class Switchboard extends DurableObject {
         quickjs: this.engines,
         isolates: env.LOADER && new Isolates(env.LOADER, this.#network(name)),
         // It connects when a call needs it, and only if the settings ask for it.
-        companion:
-          env.COMPANION && env.PH_COMPANION_TOKEN
-            ? new Companion(dialer(env.COMPANION, env.PH_COMPANION_TOKEN))
-            : undefined,
+        companion: companion(env, name),
         packages: await this.packages(),
         runs: (now) => (this.#current = now),
         alarm: alarm ?? undefined,

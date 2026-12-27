@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Builds the container image and runs docker/compose.yml the way an operator
-// does. Every container, volume and network of the check is removed at the end.
+// Builds the container images and runs docker/compose.yml the way an operator
+// does. crates/ph-worker/tests/container.mjs has the companion together with a
+// Worker. Every container, volume and network of the check is removed at the end.
 //   node scripts/container.mjs [--image NAME]
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -25,16 +26,23 @@ process.chdir(fileURLToPath(new URL("../", import.meta.url)));
 const { values } = parseArgs({ options: { image: { type: "string" } } });
 const text = (path) => readFileSync(path, "utf8");
 const [, compiler] = text("rust-toolchain.toml").match(/channel = "(.+)"/);
-for (const line of [`FROM rust:${compiler}-`, `RUSTUP_TOOLCHAIN=${compiler}`])
-  assert(text("docker/Dockerfile").includes(line), `missing ${line}`);
+for (const file of ["docker/Dockerfile", "docker/companion.Dockerfile"])
+  for (const line of [`FROM rust:${compiler}-`, `RUSTUP_TOOLCHAIN=${compiler}`])
+    assert(text(file).includes(line), `${file} lacks ${line}`);
 
 const docker = (...args) =>
   execFileSync("docker", args, { encoding: "utf8", maxBuffer: 1 << 26 }).trim();
 const image = values.image ?? "powerhouse-switchboard";
-if (!values.image) {
-  const args = ["build", "-f", "docker/Dockerfile", "-t", image, "."];
+function build(file, image) {
+  const args = ["build", "-f", file, "-t", image, "."];
   const { status } = spawnSync("docker", args, { stdio: "inherit" });
-  assert.equal(status, 0, "the image did not build");
+  assert.equal(status, 0, `${file} did not build`);
+}
+const companion = "powerhouse-companion";
+if (!values.image) {
+  build("docker/Dockerfile", image);
+  // It takes the crates that the first build has compiled.
+  build("docker/companion.Dockerfile", companion);
 }
 
 async function freePort() {
@@ -229,7 +237,36 @@ function secure(host, path, headers = {}, body) {
 }
 const passed = (text) => console.log("ok " + text);
 
+/** The companion without a Worker. Only its token opens a connection. */
+async function runCompanion() {
+  const secret = randomBytes(32).toString("hex");
+  const args = ["run", "--detach", "--publish", "127.0.0.1::8788"];
+  args.push("--env", "PH_EXTENSION_HOST_TOKEN=" + secret, companion);
+  const container = docker(...args);
+  try {
+    const address = docker("port", container, "8788/tcp").split("\n")[0];
+    await until("the companion does not answer", async () => {
+      const { status } = await fetch(`http://${address}/`);
+      return status === 401;
+    });
+    assert.equal(docker("exec", container, "id", "-u"), "1000");
+    assert.match(docker("exec", container, "node", "--version"), /^v24\./);
+    docker("stop", "--time", "20", container);
+    const [{ State: state }] = JSON.parse(docker("inspect", container));
+    assert.equal(state.ExitCode, 0);
+    const { stdout, stderr } = spawnSync("docker", ["logs", container], {
+      encoding: "utf8",
+    });
+    assert(!(stdout + stderr).includes(secret), "the log has the token");
+    const size = Number(docker("inspect", "-f", "{{.Size}}", companion));
+    return `the companion answers without root and stops cleanly, ${Math.round(size / 1e6)} MB`;
+  } finally {
+    docker("rm", "--force", container);
+  }
+}
+
 try {
+  if (!values.image) passed(await runCompanion());
   await pull("postgres", "connect", "prometheus");
   compose("up", "--detach", "--wait", "--wait-timeout", "180", "--no-build");
   const server = compose("ps", "--quiet", "switchboard");

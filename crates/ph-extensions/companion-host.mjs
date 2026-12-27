@@ -217,19 +217,27 @@ export function dialer(fetcher, token) {
       await crypto.subtle.sign("HMAC", key, text.encode(String(last))),
     );
     const hex = [...code].map((byte) => byte.toString(16).padStart(2, "0"));
-    const answer = await fetcher.fetch("http://companion/", {
-      headers: {
-        upgrade: "websocket",
-        "sec-websocket-protocol": protocol,
-        authorization: `Bearer ${last}.${hex.join("")}`,
-      },
-    });
-    const socket = answer.webSocket;
-    if (!socket) {
-      const why = (await answer.text()).slice(0, 200);
-      throw Error(`it answered with ${answer.status}. ${why}`);
-    }
-    socket.accept();
-    return socket;
+    return open(fetcher, protocol, `Bearer ${last}.${hex.join("")}`);
   };
+}
+
+/** Opens a WebSocket through `fetcher`. */
+export async function open(fetcher, protocol, authorization) {
+  const answer = await fetcher.fetch("http://companion/", {
+    headers: {
+      upgrade: "websocket",
+      "sec-websocket-protocol": protocol,
+      ...(authorization && { authorization }),
+    },
+  });
+  const socket = answer.webSocket;
+  if (!socket) {
+    const why = (await answer.text()).slice(0, 200);
+    const { status } = answer;
+    throw Object.assign(Error(`it answered with ${status}. ${why}`), {
+      status,
+    });
+  }
+  socket.accept();
+  return socket;
 }

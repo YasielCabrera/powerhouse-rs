@@ -6,9 +6,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { createServer as createHttp } from "node:http";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { text as body } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
@@ -199,6 +201,98 @@ const refused = companion((own) =>
   }),
 );
 
+// workerd needs an image from the internet for a real container, and
+// container.mjs has that test. Here the program plays the container, and only
+// the class Companion knows its token.
+const containers = (async () => {
+  const starts = [];
+  let program;
+  /** A container ends at its start as long as this is set. */
+  let broken = false;
+  const control = createHttp(async (request, response) => {
+    const name = request.url.slice(1);
+    let text = "";
+    if (name === "start") {
+      const { env, enableInternet } = JSON.parse(await body(request));
+      assert(enableInternet);
+      starts.push(env);
+      if (!broken)
+        program = await startCompanion(PROGRAM, {
+          token: env.PH_EXTENSION_HOST_TOKEN,
+        });
+    } else if (name === "destroy") {
+      await program?.kill();
+      program = undefined;
+    } else if (name === "running") {
+      text = String(!!program);
+    } else {
+      assert.equal(name, "port/8788");
+      text = `http://${program?.address ?? "127.0.0.1:1"}/`;
+    }
+    response.end(text);
+  });
+  control.listen(0, "127.0.0.1");
+  await once(control, "listening");
+  const kill = async () => {
+    await program.kill();
+    program = undefined;
+  };
+  try {
+    await check(
+      "The class of the container",
+      COMPANION,
+      async (host) => {
+        host.companion = {};
+        await host.supply([tools]);
+        await started(host);
+        assert.equal(await host.text("/ready"), "OK");
+        assert.deepEqual(await host.query("{ calls }"), { calls: 1 });
+        assert.equal(starts.length, 1);
+        assert.deepEqual(Object.keys(starts[0]).sort(), [
+          "PH_EXTENSION_HOST_LISTEN",
+          "PH_EXTENSION_HOST_TOKEN",
+        ]);
+        await kill();
+        assert.deepEqual(await host.query("{ calls }"), { calls: 1 });
+        // The object lost what it knew, and its container ran on. It has the
+        // token on its disk, but this fake object cannot see the container.
+        await host.restart();
+        await started(host);
+        assert.deepEqual(await host.query("{ calls }"), { calls: 1 });
+        const tokens = starts.map((env) => env.PH_EXTENSION_HOST_TOKEN);
+        assert.equal(new Set(tokens).size, tokens.length, "a token came again");
+
+        // One that cannot start gives an error, and the server goes on.
+        broken = true;
+        await kill();
+        const before = starts.length;
+        const { errors } = await host.ask("{ calls }");
+        assert.match(errors[0].message, /the container .* does not answer/);
+        assert(starts.length - before <= 4, `${starts.length - before} starts`);
+        broken = false;
+        assert.deepEqual(await host.query("{ calls }"), { calls: 1 });
+        const log = host.server.log();
+        for (const { PH_EXTENSION_HOST_TOKEN: token } of starts)
+          assert(!log.includes(token), "the log has a token");
+        return `${starts.length} starts`;
+      },
+      {
+        RECORDED: recorded,
+        TEST_CONTAINER: `http://127.0.0.1:${control.address().port}`,
+      },
+    );
+    await check("A class without a container", COMPANION, async (host) => {
+      host.companion = {};
+      await host.supply([tools]);
+      await started(host);
+      assert(host.count(/Add it to "containers" in wrangler\.jsonc/) > 0);
+    });
+  } finally {
+    control.close();
+    await program?.kill();
+  }
+})();
+
 const PIECE = "@team/piece-shell";
 const SHELL = `
 import { spawn } from "node:child_process";
@@ -338,7 +432,7 @@ const tokens = companion(async ({ direct, token }) => {
 });
 
 try {
-  await Promise.all([queries, refused, steps, tokens]);
+  await Promise.all([queries, refused, containers, steps, tokens]);
 } finally {
   rmSync(folder, { recursive: true, force: true });
 }
