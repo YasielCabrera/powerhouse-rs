@@ -76,7 +76,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [servers, apps, crates]
+        # The programs of the first two need all processors of a machine.
+        part: [ph-cli, ph-switchboard, apps, crates]
     # The linker of Rust is several times faster than the one of Visual Studio.
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
