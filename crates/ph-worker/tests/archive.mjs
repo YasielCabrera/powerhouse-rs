@@ -193,11 +193,11 @@ function stored(host) {
     .map((name) => join(host.disk, name))
     .find((path) => !path.includes("metadata"));
 }
-/** Files in a folder with their path. */
+/** Files in a folder with their path. A bucket has no other separator. */
 const inside = (folder) =>
-  globSync("**/*", { cwd: folder }).filter((name) =>
-    statSync(join(folder, name)).isFile(),
-  );
+  globSync("**/*", { cwd: folder })
+    .filter((name) => statSync(join(folder, name)).isFile())
+    .map((name) => name.replaceAll("\\", "/"));
 
 await renown(async (url, address, _, { first, second }) => {
   const settings = {
