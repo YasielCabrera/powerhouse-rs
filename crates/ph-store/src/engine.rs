@@ -1418,7 +1418,7 @@ async fn append<S: Session>(s: &mut S, events: &[Event<Text>]) -> Result<()> {
 /// rows left.
 pub(crate) async fn finish<S: Session>(s: &mut S, checks: &Checks, head: u64) -> Result<()> {
     checks.end(head)?;
-    forget(s, &[(IMPORT, IMPORT)]).await?;
+    forget(s, &[(IMPORT, IMPORT), (IMPORT, BOUND)]).await?;
     s.rows(Statement::fixed(
         "UPDATE ph_store_clock SET head=$1, version=$2 WHERE singleton=1",
         [
@@ -1430,23 +1430,25 @@ pub(crate) async fn finish<S: Session>(s: &mut S, checks: &Checks, head: u64) ->
     .map(drop)
 }
 
-/// Keep the place of an import.
+/// The move that an unfinished store waits for, beside the place of the import.
+pub(crate) const BOUND: &str = "move";
+/// Keep the place of an import, or what it waits for.
 #[cfg(feature = "embedded")]
-pub(crate) async fn keep<S: Session>(s: &mut S, place: &Value) -> Result<()> {
+pub(crate) async fn keep<S: Session>(s: &mut S, key: &str, place: &Value) -> Result<()> {
     let record = StoredRecord {
         namespace: IMPORT.into(),
-        key: IMPORT.into(),
+        key: key.into(),
         revision: 1,
         value: Some(place),
     };
     write_rows::<S, &Value>(s, &[record], &[], &[], None).await
 }
 #[cfg(feature = "embedded")]
-pub(crate) async fn kept<S: Session>(s: &mut S) -> Result<Option<Value>> {
+pub(crate) async fn kept<S: Session>(s: &mut S, key: &str) -> Result<Option<Value>> {
     if head_row(s, false).await?.int(1)? != importing::<S>() {
         return Ok(None);
     }
-    Ok(get(s, IMPORT, IMPORT).await?.value)
+    Ok(get(s, IMPORT, key).await?.value)
 }
 /// Close a store that has nothing except records in these namespaces.
 #[cfg(feature = "embedded")]

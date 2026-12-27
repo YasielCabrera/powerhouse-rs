@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ph_identity::private;
 use ph_runtime::{Builder, Runtime};
 use ph_store::{
-    MemoryStore, Store,
+    Commit, MemoryStore, Moved, Store,
     archive::{Header, Writer},
 };
 use ph_switchboard::{
@@ -339,6 +339,7 @@ impl Target {
                 trial.close().await?;
                 let mut side = side?;
                 let store = config.node.database().await?;
+                side.arrived = Moved::arrived(store.as_ref()).await?;
                 side.head = match store.begin_import().await {
                     Ok(_) => 0,
                     // It can have records without an operation.
@@ -365,7 +366,8 @@ impl Target {
     async fn fill(&self, work: &Work, saved: &Saved) -> Result<()> {
         match self {
             Self::Server(server) => {
-                server.fill(&work.archive(), saved.head).await?;
+                let id = Some(&*work.plan.id);
+                server.fill(id, &work.archive(), saved.head).await?;
                 server.wait().await
             }
             Self::Folder(config) => {
@@ -377,12 +379,20 @@ impl Target {
                     false => work.archive(),
                 };
                 let restore = backup::restore(config.node.clone(), &config.attachments, &path);
-                restore.await.map(drop)
+                restore.await?;
+                note_arrival(config, &work.plan.id).await
             }
         }
     }
 }
 
+/// Note in the store of a folder which move filled it.
+async fn note_arrival(config: &Config, id: &str) -> Result<()> {
+    let store = config.node.database().await?;
+    let noted = store.commit(Commit::default().arrive(id).clone()).await;
+    store.close().await?;
+    Ok(noted.map(drop)?)
+}
 fn asked(answer: Result<Value, transfer::Refused>) -> Result<Value> {
     answer.map_err(|refused| anyhow::anyhow!("the old server: {}", refused.text))
 }
@@ -446,7 +456,7 @@ fn compare(from: &Side, to: &Side) -> Report {
             ));
         }
     }
-    if to.head > 0 || to.moved.is_some() {
+    if to.head > 0 || to.moved.is_some() || to.arrived.is_some() {
         stops.push(
             "The new server has data already. Take an empty one, and set `node.drives` there only after the move. In a Worker, another PH_SWITCHBOARD_NAME gives an empty one."
                 .into(),
@@ -458,7 +468,7 @@ fn compare(from: &Side, to: &Side) -> Report {
         let missing: Vec<_> = versions.difference(there).map(u32::to_string).collect();
         if !missing.is_empty() {
             stops.push(format!(
-                "The new server does not have version {} of the model {kind}. Install its package there.",
+                "The new server does not have version {} of the model {kind}. A package must come with the deployment or the settings of the new server, because an installed one makes it a server with data.",
                 missing.join(" and ")
             ));
         }
@@ -629,10 +639,9 @@ impl Move {
         to: &str,
         address: String,
     ) -> Result<Value> {
-        let old = source.side().await?;
-        let state = target.state().await?;
         if self.check {
-            let State::Open(new) = &state else {
+            let old = source.side().await?;
+            let State::Open(new) = &target.state().await? else {
                 bail!("the new server waits for the archive of a move already");
             };
             let report = compare(&old, new);
@@ -644,8 +653,19 @@ impl Move {
                 "notes": report.notes,
             }));
         }
-        let mut work = Work::open(&self.work, from, to, address)?;
+        // Another run in this folder could change what both servers say.
+        let mut work = Work::open(&self.work, from, to, address.clone())?;
+        let old = source.side().await?;
+        let state = target.state().await?;
         let closed = self.is_closed(&mut work, &old, &state)?;
+        if self.address.is_some() && address != work.plan.address {
+            ensure!(
+                !closed,
+                "the old server names {} to its clients already. Go on with that `--address`, or give the move up first",
+                work.plan.address
+            );
+            work.plan.address = address;
+        }
         if !closed {
             self.prepare(&mut work, source, target, &old, state).await?;
         }
@@ -683,7 +703,7 @@ impl Move {
             now.head,
             work.archive().display()
         );
-        self.send(&mut work, target, &saved).await?;
+        self.send(&mut work, source, target, &saved).await?;
         work.note(Step::Done)?;
         Ok(self.finished(&work, &old, &saved, target))
     }
@@ -703,12 +723,16 @@ impl Move {
                     && let State::Open(new) = state
                 {
                     ensure!(
-                        new.head == 0,
+                        new.arrived.as_ref() != Some(&plan.id),
                         "BOTH servers take changes: the new one has the store, and somebody opened the old one again. Stop one of them now, and compare their documents"
                     );
                 }
-                // Somebody opened it again, so it can have more changes.
-                plan.archive = None;
+                // Somebody opened it again, so it can have more changes. The new
+                // server refuses the earlier move for good.
+                if plan.step >= Step::Closing {
+                    plan.id = uuid::Uuid::new_v4().to_string();
+                    plan.archive = None;
+                }
                 Ok(false)
             }
         }
@@ -752,7 +776,7 @@ impl Move {
             // The new server knows better than the old one whether it is empty,
             // so ask it while the old one still works.
             work.note(Step::Begun)?;
-            let at = server.reserve().await?;
+            let at = server.reserve(&work.plan.id).await?;
             work.plan.files = at.files.or(work.plan.files.take());
         }
         work.note(Step::Reserved)?;
@@ -766,12 +790,29 @@ impl Move {
         source.close(&work.plan).await
     }
 
-    async fn send(&self, work: &mut Work, target: &Target, saved: &Saved) -> Result<()> {
-        let there = |side: &Side| side.head > 0 && side.head >= saved.head;
-        // It can be complete although this command never got the answer.
-        let complete = work.plan.step >= Step::Sending
-            && matches!(target.state().await?, State::Open(side) if there(&side));
-        if !complete {
+    async fn send(
+        &self,
+        work: &mut Work,
+        source: &Source,
+        target: &Target,
+        saved: &Saved,
+    ) -> Result<()> {
+        if !self.is_complete(work, target, saved).await? {
+            ensure!(
+                work.plan.step != Step::Done,
+                "this move is done already, and {} does not have the store any more. A second copy would be a second server. If nobody can use the first one again, let the old server work with `--give-up --target-is-gone`",
+                work.plan.to
+            );
+            if let Target::Server(server) = target {
+                // Somebody can have given the move up in another folder. The new
+                // server then refuses this, or the old one is open below.
+                server.reserve(&work.plan.id).await?;
+            }
+            let mark = source.side().await?.moved;
+            ensure!(
+                mark.is_some_and(|mark| mark.id == work.plan.id),
+                "the old server is open again. Run the command again"
+            );
             work.note(Step::Sending)?;
             target.fill(work, saved).await?;
         }
@@ -796,6 +837,28 @@ impl Move {
             saved.head
         );
         Ok(())
+    }
+
+    /// Whether the new server has the store, also if this command never got the
+    /// answer.
+    async fn is_complete(&self, work: &Work, target: &Target, saved: &Saved) -> Result<bool> {
+        let State::Open(side) = target.state().await? else {
+            return Ok(false);
+        };
+        if side.arrived.as_ref() == Some(&work.plan.id) {
+            return Ok(true);
+        }
+        // The command ended before it could note that in a folder.
+        if let Target::Folder(config) = target
+            && work.plan.step == Step::Sending
+            && side.arrived.is_none()
+            && side.head > 0
+            && target.heads().await? == saved.heads
+        {
+            note_arrival(config, &work.plan.id).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn finished(&self, work: &Work, old: &Side, saved: &Saved, target: &Target) -> Value {
@@ -851,29 +914,30 @@ impl Move {
         to: &str,
         address: String,
     ) -> Result<Value> {
+        let mut work = Work::open(&self.work, from, to, address)?;
         let old = source.side().await?;
         let Some(mark) = old.moved else {
             bail!("the old server takes changes, so there is no move to give up");
         };
-        let mut work = Work::open(&self.work, from, to, address)?;
-        // Without the steps of this move, nobody knows how far it was.
-        let known = work.plan.id == mark.id;
-        if !self.target_is_gone && !(known && work.plan.step < Step::Sending) {
-            let has = "Only one server may take changes";
-            let state = target.state().await.with_context(|| {
-                format!("{has}, and nobody knows whether the new one has the store. If it is gone for ever, add `--target-is-gone`")
-            })?;
-            if let State::Open(new) = state {
-                ensure!(
-                    new.head == 0,
-                    "{has}, and the new one has the store already. Move it back with a new move, or remove the new server and add `--target-is-gone`"
-                );
-            }
-        }
         self.agreed(&format!(
-            "The old server takes changes again, and nobody may send the archive of this move to {} any more. Go on?",
+            "The old server takes changes again, and {} never gets its store with this move. Go on?",
             work.plan.to
         ))?;
+        // Without the steps of this move, nobody knows how far it was.
+        let begun = work.plan.id != mark.id || work.plan.step >= Step::Sending;
+        const ONE: &str = "only one server may take changes";
+        match target {
+            _ if self.target_is_gone => {}
+            // From now on it refuses this move, whoever sends the archive.
+            Target::Server(server) => server.cancel(&mark.id).await.with_context(|| {
+                format!("{ONE}, and the new one can have the store. If it has, move it back with a new move. If nobody can use it again, add `--target-is-gone`")
+            })?,
+            // An empty folder is no proof: it can be on another computer now.
+            Target::Folder(_) => ensure!(
+                !begun,
+                "{ONE}, and the store can be in the new folder or in a copy of it. If nobody can use it again, add `--target-is-gone`"
+            ),
+        }
         if self.target_is_gone {
             work.plan.target = None;
             work.plan.files = None;

@@ -5,13 +5,17 @@
 //! version of the store also changes with it. So a commit needs no other read
 //! to find out, and a program that does not know the mark refuses the store.
 //! An export leaves the mark out, so a copy of the store takes changes.
-use crate::{Commit, Result, Store, StoreError, lease};
+use crate::{Commit, Result, Store, StoreError, StoredRecord, lease, transfer::Line};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 
 pub(crate) const NAMESPACE: &str = "runtime.moved";
 const KEY: &str = "store";
+/// The move that brought this store here.
+const ARRIVED: &str = "arrived";
+/// The last move that this store, which was new, must not take any more.
+const REFUSED: &str = "refused";
 
 /// What a program notes about itself, and what is not the data of the store. A
 /// server on a closed store starts and reads, so it goes on to write these.
@@ -47,6 +51,25 @@ impl Moved {
     pub async fn read(store: &(impl Store + ?Sized)) -> Result<Option<Self>> {
         Self::of(store.get(NAMESPACE, KEY).await?.value)
     }
+    /// The move that brought this store here, if one did.
+    pub async fn arrived(store: &(impl Store + ?Sized)) -> Result<Option<String>> {
+        let record = store.get(NAMESPACE, ARRIVED).await?;
+        Ok(record.value.and_then(|id| id.as_str().map(str::to_owned)))
+    }
+    /// The last line of the import that ends this move.
+    pub fn arrival(id: &str) -> Line {
+        Line::Record(StoredRecord {
+            namespace: NAMESPACE.into(),
+            key: ARRIVED.into(),
+            revision: 1,
+            value: serde_json::value::to_raw_value(id).ok(),
+        })
+    }
+    /// Whether somebody gave this move up before the store waited for it.
+    pub async fn is_refused(store: &(impl Store + ?Sized), id: &str) -> Result<bool> {
+        let record = store.get(NAMESPACE, REFUSED).await?;
+        Ok(record.value.is_some_and(|value| value == id))
+    }
     pub(crate) fn of(value: Option<serde_json::Value>) -> Result<Option<Self>> {
         let mark = value.map(serde_json::from_value).transpose();
         mark.map_err(|e| StoreError::Backend(format!("invalid mark of a move: {e}")))
@@ -63,15 +86,26 @@ impl Commit {
     pub fn reopen(&mut self) -> &mut Self {
         self.delete(NAMESPACE, KEY)
     }
+    /// Note which move brought the store here.
+    pub fn arrive(&mut self, id: &str) -> &mut Self {
+        self.put(NAMESPACE, ARRIVED, json!(id))
+    }
+    /// Never take this move.
+    pub fn refuse_move(&mut self, id: &str) -> &mut Self {
+        self.put(NAMESPACE, REFUSED, json!(id))
+    }
+    fn mark(&self) -> Option<&Option<serde_json::Value>> {
+        let mut marks = self.changes.iter();
+        let mark = marks.rfind(|(ns, key, _)| ns == NAMESPACE && key == KEY);
+        mark.map(|(.., mark)| mark)
+    }
     /// Whether the store is closed after this commit, if it changes that.
     pub fn closes(&self) -> Option<bool> {
-        let mut marks = self.changes.iter().filter(|(ns, ..)| ns == NAMESPACE);
-        marks.next_back().map(|(.., mark)| mark.is_some())
+        self.mark().map(Option::is_some)
     }
     /// What [`Store::moved_to`] gives after this commit, if it changes that.
     pub fn moves(&self) -> Result<Option<Option<Arc<str>>>> {
-        let mut marks = self.changes.iter().filter(|(ns, ..)| ns == NAMESPACE);
-        let Some((.., mark)) = marks.next_back() else {
+        let Some(mark) = self.mark() else {
             return Ok(None);
         };
         Ok(Some(Moved::of(mark.clone())?.map(|mark| mark.to.into())))
