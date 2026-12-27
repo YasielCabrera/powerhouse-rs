@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { connect } from "node:net";
 import { createClient as eventStreams } from "graphql-sse";
 import { createClient as webSockets } from "graphql-ws";
+import WebSocket from "ws";
 import { EDIT, rename, until } from "../target.mjs";
 
 const TRANSPORT = "graphql-transport-ws";
@@ -18,13 +19,18 @@ const JSON_STREAM = {
 const socketUrl = (server, path = PATH) =>
   server.url.replace("http", "ws") + path;
 
-/** One WebSocket without a library, which keeps all that it hears. */
+/**
+ * One WebSocket, which keeps all that it hears. The client of Node 24 says
+ * 1006 if the end arrives while it still unpacks compressed messages.
+ */
 class Client {
   heard = [];
   constructor(server, protocol = TRANSPORT) {
     this.token = server.token;
     this.legacy = protocol === LEGACY;
     this.socket = new WebSocket(socketUrl(server), protocol);
+    // The end comes after an error too.
+    this.socket.onerror = () => {};
     this.socket.onmessage = ({ data }) => this.heard.push(JSON.parse(data));
     this.closed = new Promise((done) => {
       this.socket.onclose = ({ code, reason }) => done(`${code} ${reason}`);
