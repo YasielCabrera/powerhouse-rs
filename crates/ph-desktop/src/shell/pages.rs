@@ -24,6 +24,7 @@ struct Window {
     size: Vec2,
     /// The last text for the clipboard.
     copied: Option<String>,
+    unheard: Option<std::sync::mpsc::Receiver<Update>>,
 }
 #[derive(Clone, Debug)]
 struct Widget {
@@ -67,7 +68,16 @@ impl Window {
             end,
             size,
             copied: None,
+            unheard: None,
         })
+    }
+    /// Show this in place of the real data, which can still be on its way.
+    fn show(&mut self, data: Snapshot) {
+        let updates = &mut self.shell.session.updates;
+        let real = std::mem::replace(updates, std::sync::mpsc::channel().1);
+        // Without a listener, the session would end.
+        self.unheard.get_or_insert(real);
+        self.shell.data = Arc::new(data);
     }
     /// Draw one frame. The answer has all controls in the order of the window.
     fn frame(&mut self, events: Vec<Event>) -> Vec<Widget> {
@@ -579,7 +589,7 @@ fn a_page_with_10_000_items_adds_only_the_ones_in_the_window() -> Result<()> {
         Arc::new(folder)
     });
     data.inside = Arc::new(many.collect());
-    window.shell.data = Arc::new(data);
+    window.show(data);
     let count = |widgets: &[Widget], kind: &str| {
         let actions = format!("Actions for {kind}");
         let all = names(widgets).into_iter();

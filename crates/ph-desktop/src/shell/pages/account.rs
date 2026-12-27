@@ -43,7 +43,7 @@ fn the_popover_of_a_person_has_their_name_and_address() -> Result<()> {
         data.account.address = ADDRESS.into();
         data.account.name = Some("Ada".into());
         data.account.expires_at = Some(expires_at);
-        window.shell.data = Arc::new(data);
+        window.show(data);
     };
     show(&mut window, i64::MAX);
     window.click("Open Account, Ada")?;
