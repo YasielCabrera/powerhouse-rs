@@ -11,18 +11,23 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const RUNNING: usize = 8;
 /// A subscription can last for days. The other places stay for the rest.
 const STREAMING: usize = 4;
+/// A step of a workflow can last for minutes. The calls of clients need the
+/// rest.
+pub(super) const PIECES: usize = 3;
 /// The time until the turn of a package.
-const TURN: Duration = Duration::from_secs(30);
+pub(super) const TURN: Duration = Duration::from_secs(30);
 
 pub(super) struct Places {
     running: Arc<Semaphore>,
     streaming: Arc<Semaphore>,
+    pieces: Arc<Semaphore>,
 }
 impl Places {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             running: Arc::new(Semaphore::new(RUNNING)),
             streaming: Arc::new(Semaphore::new(STREAMING)),
+            pieces: Arc::new(Semaphore::new(PIECES)),
         })
     }
 }
@@ -91,19 +96,29 @@ impl Usage {
             streams: Default::default(),
         }
     }
-    /// Wait for the place of a call or a subscription.
-    pub async fn enter(&self, stream: bool) -> Result<Stay> {
-        let enter = async {
-            let stream = match stream {
-                true => Some(self.streams.enter(&self.places.streaming).await?),
-                false => None,
-            };
-            anyhow::Ok(Stay {
-                _stream: stream,
-                _call: self.calls.enter(&self.places.running).await?,
-            })
+    /// For another isolate of the same export.
+    pub fn beside(&self) -> Self {
+        Self::new(self.places.clone())
+    }
+    /// Wait for the turn of a piece, however long that takes. A step of a
+    /// workflow has time.
+    pub async fn piece(&self) -> Result<OwnedSemaphorePermit> {
+        Ok(self.places.pieces.clone().acquire_owned().await?)
+    }
+    /// The same for the place of a call or a subscription.
+    pub async fn wait(&self, stream: bool) -> Result<Stay> {
+        let stream = match stream {
+            true => Some(self.streams.enter(&self.places.streaming).await?),
+            false => None,
         };
-        let entered = ph_rt::time::timeout(TURN, enter).await;
+        Ok(Stay {
+            _stream: stream,
+            _call: self.calls.enter(&self.places.running).await?,
+        })
+    }
+    /// Wait for a place while somebody waits for the answer.
+    pub async fn enter(&self, stream: bool) -> Result<Stay> {
+        let entered = ph_rt::time::timeout(TURN, self.wait(stream)).await;
         entered.ok().with_context(|| {
             let seconds = TURN.as_secs();
             ph_api::Consequence(match stream {
