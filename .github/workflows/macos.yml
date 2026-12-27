@@ -1,0 +1,37 @@
+name: macOS
+
+# GitHub often has no free Mac for a long time, and ends a job that finds none.
+# So a pull request does not wait for one, and this is no part of the workflow
+# CI, whose next run on main would wait too. The nightly workflow runs the
+# tests on macOS.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+
+jobs:
+  build:
+    name: Build on macOS arm64
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+          save-cache: true
+          node: false
+      - run: cargo build --locked --workspace --all-features --bins --examples
