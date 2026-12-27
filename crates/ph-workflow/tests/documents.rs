@@ -609,6 +609,34 @@ async fn a_document_trigger_starts_with_what_happens_later() -> Result<()> {
     s.stop().await
 }
 
+/// The log repeats the events after an outage, but nothing repeats the pieces.
+#[tokio::test]
+async fn a_piece_that_changed_during_an_outage_counts_after_it() -> Result<()> {
+    let store = Arc::new(clock::Clock::default());
+    let mut w = World::on(store.clone()).await?;
+    w.wait_limit = Some(Duration::ZERO);
+    let s = w.serve(vec![], true).await?;
+    let absent = Absent {
+        reason: "its code did not start".into(),
+        starts: false,
+    };
+    let names = vec![("piece-late".to_owned(), "1.0.0".to_owned())];
+    s.engine.suspend_pieces("@test/late", Some(names), absent);
+    let key = s.create(&w.editor, WORKFLOW, "Late").await?;
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(step("late", "piece-late", "act", json!({}))));
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(&w.editor, &key, edits).await?;
+    s.fire(&w.editor, &key).await?;
+
+    store.outage(true);
+    s.engine.replace_pieces("@test/late", vec![])?;
+    assert!(s.engine.follow().await.is_err());
+    store.outage(false);
+    s.refused(&w.editor, &key, "piece-late").await?;
+    s.stop().await
+}
+
 #[tokio::test]
 async fn who_reads_a_workflow_starts_it_and_who_edits_it_decides() -> Result<()> {
     let w = World::new().await?;

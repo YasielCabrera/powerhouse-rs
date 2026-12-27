@@ -116,7 +116,9 @@ struct Inner {
     /// The same as in `place`, for those who only look.
     through: AtomicU64,
     /// The pieces that changed. The workflows with them need another look.
-    pieces: RwLock<BTreeSet<String>>,
+    /// A name stays here until `Engine::follow` has stored that look, so an
+    /// outage loses none.
+    pieces: RwLock<Vec<String>>,
 }
 #[derive(Clone)]
 pub(crate) struct Documents(Arc<Inner>);
@@ -155,19 +157,27 @@ impl Documents {
         let mut waiting = self.0.pieces.write().unwrap_or_else(poisoned);
         waiting.extend(pieces);
     }
-    /// The workflows that have a block of a piece that changed.
-    fn affected(&self) -> Vec<String> {
-        let mut pieces = self.0.pieces.write().unwrap_or_else(poisoned);
-        if pieces.is_empty() {
-            return vec![];
+    /// The workflows that have a block of a piece that changed, and how many
+    /// names that took. `looked_again` forgets as many.
+    fn affected(&self) -> (Vec<String>, usize) {
+        let waiting = self.0.pieces.read().unwrap_or_else(poisoned).clone();
+        let names = waiting.len();
+        if names == 0 {
+            return (vec![], 0);
         }
-        let pieces = std::mem::take(&mut *pieces);
+        let pieces = BTreeSet::from_iter(waiting);
         let entries = self.entries();
         let affected = entries.values().filter(|entry| {
             let flow = entry.flow.as_ref();
             flow.is_some_and(|flow| crate::installed::uses(&flow.definition, &pieces))
         });
-        affected.map(|entry| entry.id.clone()).collect()
+        (affected.map(|entry| entry.id.clone()).collect(), names)
+    }
+    /// The first `names` are done. A piece that changed meanwhile is behind
+    /// them, also if it was one of them.
+    fn looked_again(&self, names: usize) {
+        let mut waiting = self.0.pieces.write().unwrap_or_else(poisoned);
+        waiting.drain(..names);
     }
     pub fn entries(&self) -> Arc<Entries> {
         self.0.entries.read().unwrap_or_else(poisoned).clone()
@@ -617,9 +627,9 @@ impl Engine {
         };
         let reactor = &docs.0.host.reactor;
         let mut place = docs.0.place.lock().await;
-        let mut changed = BTreeSet::new();
         let mut recheck = false;
-        changed.extend(docs.affected());
+        let (affected, names) = docs.affected();
+        let mut changed = BTreeSet::from_iter(affected);
         let mut after = match place.through {
             Some(ordinal) => ordinal,
             None => {
@@ -681,6 +691,7 @@ impl Engine {
             self.wake.notify_one();
             self.sources_wake.notify_one();
         }
+        docs.looked_again(names);
         place.through = Some(after);
         docs.0.through.store(after, Ordering::Release);
         let version = docs.0.host.permission_version();

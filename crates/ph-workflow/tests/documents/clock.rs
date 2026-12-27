@@ -1,17 +1,24 @@
 //! A store whose clock a test can move, so that no test waits for the end of
-//! a token.
-use ph_store::{Commit, Entry, Event, MemoryStore, Receipt, Record, Snapshot, Store, Stream};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+//! a token. It can also have an outage.
+use ph_store::{
+    Commit, Entry, Event, MemoryStore, Receipt, Record, Snapshot, Store, StoreError, Stream,
+};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 type Answer<T> = ph_store::Result<T>;
 #[derive(Default)]
 pub struct Clock {
     inner: MemoryStore,
     ahead: AtomicU64,
+    outage: AtomicBool,
 }
 impl Clock {
     pub fn pass(&self, seconds: u64) {
         self.ahead.fetch_add(seconds * 1000, SeqCst);
+    }
+    /// Whether nobody can read the log.
+    pub fn outage(&self, now: bool) {
+        self.outage.store(now, SeqCst);
     }
 }
 #[ph_workflow::async_trait]
@@ -42,6 +49,9 @@ impl Store for Clock {
         self.inner.document(id, branch, after, limit).await
     }
     async fn feed(&self, after: u64, limit: u32) -> Answer<Vec<Event>> {
+        if self.outage.load(SeqCst) {
+            return Err(StoreError::Backend("an outage".into()));
+        }
         self.inner.feed(after, limit).await
     }
     async fn head(&self) -> Answer<u64> {
