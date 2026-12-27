@@ -15,6 +15,15 @@ inputs:
 runs:
   using: composite
   steps:
+    # The build script of aws-lc-sys names its folder by the short name, such as
+    # AWS-LC~2.0. Windows numbers these as the folders appear, so a folder has
+    # another one after the cache is unpacked, and Cargo compiles it again with
+    # everything that uses TLS.
+    - name: No short names of files
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: fsutil 8dot3name set 1
+
     # The packages depend on what the runner image already contains.
     - name: Runner image
       if: runner.os == 'Linux'
