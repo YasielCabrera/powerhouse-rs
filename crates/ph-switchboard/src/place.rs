@@ -6,6 +6,7 @@ use ph_connect::Bundle;
 use ph_extensions::{Background, PackageHost};
 use ph_runtime::Runtime;
 use ph_secrets::{MASTER_ENV, MasterKey, Value, Vault};
+use ph_workflow::oauth::ClientSource;
 use std::{env::VarError, ffi::OsString, sync::Arc, time::Duration};
 
 /// The variables of the host, which have the secrets of the server.
@@ -170,6 +171,15 @@ impl Place {
     fn master_key(&self) -> Result<MasterKey> {
         let key = self.variables.text(MASTER_ENV).map(Value::new);
         MasterKey::from_hex(key.with_context(|| format!("set {MASTER_ENV}"))?.expose())
+    }
+    /// Without files, the settings of an OAuth client name a variable.
+    pub fn oauth_clients(&self) -> Option<ClientSource> {
+        #[cfg(feature = "native")]
+        if self.files {
+            return None;
+        }
+        let variables = self.variables.clone();
+        Some(ClientSource(Arc::new(move |name| variables.text(name))))
     }
     pub fn has_vault(&self, runtime: &Runtime) -> bool {
         #[cfg(feature = "native")]

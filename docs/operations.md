@@ -1931,6 +1931,7 @@ A workflow of the settings gets its OAuth connections from `workflowOauth.connec
 }
 ```
 
+- `clients.web` is the JSON file of the client that the provider gives you. [In a Worker](worker.md#pieces-of-workflows) it is the name of a secret with this JSON.
 - `config` has the fields of the connection. `{shop}` in an address is the field `shop`, and the piece reads it as `auth.props.shop`. Do not put a secret there. If you change a field, the connection needs a new sign-in.
 - The piece also gets the whole answer of the provider as `auth.data`, such as `auth.data.team.id`. A provider can answer with any token type. The refresh token is the exception: it stays in the encrypted store, and the piece does not see it.
 - The server refreshes the token at most 15 minutes before it ends. If that fails, steps use the old token until its end, and then they fail.

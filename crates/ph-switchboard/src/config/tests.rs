@@ -864,11 +864,6 @@ fn a_worker_refuses_what_would_break_a_promise() {
             json!({"telemetry": {}, "errorReports": {"dsn": "x"}}),
             "errorReports",
         ),
-        (
-            json!({"workflowOauth": {"connections": [], "apps": [
-                {"id": "app", "clients": {"web": "client.json"}}]}}),
-            "workflowOauth.apps[].clients",
-        ),
     ] {
         let error = worker(settings).err().map(|e| e.to_string());
         let error = error.unwrap_or_default();
@@ -983,6 +978,15 @@ fn a_worker_that_runs_workflows_needs_the_key_of_its_vault() -> Result<()> {
         let names = config.needed_variables();
         assert_eq!(names.contains(&KEY), needed, "{settings}");
     }
+    Ok(())
+}
+
+#[test]
+fn an_oauth_client_of_a_worker_is_a_secret() -> Result<()> {
+    let settings = json!({"workflowOauth": {"connections": [], "apps": [
+        {"id": "mail", "clients": {"web": "MAIL_CLIENT"}}]}});
+    let config = worker(settings)?.config;
+    assert_eq!(config.needed_variables(), ["MAIL_CLIENT"]);
     Ok(())
 }
 

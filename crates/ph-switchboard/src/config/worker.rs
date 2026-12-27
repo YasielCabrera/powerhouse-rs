@@ -27,7 +27,7 @@ use Mark::*;
 const OBJECT: &str = "the documents are in the database of the object";
 const ONE_THREAD: &str = "an object has one thread";
 const NO_NODE: &str = "it needs a process of Node, which a Worker does not have";
-const NO_PIECES: &str = "workflow pieces need Node, which a Worker does not have";
+const MEMORY: &str = "the platform gives 128 MB to each part of a package";
 const NO_TABLES: &str = "the code of packages has no database for tables in a Worker yet";
 const NO_FILES: &str = "a Worker has no files. Upload the package to the server instead";
 const BUCKET: &str = "the files are in the R2 bucket with the binding PH_ATTACHMENTS";
@@ -134,20 +134,16 @@ const MARKS: &[(&str, Mark)] = &[
     ("hostPlugins", OtherForm(NO_NODE)),
     ("extensionDatabases", NoMeaning(NO_TABLES)),
     ("extensionDatabase", NoMeaning(NO_TABLES)),
-    (
-        "extensionLimits.workerMemoryMb",
-        NoMeaning("the platform gives 128 MB to each part of a package"),
-    ),
+    ("extensionLimits.workerMemoryMb", NoMeaning(MEMORY)),
     (
         "extensionLimits.idleSeconds",
         NoMeaning("the platform ends an idle part of a package"),
     ),
+    ("workflowLimits.workerMemoryMb", NoMeaning(MEMORY)),
     (
-        "workflowOauth.apps[].clients",
-        OtherForm("a Worker has no files. Use a relay, or a connection document"),
+        "workflowLimits.allowAddresses",
+        NoMeaning("a Worker refuses each private address"),
     ),
-    ("workflowAccess", NoMeaning(NO_PIECES)),
-    ("workflowLimits.workerMemoryMb", NoMeaning(NO_PIECES)),
 ];
 
 fn exact(name: &str) -> Option<Mark> {
@@ -321,7 +317,11 @@ impl Config {
         let packages = self.extension_environment.values().flatten();
         let named = self.server.metrics_token_env.iter().chain(gate);
         let named = named.chain(packages).map(String::as_str);
+        // Here the settings of a client name a secret and not a file.
+        let apps = self.workflow_oauth.iter().flat_map(|oauth| &oauth.apps);
+        let clients = apps.flat_map(|app| app.clients.desktop.iter().chain(&app.clients.web));
         named
+            .chain(clients.filter_map(|name| name.to_str()))
             .chain(self.needs_vault().then_some(MASTER_ENV))
             .collect()
     }

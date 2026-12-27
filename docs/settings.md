@@ -613,9 +613,9 @@ OAuth applications and connections for workflow pieces. See [the sign-in of a co
 | --- | --- | --- | --- | --- |
 | `workflowOauth.apps` | list of object | Required | Works | The OAuth applications. |
 | `workflowOauth.apps[].id` | text | Required | Works | The name of the app. Connections use it. |
-| `workflowOauth.apps[].clients` | object |  | Refused: a Worker has no files. Use a relay, or a connection document | The clients of the app at its provider. An app needs one of them or a relay. |
-| `workflowOauth.apps[].clients.desktop` | path |  | Refused: a Worker has no files. Use a relay, or a connection document | The JSON file of the client for a sign-in on this computer. |
-| `workflowOauth.apps[].clients.web` | path |  | Refused: a Worker has no files. Use a relay, or a connection document | The JSON file of the client for any other sign-in. |
+| `workflowOauth.apps[].clients` | object |  | Works | The clients of the app at its provider. An app needs one of them or a relay. |
+| `workflowOauth.apps[].clients.desktop` | path |  | Works | The JSON file of the client for a sign-in on this computer. In a Worker, the name of a secret that has this JSON. |
+| `workflowOauth.apps[].clients.web` | path |  | Works | The JSON file of the client for any other sign-in. In a Worker, the name of a secret that has this JSON. |
 | `workflowOauth.apps[].relay` | object |  | Works | A service that signs in for this app and keeps its secret. |
 | `workflowOauth.apps[].relay.clientId` | text | Required | Works | The ID of the client that the relay has at the provider. |
 | `workflowOauth.apps[].relay.redirectUri` | text | Required | Works | Where the provider sends the browser: an address of the relay, with HTTPS. |
@@ -642,13 +642,13 @@ The other workflows that may use a secret, by the reference of the secret. The w
 
 ### `workflowAccess`
 
-What each workflow can use, by workflow ID. See [pieces of packages](packages.md#use-a-published-workflow-piece). In a Worker: No meaning: workflow pieces need Node, which a Worker does not have.
+What each workflow can use, by workflow ID. See [pieces of packages](packages.md#use-a-published-workflow-piece).
 
 | Setting | Value | Default | In a Worker | Purpose |
 | --- | --- | --- | --- | --- |
-| `workflowAccess.NAME.connectionId` | text |  | No meaning: workflow pieces need Node, which a Worker does not have | The connection that the pieces of the workflow can use. |
-| `workflowAccess.NAME.write` | `true` or `false` | `false` | No meaning: workflow pieces need Node, which a Worker does not have | Let the pieces change documents. |
-| `workflowAccess.NAME.indexes` | list of text |  | No meaning: workflow pieces need Node, which a Worker does not have | The package routes that the pieces can query. |
+| `workflowAccess.NAME.connectionId` | text |  | Works | The connection that the pieces of the workflow can use. |
+| `workflowAccess.NAME.write` | `true` or `false` | `false` | Works | Let the pieces change documents. |
+| `workflowAccess.NAME.indexes` | list of text |  | Works | The package routes that the pieces can query. |
 
 ### `workflowLimits`
 
@@ -670,8 +670,8 @@ Limits of workflow runs. See [workflow limits](operations.md#workflow-limits-and
 | `workflowLimits.pollIntervalMs` | number | `60000` | Works | The time between two polls of a trigger. |
 | `workflowLimits.webhookReconcileMs` | number | `900000` | Works | Webhook triggers also poll, to find deliveries their sender dropped. |
 | `workflowLimits.retentionDays` | number | `30` | Works | Days to keep a finished run. `null` keeps every run. |
-| `workflowLimits.allowAddresses` | list of text |  | Works | Private addresses every piece may connect to, as IPs or CIDR ranges. |
-| `workflowLimits.workerMemoryMb` | number |  | No meaning: workflow pieces need Node, which a Worker does not have | JavaScript heap of each piece worker. |
+| `workflowLimits.allowAddresses` | list of text |  | No meaning: a Worker refuses each private address | Private addresses every piece may connect to, as IPs or CIDR ranges. |
+| `workflowLimits.workerMemoryMb` | number |  | No meaning: the platform gives 128 MB to each part of a package | JavaScript heap of each piece worker. |
 
 ### `peers`
 

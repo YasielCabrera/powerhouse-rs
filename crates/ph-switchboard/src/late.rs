@@ -59,7 +59,7 @@ impl Duty for Late {
             return Ok(Next::Change(None));
         };
         let failed = anyhow!("the package {} did not start", self.package.name);
-        self.packages.set_aside(&self.package.name, error);
+        self.packages.set_aside(&self.package, error);
         // The host tries again after a pause that grows with each failure.
         ensure!(budget.stop().is_cancelled(), failed);
         Ok(Next::after(PAUSE))
