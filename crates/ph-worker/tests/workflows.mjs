@@ -3,32 +3,17 @@
 //   node crates/ph-worker/tests/workflows.mjs
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import { check, finish, OPEN, renown, until } from "./harness.mjs";
-
-const count = (host, line) => host.server.log().split(`${line}\n`).length - 1;
-const core = { pieceName: "@powerhousedao/piece-core", pieceVersion: "1" };
-const step = (id, actionName, config) => ({
-  ...{ id, key: id, ...core, actionName, config },
-});
-/** A workflow whose steps run one after the other. */
-const flow = (id, triggerName, config, ...steps) => {
-  const all = ["start", ...steps.map(({ id }) => id)];
-  const edges = steps.map(({ id: to }, n) => {
-    return { id: `${n}`, from: all[n], to, port: "next" };
-  });
-  const trigger = { id: "start", ...core, triggerName, config };
-  return { id, definition: { trigger, steps, edges } };
-};
-/** From now on, the clock of the program runs with this factor. */
-const clock = (factor, ahead = 0) => ({
-  TEST_CLOCK: `${Date.now()} ${Date.now() + ahead} ${factor}`,
-});
-/** The runs on the disk, the oldest one first. The server must not run. */
-const runs = (host) =>
-  host
-    .rows("workflow.runs")
-    .map(({ payload }) => JSON.parse(payload).run)
-    .sort((a, b) => a.firedAt - b.firedAt);
+import {
+  check,
+  clock,
+  finish,
+  flow,
+  OPEN,
+  renown,
+  runs,
+  step,
+  until,
+} from "./harness.mjs";
 
 /** A server with these workflows, whose clock has this factor. */
 const signedIn = (name, workflows, run, factor = 1) =>
@@ -78,9 +63,9 @@ const schedule = signedIn(
   async (host) => {
     // The platform makes the object for the first request.
     await host.fetch("/ready");
-    await until("the first run", () => count(host, "run ended"));
+    await until("the first run", () => host.count("run ended"));
     await host.restart();
-    await until("two more runs", () => count(host, "run ended") >= 2);
+    await until("two more runs", () => host.count("run ended") >= 2);
     await host.server.stop();
     const all = runs(host);
     const times = all.map(({ trigger }) => Date.parse(trigger.scheduledFor));
@@ -112,14 +97,14 @@ const pause = signedIn(
   ],
   async (host, send) => {
     assert.equal((await send({ a: 1 })).status, 202);
-    await until("the pause", () => count(host, "run waits"));
+    await until("the pause", () => host.count("run waits"));
     for (let kill = 0; kill < 5; kill++) {
       // The last end comes while the run goes on. After it, a minute without
       // the old server is three seconds.
       if (kill === 4) Object.assign(host.secrets, clock(20, 3_600_000));
       await host.restart();
       const asked = host.fetch("/ready").catch(() => {});
-      await until("a start", () => count(host, "start"));
+      await until("a start", () => host.count("start"));
       await delay(kill * 10);
       await host.server.stop();
       await asked;
@@ -128,7 +113,7 @@ const pause = signedIn(
     if (runs(host)[0].status !== "SUCCEEDED") {
       await host.start();
       await host.fetch("/ready");
-      await until("the end of the run", () => count(host, "run ended"));
+      await until("the end of the run", () => host.count("run ended"));
       await host.server.stop();
     }
     const [run, ...more] = runs(host);
@@ -165,7 +150,7 @@ const answer = signedIn(
       assert.equal(answer.status, 201);
       assert.deepEqual(await answer.json(), { sum: n + 1 });
     }
-    assert.equal(count(host, "alarm began"), 0);
+    assert.equal(host.count("alarm began"), 0);
   },
   // An alarm that is due in five seconds comes after more than an hour.
   0.001,
@@ -202,7 +187,7 @@ const approval = signedIn(
       host.json(`${pathname}/confirm?action=approve`, { method: "POST" });
     assert.equal((await approve()).status, "resumed");
     assert.equal((await approve()).status, "already");
-    await until("the end of the run", () => count(host, "run ended"));
+    await until("the end of the run", () => host.count("run ended"));
     await host.server.stop();
     const [run] = runs(host);
     assert.deepEqual(run.response.body, { said: "approve" });

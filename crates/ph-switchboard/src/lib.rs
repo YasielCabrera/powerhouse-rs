@@ -17,6 +17,7 @@ pub use memory::Memory;
 mod metrics;
 mod package_http;
 mod packages;
+mod pieces;
 mod place;
 pub mod plugins;
 mod provision;

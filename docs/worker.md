@@ -265,6 +265,34 @@ The clock of an object stands still while code runs. So the server counts the wo
 - A call that needs too much fails with the same error as on a native server, and stores nothing. The next call gets a new engine. The object goes on.
 - Each file of models has an engine of its own, with 10 to 15 MB after the first call. Engines that wait keep 24 MB together. The server closes the ones that waited longest, and starts them again when they are needed. That takes about 0.1 seconds.
 
+### Pieces of workflows
+
+Install a [workflow piece](packages.md#use-a-published-workflow-piece) as [each other package](#install-a-package), also from the public registry of npm:
+
+```sh
+ph-rs install @activepieces/piece-slack@0.24.8 --registry https://registry.npmjs.org --piece slack \
+  --url https://docs.example.org --server-token-env SERVER_TOKEN
+```
+
+Its actions, triggers and dynamic fields work as on a native server. [All ten of the most used pieces](packages.md#pieces-in-a-worker) run in a Worker.
+
+- **The workflows get a new piece at once, without a restart.** Triggers keep their position when you replace a piece. If you uninstall it, they lose it, and its workflows cannot start.
+- **A piece needs the workflow runtime**, and so an administrator and the key of the vault. Without them, `installPackage` refuses it.
+- **While a piece starts, its workflows wait.** This happens after an update of the Worker, because the server then asks each piece again what it offers. Runs that need the piece go on when it is there. If it fails, `/ready` names the package, and the triggers and the waiting deliveries stay until it works.
+- **A step sees only the connection that it names.** No other piece shares its isolate. The server writes nothing that a piece prints into the log, because it could be the token of a connection.
+- **A piece reaches only [public hosts](#the-network-of-a-package)**, and `workflowLimits.allowAddresses` and the `allowAddresses` of a package have no effect. Limit it further with `extensionNetwork`.
+- **Three steps with a piece work at the same time**, also in one package. The others wait for a place as long as a step may take. A step that calls another workflow and waits for its answer keeps its place.
+- **If a step with an effect outside is lost**, for example because the object ended before the answer came, its run fails with the status `INDETERMINATE` for this step. The server never sends such a call twice. [Say what happened](operations.md#settle-a-step-whose-outcome-is-unknown), and run it again.
+- **A trigger that polls wakes the object each time**, by default every minute. Set `pollEverySeconds` higher if you do not need that, because the platform counts the time.
+
+A sign-in with OAuth ends at `/workflows/oauth/callback` of `server.publicUrl`. Register this address at the provider. A [connection document](operations.md#sign-in-with-oauth2) needs nothing else. An app of the settings names a secret of the Worker in place of its file, and the secret has the same JSON:
+
+```json
+"workflowOauth": { "apps": [{ "id": "mail", "clients": { "web": "MAIL_CLIENT" } }], "connections": [] }
+```
+
+`ph-rs cloud deploy` tells when the secret is missing. The tokens are encrypted in the database.
+
 ## Install a package
 
 An administrator installs a package from a registry with one command. This needs no new deployment and no restart:
@@ -290,7 +318,7 @@ mutation { Packages { installPackage(name: "@team/boards") { package { name vers
 - **Only an administrator of the server can upload a package**, as for `installPackage`. A caller without a sign-in or without this right gets status 403. The server checks the right again after the last byte, and when the package starts.
 - **An upload starts nothing.** The package runs after `installPackage`. The answer of the upload is the name, the version, the digest and the types of the package. `reloadPackages` lists the last upload of each name.
 - **The server checks the digest of each file while the bytes arrive.** It refuses a wrong archive with status 400 and the reason, and deletes the files that it stored for it. It checks everything again each time that it reads a package.
-- **A package that needs Node is refused at once**, with the reason: a model that runs only in Node, a workflow piece, a plugin, or a file that its manifest marks for Node.
+- **A package that needs Node is refused at once**, with the reason: a model that runs only in Node, a plugin, or a file that its manifest marks for Node.
 - **If the server ends** during the upload or before `installPackage`, the old state stays. Send the archive again.
 - **An update** is another upload and another `installPackage`. The old version runs until then, and also if the new one does not start.
 - **After `uninstallPackage`, the documents of the package are read-only.** A native server refuses this while documents use the models. The last upload stays, so you can install it again, and then edit the documents. `node.strictModels` refuses to remove a package that documents use.
@@ -302,7 +330,7 @@ If the bucket does not answer when the object starts, the server runs without th
 
 ## Code of packages
 
-Subgraphs, HTTP routes, webhooks, processors and jobs of a package run in a [Dynamic Worker](https://developers.cloudflare.com/dynamic-workers/), an isolate that the platform loads while the server runs. [The members that code can use](packages.md#what-package-code-can-use) are the ones of a native server, and the same tests check both. The code also has the same rights: a call of the server gets the ones of its request, and work without a request the ones of the package.
+Subgraphs, HTTP routes, webhooks, processors, jobs and [workflow pieces](#pieces-of-workflows) of a package run in a [Dynamic Worker](https://developers.cloudflare.com/dynamic-workers/), an isolate that the platform loads while the server runs. [The members that code can use](packages.md#what-package-code-can-use) are the ones of a native server, and the same tests check both. The code also has the same rights: a call of the server gets the ones of its request, and work without a request the ones of the package.
 
 - **The Worker needs the binding `LOADER`** and the class `Gateway` as an export of its main module. The build has both.
 - **Each entry must be a bundled JavaScript module** with all that it imports. A source in TypeScript does not run. `ph-rs package bundle` and `ph-rs install --url` make such modules, and add the libraries of the next item.
@@ -313,7 +341,7 @@ Subgraphs, HTTP routes, webhooks, processors and jobs of a package run in a [Dyn
 
 These need Node or a database, and the server leaves them out with the reason:
 
-- Workflow pieces and plugins.
+- Plugins.
 - Entries that use modules of Node that an isolate does not have, for example `node:child_process`.
 - Subgraphs and processors with [tables](packages.md#store-tables).
 
@@ -325,7 +353,7 @@ The object never waits for the code of a package. When it meets code for the fir
 
 A package that cannot start does not stop the server or other packages. **`/ready` names what is missing and still answers 200**, and the log has the reason:
 
-- A subgraph that fails is left out, and the rest of its package runs. If a processor or a job fails, all code of the package is set aside.
+- A subgraph that fails is left out, and the rest of its package runs. If a processor, a job or a piece fails, all code of the package is set aside.
 - A start may take 20 seconds.
 - The database keeps the failure, and the server does not try the code again before a pause is over. This is 5 seconds after the first failure, and it doubles up to half an hour. The next try then comes with the alarm or with a later start of the object. Other files of the package are tried at once.
 - The documents of a package that cannot be read or checked are read-only, as after an uninstall. [The server tries it again](#install-a-package) by itself.
@@ -353,7 +381,7 @@ A package that cannot start does not stop the server or other packages. **`/read
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The MCP route, the Connect site, metrics at an address of their own, traces and error reports.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
-- Code of packages that needs Node or [tables](packages.md#store-tables), workflow pieces, plugins, and models that cannot run in QuickJS.
+- Code of packages that needs Node or [tables](packages.md#store-tables), plugins, and models that cannot run in QuickJS.
 - Commands of `ph-rs` that open a data directory, and with them the backup.
 
 ## Size and speed
@@ -364,7 +392,7 @@ The build fails if the size with gzip is more than 10% above the one in [numbers
 
 | Part | Size | With gzip |
 | --- | --- | --- |
-| The program | 19.7 MB | 7.2 MB |
+| The program | 19.8 MB | 7.2 MB |
 | The engine of JavaScript | 1.4 MB | 0.5 MB |
 | `worker.js` | 0.04 MB | 0.01 MB |
 
@@ -418,6 +446,7 @@ The other tests look inside the object:
 - [crash.mjs](../crates/ph-worker/tests/crash.mjs) kills the process 20 times while edits arrive, and 200 times each night. No accepted edit is lost, and none is there twice.
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
 - [workflows.mjs](../crates/ph-worker/tests/workflows.mjs) runs a schedule without a request, a run with a delay over five kills, the page of an approval after a sleep, and requests that wait for their run. Some of these tests run with a faster clock.
+- [pieces.mjs](../crates/ph-worker/tests/pieces.mjs) runs a trigger that polls over a sleep and kills, ends the object during calls with an effect outside, and signs in to a provider that the test plays. [Another script](../interop/pieces.mjs) runs [published pieces](packages.md#pieces-in-a-worker). It needs the network, so CI does not run it.
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
 - [push.mjs](../crates/ph-worker/tests/push.mjs) sends a large push from a TypeScript peer, ends the object in the middle of it and after its answer, and sends ten large pushes at once. Give it the number of edits and the size of each one for more than its 3 MB.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.

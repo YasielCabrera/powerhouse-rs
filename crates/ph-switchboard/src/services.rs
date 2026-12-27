@@ -7,6 +7,7 @@ use crate::{
     exports::{self, Export, Started},
     failures::Failures,
     fleet, inspection, metrics, package_http, packages,
+    pieces::Pieces,
     place::{Code, Parts, Place},
     plugins::{Hook, Pipeline, Plugin},
     provision::{self, Provision},
@@ -474,6 +475,7 @@ impl Installation {
             scopes.push(Scope::new(ai::PACKAGE, gateway));
         }
         let mut workflow_nodes = vec![];
+        let mut piece_host = None;
         if has_flows {
             ensure!(
                 !host.read_settings(|auth| auth.is_supreme_admin(None))?
@@ -518,6 +520,9 @@ impl Installation {
             if config.workflow_documents {
                 setup = setup.documents(host.clone());
             }
+            if provision.hosted() {
+                setup = setup.changing_pieces();
+            }
             for (entry, options) in pieces {
                 setup = setup.piece(entry, options, piece_access.clone()).await?;
             }
@@ -531,6 +536,7 @@ impl Installation {
             if config.workflow_oauth.is_some() || config.workflow_documents {
                 let mut settings = config.workflow_oauth.clone().unwrap_or_default();
                 settings.keep_clients = config.node.stores_identity();
+                settings.clients = place.oauth_clients();
                 let manager = workflow::oauth::Manager::open(
                     settings,
                     reactor.store().clone(),
@@ -549,6 +555,10 @@ impl Installation {
                 })?;
             }
             workflow_engine = Some(engine.clone());
+            piece_host = provision.hosted().then(|| {
+                let limits = config.workflow_limits.clone();
+                Pieces::new(engine.clone(), piece_access.clone(), limits)
+            });
             workflow_nodes.extend(engine.piece_workers());
             processors.extend(engine.document_triggers().await?);
             let graph = workflow::RuntimeGraph::new(
@@ -639,7 +649,9 @@ impl Installation {
         let fixed = fixed
             .filter(|package| !provision.hosted() && !runtime.manager.replaceable(&package.name));
         let fixed = fixed.cloned().collect();
-        for (package, started) in Box::pin(exports::start_all(&provision, &host, fixed)).await? {
+        for (package, started) in
+            Box::pin(exports::start_all(&provision, &host, fixed, None)).await?
+        {
             let Started::Runs(started) = started else {
                 continue;
             };
@@ -656,6 +668,8 @@ impl Installation {
                         runners.push(runner);
                     }
                     Export::Job(task) => tasks.push(Arc::new(task)),
+                    // The engine has them already.
+                    Export::Piece(_) => {}
                     Export::Unsupported(kind, export) => {
                         failures.unsupported(&package.name, &kind, &export)?;
                     }
@@ -720,6 +734,7 @@ impl Installation {
             host.clone(),
             site.as_ref().and_then(|s| s.models.clone()),
             failures.clone(),
+            piece_host,
         );
         let max_body = host.limits.max_body_bytes;
         let (mut graphs, fixed) = failures

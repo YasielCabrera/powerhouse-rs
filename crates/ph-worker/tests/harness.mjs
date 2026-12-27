@@ -5,6 +5,7 @@ import { globSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { archive } from "../../../interop/archive.mjs";
 import { Worker } from "../../../interop/target.mjs";
 import { bundle, folder } from "../js/build.mjs";
 
@@ -19,6 +20,7 @@ export {
   renown,
   until,
 } from "../../../interop/target.mjs";
+export { flow, step } from "../../../interop/workflows.mjs";
 
 const out = folder(true);
 await bundle(
@@ -69,10 +71,40 @@ export class Host extends Worker {
       }
     });
   }
+  /** How often the log has this line. */
+  count(line) {
+    return this.server.log().split(`${line}\n`).length - 1;
+  }
   usage(object) {
     return this.json("/test/usage", { object });
   }
 }
+
+/** A package with one file. Each part has its kind, export and options. */
+export function pack(name, source, ...parts) {
+  const path = "code.mjs";
+  const extensions = parts.map(([kind, name, options = {}]) => ({
+    ...{ kind, export: name, path, options },
+  }));
+  const { files } = archive(name, { [path]: source }, { extensions });
+  const encoded = files.map(([path, bytes]) => [
+    path,
+    Buffer.from(bytes).toString("base64"),
+  ]);
+  const [[, manifest], ...rest] = encoded;
+  return { manifest, files: Object.fromEntries(rest) };
+}
+
+/** From now on, the clock of the program runs with this factor. */
+export const clock = (factor, ahead = 0) => ({
+  TEST_CLOCK: `${Date.now()} ${Date.now() + ahead} ${factor}`,
+});
+/** The runs on the disk, the oldest one first. The server must not run. */
+export const runs = (host) =>
+  host
+    .rows("workflow.runs")
+    .map(({ payload }) => JSON.parse(payload).run)
+    .sort((a, b) => a.firedAt - b.firedAt);
 
 const failures = [];
 export async function check(name, settings, run, secrets = {}) {

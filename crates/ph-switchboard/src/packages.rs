@@ -6,6 +6,7 @@ use crate::{
     failures::Failures,
     late::Late,
     package_http,
+    pieces::Pieces,
     provision::Provision,
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -16,6 +17,7 @@ use ph_packages::VerifiedPackage;
 use ph_runtime::{self as runtime, Runtime};
 use ph_sdk as sdk;
 use ph_wire::Fault;
+use ph_workflow::Piece;
 use runtime::{Approval, Approved, PackageChange, PackageManager};
 use serde_json::{Value, json};
 use std::{
@@ -35,6 +37,8 @@ struct Running {
     nodes: Vec<Node>,
     graphs: Vec<NodeGraph>,
     names: BTreeSet<String>,
+    /// The workflows get them when the package runs.
+    pieces: Vec<Piece>,
 }
 impl Running {
     /// The work waits until the package is ready.
@@ -46,6 +50,7 @@ impl Running {
             nodes: vec![],
             graphs: vec![],
             names: Default::default(),
+            pieces: vec![],
         }
     }
     fn add(&mut self, task: Arc<dyn Task>) -> Result<()> {
@@ -76,6 +81,8 @@ struct State {
     /// What the settings approved at the start, for a server without files.
     approved: Vec<Approved>,
     provision: Provision,
+    /// Only on a host without processes, and with the workflow runtime.
+    pieces: Option<Pieces>,
     priority: extensions::Priority,
     api: OnceLock<WeakApi>,
     running: AtomicBool,
@@ -97,6 +104,7 @@ impl Packages {
         host: Host,
         site: Option<Arc<ph_connect::Catalog>>,
         failures: Failures,
+        pieces: Option<Pieces>,
     ) -> Self {
         Self(Arc::new(State {
             site,
@@ -112,6 +120,7 @@ impl Packages {
             timeout: config.drain(),
             models: config.server.model_graphs,
             failures,
+            pieces,
             provision,
             priority,
             api: Default::default(),
@@ -197,8 +206,12 @@ impl Packages {
         result
     }
     async fn stage(&self, package: Arc<VerifiedPackage>, failures: &Failures) -> Result<Running> {
-        supports_live(&package)?;
-        let started = exports::start(&self.0.provision, &self.0.host, &package).await?;
+        let state = &self.0;
+        if !state.provision.hosted() {
+            supports_live(&package)?;
+        }
+        let pieces = state.pieces.as_ref();
+        let started = exports::start(&state.provision, &state.host, &package, pieces).await?;
         self.mount(package, started, failures).await
     }
     /// Prepare what the started exports of a package do in the server.
@@ -224,6 +237,7 @@ impl Packages {
                     running.runners.push(runner);
                 }
                 Export::Job(task) => running.add(Arc::new(task))?,
+                Export::Piece(piece) => running.pieces.push(*piece),
                 Export::Unsupported(kind, export) => {
                     failures.unsupported(&package.name, &kind, &export)?;
                 }
@@ -241,6 +255,9 @@ impl Packages {
                     .is_none_or(|p| p.is_disjoint(&running.names)),
             "duplicate package worker"
         );
+        if let Some(pieces) = &self.0.pieces {
+            pieces.check(&package.name, &running.pieces)?;
+        }
         let graphs = std::mem::take(&mut running.graphs);
         let max_body = host.limits.max_body_bytes;
         let (graphs, http) = failures
@@ -271,13 +288,17 @@ impl Packages {
             }
         }
         let failures = &self.0.failures;
-        let started = exports::start_all(&self.0.provision, &self.0.host, packages);
+        let pieces = self.0.pieces.as_ref();
+        let started = exports::start_all(&self.0.provision, &self.0.host, packages, pieces);
         for (p, started) in Box::pin(started).await? {
             let mounted = match started {
                 Started::Runs(started) => self.mount(p.clone(), started, failures).await,
                 Started::Fails(error) => Err(error),
                 Started::Later => {
                     self.0.host.omitted.wait(&p.name);
+                    if let Some(pieces) = pieces {
+                        pieces.wait(&p);
+                    }
                     self.waiting().push(p);
                     continue;
                 }
@@ -286,14 +307,34 @@ impl Packages {
                 Ok(running) => running,
                 Err(error) if hosted => {
                     failures.set_aside(&p.name, error)?;
+                    if let Some(pieces) = pieces {
+                        pieces.set_aside(&p);
+                    }
                     continue;
                 }
                 Err(error) => return Err(error),
             };
+            self.publish_pieces(&p.name, &mut running);
             graphs.append(&mut running.graphs);
             self.active().insert(p.name.clone(), running);
         }
+        if let Some(pieces) = pieces {
+            for aside in self.manager().aside() {
+                pieces.unknown(&aside);
+            }
+            pieces.report();
+        }
         Ok(graphs)
+    }
+    /// The workflows use the pieces of this package, and no older ones of it.
+    fn publish_pieces(&self, package: &str, running: &mut Running) {
+        let next = std::mem::take(&mut running.pieces);
+        if let Some(pieces) = &self.0.pieces
+            && let Err(error) = pieces.replace(package, next)
+        {
+            // They fitted a moment ago.
+            tracing::error!("the pieces of {package} do not run: {error:#}");
+        }
     }
     fn waiting(&self) -> std::sync::MutexGuard<'_, Vec<Arc<VerifiedPackage>>> {
         self.0.waiting.lock().unwrap_or_else(|e| e.into_inner())
@@ -322,7 +363,13 @@ impl Packages {
         }
         let state = &self.0;
         // Code that hangs must not hold up the other packages.
-        let started = exports::start(&state.provision, &state.host, package).await?;
+        let started = exports::start(
+            &state.provision,
+            &state.host,
+            package,
+            state.pieces.as_ref(),
+        )
+        .await?;
         let _serial = state.changes.lock().await;
         self.open()?;
         if !self.waits(package) {
@@ -351,14 +398,21 @@ impl Packages {
             state.host.limits.max_body_bytes,
         )?);
         running.service.release();
+        self.publish_pieces(&package.name, &mut running);
         self.active().insert(package.name.clone(), running);
+        if let Some(pieces) = &state.pieces {
+            pieces.report();
+        }
         Ok(())
     }
     /// The code of this package did not start.
-    pub fn set_aside(&self, package: &str, error: anyhow::Error) {
-        self.0.host.omitted.forget(package);
+    pub fn set_aside(&self, package: &VerifiedPackage, error: anyhow::Error) {
+        self.0.host.omitted.forget(&package.name);
         // It cannot fail, because the server runs.
-        let _ = self.0.failures.running().set_aside(package, error);
+        let _ = self.0.failures.running().set_aside(&package.name, error);
+        if let Some(pieces) = &self.0.pieces {
+            pieces.set_aside(package);
+        }
     }
     fn api(&self) -> Result<Api> {
         let api = self.0.api.get().and_then(WeakApi::upgrade);
@@ -531,7 +585,7 @@ impl Packages {
             match models.await {
                 Ok(Some(package)) => {
                     if let Err(error) = Box::pin(self.start_late(&package)).await {
-                        self.set_aside(&name, error);
+                        self.set_aside(&package, error);
                     }
                     tracing::info!("the package {name} runs again");
                 }
@@ -632,17 +686,26 @@ impl Packages {
         };
         let schema = self.routes(&change, next.as_ref())?;
         let mut stopped = None;
+        let mut gone = Running::new(self.0.provision.background.clone());
         let info = change
             .commit(&self.0.reactor, authorize, || {
                 let mut active = self.active();
                 schema.publish();
                 stopped = active.remove(&name);
+                let mut next = next;
+                match &mut next {
+                    Some(next) => self.publish_pieces(&name, next),
+                    None => self.publish_pieces(&name, &mut gone),
+                }
                 if let Some(running) = next {
                     active.insert(name.clone(), running);
                 }
             })
             .await?;
         self.0.host.omitted.forget(&name);
+        if let Some(pieces) = &self.0.pieces {
+            pieces.report();
+        }
         if let Some(old) = stopped
             && let Err(e) = old.stop(self.0.timeout).await
         {
@@ -674,7 +737,8 @@ fn supports_live(package: &VerifiedPackage) -> Result<()> {
     );
     Ok(())
 }
-/// The workflow engine and the plugin hooks exist only from the start on.
+/// On a computer, the pieces of the workflow engine and the plugin hooks exist
+/// only from the start on.
 pub fn starts_live(package: &VerifiedPackage) -> bool {
     let mut kinds = package.extensions.iter().map(|e| e.kind.as_str());
     !kinds.any(|kind| matches!(kind, "piece" | "plugin"))

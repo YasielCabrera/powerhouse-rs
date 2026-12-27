@@ -47,7 +47,12 @@ impl Failures {
     }
     /// This server has nothing that could start the export.
     pub fn unsupported(&self, package: &str, kind: &str, export: &str) -> Result<()> {
-        let error = anyhow!("a {kind} needs a process of Node, which this server does not have");
+        let error = match kind {
+            "piece" => anyhow!(
+                "a piece needs the workflow runtime. That needs an administrator, a policy other than OPEN, and workflowDocuments or workflowRuntime"
+            ),
+            _ => anyhow!("a {kind} needs a process of Node, which this server does not have"),
+        };
         if self.strict {
             return Err(error.context(format!("{kind} {export} of {package}")));
         }

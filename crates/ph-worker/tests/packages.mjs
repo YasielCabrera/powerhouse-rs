@@ -2,13 +2,12 @@
 //   node crates/ph-worker/js/build.mjs --examples
 //   node crates/ph-worker/tests/packages.mjs [part of the name of a check]
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { createClient as eventStreams } from "graphql-sse";
 import { createClient as webSockets } from "graphql-ws";
-import { check as checked, finish, OPEN, until } from "./harness.mjs";
+import { check as checked, finish, OPEN, pack, until } from "./harness.mjs";
 
 process.setMaxListeners(30);
 const only = process.argv[2];
@@ -17,28 +16,6 @@ const check = (name, ...rest) => {
   if (!only || name.includes(only)) checks.push(() => checked(name, ...rest));
 };
 
-/** A package with one file. Each part has its kind, export and options. */
-function pack(name, source, ...parts) {
-  const encode = (text) => Buffer.from(text).toString("base64");
-  const path = "code.mjs";
-  const sha256 = createHash("sha256").update(source).digest("hex");
-  const manifest = {
-    formatVersion: 1,
-    hostApi: 1,
-    name,
-    artifacts: [{ path, sha256 }],
-    extensions: parts.map(([kind, name, options = {}]) => ({
-      kind,
-      export: name,
-      path,
-      options,
-    })),
-  };
-  return {
-    manifest: encode(JSON.stringify(manifest)),
-    files: { [path]: encode(source) },
-  };
-}
 /** What `/ready` says, as soon as the code of each package has started. */
 async function started(host) {
   let text;
@@ -445,7 +422,7 @@ check("Packages that cannot run", OPEN, async (host) => {
     assert.match(text, new RegExp(`@team/${name}`));
   assert(!/@team\/(works|disk)/.test(text), text);
   const log = host.server.log();
-  for (const reason of ["digest mismatch", "no luck", "a process of Node"])
+  for (const reason of ["digest mismatch", "no luck", "the workflow runtime"])
     assert(log.includes(reason), log);
   // The next start knows what failed a moment ago, and does not try it again.
   await host.restart();
