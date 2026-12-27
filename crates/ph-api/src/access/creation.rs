@@ -347,13 +347,14 @@ impl Host {
                     continue;
                 }
                 let Err(error) = self.apply_creation(&row.key).await else {
+                    self.permissions.hidden()?.left.remove(&row.key);
                     continue;
                 };
                 if is_outage(&error) {
                     return Err(error);
                 }
                 tracing::error!(document = %row.key, "the document stays hidden, because its owner could not be recorded: {error:#}");
-                self.hide_id(&row.key)?;
+                self.permissions.hidden()?.left.insert(row.key);
             }
         }
         Ok(())

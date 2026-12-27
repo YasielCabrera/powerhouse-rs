@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ph_model::ModelError;
 use ph_rt::time::Instant;
 use ph_signing::SignatureError;
-use ph_store::{Commit, Entry, StoreError};
+use ph_store::{Commit, StoreError};
 use ph_wire::Fault;
 use ph_wire::{parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
@@ -451,6 +451,7 @@ impl Reactor {
         inputs: Vec<Input>,
         ids: Option<Vec<String>>,
     ) -> Result<Vec<WriteHandle>> {
+        self.settle_held().await?;
         let _admission = self.0.model_gate.read().await;
         let ahead = self.ahead();
         let handles = ahead.reserve(inputs, ids).await?;
@@ -627,7 +628,7 @@ impl Reactor {
     }
 
     /// Run the queue until it is empty, blocked or waits for a retry.
-    async fn run_ready(&self, key: &DocumentKey) -> Result<(usize, Option<Duration>)> {
+    pub(crate) async fn run_ready(&self, key: &DocumentKey) -> Result<(usize, Option<Duration>)> {
         let ahead = self.ahead();
         let ran = ahead.run_turns(key).await;
         ahead.settle().await?;
@@ -759,6 +760,13 @@ impl Reactor {
             }
             job.notify(self);
         }
+        // With several processes, the topic of the permissions does this.
+        let receipt = input.creation.as_ref().and_then(|c| c.receipt.as_ref());
+        let created = receipt.filter(|_| !self.shares()).map(|_| &job.document_id);
+        let created = created.cloned();
+        if let Some(document) = &created {
+            self.hide_creation(document)?;
+        }
         let started = Instant::now();
         let worker = self.0.scheduler.worker();
         let mut batch = Commit::default();
@@ -836,6 +844,9 @@ impl Reactor {
             }
             stored => stored?,
         };
+        if let Some(document) = &created {
+            self.adopt_creation(document).await;
+        }
         if let Some(generation) = followed {
             for (last, head) in made {
                 let kept = Arc::new(Kept::new(head));
@@ -987,120 +998,4 @@ impl Reactor {
         });
         Ok(Turn::Later(job.pause().unwrap_or_default()))
     }
-
-    /// Run all unfinished jobs in dependency order, including pending
-    /// projections from a crash between commit and publication. Jobs that wait
-    /// for another attempt go on in the background, and so do the documents
-    /// that wait for a changed group.
-    ///
-    /// With a shared store, the work can belong to another process that runs
-    /// now. Then [`Reactor::take_over`] does this for a process that ended.
-    pub async fn recover(&self) -> Result<usize> {
-        if self.shares() {
-            self.verify_profile().await?;
-            return Ok(0);
-        }
-        let (count, later) = self.run_unfinished().await?;
-        self.refresh_later().await;
-        for key in later {
-            self.start(key);
-        }
-        Ok(count)
-    }
-    /// Run what can run now, and then no more. Jobs that wait for another
-    /// attempt stay in the store for the next start.
-    pub async fn finish(&self) -> Result<usize> {
-        if self.shares() {
-            // The others go on with the rest.
-            while self.is_busy() && self.store().writable() {
-                wait(10).await;
-            }
-            self.pause_queue();
-            return Ok(0);
-        }
-        let (count, _) = self.run_unfinished().await?;
-        self.pause_queue();
-        Ok(count)
-    }
-    /// A document whose job cannot run keeps its queue, and the others go on.
-    async fn run_unfinished(&self) -> Result<(usize, Vec<DocumentKey>)> {
-        self.begin_carefully().await?;
-        let mut waiting = vec![];
-        let mut blocked = BTreeSet::new();
-        self.verify_profile().await?;
-        let mut count = 0;
-        loop {
-            if self.queue_paused() {
-                break;
-            }
-            let entries = self.entries(QUEUE).await?;
-            if entries.is_empty() {
-                break;
-            }
-            let mut progress = 0;
-            waiting.clear();
-            let mut before = Vec::with_capacity(entries.len());
-            for entry in entries {
-                before.push((entry.key.clone(), entry.revision));
-                if blocked.contains(&entry.key) {
-                    continue;
-                }
-                match self.run_first(&entry).await {
-                    Ok((ended, later)) => {
-                        progress += ended;
-                        waiting.extend(later);
-                    }
-                    Err(error) if refusal::is_passing(&error) => return Err(error),
-                    Err(error) => {
-                        report_blocked(&entry, &ph_wire::reason(&error));
-                        blocked.insert(entry.key);
-                    }
-                }
-            }
-            if progress == 0 && !waiting.is_empty() {
-                break;
-            }
-            if progress == 0 && !self.queue_paused() {
-                // A competing host or a newly woken successor may have
-                // won every turn while we were reading the queue heads.
-                let after = self.entries(QUEUE).await?;
-                let place = |e: &Entry| (e.key.clone(), e.revision);
-                if after.iter().map(place).eq(before) {
-                    for entry in after.iter().filter(|e| !blocked.contains(&e.key)) {
-                        report_blocked(entry, "it waits for another job that cannot be finished");
-                    }
-                    break;
-                }
-            }
-            count += progress;
-        }
-        if self.projections_enabled() {
-            self.project_unfinished().await?;
-        }
-        Ok((count, waiting))
-    }
-    /// Run the queue of one document. The result names the document if its next
-    /// job waits for a retry.
-    async fn run_first(&self, entry: &Entry) -> Result<(usize, Option<DocumentKey>)> {
-        let queue = Queue::deserialize(&entry.value)?;
-        let Some(first) = queue.jobs.front() else {
-            return Ok((0, None));
-        };
-        let Some(job) = self.record::<Job>(JOB, first).await?.1 else {
-            return Ok((0, None));
-        };
-        // Nothing else must wait for a retry of this document.
-        let (ended, delay) = self.run_ready(&job.key()).await?;
-        Ok((ended, delay.map(|_| job.key())))
-    }
-}
-
-/// Tell the operator which document takes no more writes, and why.
-fn report_blocked(queue: &Entry, reason: &str) {
-    let document = DocumentKey::from_storage_key(&queue.key).map(|key| key.document_id);
-    tracing::error!(
-        document = document.as_deref().unwrap_or(&queue.key),
-        job = queue.value["jobs"][0].as_str(),
-        "an accepted write cannot be finished, and the later ones of its document wait: {reason}"
-    );
 }

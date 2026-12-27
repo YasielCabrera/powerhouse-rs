@@ -1,9 +1,10 @@
 //! Restart a host whose installed models no longer fit its stored documents.
 use crate::idle;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ph_model::{Model, json};
 use ph_sdk::{
-    Action, Admission, Client, GLOBAL, ModelPolicy, Reactor, Registry, check_models, model_set,
+    Action, Admission, Client, Creation, GLOBAL, JobStatus, ModelPolicy, Reactor, Registry,
+    check_models, model_set,
 };
 
 /// Open the same store with other models, as a restart does.
@@ -87,6 +88,41 @@ async fn documents_of_a_removed_model_are_read_only_until_it_returns() -> Result
     let stored = complete.read().require(&sprint).await?;
     assert_eq!(stored.state[GLOBAL]["goal"], "second");
     complete.apply(&sprint, goal("third")).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_start_leaves_the_waiting_writes_of_many_documents() -> Result<()> {
+    let policy = ModelPolicy {
+        limit: Some(64),
+        ..Default::default()
+    };
+    let client: Client = Reactor::memory(ph_examples::registry()?)?.into();
+    check_models(client.reactor(), &policy).await?;
+    let drive = client.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let mut waiting = vec![];
+    for _ in 0..40 {
+        let reactor = client.reactor();
+        let made = Creation::default().prepare(&ph_examples::sprint()?, reactor.identity())?;
+        let accepted = reactor.accept(&made.key, made.actions, Admission::Local);
+        waiting.push(accepted.await?.id);
+    }
+
+    let reduced = restart(&client, vec![ph_examples::drive()?])?;
+    assert_eq!(check_models(reduced.reactor(), &policy).await?.held, 0);
+    // The first write comes after the search.
+    reduced.rename(&drive, "Renamed").await?;
+    assert_eq!(reduced.reactor().held_writes(), 40);
+
+    // Many held writes do not delay a start either.
+    let complete = restart(&client, vec![ph_examples::drive()?, ph_examples::sprint()?])?;
+    assert_eq!(check_models(complete.reactor(), &policy).await?.held, 0);
+    complete.reactor().recover_at_start().await?;
+    while !complete.reactor().recover_rest(64, &|| false).await? {}
+    for id in &waiting {
+        let job = complete.reactor().job(id).await?.context("no job")?;
+        assert_eq!(job.status, JobStatus::ReadReady);
+    }
     Ok(())
 }
 

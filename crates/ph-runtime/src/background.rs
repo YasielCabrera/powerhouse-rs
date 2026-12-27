@@ -1,14 +1,11 @@
 //! The work of a runtime that no request asks for.
-use crate::{Reactor, Runtime};
+use crate::{Reactor, Runtime, registry};
 use anyhow::{Result, ensure};
 use ph_identity::Authority;
 use ph_reactor::{Pruning, Sweep, TakeOver};
 use ph_rt::duty::{Budget, Duty, Next, Place};
 use std::{
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering::Relaxed},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -38,9 +35,15 @@ impl Runtime {
             Arc::new(Jobs {
                 reactor: reactor.clone(),
                 regained: Mutex::new(self.regained()),
-                behind: AtomicBool::new(false),
             }),
         ];
+        if self.unchecked {
+            duties.push(Arc::new(Models {
+                reactor: reactor.clone(),
+                check: tokio::sync::Mutex::new(Some(Default::default())),
+                examples: self.config.examples,
+            }));
+        }
         if reactor.crashes().is_some() {
             duties.push(Arc::new(Groups(reactor.clone())));
         }
@@ -128,14 +131,13 @@ impl Duty for Receipts {
     }
 }
 
-/// Runs the jobs that an outage of the store interrupted. A start has done this
-/// already, so without an outage it only tells the host to wake up as long as a
-/// job of this process waits for another attempt. A host that ended meanwhile
-/// goes on with the job when it starts.
+/// Runs the jobs that a start left, or that an outage of the store interrupted.
+/// Without them it only tells the host to wake up as long as a job of this
+/// process waits for another attempt. A host that ended meanwhile goes on with
+/// the job when it starts.
 struct Jobs {
     reactor: Reactor,
     regained: Mutex<watch::Receiver<u64>>,
-    behind: AtomicBool,
 }
 impl Jobs {
     const RETRY: Duration = Duration::from_secs(1);
@@ -152,17 +154,24 @@ impl Duty for Jobs {
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         // In one step, so that no other outage gets lost.
         let news = lock(&self.regained).borrow_and_update().has_changed();
-        if news || self.behind.swap(false, Relaxed) {
-            budget.item();
-            if let Err(e) = self.reactor.recover().await {
-                tracing::warn!(target: LOG, "accepted writes still wait after the outage: {e:#}");
-                if ph_sdk::reactor::is_outage(&e) {
-                    self.behind.store(true, Relaxed);
-                    return Ok(Next::after(Self::RETRY));
-                }
-            }
+        if news {
+            self.reactor.recover_later().await;
             // A commit without an answer can have reached the store.
             self.reactor.growth().tell();
+        }
+        // A stop of the host must not wait for the writes of many documents.
+        let stopped = || budget.stop().is_cancelled();
+        let documents = budget.page(256);
+        match self.reactor.recover_rest(documents, &stopped).await {
+            Ok(true) => {}
+            Ok(false) => {
+                budget.item();
+                return Ok(Next::Now);
+            }
+            Err(e) => {
+                tracing::warn!(target: LOG, "accepted writes still wait after the start or an outage: {e:#}");
+                return Ok(Next::after(Self::RETRY));
+            }
         }
         Ok(match self.reactor.is_busy() {
             true => Next::change_within(Self::LOOK),
@@ -175,6 +184,53 @@ impl Duty for Jobs {
             // This host has no outages.
             std::future::pending().await
         }
+    }
+}
+
+/// Reads what the check of the models at the start left. The next start then
+/// finds the models of the whole log in one record.
+struct Models {
+    reactor: Reactor,
+    /// `None` after the end.
+    check: tokio::sync::Mutex<Option<ph_sdk::ModelCheck>>,
+    examples: bool,
+}
+impl Models {
+    const RETRY: Duration = Duration::from_secs(1);
+}
+#[ph_rt::async_trait]
+impl Duty for Models {
+    fn name(&self) -> &str {
+        "powerhouse/models"
+    }
+    /// Each server tells its operator which models it lacks.
+    fn place(&self) -> Place {
+        Place::Process
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let mut check = self.check.lock().await;
+        while let Some(rest) = check.as_mut() {
+            let rows = budget.page(1024);
+            match rest.page(&self.reactor, rows).await {
+                Ok(None) => {}
+                Ok(Some(report)) => {
+                    registry::log_missing(&report, self.examples);
+                    *check = None;
+                    break;
+                }
+                // Another server can write the same record at this moment.
+                Err(e) => {
+                    tracing::warn!(target: LOG, "the search for missing models did not go on: {e:#}");
+                    return Ok(Next::after(Self::RETRY));
+                }
+            }
+            budget.item();
+            budget.rows(rows as usize);
+            if budget.spent() {
+                return Ok(Next::Now);
+            }
+        }
+        Ok(Next::Change(None))
     }
 }
 
