@@ -174,12 +174,10 @@ impl Connection {
         !self.alive() && self.place.ended_by_another(self.part).await
     }
     /// Whether it runs and works on nothing.
-    #[cfg(feature = "native")]
     pub(crate) fn idle(&self) -> bool {
         self.alive() && self.wire().routes.lock().is_empty()
     }
     /// End the process now. The token says when it has ended.
-    #[cfg(feature = "native")]
     pub(crate) fn end(&self) -> CancellationToken {
         self.wire().stop.cancel();
         self.wire().ended.clone()

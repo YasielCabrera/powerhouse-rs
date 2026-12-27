@@ -26,14 +26,14 @@ macro_rules! on_each_host {
         mod node {
             $(#[tokio::test]
             async fn $name() -> anyhow::Result<()> {
-                super::$name(crate::support::Place::Node).await
+                super::$name($crate::support::Place::Node).await
             })*
         }
         #[cfg(not(windows))]
         mod isolate {
             $(#[tokio::test]
             async fn $name() -> anyhow::Result<()> {
-                super::$name(crate::support::Place::Isolate).await
+                super::$name($crate::support::Place::Isolate).await
             })*
         }
     };
@@ -80,6 +80,10 @@ impl Place {
         let mut files = bridge.bundle(path)?;
         // Equal packages share an isolate, and two tests can have the same code.
         files.insert("source.txt".into(), path.into());
+        if kind == "piece" {
+            // Their tests use the same file, and it has a state.
+            files.insert("test.txt".into(), bridge.number().to_string());
+        }
         let entry = package(files, export, kind, options)?;
         let host = IsolateHost::new(bridge, store);
         Ok((entry.on(host.clone()), host))

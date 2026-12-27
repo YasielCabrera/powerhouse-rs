@@ -7,6 +7,7 @@
 //! A platform implements [`Isolates`]. `isolate-host.mjs` does that for a
 //! Worker, and `isolate-session.mjs` is the program inside the isolate.
 mod code;
+mod pieces;
 mod places;
 use crate::{
     ByteStream, CallScope, Code, HttpReply, NodeOptions, PackageEntry, PackageHost, Result, Value,
@@ -17,7 +18,7 @@ use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 pub use code::{IsolateCode, Module, ModuleKind, needs_node};
 use ph_api::{Events, RequestContext, SubscriptionPlace};
-use ph_model_js::{LOG_TARGET, Secrets};
+use ph_model_js::{LOG_TARGET, Output, Secrets};
 use ph_rt::time::{SystemTime, UNIX_EPOCH};
 use ph_sdk::CancellationToken;
 use ph_store::{Commit, Store};
@@ -63,6 +64,8 @@ const START: Duration = Duration::from_secs(20);
 /// failure doubles it.
 const PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// Reasons of the platform, which have nothing of the code.
+const PLATFORM: [&str; 3] = ["exceeded CPU", "exceeded memory", "did not stop a call"];
 /// The most characters of one message that needs no answer.
 const NOTE: usize = 16 * 1024;
 /// The most paths of analytics that one isolate can listen to.
@@ -120,17 +123,30 @@ impl PackageHost for IsolateHost {
             Known::Failed { failures, .. } => failures,
             _ => 0,
         };
+        let finish = |running: Running| -> Arc<dyn Code> {
+            match running.entry.kind() {
+                "piece" => Arc::new(pieces::Piece::new(running)),
+                _ => Arc::new(Local(Arc::new(running))),
+            }
+        };
+        let mut own = PackageEntry {
+            // The platform has it, and not the code.
+            network: None,
+            ..entry.clone()
+        };
+        if own.kind() == "piece" {
+            // The platform also refuses the private addresses. There are no
+            // sockets that a guard inside of the isolate could look at.
+            own = own.option("guardNetwork", json!(false));
+        }
         let mut running = Running {
+            slot: 0,
             code: Arc::new(code),
             generation: Default::default(),
             isolates: self.isolates.clone(),
             store: store.clone(),
             usage: Arc::new(Usage::new(self.places.clone())),
-            entry: PackageEntry {
-                // The platform has it, and not the code.
-                network: None,
-                ..entry.clone()
-            },
+            entry: own,
             options,
             server: server.cloned(),
             description: Value::Null,
@@ -140,7 +156,7 @@ impl PackageHost for IsolateHost {
         match known {
             Known::Works { description } => {
                 running.description = description;
-                return Ok(Arc::new(Local(Arc::new(running))));
+                return Ok(finish(running));
             }
             // Without this, a package that cannot start would wait for its next
             // try after each sleep of the server, and hold up its other parts.
@@ -173,7 +189,7 @@ impl PackageHost for IsolateHost {
             running.description = description;
         }
         running.live = Mutex::new(Some(connection));
-        Ok(Arc::new(Local(Arc::new(running))))
+        Ok(finish(running))
     }
 }
 
@@ -227,6 +243,8 @@ fn millis(at: SystemTime) -> u64 {
 }
 
 struct Running {
+    /// A piece has several isolates.
+    slot: usize,
     code: Arc<IsolateCode>,
     /// Grows when an isolate must not get another request.
     generation: Arc<AtomicU64>,
@@ -241,11 +259,47 @@ struct Running {
     closing: CancellationToken,
 }
 impl Running {
+    /// The same export in another isolate.
+    fn beside(&self, slot: usize) -> Self {
+        Self {
+            slot,
+            code: self.code.clone(),
+            generation: Default::default(),
+            isolates: self.isolates.clone(),
+            store: self.store.clone(),
+            usage: Arc::new(self.usage.beside()),
+            entry: self.entry.clone(),
+            options: self.options.clone(),
+            server: self.server.clone(),
+            description: Value::Null,
+            live: Default::default(),
+            closing: self.closing.clone(),
+        }
+    }
+    /// The next session gets another isolate, because this one can still work.
+    fn renew(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+    /// The open session, or a new one if `accepts` its description.
+    async fn connection(
+        &self,
+        accepts: impl AsyncFnOnce(Value) -> Result<()>,
+    ) -> Result<Arc<Connection>> {
+        let mut live = self.live.lock().await;
+        ensure!(!self.closing.is_cancelled(), "extension has retired");
+        if let Some(connection) = live.as_ref().filter(|live| live.alive()) {
+            return Ok(connection.clone());
+        }
+        let (connection, description) = self.connect().await?;
+        accepts(description).await?;
+        *live = Some(connection.clone());
+        Ok(connection)
+    }
     /// Open the export in its isolate, and wait for its description.
     async fn connect(&self) -> Result<(Arc<Connection>, Value)> {
         let limit = self.options.startup_timeout;
         let generation = self.generation.load(Ordering::Relaxed);
-        let code = Arc::new(self.code.session(generation));
+        let code = Arc::new(self.code.session(self.slot, generation));
         let isolate = Isolate::start(self, code)?;
         let connection = Connection::new(
             isolate.clone(),
@@ -300,20 +354,16 @@ impl Local {
     async fn connect(&self, stream: bool) -> Result<Lease> {
         let running = &self.0;
         let stay = running.usage.enter(stream).await?;
-        let mut live = running.live.lock().await;
-        ensure!(!running.closing.is_cancelled(), "extension has retired");
-        if let Some(connection) = live.as_ref().filter(|live| live.alive()) {
-            return Ok(Lease(connection.clone(), stay));
-        }
-        let (connection, description) = running.connect().await?;
-        if description != running.description {
-            Known::Nothing.write(&running.store, &running.code).await?;
-            bail!(
-                "the package describes itself in another way than before, and works again after the next start of the server"
-            );
-        }
-        *live = Some(connection.clone());
-        Ok(Lease(connection, stay))
+        let same = async |description| {
+            if description != running.description {
+                Known::Nothing.write(&running.store, &running.code).await?;
+                bail!(
+                    "the package describes itself in another way than before, and works again after the next start of the server"
+                );
+            }
+            Ok(())
+        };
+        Ok(Lease(running.connection(same).await?, stay))
     }
 }
 #[async_trait]
@@ -466,7 +516,17 @@ impl Isolate {
         );
         self.wire.routes.give(own, packet, text.len())
     }
+    /// Whether the text that the code wrote may go into the log. Such text of a
+    /// piece can have the credentials of a connection.
+    fn shows_output(&self) -> bool {
+        self.options.output != Output::Discard
+    }
     fn lost(&self, reason: &str) {
+        let platform = |text| reason.contains(text);
+        let reason = match self.shows_output() || PLATFORM.into_iter().any(platform) {
+            true => reason,
+            false => "its code or the platform ended it",
+        };
         let reason: String = self.secrets.redact(reason).chars().take(2048).collect();
         if self.wire.reason.set(reason.clone()).is_ok() && !self.wire.stop.is_cancelled() {
             let (package, extension) = (self.entry.owner(), self.entry.export());
@@ -550,6 +610,9 @@ impl IsolateEvents {
     /// Text that the code wrote with `console`.
     pub fn log(&self, level: &str, text: &str) {
         let Ok(isolate) = self.isolate() else { return };
+        if !isolate.shows_output() {
+            return;
+        }
         let (package, extension) = (isolate.entry.owner(), isolate.entry.export());
         let text = isolate.secrets.redact(text);
         for line in text.lines() {

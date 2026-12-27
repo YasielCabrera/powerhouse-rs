@@ -101,7 +101,7 @@ impl IsolateCode {
         let Some(package) = entry.package().cloned() else {
             return refuse("a folder");
         };
-        if !matches!(kind, "subgraph" | "processor" | "job") {
+        if !matches!(kind, "subgraph" | "processor" | "job" | "piece") {
             return refuse(&format!("a process, like each {kind}"));
         }
         if entry.options["database"] == "memory"
@@ -151,12 +151,16 @@ impl IsolateCode {
         })
     }
     /// The same code for a new session. An isolate of an earlier generation
-    /// does not get its requests.
-    pub(super) fn session(&self, generation: u64) -> Self {
+    /// does not get its requests. An export can have one in several places at
+    /// once.
+    pub(super) fn session(&self, slot: usize, generation: u64) -> Self {
         let mut name = self.identity.clone();
         // The platform keeps an isolate with its network.
         if let Some(hosts) = &self.network {
             name = hex::encode(Sha256::digest(format!("{name} {}", json!(hosts))));
+        }
+        if slot > 0 {
+            name = format!("{name}.{slot}-");
         }
         if generation > 0 {
             name = format!("{name}.{generation}");
