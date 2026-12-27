@@ -20,6 +20,15 @@ const DATABASE_URL: &str = "PH_EXTENSION_DATABASE_URL";
 /// restarts after a crash waits for it.
 const PROCESSOR_TIME: Duration = Duration::from_secs(20);
 
+/// Where the code of packages runs in a Worker. A native server starts processes
+/// of Node, and needs nothing of this.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Extensions {
+    /// Run the code that needs Node itself in a companion, which is another program with Node beside the Worker. Without it, a Worker refuses such code. Only a server in a Worker reads this.
+    pub companion: bool,
+}
+
 /// What a process of package code can use. An absent value has a default.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]

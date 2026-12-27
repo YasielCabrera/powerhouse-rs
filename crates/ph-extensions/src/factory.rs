@@ -30,6 +30,9 @@ impl FactoryHost for Native<'_> {
     fn batch_bytes(&self) -> usize {
         self.worker.max_frame_bytes() / 2
     }
+    fn on_demand(&self) -> Option<String> {
+        self.worker.on_demand()
+    }
     async fn ready(&self) -> Result<()> {
         self.worker.start().await
     }

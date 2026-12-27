@@ -137,9 +137,10 @@ impl PackageManifest {
             missing: vec![],
         }
     }
-    /// The parts that only a server with Node can run, with the reason. A
-    /// server must still look for itself when it starts the code.
-    pub fn needs_node(&self) -> Vec<String> {
+    /// The parts that only a server with Node can run, with the reason. With a
+    /// `companion`, these are the ones that it does not run either. A server
+    /// must still look for itself when it starts the code.
+    pub fn needs_node(&self, companion: bool) -> Vec<String> {
         let models = self.models.iter().filter_map(|binding| match binding {
             Binding::Node { path, .. } => Some(format!(
                 "the models in {path} need Node. Bundle them for QuickJS with `ph-rs package bundle --models`"
@@ -155,7 +156,7 @@ impl PackageManifest {
                 return Some(format!("{part} needs a database for its tables"));
             }
             let bundle = self.bundles.get(&entry.path)?;
-            (bundle.runs == Runs::Node)
+            (bundle.runs == Runs::Node && !companion)
                 .then(|| format!("{part} needs Node ({})", bundle.node.join(", ")))
         });
         models.chain(entries).collect()

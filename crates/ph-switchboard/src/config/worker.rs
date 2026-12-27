@@ -29,7 +29,12 @@ use Mark::*;
 const OBJECT: &str = "the documents are in the database of the object";
 const ONE_THREAD: &str = "an object has one thread";
 const NO_NODE: &str = "it needs a process of Node, which a Worker does not have";
-const MEMORY: &str = "the platform gives 128 MB to each part of a package";
+const MEMORY: &str = "the platform gives 128 MB to each part of a package. This counts only for a companion, see `extensions.companion`";
+/// These have a meaning in a companion.
+const PROCESSES: [&str; 2] = [
+    "extensionLimits.workerMemoryMb",
+    "workflowLimits.workerMemoryMb",
+];
 const NO_TABLES: &str = "the code of packages has no database for tables in a Worker yet";
 const NO_FILES: &str = "a Worker has no files. Upload the package to the server instead";
 const BUCKET: &str = "the files are in the R2 bucket with the binding PH_ATTACHMENTS";
@@ -166,6 +171,8 @@ pub(super) fn marked() -> impl Iterator<Item = &'static str> {
 /// What the settings have that does not work.
 #[derive(Default)]
 struct Found {
+    /// A companion runs some of the packages.
+    companion: bool,
     warnings: Vec<String>,
     refused: Vec<String>,
 }
@@ -184,7 +191,8 @@ impl Found {
         if off || Some(&*value) == usual {
             return true;
         }
-        match (exact(name), value) {
+        let mark = exact(name).filter(|_| !(self.companion && PROCESSES.contains(&name)));
+        match (mark, value) {
             (Some(NoMeaning(why)), _) => {
                 let warning = format!("{name} has no effect in a Worker: {why}");
                 self.warnings.push(warning);
@@ -246,7 +254,10 @@ impl Config {
         // This also finds names and values that no server knows.
         let _: Config = serde_json::from_str(text)?;
         let mut given: Value = serde_json::from_str(text)?;
-        let mut found = Found::default();
+        let mut found = Found {
+            companion: given["extensions"]["companion"] == true,
+            ..Default::default()
+        };
         found.look(
             "",
             &mut given,

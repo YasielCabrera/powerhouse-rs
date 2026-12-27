@@ -6,9 +6,10 @@ use futures::StreamExt;
 use ph_api::{ApiBuilder, Host, Identity};
 use ph_extensions::{
     ByteStream, Node, NodeGraph, NodeOptions, NodeTask, Value,
-    isolate::{IsolateCode, IsolateEvents, IsolateHost, IsolatePort, Isolates},
+    isolate::{Companion, IsolateCode, IsolateEvents, IsolateHost, IsolatePort, Isolates},
     json,
 };
+use ph_packages::Runs;
 use ph_rt::{
     duty::{Budget, Duty, Next},
     time::SystemTime,
@@ -278,7 +279,7 @@ async fn an_export_starts_from_its_description_before_isolates_can_run() -> Resu
     let host = host()?;
     let isolate = |path: &str| {
         let store = host.reactor.store().clone();
-        Place::isolate(path, "Count", "subgraph", json!({}), store)
+        Place::Isolate.isolate(path, "Count", "subgraph", json!({}), store)
     };
     let (entry, isolates) = isolate(&path)?;
     let open = |entry: PackageEntry| NodeGraph::open_with(entry, limit.clone(), Some(host.clone()));
@@ -306,7 +307,8 @@ async fn an_export_that_failed_waits_for_its_next_try() -> Result<()> {
     let limit = options(Duration::from_secs(10));
     let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
     let (_folder, path) = write(r#"throw Error("no luck");"#)?;
-    let (entry, isolates) = Place::isolate(&path, "Count", "subgraph", json!({}), store.clone())?;
+    let (entry, isolates) =
+        Place::Isolate.isolate(&path, "Count", "subgraph", json!({}), store.clone())?;
     isolates.begin();
     let open = async |entry: PackageEntry| {
         let error = NodeGraph::open(entry, limit.clone()).await.err();
@@ -314,7 +316,7 @@ async fn an_export_that_failed_waits_for_its_next_try() -> Result<()> {
     };
     ensure!(open(entry).await?.to_string().contains("no luck"));
     // The next start knows the reason and need not wait for the code.
-    let again = || Place::isolate(&path, "Count", "subgraph", json!({}), store.clone());
+    let again = || Place::Isolate.isolate(&path, "Count", "subgraph", json!({}), store.clone());
     let error = open(again()?.0).await?.to_string();
     ensure!(
         error.contains("no luck") && error.contains("tries it again"),
@@ -405,9 +407,10 @@ impl IsolatePort for Shared {
 async fn a_request_can_only_use_its_own_rights() -> Result<()> {
     let platform = Arc::new(Platform::default());
     let files = [("entry.js".to_owned(), "export {};".to_owned())];
-    let entry = package(files.into(), "Test", "subgraph", json!({}))?;
+    let entry = package(files.into(), Runs::Isolate, "Test", "subgraph", json!({}))?;
     let isolates = IsolateHost::new(
         Arc::new(Shared(platform.clone())),
+        Companion::Off,
         Arc::new(ph_store::MemoryStore::default()),
     );
     isolates.begin();

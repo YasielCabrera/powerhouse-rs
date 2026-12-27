@@ -147,6 +147,10 @@ impl Connection {
     pub(crate) fn alive(&self) -> bool {
         self.wire().alive()
     }
+    /// Its place ended, and the host did not want that.
+    pub(crate) fn failed(&self) -> bool {
+        !self.alive() && self.wire().reason.get().is_some()
+    }
     /// Its place has ended.
     #[cfg(feature = "native")]
     pub(crate) async fn place_ended(&self) {

@@ -57,7 +57,7 @@ pub use ph_sdk as sdk;
 pub use ph_secrets as secrets;
 pub use ph_workflow as workflow;
 pub use place::{Parts, Variables};
-pub use provision::ExtensionLimits;
+pub use provision::{ExtensionLimits, Extensions};
 pub use reports::{Number, Reports, Route};
 #[cfg(feature = "native")]
 pub use server::{App, Builder, Switchboard, log};

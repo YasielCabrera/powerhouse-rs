@@ -107,6 +107,8 @@ The Worker reads these bindings:
 | --- | --- | --- |
 | `SWITCHBOARD` | Durable Object namespace | The class `Switchboard`, with SQLite |
 | `LOADER` | Worker Loader | Optional. Loads [the code of packages](#code-of-packages). Without it, a package has only its models |
+| `COMPANION` | Service | Optional. Leads to [the companion](#code-that-needs-node), which runs code that needs Node. Only with `extensions.companion` |
+| `PH_COMPANION_TOKEN` | Secret | Required with `COMPANION`. The token of this start of the companion |
 | `PH_CONFIG` | JSON | The settings, with the names of a [settings file](settings.md) |
 | `PH_SWITCHBOARD_PUBLIC_URL` | Text | The address for the clients. It wins over `server.publicUrl` |
 | `ADMINS` | Text | The administrators, with commas. It wins over `authorization.admins` |
@@ -486,10 +488,23 @@ Subgraphs, HTTP routes, webhooks, processors, jobs and [workflow pieces](#pieces
 These need Node or a database, and the server leaves them out with the reason:
 
 - Plugins.
-- Entries that use modules of Node that an isolate does not have, for example `node:child_process`.
+- Entries that use modules of Node that an isolate does not have, for example `node:child_process`. [A companion](#code-that-needs-node) runs them.
 - Subgraphs and processors with [tables](packages.md#store-tables).
 
 `getDocumentModelModule` throws an error, because an isolate cannot wait for an answer inside a function that is not asynchronous. Import the model from the package, or send actions.
+
+### Code that needs Node
+
+An entry that the bundler marked with `"runs": "node"`, or that imports a module that an isolate does not have, can run in a companion: the program `ph-extension-host`, which starts a process of Node for each part. [Run code that needs Node beside a Worker](operations.md#run-code-that-needs-node-beside-a-worker) has the commands. **Set `extensions.companion` to `true`, or the server refuses such code and starts nothing.** Every other entry stays in its isolate.
+
+- **Only a call opens the connection.** Ten seconds after the last one the processes end, and then the connection. A start of the server, a look at `/ready` and an alarm without work for the package do not open it. An edit opens it if a package there has processors, because only its code knows which documents they want. So does a start with other code of the package, or while a processor still has something to get, such as a deletion that failed. The next call begins with new variables, so keep data in documents. A listener of `subscribeToSource` also ends with its process.
+- **If the companion ends during a call**, a query gets an error, and the next one works. A step of a workflow is [`INDETERMINATE`](operations.md#settle-a-step-whose-outcome-is-unknown), because it can have done its work.
+- The companion has nothing of the server: no key, no secret and no document. It gets the files of a package by their digest and checks them, the variables of the package when its process starts, and the connection of a piece only with its call.
+- The rights of a call, the eight places, the limits of time and the 8 MiB for one message are the ones of an isolate. `extensionLimits.workerMemoryMb` and `workflowLimits.workerMemoryMb` count here.
+- **`extensionNetwork` is weaker here than in an isolate.** It stops the usual requests of Node, and the code can go around it, as on a [native server](operations.md#limit-the-network-of-a-package). Pieces also cannot reach private addresses in the usual way.
+- The code of all packages runs as one user of the companion, as on a native server. Install only packages that you trust.
+
+If the setting is on and the deployment has no companion, `/ready` says so.
 
 ### Start of a package
 
@@ -575,7 +590,8 @@ The server works without them, and only their downloads fail until you have copi
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The Connect site.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
-- Code of packages that needs Node or [tables](packages.md#store-tables), plugins, and models that cannot run in QuickJS.
+- A container for the companion. [Code that needs Node](#code-that-needs-node) works beside a Worker on your computer, but `ph-rs cloud` does not deploy a companion yet.
+- Code of packages with [tables](packages.md#store-tables), plugins, and models that cannot run in QuickJS.
 - Other commands of `ph-rs` that open a data directory. `doctor`, `compact`, `rebuild` and `processors` work with [`--url`](operations.md#maintain-a-running-server). For the others, [move the store to your computer](#back-up-and-move-a-store).
 
 ## Size and speed
@@ -659,7 +675,8 @@ The other tests look inside the object:
 - [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server.
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.
 - [packages.mjs](../crates/ph-worker/tests/packages.mjs) runs the code of 12 packages at once, and packages that cannot start. It checks what a package can reach, with and without `extensionNetwork`, a call that never ends, jobs and processors after a restart, and subscriptions that keep the object awake.
+- [companion.mjs](../crates/ph-worker/tests/companion.mjs) runs code that needs Node in a companion on the same computer. It kills the companion during a query and during a step, ends the object during a step, and counts the connections: none without the setting, and none without work.
 - [uploads.mjs](../crates/ph-worker/tests/uploads.mjs) uploads, installs and removes a package. It ends the server in the middle of the upload and before the installation, and sends wrong archives.
 - [cloud.mjs](../crates/ph-worker/tests/cloud.mjs) packs the Worker, and runs `ph-rs cloud init`, `dev` and `deploy --dry-run` and the template with the real `wrangler`. This one needs the npm registry.
 
-The [tests of ph-extensions](../crates/ph-extensions/tests) run the same packages in processes of Node and in isolates of `workerd`. They need no build of the Worker.
+The [tests of ph-extensions](../crates/ph-extensions/tests) run the same packages in processes of Node, in isolates of `workerd` and in the companion. They need no build of the Worker.

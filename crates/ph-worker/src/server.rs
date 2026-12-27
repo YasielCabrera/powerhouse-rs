@@ -21,7 +21,7 @@ use js_sys::{Array, Function, Reflect};
 use ph_api::Large;
 use ph_api::socket::{ByHost, Connection, Events};
 use ph_attachments::{Order, Report, Service};
-use ph_extensions::Output;
+use ph_extensions::{Output, isolate::Companion};
 use ph_rt::{
     duty::{Budget, Changes, Duty, Next},
     time::Instant,
@@ -89,6 +89,10 @@ extern "C" {
     /// only its models.
     #[wasm_bindgen(method, getter)]
     fn isolates(this: &Host) -> Option<packages::Loader>;
+    /// Starts processes of Node for the code of packages, if the deployment has
+    /// a companion.
+    #[wasm_bindgen(method, getter)]
+    fn companion(this: &Host) -> Option<packages::Loader>;
     /// The name of the object, which no other one has.
     #[wasm_bindgen(method, getter)]
     fn name(this: &Host) -> String;
@@ -590,6 +594,7 @@ async fn open(
     models.files = host
         .uploads()
         .map(|files| Arc::new(Uploads::new(files)) as _);
+    models.companion = config.extensions.companion;
     let mut parts =
         ph_runtime::Parts::with_models(store.clone(), key, account, models, node).await?;
     parts.reactor.access_cache = Some(ACCESS);
@@ -609,6 +614,12 @@ async fn open(
         );
     }
     let lacks_administrator = config.lacks_administrator();
+    let companion = config.extensions.companion;
+    let companion = packages::companion(companion, host.companion(), &host.name());
+    let lacks_companion = matches!(companion, Companion::Missing);
+    if lacks_companion {
+        tracing::warn!("{NO_COMPANION}");
+    }
     let mut parts = Parts::new(config, &runtime);
     parts.variables = Variables::new(move |name| read(name).map(Into::into));
     parts.attachments = files.map(|files| {
@@ -627,7 +638,10 @@ async fn open(
     }
     let full = store.clone();
     parts.notice = Some(Arc::new(move || {
-        std::future::ready(limit_notice(&full)).boxed()
+        let companion = lacks_companion.then(|| NO_COMPANION.to_owned());
+        let lines: Vec<_> = limit_notice(&full).into_iter().chain(companion).collect();
+        let notice = (!lines.is_empty()).then(|| lines.join("\n"));
+        std::future::ready(notice).boxed()
     }));
     parts.platform = Some(Platform {
         give_up: restore::give_up(store.clone(), timer.clone(), host.clone()),
@@ -637,7 +651,8 @@ async fn open(
     parts.wake = Some(Arc::new(move || waits.wake()));
     parts.large = Some(Large::new(Arc::new(bodies::Table::open(store.clone())?)));
     let isolates = host.isolates();
-    let isolates = isolates.map(|loader| packages::host(loader, host.name(), store.clone()));
+    let isolates =
+        isolates.map(|loader| packages::host(loader, companion, host.name(), store.clone()));
     parts.packages = isolates.clone().map(|isolates| isolates as _);
     let services = Services::build(parts).await?;
     if lacks_administrator {
@@ -676,6 +691,7 @@ async fn open(
         runtime,
     })
 }
+const NO_COMPANION: &str = "extensions.companion is true, but the deployment has no binding COMPANION with the secret PH_COMPANION_TOKEN, so code of packages that needs Node does not start";
 /// What a package prints can have a secret, and everybody with access to the
 /// platform reads the log. The tests need it.
 const OUTPUT: Output = match cfg!(feature = "examples") {

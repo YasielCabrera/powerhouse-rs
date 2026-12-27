@@ -1,12 +1,12 @@
 //! Runs a test on each host for the code of packages: the processes of Node,
-//! and the isolates of `workerd` on this computer.
+//! the isolates of `workerd` on this computer, and the companion of a Worker.
 use anyhow::{Context, Result};
 use ph_extensions::{
     PackageEntry, Value,
-    isolate::{IsolateCode, IsolateEvents, IsolateHost, IsolatePort, Isolates},
+    isolate::{self, IsolateCode, IsolateEvents, IsolateHost, IsolatePort, Isolates},
     json,
 };
-use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
+use ph_packages::{Artifact, Bundle, ExtensionEntry, PackageManifest, Runs};
 use ph_store::{MemoryStore, Store};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -36,6 +36,13 @@ macro_rules! on_each_host {
                 super::$name($crate::support::Place::Isolate).await
             })*
         }
+        #[cfg(not(windows))]
+        mod companion {
+            $(#[tokio::test]
+            async fn $name() -> anyhow::Result<()> {
+                super::$name($crate::support::Place::Companion).await
+            })*
+        }
     };
 }
 pub(crate) use on_each_host;
@@ -50,6 +57,9 @@ pub enum Place {
     Node,
     #[cfg_attr(windows, allow(dead_code))]
     Isolate,
+    /// A process of Node behind the client of the Worker.
+    #[cfg_attr(windows, allow(dead_code))]
+    Companion,
 }
 impl Place {
     /// An export of the module at this path, which can be TypeScript.
@@ -64,12 +74,13 @@ impl Place {
             return Ok(PackageEntry::trusted(path, export, kind, options));
         }
         let store = Arc::new(MemoryStore::default());
-        let (entry, isolates) = Self::isolate(path, export, kind, options, store)?;
+        let (entry, isolates) = self.isolate(path, export, kind, options, store)?;
         isolates.begin();
         Ok(entry)
     }
     /// The same on a host of its own, whose isolates cannot run yet.
     pub fn isolate(
+        self,
         path: &str,
         export: &str,
         kind: &str,
@@ -77,21 +88,34 @@ impl Place {
         store: Arc<dyn Store>,
     ) -> Result<(PackageEntry, Arc<IsolateHost>)> {
         let bridge = Bridge::get();
-        let mut files = bridge.bundle(path)?;
+        let companion = self == Self::Companion;
+        let mut files = bridge.bundle(path, !companion)?;
         // Equal packages share an isolate, and two tests can have the same code.
         files.insert("source.txt".into(), path.into());
         if kind == "piece" {
             // Their tests use the same file, and it has a state.
             files.insert("test.txt".into(), bridge.number().to_string());
         }
-        let entry = package(files, export, kind, options)?;
-        let host = IsolateHost::new(bridge, store);
+        let runs = match companion {
+            true => Runs::Node,
+            false => Runs::Isolate,
+        };
+        let entry = package(files, runs, export, kind, options)?;
+        let host = IsolateHost::new(
+            bridge.clone(),
+            match companion {
+                true => isolate::Companion::On(Arc::new(Companion(bridge))),
+                false => isolate::Companion::Off,
+            },
+            store,
+        );
         Ok((entry.on(host.clone()), host))
     }
 }
 /// A package without a folder. Its code is `entry.js`.
 pub fn package(
     files: BTreeMap<String, String>,
+    runs: Runs,
     export: &str,
     kind: &str,
     options: Value,
@@ -104,6 +128,8 @@ pub fn package(
             sha256: ph_packages::sha256(text.as_bytes()),
         })
         .collect();
+    let bundle = Bundle { runs, node: vec![] };
+    manifest.bundles.insert("entry.js".into(), bundle);
     manifest.extensions.push(ExtensionEntry {
         kind: kind.into(),
         path: "entry.js".into(),
@@ -114,6 +140,20 @@ pub fn package(
         Ok(files[path].clone().into_bytes())
     })?;
     PackageEntry::approved(Arc::new(package), 0)
+}
+
+/// The program of the companion. The tests of another crate do not have it, so
+/// they start themselves with the test `extension_host`, which is the program.
+fn extension_host() -> Vec<PathBuf> {
+    match option_env!("CARGO_BIN_EXE_ph-extension-host") {
+        Some(program) => vec![program.into()],
+        None => vec![
+            std::env::current_exe().expect("this program"),
+            "extension_host".into(),
+            "--exact".into(),
+            "--nocapture".into(),
+        ],
+    }
 }
 
 type Bundled = std::result::Result<BTreeMap<String, String>, String>;
@@ -132,6 +172,7 @@ impl Bridge {
     fn start() -> Arc<Self> {
         let mut child: Child = Command::new("node")
             .arg(root().join("crates/ph-extensions/tests/isolates/run.mjs"))
+            .args(extension_host())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -164,13 +205,21 @@ impl Bridge {
     fn number(&self) -> u64 {
         self.next.fetch_add(1, Relaxed)
     }
-    fn bundle(&self, entry: &str) -> Result<BTreeMap<String, String>> {
+    fn bundle(&self, entry: &str, shimmed: bool) -> Result<BTreeMap<String, String>> {
         let (done, files) = mpsc::channel();
         let id = self.number();
         self.bundles.lock().unwrap().insert(id, done);
-        self.send(json!({"op":"bundle","id":id,"entry":entry}));
+        self.send(json!({"op":"bundle","id":id,"entry":entry,"shimmed":shimmed}));
         let files = files.recv().context("the bridge to workerd ended")?;
         files.map_err(anyhow::Error::msg)
+    }
+    fn open(&self, code: Value, events: IsolateEvents) -> Result<Arc<dyn IsolatePort>> {
+        let isolate = self.number();
+        let runtime = tokio::runtime::Handle::current();
+        let open = (Arc::new(events), runtime);
+        self.open.lock().unwrap().insert(isolate, open);
+        self.send(json!({"op":"open","isolate":isolate,"code":code}));
+        Ok(Arc::new(Port(Self::get(), isolate)))
     }
     fn receive(self: &Arc<Self>, message: Value) {
         let text = message["text"].as_str().unwrap_or_default();
@@ -204,6 +253,9 @@ impl Bridge {
             }
             "note" => events.note(text).unwrap(),
             "log" => events.log(message["level"].as_str().unwrap(), text),
+            "message" => events.message(text),
+            "rest" => drop(events.rest()),
+            "away" => events.away(text),
             "lost" => events.lost(text),
             "reopen" => {
                 let bridge = self.clone();
@@ -216,12 +268,35 @@ impl Bridge {
         }
     }
 }
+/// The companion on the other side of the bridge.
+struct Companion(Arc<Bridge>);
+impl Isolates for Companion {
+    fn open(&self, code: Arc<IsolateCode>, events: IsolateEvents) -> Result<Arc<dyn IsolatePort>> {
+        let text = |digest: &str| -> Result<String> {
+            Ok(String::from_utf8(code.file(digest)?.into_owned())?)
+        };
+        let digest = code.digest()?;
+        let manifest: PackageManifest = serde_json::from_str(&text(&digest)?)?;
+        let digests = manifest.artifacts.iter().map(|a| a.sha256.clone());
+        let digests = digests.chain([digest.clone()]);
+        let files = digests.map(|digest| Ok((digest.clone(), text(&digest)?)));
+        let files = files.collect::<Result<BTreeMap<_, _>>>()?;
+        self.0.open(
+            json!({
+                "digest": digest,
+                "kind": code.kind(),
+                "environment": code.environment(),
+                "heapMb": code.heap_mb(),
+                "limit": code.limit(),
+                "log": code.log(),
+                "files": files,
+            }),
+            events,
+        )
+    }
+}
 impl Isolates for Bridge {
     fn open(&self, code: Arc<IsolateCode>, events: IsolateEvents) -> Result<Arc<dyn IsolatePort>> {
-        let isolate = self.number();
-        let runtime = tokio::runtime::Handle::current();
-        let open = (Arc::new(events), runtime);
-        self.open.lock().unwrap().insert(isolate, open);
         let modules: Vec<_> = code
             .modules()
             .into_iter()
@@ -230,15 +305,17 @@ impl Isolates for Bridge {
                 json!([module.name, {module.kind.name(): text}])
             })
             .collect();
-        self.send(json!({"op":"open","isolate":isolate,"code":{
-            "name": code.name(),
-            "session": code.token(),
-            "package": code.package(),
-            "environment": code.environment(),
-            "compute": code.compute().as_millis() as u64,
-            "modules": modules,
-        }}));
-        Ok(Arc::new(Port(Self::get(), isolate)))
+        self.open(
+            json!({
+                "name": code.name(),
+                "session": code.token(),
+                "package": code.package(),
+                "environment": code.environment(),
+                "compute": code.compute().as_millis() as u64,
+                "modules": modules,
+            }),
+            events,
+        )
     }
 }
 struct Port(Arc<Bridge>, u64);

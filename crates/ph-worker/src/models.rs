@@ -128,6 +128,7 @@ pub fn of(quickjs: Engines, packages: Vec<Files>) -> Models {
         packages: verified,
         aside: Some(aside),
         files: None,
+        companion: false,
         loader,
     }
 }

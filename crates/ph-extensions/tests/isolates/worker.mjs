@@ -1,6 +1,7 @@
-// Connects isolate-host.mjs to the test program, which has the other side of
+// Connects isolate-host.mjs and companion-host.mjs to the test program, which has the other side of
 // each isolate in Rust.
 import { DurableObject } from "cloudflare:workers";
+import { Companion, dialer } from "./companion-host.mjs";
 import { Isolates } from "./isolate-host.mjs";
 
 export class Bridge extends DurableObject {
@@ -19,6 +20,8 @@ export class Bridge extends DurableObject {
         }),
     };
     const isolates = new Isolates(loader, () => this.env.FILES);
+    const { COMPANION, TOKEN } = this.env;
+    const companion = new Companion(dialer(COMPANION, TOKEN));
     const open = new Map();
     const reopening = new Map();
     const send = (message) => socket.send(JSON.stringify(message));
@@ -30,8 +33,11 @@ export class Bridge extends DurableObject {
             send({ op: "call", isolate, id, text });
             return JSON.parse(text).call;
           },
+          message: (text) => send({ op: "message", isolate, text }),
+          rest: () => send({ op: "rest", isolate }),
           note: (text) => send({ op: "note", isolate, text }),
           log: (level, text) => send({ op: "log", isolate, level, text }),
+          away: (text) => send({ op: "away", isolate, text }),
           lost: (text) => send({ op: "lost", isolate, text }),
           reopen() {
             const waiting = Promise.withResolvers();
@@ -40,8 +46,11 @@ export class Bridge extends DurableObject {
             return waiting.promise;
           },
         };
-        const { modules } = code;
-        const own = isolates.open({ ...code, modules: () => modules }, sink);
+        const { modules, files } = code;
+        const bytes = (digest) => new TextEncoder().encode(files[digest]);
+        const own = files
+          ? companion.open({ ...code, file: bytes }, sink)
+          : isolates.open({ ...code, modules: () => modules }, sink);
         open.set(isolate, own);
       },
       request: ({ isolate, id, text }) => open.get(isolate).request(id, text),

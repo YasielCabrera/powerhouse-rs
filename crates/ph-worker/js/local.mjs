@@ -1,7 +1,7 @@
 // Runs the Worker of build.mjs on this computer, in workerd. It needs no
 // account. docs/worker.md describes it.
 //   node crates/ph-worker/js/local.mjs --config settings.json [--data DIR]
-//     [--port 4001] [--secret NAME]... [--examples]
+//     [--port 4001] [--secret NAME]... [--companion ADDRESS] [--examples]
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -27,6 +27,7 @@ export function key() {
  * and `secrets` has their values by name. The files are in the folder `files`,
  * or the Worker has no bucket. `examples` takes the build with the example
  * models, and `internet` is what a request to another server reaches.
+ * `companion` has the address and the token of a running ph-extension-host.
  */
 export async function start({
   data,
@@ -35,6 +36,7 @@ export async function start({
   files,
   worker = "worker.js",
   examples = false,
+  companion,
   bindings = [],
   // Peers and sign-in services, also on this computer.
   internet = `network = (allow = ["public", "private"], tlsOptions = (trustBrowserCas = true))`,
@@ -42,6 +44,7 @@ export async function start({
 }) {
   mkdirSync(data, { recursive: true });
   const text = JSON.stringify;
+  if (companion) secrets = { ...secrets, PH_COMPANION_TOKEN: companion.token };
   const names = Object.keys(secrets).map(
     (name) => `(name = ${text(name)}, fromEnvironment = ${text(name)})`,
   );
@@ -53,6 +56,11 @@ export async function start({
       `(name = "disk", disk = (path = ${text(resolve(data))}, writable = true))`,
       ...(stored ? [stored.service] : []),
       `(name = "internet", ${internet})`,
+      ...(companion
+        ? [
+            `(name = "companion", external = (address = ${text(companion.address)}, http = ()))`,
+          ]
+        : []),
     ],
     worker: `modules = [
     (name = "worker.js", esModule = embed ${text(worker)}),
@@ -65,6 +73,7 @@ export async function start({
     (name = "SWITCHBOARD", durableObjectNamespace = "Switchboard"),
     ${stored ? `(name = "PH_ATTACHMENTS", r2Bucket = "files"),` : ""}
     (name = "LOADER", workerLoader = (id = "packages")),
+    ${companion ? `(name = "COMPANION", service = "companion"),` : ""}
     (name = "PH_CONFIG", json = ${text(text(settings))}),
     ${names.concat(bindings).join(",\n    ")}
   ],`,
@@ -101,6 +110,7 @@ async function main() {
       data: { type: "string", default: ".powerhouse-worker" },
       port: { type: "string", default: "4001" },
       secret: { type: "string", multiple: true, default: [] },
+      companion: { type: "string" },
     },
   });
   if (!values.config) throw Error("Name the settings file with --config");
@@ -116,12 +126,18 @@ async function main() {
     if (value !== undefined) secrets[name] = value;
     else if (values.secret.includes(name)) throw Error(`${name} is not set`);
   }
+  const token = process.env.PH_COMPANION_TOKEN;
+  if (values.companion && !token)
+    throw Error(
+      "PH_COMPANION_TOKEN is not set. The companion has the same one",
+    );
   const server = await start({
     data: join(values.data, "objects"),
     files: join(values.data, "files"),
     settings: JSON.parse(readFileSync(values.config, "utf8")),
     secrets,
     examples,
+    companion: values.companion && { address: values.companion, token },
     port: Number(values.port),
     // The platform does this with the real address.
     http: `injectRequestHeaders = [(name = "CF-Connecting-IP", value = "127.0.0.1")]`,

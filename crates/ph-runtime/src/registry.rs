@@ -24,6 +24,7 @@ pub struct Catalog {
     pub lenient: bool,
     /// Where the server keeps uploaded packages. See [`crate::Models`].
     pub files: Option<Arc<dyn PackageFiles>>,
+    pub companion: bool,
 }
 /// A package that was installed, and that this start cannot use. Its documents
 /// are read only.
@@ -159,6 +160,7 @@ pub(crate) fn load(
         lenient: aside.is_some(),
         aside: aside.unwrap_or_default(),
         files: None,
+        companion: false,
     })
 }
 

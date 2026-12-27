@@ -2,6 +2,8 @@
 
 mod checks;
 mod closing;
+#[cfg(not(windows))]
+mod companion;
 mod delivery;
 mod factories;
 mod host;

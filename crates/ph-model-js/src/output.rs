@@ -110,7 +110,10 @@ pub struct Forwarder {
     lossy: bool,
     last: LastErrors,
     names: Names,
+    sink: Option<Sink>,
 }
+/// Takes the name of a level and a line.
+type Sink = Box<dyn Fn(&'static str, &str) + Send>;
 
 impl NodeOptions {
     pub fn stderr(&self) -> Stdio {
@@ -133,11 +136,17 @@ impl NodeOptions {
             lossy: false,
             last: LastErrors::default(),
             names: Names::default(),
+            sink: None,
         }
     }
 }
 
 impl Forwarder {
+    /// Give the lines to `sink`, and not to the log of this program.
+    pub fn to(mut self, sink: impl Fn(&'static str, &str) + Send + 'static) -> Self {
+        self.sink = Some(Box::new(sink));
+        self
+    }
     pub fn last_errors(&self) -> LastErrors {
         self.last.clone()
     }
@@ -229,6 +238,15 @@ impl Forwarder {
         }
     }
     fn write(&self, level: Level, text: &str) {
+        if let Some(sink) = &self.sink {
+            let level = match level {
+                Level::Debug => "debug",
+                Level::Info => "info",
+                Level::Warn => "warn",
+                Level::Error => "error",
+            };
+            return sink(level, text);
+        }
         let (package, extension) = (&*self.package, &*self.extension);
         match level {
             Level::Debug => tracing::debug!(target: LOG_TARGET, package, extension, "{text}"),

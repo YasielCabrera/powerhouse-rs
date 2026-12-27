@@ -20,3 +20,12 @@ mod support;
 #[path = "../../ph-store/tests/common/watched.rs"]
 mod watched;
 mod webhooks;
+
+/// The program of the companion, if the tests start it. See `places`.
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_host() -> anyhow::Result<()> {
+    if std::env::var_os("PH_EXTENSION_HOST_TOKEN").is_some() {
+        ph_extensions::companion::run().await?;
+    }
+    Ok(())
+}

@@ -7,12 +7,17 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-default = ["native"]
+default = ["companion"]
 # Processes of Node for the code of packages, their database, and tasks that
 # run all the time.
 native = [
     "dep:dunce", "dep:tempfile", "ph-api/native",
     "tokio/io-util", "tokio/process", "tokio/rt", "tokio/time",
+]
+# The program that runs the code of packages for a server without processes.
+companion = [
+    "native", "dep:axum", "dep:hmac", "dep:rustix",
+    "tokio/net", "tokio/rt-multi-thread", "tokio/signal",
 ]
 
 [dependencies]
@@ -42,11 +47,21 @@ uuid.workspace = true
 sha2.workspace = true
 tempfile = { workspace = true, optional = true }
 hex.workspace = true
+axum = { workspace = true, features = ["http1", "tokio", "ws"], optional = true }
+hmac = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"], optional = true }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 ph-examples = { path="../ph-examples" }
 ph-store-sqlite = { path="../ph-store-sqlite" }
 async-graphql.workspace = true
+
+[[bin]]
+name = "ph-extension-host"
+required-features = ["companion"]
 
 [[test]]
 name = "all"

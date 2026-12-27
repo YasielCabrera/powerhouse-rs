@@ -297,6 +297,8 @@ export class Worker extends Target {
   /** Without it, the Worker has no bucket. */
   files = true;
   bindings = [];
+  /** The address and the token of a ph-extension-host. */
+  companion;
   /** Several servers can run at once. */
   file = basename(this.disk) + ".capnp";
   async launch() {
@@ -311,6 +313,7 @@ export class Worker extends Target {
       worker: this.entry,
       examples: true,
       bindings: this.bindings,
+      companion: this.companion,
       ...(this.internet && { internet: this.internet }),
       file: this.file,
       port: this.port,
