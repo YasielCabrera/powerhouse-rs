@@ -186,7 +186,6 @@ await check(
         "server.leaseWaitMs",
         "server.limits.headerSeconds",
         "server.port",
-        "workflowAccess",
         "workflowLimits.workerMemoryMb",
       ],
     );
