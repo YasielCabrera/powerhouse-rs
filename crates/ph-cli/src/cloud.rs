@@ -4,6 +4,7 @@
 mod deploy;
 mod files;
 mod jsonc;
+mod site;
 
 use crate::{backup, npm, release::confirm};
 use anyhow::{Context, Result, bail, ensure};
@@ -47,6 +48,12 @@ pub enum Command {
     /// or stores a secret. You can interrupt it and run it again. It never
     /// deletes anything.
     Deploy(deploy::Deploy),
+    /// Write the files of the Connect site in `server.connect` into the
+    /// project, for `wrangler` without `ph-rs`. The other commands do it too.
+    ///
+    /// The command refuses a site with other models or replay settings than the
+    /// server has.
+    Site(site::Site),
 }
 impl Command {
     /// The report of the command, or nothing.
@@ -55,6 +62,7 @@ impl Command {
             Self::Init(init) => init.run(),
             Self::Dev(dev) => dev.run().await,
             Self::Deploy(deploy) => deploy.run().await,
+            Self::Site(site) => site.run(),
         }
     }
 }
@@ -73,7 +81,9 @@ impl Dev {
         let address = format!("http://127.0.0.1:{}", self.port);
         // The server refuses requests for another address than its own.
         let own = |name: &str| (name == ADDRESS).then(|| address.clone());
-        project.settings(own)?;
+        let settings = project.settings(own)?;
+        project.check_files()?;
+        project.site(&settings)?;
         files::local_secrets(&project.folder)?;
         let wrangler = project.wrangler().await?;
         eprintln!("The server will answer at {address}/explorer");
@@ -139,6 +149,10 @@ struct Worker {
     containers: Vec<Container>,
     #[serde(default)]
     services: Vec<Service>,
+    #[serde(default)]
+    assets: site::Assets,
+    #[serde(default)]
+    build: site::Build,
     route: Option<Value>,
     routes: Option<Vec<Value>>,
 }

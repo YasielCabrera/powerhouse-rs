@@ -502,7 +502,7 @@ The history has no fixed limit in the browser. The worker stores a database file
 ## Deploy or replace a site
 
 1. Record the ZIP SHA-256 independently at build time. Run `ph-rs connect inspect site.zip --sha256 EXPECTED` on the deployment machine.
-2. Start `ph-switchboard --connect site.zip --connect-sha256 EXPECTED` with matching node settings, or set `server.connect.bundle` and `server.connect.sha256`. Each deployment can have [its own settings](#change-the-settings-of-one-deployment). A custom product binary can pass these to the same builder.
+2. Start `ph-switchboard --connect site.zip --connect-sha256 EXPECTED` with matching node settings, or set `server.connect.bundle` and `server.connect.sha256`. [A server in a Worker](worker.md#the-connect-site) takes the same settings. Each deployment can have [its own settings](#change-the-settings-of-one-deployment). A custom product binary can pass these to the same builder.
 3. Open `/` and verify the application and the drive. Check `/ready`, `/graphql/r` and `/explorer`. The ZIP server supports compressed responses and cache validators. API routes remain separate from client navigation.
 4. Keep the previous ZIP and compatible model versions. Test the update with pending edits and an offline browser restart. A code rollback is safe only while the previous code can read the stored profile and signed model history. A release from before the files had parts cannot open a profile with a file above 16 MiB. It reports a `VersionError` and changes nothing.
 

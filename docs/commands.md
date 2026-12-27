@@ -77,7 +77,7 @@ An option that Rust does not have is an error.
 | `stop` | Stop one of them |
 | `bundle` | Package a native app |
 | `worker` | Build the browser worker |
-| `cloud` | Make, run and deploy [a server in a Cloudflare Durable Object](worker.md#deploy-it), with `init`, `dev` and `deploy` |
+| `cloud` | Make, run and deploy [a server in a Cloudflare Durable Object](worker.md#deploy-it), with `init`, `dev`, `deploy` and `site` |
 | `package` | Add, verify, archive and lock packages. `package export-npm` packages a guest that you compiled. `package bundle` writes [one archive](packages.md#the-archive-of-a-package) for a server without folders, and `package bundle --models` writes TypeScript models into [one file that runs without Node](packages.md#run-a-typescript-model-without-node) |
 | `registry` | Find packages and pin releases |
 | `identity` | The app key, a local wallet, grants, and a token of the app key |

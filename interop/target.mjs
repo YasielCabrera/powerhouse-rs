@@ -299,13 +299,22 @@ export class Worker extends Target {
   bindings = [];
   /** The address and the token of a ph-extension-host. */
   companion;
+  /** The static files. Without them, the settings tell the Connect site. */
+  assets;
   /** Several servers can run at once. */
   file = basename(this.disk) + ".capnp";
   async launch() {
-    const { key, start } = await import("../crates/ph-worker/js/local.mjs");
+    const { key, prepare, start } =
+      await import("../crates/ph-worker/js/local.mjs");
     // The key is the identity of the server, so it stays.
     this.secrets = { PH_RENOWN_PRIVATE_KEY: key(), ...this.secrets };
+    const site = join(this.disk, "site");
     const server = await start({
+      assets:
+        this.assets ??
+        (this.settings.server.connect?.bundle
+          ? prepare(this.settings, site, true)
+          : undefined),
       data: join(this.disk, "objects"),
       files: this.files && join(this.disk, "files"),
       settings: this.settings,

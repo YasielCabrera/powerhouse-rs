@@ -82,12 +82,6 @@ const MARKS: &[(&str, Mark)] = &[
     ),
     ("node.workers", NoMeaning(ONE_THREAD)),
     ("node.projectionWorker", NoMeaning(ONE_THREAD)),
-    (
-        "server.connect",
-        OtherForm(
-            "a Worker does not serve the site yet. Serve it at another address, and name that in server.origins",
-        ),
-    ),
     ("server.host", NoMeaning("the platform has the address")),
     ("server.port", NoMeaning("the platform has the address")),
     (

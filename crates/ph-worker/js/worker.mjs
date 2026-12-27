@@ -14,6 +14,7 @@ import { missingPage } from "./page.mjs";
 import module from "./ph_worker.wasm";
 import quickjs from "./quickjs.wasm";
 import { Engines } from "./quickjs.mjs";
+import * as site from "./site.mjs";
 
 export { Companion } from "./companion.mjs";
 
@@ -128,6 +129,7 @@ export class Switchboard extends DurableObject {
         // It connects when a call needs it, and only if the settings ask for it.
         companion: this.#processes,
         packages: await this.packages(),
+        site: await site.published(env),
         runs: (now) => (this.#current = now),
         alarm: alarm ?? undefined,
         files: env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name),
@@ -190,6 +192,15 @@ export class Switchboard extends DurableObject {
   /** `Gateway` asks this. The program has the rules for the addresses. */
   refusal(url, network) {
     return this.server.refusal(url, network);
+  }
+
+  /** The Worker in front asks this for the configuration of the Connect site.
+   * Without an answer, a request tells the client why. */
+  async configuration() {
+    if (await this.#restores()) return;
+    const text = this.server.configuration();
+    this.#work();
+    return text && JSON.parse(text);
   }
 
   /** The bytes that the program and the models in JavaScript hold. */
@@ -513,6 +524,10 @@ export async function forward(request, env, name, ctx) {
   const objects = env.SWITCHBOARD;
   try {
     const id = objects.idFromName(name);
+    const found = await site.answer(request, env, name, () =>
+      objects.get(id).configuration(),
+    );
+    if (found) return found;
     const object = objects.get(id);
     const bucket = env.PH_ATTACHMENTS;
     if (bucket && FILES[request.method]?.path.test(url.pathname)) {

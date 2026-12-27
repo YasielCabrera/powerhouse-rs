@@ -653,6 +653,7 @@ if (cell) {
     ["Old operations of the Worker", "segments"],
     ["Archives of the Worker", "archive"],
     ["Maintenance of the Worker", "maintenance"],
+    ["Static files of the Worker", "site"],
     ["Deployment of the Worker", "cloud"],
   ]) {
     lane = "worker " + file;
@@ -756,6 +757,12 @@ if (profiles.has("browser")) {
       browser + " Switchboard-hosted Connect",
       node,
       ["crates/ph-connect/tests/site.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
+      browser + " Connect from a Worker",
+      node,
+      ["crates/ph-connect/tests/site.mjs", "--worker"],
       { PH_BROWSER: browser },
     );
     add(

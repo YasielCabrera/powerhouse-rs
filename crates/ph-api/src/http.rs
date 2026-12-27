@@ -46,10 +46,13 @@ pub struct Peer(pub IpAddr);
 /// sockets of its own calls it with each request, adds the [`Peer`], and opens
 /// WebSockets as [`socket::ByHost`] describes.
 pub fn router(api: Api) -> Router {
-    probes()
+    let router = probes();
+    // They are large. A host for WebAssembly has them outside of the program.
+    #[cfg(feature = "native")]
+    let router = router.route("/explorer/assets/v1/{asset}", get(asset));
+    router
         .route("/", get(explorer))
         .route("/explorer", get(explorer))
-        .route("/explorer/assets/v1/{asset}", get(asset))
         .route("/d/{drive}", get(discovery::drive))
         .route("/d/{drive}/", get(discovery::drive))
         .route("/explorer/{route}", get(graph_explorer))
@@ -253,6 +256,7 @@ async fn ready(State(api): State<Api>) -> Response {
     }
     (StatusCode::OK, body).into_response()
 }
+#[cfg(feature = "native")]
 async fn asset(Path(name): Path<String>, headers: HeaderMap) -> Response {
     let bytes: &'static [u8] = match name.as_str() {
         "react.js" => include_bytes!("../assets/graphiql/react.js.gz"),

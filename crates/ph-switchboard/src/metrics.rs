@@ -357,25 +357,30 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
     if console {
         routes = routes
             .route("/operations", get(ops))
-            .route("/admin", get(admin))
-            .route(
-                "/admin.css",
-                get(|| async {
-                    asset(
-                        "text/css; charset=utf-8",
-                        include_str!("../assets/admin.css"),
-                    )
-                }),
-            )
-            .route(
-                "/admin.js",
-                get(|| async {
-                    asset(
-                        "text/javascript; charset=utf-8",
-                        include_str!("../assets/admin.js"),
-                    )
-                }),
-            );
+            .route("/admin", get(admin));
+        // As the files of the explorer, another host has them outside.
+        #[cfg(feature = "native")]
+        {
+            routes = routes
+                .route(
+                    "/admin.css",
+                    get(|| async {
+                        asset(
+                            "text/css; charset=utf-8",
+                            include_str!("../assets/admin.css"),
+                        )
+                    }),
+                )
+                .route(
+                    "/admin.js",
+                    get(|| async {
+                        asset(
+                            "text/javascript; charset=utf-8",
+                            include_str!("../assets/admin.js"),
+                        )
+                    }),
+                );
+        }
     }
     let router = router
         .merge(routes.with_state(metrics.clone()))
@@ -501,6 +506,7 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     )
 }
 
+#[cfg(feature = "native")]
 fn asset(mime: &'static str, body: &'static str) -> Response {
     (
         [
