@@ -224,6 +224,8 @@ pub async fn save(runtime: &Runtime, settings: &Attachments, path: &Path) -> Res
             break;
         }
     }
+    // Windows does not rename a folder with an open file.
+    drop(archive);
     ensure!(runtime.store().writable(), "lost ownership during backup");
     ph_packages::archive::rename_folder(temp, path)?;
     eprintln!(
