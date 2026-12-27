@@ -1,10 +1,12 @@
 // A bucket on this computer with the calls of S3 that a server and its clients
-// make. It keeps the objects in memory, and it checks no signature.
+// make. It keeps the objects in memory, and it checks no signature. It refuses a
+// file that does not have its announced checksum.
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 
 const etag = (data) => `"${createHash("md5").update(data).digest("hex")}"`;
+const checksum = (data) => createHash("sha256").update(data).digest("base64");
 
 /** Starts a bucket with any name. An upload in parts does not work. */
 export async function bucket() {
@@ -27,6 +29,9 @@ export async function bucket() {
     if (method === "PUT") {
       const from = headers["x-amz-copy-source"];
       if (!from) {
+        const announced = headers["x-amz-checksum-sha256"];
+        if (announced && announced !== checksum(body))
+          return [400, "<Error><Code>BadDigest</Code></Error>"];
         put(key, body);
         return [200, "", { etag: etag(body) }];
       }

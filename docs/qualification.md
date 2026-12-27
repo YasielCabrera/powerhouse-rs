@@ -140,15 +140,17 @@ npm run verify -- all --keep-going
 cargo build --locked -p ph-switchboard -p ph-cli -p ph-extensions
 node interop/switchboards.mjs --kind fleet
 node interop/switchboards.mjs --kind fleet --pooler pgbouncer
+node interop/switchboards.mjs --kind fleet --image powerhouse-switchboard
 node interop/fleet-random.mjs --runs 20
 node interop/fleet-random.mjs --seed 7 --work 600 --pooler stand-in
 ```
 
 - **They need** `initdb` and `postgres`, and `pgbouncer` on `PATH` for the pooler. `--pooler stand-in` needs no program. It shares connections as PgBouncer does in transaction mode, and takes everything of a session away after each transaction.
+- **`--image`** runs the containers of a new project of [`ph-rs cloud init --platform vercel`](deployment.md#deploy-to-vercel-cloud-run-or-flyio), with this [image](deployment.md#use-the-image) and Docker on Linux. The settings, the image and the commands are the ones of the project, and only `/tmp` can be written. The address in front of them, the database and the bucket are the ones of the test, so it shows nothing about Vercel itself. No test here has an account of a platform.
 - **The random test** edits, grants, revokes, installs a package and subscribes, while it kills or stops one server after the other. A model says what the answers allow. At the end, each server must show the same operations, documents, permissions and packages as the model, and each subscription must have had an event for each edit, or one for edits of the same moment. An edit without an answer can be there once or not at all.
 - **It prints its seed.** The same seed gives similar work, but the order of the answers and the moment of a kill depend on the computer. So a failure can need some runs with its seed.
 
-The profile `postgres` has the list without a pooler. The nightly workflow also runs the list and the random test with PgBouncer. A maintainer can start only these with `gh workflow run nightly.yml --ref <branch> -f only=fleet`.
+The profile `postgres` has the list without a pooler. The nightly workflow also runs the list and the random test with PgBouncer, and the list with the containers. A maintainer can start only these with `gh workflow run nightly.yml --ref <branch> -f only=fleet`.
 
 ### Growth with the size of a server
 

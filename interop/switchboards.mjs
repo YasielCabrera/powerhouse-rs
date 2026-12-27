@@ -2,6 +2,8 @@
 // only HTTP and WebSocket. The files of the folder `switchboards` have them.
 //   node interop/switchboards.mjs --kind native|worker|fleet [part of a name]
 //     [--pooler pgbouncer|stand-in]   between a fleet and its PostgreSQL
+//     [--image NAME]   the fleet of a new project for Vercel, with Docker
+//     [--without "part of a name"]   leaves out these tests
 //   PH_TOKEN=... node interop/switchboards.mjs --kind url --url http://...
 // Each file exports `tests`: a name, options and the test. The options are
 // - `own`: it needs a server of its own or a second account.
@@ -22,13 +24,19 @@ const { values, positionals } = parseArgs({
     kind: { type: "string" },
     url: { type: "string" },
     pooler: { type: "string" },
+    image: { type: "string" },
+    without: { type: "string", multiple: true },
   },
 });
 const { kind, url } = values;
-if (values.pooler) {
-  assert.equal(kind, "fleet", "only a fleet has a pooler");
-  process.env.PH_TEST_POOLER = values.pooler;
-}
+for (const [name, variable] of [
+  ["pooler", "PH_TEST_POOLER"],
+  ["image", "PH_TEST_IMAGE"],
+])
+  if (values[name]) {
+    assert.equal(kind, "fleet", `only a fleet has --${name}`);
+    process.env[variable] = values[name];
+  }
 const folder = fileURLToPath(new URL("switchboards/", import.meta.url));
 const failures = [];
 let [passed, skipped] = [0, 0];
@@ -68,6 +76,7 @@ const run = async (name, { only, not, because, own }, test) => {
   }
   if (positionals.length && !positionals.some((part) => name.includes(part)))
     return;
+  if (values.without?.some((part) => name.includes(part))) return;
   const unable =
     kind === "url" && own && "it needs more than this server and a token";
   if (unable || (only && only !== kind) || not === kind) {
