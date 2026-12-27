@@ -154,10 +154,13 @@ async fn same(a: &dyn Store, b: &dyn Store) -> Result<()> {
             assert_eq!(a.feed(after, limit).await?, b.feed(after, limit).await?);
             for branch in ["main", "next"] {
                 let (some, end) = (&docs[1..], head * 2 / 3);
-                assert_eq!(
-                    a.collection(some, branch, after, end, limit).await?,
-                    b.collection(some, branch, after, end, limit).await?,
-                );
+                let found = a.collection(some, branch, after, end, limit).await?;
+                assert_eq!(found, b.collection(some, branch, after, end, limit).await?);
+                let places: Vec<_> = found.iter().map(|event| event.ordinal).collect();
+                for store in [a, b] {
+                    let found = store.positions(some, branch, after, end, limit).await?;
+                    assert_eq!(found, places);
+                }
                 for doc in docs {
                     assert_eq!(
                         a.document(doc, branch, after, limit).await?,

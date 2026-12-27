@@ -127,6 +127,8 @@ impl View {
         };
         let key = self.reactor.resolve(key).await?;
         let mut scopes = BTreeMap::new();
+        // Where a scope goes on if the page has no room for the rest of it.
+        let mut cut = BTreeMap::new();
         // Determine which streams participate before applying action and time
         // filters. A cursor can only narrow a previously authorized view.
         let visible = self.access(&key).await?;
@@ -161,17 +163,26 @@ impl View {
             // to know whether another page follows.
             let selection = Selection::new(filter)?;
             let wanted = limit.map_or(usize::MAX, |limit| limit as usize + 1);
+            let mut filling = self.reactor.filling();
             for (scope, (start, found)) in &mut scopes {
                 let stream = Stream::new(&key.document_id, &key.branch, scope);
                 let start = (*start).max(filter.since_revision.unwrap_or_default());
+                if !cut.is_empty() {
+                    cut.insert(scope.clone(), start);
+                    continue;
+                }
                 let mut next = u64::from(start);
-                while found.len() < wanted {
-                    let size = (wanted - found.len()).clamp(64, 1024) as u32;
+                'scope: while found.len() < wanted {
+                    let size = filling.step((wanted - found.len()).clamp(64, 1024)) as u32;
                     let events = self.reactor.store().stream(&stream, next, size).await?;
                     for event in &events {
                         next = event.index + 1;
                         let op = event_row(event)?.operation;
                         if may_send(&visible, &op) && selection.contains(&op)? {
+                            if !filling.takes(&op)? {
+                                cut.insert(scope.clone(), op.index);
+                                break 'scope;
+                            }
                             found.push(op);
                         }
                     }
@@ -197,6 +208,8 @@ impl View {
                         .context("operation cursor overflow")?
                         .to_string(),
                 );
+            } else if let Some(index) = cut.get(&scope) {
+                active.insert(scope, index.to_string());
             }
             items.extend(ops);
         }

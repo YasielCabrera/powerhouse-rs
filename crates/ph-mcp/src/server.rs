@@ -328,7 +328,7 @@ impl Tools {
                 } else {
                     vec![None]
                 };
-                let (mut docs, mut cut) = (vec![], false);
+                let (mut items, mut cut) = (vec![], false);
                 for document_type in types {
                     let filter = Filter {
                         document_type: document_type.map(str::to_owned),
@@ -336,12 +336,18 @@ impl Tools {
                         parent_id: parent.clone(),
                         ..Default::default()
                     };
-                    let page = ctx.find_page(&filter, 0..MAX_LISTED - docs.len());
-                    let (found, more) = page.await?;
-                    docs.extend(found);
-                    cut |= more;
+                    // A page of large documents can end early.
+                    let mut from = 0;
+                    cut |= loop {
+                        let left = MAX_LISTED - items.len();
+                        let (found, next) = ctx.find_page(&filter, from..from + left).await?;
+                        items.extend(found.iter().map(views::summary));
+                        match next {
+                            Some(next) if items.len() < MAX_LISTED => from = next,
+                            next => break next.is_some(),
+                        }
+                    };
                 }
-                let items = docs.iter().map(views::summary).collect::<Vec<_>>();
                 let what = if drives { "drives" } else { "documents" };
                 let mut list = json!({what:items});
                 if cut {

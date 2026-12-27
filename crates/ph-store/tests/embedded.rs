@@ -178,6 +178,8 @@ async fn long_lists_of_names_fit_into_statements() -> Result<()> {
         let ordinals: Vec<_> = found.iter().map(|event| event.ordinal).collect();
         let end = (5 + u64::from(limit)).min(990);
         assert_eq!(ordinals, (6..=end).collect::<Vec<_>>());
+        let places = store.positions(&list, "main", 5, 990, limit).await?;
+        assert_eq!(places, ordinals);
     }
     let mut ids = names.clone();
     assert!(!store.has_operations(&names[0], "main", &ids).await?);

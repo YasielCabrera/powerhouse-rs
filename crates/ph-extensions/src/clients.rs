@@ -314,10 +314,9 @@ pub(crate) async fn service(
             let listed = search["ids"].is_array() || search["slugs"].is_array();
             if !listed && (filter.document_type.is_some() || filter.parent_id.is_some()) {
                 let range = range(paging)?;
-                let next = range.end.to_string();
-                let (docs, more) = ctx.find_page(&filter, range).await?;
+                let (docs, next) = ctx.find_page(&filter, range).await?;
                 let docs = docs.into_iter().map(|doc| select(doc, view));
-                return answer(docs.collect(), paging, more.then_some(next));
+                return answer(docs.collect(), paging, next.map(|next| next.to_string()));
             }
             let values = ctx
                 .find(&filter)
@@ -366,20 +365,21 @@ pub(crate) async fn service(
             let doc = ctx.outline(&key(args)?).await?;
             let incoming = args["incoming"] == true;
             let range = range(paging)?;
-            let next = range.end.to_string();
+            let end = range.end;
             let (key, kind) = (doc.key(), args["kind"].as_str());
-            let (values, more) = if args["edges"] == true {
+            let (values, next) = if args["edges"] == true {
                 // The source of an incoming one can be a deleted document.
                 let page = ctx.edge_page(&key, incoming, kind, false, range);
                 let (edges, more) = page.await?;
-                (edges.iter().map(|edge| json!(edge)).collect(), more)
+                let edges = edges.iter().map(|edge| json!(edge)).collect();
+                (edges, more.then_some(end))
             } else {
                 let page = ctx.related_page(&key, incoming, kind, None, range);
-                let (docs, more) = page.await?;
+                let (docs, next) = page.await?;
                 let docs = docs.into_iter().map(|doc| select(doc, view));
-                (docs.collect(), more)
+                (docs.collect(), next)
             };
-            answer(values, paging, more.then_some(next))
+            answer(values, paging, next.map(|next| next.to_string()))
         }
         "definitions" => page(
             ctx.models()

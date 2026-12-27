@@ -149,6 +149,16 @@ impl SyncManager {
         Ok(())
     }
 
+    /// Queue the next operations of the log.
+    fn scan(&self, ch: &mut Channel, events: Vec<ph_store::Event>) -> Result<()> {
+        for event in events {
+            ch.scanned_events = true;
+            ch.progress.scanned = event.ordinal;
+            self.queue_event(ch, event)?;
+        }
+        Ok(())
+    }
+
     /// Queue what the store has now. Returns the end of the log that this
     /// covers, or would cover if the queue had room.
     pub(crate) async fn derive_pending(&self, ch: &mut Channel) -> Result<u64> {
@@ -181,7 +191,8 @@ impl SyncManager {
         for id in ch.catch_up.keys().cloned().collect::<Vec<_>>() {
             let mut after = ch.catch_up[&id];
             while ch.outbox.len() < self.max_buffered {
-                let limit = (self.max_buffered - ch.outbox.len()).min(512) as u32;
+                let limit = (self.max_buffered - ch.outbox.len()).min(512);
+                let limit = self.reactor.filling().step(limit) as u32;
                 let events = self
                     .reactor
                     .store()
@@ -211,18 +222,27 @@ impl SyncManager {
         let visible = ch.visible.clone();
         let ids = visible.keys().map(String::as_str).collect::<Vec<_>>();
         while ch.progress.scanned < head && ch.outbox.len() < self.max_buffered {
-            let limit = (self.max_buffered - ch.outbox.len()).min(512) as u32;
-            let page = self
-                .reactor
-                .store()
-                .collection(&ids, &ch.filter.branch, ch.progress.scanned, head, limit)
-                .await?;
-            let done = page.len() < limit as usize;
-            for e in page {
-                ch.scanned_events = true;
-                ch.progress.scanned = e.ordinal;
-                self.queue_event(ch, e)?;
-            }
+            let limit = (self.max_buffered - ch.outbox.len()).min(512);
+            let few = self.reactor.filling().step(limit);
+            let (store, branch) = (self.reactor.store(), ch.filter.branch.clone());
+            let range = (ch.progress.scanned, head, limit as u32);
+            let done = if few < limit && range.1 - range.0 > few as u64 {
+                // Many short pages would each look at all of the rest again.
+                let at = store
+                    .positions(&ids, &branch, range.0, range.1, range.2)
+                    .await?;
+                for at in at.chunks(few) {
+                    self.scan(ch, store.events_at(at).await?)?;
+                }
+                at.len() < limit
+            } else {
+                let page = store
+                    .collection(&ids, &branch, range.0, range.1, range.2)
+                    .await?;
+                let done = page.len() < limit;
+                self.scan(ch, page)?;
+                done
+            };
             if done {
                 ch.progress.scanned = head;
             }
@@ -234,7 +254,7 @@ impl SyncManager {
         let head = self.derive_pending(ch).await?;
         let mut result = Vec::<Row>::new();
         let mut retired = BTreeSet::new();
-        let mut bytes = 0;
+        let (mut bytes, mut filling) = (0, self.reactor.filling());
         let limit = match ch.role {
             Role::Serve => self.max_answer,
             Role::Request => {
@@ -248,7 +268,7 @@ impl SyncManager {
         'page: while result.len() < self.page_size {
             let pending = pointers
                 .by_ref()
-                .take(32.min(self.page_size - result.len()))
+                .take(filling.step(32.min(self.page_size - result.len())))
                 .collect::<Vec<_>>();
             if pending.is_empty() {
                 break;
@@ -300,7 +320,8 @@ impl SyncManager {
                     row
                 };
                 let size = serde_json::to_vec(&row)?.len();
-                if !result.is_empty() && bytes + size > limit {
+                let full = !result.is_empty() && bytes + size > limit;
+                if full || !filling.takes(&row)? {
                     break 'page;
                 }
                 bytes += size;

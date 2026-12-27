@@ -4,8 +4,8 @@ use crate::watched;
 use anyhow::{Context, Result, ensure};
 use ph_drive::{Kind, Listing, Node};
 use ph_reactor::{
-    Action, Creation, DocumentKey, DriveLayout, DrivePages, Filter, MemoryStore, Page, Place,
-    Reactor, Store, Subject, View, Window,
+    Action, Config, Creation, DocumentKey, DriveLayout, DrivePages, Filter, MemoryStore, Page,
+    Place, Reactor, Store, Subject, View, Window,
 };
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, Relationship, millis_iso, parse_millis, timestamp};
 use serde_json::{Value, json};
@@ -590,14 +590,14 @@ async fn reads(files: usize) -> Result<BTreeMap<&'static str, usize>> {
         limit: 10,
         visible: &|_| true,
     };
-    let (found, more) = view.find_page(&filter, &window).await?;
-    assert!(found.len() == 10 && more);
+    let (found, next) = view.find_page(&filter, &window).await?;
+    assert_eq!((found.len(), next), (10, Some(window.offset + 10)));
     let changed = found.iter().map(|doc| &doc.header.last_modified_at_utc_iso);
     assert!(changed.is_sorted_by(|a, b| a >= b));
     note("type", store.take().read);
     filter.parent_id = Some(drive.document_id.clone());
-    let (found, more) = view.find_page(&filter, &window).await?;
-    assert!(found.len() == 10 && more);
+    let (found, next) = view.find_page(&filter, &window).await?;
+    assert_eq!((found.len(), next), (10, Some(window.offset + 10)));
     assert_eq!(found[0].header.id, ids[0]);
     note("parent", store.take().read);
     let (found, more) = view
@@ -689,8 +689,11 @@ async fn the_pages_of_a_search_leave_out_what_the_reader_may_not_see() -> Result
                     parent_id: parent.map(|parent| parent.document_id.clone()),
                     ..Filter::default()
                 };
-                let (docs, more) = view.find_page(&filter, &window).await?;
-                (docs.into_iter().map(|doc| doc.header.id).collect(), more)
+                let (docs, next) = view.find_page(&filter, &window).await?;
+                (
+                    docs.into_iter().map(|doc| doc.header.id).collect(),
+                    next.is_some(),
+                )
             };
             assert_eq!(ids.len() == 7, more || offset + 7 == expected.len());
             found.extend(ids);
@@ -1048,5 +1051,87 @@ async fn a_hidden_document_leaves_no_trace_in_an_equal_name() -> Result<()> {
             .collect()
     };
     assert_eq!(live(store.export().await?), live(image));
+    Ok(())
+}
+
+/// Documents and operations of about 10 kB each, on a host where so much is a
+/// full page.
+#[tokio::test]
+async fn a_page_ends_before_it_weighs_too_much() -> Result<()> {
+    let mut registry = ph_examples::registry()?;
+    ph_system_models::register(&mut registry)?;
+    let config = Config {
+        page_weight: Some(35_000),
+        ..Config::default()
+    };
+    let r = Reactor::builder(registry).config(config).build()?;
+    let goal = |size: usize| Action::new("SET_GOAL", json!({"goal": "g".repeat(size)}));
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let mut files = vec![];
+    for n in 0..10 {
+        let file = create(&r, FILE, &format!("File {n}")).await?;
+        // One of them is larger than a page.
+        send(&r, &file, vec![goal(if n == 5 { 50_000 } else { 10_000 })]).await?;
+        let link = Relationship::new(&drive, &file.document_id, CHILD);
+        send(&r, &drive, vec![link.action("ADD_RELATIONSHIP")]).await?;
+        files.push(file.document_id);
+    }
+    let view = r.local();
+    for parent_id in [None, Some(drive.document_id.clone())] {
+        let filter = Filter {
+            document_type: Some(FILE.into()),
+            parent_id,
+            ..Filter::default()
+        };
+        let (mut found, mut sizes, mut offset) = (vec![], vec![], Some(0));
+        while let Some(start) = offset {
+            let window = Window {
+                offset: start,
+                limit: 7,
+                visible: &|_| true,
+            };
+            let (page, next) = view.find_page(&filter, &window).await?;
+            sizes.push(page.len());
+            found.extend(page.into_iter().map(|doc| doc.header.id));
+            offset = next;
+        }
+        found.sort();
+        let mut all = files.clone();
+        all.sort();
+        assert_eq!(found, all);
+        assert!(sizes.iter().all(|size| (1..=3).contains(size)), "{sizes:?}");
+        assert!(sizes.contains(&1) && sizes.len() <= 6, "{sizes:?}");
+    }
+    // Two scopes, whose operations come in the order of their times.
+    let file = DocumentKey::main(&files[0]);
+    for n in 0..12 {
+        let name = Action::new(
+            "SET_NAME",
+            json!({"name": format!("{n}{}", "n".repeat(200))}),
+        );
+        send(&r, &file, vec![goal(9_000 + n), name]).await?;
+    }
+    let ids = |page: &[ph_reactor::Operation]| -> Vec<_> {
+        page.iter().map(|op| op.action.id.clone()).collect()
+    };
+    let all = view.operations(&file, &Default::default()).await?;
+    let all: Vec<_> = all.into_iter().map(|row| row.operation).collect();
+    let (mut found, mut pages, mut cursor) = (vec![], 0, String::new());
+    loop {
+        let filter = Default::default();
+        let page = view.operation_page(&file, &filter, &cursor, None).await?;
+        ensure!(!page.items.is_empty() && page.items.len() < all.len());
+        found.extend(ids(&page.items));
+        pages += 1;
+        match page.next_cursor {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert!((4..=8).contains(&pages), "{pages}");
+    found.sort();
+    let mut all = ids(&all);
+    all.sort();
+    assert_eq!(found, all);
     Ok(())
 }

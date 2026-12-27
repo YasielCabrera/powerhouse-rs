@@ -235,6 +235,8 @@ impl SyncManager {
                 result.dead_letters.push(json!(letter));
             }
         }
+        // Only now, because a push can hold the channel for long.
+        let _turn = self.reactor.turn().await;
         (result.envelopes, result.has_more) = self.outgoing(&mut channel).await?;
         self.save_request(&mut channel, Some(&before)).await?;
         Ok(result)

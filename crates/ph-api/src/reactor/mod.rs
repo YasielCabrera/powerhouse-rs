@@ -87,9 +87,13 @@ impl Paging {
             previous: default || !first,
         })
     }
-    fn answer(&self, items: Vec<Value>, more: bool) -> Value {
-        json!({"items":items,"hasNextPage":more,"hasPreviousPage":self.previous,
-            "cursor":more.then(||self.range.end.to_string())})
+    /// The end of the range, if more follow it.
+    fn next(&self, more: bool) -> Option<usize> {
+        more.then_some(self.range.end)
+    }
+    fn answer(&self, items: Vec<Value>, next: Option<usize>) -> Value {
+        json!({"items":items,"hasNextPage":next.is_some(),"hasPreviousPage":self.previous,
+            "cursor":next.map(|next| next.to_string())})
     }
 }
 

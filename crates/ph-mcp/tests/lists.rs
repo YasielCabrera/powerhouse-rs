@@ -3,7 +3,7 @@ use crate::watched::Watched;
 use anyhow::Result;
 use ph_api::{Host, Identity};
 use ph_mcp::{Options, Tools};
-use ph_sdk::{Client, Reactor, system_models};
+use ph_sdk::{Action, Client, Reactor, system_models};
 use ph_store::MemoryStore;
 use serde_json::json;
 use std::sync::Arc;
@@ -46,6 +46,34 @@ async fn a_long_list_stops_at_500_rows_and_says_so() -> Result<()> {
     let below = tools.call(identity, "getDocuments", args).await?;
     assert_eq!(below["documents"].as_array().map(Vec::len), Some(500));
     assert_eq!(below["note"], "Only the first 500 documents are listed.");
+    Ok(())
+}
+
+/// A host with little memory reads short pages, and the list has all.
+#[tokio::test]
+async fn a_list_of_large_documents_is_complete() -> Result<()> {
+    let config = ph_reactor::Config {
+        page_weight: Some(20_000),
+        ..Default::default()
+    };
+    let reactor = Reactor::builder(ph_examples::registry()?).config(config);
+    let client = Client::new(reactor.build()?);
+    let drive = client.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let hub = client.drive(&drive);
+    for n in 0..9 {
+        let name = format!("Sprint {n}");
+        let sprint = hub.create(ph_examples::SPRINT, &name, None).await?;
+        let goal = Action::new("SET_GOAL", json!({ "goal": "g".repeat(9_000) }));
+        client.apply(&sprint.key(), goal).await?;
+    }
+    let host = Host::open(client.reactor().clone());
+    let tools = Tools::local(host, Identity::default(), Options::default());
+    let args = json!({"documentId":drive.document_id});
+    let list = tools
+        .call(Identity::default(), "getDocuments", args)
+        .await?;
+    assert_eq!(list["documents"].as_array().map(Vec::len), Some(9));
+    assert!(list["note"].is_null(), "{}", list["note"]);
     Ok(())
 }
 

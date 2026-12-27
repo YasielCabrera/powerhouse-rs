@@ -1151,6 +1151,7 @@ impl RequestContext {
         limit: Option<u32>,
     ) -> Result<ph_reactor::OperationPage> {
         let key = self.outline(key).await?.key();
+        let _turn = self.host.reactor.turn().await;
         self.view.operation_page(&key, filter, cursor, limit).await
     }
     pub async fn job(&self, id: &str) -> Result<ph_sdk::Job> {
@@ -1240,6 +1241,7 @@ impl RequestContext {
         if !self.can_read(&k.document_id) {
             return Ok(None);
         }
+        let _turn = self.host.reactor.turn().await;
         let Some(mut value) = self.view.get(&k).await? else {
             return Ok(None);
         };
@@ -1257,6 +1259,7 @@ impl RequestContext {
         if !self.can_read(&k.document_id) {
             return Ok(None);
         }
+        let _turn = self.host.reactor.turn().await;
         self.view.get_bare(&k).await
     }
     pub async fn require_bare(&self, key: &DocumentKey) -> Result<Document> {
@@ -1271,6 +1274,7 @@ impl RequestContext {
         if !self.can_read(&k.document_id) {
             return Ok(None);
         }
+        let _turn = self.host.reactor.turn().await;
         self.view.outline(&k, false).await
     }
     pub async fn outline(&self, key: &DocumentKey) -> Result<Document> {
@@ -1312,12 +1316,13 @@ impl RequestContext {
         &self,
         filter: &ph_sdk::Filter,
         range: Range<usize>,
-    ) -> Result<(Vec<Document>, bool)> {
+    ) -> Result<(Vec<Document>, Option<usize>)> {
         self.valid()?;
         if let Some(parent) = &filter.parent_id {
             let branch = filter.branch.as_deref().unwrap_or("main");
             self.outline(&DocumentKey::new(parent, branch)).await?;
         }
+        let _turn = self.host.reactor.turn().await;
         let page = {
             let readable = self.reader();
             self.view
@@ -1339,6 +1344,8 @@ impl RequestContext {
         range: Range<usize>,
     ) -> Result<(Vec<ph_reactor::Edge>, bool)> {
         self.valid()?;
+        // The view reads the whole document for its relationships.
+        let _turn = self.host.reactor.turn().await;
         let page = {
             let readable = self.reader();
             let window = window(&readable, range);
@@ -1358,16 +1365,20 @@ impl RequestContext {
         kind: Option<&str>,
         scopes: Option<&[String]>,
         range: Range<usize>,
-    ) -> Result<(Vec<Document>, bool)> {
+    ) -> Result<(Vec<Document>, Option<usize>)> {
+        let offset = range.start;
         let (edges, more) = self.edge_page(key, incoming, kind, true, range).await?;
         let ids = edges.into_iter().map(|edge| match incoming {
             true => edge.source_id,
             false => edge.target_id,
         });
         let ids: Vec<_> = ids.collect();
-        let documents = self.view.documents(&ids, &key.branch, scopes).await?;
+        let _turn = self.host.reactor.turn().await;
+        let page = self.view.documents(&ids, &key.branch, scopes).await?;
         self.valid()?;
-        Ok((documents, more))
+        let (documents, read) = page;
+        let more = more || read < ids.len();
+        Ok((documents, more.then_some(offset + read)))
     }
     pub async fn create(&self, model: &str, options: ph_sdk::Creation) -> Result<Document> {
         let handle = self.create_handle(model, options).await?;

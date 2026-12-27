@@ -495,6 +495,22 @@ impl<S: Sql> Store for EmbeddedStore<S> {
         self.old_between(Some((&names, branch)), (after, through), limit)
             .await
     }
+    async fn positions(
+        &self,
+        ids: &[&str],
+        branch: &str,
+        after: u64,
+        through: u64,
+        limit: u32,
+    ) -> Result<Vec<u64>> {
+        let names = validation::selected(ids, branch, after, through, limit)?;
+        let names: Vec<_> = names.into_iter().collect();
+        if after >= through || names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.old_positions(Some((&names, branch)), (after, through), limit)
+            .await
+    }
     async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
         self.old_at(ordinals).await
     }

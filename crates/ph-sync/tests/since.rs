@@ -1,9 +1,12 @@
 //! A remote with a start time does not send older operations.
 use anyhow::Result;
+use async_trait::async_trait;
 use ph_sdk::{Action, Client, DocumentKey, Reactor, Subject};
-use ph_sync::{Remote, Role, SyncManager, SyncStatus};
+use ph_sync::{
+    Envelope, Page, Poll, Remote, Role, SyncManager, SyncStatus, Touch, Touched, Transport,
+};
 use serde_json::json;
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 
 const TIME: Duration = Duration::from_secs(10);
 
@@ -57,5 +60,64 @@ async fn only_edits_from_the_start_time_are_sent_and_all_edits_arrive() -> Resul
     // Nothing waits for an operation that is never sent.
     let status = sync.statuses(&["recent".into()]).await?;
     assert_eq!(status[&sprint.document_id], SyncStatus::Synced);
+    Ok(())
+}
+
+/// Counts the operations of each page.
+struct Pages<T> {
+    peer: T,
+    operations: Mutex<Vec<usize>>,
+}
+#[async_trait]
+impl<T: Transport> Transport for Pages<T> {
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        self.peer.touch(input).await
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        let page = self.peer.poll(input).await?;
+        let count = page
+            .envelopes
+            .iter()
+            .map(|e| e.operations.iter().flatten().count());
+        self.operations.lock().unwrap().push(count.sum());
+        Ok(page)
+    }
+    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+        self.peer.push(envelopes, revision).await
+    }
+}
+
+/// A server with little memory sends short pages, and the client gets all.
+#[tokio::test]
+async fn a_peer_gets_a_large_history_in_short_pages() -> Result<()> {
+    let config = ph_reactor::Config {
+        page_weight: Some(30_000),
+        ..Default::default()
+    };
+    let reactor = Reactor::builder(ph_examples::registry()?).config(config);
+    let reactor = reactor.build()?;
+    let (host, server) = (Client::from(reactor.clone()), SyncManager::new(reactor));
+    let drive = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let hub = host.drive(&drive);
+    let sprint = hub.create(ph_examples::SPRINT, "Sprint", None).await?.key();
+    for n in 0..20 {
+        goal(&host, &sprint, &format!("{n} {}", "g".repeat(9_000))).await?;
+    }
+    // Larger than a page.
+    goal(&host, &sprint, &"l".repeat(40_000)).await?;
+    let (client, sync) = app()?;
+    let remote = Remote::drive("whole", &drive.document_id);
+    let peer = Pages {
+        peer: server.peer(Subject::default()),
+        operations: Mutex::default(),
+    };
+    sync.sync(&remote, &peer, TIME).await?;
+    let pages = std::mem::take(&mut *peer.operations.lock().unwrap());
+    // 180 KB of small operations, with at most 30 KB in one page.
+    assert!(pages.len() >= 7, "{pages:?}");
+    assert!(pages.iter().all(|operations| *operations <= 4), "{pages:?}");
+    let read =
+        async |client: &Client| anyhow::Ok(json!(client.reactor().history(&sprint).await?.streams));
+    assert_eq!(read(&client).await?, read(&host).await?);
     Ok(())
 }

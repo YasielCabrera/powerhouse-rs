@@ -152,14 +152,20 @@ impl RequestContext {
     ) -> Result<ph_sdk::Document> {
         self.valid()?;
         key.validate()?;
+        let _turn = self.host.reactor.turn().await;
         let ids = std::slice::from_ref(&key.document_id);
-        let mut doc = self.view.documents(ids, &key.branch, scopes).await?.pop();
+        let mut doc = self.view.documents(ids, &key.branch, scopes).await?.0.pop();
         if doc.is_none() {
             // Most callers name the ID.
             let named = self.host.reactor.resolve(key).await?;
             if named != *key {
                 let ids = std::slice::from_ref(&named.document_id);
-                doc = self.view.documents(ids, &named.branch, scopes).await?.pop();
+                doc = self
+                    .view
+                    .documents(ids, &named.branch, scopes)
+                    .await?
+                    .0
+                    .pop();
             }
         }
         doc.filter(|doc| self.can_read(&doc.header.id))
@@ -171,6 +177,7 @@ impl RequestContext {
         scopes: Option<&[String]>,
     ) -> Result<Vec<ph_sdk::Document>> {
         self.valid()?;
+        let _turn = self.host.reactor.turn().await;
         let mut docs = self.view.get_many(keys, scopes, None).await?;
         let readable = self.reader();
         for doc in &mut docs {

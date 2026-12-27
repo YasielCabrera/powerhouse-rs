@@ -31,15 +31,17 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             let more = paging.range.end < models.len();
             let page = models.into_iter().skip(paging.range.start);
             let page = page.take(paging.range.len()).collect();
-            Ok(paging.answer(page, more))
+            Ok(paging.answer(page, paging.next(more)))
         }
         "document" => {
             let key = key(args, &["idOrSlug", "identifier"])?;
             let options = search(args)?;
-            let doc = ctx.read_document(&key, options.scopes.as_deref());
             let children = ctx.edge_page(&key, false, Some("child"), true, 0..usize::MAX);
-            let (doc, children) = futures::future::join(doc, children).await;
-            let (doc, children) = (doc?, children?);
+            let doc = ctx.read_document(&key, options.scopes.as_deref());
+            // The document comes last, because it can be large and nothing
+            // counts it before the end.
+            let (children, doc) = (children.await, doc.await?);
+            let children = children?;
             let mut seen = BTreeSet::new();
             let child_ids: Vec<_> = children
                 .0
@@ -58,8 +60,8 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
                 Fault::INTERNAL.because("Failed to find documents: No search criteria provided")
             );
             let paging = Paging::of(paging)?;
-            let (docs, more) = ctx.find_page(&filter, paging.range.clone()).await?;
-            Ok(paging.answer(docs.iter().map(gql_document).collect(), more))
+            let (docs, next) = ctx.find_page(&filter, paging.range.clone()).await?;
+            Ok(paging.answer(docs.iter().map(gql_document).collect(), next))
         }
         "documentOutgoingRelationships"
         | "documentIncomingRelationships"
@@ -71,20 +73,20 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             } else {
                 key(args, &["sourceIdOrSlug", "sourceIdentifier"])?
             };
-            let doc = ctx.outline(&key).await?;
+            let key = ctx.outline(&key).await?.key();
             let kind = args["relationshipType"].as_str();
             let scopes = search(args)?.scopes;
             let paging = Paging::of(paging)?;
-            let (key, range) = (doc.key(), paging.range.clone());
+            let range = paging.range.clone();
             if field.ends_with("Edges") {
                 let page = ctx.edge_page(&key, incoming, kind, false, range);
                 let (edges, more) = page.await?;
                 let edges = edges.iter().map(|edge| json!(edge)).collect();
-                return Ok(paging.answer(edges, more));
+                return Ok(paging.answer(edges, paging.next(more)));
             }
             let page = ctx.related_page(&key, incoming, kind, scopes.as_deref(), range);
-            let (docs, more) = page.await?;
-            Ok(paging.answer(docs.iter().map(gql_document).collect(), more))
+            let (docs, next) = page.await?;
+            Ok(paging.answer(docs.iter().map(gql_document).collect(), next))
         }
         "jobStatus" => {
             let id = id(args, &["jobId"])?;
@@ -113,10 +115,10 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
         }
         "undoRedoTargets" => {
             let k = key(args, &["documentIdOrSlug"])?;
-            let doc = ctx.outline(&k).await?;
+            let key = ctx.outline(&k).await?.key();
             Ok(json!(
                 ctx.view
-                    .targets(&doc.key(), args["scope"].as_str().unwrap_or("global"))
+                    .targets(&key, args["scope"].as_str().unwrap_or("global"))
                     .await?
             ))
         }
@@ -217,7 +219,9 @@ pub(super) async fn operations(
         None if !cursor.is_empty() => Some(100),
         _ => None,
     };
+    let turn = ctx.host.reactor.turn().await;
     let page = ctx.view.operation_page(&key, &opts, cursor, limit).await?;
+    drop(turn);
     // A deleted document keeps its history. The answer for one that never
     // existed is the same as for a hidden one.
     ensure!(

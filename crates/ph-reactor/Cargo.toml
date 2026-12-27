@@ -28,7 +28,7 @@ ph-rt = { path = "../ph-rt" }
 tokio = { workspace = true, features = ["macros", "sync"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "time"] }
 ph-examples = { path = "../ph-examples" }
 ph-store = { path = "../ph-store", features = ["embedded", "journal"] }
 parking_lot = "0.12"
