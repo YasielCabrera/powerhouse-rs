@@ -33,14 +33,16 @@ for (const file of ["docker/Dockerfile", "docker/companion.Dockerfile"])
 const docker = (...args) =>
   execFileSync("docker", args, { encoding: "utf8", maxBuffer: 1 << 26 }).trim();
 const image = values.image ?? "powerhouse-switchboard";
-function build(file, image) {
-  const args = ["build", "-f", file, "-t", image, "."];
+function build(file, image, ...options) {
+  const args = ["build", "-f", file, "-t", image, ...options, "."];
   const { status } = spawnSync("docker", args, { stdio: "inherit" });
   assert.equal(status, 0, `${file} did not build`);
 }
 const companion = "powerhouse-companion";
+const slim = "powerhouse-switchboard:slim";
 if (!values.image) {
   build("docker/Dockerfile", image);
+  build("docker/Dockerfile", slim, "--target", "slim");
   // It takes the crates that the first build has compiled.
   build("docker/companion.Dockerfile", companion);
 }
@@ -265,8 +267,64 @@ async function runCompanion() {
   }
 }
 
+/** The image without Node, on a root file system that nobody can write. */
+async function runSlim() {
+  const name = `${project}-slim`;
+  const start = () => {
+    const args = ["run", "--detach", "--name", name, "--read-only"];
+    args.push("--tmpfs", "/tmp", "--volume", `${name}:/data`);
+    args.push("--env", "PH_ALLOW_PUBLIC_OPEN=true");
+    docker(...args, "--publish", "127.0.0.1::4001", slim);
+    const url = `http://${docker("port", name, "4001/tcp").split("\n")[0]}`;
+    return async (query) => {
+      const response = await fetch(`${url}/graphql`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query }),
+      });
+      const { data, errors } = await response.json();
+      assert(!errors, JSON.stringify(errors));
+      return data;
+    };
+  };
+  try {
+    let ask = start();
+    await until("the image without Node does not answer", () =>
+      ask("{__typename}"),
+    );
+    const type = "powerhouse/document-drive";
+    const { id } = (
+      await ask(`mutation{createEmptyDocument(documentType:"${type}"){id}}`)
+    ).createEmptyDocument;
+    docker("stop", "--time", "20", name);
+    const [{ State: state }] = JSON.parse(docker("inspect", name));
+    assert.equal(state.ExitCode, 0);
+    // Docker counts an image in several ways. This one is its files.
+    const files = spawnSync(
+      "sh",
+      ["-c", `docker export "$1" | wc -c`, "sh", name],
+      { encoding: "utf8" },
+    );
+    const size = Number(files.stdout) / 1e6;
+    assert(size > 10 && size < 120, `the image has ${size} MB`);
+    docker("rm", name);
+    ask = start();
+    await until("the document is lost", async () => {
+      const found = await ask(`{document(identifier:"${id}"){document{id}}}`);
+      return found.document.document.id === id;
+    });
+    return `the image without Node keeps its documents, ${Math.round(size)} MB`;
+  } finally {
+    spawnSync("docker", ["rm", "--force", name]);
+    spawnSync("docker", ["volume", "rm", "--force", name]);
+  }
+}
+
 try {
-  if (!values.image) passed(await runCompanion());
+  if (!values.image) {
+    passed(await runCompanion());
+    passed(await runSlim());
+  }
   await pull("postgres", "connect", "prometheus");
   compose("up", "--detach", "--wait", "--wait-timeout", "180", "--no-build");
   const server = compose("ps", "--quiet", "switchboard");

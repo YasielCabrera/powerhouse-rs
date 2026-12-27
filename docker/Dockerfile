@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 # Switchboard with Node for the packages. Build it from the repository root:
 #   docker build -f docker/Dockerfile -t powerhouse-switchboard .
+# The smaller one has no Node, no shell and no package manager:
+#   docker build -f docker/Dockerfile --target slim -t powerhouse-switchboard:slim .
 
 # The version is the one in rust-toolchain.toml. scripts/container.mjs checks it.
 FROM rust:1.100.1-slim-trixie AS build
@@ -19,18 +21,38 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     if [ -z "$CARGO_BUILD_JOBS" ]; then unset CARGO_BUILD_JOBS; fi \
  && cargo build --locked --release -p ph-switchboard \
  && cp target/release/ph-switchboard /ph-switchboard
+# The folders of both images. The empty one is the working directory, so that no
+# .env or project file is found by chance.
+RUN mkdir -p /image/app /image/data /image/etc/powerhouse /image/usr/share/doc/powerhouse \
+ && cp docker/switchboard.json /image/etc/powerhouse/ \
+ && cp LICENSE /image/usr/share/doc/powerhouse/ \
+ && chown 1000:1000 /image/data
+
+# It has the C library of the build, the certificates and the time zones. The
+# server runs models and packages that need no Node. A platform asks /health
+# and /ready itself, so there is no HEALTHCHECK.
+FROM gcr.io/distroless/cc-debian13 AS slim
+COPY --from=build /image /
+COPY --from=build /ph-switchboard /usr/local/bin/ph-switchboard
+WORKDIR /app
+ENV PH_SWITCHBOARD_CONFIG=/etc/powerhouse/switchboard.json \
+    PH_SWITCHBOARD_HOST=0.0.0.0 \
+    PH_SWITCHBOARD_PORT=4001 \
+    PH_USER_DATA_DIR=/data
+VOLUME /data
+EXPOSE 4001
+USER 1000:1000
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["ph-switchboard"]
 
 FROM node:24-trixie-slim
 # Without certificates the server cannot start a client for HTTP or HTTPS. TZ needs tzdata.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/*
+COPY --from=build /image /
 COPY --from=build /ph-switchboard /usr/local/bin/ph-switchboard
 COPY docker/healthcheck.mjs /usr/local/lib/powerhouse/healthcheck.mjs
-COPY docker/switchboard.json /etc/powerhouse/switchboard.json
-COPY LICENSE /usr/share/doc/powerhouse/LICENSE
-# An empty working directory, so that no .env or project file is found by chance.
-RUN mkdir -p /data /app && chown 1000:1000 /data
 WORKDIR /app
 ENV NODE_ENV=production \
     PH_SWITCHBOARD_CONFIG=/etc/powerhouse/switchboard.json \

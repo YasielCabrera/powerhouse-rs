@@ -33,14 +33,22 @@ docker build -f docker/Dockerfile -t powerhouse-switchboard .
 
 The image has the server, Node 24 for packages, and nothing else to configure it. It has no `ph-rs`. For maintenance such as a [backup](operations.md#backup-and-recovery-drill), stop the container and run `ph-rs` with the same store.
 
-| Part of the image | Value |
+**A smaller image has no Node.** It has about 100 MB of files instead of 300 MB, so a platform starts it faster:
+
+```sh
+docker build -f docker/Dockerfile --target slim -t powerhouse-switchboard:slim .
+```
+
+It runs everything except packages with TypeScript code that needs Node. [Some models run without it](packages.md#run-a-typescript-model-without-node). It also has no shell and no health check of its own, so let the platform ask `/health` and `/ready`.
+
+| Part of both images | Value |
 | --- | --- |
 | Address | `PH_SWITCHBOARD_HOST=0.0.0.0` and `PH_SWITCHBOARD_PORT=4001` |
 | Data | `PH_USER_DATA_DIR=/data`. Mount a volume there, also with PostgreSQL. It holds the identity of the server, its attachments and the tables of packages |
 | Settings file | `PH_SWITCHBOARD_CONFIG=/etc/powerhouse/switchboard.json`. The file of the image only turns on [drives from TypeScript](operations.md#drives-from-typescript), which Connect needs |
 | User | `1000:1000`, not root. The volume must belong to this user |
 | Root file system | It can be read-only. Only `/data` and `/tmp` must be writable |
-| Health check | `/health` on the port of the server |
+| Health check | `/health` on the port of the server. Only the image with Node has it |
 
 **An `OPEN` server does not start on a network address by default.** In a container every address is a network address. Turn on sign-in with `AUTH_ENABLED=true` and `ADMINS`, or set `PH_ALLOW_PUBLIC_OPEN=true` to accept that everybody who reaches the port can read and write.
 
