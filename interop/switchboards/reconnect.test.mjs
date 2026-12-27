@@ -98,13 +98,20 @@ export const tests = [
           complete,
         },
       );
+      /** How many documents there were when each client had its connections. */
+      let before = Infinity;
       const stop = startDocumentChangesSubscription({
         wsUrl,
         connectionParams: async () => {
           browser.connections++;
           return { authorization };
         },
-        onEvent: (event) => note(browser, event),
+        onEvent: (event) => {
+          note(browser, event);
+          // While it waits for a new connection, a stop leaves a rejected
+          // promise that nobody handles. With an event it has a connection.
+          if (made.slice(before).some((id) => browser.known.has(id))) stop();
+        },
         onError: error(browser),
       });
       const events = eventStreams({
@@ -132,7 +139,7 @@ export const tests = [
           });
         });
         // The last connection of each client gets events too.
-        const before = made.length;
+        before = made.length;
         await until("another event of each client", async () => {
           const id = await server.create();
           made.push(id);
