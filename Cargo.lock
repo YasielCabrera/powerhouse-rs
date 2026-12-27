@@ -6280,6 +6280,7 @@ dependencies = [
  "ph-identity",
  "ph-model",
  "ph-packages",
+ "ph-policy",
  "ph-reactor",
  "ph-rt",
  "ph-sdk",

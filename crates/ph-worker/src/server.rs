@@ -26,7 +26,7 @@ use ph_rt::{
     duty::{Budget, Changes, Duty, Next},
     time::Instant,
 };
-use ph_runtime::{AppKey, Runtime};
+use ph_runtime::{AppKey, KEY_ENV as KEY, NEXT_KEY_ENV, Runtime, SigningKeys};
 use ph_sdk::reactor::{Ending, Restarts};
 use ph_store::{StoreError, embedded::EmbeddedStore};
 use ph_store_object::{DurableObjectStorage, ObjectDatabase};
@@ -47,7 +47,6 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 /// The names of the bindings, for messages.
-const KEY: &str = "PH_RENOWN_PRIVATE_KEY";
 const ACCOUNT: &str = "PH_ACCOUNT_CREDENTIAL";
 /// The Worker in front gets the ticket of an event stream in this header, and
 /// sends it back to open the socket for it. It removes the header of a caller.
@@ -522,7 +521,8 @@ impl Restarts for Object {
 type Secrets = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// What the deployment gives to a server.
 pub(crate) struct Deployment {
-    pub key: AppKey,
+    /// The current one, and the next one during a change.
+    pub keys: (Option<AppKey>, Option<AppKey>),
     pub account: Option<serde_json::Value>,
     pub config: Config,
     pub read: Secrets,
@@ -533,16 +533,20 @@ pub(crate) fn deployment(settings: &str, bindings: SendWrapper<JsValue>) -> Resu
     let read = move |name: &str| Reflect::get(&bindings, &name.into()).ok()?.as_string();
     // A secret can also be a text that is not a key, for example the answer to
     // a question of a template.
-    let key = read(KEY).and_then(|key| AppKey::from_key_pair(&key).ok());
+    let key = |name| read(name).and_then(|key| AppKey::from_key_pair(&key).ok());
+    let keys = (key(KEY), key(NEXT_KEY_ENV));
+    if keys.1.is_none() && read(NEXT_KEY_ENV).is_some_and(|text| !text.is_empty()) {
+        tracing::warn!("{NEXT_KEY_ENV} is not a key, so the server ignores it");
+    }
     let text = settings;
     let (settings, mut missing) = match Config::for_worker(text, &read) {
         Ok(settings) => (Some(settings), Missing::default()),
         Err(error) => (None, error.downcast().context("PH_CONFIG is not valid")?),
     };
-    if key.is_none() {
+    if let (None, None) = keys {
         missing.0.insert(0, KEY);
     }
-    let (Some(key), Some(settings)) = (key, settings) else {
+    let Some(settings) = settings.filter(|_| missing.0.is_empty()) else {
         // A complete server also starts without it, and says so at /ready.
         let text: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
         let wanted = &text["extensions"]["companion"];
@@ -562,7 +566,7 @@ pub(crate) fn deployment(settings: &str, bindings: SendWrapper<JsValue>) -> Resu
         .map(|account| account.with_context(|| format!("{ACCOUNT} is not a credential in JSON")))
         .transpose()?;
     Ok(Deployment {
-        key,
+        keys,
         account,
         config,
         read: Box::new(read),
@@ -594,7 +598,7 @@ async fn open(
     host: Arc<SendWrapper<Host>>,
 ) -> Result<Server> {
     let Deployment {
-        key,
+        keys: (current, next),
         account,
         mut config,
         read,
@@ -614,6 +618,7 @@ async fn open(
         None => {}
     }
     let store = Arc::new(store);
+    let SigningKeys { key, other } = SigningKeys::choose(store.as_ref(), current, next).await?;
     let vitals = Arc::new(Vitals::open(store.clone(), timer.clone(), host.renewed())?);
     let numbers = vitals.clone();
     let reports = Reports::open(&config, move || numbers.numbers())?;
@@ -680,6 +685,7 @@ async fn open(
     parts.step_limit = Some(STEP);
     parts.recovery = Some(RECOVERY);
     parts.output = OUTPUT;
+    parts.other_key = other;
     parts.reports = Some(reports.clone());
     if let Some(notice) = limit_notice(&store) {
         tracing::warn!("{notice}");

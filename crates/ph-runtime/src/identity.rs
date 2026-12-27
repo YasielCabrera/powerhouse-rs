@@ -1,7 +1,7 @@
 //! Who a server is and whom it accepts: its key, its account and its
 //! credentials. The key is a secret of the platform or a file. The rest is in
 //! files or in the store.
-use crate::{AppKey, Claims, Config, Credentials, Store, device_address};
+use crate::{AppKey, Claims, Config, Credentials, Store, device_address, handover};
 use anyhow::Result;
 use ph_identity::{stored_account, verify_issued_credential};
 use serde::{Deserialize, Serialize};
@@ -85,6 +85,25 @@ impl Config {
             None => stored_account(store.as_ref()).await?,
             given => given,
         };
+        // A change of the key ends the account of the earlier one. The proof
+        // stays for the operations that it signed.
+        let proof = match proof {
+            Some(proof)
+                if handover::is_earlier(
+                    store.as_ref(),
+                    key,
+                    &verify_issued_credential(&proof)?,
+                )
+                .await? =>
+            {
+                tracing::warn!(
+                    "the credential of this server belongs to its earlier signing key, so the server signs as a device. Sign it in again, or replace PH_ACCOUNT_CREDENTIAL"
+                );
+                None
+            }
+            proof => proof,
+        };
+        handover::revoke(store.as_ref(), key, &credentials).await?;
         let account = self.account_of(key, proof.as_ref())?;
         Ok((account, credentials))
     }

@@ -6,7 +6,7 @@ use ph_attachments::Service;
 use ph_connect::Bundle;
 use ph_connect::{Catalog, Published};
 use ph_extensions::{Background, Output, PackageHost};
-use ph_runtime::Runtime;
+use ph_runtime::{Handover, Runtime};
 use ph_secrets::{MASTER_ENV, MasterKey, NEW_MASTER_ENV, Value, Vault};
 use ph_workflow::oauth::ClientSource;
 use std::{collections::BTreeMap, env::VarError, ffi::OsString, sync::Arc, time::Duration};
@@ -113,6 +113,9 @@ pub struct Parts<'a> {
     pub platform: Option<crate::archive::Platform>,
     /// Where the console of package code goes.
     pub output: Output,
+    /// The key that does not sign, during a change of the signing key. See
+    /// [`ph_runtime::SigningKeys`].
+    pub other_key: Option<ph_runtime::OtherKey>,
     pub(crate) setup: Vec<Setup>,
 }
 impl<'a> Parts<'a> {
@@ -133,6 +136,7 @@ impl<'a> Parts<'a> {
             notice: None,
             platform: None,
             output: Output::default(),
+            other_key: None,
             setup: vec![],
         }
     }
@@ -169,6 +173,7 @@ pub(crate) struct Place {
     pub reports: Option<crate::Reports>,
     pub notice: Option<ph_api::Notice>,
     pub platform: Option<crate::archive::Platform>,
+    pub other_key: Option<ph_runtime::OtherKey>,
     /// Whether the server connects the drives on other servers. A desktop app
     /// has its own way.
     pub connects: bool,
@@ -202,6 +207,7 @@ impl Place {
             reports: None,
             notice: None,
             platform: None,
+            other_key: None,
             connects: true,
             sleeps: false,
             files: true,
@@ -244,6 +250,11 @@ impl Place {
         }
         let variables = self.variables.clone();
         Some(ClientSource(Arc::new(move |name| variables.text(name))))
+    }
+    /// The change of the signing key, if this server has two of them.
+    pub fn handover(&self, runtime: &Runtime) -> Option<Handover> {
+        let other = self.other_key.as_ref()?;
+        Some(Handover::new(runtime, other))
     }
     pub fn has_vault(&self, runtime: &Runtime) -> bool {
         #[cfg(feature = "native")]

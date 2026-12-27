@@ -62,9 +62,9 @@ pub const IDENTITY: &[Names] = &[SETTINGS, &["data_dir"]];
 pub const ADMIN: &[Names] = &[SETTINGS, &["data_dir"], CONNECTION];
 /// A database that is not in the data folder.
 pub const OTHER_STORAGE: &[Names] = &[&["postgres_env", "hypercore"]];
-/// The database, without its models.
-pub const STORE: &[Names] = &[SETTINGS, STORAGE];
-/// The same, or a running server that has it.
+/// The same, or a running server.
+pub const ONLINE_ROTATION: &[Names] = &[&["postgres_env", "hypercore"], CONNECTION];
+/// The database without its models, or a running server that has it.
 pub const ONLINE_STORE: &[Names] = &[SETTINGS, STORAGE, CONNECTION];
 /// The installed models, without documents.
 pub const CATALOG: &[Names] = &[SETTINGS, MODELS];
@@ -255,7 +255,7 @@ mod tests {
             ("--dmpgheno--", "dev host"),
             ("csdmpgheno--", "switchboard"),
             ("csd---------", "identity status"),
-            ("csd--gh-----", "identity rotate"),
+            ("csd--gh----u", "identity rotate"),
             ("csd--------u", "identity grant x.json"),
             ("csd--------u", "identity accepted"),
             ("csd--------u", "identity revoke 0x1 did:key:x"),

@@ -19,7 +19,9 @@ mod due;
 pub use due::{Crew, DutyReport, DutyState, Report};
 #[cfg(feature = "native")]
 mod fleet;
+mod handover;
 mod identity;
+pub use handover::{Handover, KEY_ENV, Moved, NEXT_KEY_ENV, OtherKey, SigningKeys};
 pub use identity::IdentityStore;
 mod limits;
 pub use limits::Limits;

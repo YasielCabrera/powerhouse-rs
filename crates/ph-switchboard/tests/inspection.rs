@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_identity::AuthorizationPolicy;
 use ph_runtime::{AppKey, Claims, now};
 use ph_switchboard::{Config, Switchboard};
@@ -426,6 +426,9 @@ async fn an_administrator_checks_compacts_and_rebuilds_a_running_server() -> Res
         ("check", "check", json!(12)),
         ("compact", "receipts", json!(0)),
         ("rebuild", "rebuilt", json!(12)),
+        // This server has no vault, and only one signing key.
+        ("vault-rotation", "error", json!("no encrypted values")),
+        ("key-rotation", "error", json!("PH_RENOWN_NEXT_PRIVATE_KEY")),
     ] {
         let start = format!("mutation {{ startMaintenance(kind: \"{kind}\") {{ id }} }}");
         for call in [
@@ -448,7 +451,14 @@ async fn an_administrator_checks_compacts_and_rebuilds_a_running_server() -> Res
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        assert_eq!((&run["id"], &run["state"]), (&id, &json!("done")), "{run}");
+        assert_eq!(run["id"], id);
+        if let "error" = field {
+            assert_eq!(run["state"], "failed");
+            let error = run["error"].as_str().context("no error")?;
+            assert!(error.contains(expected.as_str().unwrap()), "{error}");
+            continue;
+        }
+        assert_eq!(run["state"], "done", "{run}");
         let mut found = &run["report"][field];
         if kind == "check" {
             assert_eq!(found["problems"], json!([]));

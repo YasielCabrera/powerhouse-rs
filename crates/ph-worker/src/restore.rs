@@ -10,7 +10,7 @@ use axum::{Router, body::Bytes, response::IntoResponse};
 use futures::future::FutureExt;
 use ph_identity::foreign_account;
 use ph_rt::time::Instant;
-use ph_runtime::Runtime;
+use ph_runtime::{Runtime, SigningKeys};
 use ph_store::{
     Import, MemoryStore,
     archive::{Place, Reader},
@@ -128,7 +128,7 @@ async fn open(
     host: Arc<SendWrapper<Host>>,
 ) -> Result<Restore> {
     let Deployment {
-        key,
+        keys: (current, next),
         account,
         mut config,
         read,
@@ -136,6 +136,10 @@ async fn open(
     // It has nothing to report before its start.
     config.telemetry = None;
     config.error_reports = None;
+    let empty = Arc::new(MemoryStore::default());
+    let key = SigningKeys::choose(empty.as_ref(), current, next)
+        .await?
+        .key;
     let archive = Arc::new(Archive {
         store: EmbeddedStore::unfinished(ObjectDatabase::new(storage)),
         identity: key.did().into(),
@@ -145,7 +149,6 @@ async fn open(
     });
     // The same server without any data. It decides who is an administrator.
     let models = models::of(host.quickjs(), host.packages());
-    let empty = Arc::new(MemoryStore::default());
     let node = config.node.clone();
     let parts = ph_runtime::Parts::with_models(empty, key, account, models, node).await?;
     let runtime = Runtime::assemble(parts).await?;

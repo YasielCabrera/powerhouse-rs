@@ -85,6 +85,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_RENOWN_CACHE_TTL_MS`, `CREDENTIAL_VERIFICATION_CACHE_TTL_MS` | `node.renown.cacheTtlMs` | How long an answer of the service counts |
 | `PH_RENOWN_CACHE_ENTRIES` | `node.renown.cacheEntries` | The most answers of the service to keep in memory |
 | `PH_RENOWN_PRIVATE_KEY` | | Secret. The application key as a JSON Web Key pair, in place of the key file in `node.dataDir` |
+| `PH_RENOWN_NEXT_PRIVATE_KEY` | | Secret, only in a Worker. The next key, to [change the signing key](worker.md#change-the-keys) |
 | `PH_IDENTITY_STORE` | `node.identityStore` | `file` or `store`. [Where the account, the owner and the accepted credentials are](operations.md#keep-the-identity-in-the-store) |
 | `PH_ACCOUNT_CREDENTIAL` | | The signed credential of the account of this server as JSON, in place of the account in `node.dataDir` or in the store |
 | `ACCESS` | `authorization.access.mode` | `open` or `licensed` |
@@ -184,7 +185,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_WORKFLOWS_ENABLED` | `workflowRuntime` | Run workflows. `1` and `0` work too |
 | `PH_WORKFLOWS_DOCUMENTS` | `workflowDocuments` | Also run [workflow documents](operations.md#run-workflow-documents) |
 | `PH_WORKFLOWS_SECRETS_MASTER_KEY` | | Secret. The key that encrypts the secrets of workflows, in place of the key in `node.dataDir` |
-| `PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY` | | Secret. The next key, for `ph-rs workflow secrets rotate` |
+| `PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY` | | Secret. The next key, for [`ph-rs workflow secrets rotate`](operations.md#2-replace-the-keys) |
 | `PH_WORKFLOWS_RUNS_IN_FLIGHT` | `workflowLimits.maxParallel` | [Limits of workflow runs](operations.md#workflow-limits-and-addresses) |
 | `PH_WORKFLOWS_MAX_QUEUED_FIRINGS` | `workflowLimits.maxQueuedPerWorkflow` | The same |
 | `PH_WORKFLOWS_PIECE_MAX_FILE_BYTES` | `workflowLimits.fileBytes` | The same |

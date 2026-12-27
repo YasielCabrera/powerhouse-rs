@@ -807,7 +807,7 @@ The server needs `server.inspectionAdmin`, or `INSPECTION_ADMIN_ENABLED`, and `p
 - `processors list` shows only the processors that run. On the store of a stopped server it also shows the ones whose package is gone.
 - The database in a Worker has no version of its tables, so its report has no `schemaVersion`.
 
-A program can use the graph `/graphql/inspection-admin` directly. `kind` is `check`, `compact` or `rebuild`:
+A program can use the graph `/graphql/inspection-admin` directly. `kind` is `check`, `compact`, `rebuild`, `vault-rotation` or `key-rotation`. The last two [change the keys](worker.md#change-the-keys):
 
 ```graphql
 mutation { startMaintenance(kind: "rebuild") { id state } }
@@ -2418,7 +2418,9 @@ Use this guide if somebody else could have read the data directory, a backup of 
 | Signing key: `app-key.der` or `PH_RENOWN_PRIVATE_KEY` | Act as this server on every server that trusts it, and sign operations in its name | `ph-rs identity rotate` |
 | Secrets key: `secrets.key` or `PH_WORKFLOWS_SECRETS_MASTER_KEY` | Decrypt the credentials of workflows and of the AI gateway, and the secrets of unfinished workflow runs, in a copy of the database | `ph-rs workflow secrets rotate` |
 
-Both commands need a stopped server, and they refuse while a server has the store open. Give them the same settings file and storage options as the server, because they look for a running server and for protected documents only in the store that you name. They refuse a store that does not exist, but they cannot see that another one is in use. The examples use `team.json` from [above](#enroll-a-client-and-synchronize-a-private-drive).
+**A server in a Worker keeps running.** Follow [its own steps](worker.md#change-the-keys) in place of step 2. For a native server with the secrets key in a variable, `workflow secrets rotate` also has `--url`.
+
+Without `--url`, both commands need a stopped server, and they refuse while a server has the store open. Give them the same settings file and storage options as the server, because they look for a running server and for protected documents only in the store that you name. They refuse a store that does not exist, but they cannot see that another one is in use. The examples use `team.json` from [above](#enroll-a-client-and-synchronize-a-private-drive).
 
 ### 1. Keep access to protected documents
 
@@ -2460,7 +2462,7 @@ ph-rs --switchboard-config team.json identity revoke '<wallet address>' '<old ap
 ph-rs --switchboard-config team.json identity login
 ```
 
-For the secrets key, keep the current key in `PH_WORKFLOWS_SECRETS_MASTER_KEY` and put the new one into `PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY`. `openssl rand -hex 32` creates one. Run `workflow secrets rotate`, then move the new key to `PH_WORKFLOWS_SECRETS_MASTER_KEY` and delete the second variable. If the command stopped in the middle and the server refuses its key, repeat the command with both variables. It tells you whether the store has the new key.
+For the secrets key, keep the current key in `PH_WORKFLOWS_SECRETS_MASTER_KEY` and put the new one into `PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY`. `openssl rand -hex 32` creates one. Run `workflow secrets rotate`, then move the new key to `PH_WORKFLOWS_SECRETS_MASTER_KEY` and delete the second variable. If the command stopped in the middle and the server refuses its key, repeat the command with both variables. It tells you whether the store has the new key. You can also start the server with both variables and run the command with [`--url`](#maintain-a-running-server). This does not work if [several servers share the store](#several-servers-with-one-store), because each of them has the key in its memory.
 
 ### 3. End the old identity on other servers
 

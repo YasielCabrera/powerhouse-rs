@@ -308,7 +308,11 @@ mod tests {
         let old = MasterKey::file(folder.path().join(FILE))?;
         let new = MasterKey::generate();
         let open = |key: &MasterKey, next: Option<&MasterKey>| {
-            Vault::open_with(store.clone(), key.duplicate(), next.map(MasterKey::duplicate))
+            Vault::open_with(
+                store.clone(),
+                key.duplicate(),
+                next.map(MasterKey::duplicate),
+            )
         };
         let error = open(&old, None).await?.begin_rotation().await;
         assert!(error.unwrap_err().to_string().contains(NEW_MASTER_ENV));
@@ -322,10 +326,17 @@ mod tests {
         changes.put(RUN_VALUES, "late", json!({"sealed": late}));
         store.commit(changes).await?;
         readable(&other, &references).await?;
-        assert_eq!(other.open_record(RUN_VALUES, "late", &late)?.expose(), "late");
+        assert_eq!(
+            other.open_record(RUN_VALUES, "late", &late)?.expose(),
+            "late"
+        );
 
         // Until the end, a start needs both keys, in any order.
-        for (key, next) in [(&new, None), (&old, None), (&MasterKey::generate(), Some(&new))] {
+        for (key, next) in [
+            (&new, None),
+            (&old, None),
+            (&MasterKey::generate(), Some(&new)),
+        ] {
             assert!(open(key, next).await.is_err());
         }
         let started = open(&old, Some(&new)).await?;
@@ -339,7 +350,10 @@ mod tests {
         readable(&vault, &references).await?;
         let row = store.get(RUN_VALUES, "late").await?.value.unwrap();
         let text = row["sealed"].as_str().unwrap();
-        assert_eq!(vault.open_record(RUN_VALUES, "late", text)?.expose(), "late");
+        assert_eq!(
+            vault.open_record(RUN_VALUES, "late", text)?.expose(),
+            "late"
+        );
         assert!(open(&old, None).await.is_err());
         Ok(())
     }

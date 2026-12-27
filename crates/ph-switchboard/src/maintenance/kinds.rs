@@ -1,7 +1,11 @@
 use super::{Kind, Step, Work, read};
 use anyhow::{Context, Result};
-use ph_rt::{async_trait, duty::Budget, time::Duration};
-use ph_runtime::Runtime;
+use ph_rt::{
+    async_trait,
+    duty::Budget,
+    time::{Duration, SystemTime},
+};
+use ph_runtime::{Handover, NEXT_KEY_ENV, Runtime};
 use ph_sdk::{
     Reactor,
     reactor::{Check as Found, Checking, Compacting, Compaction, Rebuilding},
@@ -251,16 +255,89 @@ impl Kind for VaultRotation {
     }
     async fn step(&self, work: &mut Work, _: &Budget) -> Result<Step> {
         let vault = self.vault.as_ref();
-        let vault = vault.context("this server has no encrypted values, because it runs no workflows and no AI gateway")?;
-        let changed: bool = read(&work.place)?;
-        if !changed {
+        let vault = vault.context(
+            "this server has no encrypted values, because it runs no workflows and no AI gateway",
+        )?;
+        // The time from which on nothing holds a value of the earlier key.
+        let end: Option<u64> = read(&work.place)?;
+        // The clock of the duties, which decides when the next step comes.
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+        let now = u64::try_from(now.as_millis())?;
+        let Some(end) = end else {
             work.report = json!(vault.begin_rotation().await?);
-            work.place = json!(true);
+            work.place = json!(now + u64::try_from(Self::PAUSE.as_millis())?);
             return Ok(Step::More(Self::PAUSE));
+        };
+        // Something else can wake the server earlier.
+        let rest = end.saturating_sub(now);
+        if rest > 0 {
+            return Ok(Step::More(Duration::from_millis(rest).min(Self::PAUSE)));
         }
         let late = vault.end_rotation().await?;
         let values = work.report["values"].as_u64().unwrap_or(0);
         work.report["values"] = json!(values + late as u64);
+        Ok(Step::Done)
+    }
+}
+
+/// Lets another key sign for the server, from its next start on.
+pub struct KeyRotation {
+    pub handover: Option<Handover>,
+}
+impl KeyRotation {
+    /// The most documents of the report that refused the new key.
+    const NAMED: usize = 100;
+}
+#[async_trait]
+impl Kind for KeyRotation {
+    fn name(&self) -> &'static str {
+        "key-rotation"
+    }
+    async fn step(&self, work: &mut Work, budget: &Budget) -> Result<Step> {
+        let began = ph_rt::time::Instant::now();
+        let handover = self.handover.as_ref().with_context(|| {
+            format!("this server has only one signing key. A server in a Worker takes the next one from the secret {NEXT_KEY_ENV}. For another server, run `ph-rs identity rotate` without `--url` while it is stopped")
+        })?;
+        let mut moved = work.report["movedDocuments"].as_u64().unwrap_or(0);
+        let mut refused = work.report["refusedDocuments"].as_u64().unwrap_or(0);
+        let mut reasons: Vec<Value> = read(&work.report["refused"])?;
+        let mut after: Option<String> = read(&work.place)?;
+        let done = loop {
+            let page = handover.page(after.as_deref(), budget.page(64)).await?;
+            moved += page.documents.len() as u64;
+            refused += page.refused.len() as u64;
+            for (document, reason) in page.refused {
+                if reasons.len() < Self::NAMED {
+                    reasons.push(json!({"document": document, "reason": reason}));
+                }
+            }
+            work.documents += page.seen as u64;
+            budget.rows(page.seen);
+            for _ in &page.documents {
+                budget.item();
+            }
+            if page.after.is_none() {
+                break true;
+            }
+            after = page.after;
+            if enough(budget, began) {
+                break false;
+            }
+        };
+        work.report = json!({
+            "previousAppKey": handover.from(),
+            "appKey": handover.to(),
+            "movedDocuments": moved,
+        });
+        if refused > 0 {
+            work.report["refusedDocuments"] = json!(refused);
+            work.report["refused"] = json!(reasons);
+        }
+        work.place = json!(after);
+        if !done {
+            return Ok(Step::NOW);
+        }
+        handover.finish().await?;
         Ok(Step::Done)
     }
 }

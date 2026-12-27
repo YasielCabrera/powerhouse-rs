@@ -383,11 +383,27 @@ fn the_work_on_a_whole_store_has_the_same_report_on_a_running_server() {
         assert_eq!(list["processors"][0]["processorId"], id, "{args:?}");
     }
 
+    // This server has no vault, and only one signing key.
+    for (args, reason) in [
+        (
+            &["workflow", "secrets", "rotate"][..],
+            "no encrypted values",
+        ),
+        (&["identity", "rotate"], "PH_RENOWN_NEXT_PRIVATE_KEY"),
+    ] {
+        let args = [args, &["--url", &server.url, "--token-env", TOKEN]].concat();
+        let output = command(elsewhere.path(), &args).env(TOKEN, &token).output();
+        let text = error(&output.unwrap());
+        assert!(text.contains(reason), "{text}");
+    }
+
     // Without the token, the server refuses each of them.
     for args in [
         &["doctor"][..],
         &["compact"],
         &["rebuild"],
+        &["workflow", "secrets", "rotate"],
+        &["identity", "rotate"],
         &["processors", "list"],
         &["maintenance", "status"],
         &["maintenance", "cancel"],

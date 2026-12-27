@@ -76,6 +76,21 @@ pub async fn online(server: &Server, command: &Command) -> Result<Option<Value>>
     report(command, found).map(Some)
 }
 
+/// Let the other key of a running server sign from its next start on.
+pub async fn rotate_key(server: &Server) -> Result<Value> {
+    let run = follow(&server.admin()?, "key-rotation").await?;
+    let rotation = maintenance::finished(&run)?;
+    if let Some(count) = rotation["refusedDocuments"].as_u64() {
+        eprintln!(
+            "Warning: {count} documents refused the new key, so it cannot change them. `refused` has the reasons. Remove the reason, and run this command again before you remove the earlier key."
+        );
+    }
+    eprintln!(
+        "The new key signs from the next start of the server on. Start it, and run this command again before you remove the earlier key."
+    );
+    Ok(json!({ "rotated": rotation }))
+}
+
 fn report(command: &Command, found: Value) -> Result<Value> {
     let Command::Doctor = command else {
         return Ok(found);
