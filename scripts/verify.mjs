@@ -1041,12 +1041,21 @@ async function runStep(test, overlapped) {
   if (status) {
     failed = true;
     process.exitCode = 1;
-    if (output)
-      console.error(
-        readFileSync(log, "utf8").split("\n").slice(-40).join("\n"),
-      );
+    if (output) console.error(whatFailed(readFileSync(log, "utf8")));
     console.error("FAILED " + name + (output ? " " + log : ""));
   }
+}
+/** The end of a log, and before it each check that failed further up. */
+function whatFailed(log) {
+  const lines = log.split("\n");
+  const end = Math.max(0, lines.length - 40);
+  const parts = [];
+  for (let n = 0; n < end; n++)
+    if (lines[n].startsWith("FAIL ")) {
+      parts.push(...lines.slice(n, Math.min(n + 15, end)), "...");
+      n += 14;
+    }
+  return [...parts, ...lines.slice(end)].join("\n");
 }
 const stopped = () => failed && !values["keep-going"];
 async function runLane(steps, overlapped) {
