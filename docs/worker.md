@@ -347,7 +347,9 @@ A package that cannot start does not stop the server or other packages. **`/read
 
 ## Size and speed
 
-`npm run build:worker` writes `worker.js`, `ph_worker.wasm` and `quickjs.wasm` into `target/worker`. It prints the versions of its tools and the sizes. It fails above 8 MB with gzip. It does not use `wasm-opt`.
+`npm run build:worker` writes `worker.js`, `ph_worker.wasm` and `quickjs.wasm` into `target/worker`. It prints the versions of its tools and the sizes. It does not use `wasm-opt`.
+
+The build fails if the size with gzip is more than 10% above the one in [numbers.json](../crates/ph-worker/numbers.json). The test of the edits fails if the rows of an edit are more than 20% above that file. If a change needs more, write the new numbers into the file in the same pull request, and say why.
 
 | Part | Size | With gzip |
 | --- | --- | --- |
@@ -372,7 +374,7 @@ These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd`
 | Sleep after the last event | Between 9 and 10 seconds later |
 | Growth of the database | About 3 KB for each edit |
 
-Measure them again with `node crates/ph-worker/tests/edit.mjs 1000` and `node crates/ph-worker/tests/large.mjs`.
+Measure them again with `node crates/ph-worker/tests/edit.mjs 1000` and `node crates/ph-worker/tests/large.mjs`. The nightly workflow has the size, the times and the rows in the summary of each run.
 
 Models of packages need more time. These numbers are from a Linux laptop, with `node crates/ph-worker/tests/models.mjs`:
 
@@ -401,7 +403,7 @@ The other tests look inside the object:
 
 - [edit.mjs](../crates/ph-worker/tests/edit.mjs) creates, edits and reads a document, also after a restart.
 - [models.mjs](../crates/ph-worker/tests/models.mjs) runs the [model cases](../contracts/models) with models in Rust, WebAssembly and JavaScript and compares their hashes. It also has reducers that never end or fill the memory.
-- [crash.mjs](../crates/ph-worker/tests/crash.mjs) kills the process 20 times while edits arrive. No accepted edit is lost, and none is there twice.
+- [crash.mjs](../crates/ph-worker/tests/crash.mjs) kills the process 20 times while edits arrive, and 200 times each night. No accepted edit is lost, and none is there twice.
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
 - [workflows.mjs](../crates/ph-worker/tests/workflows.mjs) runs a schedule without a request, a run with a delay over five kills, the page of an approval after a sleep, and requests that wait for their run. Some of these tests run with a faster clock.
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.

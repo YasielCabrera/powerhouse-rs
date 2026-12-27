@@ -2,6 +2,7 @@
 //   node crates/ph-worker/js/build.mjs
 //   node crates/ph-worker/tests/edit.mjs [edits]
 import assert from "node:assert/strict";
+import { compare, report } from "../js/numbers.mjs";
 import { check, finish, OPEN, part } from "./harness.mjs";
 
 const EDITS = Number(process.argv[2] ?? 60);
@@ -63,7 +64,9 @@ await check("Create, edit and read a document", OPEN, async (host) => {
     `memory of the module: ${mb(start.memory)} after the start, ${mb(end.memory)} after ${EDITS} edits, ${mb(later.memory)} after the next start`,
     `database: ${Math.round((end.database - start.database) / EDITS)} bytes for each edit`,
   ])
-    console.log("     " + line);
+    report(line);
+  compare("rowsWritten", usual("written"));
+  compare("rowsRead", usual("read"));
 });
 
 await check("Edits at the same time", OPEN, async (host) => {
