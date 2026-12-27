@@ -547,8 +547,12 @@ impl<'a> Replay<'a> {
             {
                 continue;
             }
+            // Its reducer gets nothing that the first time found out.
             let mut next = row.clone();
+            next.hash.clear();
             next.error = None;
+            next.error_code = None;
+            next.error_name = None;
             let version = edits.version(&next, &document);
             self.apply_row(&mut document, &mut next, version)?;
             if next.error.is_none() {
@@ -611,12 +615,19 @@ impl<'a> Replay<'a> {
                 doc.header.id
             );
             // The reducer of a document-drive reads only its own scope.
-            let context = if runs_apart(self.registry, &doc.header.document_type) {
-                Value::Null
+            let reduced = if runs_apart(self.registry, &doc.header.document_type) {
+                model.reduce(&doc.state[&a.scope], &action, &Value::Null)
             } else {
-                json!({"header":doc.header,"state":doc.state,"operation":op,"initialState":doc.initial_state})
+                // A state can be large, so the context borrows both.
+                let mut context = json!({"header":doc.header,"operation":op});
+                context["state"] = doc.state.take();
+                context["initialState"] = doc.initial_state.take();
+                let reduced = model.reduce(&context["state"][&a.scope], &action, &context);
+                doc.state = context["state"].take();
+                doc.initial_state = context["initialState"].take();
+                reduced
             };
-            match model.reduce(&doc.state[&a.scope], &action, &context) {
+            match reduced {
                 Ok(transition) => {
                     ensure!(has_levels(&transition.state, MAX_STATE_LEVELS), too_deep());
                     doc.state[&a.scope] = transition.state;

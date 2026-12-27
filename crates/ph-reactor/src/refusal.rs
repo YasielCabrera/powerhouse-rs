@@ -14,12 +14,12 @@ const AROUND: u8 = 5;
 /// The longest path of a field in an error.
 const LONGEST: usize = 200;
 
-/// Whether the store failed in a way that can go away. Every other error comes
-/// again in the same way, so nothing may wait for it.
+/// Whether the store, or the computer of a model, failed in a way that can go
+/// away. Every other error comes again in the same way, so nothing may wait for
+/// it.
 pub fn is_outage(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<StoreError>()
-        .is_some_and(StoreError::is_temporary)
+    let store = error.downcast_ref::<StoreError>();
+    store.is_some_and(StoreError::is_temporary) || crate::distant::is_away(error)
 }
 /// Whether everything has to wait: for the store, or for a faster host.
 pub(crate) fn is_passing(error: &anyhow::Error) -> bool {

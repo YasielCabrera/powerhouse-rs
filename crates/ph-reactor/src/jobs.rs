@@ -271,6 +271,8 @@ enum Turn {
     Done,
     /// The first job failed and runs again after this time.
     Later(Duration),
+    /// The first job needs answers of its model before it can go on.
+    Asks,
 }
 
 /// A job that ended and is still the first of its queues.
@@ -623,7 +625,7 @@ impl Reactor {
     pub async fn run(&self, key: &DocumentKey) -> Result<usize> {
         let mut count = 0;
         loop {
-            let (ended, later) = self.run_ready(key).await?;
+            let (ended, later) = self.run_ready(key, true).await?;
             count += ended;
             let Some(delay) = later else {
                 return Ok(count);
@@ -634,15 +636,22 @@ impl Reactor {
         }
     }
 
-    /// Run the queue until it is empty, blocked or waits for a retry.
-    pub(crate) async fn run_ready(&self, key: &DocumentKey) -> Result<(usize, Option<Duration>)> {
+    /// Run the queue until it is empty, blocked or waits for a retry. Without
+    /// `asks`, a job that needs another computer is also one that waits.
+    pub(crate) async fn run_ready(
+        &self,
+        key: &DocumentKey,
+        asks: bool,
+    ) -> Result<(usize, Option<Duration>)> {
         let ahead = self.ahead();
-        let ran = ahead.run_turns(key).await;
+        let ran = ahead.run_turns(key, asks).await;
         ahead.settle().await?;
         ran
     }
-    async fn run_turns(&self, key: &DocumentKey) -> Result<(usize, Option<Duration>)> {
+    async fn run_turns(&self, key: &DocumentKey, asks: bool) -> Result<(usize, Option<Duration>)> {
         self.verify_profile().await?;
+        let answers = self.3.clone().unwrap_or_default();
+        let mut place = None;
         let mut count = 0;
         let mut conflicts = 0;
         loop {
@@ -669,8 +678,29 @@ impl Reactor {
                 Ok(Turn::Idle) => return Ok((count, None)),
                 Ok(Turn::Later(delay)) => return Ok((count, Some(delay))),
                 Ok(Turn::Done) => {
+                    answers.clear();
+                    place = None;
                     count += 1;
                     conflicts = 0;
+                }
+                Ok(Turn::Asks) if !asks => return Ok((count, Some(Duration::ZERO))),
+                Ok(Turn::Asks) => {
+                    if place.is_none() {
+                        place = self.0.waiting.now();
+                    }
+                    if place.is_none() {
+                        // The question has the whole state, so it does not wait
+                        // here. The job asks it again.
+                        answers.clear();
+                        place = Some(self.0.waiting.turn().await?);
+                        continue;
+                    }
+                    // Other documents go on meanwhile.
+                    if let Some((cause, delay)) = answers.ask().await {
+                        let document = &key.document_id;
+                        tracing::warn!(document, "a job waits for its model: {cause}");
+                        return Ok((count, Some(delay)));
+                    }
                 }
                 Err(e) if conflict(&e) && conflicts < MAX_TRIES => {
                     self.0.scheduler.conflict();
@@ -779,9 +809,17 @@ impl Reactor {
         let mut batch = Commit::default();
         let mut made = Vec::new();
         let followed = self.0.states.followed();
+        if let Some(answers) = &self.3 {
+            answers.begin();
+        }
         let decided = self.execute_input(&input, &mut job, &mut batch, &mut made);
+        let decided = decided.await;
+        // Whatever the job did without them does not count.
+        if self.3.as_ref().is_some_and(|answers| answers.asks()) {
+            return Ok(Turn::Asks);
+        }
         let mut published = None;
-        match decided.await {
+        match decided {
             Ok(()) => {
                 let began = Instant::now();
                 let views = match join {

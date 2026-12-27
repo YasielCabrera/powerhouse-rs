@@ -410,7 +410,7 @@ impl Reactor {
                 let Some(inner) = reactor.upgrade() else {
                     return;
                 };
-                this = Self(inner, author.clone(), State::Durable);
+                this = Self(inner, author.clone(), State::Durable, None);
                 this.0.refresh_retries.store(false, SeqCst);
                 // A newer change did not start yet, and sees the same work.
                 if this.0.refresh_waits.swap(true, SeqCst) {
@@ -467,7 +467,10 @@ impl Reactor {
                         }
                         match self.refresh_document(row.value, since).await {
                             Ok(()) => {}
-                            Err(e) if is_outage(&e) => return Err(e),
+                            // Only the documents of a model wait for its computer.
+                            Err(e) if is_outage(&e) && !crate::distant::is_away(&e) => {
+                                return Err(e);
+                            }
                             // Read access follows the current members without
                             // this. Repeat it when the document can be replayed.
                             Err(e) => {

@@ -507,38 +507,32 @@ impl Reactor {
                     bindings: input.bindings.clone(),
                     groups,
                 };
-                let mut next = head.clone();
-                next.bindings.clear();
-                next.document = document;
+                let (checkpoint, targets) = (checkpoint.clone(), head.targets.clone());
                 let suffix = actions.to_vec();
-                if let Some((delta, projection, head)) = self
+                if let Some(suffix) = self
                     .compute(move || {
                         let replay = Replay {
                             registry: &registry,
                             options,
                         };
-                        let Some(checkpoint) = next.checkpoint.take() else {
-                            return Ok(None);
-                        };
-                        let Some(suffix) = replay.append_new(
-                            &checkpoint,
-                            &next.document,
-                            &next.targets,
-                            &suffix,
-                            &evidence,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        next.document = suffix.projection.document.without_links();
-                        next.targets.clone_from(&suffix.projection.targets);
-                        next.checkpoint = Some(suffix.next);
-                        Ok(Some((suffix.delta, suffix.projection, next)))
+                        replay.append_new(&checkpoint, &document, &targets, &suffix, &evidence)
                     })
                     .await?
                 {
+                    let projection = suffix.projection;
+                    let head = Head {
+                        document: projection.document.without_links(),
+                        links: head.links,
+                        bindings: SubjectBindings::new(),
+                        targets: projection.targets.clone(),
+                        groups: head.groups.clone(),
+                        snapshot_scopes: head.snapshot_scopes.clone(),
+                        last_auth: head.last_auth,
+                        newest: head.newest,
+                        checkpoint: Some(suffix.next),
+                    };
                     return Ok(Evaluated {
-                        delta,
+                        delta: suffix.delta,
                         projection,
                         head,
                         moved: SubjectBindings::new(),

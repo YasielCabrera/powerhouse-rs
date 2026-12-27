@@ -236,9 +236,12 @@ impl SyncManager {
             }
         }
         // Only now, because a push can hold the channel for long.
-        let _turn = self.reactor.turn().await;
-        (result.envelopes, result.has_more) = self.outgoing(&mut channel).await?;
-        self.save_request(&mut channel, Some(&before)).await?;
+        let work = async {
+            let outgoing = self.outgoing(&mut channel).await?;
+            self.save_request(&mut channel, Some(&before)).await?;
+            Ok::<_, anyhow::Error>(outgoing)
+        };
+        (result.envelopes, result.has_more) = self.reactor.in_turn(work).await?;
         Ok(result)
     }
 }

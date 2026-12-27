@@ -2,6 +2,7 @@
 //! knows its size before that.
 use crate::Reactor;
 use std::{
+    cell::RefCell,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -50,13 +51,54 @@ impl Loads {
     }
 }
 
+thread_local! {
+    /// The turn of the work that runs on this thread now.
+    static HELD: RefCell<Option<Arc<Held>>> = const { RefCell::new(None) };
+}
+/// A turn that ends while its work waits for a package.
+pub(crate) struct Held(tokio::sync::Mutex<Option<OwnedSemaphorePermit>>);
+impl Held {
+    pub fn now() -> Option<Arc<Self>> {
+        HELD.with_borrow(Clone::clone)
+    }
+    pub async fn leave(&self) {
+        self.0.lock().await.take();
+    }
+    pub async fn come_back(&self, reactor: &Reactor) {
+        let mut turn = self.0.lock().await;
+        if turn.is_none() {
+            *turn = reactor.turn().await;
+        }
+    }
+}
+/// Puts the earlier turn back, also after a panic.
+struct Outer(Option<Arc<Held>>);
+impl Drop for Outer {
+    fn drop(&mut self) {
+        HELD.set(self.0.take());
+    }
+}
+
 impl Reactor {
-    /// The turn to load a document or a page, with [`Config::page_weight`]. Hold
-    /// it until the value is complete. It must never wait for a package, which
-    /// can ask this server again.
+    /// Load a document or a page when it is its turn, with
+    /// [`Config::page_weight`]. The work must not wait for a package, which can
+    /// ask this server again. Only the answers of a distant model are possible,
+    /// because the turn is free until they come.
     ///
     /// [`Config::page_weight`]: crate::Config::page_weight
-    pub async fn turn(&self) -> Option<OwnedSemaphorePermit> {
+    pub async fn in_turn<T>(&self, work: impl Future<Output = T>) -> T {
+        let Some(turn) = self.turn().await else {
+            return work.await;
+        };
+        let held = Arc::new(Held(Some(turn).into()));
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|cx| {
+            let _outer = Outer(HELD.replace(Some(held.clone())));
+            work.as_mut().poll(cx)
+        })
+        .await
+    }
+    async fn turn(&self) -> Option<OwnedSemaphorePermit> {
         self.config().page_weight?;
         Some(self.0.loads.next().await)
     }

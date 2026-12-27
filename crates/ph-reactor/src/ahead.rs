@@ -43,10 +43,15 @@ impl Reactor {
         // follows the durable state only.
         let ahead = self.0.ahead.is_some() && self.0.parents.get().is_none();
         let state = if ahead { State::Ahead } else { State::Durable };
-        Self(self.0.clone(), self.1.clone(), state)
+        Self(
+            self.0.clone(),
+            self.1.clone(),
+            state,
+            Some(Default::default()),
+        )
     }
     pub(crate) fn durable(&self) -> Self {
-        Self(self.0.clone(), self.1.clone(), State::Durable)
+        Self(self.0.clone(), self.1.clone(), State::Durable, None)
     }
     /// Wait until everything that this handle committed is durable.
     pub(crate) async fn settle(&self) -> Result<()> {

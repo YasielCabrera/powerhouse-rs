@@ -209,7 +209,7 @@ impl ModelGraph {
             }
         }
     }
-    fn initial(&self, input: &Value) -> Result<Value> {
+    async fn initial(&self, ctx: &RequestContext, input: &Value) -> Result<Value> {
         let mut state = json!({"document":{"version":self.model.version(),"hash":{"algorithm":"sha1","encoding":"base64"}},
             "auth":ph_policy::default_auth(),"global":self.model.initial("global"),"local":self.model.initial("local")});
         for scope in ["global", "local"] {
@@ -218,9 +218,15 @@ impl ModelGraph {
                     state[scope][name] = value.clone();
                 }
             }
-            self.model.validate(scope, &state[scope])?;
         }
-        Ok(state)
+        let model = self.model.clone();
+        ctx.compute(move || {
+            for scope in ["global", "local"] {
+                model.validate(scope, &state[scope])?;
+            }
+            Ok(state.clone())
+        })
+        .await
     }
 }
 
@@ -284,7 +290,7 @@ impl Subgraph for ModelGraph {
                     meta: args["preferredEditor"]
                         .as_str()
                         .map(|editor| json!({"preferredEditor":editor})),
-                    initial_state: Some(self.initial(&args["initialState"])?),
+                    initial_state: Some(self.initial(ctx, &args["initialState"]).await?),
                     ..Default::default()
                 };
                 let draft = ctx.draft(kind, Some(self.model.version()), options)?;

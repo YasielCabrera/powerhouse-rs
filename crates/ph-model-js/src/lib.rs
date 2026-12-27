@@ -4,10 +4,12 @@
 //! the RPC channel and V8 heap; they do not sandbox a package's filesystem,
 //! network, subprocesses or environment.
 mod bundler;
+mod change;
 mod host;
 mod output;
 #[cfg(feature = "quickjs")]
 mod quickjs;
+mod remote;
 mod secrets;
 mod worker;
 pub use bundler::bundle;
@@ -15,6 +17,7 @@ pub use host::decode_reply;
 pub use output::{Forwarder, LAST_OUTPUT, LOG_TARGET, LastErrors, Names, Output};
 #[cfg(feature = "quickjs")]
 pub use quickjs::{QuickJsAnswer, QuickJsInstance, QuickJsModule, QuickJsOptions, load_bundle};
+pub use remote::{REMOTE_HOST, Remote, RemoteChain, Replies, bind_remote, check_initial};
 pub use secrets::Secrets;
 
 use host::{Engine, Host};
@@ -247,12 +250,75 @@ fn without_state(context: &Value, scope: &Value) -> Value {
     Value::Object(rest)
 }
 
+/// Runs the functions of the models of one package.
+trait Calls: Send + Sync + 'static {
+    fn reduce(
+        &self,
+        index: usize,
+        state: &Value,
+        action: &Value,
+        context: &Value,
+    ) -> Result<Transition>;
+    /// `creator` is the name of the function that makes the action.
+    fn validate_input(&self, index: usize, creator: &Value, input: &Value) -> Result<()>;
+    fn validate_scalars(&self, index: usize, checks: &[(&str, &Value)]) -> Result<bool>;
+    fn upgrade(&self, index: usize, document: &Value, action: &Value) -> Result<Value>;
+}
+
+/// Each call is one message, and its answer comes at once.
+struct Direct<F>(F);
+impl<F: Fn(Value) -> Result<Value> + Send + Sync + 'static> Calls for Direct<F> {
+    fn reduce(
+        &self,
+        index: usize,
+        state: &Value,
+        action: &Value,
+        context: &Value,
+    ) -> Result<Transition> {
+        let response = (self.0)(json!({
+            "method": "reduce", "index": index, "state": state, "action": action,
+            "context": without_state(context, &action["scope"])
+        }))?;
+        serde_json::from_value(response)
+            .map_err(|e| ModelError::Host(format!("invalid reducer response: {e}")))
+    }
+    fn validate_input(&self, index: usize, creator: &Value, input: &Value) -> Result<()> {
+        valid_input((self.0)(json!({
+            "method":"validateInput", "index":index, "creator":creator, "input":input
+        }))?)
+    }
+    fn validate_scalars(&self, index: usize, checks: &[(&str, &Value)]) -> Result<bool> {
+        valid_scalars((self.0)(json!({
+            "method":"validateScalars", "index":index, "checks":checks
+        }))?)
+    }
+    fn upgrade(&self, index: usize, document: &Value, action: &Value) -> Result<Value> {
+        (self.0)(json!({
+            "method": "upgrade", "index": index, "document": document, "action": action
+        }))
+    }
+}
+fn valid_input(answer: Value) -> Result<()> {
+    if answer != true {
+        return Err(ModelError::Host("invalid validator response".into()));
+    }
+    Ok(())
+}
+fn valid_scalars(answer: Value) -> Result<bool> {
+    answer
+        .as_bool()
+        .ok_or_else(|| ModelError::Host("invalid scalar response".into()))
+}
+
 /// Bind a synchronous code-first host, including the browser worker.
 pub fn bind(
     descriptions: Value,
     call: impl Fn(Value) -> Result<Value> + Send + Sync + 'static,
 ) -> Result<Vec<Model>> {
-    let worker = Arc::new(call);
+    bind_calls(descriptions, Arc::new(Direct(call)))
+}
+
+fn bind_calls(descriptions: Value, calls: Arc<impl Calls>) -> Result<Vec<Model>> {
     let descriptions: Vec<Descriptor> = serde_json::from_value(descriptions)
         .map_err(|e| ModelError::Host(format!("invalid model listing: {e}")))?;
     if descriptions.is_empty() {
@@ -261,47 +327,24 @@ pub fn bind(
     let mut models = Vec::new();
     let mut registry = Registry::new();
     for (index, item) in descriptions.into_iter().enumerate() {
-        let execution = worker.clone();
-        let validation = worker.clone();
-        let scalars = worker.clone();
+        let execution = calls.clone();
+        let validation = calls.clone();
+        let scalars = calls.clone();
         let mut model = Model::new(
             item.definition,
             item.version,
-            move |state, action, context| {
-                let response = execution(json!({
-                    "method": "reduce", "index": index, "state": state, "action": action,
-                    "context": without_state(context, &action["scope"])
-                }))?;
-                serde_json::from_value::<Transition>(response)
-                    .map_err(|e| ModelError::Host(format!("invalid reducer response: {e}")))
-            },
+            move |state, action, context| execution.reduce(index, state, action, context),
         )?
         .with_host_input_validation()
         .without_replay_state_checks()
         .with_input_validator(move |operation, input| {
-            let result = validation(json!({
-                "method":"validateInput", "index":index,
-                "creator":operation["creatorKey"], "input":input
-            }))?;
-            if result != true {
-                return Err(ModelError::Host("invalid validator response".into()));
-            }
-            Ok(())
+            validation.validate_input(index, &operation["creatorKey"], input)
         })
-        .with_package_validator(move |checks| {
-            let accepted = scalars(json!({
-                "method":"validateScalars", "index":index, "checks":checks
-            }))?;
-            accepted
-                .as_bool()
-                .ok_or_else(|| ModelError::Host("invalid scalar response".into()))
-        })?;
+        .with_package_validator(move |checks| scalars.validate_scalars(index, checks))?;
         if let Some(previous) = item.from {
-            let migration = worker.clone();
+            let migration = calls.clone();
             model = model.with_upgrade(previous, move |document, action| {
-                migration(json!({
-                    "method": "upgrade", "index": index, "document": document, "action": action
-                }))
+                migration.upgrade(index, document, action)
             });
         }
         registry.register(model.clone())?;

@@ -514,7 +514,7 @@ impl Reactor {
                 let Some(inner) = reactor.upgrade() else {
                     return;
                 };
-                let reactor = Reactor(inner, author.clone(), crate::State::Durable);
+                let reactor = Reactor(inner, author.clone(), crate::State::Durable, None);
                 let read = match reactor.shares() {
                     true => reactor.renew().await,
                     false => reactor.reload_parents(&index, stale.iter()).await,

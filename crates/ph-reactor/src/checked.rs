@@ -104,9 +104,9 @@ impl Reactor {
                 let chunk: Vec<_> = rows.by_ref().take(CHUNK).collect();
                 let reactor = self.clone();
                 tasks.push(self.compute(move || {
-                    for (key, action) in chunk {
-                        if let Some(question) = question(&key, &action) {
-                            let answer = reactor.0.checked.ask(&key, &action);
+                    for (key, action) in &chunk {
+                        if let Some(question) = question(key, action) {
+                            let answer = reactor.0.checked.ask(key, action);
                             reactor.0.checked.keep(question, answer);
                         }
                     }

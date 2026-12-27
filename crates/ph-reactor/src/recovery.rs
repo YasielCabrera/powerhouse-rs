@@ -250,8 +250,9 @@ impl Reactor {
         let Some(job) = self.record::<Job>(JOB, first).await?.1 else {
             return Ok((0, None));
         };
-        // Nothing else must wait for a retry of this document.
-        let (ended, delay) = self.run_ready(&job.key()).await?;
+        // Nothing else must wait for a retry of this document, or for the
+        // computer of its model.
+        let (ended, delay) = self.run_ready(&job.key(), false).await?;
         Ok((ended, delay.map(|_| job.key())))
     }
     async fn publish_unfinished(&self, id: &str) -> Result<()> {

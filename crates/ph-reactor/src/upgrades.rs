@@ -140,7 +140,7 @@ impl Reactor {
         let Ok(key) = DocumentKey::from_storage_key(&name) else {
             return Ok(());
         };
-        let this = Self(self.0.clone(), self.1.clone(), State::Converting);
+        let this = Self(self.0.clone(), self.1.clone(), State::Converting, None);
         loop {
             let done = this.clone().decide_task(key.clone()).await;
             let error = match self.readable(done).await? {

@@ -222,8 +222,15 @@ pub(crate) async fn add(
     let mut failures = vec![];
     let mut actions = vec![];
     let mut results = vec![];
-    for (index, input) in inputs.iter().enumerate() {
-        match validate(model, input, options) {
+    let (own, given, allowed) = (model.clone(), inputs.clone(), options.clone());
+    let checked = ctx.compute(move || {
+        let inputs = given.iter();
+        let checked = inputs.map(|input| validate(&own, input, &allowed));
+        Ok(checked.collect::<Vec<_>>())
+    });
+    let checked = checked.await?;
+    for (index, (input, checked)) in inputs.iter().zip(checked).enumerate() {
+        match checked {
             Ok((action, scope)) => {
                 results.push(json!({"index":index,"type":action.kind,"scope":scope}));
                 actions.push(action)
