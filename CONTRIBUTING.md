@@ -77,4 +77,4 @@ Users [install from the Git repository](docs/install.md). Nothing else is publis
 1. Start the nightly workflow, the installers workflow and the [release build](docs/qualification.md#release-build) on the release commit. Every job must pass.
 2. Run the [release rehearsals](docs/qualification.md#release-rehearsals) for each platform.
 3. In a pull request, move the entries under "Unreleased" in `CHANGELOG.md` to the new version and date. Add an entry for each merged pull request that users can notice. Name the TypeScript version that the release was compared with.
-4. In the same pull request, set the version in `Cargo.toml` for the workspace and the root package, and update `Cargo.lock`.
+4. In the same pull request, set the version in `Cargo.toml` for the workspace and the root package, and update `Cargo.lock`. Then write the [Worker template](examples/cloud) again with `PH_WRITE_TEMPLATE=1 cargo test --locked -p ph-cli --bin ph-rs template`.

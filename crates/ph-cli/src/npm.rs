@@ -29,6 +29,15 @@ pub const PLAIN_WRITES: Option<(&str, &str)> = if cfg!(windows) {
     None
 };
 
+/// npm with the settings of the user, for a project that has its own ones.
+pub fn plain() -> Command {
+    let mut npm = Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });
+    npm.stdin(Stdio::null())
+        .envs(PLAIN_WRITES)
+        .kill_on_drop(true);
+    npm
+}
+
 /// The folder of the npm cache of the user. Any npmrc can name it, also one for
 /// all users, and a program with fewer variables does not find that file.
 pub async fn cache(folder: &Path) -> Option<PathBuf> {

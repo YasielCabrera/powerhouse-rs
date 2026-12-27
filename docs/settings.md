@@ -269,6 +269,7 @@ The start logs a warning for each one that is set.
 | `TAURI_SIGNING_PRIVATE_KEY` | `bundle --sign-updates` | Secret. [The key for updates](desktop.md#keep-the-powerhouse-shell) |
 | `APPLE_SIGNING_IDENTITY`, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | `bundle`, `run HOST build` | Secret. [The certificate for macOS](desktop.md#sign-an-installer) and the access to the notary service |
 | `PH_WINDOWS_SIGN_COMMAND` | `bundle`, `run HOST build` | [The command that signs](desktop.md#sign-an-installer) a file for Windows |
+| `WRANGLER_SEND_METRICS` | `cloud` | `ph-rs` turns the usage statistics of `wrangler` off. `true` turns them on |
 | `WASM_BINDGEN` | `connect` | The `wasm-bindgen` program |
 
 ## Variables of a desktop app

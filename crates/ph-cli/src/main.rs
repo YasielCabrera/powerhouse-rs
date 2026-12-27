@@ -9,6 +9,7 @@ mod bindings;
 mod browser_packages;
 mod bundle;
 mod check;
+mod cloud;
 mod connect;
 mod desktop_import;
 mod generate;
@@ -125,6 +126,10 @@ enum Command {
     /// Build, package or inspect a browser application for Switchboard.
     #[command(subcommand, args = within(shared::PACKAGES))]
     Connect(connect::Command),
+    /// Run a Switchboard as a Cloudflare Worker: make its files, start it on
+    /// this computer, and deploy it.
+    #[command(subcommand)]
+    Cloud(cloud::Command),
     /// Create a Rust project with a model, editors and a server.
     Init {
         #[command(flatten)]
@@ -712,6 +717,7 @@ async fn execute(options: Options) -> Result<()> {
             return notices.write(output, bundle::LICENSE);
         }
         Command::Worker(worker) => return print(&worker.build()?),
+        Command::Cloud(command) => return print(&Box::pin(command.run()).await?),
         Command::Connect(command) => return print(&command.run(&options.shared.package)?),
         Command::Run(run) => return run.start(&options).await,
         Command::App(app) => return app.start().await,

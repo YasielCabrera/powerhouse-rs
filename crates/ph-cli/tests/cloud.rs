@@ -1,0 +1,260 @@
+//! `ph-rs cloud` with a false `wrangler`, which records its calls. The tests of
+//! the Worker run the real one.
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+const ADMIN: &str = "0x00000000000000000000000000000000000012aB";
+const PACKAGE: &str = "node_modules/@powerhousedao/ph-worker/package.json";
+const LIST: &str = "secret list --format json";
+const BUCKET: &str = "r2 bucket lifecycle list notes-files";
+const UPLOAD: &str = "deploy --domain docs.example.org";
+
+struct Cloud {
+    folder: tempfile::TempDir,
+    /// Everything that the commands printed.
+    printed: String,
+    /// A key in the environment.
+    key: String,
+}
+impl Cloud {
+    fn new() -> Result<Self> {
+        let folder = tempfile::tempdir()?;
+        let bin = folder.path().join("bin");
+        fs::create_dir(&bin)?;
+        let script = include_str!("fixtures/wrangler.mjs");
+        fs::write(bin.join("wrangler.mjs"), script)?;
+        if cfg!(windows) {
+            let text = "@node \"%~dp0wrangler.mjs\" %*\r\n";
+            fs::write(bin.join("wrangler.cmd"), text)?;
+        } else {
+            let text = "#!/bin/sh\nexec node \"$(dirname \"$0\")/wrangler.mjs\" \"$@\"\n";
+            fs::write(bin.join("wrangler"), text)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::Permissions::from_mode(0o755);
+                fs::set_permissions(bin.join("wrangler"), mode)?;
+            }
+        }
+        fs::write(folder.path().join("server.tgz"), "a package")?;
+        Ok(Self {
+            folder,
+            printed: String::new(),
+            key: String::new(),
+        })
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join("notes").join(name)
+    }
+    fn read(&self, name: &str) -> Result<String> {
+        fs::read_to_string(self.path(name)).with_context(|| name.to_owned())
+    }
+    /// `ph-rs cloud ARGS notes`, with these lines as the answers.
+    fn run(&mut self, args: &[&str], answers: &str, fail: &str) -> Result<Result<Value, String>> {
+        let path = std::env::var_os("PATH").context("PATH")?;
+        let own = std::iter::once(self.folder.path().join("bin"));
+        let path = std::env::join_paths(own.chain(std::env::split_paths(&path)))?;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ph-rs"))
+            .current_dir(self.folder.path())
+            .arg("cloud")
+            .args(args)
+            .arg("notes")
+            .env("PATH", path)
+            .env("FAIL", fail)
+            // The file with the copy wins over it.
+            .env("PH_RENOWN_PRIVATE_KEY", &self.key)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // A command that asks nothing can end before this.
+        let _ = child
+            .stdin
+            .take()
+            .context("input")?
+            .write_all(answers.as_bytes());
+        let output = child.wait_with_output()?;
+        let (out, err) = (
+            String::from_utf8(output.stdout)?,
+            String::from_utf8(output.stderr)?,
+        );
+        self.printed += &(out.clone() + &err);
+        Ok(if output.status.success() {
+            Ok(serde_json::from_str(&out).with_context(|| err)?)
+        } else {
+            Err(err)
+        })
+    }
+    fn done(&mut self, args: &[&str], answers: &str) -> Result<Value> {
+        self.run(args, answers, "")?.map_err(anyhow::Error::msg)
+    }
+    fn refused(&mut self, args: &[&str], reason: &str) -> Result<()> {
+        let error = self.run(args, "", "")?.err().context("no error")?;
+        ensure!(error.contains(reason), "{error}");
+        Ok(())
+    }
+    /// The calls since the last time.
+    fn calls(&self) -> Result<Vec<String>> {
+        let file = self.folder.path().join("bin/calls.jsonl");
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let _ = fs::remove_file(file);
+        text.lines()
+            .map(|line| Ok(serde_json::from_str(line)?))
+            .collect()
+    }
+    fn account(&self) -> Result<Value> {
+        let text = fs::read(self.folder.path().join("bin/account.json"))?;
+        Ok(serde_json::from_slice(&text)?)
+    }
+}
+/// The signing key in a file of secrets.
+fn key(text: &str) -> Result<String> {
+    let (_, value) = text
+        .split_once("PH_RENOWN_PRIVATE_KEY='")
+        .context("no key")?;
+    Ok(value.split('\'').next().unwrap_or_default().to_owned())
+}
+fn private(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        ensure!(mode == 0o600, "{} has {mode:o}", path.display());
+    }
+    let ignored = Command::new("git")
+        .current_dir(path.parent().context("folder")?)
+        .args(["check-ignore", "--quiet", "--no-index"])
+        .arg(path)
+        .status()?;
+    ensure!(ignored.success(), "Git would take {}", path.display());
+    Ok(())
+}
+
+#[test]
+fn a_deployment_can_stop_anywhere_and_creates_everything_once() -> Result<()> {
+    let mut cloud = Cloud::new()?;
+    let init = ["init", "--server", "server.tgz"];
+    let mut bad = init.to_vec();
+    bad.extend(["--url", "https://docs.example.org"]);
+    cloud.refused(&bad, "--admin")?;
+    ensure!(
+        !cloud.path("wrangler.jsonc").exists(),
+        "a file without an answer"
+    );
+    let made = cloud.done(&init, &format!("docs.example.org\n{ADMIN}\n"))?;
+    assert_eq!(made["worker"], "notes");
+    let git = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(cloud.path(""))
+        .status()?;
+    ensure!(git.success(), "git init");
+    private(&cloud.path(".dev.vars"))?;
+    let (config, local) = (cloud.read("wrangler.jsonc")?, cloud.read(".dev.vars")?);
+    let lock: Value = serde_json::from_str(&cloud.read("package-lock.json")?)?;
+    let entry = &lock["packages"]["node_modules/@powerhousedao/ph-worker"];
+    assert_eq!(entry["resolved"], "file:server.tgz");
+    // A second run asks nothing and changes nothing.
+    assert_eq!(cloud.done(&init, "")?["created"], json!([]));
+    assert_eq!(cloud.read("wrangler.jsonc")?, config);
+    assert_eq!(cloud.read(".dev.vars")?, local);
+
+    // As if npm had installed it.
+    fs::create_dir_all(cloud.path(PACKAGE).parent().context("folder")?)?;
+    fs::write(cloud.path(PACKAGE), r#"{"version":"0.1.0"}"#)?;
+    let plan = cloud.done(&["deploy", "--dry-run"], "")?;
+    assert_eq!(plan["domain"], "docs.example.org");
+    assert_eq!(plan["administrators"], json!([ADMIN.to_lowercase()]));
+    let steps = plan["steps"].to_string();
+    for part in [
+        "Worker notes",
+        "notes-files",
+        "PH_RENOWN_PRIVATE_KEY",
+        UPLOAD,
+        "/ready",
+    ] {
+        ensure!(steps.contains(part), "{part}: {steps}");
+    }
+    assert_eq!(cloud.calls()?, [format!("{UPLOAD} --dry-run")]);
+
+    // What must not reach the account stops before the first call.
+    for (part, other, reason) in [
+        (ADMIN, "", "ADMINS"),
+        (
+            "\"new_sqlite_classes\"",
+            "\"deleted_classes\": [\"Old\"], \"new_sqlite_classes\"",
+            "delete",
+        ),
+        (
+            "\"server\": {",
+            "\"server\": { \"metricsAddress\": \"127.0.0.1:1\",",
+            "metricsAddress",
+        ),
+        (
+            "\"ADMINS\"",
+            "\"PH_RENOWN_PRIVATE_KEY\": \"\", \"ADMINS\"",
+            "`vars`",
+        ),
+    ] {
+        ensure!(config.contains(part), "{part}");
+        fs::write(cloud.path("wrangler.jsonc"), config.replace(part, other))?;
+        cloud.refused(&["deploy", "--yes"], reason)?;
+    }
+    fs::write(cloud.path("wrangler.jsonc"), &config)?;
+    assert_eq!(cloud.calls()?, [""; 0]);
+
+    // Nobody agreed.
+    cloud.refused(&["deploy"], "--yes")?;
+    assert_eq!(cloud.calls()?, [LIST, BUCKET]);
+    ensure!(
+        !cloud.path(".prod.vars").exists(),
+        "a key before the consent"
+    );
+
+    // The second run goes on where the first one stopped.
+    let deploy = ["deploy", "--yes", "--wait", "0"];
+    let error = cloud.run(&deploy, "", "secret bulk")?;
+    ensure!(error.is_err(), "a failure was lost");
+    let own = key(&cloud.read(".prod.vars")?)?;
+    private(&cloud.path(".prod.vars"))?;
+    let create = "r2 bucket create notes-files";
+    assert_eq!(cloud.calls()?, [LIST, BUCKET, create, "secret bulk"]);
+    // The key of this file is the copy that somebody keeps, so it wins.
+    cloud.key = key(&local)?;
+    let done = cloud.done(&deploy, "")?;
+    assert_eq!(done["url"], "https://docs.example.org");
+    assert_eq!(cloud.calls()?, [LIST, BUCKET, "secret bulk", UPLOAD]);
+    let account = cloud.account()?;
+    assert_eq!(account["secrets"], json!({"PH_RENOWN_PRIVATE_KEY": own}));
+    ensure!(own != key(&local)?, "both servers have one key");
+
+    for _ in 0..2 {
+        cloud.done(&deploy, "")?;
+        assert_eq!(cloud.calls()?, [LIST, BUCKET, UPLOAD]);
+    }
+    // A person said no to a question of wrangler.
+    let error = cloud.run(&deploy, "", "decline")?.err();
+    ensure!(
+        error.is_some_and(|e| e.contains("uploaded nothing")),
+        "no upload"
+    );
+    // The domain can lead to something else, also if the file has the route.
+    let route = r#""routes": [{"pattern": "docs.example.org", "custom_domain": true}], "vars": {"#;
+    let marked = format!("\u{feff}{}", config.replace("\"vars\": {", route));
+    fs::write(cloud.path("wrangler.jsonc"), marked)?;
+    cloud.calls()?;
+    cloud.refused(&["deploy"], "--yes")?;
+    assert_eq!(cloud.calls()?, [LIST, BUCKET]);
+    assert_eq!(cloud.account()?, account);
+    for key in [own, key(&local)?] {
+        let key: Value = serde_json::from_str(&key)?;
+        let secret = key["privateKey"]["d"].as_str().context("d")?;
+        ensure!(!cloud.printed.contains(secret), "a secret in the output");
+    }
+    Ok(())
+}

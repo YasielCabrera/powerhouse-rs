@@ -1,0 +1,342 @@
+//! `ph-rs cloud`: a Switchboard in a Cloudflare Durable Object. The project has
+//! only settings. The server comes from an npm package, and `wrangler`, the
+//! tool of the platform, runs and deploys it.
+mod deploy;
+mod files;
+mod jsonc;
+
+use crate::{backup, npm, release::confirm};
+use anyhow::{Context, Result, bail, ensure};
+use ph_identity::{AppKey, private};
+use ph_switchboard::{Config, dotenv};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs,
+    io::{IsTerminal, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::process::Command as Process;
+
+const CONFIG: &str = "wrangler.jsonc";
+/// The secrets of `cloud dev`, which `wrangler` reads, and of `cloud deploy`.
+/// A key of this computer must not be the one of the public server.
+const LOCAL_SECRETS: &str = ".dev.vars";
+const SECRETS: &str = ".prod.vars";
+const KEY: &str = "PH_RENOWN_PRIVATE_KEY";
+const ADDRESS: &str = "PH_SWITCHBOARD_PUBLIC_URL";
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// Write the files of a deployment into a folder: the configuration of the
+    /// Worker with the settings of the server, and the secrets for `dev`.
+    ///
+    /// A second run writes only what is missing.
+    Init(files::Init),
+    /// Run the server on this computer, without an account. Only this computer
+    /// reaches it. Its data is in the folder `.wrangler` of the project.
+    Dev(Dev),
+    /// Check the settings, and deploy the server to your Cloudflare account.
+    ///
+    /// The command shows what it will do and asks before it creates something
+    /// or stores a secret. You can interrupt it and run it again. It never
+    /// deletes anything.
+    Deploy(deploy::Deploy),
+}
+impl Command {
+    /// The report of the command, or nothing.
+    pub async fn run(&self) -> Result<Value> {
+        match self {
+            Self::Init(init) => init.run(),
+            Self::Dev(dev) => dev.run().await,
+            Self::Deploy(deploy) => deploy.run().await,
+        }
+    }
+}
+
+#[derive(clap::Args)]
+pub struct Dev {
+    /// The folder of the deployment.
+    #[arg(default_value = ".")]
+    folder: PathBuf,
+    #[arg(long, default_value_t = 4001)]
+    port: u16,
+}
+impl Dev {
+    async fn run(&self) -> Result<Value> {
+        let project = Project::open(&self.folder)?;
+        let address = format!("http://127.0.0.1:{}", self.port);
+        // The server refuses requests for another address than its own.
+        let own = |name: &str| (name == ADDRESS).then(|| address.clone());
+        project.settings(own)?;
+        files::local_secrets(&project.folder)?;
+        let wrangler = project.wrangler().await?;
+        eprintln!("The server will answer at {address}/explorer");
+        let port = self.port.to_string();
+        let variable = format!("{ADDRESS}:{address}");
+        let mut dev = wrangler.command(&["dev", "--ip", "127.0.0.1", "--port", &port]);
+        dev.args(["--var", &variable])
+            // It would ask the platform where this computer is.
+            .env("CLOUDFLARE_CF_FETCH_ENABLED", "false");
+        let mut child = dev.spawn().context("wrangler did not start")?;
+        // Ctrl-C also reaches wrangler, which then ends the runtime.
+        let mut stopped = false;
+        let status = loop {
+            tokio::select! {
+                status = child.wait() => break status?,
+                _ = tokio::signal::ctrl_c() => stopped = true,
+            }
+        };
+        ensure!(stopped || status.success(), "wrangler ended with {status}");
+        Ok(Value::Null)
+    }
+}
+
+/// The npm package with the built server, from its manifest in this repository.
+struct Package {
+    name: String,
+    /// Until then, only a file that somebody built can bring it.
+    published: bool,
+}
+impl Package {
+    /// The settings are checked by the code of the same version.
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    fn read() -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Manifest {
+            name: String,
+            #[serde(default)]
+            private: bool,
+        }
+        let manifest = include_str!("../../ph-worker/npm/package.json");
+        let Manifest { name, private } = serde_json::from_str(manifest)?;
+        Ok(Self {
+            name,
+            published: !private,
+        })
+    }
+}
+
+/// The part of `wrangler.jsonc` that these commands use.
+#[derive(Deserialize)]
+struct Worker {
+    name: String,
+    #[serde(default)]
+    vars: BTreeMap<String, Value>,
+    #[serde(default)]
+    durable_objects: Objects,
+    #[serde(default)]
+    migrations: Vec<Migration>,
+    #[serde(default)]
+    r2_buckets: Vec<Bucket>,
+    route: Option<Value>,
+    routes: Option<Vec<Value>>,
+}
+#[derive(Default, Deserialize)]
+struct Objects {
+    #[serde(default)]
+    bindings: Vec<Object>,
+}
+#[derive(Deserialize)]
+struct Object {
+    name: String,
+    class_name: String,
+}
+#[derive(Deserialize)]
+struct Migration {
+    #[serde(default)]
+    new_sqlite_classes: Vec<String>,
+    #[serde(default)]
+    deleted_classes: Vec<Value>,
+    #[serde(default)]
+    renamed_classes: Vec<Value>,
+}
+#[derive(Deserialize)]
+struct Bucket {
+    binding: String,
+    bucket_name: Option<String>,
+    /// The part of the world that the bucket stays in. Each has its own names.
+    jurisdiction: Option<String>,
+}
+impl Worker {
+    fn bucket(&self) -> Option<&Bucket> {
+        let mut all = self.r2_buckets.iter();
+        let own = all.find(|bucket| bucket.binding == "PH_ATTACHMENTS")?;
+        own.bucket_name.is_some().then_some(own)
+    }
+    /// The domains in the routes of the file.
+    fn domains(&self) -> impl Iterator<Item = &str> {
+        let all = self.route.iter().chain(self.routes.iter().flatten());
+        all.filter(|route| route["custom_domain"] == true)
+            .filter_map(|route| route["pattern"].as_str())
+    }
+}
+
+struct Project {
+    folder: PathBuf,
+    worker: Worker,
+}
+impl Project {
+    fn open(folder: &Path) -> Result<Self> {
+        let path = folder.join(CONFIG);
+        let text = fs::read_to_string(&path).with_context(|| {
+            format!(
+                "could not read {}. `ph-rs cloud init` makes the files of a deployment",
+                path.display()
+            )
+        })?;
+        // The message of the parser has the line and the column.
+        let worker = serde_json::from_str(&jsonc::plain(&text))
+            .with_context(|| format!("{} is not valid", path.display()))?;
+        Ok(Self {
+            folder: dunce::canonicalize(folder)?,
+            worker,
+        })
+    }
+    /// The settings as the server reads them. `own` wins over the file.
+    fn settings(&self, own: impl Fn(&str) -> Option<String>) -> Result<Config> {
+        let vars = &self.worker.vars;
+        let text = |name: &str| vars.get(name)?.as_str().map(str::to_owned);
+        let settings = vars.get("PH_CONFIG").cloned().unwrap_or_else(|| json!({}));
+        let settings = Config::for_worker(&settings.to_string(), |name| {
+            own(name).or_else(|| text(name))
+        })
+        .with_context(|| format!("the settings in {CONFIG} do not work"))?;
+        for warning in settings.warnings {
+            eprintln!("warning: {warning}");
+        }
+        Ok(settings.config)
+    }
+    /// The tool of the platform. The first call installs the packages of the
+    /// project, in the versions of its lock file.
+    async fn wrangler(&self) -> Result<Wrangler> {
+        let package = Package::read()?;
+        let modules = self.folder.join("node_modules");
+        let manifest = modules.join(&package.name).join("package.json");
+        if !manifest.is_file() {
+            eprintln!("Installing the packages of the project");
+            let mut npm = npm::plain();
+            npm.args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+                .current_dir(&self.folder)
+                .stdout(Stdio::from(std::io::stderr()));
+            let status = npm.status().await.context("this command needs npm")?;
+            ensure!(
+                status.success(),
+                "npm could not install the packages of {}",
+                self.folder.display()
+            );
+        }
+        let installed: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        if installed["version"] != Package::VERSION {
+            eprintln!(
+                "warning: the project has the server {}, and this program checks its settings as {}",
+                installed["version"].as_str().unwrap_or("without a version"),
+                Package::VERSION
+            );
+        }
+        let name = if cfg!(windows) {
+            "wrangler.cmd"
+        } else {
+            "wrangler"
+        };
+        let own = modules.join(".bin").join(name);
+        Ok(Wrangler {
+            // Without its own one, the project uses the one of the PATH.
+            program: if own.exists() {
+                own.into()
+            } else {
+                name.into()
+            },
+            folder: self.folder.clone(),
+        })
+    }
+}
+
+struct Wrangler {
+    program: OsString,
+    folder: PathBuf,
+}
+impl Wrangler {
+    /// What it prints goes to the error output, because the output of `ph-rs`
+    /// is JSON. No argument may have a secret, because every program of this
+    /// computer can read it.
+    fn command(&self, args: &[&str]) -> Process {
+        let mut command = Process::new(&self.program);
+        command
+            .args(args)
+            // Another environment is another Worker, with an empty database. A
+            // variable or a file `.env` can name one, and only this wins.
+            .arg("--env=")
+            .current_dir(&self.folder)
+            .stdout(Stdio::from(std::io::stderr()))
+            .kill_on_drop(true);
+        if std::env::var_os("WRANGLER_SEND_METRICS").is_none() {
+            command.env("WRANGLER_SEND_METRICS", "false");
+        }
+        command
+    }
+    /// Ask for something, and give what it prints on both of its outputs.
+    async fn ask(&self, args: &[&str]) -> Result<Result<String, String>> {
+        let mut command = self.command(args);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = command.output().await.context(MISSING)?;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        if output.status.success() {
+            return Ok(Ok(text));
+        }
+        text += &String::from_utf8_lossy(&output.stderr);
+        text.retain(|c| c == '\n' || npm::visible(c));
+        Ok(Err(text))
+    }
+    async fn run(&self, args: &[&str]) -> Result<()> {
+        let status = self.command(args).status().await.context(MISSING)?;
+        ensure!(status.success(), "`wrangler {}` failed", args.join(" "));
+        Ok(())
+    }
+}
+const MISSING: &str = "wrangler did not start. Run `npm ci` in the project";
+
+/// The secrets of this file, by their names.
+fn secrets(path: &Path) -> Result<BTreeMap<String, String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let mut all = dotenv::parse(&text);
+            all.retain(|_, value| !value.is_empty());
+            Ok(all)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+/// A new signing key as a line of such a file.
+fn new_key(comment: &str) -> zeroize::Zeroizing<String> {
+    let key = AppKey::generate().key_pair();
+    format!("# {comment}\n{KEY}='{}'\n", key.as_str()).into()
+}
+
+/// Write a file with secrets, which only this account can read. An interrupted
+/// command can leave the temporary file, so Git must ignore that name too.
+fn write_secrets(folder: &Path, name: &str, text: &str) -> Result<()> {
+    files::ignore_secrets(folder)?;
+    let mut file = temporary(folder, name)?;
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(folder.join(name))?;
+    Ok(())
+}
+fn temporary(folder: &Path, name: &str) -> std::io::Result<tempfile::NamedTempFile> {
+    let prefix = format!("{name}.");
+    private::temporary(tempfile::Builder::new().prefix(&prefix), folder)
+}
+
+/// Whether a person can answer.
+fn terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}

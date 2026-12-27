@@ -1,0 +1,28 @@
+{
+  "name": "switchboard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --ip 127.0.0.1 --port 4001 --var PH_SWITCHBOARD_PUBLIC_URL:http://127.0.0.1:4001",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@powerhousedao/ph-worker": "0.1.0"
+  },
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "PH_SWITCHBOARD_PUBLIC_URL": {
+        "description": "The address for the clients, such as `https://NAME.TEAM.workers.dev`. If you leave it empty, the page of the server shows it after the first deployment."
+      },
+      "ADMINS": {
+        "description": "The first administrator: the address of an account, such as `0x` with 40 digits."
+      },
+      "PH_RENOWN_PRIVATE_KEY": {
+        "description": "The signing key of the server. If you have none, leave it empty: the page of the server then makes one in your browser."
+      }
+    }
+  }
+}
