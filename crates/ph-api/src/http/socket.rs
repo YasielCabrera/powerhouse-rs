@@ -31,9 +31,9 @@ const REVOKED: &str = "credential-revoked";
 /// Powerhouse clients use this code and the reason to distinguish
 /// authentication from transport loss.
 const UNAUTHENTICATED: u16 = 4403;
-/// Nobody can check the credential now, because the store is away. So the
-/// client must keep it and connect again.
-const TRY_AGAIN: u16 = 1013;
+/// The client must keep its credential and connect again. Nobody can check it
+/// now, because the store is away, or the connection was open long enough.
+pub(super) const TRY_AGAIN: u16 = 1013;
 
 fn refuse(reason: &'static str) -> Close {
     Close::new(UNAUTHENTICATED, reason)

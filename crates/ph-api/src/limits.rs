@@ -68,6 +68,12 @@ pub struct Limits {
     pub max_connections: usize,
     /// How long a connection may wait for a complete request header.
     pub header_seconds: u64,
+    /// How long one WebSocket or event stream of a subscription stays open.
+    /// Then the server ends it, and the client opens it again. Set it below
+    /// the longest time that the platform gives to a request. Without it there
+    /// is no such end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_seconds: Option<u64>,
     /// Running operations on one WebSocket, and open subscriptions of package
     /// subgraphs for one caller.
     pub max_subscriptions: usize,
@@ -89,6 +95,7 @@ impl Default for Limits {
             max_message_bytes: 50 * 1024 * 1024,
             max_connections: 1024,
             header_seconds: 60,
+            connection_seconds: None,
             max_subscriptions: 256,
             max_package_subscriptions: 1024,
             max_running_queries: 64,
@@ -119,7 +126,10 @@ impl Limits {
                 && count.contains(&self.max_package_subscriptions)
                 && count.contains(&self.max_running_queries)
                 && self.max_query_cost > 0
-                && (1..=3600).contains(&self.header_seconds),
+                && (1..=3600).contains(&self.header_seconds)
+                && self
+                    .connection_seconds
+                    .is_none_or(|n| count.contains(&(n as usize))),
             "a limit in server.limits is out of range"
         );
         Ok(())
@@ -142,6 +152,22 @@ impl Limits {
     pub fn max_streams(&self) -> usize {
         let max = self.max_connections;
         max - (max / 8).max(1).min(max - 1)
+    }
+    /// Ends when a connection of a subscription that opens now has to end.
+    #[cfg(feature = "native")]
+    pub(crate) fn connection_end(&self) -> impl Future<Output = ()> + Send + use<> {
+        let limit = self.connection_seconds.map(std::time::Duration::from_secs);
+        async move {
+            match limit {
+                Some(limit) => ph_rt::time::sleep(limit).await,
+                None => std::future::pending().await,
+            }
+        }
+    }
+    /// The platform has the connections, so it ends them.
+    #[cfg(not(feature = "native"))]
+    pub(crate) fn connection_end(&self) -> std::future::Pending<()> {
+        std::future::pending()
     }
     /// The largest body for this GraphQL path without the mount prefix.
     pub fn body(&self, path: &str) -> usize {

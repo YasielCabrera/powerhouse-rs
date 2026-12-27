@@ -20,7 +20,7 @@ pub use discovery::{DriveInfo, DriveLinkError};
 #[cfg(not(target_arch = "wasm32"))]
 mod subscription;
 #[cfg(not(target_arch = "wasm32"))]
-pub use subscription::Changes;
+pub use subscription::{Changes, Followed};
 
 /// Only a structured pre-execution refusal allows routing a mutation again.
 #[derive(thiserror::Error, Debug)]
@@ -39,6 +39,8 @@ pub struct Refused {
     /// the server closed the connection of a subscription, it is the reason,
     /// such as `credential-revoked`.
     pub code: Option<String>,
+    /// The number of the end of a connection, if the server closed one.
+    close: Option<u16>,
     text: String,
 }
 impl Refused {
@@ -50,6 +52,7 @@ impl Refused {
         let text = error["message"].as_str().unwrap_or("request failed");
         Some(Self {
             status: status.as_u16(),
+            close: None,
             code: code.map(str::to_owned),
             text: format!("{name}: {text}"),
         })
@@ -233,6 +236,7 @@ impl Graphql {
         let failure = |text| Refused {
             status: status.as_u16(),
             code: None,
+            close: None,
             text,
         };
         let plain = || failure(format!("GraphQL HTTP {status}"));

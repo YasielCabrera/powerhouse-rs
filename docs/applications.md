@@ -379,14 +379,51 @@ A server ends a subscription for a reason that it tells. `subscribe` of `ph_remo
 | `credential-revoked` or `UNAUTHENTICATED` | The token ended, or somebody took back its access | Subscribe with a new token |
 | `UNAUTHENTICATED` with the HTTP status 401 | The token had already ended when the subscription started | Subscribe with a new token |
 | `SUBSCRIPTION_LAGGED` | The client took its changes slower than they came, and more than 1,024 waited | Subscribe again |
+| `connection-limit` | The connection was open for as long as `server.limits.connectionSeconds` allows | Subscribe again at once |
 | `shutdown` or `SERVER_SHUTDOWN` | The server stops | Subscribe again after a pause |
 | None, or another error | The connection was lost. A client that takes nothing for 10 seconds, or does not answer a ping for 12, also loses it | Subscribe again after a pause |
 
 **The server ends each subscription when its token ends, and the token of a subscription cannot be replaced.** To miss nothing, an app does the following before that time:
 
 1. It makes a new token and opens a second subscription.
-2. It waits until the second subscription gets changes, or for a second, because the server does not tell when a subscription starts.
+2. It waits until the second subscription listens. With a native server, `subscribe` returns at that moment. Other servers do not tell it, so wait for a second there.
 3. It reads the current state, and then closes the first subscription.
+
+**`follow` of `ph_remote::Client` and `Graphql` subscribes again by itself.** It gives `Followed::Listens` for each connection, and `Followed::Change` for each change. Read the current state after each `Listens`. With a native server, the app then misses nothing. [A Worker](worker.md) and a TypeScript server do not tell when a subscription listens, so wait for a second there before you read:
+
+```rust
+use futures::StreamExt;
+use ph_remote::Followed;
+
+let mut news = peer.follow(Some("lab/sprint"), None)?;
+while let Some(next) = news.next().await {
+    match next? {
+        Followed::Listens => { /* Read the documents that the app shows. */ }
+        Followed::Change(change) => { /* Show this change. */ }
+    }
+}
+```
+
+The stream ends with an error if the server refuses the subscription, or after five attempts in a row that failed.
+
+**A TypeScript client opens a lost connection again too, but it does not read the state.** `startDocumentChangesSubscription` of `@powerhousedao/reactor-browser` and the packages `graphql-ws` and `graphql-sse` do so. With `graphql-ws`, the first answer to a ping tells that the subscriptions of a new connection listen, because a native server answers a ping only after that:
+
+```ts
+let fresh = false;
+const client = createClient({
+  url: "wss://switchboard.example.org/graphql/subscriptions",
+  keepAlive: 1_000,
+  on: {
+    connected: () => (fresh = true),
+    pong: (received) => {
+      if (received && fresh) readCurrentState();
+      if (received) fresh = false;
+    },
+  },
+});
+```
+
+A Worker, a TypeScript server and an event stream do not tell when a subscription listens. There, read the state a second after the connection opened.
 
 After an end that it did not expect, an app also subscribes first and then reads the current state. After a restart of the server, all clients do this at the same moment, so read only the documents that the app shows. The [clients of the load test](../crates/ph-switchboard/examples/load_clients.rs) do both.
 

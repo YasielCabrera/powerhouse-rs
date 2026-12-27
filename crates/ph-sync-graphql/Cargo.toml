@@ -20,6 +20,7 @@ http = "1"
 url = "2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+uuid.workspace = true
 tokio-tungstenite = { version="0.29",features=["rustls-tls-webpki-roots"] }
 async-stream.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }

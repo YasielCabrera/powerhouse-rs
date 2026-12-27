@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 pub use ph_drive as drive;
 #[cfg(not(target_arch = "wasm32"))]
-pub use ph_sync_graphql::Changes;
+pub use ph_sync_graphql::{Changes, Followed};
 pub use ph_sync_graphql::{DriveInfo, Graphql, Refused};
 pub use ph_wire::{Action, ConsistencyToken, DocumentKey, Operation};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,9 @@ pub use catalog::{
 };
 pub use drives::{DriveNode, DriveNodes, Kind, Parent};
 pub use edits::{MoveResult, Propagation, Relationship};
+
+#[cfg(not(target_arch = "wasm32"))]
+const CHANGES: &str = "subscription($search:SearchFilterInput){documentChanges(search:$search){type context{parentId childId} documents{@doc}}}";
 
 const DOCUMENT: &str = "id slug preferredEditor meta protocolVersions name documentType state revisionsList{scope revision} createdAtUtcIso lastModifiedAtUtcIso";
 const JOB: &str = "id documentId status result error errorName createdAt completedAt consistencyToken{version createdAtUtcIso coordinates{documentId branch scope operationIndex}} meta{batchId batchJobIds}";
@@ -374,11 +377,27 @@ impl Client {
     pub async fn wait(&self, id: &str, timeout: std::time::Duration) -> Result<Job> {
         self.observe(id, timeout, true).await
     }
-    /// Follow the changes of documents.
+    /// Follow the changes of documents. The stream ends with its connection.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn changes(&self, model: Option<&str>, parent: Option<&str>) -> Result<Changes> {
-        self.0.subscribe(&query("subscription($search:SearchFilterInput){documentChanges(search:$search){type context{parentId childId} documents{@doc}}}"),
-            json!({"search":{"type":model,"parentId":parent}}),"documentChanges").await
+        let filter = json!({"search":{"type":model,"parentId":parent}});
+        self.0
+            .subscribe(&query(CHANGES), filter, "documentChanges")
+            .await
+    }
+    /// Follow the changes of documents over as many connections as it takes.
+    /// Read the current state after each [`Followed::Listens`]. A client that
+    /// was made with [`Self::over`] cannot do this.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn follow(
+        &self,
+        model: Option<&str>,
+        parent: Option<&str>,
+    ) -> Result<impl futures::Stream<Item = Result<Followed>> + Send + Unpin + use<>> {
+        let http = self.transport();
+        let http = http.context("this link cannot follow changes. Use changes()")?;
+        let filter = json!({"search":{"type":model,"parentId":parent}});
+        Ok(http.follow(query(CHANGES), filter, "documentChanges"))
     }
     /// Follow a job.
     #[cfg(not(target_arch = "wasm32"))]

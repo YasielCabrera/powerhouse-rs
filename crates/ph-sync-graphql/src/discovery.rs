@@ -43,6 +43,7 @@ impl Graphql {
             Refused {
                 status: status.as_u16(),
                 code: None,
+                close: None,
                 text: format!("Drive discovery HTTP {status}"),
             }
         );

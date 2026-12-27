@@ -1103,8 +1103,10 @@ fn a_platform_needs_uploads_around_the_server() -> Result<()> {
         ("PH_ATTACHMENT_S3_ACCESS_KEY_ID", "id"),
         ("PH_ATTACHMENT_S3_SECRET_ACCESS_KEY", "key"),
         ("PH_ATTACHMENT_S3_REGION", "eu-west-1"),
+        ("PH_CONNECTION_SECONDS", "770"),
     ];
     let (config, _) = environment(&bucket)?;
+    assert_eq!(config.server.limits.connection_seconds, Some(770));
     let limits = config.server.limits.on_platform();
     assert_eq!(limits.max_body_bytes, 4_400_000);
     let notice = config.platform_notice().unwrap();

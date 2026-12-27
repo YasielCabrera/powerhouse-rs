@@ -247,7 +247,7 @@ fn late(limit: Option<Duration>) -> Payload {
         None,
     )])
 }
-fn subscribes(request: &mut Request) -> bool {
+pub(super) fn subscribes(request: &mut Request) -> bool {
     crate::text::parse(request).is_ok_and(|doc| {
         doc.operations
             .iter()
@@ -409,7 +409,13 @@ async fn stream(
                 }
             });
             let events = events.take_until(server.stop.cancelled_owned());
-            Sse::new(kept_alive(written(events))).into_response()
+            let events = kept_alive(written(events));
+            // Without the event `complete`, so that the client asks again.
+            let end = connection.host().limits.connection_end();
+            match lasts {
+                true => Sse::new(events.take_until(Box::pin(end))).into_response(),
+                false => Sse::new(events).into_response(),
+            }
         }
     };
     response.headers_mut().insert(

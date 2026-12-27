@@ -50,6 +50,7 @@ fn limits_have_checked_settings() -> Result<()> {
         json!({"maxConnections":0}),
         json!({"maxPushOperations":0}),
         json!({"headerSeconds":0}),
+        json!({"connectionSeconds":0}),
         json!({"maxSubscriptions":0}),
         json!({"maxRunningQueries":0}),
         json!({"maxQueryCost":0}),

@@ -1,7 +1,11 @@
 //! The WebSockets of the native server: the socket, its timers and its pings
 //! around a [`Session`].
-use super::socket::{Close, Connection, INIT_TIME, Output, Running};
-use crate::Identity;
+use super::{
+    session::PONG,
+    socket::{Close, Connection, INIT_TIME, Output, Running, TRY_AGAIN},
+    stream::subscribes,
+};
+use crate::{Identity, engine::Listening};
 use axum::{
     extract::{
         WebSocketUpgrade,
@@ -10,13 +14,54 @@ use axum::{
     response::Response,
 };
 use futures::{FutureExt, SinkExt, StreamExt, future::OptionFuture};
-use std::{pin::pin, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::poll_fn,
+    pin::pin,
+    task::Poll,
+    time::Duration,
+};
 
 /// Ask a silent client for an answer after this time, as in TypeScript. A
 /// client that disconnects without closing would keep its subscriptions.
 const KEEP_ALIVE: Duration = Duration::from_secs(12);
 /// How long a client may take for one message.
 const SEND: Duration = Duration::from_secs(10);
+/// How long queries and mutations can go on after the time of the connection.
+/// A client sends an operation without an answer again, also a mutation.
+const FINISH: Duration = Duration::from_secs(20);
+
+/// The operations of a connection that somebody waits for.
+#[derive(Default)]
+struct Awaited {
+    /// Queries and mutations without a result.
+    once: HashSet<u64>,
+    /// Subscriptions that do not listen yet.
+    starting: HashMap<u64, Listening>,
+    /// Messages that answer pings. A client learns from the answer that the
+    /// subscriptions before its ping listen, so that a read after it misses
+    /// nothing.
+    pongs: Vec<Message>,
+}
+impl Awaited {
+    fn end(&mut self, key: u64) {
+        self.once.remove(&key);
+        self.starting.remove(&key);
+    }
+    /// The answers to pings, as soon as all subscriptions listen.
+    async fn pongs(&mut self) -> Vec<Message> {
+        poll_fn(|_| {
+            self.starting.retain(|_, listening| !listening.all());
+            match self.starting.is_empty() && !self.pongs.is_empty() {
+                true => Poll::Ready(std::mem::take(&mut self.pongs)),
+                // The operations run in the same task, so each step of a
+                // subscription leads here again.
+                false => Poll::Pending,
+            }
+        })
+        .await
+    }
+}
 
 /// `name` is the selected protocol as the client wrote it.
 pub(super) fn open(socket: WebSocketUpgrade, name: String, connection: Connection) -> Response {
@@ -35,6 +80,10 @@ async fn serve(socket: WebSocket, connection: Connection) {
     let mut identity: Option<Identity> = None;
     let mut check = OptionFuture::default();
     let mut heard = true;
+    let mut awaited = Awaited::default();
+    let mut end = pin!(connection.host().limits.connection_end());
+    let mut finish = pin!(OptionFuture::default());
+    let mut ends = false;
 
     let started = ph_rt::time::Instant::now();
     let mut init = pin!(ph_rt::time::sleep(INIT_TIME));
@@ -42,15 +91,28 @@ async fn serve(socket: WebSocket, connection: Connection) {
     sweep.set_missed_tick_behavior(ph_rt::time::MissedTickBehavior::Skip);
     let mut keep_alive = ph_rt::time::interval_at(started + KEEP_ALIVE, KEEP_ALIVE);
     let close = loop {
+        if ends && awaited.once.is_empty() {
+            break Close::new(TRY_AGAIN, "connection-limit");
+        }
         let mut frames = vec![];
         let mut answered = None;
         let outputs = tokio::select! {
             biased;
             _ = connection.host().shutdown.cancelled() => break Close::new(1001, "shutdown"),
             _ = &mut init, if !session.is_ready() => Vec::from_iter(session.waited(INIT_TIME)),
+            _ = &mut end, if !ends => {
+                ends = true;
+                finish.set(OptionFuture::from(Some(ph_rt::time::sleep(FINISH))));
+                vec![]
+            }
+            Some(()) = &mut finish, if ends => {
+                awaited.once.clear();
+                vec![]
+            }
             _ = sweep.tick() => vec![],
             _ = keep_alive.tick() => {
-                if !std::mem::take(&mut heard) {
+                // Nobody reads the answers of the client after the end.
+                if !std::mem::take(&mut heard) && !ends {
                     return;
                 }
                 frames.push(Message::Ping(Default::default()));
@@ -61,7 +123,8 @@ async fn serve(socket: WebSocket, connection: Connection) {
                 let result: Result<Identity, Close> = result;
                 vec![session.verified(result.map(|client| identity = Some(client)))]
             }
-            message = input.next(), if !session.is_checking() => {
+            // The client repeats what nobody read before the end.
+            message = input.next(), if !session.is_checking() && !ends => {
                 heard = true;
                 match message {
                     Some(Ok(Message::Text(text))) => session.receive(text.as_bytes()),
@@ -73,25 +136,46 @@ async fn serve(socket: WebSocket, connection: Connection) {
             }
             (key, answer) = running.next() => {
                 answered = Some(key);
+                match &answer {
+                    Some(_) => drop(awaited.starting.remove(&key)),
+                    None => awaited.end(key),
+                }
                 Vec::from_iter(session.event(key, answer))
+            }
+            pongs = awaited.pongs() => {
+                frames = pongs;
+                vec![]
             }
         };
         let mut close = None;
         let mut started = false;
         for item in outputs {
             match item {
+                Output::Text(text) if text == PONG && !awaited.starting.is_empty() => {
+                    awaited.pongs.push(Message::text(text));
+                }
                 Output::Text(text) => frames.push(Message::text(text)),
                 Output::Verify(params) => {
                     check = OptionFuture::from(Some(connection.verify(params).boxed()));
                     started = true;
                 }
-                Output::Open { key, request } => {
+                Output::Open { key, mut request } => {
                     if let Some(identity) = &identity {
+                        if subscribes(&mut request) {
+                            let listening = Listening::default();
+                            *request = request.data(listening.clone());
+                            awaited.starting.insert(key, listening);
+                        } else {
+                            awaited.once.insert(key);
+                        }
                         running.begin(key, connection.run(identity, *request));
                     }
                     started = true;
                 }
-                Output::End { key } => running.end(key),
+                Output::End { key } => {
+                    awaited.end(key);
+                    running.end(key);
+                }
                 Output::Close(frame) => close = Some(frame),
             }
         }
