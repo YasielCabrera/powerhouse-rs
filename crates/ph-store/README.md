@@ -92,6 +92,8 @@ The commit deletes only the first 500 rows of a long history. No reader sees the
 
 The feature `archive` adds the file of `ph-rs backup`: lines of JSON, compressed with gzip. `archive::Writer` writes it and `archive::Reader` is an export that reads it. The first line has the version and the key of the server, and the last one the head, the number of lines of each kind and a digest of all lines. The reader gives the last page only if they match, so a cut or changed file never fills a store. Show the lines of an archive with `gunzip -c store.jsonl.gz`.
 
+For a host that takes no large request, `archive::Cutter` cuts an archive into parts, and each one is a gzip file with whole lines. A part has a place: the number of the lines before it and the digest of these lines. `archive::Reader::part` reads one after the place of the part before it. The embedded store keeps this place in the same transaction as each page, so `continue_import` goes on after a crash. `EmbeddedStore::give_up` turns a store that has only the entries of a start into one that waits for an import.
+
 ## Errors
 
 `StoreError::is_temporary` divides the errors. `Backend`, `Conflict`, `LeaseLost` and `Schema` can go away, so a caller can wait and try again. `Invalid` and `Purged` come again for the same request, so a caller must give it up.

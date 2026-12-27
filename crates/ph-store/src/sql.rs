@@ -319,7 +319,8 @@ where
             .await?
     };
     let version = version.map_or(Ok(0), |row| row.try_get(0))?;
-    let done = usize::try_from(version).map_err(|_| StoreError::Schema(version))?;
+    // An object marks a store like this while an import fills it.
+    let done = usize::try_from(version).map_err(|_| StoreError::Unfinished)?;
     let pending = B::MIGRATIONS.iter().skip(done).map(|step| step.name);
     Ok(Schema {
         version,

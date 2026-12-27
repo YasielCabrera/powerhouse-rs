@@ -74,8 +74,26 @@ struct Last<T> {
 /// Every last line begins with this, and no other line does.
 const LAST: &str = "{\"end\":";
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 struct Chain([u8; 32]);
+impl TryFrom<String> for Chain {
+    type Error = &'static str;
+    fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
+        let mut digest = [0; 32];
+        let digits = |n: usize| text.get(2 * n..2 * n + 2).filter(|_| text.len() == 64);
+        for (n, byte) in digest.iter_mut().enumerate() {
+            let digits = digits(n).and_then(|text| u8::from_str_radix(text, 16).ok());
+            *byte = digits.ok_or("a digest has 64 hexadecimal digits")?;
+        }
+        Ok(Self(digest))
+    }
+}
+impl From<Chain> for String {
+    fn from(chain: Chain) -> Self {
+        chain.0.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
 impl Chain {
     fn add(&mut self, line: &[u8]) {
         let digest = Sha256::new().chain_update(self.0).chain_update(line);
@@ -83,7 +101,7 @@ impl Chain {
     }
     fn end(mut self, head: u64) -> String {
         self.add(format!("{head}\n").as_bytes());
-        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
+        self.into()
     }
 }
 
@@ -150,28 +168,77 @@ impl<W: Write> Writer<W> {
     }
 }
 
+/// How far a program came in an archive. Another one can go on there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Place {
+    header: Header,
+    /// The first line counts too.
+    lines: u64,
+    chain: Chain,
+    counted: End,
+}
+impl Place {
+    /// The number of the lines before this place, with the first one.
+    pub fn lines(&self) -> u64 {
+        self.lines
+    }
+    /// The digest of these lines.
+    pub fn digest(&self) -> String {
+        self.chain.clone().into()
+    }
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
 /// Reads an archive in pages. The last page comes only if the whole archive is
 /// complete and has its digest, so import the pages into a store that opens
 /// after the last one.
 pub struct Reader<R: Read> {
     input: BufReader<MultiGzDecoder<R>>,
     header: Header,
+    lines: u64,
     chain: Chain,
     end: End,
     line: Vec<u8>,
-    /// The first line that did not fit into the last page.
+    /// The line in `line` did not fit into the last page.
     next: Option<Line>,
+    part: bool,
+    ended: bool,
 }
 impl<R: Read> Reader<R> {
     pub fn new(input: R) -> Result<Self> {
-        let mut reader = Self {
+        Self::begin(input, false)
+    }
+    /// Read a part of an archive, which begins at this place, or with the first
+    /// line. The last page has a head only if the archive ends there.
+    pub fn part(input: R, place: Option<Place>) -> Result<Self> {
+        let Some(place) = place else {
+            return Self::begin(input, true);
+        };
+        let mut reader = Self::over(input, true);
+        reader.header = place.header;
+        reader.lines = place.lines;
+        reader.chain = place.chain;
+        reader.end = place.counted;
+        Ok(reader)
+    }
+    fn over(input: R, part: bool) -> Self {
+        Self {
             input: BufReader::new(MultiGzDecoder::new(input)),
             header: Header::new(None),
+            lines: 0,
             chain: Chain::default(),
             end: End::default(),
             line: Vec::new(),
             next: None,
-        };
+            part,
+            ended: false,
+        }
+    }
+    fn begin(input: R, part: bool) -> Result<Self> {
+        let mut reader = Self::over(input, part);
         reader.read()?;
         let header: Header = serde_json::from_slice(&reader.line)
             .map_err(|_| StoreError::Invalid("this is no archive of a store".into()))?;
@@ -186,7 +253,21 @@ impl<R: Read> Reader<R> {
         }
         reader.header = header;
         reader.chain.add(&reader.line);
+        reader.lines = 1;
         Ok(reader)
+    }
+    /// The place after the last page.
+    pub fn place(&self) -> Place {
+        Place {
+            header: self.header.clone(),
+            lines: self.lines,
+            chain: self.chain.clone(),
+            counted: self.end.clone(),
+        }
+    }
+    /// Whether the last page of this input came.
+    pub fn is_ended(&self) -> bool {
+        self.ended
     }
     pub fn header(&self) -> &Header {
         &self.header
@@ -214,21 +295,26 @@ impl<R: Read> Reader<R> {
             let line = match self.next.take() {
                 Some(line) => line,
                 None => {
+                    if self.part && self.input.fill_buf().map_err(damaged)?.is_empty() {
+                        self.ended = true;
+                        return Ok(Page { lines, head: None });
+                    }
                     self.read()?;
                     if self.line.starts_with(LAST.as_bytes()) {
                         let head = Some(self.finish()?);
+                        self.ended = true;
                         return Ok(Page { lines, head });
                     }
-                    self.chain.add(&self.line);
-                    let line = serde_json::from_slice(&self.line).map_err(damaged)?;
-                    self.end.count(&line);
-                    line
+                    serde_json::from_slice(&self.line).map_err(damaged)?
                 }
             };
             if !room.take(line.size()) {
                 self.next = Some(line);
                 return Ok(Page { lines, head: None });
             }
+            self.chain.add(&self.line);
+            self.end.count(&line);
+            self.lines += 1;
             lines.push(line);
         }
     }
@@ -236,7 +322,7 @@ impl<R: Read> Reader<R> {
         let Last { end }: Last<End> = serde_json::from_slice(&self.line).map_err(damaged)?;
         let counted = End {
             head: end.head,
-            sha256: std::mem::take(&mut self.chain).end(end.head),
+            sha256: self.chain.clone().end(end.head),
             ..std::mem::take(&mut self.end)
         };
         if end != counted {
@@ -254,6 +340,78 @@ impl<R: Read> Reader<R> {
 impl<R: Read + Send> Export for Reader<R> {
     async fn next(&mut self) -> Result<Page> {
         self.page()
+    }
+}
+
+/// Some lines of an archive, compressed again, for [`Reader::part`].
+pub struct Part {
+    /// The number of the lines before it.
+    pub lines: u64,
+    /// The digest of the lines before it.
+    pub digest: String,
+    pub data: Vec<u8>,
+}
+/// Cuts an archive into parts, for a server that takes only so much at once. It
+/// does not check the archive.
+pub struct Cutter<R: Read> {
+    reader: Reader<R>,
+}
+impl<R: Read> Cutter<R> {
+    pub fn new(input: R) -> Self {
+        Self {
+            reader: Reader::over(input, true),
+        }
+    }
+    /// Go on after so many lines. False if they do not have this digest, and
+    /// then the cutter is of no use any more.
+    pub fn skip_to(&mut self, lines: u64, digest: &str) -> Result<bool> {
+        while self.reader.lines < lines && self.line()? {
+            self.take();
+        }
+        Ok(self.reader.lines == lines && String::from(self.reader.chain.clone()) == digest)
+    }
+    /// Whether the last part had the end of the archive.
+    pub fn is_ended(&mut self) -> Result<bool> {
+        Ok(self.reader.line.is_empty() && !self.line()?)
+    }
+    fn line(&mut self) -> Result<bool> {
+        let reader = &mut self.reader;
+        if reader.input.fill_buf().map_err(damaged)?.is_empty() {
+            return Ok(false);
+        }
+        reader.read()?;
+        Ok(true)
+    }
+    fn take(&mut self) {
+        self.reader.chain.add(&self.reader.line);
+        self.reader.lines += 1;
+        self.reader.line.clear();
+    }
+    /// The next lines, with up to this number of bytes before the compression,
+    /// or one line if that is longer.
+    pub fn next(&mut self, most: usize) -> Result<Option<Part>> {
+        let (lines, digest) = (self.reader.lines, self.reader.chain.clone().into());
+        let mut data = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut size = 0;
+        // A line that did not fit into the last part is still there.
+        while !self.reader.line.is_empty() || self.line()? {
+            let line = &self.reader.line;
+            if size > 0 && size + line.len() > most {
+                break;
+            }
+            size += line.len();
+            data.write_all(line).map_err(failed)?;
+            self.take();
+        }
+        if size == 0 {
+            return Ok(None);
+        }
+        let data = data.finish().map_err(failed)?;
+        Ok(Some(Part {
+            lines,
+            digest,
+            data,
+        }))
     }
 }
 

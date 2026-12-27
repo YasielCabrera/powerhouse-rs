@@ -5,7 +5,7 @@ use crate::common;
 use futures::executor::block_on;
 use parking_lot::ReentrantMutex;
 use ph_store::{
-    Commit, Keys, Result, Store, StoreError,
+    Commit, Import, Keys, MemoryStore, Result, Store, StoreError,
     embedded::{Cell, EmbeddedStore, Param, Sql},
     transfer::copy,
 };
@@ -479,4 +479,81 @@ async fn a_counter_that_is_not_exact_is_refused() -> Result<()> {
     assert!(matches!(refused, Err(StoreError::Invalid(_))));
     image.records[0].revision -= 1;
     empty.restore(image).await
+}
+
+#[tokio::test]
+async fn a_later_program_goes_on_with_an_import() -> Result<()> {
+    let source = MemoryStore::default();
+    let mut batch = Commit::default();
+    for n in 0..1000 {
+        batch
+            .append(common::append("doc", "main", "global", n))
+            .put("records", format!("{n:04}"), json!(n));
+    }
+    source.commit(batch).await?;
+    let mut lines = Vec::new();
+    let mut export = source.begin_export().await?;
+    let head = loop {
+        let page = export.next().await?;
+        lines.extend(page.lines);
+        if let Some(head) = page.head {
+            break head;
+        }
+    };
+
+    // A store with only the records of its start can become a copy.
+    let (host, store) = open().await;
+    let mut batch = Commit::default();
+    batch
+        .put("start", "key", json!(1))
+        .put("start", "gone", json!(1));
+    store.commit(batch).await?;
+    assert!(
+        store
+            .give_up(&["other"])
+            .await
+            .is_err_and(|e| e.is_conflict())
+    );
+    assert_eq!(store.get("start", "key").await?.revision, 1);
+    store.give_up(&["other", "start"]).await?;
+    let refused = store.commit(Commit::default()).await;
+    assert!(matches!(refused, Err(StoreError::Unfinished)));
+    assert_eq!(store.import_note().await?, None);
+    drop(store);
+
+    let mut done = 0;
+    for stop in [300, 1100, 2000] {
+        assert!(matches!(
+            EmbeddedStore::open(host.clone()),
+            Err(StoreError::Unfinished)
+        ));
+        let store = EmbeddedStore::unfinished(host.clone());
+        let mut import = match store.continue_import().await? {
+            Some((import, note)) => {
+                assert_eq!((note, done > 0), (json!(done), true));
+                import
+            }
+            None => store.start_import().await?,
+        };
+        import
+            .add_noted(lines[done..stop].to_vec(), json!(stop))
+            .await?;
+        assert_eq!(store.import_note().await?, Some(json!(stop)));
+        // A page that fails changes neither the store nor the import.
+        let wrong = lines[..1].to_vec();
+        assert!(import.add_noted(wrong, json!("wrong")).await.is_err());
+        assert_eq!(store.import_note().await?, Some(json!(stop)));
+        if stop == 2000 {
+            Box::new(import).finish(head).await?;
+        }
+        done = stop;
+    }
+    let store = EmbeddedStore::open(host.clone())?;
+    assert_eq!(store.export().await?, source.export().await?);
+    assert_eq!(store.import_note().await?, None);
+
+    // An operation can never go, also without records.
+    let refused = store.give_up(&["records"]).await;
+    assert!(refused.is_err_and(|e| e.is_conflict()));
+    Ok(())
 }

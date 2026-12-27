@@ -137,9 +137,11 @@ fn value(text: &RawValue) -> Result<Value> {
 
 /// The purges that have rows left. They would hide the document of an import.
 const PURGES: &str = "store.purges";
+/// How far an import is, until its end. See [`crate::embedded::Importing`].
+pub(crate) const IMPORT: &str = "store.import";
 
 /// What an import has to know about its earlier lines.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Checks {
     /// The last ordinal.
     last: u64,
@@ -152,9 +154,11 @@ impl Checks {
     pub fn line(&mut self, line: &mut Line) -> Result<()> {
         if let Line::Record(StoredRecord { namespace, .. }) | Line::Forgotten { namespace, .. } =
             &line
-            && namespace == PURGES
+            && [PURGES, IMPORT].contains(&namespace.as_str())
         {
-            return Err(invalid("the namespace store.purges is only for a store"));
+            return Err(StoreError::Invalid(format!(
+                "the namespace {namespace} is only for a store"
+            )));
         }
         match line {
             Line::Event(event) => {
