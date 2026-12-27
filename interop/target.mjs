@@ -39,6 +39,28 @@ export const rename = (name) => [
   { type: "RENAME_SPRINT", scope: "global", input: { name } },
 ];
 
+/** Each operation that a server stores of this document. `query` sends a query
+ * with its variables and gives the data. */
+export async function operations(query, id) {
+  const text = `query ($id: String!, $after: String) {
+    documentOperations(filter: { documentId: $id },
+      paging: { limit: 100, cursor: $after }) {
+      items { id index skip hash error action {
+        id type scope input timestampUtcMs context { signer {
+          app { name key } user { address networkId chainId } signatures
+        } }
+      } } cursor hasNextPage
+    }
+  }`;
+  const all = [];
+  for (let after = null, more = true; more;) {
+    const page = (await query(text, { id, after })).documentOperations;
+    all.push(...page.items);
+    [after, more] = [page.cursor, page.hasNextPage];
+  }
+  return all;
+}
+
 /** Looks again and again, until this is true. */
 export async function until(what, condition, seconds = 40) {
   const end = performance.now() + seconds * 1000;
@@ -160,6 +182,10 @@ export class Target {
   async read(id, init) {
     const { document } = await this.query(READ, { id }, init);
     return document.document.state.global;
+  }
+  /** Each stored operation of this document. */
+  operations(id, init) {
+    return operations((...asked) => this.query(...asked, init), id);
   }
   /** The names that this document had, without the edits that were undone. */
   async names(id, init) {
