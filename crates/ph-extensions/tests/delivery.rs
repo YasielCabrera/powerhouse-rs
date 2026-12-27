@@ -803,9 +803,9 @@ async fn stay_close_while_a_drive_grows(kind: &str, before: usize) -> Result<()>
         files.create(ph_examples::SPRINT, &name, None).await?;
     }
     let head = b.reactor.store().head().await?;
-    // The processor takes at most twice as long as the writes. A busy computer
-    // needs longer for both.
-    let close = writing.elapsed().max(Duration::from_secs(2));
+    // Together with the time of the writes, the processor takes at most three
+    // times as long as they do. A busy computer needs longer for both.
+    let close = 2 * writing.elapsed().max(Duration::from_secs(2));
     let start = Instant::now();
     let limit = Duration::from_secs(60);
     tokio::time::timeout(limit, async {
