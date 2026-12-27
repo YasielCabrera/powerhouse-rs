@@ -21,13 +21,14 @@ async function reserve(server, { hash, size, ...init } = {}) {
     }),
   });
   const text = await answer.text();
-  return [
-    answer.status,
-    answer.status === 201 ? JSON.parse(text).reservationId : text,
-  ];
+  return [answer.status, answer.status === 201 ? JSON.parse(text) : text];
 }
-const put = async (server, id, body) => {
-  const answer = await send(server, `reservations/${id}`, "PUT", { body });
+/** Sends the bytes to the place that the reservation names. */
+const put = async (server, { reservationId, uploadTarget: target }, body) => {
+  assert.equal(!!target, server.direct);
+  const answer = target
+    ? await fetch(target.url, { ...target, body })
+    : await send(server, `reservations/${reservationId}`, "PUT", { body });
   return [answer.status, await answer.json().catch(() => ({}))];
 };
 /** A new document. */
@@ -63,7 +64,7 @@ export const tests = [
     async ({ server }) => {
       const data = randomBytes(100_000);
       const hash = sha256(data);
-      const [status, id] = await reserve(server, { hash, size: data.length });
+      const [status, own] = await reserve(server, { hash, size: data.length });
       assert.equal(status, 201);
       const wrong = Buffer.from(data).fill(0, 0, 10);
       for (const [body, error] of [
@@ -71,13 +72,18 @@ export const tests = [
         [data.subarray(1), "size_mismatch"],
         [Buffer.concat([data, wrong.subarray(0, 1)]), "size_mismatch"],
       ]) {
-        const [refused, answer] = await put(server, id, body);
-        assert.deepEqual([refused, answer.error], [422, error]);
+        const [refused, answer] = await put(server, own, body);
+        // A bucket has its own errors.
+        const reason = server.direct ? [400, undefined] : [422, error];
+        assert.deepEqual([refused, answer.error], reason);
       }
       // The right bytes are still welcome, and only once.
-      const [stored, answer] = await put(server, id, data);
-      assert.deepEqual([stored, answer.hash], [200, hash]);
-      assert.equal((await put(server, id, data))[0], 404);
+      const [stored, answer] = await put(server, own, data);
+      assert.equal(stored, 200);
+      if (!server.direct) {
+        assert.equal(answer.hash, hash);
+        assert.equal((await put(server, own, data))[0], 404);
+      }
 
       const document = await files(server);
       const path = `${hash}?documentId=${document}`;
@@ -105,8 +111,10 @@ export const tests = [
     {},
     async ({ server }) => {
       const data = randomBytes(100_000);
-      const [, id] = await reserve(server);
-      const [status, { hash }] = await put(server, id, data);
+      const [reserved, own] = await reserve(server);
+      // The address of a bucket is only for the bytes with this hash.
+      if (server.direct) return assert.equal(reserved, 400);
+      const [status, { hash }] = await put(server, own, data);
       assert.deepEqual([status, hash], [200, sha256(data)]);
     },
   ],
@@ -115,12 +123,13 @@ export const tests = [
     { own: true },
     async ({ server }) => {
       const authorization = await server.people.second.token();
+      const file = { hash: sha256("file"), size: 4 };
       for (const [headers, status] of [
         [{ authorization: undefined }, 401],
         [{ authorization: "Bearer broken" }, 401],
         [{ authorization }, 201],
       ])
-        assert.equal((await reserve(server, { headers }))[0], status);
+        assert.equal((await reserve(server, { headers, ...file }))[0], status);
     },
   ],
   [
@@ -133,11 +142,15 @@ export const tests = [
       await server.publish();
       const { url, token } = server;
       const parent = await server.drive();
-      const running = { url, token: token.slice("Bearer ".length) };
+      const running = {
+        url,
+        token: token.slice("Bearer ".length),
+        direct: server.direct,
+      };
       const data = randomBytes(100_000);
       const hash = sha256(data);
-      const [, id] = await reserve(server, { hash, size: data.length });
-      await put(server, id, data);
+      const [, own] = await reserve(server, { hash, size: data.length });
+      await put(server, own, data);
       const document = await files(server, parent);
       await attach(server, document, hash);
       const { address, secrets } = server.people.first;

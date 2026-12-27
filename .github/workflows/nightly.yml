@@ -162,6 +162,38 @@ jobs:
         timeout-minutes: 5
         run: node interop/fleet-random.mjs --runs 5 --pooler pgbouncer
 
+  # `ph-rs cloud init --platform vercel` with the real image, but without the
+  # platform.
+  vercel:
+    name: containers of a project for Vercel
+    if: ${{ !inputs.only || inputs.only == 'fleet' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+      - name: PostgreSQL server tools
+        run: |
+          bin="$(pg_config --bindir)"
+          test -x "$bin/initdb"
+          echo "$bin" >> "$GITHUB_PATH"
+      - run: cargo build --quiet --locked -p ph-switchboard -p ph-cli -p ph-extensions
+      # The TypeScript Reactor of one test loads this model.
+      - run: cargo build --quiet --locked -p ledger --features guest --release --target wasm32-unknown-unknown
+      - run: docker build --quiet -f docker/Dockerfile -t switchboard .
+      - run: docker build --quiet -f docker/Dockerfile --target slim -t switchboard:slim .
+      - name: Behavior of the containers
+        timeout-minutes: 10
+        run: node interop/switchboards.mjs --kind fleet --image switchboard
+      # These two have packages with code that needs Node.
+      - name: Behavior without Node
+        timeout-minutes: 10
+        run: node interop/switchboards.mjs --kind fleet --image switchboard:slim --without 'packages:' --without 'pieces:'
+
   macos:
     name: core on macOS arm64
     if: ${{ !inputs.only }}

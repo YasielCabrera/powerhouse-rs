@@ -15,6 +15,8 @@ import { buildAndSignCredential } from "@renown/sdk";
 import { MemoryKeyStorage, RenownCryptoBuilder } from "@renown/sdk/node";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
+// Each server that runs waits for the end of this program.
+process.setMaxListeners(0);
 const root = fileURLToPath(new URL("../", import.meta.url));
 
 export const OPEN = {
@@ -80,6 +82,8 @@ export async function until(what, condition, seconds = 40) {
 export class Target {
   /** For each request, for example a token. */
   headers = {};
+  /** Whether clients send their files to the bucket, and not to the server. */
+  direct = false;
   constructor(settings, secrets = {}) {
     this.disk = mkdtempSync(join(tmpdir(), "ph-target-"));
     this.settings = {
@@ -238,9 +242,22 @@ export async function program(folder, settings, variables) {
       windowsHide: true,
     },
   );
+  return first(child);
+}
+
+/** Waits for the first line of this server, which has its address. `kill`,
+ * `stop` and `end` are for a process that is only the client of the server.
+ * `end` is for the end of this program, which waits for nothing. */
+export async function first(
+  child,
+  {
+    kill = () => child.kill("SIGKILL"),
+    stop = () => child.kill(),
+    end = kill,
+  } = {},
+) {
   let log = "";
   child.stderr.on("data", (data) => (log += data));
-  const end = () => child.kill("SIGKILL");
   process.once("exit", end);
   const exit = once(child, "close").finally(() => process.off("exit", end));
   const late = setTimeout(end, 60_000);
@@ -251,12 +268,12 @@ export async function program(folder, settings, variables) {
     }),
   ]).finally(() => clearTimeout(late));
   const { url, status } = JSON.parse(line[0]);
-  const leave = (signal) => async () => {
-    child.kill(signal);
+  const leave = (how) => async () => {
+    await how();
     await exit;
   };
   const graphs = status.subgraphs;
-  return { url, graphs, log: () => log, kill: leave("SIGKILL"), stop: leave() };
+  return { url, graphs, log: () => log, kill: leave(kill), stop: leave(stop) };
 }
 
 /** The program `ph-switchboard` with a folder of its own. */
@@ -445,7 +462,10 @@ export async function renown(run) {
 const HOSTS = {
   native: () => Native,
   worker: () => Worker,
-  fleet: async () => (await import("./fleet.mjs")).Fleet,
+  fleet: async () =>
+    process.env.PH_TEST_IMAGE
+      ? (await import("./vercel.mjs")).VercelProject
+      : (await import("./fleet.mjs")).Fleet,
 };
 /**
  * Starts a server and signs in as its administrator. `token` of the target is

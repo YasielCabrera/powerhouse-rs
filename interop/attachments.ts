@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import {
   AttachmentAlreadyExists,
+  AttachmentTransferError,
   createRemoteAttachmentService,
   RemoteReservationStore,
 } from "@powerhousedao/reactor-attachments";
@@ -9,10 +10,15 @@ import { createAttachmentClient } from "@powerhousedao/reactor-attachments/clien
 import type { AttachmentHash } from "@powerhousedao/reactor";
 
 // The argument is the JSON {"url", "id", "token"} of a server that runs. The
-// document has the type `lab/files`, and everybody can read it.
-const { url, id, token }: Record<"url" | "id" | "token", string> = JSON.parse(
-  process.argv[2],
-);
+// document has the type `lab/files`, and everybody can read it. With "direct",
+// the client sends and reads the bytes at the bucket of the server.
+interface Running {
+  url: string;
+  id: string;
+  token: string;
+  direct?: boolean;
+}
+const { url, id, token, direct }: Running = JSON.parse(process.argv[2]);
 const config = { remoteUrl: url, jwtHandler: async () => token };
 const remote = createRemoteAttachmentService(config);
 const reservations = new RemoteReservationStore(config);
@@ -24,11 +30,16 @@ const opts = {
   clientHash: hash,
   sizeBytes: bytes.length,
 };
-const initial = await remote.reserve({
-  fileName: "temporary",
-  mimeType: "text/plain",
-});
-assert.equal((await reservations.get(initial.reservationId)).clientHash, null);
+// The address of a bucket is only for the bytes with this hash.
+const other = createHash("sha256").digest("hex") as AttachmentHash;
+const temporary = { fileName: "temporary", mimeType: "text/plain" };
+const initial = await remote.reserve(
+  direct ? { ...temporary, clientHash: other, sizeBytes: 0 } : temporary,
+);
+assert.equal(
+  (await reservations.get(initial.reservationId)).clientHash,
+  direct ? other : null,
+);
 await reservations.delete(initial.reservationId);
 await assert.rejects(reservations.get(initial.reservationId));
 const upload = await remote.reserve(opts);
@@ -55,7 +66,10 @@ await mutate(
 const pending = await remote.stat(ref, { documentId: id });
 assert.equal(pending.status, "pending");
 assert.equal(pending.fileName, opts.fileName);
-await assert.rejects(upload.send(new Blob(["short"])), /size/i);
+await assert.rejects(
+  upload.send(new Blob(["short"])),
+  direct ? AttachmentTransferError : /size/i,
+);
 const result = await upload.send(new Blob([bytes]));
 assert.equal(result.hash, hash);
 const stored = await remote.stat(ref, { documentId: id });
@@ -66,28 +80,30 @@ assert.deepEqual(
   Buffer.from(await new Response(download.body).arrayBuffer()),
   bytes,
 );
-const direct = await remote.getDownloadTarget!(ref, {
+const link = await remote.getDownloadTarget!(ref, {
   documentId: id,
   expiresIn: 20,
 });
-assert.equal(direct.kind, "presigned-get");
+assert.equal(link.kind, "presigned-get");
 const publicLink = await createAttachmentClient(remote).getShareLink({
   ref,
   documentId: id,
   expiresIn: 20,
 });
 assert.equal((await fetch(publicLink.url)).status, 200);
-const signed = new URL(direct.url);
-const expires = signed.searchParams.get("expires");
-assert.equal(
-  signed.searchParams.get("signature"),
-  createHmac("sha256", "example-attachment-key-for-test-only")
-    .update(JSON.stringify(["attachment-download/v1", hash, id, expires]))
-    .digest("base64url"),
-);
+const signed = new URL(link.url);
 assert.equal((await fetch(signed)).status, 200);
-signed.searchParams.set("documentId", "another");
-assert.equal((await fetch(signed)).status, 404);
+if (!direct) {
+  const expires = signed.searchParams.get("expires");
+  assert.equal(
+    signed.searchParams.get("signature"),
+    createHmac("sha256", "example-attachment-key-for-test-only")
+      .update(JSON.stringify(["attachment-download/v1", hash, id, expires]))
+      .digest("base64url"),
+  );
+  signed.searchParams.set("documentId", "another");
+  assert.equal((await fetch(signed)).status, 404);
+}
 await assert.rejects(remote.reserve(opts), AttachmentAlreadyExists);
 console.log(
   "TypeScript attachment client ↔ Rust server passed (reserve, cancel, scoped access, pending, mismatch, Unicode, streamed bytes, deduplication and signed URLs)",
