@@ -3,12 +3,11 @@
 use crate::online::Server;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use reqwest::{Client, StatusCode, header, redirect::Policy};
+use reqwest::{Client, StatusCode, header};
 use serde_json::{Value, json};
 use std::{
     io::Write,
     sync::{Arc, OnceLock},
-    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -150,22 +149,13 @@ impl From<anyhow::Error> for Refusal {
 
 impl Bridge {
     fn new(server: Server) -> Result<Self> {
-        ph_http::use_ring();
-        let mut client = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(300))
-            .redirect(Policy::none());
-        // A proxy from the environment would get the token in plain text.
-        if ph_sync_graphql::is_loopback(&server.mcp()) {
-            client = client.no_proxy();
-        }
         let authorization = server.authorization().map(|value| {
             let mut value = header::HeaderValue::from_str(value)?;
             value.set_sensitive(true);
             Ok::<_, header::InvalidHeaderValue>(value)
         });
         Ok(Self {
-            client: client.build()?,
+            client: server.http()?.build()?,
             url: server.mcp(),
             authorization: authorization.transpose()?,
             server,

@@ -2,7 +2,7 @@
 //! package to a manifest that the operator approved. A server never downloads code, so these commands
 //! are the only way from a registry to a server. Nothing changes in the catalog
 //! until the package is complete.
-use crate::{assemble, npm, npmrc, registry, release::confirm};
+use crate::{assemble, npm, npmrc, packages::Archive, registry, release::confirm};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use ph_packages::{Binding, VerifiedPackage};
@@ -77,6 +77,7 @@ impl Add {
             settings: self.settings.as_deref(),
             at_start: self.at_start,
             ask: false,
+            online: None,
         };
         task.run(&self.package).await
     }
@@ -90,7 +91,11 @@ pub struct Task<'a> {
     pub at_start: bool,
     /// Show the package and wait for a yes before its code runs.
     pub ask: bool,
+    /// The address of the server that gets the package instead of this folder.
+    pub online: Option<&'a str>,
 }
+/// A registry with the token for it.
+type Registry = (Client, Option<Zeroizing<String>>);
 impl Task<'_> {
     pub async fn run(&self, package: &str) -> Result<Value> {
         let file = match self.settings {
@@ -109,13 +114,7 @@ impl Task<'_> {
         fs::create_dir_all(&packages)?;
         let _lock = exclusive(&packages)?;
 
-        let address = self.source.registry(self.project)?;
-        let (client, token) = self.client(&address)?;
-        let release = client.resolve(package, Kind::Package).await?;
-        eprintln!(
-            "{} {} from {} ({})",
-            release.name, release.version, release.registry, release.integrity
-        );
+        let (registry, release) = self.resolve(package).await?;
         if let Some(other) = other {
             ensure!(
                 !other.has(&release.name)?,
@@ -128,22 +127,50 @@ impl Task<'_> {
         let stage = tempfile::Builder::new()
             .prefix(STAGING)
             .tempdir_in(&packages)?;
-        let fetched = stage.path().join("release");
-        client.fetch(&release, &fetched).await?;
+        let built = self.prepare(registry, &release, stage.path()).await?;
+        let package = ph_packages::verify(&built.join("powerhouse.json"))?;
+        self.approve(&list, &packages, &built, &package, &release)
+    }
+    /// Bundle a package for the server in `online`, which has no folders.
+    pub async fn archive(&self, package: &str) -> Result<(Release, Archive)> {
+        let (registry, release) = self.resolve(package).await?;
+        let stage = tempfile::Builder::new().prefix(STAGING).tempdir()?;
+        let folder = dunce::canonicalize(stage.path())?;
+        let built = self.prepare(registry, &release, &folder).await?;
+        let archive = Archive::pack(&built.join("powerhouse.json"))?;
+        Ok((release, archive))
+    }
+    async fn resolve(&self, package: &str) -> Result<(Registry, Release)> {
+        let address = self.source.registry(self.project)?;
+        let registry = self.client(&address)?;
+        let release = registry.0.resolve(package, Kind::Package).await?;
+        eprintln!(
+            "{} {} from {} ({})",
+            release.name, release.version, release.registry, release.integrity
+        );
+        Ok((registry, release))
+    }
+    /// Download the release and build what the server runs. All files are in
+    /// the folder `stage`.
+    async fn prepare(
+        &self,
+        (client, token): Registry,
+        release: &Release,
+        stage: &Path,
+    ) -> Result<PathBuf> {
+        let fetched = stage.join("release");
+        client.fetch(release, &fetched).await?;
         let built = match self.native(&fetched)? {
             true => {
-                self.review(&release, &fetched, None)?;
+                self.review(release, &fetched, None)?;
                 fetched
             }
             false => {
                 // The import runs inside this folder, so Node finds the modules.
-                let project = stage.path();
-                let conflicts = self
-                    .dependencies(&fetched, project, &release, token)
-                    .await?;
-                self.review(&release, &fetched, Some(project))?;
-                let output = project.join("package");
-                self.build(&fetched, project, &output, &release, conflicts)
+                let conflicts = self.dependencies(&fetched, stage, release, token).await?;
+                self.review(release, &fetched, Some(stage))?;
+                let output = stage.join("package");
+                self.build(&fetched, stage, &output, release, conflicts)
                     .await?;
                 output
             }
@@ -155,7 +182,7 @@ impl Task<'_> {
             release.name,
             package.name
         );
-        self.approve(&list, &packages, &built, &package, &release)
+        Ok(built)
     }
 
     /// The server of this folder reads a settings file and the project.
@@ -166,7 +193,7 @@ impl Task<'_> {
         }
         List::settings()
     }
-    fn client(&self, address: &str) -> Result<(Client, Option<Zeroizing<String>>)> {
+    fn client(&self, address: &str) -> Result<Registry> {
         let mut client = registry::client(address, &self.source.asset_base)?;
         let token = match &self.source.token_env {
             Some(name) => {
@@ -201,20 +228,25 @@ impl Task<'_> {
                 let lock: Value =
                     serde_json::from_slice(&fs::read(modules.join("package-lock.json"))?)?;
                 let all = lock["packages"].as_object().map_or(0, Map::len);
+                let rights = match self.online {
+                    Some(_) => "in isolates of the server",
+                    None => "with the rights of the server",
+                };
                 eprintln!(
-                    "  JavaScript of the package and of {} other packages, with the rights of the server. It also runs here now, to read its models",
+                    "  JavaScript of the package and of {} other packages, {rights}. It also runs here now, to read its models",
                     all.saturating_sub(1)
                 );
             }
         }
-        let question = format!("Approve {} {}? [y/N]", release.name, release.version);
-        match confirm(&question)? {
+        let (name, version) = (&release.name, &release.version);
+        let (question, done) = match self.online {
+            Some(url) => (format!("Install {name} {version} in {url}?"), "installed"),
+            None => (format!("Approve {name} {version}?"), "approved"),
+        };
+        match confirm(&format!("{question} [y/N]"))? {
             Some(true) => Ok(()),
-            Some(false) => bail!("{} is not approved, and nothing changed", release.name),
-            None => bail!(
-                "no answer, so {} is not approved. A script can add --yes",
-                release.name
-            ),
+            Some(false) => bail!("{name} is not {done}, and nothing changed"),
+            None => bail!("no answer, so {name} is not {done}. A script can add --yes"),
         }
     }
 
@@ -347,7 +379,7 @@ impl Task<'_> {
             peer_conflicts,
             recipe: self.source.recipe.clone(),
             sdk: self.source.sdk.clone(),
-            portable: false,
+            portable: self.online.is_some(),
             exports: [
                 extra("piece", &self.source.piece),
                 extra("plugin", &self.source.plugin),

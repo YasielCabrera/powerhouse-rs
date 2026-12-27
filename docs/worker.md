@@ -172,7 +172,13 @@ The clock of an object stands still while code runs. So the server counts the wo
 
 ## Install a package
 
-An administrator uploads the archive of a package, and then installs it as on a native server. This needs no new deployment and no restart:
+An administrator installs a package from a registry with one command. This needs no new deployment and no restart:
+
+```sh
+ph-rs install @team/boards --url https://docs.example.org --server-token-env SERVER_TOKEN
+```
+
+It [bundles the package on your computer](packages.md#install-a-package-in-a-server-without-folders), uploads its archive, and installs it. For a package that is not published, or in a script without `ph-rs`, do the last two steps yourself:
 
 ```sh
 curl --fail-with-body --upload-file boards.tar \
@@ -184,7 +190,7 @@ curl --fail-with-body --upload-file boards.tar \
 mutation { Packages { installPackage(name: "@team/boards") { package { name version } } } }
 ```
 
-`DIGEST` is the digest of the package, and [the archive](packages.md#the-archive-of-a-package) has a fixed form. No command writes it yet.
+`DIGEST` is the digest of the package, and [the archive](packages.md#the-archive-of-a-package) has a fixed form. `ph-rs package bundle . --output boards.tar` writes it and prints the digest.
 
 - **Only an administrator of the server can upload a package**, as for `installPackage`. A caller without a sign-in or without this right gets status 403. The server checks the right again after the last byte, and when the package starts.
 - **An upload starts nothing.** The package runs after `installPackage`. The answer of the upload is the name, the version, the digest and the types of the package. `reloadPackages` lists the last upload of each name.
@@ -204,7 +210,7 @@ If the bucket does not answer when the object starts, the server runs without th
 Subgraphs, HTTP routes, webhooks, processors and jobs of a package run in a [Dynamic Worker](https://developers.cloudflare.com/dynamic-workers/), an isolate that the platform loads while the server runs. [The members that code can use](packages.md#what-package-code-can-use) are the ones of a native server, and the same tests check both. The code also has the same rights: a call of the server gets the ones of its request, and work without a request the ones of the package.
 
 - **The Worker needs the binding `LOADER`** and the class `Gateway` as an export of its main module. The build has both.
-- **Each entry must be a bundled JavaScript module** with all that it imports. A source in TypeScript does not run.
+- **Each entry must be a bundled JavaScript module** with all that it imports. A source in TypeScript does not run. `ph-rs package bundle` and `ph-rs install --url` make such modules, and add the libraries of the next item.
 - **A few libraries must also be files of their own in the package**, because the server uses them together with the code. `library/graphql.js` is needed for `typeDefs` that are not a text, `library/@powerhousedao/reactor-attachments/client.js` for attachments, and `library/@powerhousedao/analytics-engine-core.js` with `library/luxon.js` for queries and listeners of analytics. Each has all functions of the library as named exports, and the code can import them by the name of the library. Without the file, only these calls fail.
 - **Each exported part has an isolate of its own.** So a subgraph and a processor of one package do not share their variables, as they do in [one process of Node](operations.md#processes-of-a-package). Keep shared data in documents.
 - The platform can end an isolate at any time. The next call starts it again, with new variables. The calls and subscriptions that were open get an error.
@@ -251,8 +257,7 @@ A package that cannot start does not stop the server or other packages. **`/read
 
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The MCP route, the Connect site, metrics at an address of their own, traces and error reports.
-- A command of `ph-rs` that bundles, uploads and installs a package. Until then, [the route](#install-a-package) takes an archive that you made yourself.
-- The installation of a package directly from a registry.
+- The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
 - Code of packages that needs Node or [tables](packages.md#store-tables), workflow pieces, plugins, and models that cannot run in QuickJS.
 - Commands of `ph-rs` that open a data directory, and with them the backup.
 

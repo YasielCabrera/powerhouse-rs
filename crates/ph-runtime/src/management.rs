@@ -832,7 +832,7 @@ fn not_approved(name: &str, uploads: bool) -> Fault {
     let name = if is_name(name) { name } else { "NAME" };
     let how = match uploads {
         true => format!(
-            "nobody uploaded {name} to this server. Send its archive with PUT /operator/packages/<digest>, and then install it again"
+            "nobody uploaded {name} to this server. Run `ph-rs install {name} --url` with the address of this server"
         ),
         // Only somebody on the machine can do it.
         false => format!(
