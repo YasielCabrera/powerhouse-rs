@@ -307,7 +307,7 @@ pub async fn check_models(reactor: &Reactor, policy: &ModelPolicy) -> Result<Mod
     Ok(report)
 }
 
-/// The rest of a check with [`ModelPolicy::limit`], in pages.
+/// The rest of a check that ended at the limit of its [`ModelPolicy`], in pages.
 #[derive(Default)]
 pub struct ModelCheck {
     read: bool,
