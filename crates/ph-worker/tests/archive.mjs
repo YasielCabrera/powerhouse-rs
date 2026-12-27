@@ -139,6 +139,7 @@ const OWN = [
   "runtime.checked",
   "runtime.duties",
   "runtime.used-models",
+  "sync.manifest",
 ];
 /** Everything in an archive that a move must keep. */
 function content(file, besides) {
@@ -164,6 +165,11 @@ function same(file, other, besides = []) {
   assert.deepEqual(short(lost), [], "the move lost something");
   assert.deepEqual(short(added), [], "the move added something");
 }
+/** What a server of this store announces to its peers. */
+const announced = (file) =>
+  lines(file)
+    .map((line) => JSON.parse(line).record)
+    .find((record) => record?.namespace === "sync.manifest")?.value.sequence;
 /** What the server tells about its documents. */
 async function answers(server, ids) {
   const found = [];
@@ -266,6 +272,8 @@ await renown(async (url, address, _, { first, second }) => {
         const archive = join(back, "store.jsonl.gz");
         assert.equal((await command(host, "backup", archive)).head, saved.head);
         same(file, archive);
+        // Peers can know a later manifest than an older copy has.
+        assert(announced(archive) > announced(file));
         rmSync(archive);
         await attached(host, paper, "A file");
 
@@ -304,6 +312,10 @@ await renown(async (url, address, _, { first, second }) => {
           const copy = join(host.disk, name + "-copy");
           await command(undefined, "backup", copy, ...local);
           same(archive, join(copy, "store.jsonl.gz"), names);
+          assert.notEqual(
+            announced(join(copy, "store.jsonl.gz")),
+            announced(archive),
+          );
         }
         const last = new Native(settings);
         try {

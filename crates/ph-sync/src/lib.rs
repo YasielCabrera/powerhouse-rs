@@ -24,6 +24,7 @@ mod visible;
 use anyhow::{Result, ensure};
 pub use inbox::{HASH_MISMATCH, ProgressReceipt, ordered};
 use ph_reactor::{Reactor, Subject};
+use ph_store::transfer::Line;
 use ph_store::{Commit, StoreError};
 pub use ph_wire::{Envelope, EnvelopeType, Filter, Manifest, Page, Poll, Row, Touch, Touched};
 pub use requester::{Exchange, Remote, Transport};
@@ -87,6 +88,15 @@ impl Access for Open {
     }
 }
 
+/// The manifest of the last start. An earlier version stored no `basis`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Announced {
+    #[serde(flatten)]
+    manifest: Manifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    basis: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct SyncManager {
     reactor: Reactor,
@@ -122,6 +132,7 @@ impl SyncManager {
     pub fn new(reactor: Reactor) -> Self {
         // A later start announces a later manifest, as in TypeScript. So peers
         // hear when a feature is gone or another server took over the address.
+        // A server keeps the one of its last start instead, see `join`.
         let started = ph_wire::parse_millis(&ph_wire::timestamp()).unwrap_or(1);
         let manifest = Manifest::new(started, Some(reactor.identity().did().into()));
         Self {
@@ -186,43 +197,73 @@ impl SyncManager {
     pub fn manifest(&self) -> &Manifest {
         self.group.get().unwrap_or(&self.manifest)
     }
-    /// Announce the same manifest as the other servers with this store. A peer
-    /// can reach any of them, and another revision looks like another server.
+    /// Announce the same manifest as the last start, and as the other servers
+    /// with this store. A client negotiates again at each difference, and a
+    /// server that sleeps between requests starts many times a day.
+    ///
+    /// A new version, model or setting that decides what this server takes gets
+    /// a higher sequence, so that peers offer again what it refused. Servers
+    /// that share a store do this only if the manifest itself differs. During an
+    /// upgrade two versions run at once, and peers would hear of a change with
+    /// each request that reaches the other one.
     pub async fn join(&self) -> Result<()> {
         let store = self.reactor.store();
-        if store.shared().is_none() {
-            return Ok(());
-        }
+        let shared = store.shared().is_some();
+        let basis = self.manifest_basis()?;
         loop {
             let record = store.get(GROUP, GROUP).await?;
-            let known = record.value.map(serde_json::from_value::<Manifest>);
-            let known = known.transpose()?;
+            let known = record.value.map(serde_json::from_value::<Announced>);
             let own = &*self.manifest;
             let mut next = own.clone();
-            if let Some(known) = known {
-                next.sequence = known.sequence;
+            if let Some(known) = known.transpose()? {
+                next.sequence = known.manifest.sequence;
                 next.refresh();
-                if next == known {
-                    let _ = self.group.set(known);
+                if next == known.manifest && (shared || known.basis.as_ref() == Some(&basis)) {
+                    let _ = self.group.set(next);
                     return Ok(());
                 }
-                // This version of the server supports something else.
-                next.sequence = own.sequence.max(known.sequence + 1);
+                next.sequence = own.sequence.max(known.manifest.sequence + 1);
                 next.refresh();
             }
+            let announced = Announced {
+                manifest: next,
+                basis: Some(basis.clone()),
+            };
             let mut batch = Commit::default();
-            batch
-                .guard(GROUP, GROUP, record.revision)
-                .put(GROUP, GROUP, serde_json::json!(next));
+            batch.guard(GROUP, GROUP, record.revision).put(
+                GROUP,
+                GROUP,
+                serde_json::json!(announced),
+            );
             match store.commit(batch).await {
                 Err(error) if error.is_conflict() => {}
                 stored => {
                     stored?;
-                    let _ = self.group.set(next);
+                    let _ = self.group.set(announced.manifest);
                     return Ok(());
                 }
             }
         }
+    }
+    /// Everything apart from the manifest that decides which operations this
+    /// server takes.
+    fn manifest_basis(&self) -> Result<String> {
+        let models = self.reactor.registry();
+        let models = models
+            .iter()
+            .map(|model| ph_wire::digest(&serde_json::json!([model.version(), model.definition()])))
+            .collect::<Result<Vec<_>>>()?;
+        ph_wire::digest(&serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "replay": self.reactor.config().replay.fingerprint(),
+            "maxRequestBytes": self.max_request,
+            "models": models,
+        }))
+    }
+    /// Whether a restored store must not have this line. Peers can know a later
+    /// manifest than an older copy has, so its next start announces a new one.
+    pub fn is_manifest(line: &Line) -> bool {
+        matches!(line, Line::Record(record) if record.namespace == GROUP)
     }
     /// Whether another server with this store was faster, so that a request
     /// begins again with what that one stored. A TypeScript client gives up

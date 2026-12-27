@@ -11,6 +11,7 @@ use ph_store::{
 };
 use ph_store_sqlite::SqliteStore;
 use ph_switchboard::Attachments;
+use ph_sync::SyncManager;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -150,6 +151,7 @@ struct Moved<'a> {
 impl Export for Moved<'_> {
     async fn next(&mut self) -> ph_store::Result<Page> {
         let mut page = self.export.next().await?;
+        page.lines.retain(|line| !SyncManager::is_manifest(line));
         if !self.names {
             page.lines.retain(|line| match line {
                 Line::Record(record) => !NAMES.contains(&&*record.namespace),

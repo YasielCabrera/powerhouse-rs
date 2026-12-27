@@ -1,10 +1,11 @@
 //! A server restarts with other features, an older copy of its data or a new
 //! store. Its clients continue without help.
 use anyhow::Result;
-use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Reactor, Subject};
+use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Reactor, Registry, Subject};
+use ph_store::{MemoryStore, Store};
 use ph_sync::{LocalPeer, Manifest, Remote, Role, SyncManager, Touch, Transport};
 use serde_json::json;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const TIME: Duration = Duration::from_secs(10);
 
@@ -223,5 +224,39 @@ async fn a_restored_server_still_sends_a_deletion() -> Result<()> {
         .collect();
     assert!(kinds.contains(&"DELETE_DOCUMENT"), "{kinds:?}");
     assert!(client.read().get(&key).await?.is_some());
+    Ok(())
+}
+
+/// The next start of a server with this store, the key of `same` and these
+/// models.
+async fn start(store: &Arc<dyn Store>, same: &Reactor, models: Registry) -> Result<Manifest> {
+    wait_for_next_start().await;
+    let reactor = Reactor::builder(models).store(store.clone());
+    let reactor = reactor.identity(same.identity().clone()).build()?;
+    let sync = SyncManager::new(reactor);
+    sync.join().await?;
+    Ok(sync.manifest().clone())
+}
+
+#[tokio::test]
+async fn a_server_announces_a_new_manifest_only_after_a_change() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let same = Reactor::memory(Registry::new())?;
+    let first = start(&store, &same, ph_examples::registry()?).await?;
+    assert_eq!(start(&store, &same, ph_examples::registry()?).await?, first);
+
+    // Peers offer again what the server refused for want of a model.
+    let fewer = start(&store, &same, Registry::new()).await?;
+    assert!(fewer.sequence > first.sequence);
+    assert_ne!(fewer.revision, first.revision);
+    let back = start(&store, &same, ph_examples::registry()?).await?;
+    assert!(back.sequence > fewer.sequence);
+
+    // Peers can know a later one than an older copy of the store has.
+    let mut restore = ph_store::Commit::default();
+    restore.delete("sync.manifest", "sync.manifest");
+    store.commit(restore).await?;
+    let restored = start(&store, &same, ph_examples::registry()?).await?;
+    assert!(restored.sequence > back.sequence);
     Ok(())
 }

@@ -20,8 +20,8 @@ const mb = (bytes) => (bytes / MB).toFixed(1) + " MB";
 const JSON_BODY = { "content-type": "application/json" };
 
 /** Sends each request to the server of the host. `push` can answer a push
- * itself, or change how it leaves. */
-async function between(host, push, run) {
+ * itself, or change how it leaves. `seen` gets each request with an answer. */
+async function between(host, push, run, seen = () => {}) {
   const forward = async (path, method, body) => {
     const init = { method, headers: JSON_BODY };
     if (method === "POST") init.body = body;
@@ -34,6 +34,7 @@ async function between(host, push, run) {
       const send = (body) => forward(asked.url, asked.method, body);
       const own = body.includes("pushSyncEnvelopes");
       const [status, text] = await (own ? push(body, send) : send(body));
+      if (status === 200) seen(body);
       answer.writeHead(status, JSON_BODY).end(text);
     } catch {
       // The server ended, and a peer notices that its connection breaks.
@@ -222,6 +223,44 @@ await check("Ten large pushes at once", OPEN, async (host) => {
   assert(memory < 64 * MB, mb(memory));
   return `${mb(recorded.length)} each, ${answered} answers and ${10 - answered} times 503, ${mb(memory)} of memory`;
 });
+
+await check(
+  "A restart is no news for a TypeScript peer",
+  OPEN,
+  async (host) => {
+    const parent = await shared(host);
+    const asked = { touchChannel: 0, pollSyncEnvelopes: 0 };
+    const seen = (body) => {
+      for (const name in asked) asked[name] += body.includes(name);
+    };
+    const push = (body, send) => send(body);
+    const run = async (url) => {
+      const peer = await startConnect(url, parent);
+      try {
+        const has = () => peer.read.get(parent).then(Boolean, () => false);
+        await until("the drive", has);
+        const polls = async () => {
+          const enough = asked.pollSyncEnvelopes + 3;
+          await until("some polls", () => asked.pollSyncEnvelopes >= enough);
+        };
+        await polls();
+        const before = asked.touchChannel;
+        assert(before > 0);
+        for (let start = 0; start < 3; start++) {
+          await host.restart();
+          await polls();
+        }
+        assert.equal(asked.touchChannel, before, "the peer negotiated again");
+        const id = await host.create({ parent });
+        const arrived = () => peer.read.get(id).then(Boolean, () => false);
+        await until("a new document", arrived);
+      } finally {
+        await peer.close();
+      }
+    };
+    await between(host, push, run, seen);
+  },
+);
 
 /** The time of a request counts from the last part that arrived. */
 const SLOW = { ...OPEN, server: { ...OPEN.server, requestSeconds: 2 } };

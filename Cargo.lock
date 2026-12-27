@@ -6743,6 +6743,7 @@ dependencies = [
  "ph-store",
  "ph-store-object",
  "ph-switchboard",
+ "ph-sync",
  "ph-wire",
  "send_wrapper",
  "serde",
