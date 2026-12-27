@@ -69,25 +69,6 @@ jobs:
           save-cache: true
       - run: npm run verify -- hosts --keep-going
 
-  # GitHub ends a job that finds no free Mac within 15 minutes, which happens on
-  # many days. So a pull request does not wait for one. The nightly workflow
-  # runs the tests on macOS.
-  macos:
-    name: Build on macOS arm64
-    if: github.event_name != 'pull_request'
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-        with:
-          cache: workspace
-          save-cache: true
-          node: false
-      - run: cargo build --locked --workspace --all-features --bins --examples
-
   windows:
     name: Build and test on Windows x64 (${{ matrix.part }})
     runs-on: windows-2025
@@ -175,15 +156,13 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run dependencies -- policy
 
-  # The only check that main requires. Add a job to `needs` to make it block a
-  # pull request.
   # A change of Cargo.toml gives each Cargo cache a new name, and all of them
   # together fill the 10 GB of the repository. GitHub then removes the caches
   # that nobody used for the longest time, also ones that are still good.
   caches:
     name: Remove the old Cargo caches
     if: ${{ !cancelled() && github.event_name == 'push' }}
-    needs: [check, rust, hosts, windows, worker, macos]
+    needs: [check, rust, hosts, windows, worker]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -215,6 +194,8 @@ jobs:
               gh cache delete "$id" || echo "It is gone already."
             done
 
+  # The only check that main requires. Add a job to `needs` to make it block a
+  # pull request.
   required:
     name: required
     if: always()
