@@ -110,6 +110,7 @@ impl Drive {
                 floor: old.floor,
                 run_from: old.run_from,
                 owed: old.owed,
+                clearable: false,
             };
             (slot, record)
         });

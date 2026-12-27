@@ -3,7 +3,7 @@
 use crate::every;
 use crate::watched;
 use every::{FILE, Log, client, delete, goal, link, received, runner, runner_with};
-use ph_processors::{Result, json};
+use ph_processors::{Result, Value, json};
 use ph_sdk::{
     Action, DocumentKey,
     reactor::MemoryStore,
@@ -98,6 +98,74 @@ async fn a_clear_after_a_restart_delivers_the_same_again() -> Result<()> {
     runner.reset().await?;
     runner.catch_up().await?;
     assert_eq!([&old, &new].map(|drive| received(&log, drive)), first);
+    Ok(())
+}
+
+/// A host that costs something while it runs stays off after a restart, until
+/// there is something to deliver. Nothing gets lost.
+#[tokio::test]
+async fn a_host_on_demand_starts_only_for_work() -> Result<()> {
+    let client = client(Arc::new(MemoryStore::default()))?;
+    let drive = client.create_named(DRIVE, "Drive").await?.key();
+    let file = client.create_named(FILE, "File").await?.key();
+    let log = Log::default();
+    let open = |code| runner_with("demand", client.reactor(), &log, json!({"onDemand":code}));
+    let calls = || std::mem::take(&mut *log.lock().unwrap());
+    let methods = |calls: &[Value]| {
+        let methods = calls.iter().map(|call| call["method"].as_str());
+        methods.map(|m| m.unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    // The first start of a new factory has the history to deliver.
+    open("one")?.catch_up().await?;
+    assert_eq!(methods(&calls())[..2], ["openDrive", "deliver"]);
+    let runner = open("one")?;
+    for _ in 0..3 {
+        runner.catch_up().await?;
+    }
+    assert_eq!(calls(), Vec::<Value>::new());
+    client.apply(&file, goal("one")).await?;
+    runner.catch_up().await?;
+    let edit = calls();
+    assert_eq!(methods(&edit), ["openDrive", "deliver"]);
+    assert_eq!(edit[1]["rows"][0][0], file.document_id);
+    // A new drive is found, also if no drive was open yet.
+    let runner = open("one")?;
+    runner.catch_up().await?;
+    assert_eq!(calls(), Vec::<Value>::new());
+    let second = client.create_named(DRIVE, "Second").await?.key();
+    runner.catch_up().await?;
+    let opened = calls();
+    let opened = opened.iter().filter(|call| call["method"] == "openDrive");
+    let opened: std::collections::BTreeSet<_> =
+        opened.map(|call| call["drive"].as_str().unwrap()).collect();
+    let both = [&drive, &second].map(|key| key.document_id.as_str());
+    assert_eq!(opened, both.into());
+    // The deletion of a drive is its last delivery, also in a new process.
+    delete(&client, &second).await?;
+    open("one")?.catch_up().await?;
+    assert_eq!(methods(&calls()).last().unwrap(), "closeDrive");
+    open("one")?.catch_up().await?;
+    assert_eq!(calls(), Vec::<Value>::new());
+    // Other code can have other processors, so it is asked once.
+    for expected in [vec!["openDrive"], vec![]] {
+        open("two")?.catch_up().await?;
+        assert_eq!(methods(&calls()), expected);
+    }
+    // A guest that ended has to make its processors again before a clear.
+    let runner = open("two")?;
+    let one = runner.records().await?.remove(0);
+    assert!(one.clearable);
+    for _ in 0..2 {
+        runner.rerun(&one.processor_id, 0, true).await?;
+        runner.catch_up().await?;
+        let cleared = methods(&calls());
+        assert_eq!(cleared[..2], ["openDrive", "clearProcessor"]);
+        assert_eq!(cleared.last().unwrap(), "deliver");
+        runner.reset().await?;
+        assert_eq!(methods(&calls()), ["openDrive"]);
+        runner.catch_up().await?;
+        assert_eq!(methods(&calls()).last().unwrap(), "deliver");
+    }
     Ok(())
 }
 

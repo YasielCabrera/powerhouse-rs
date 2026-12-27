@@ -46,8 +46,16 @@ impl FactoryHost for Guest<'_> {
     fn describe(&self) -> Result<Value> {
         Ok(json!({}))
     }
+    fn on_demand(&self) -> Option<String> {
+        self.0.record["onDemand"].as_str().map(str::to_owned)
+    }
     async fn request(&self, payload: Value, _: Duration) -> Result<Value> {
         if payload["method"] == "openDrive" {
+            if self.on_demand().is_some() {
+                let drive = &payload["drive"]["id"];
+                let line = json!({"method":"openDrive","drive":drive,"rows":[]});
+                self.0.log.lock().unwrap().push(line);
+            }
             return Ok(json!({"records":[self.0.record]}));
         }
         let calls = self.0.log.lock().unwrap().len() as u64;
@@ -74,7 +82,8 @@ pub fn runner(name: &'static str, reactor: &Reactor, log: &Log) -> Result<Runner
     runner_with(name, reactor, log, json!({}))
 }
 /// `record` has the options of the processor, such as its filter. With
-/// `stopAt`, the host is gone after so many calls.
+/// `stopAt`, the host is gone after so many calls. With `onDemand`, the
+/// identity of its code, it should start only for work, and the log also tells when the factory ran.
 pub fn runner_with(
     name: &'static str,
     reactor: &Reactor,
@@ -83,6 +92,7 @@ pub fn runner_with(
 ) -> Result<Runner> {
     record["slot"] = json!("0");
     record["clearable"] = json!(true);
+    record["shares"] = json!(["0"]);
     let every = Every {
         name,
         driver: DriveFactory::new(&Value::Null)?,

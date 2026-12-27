@@ -54,6 +54,10 @@ struct Opened {
     header: Value,
 }
 
+/// In the state of the checkpoint: the code that made the processors, if its
+/// host runs on demand.
+const OPENED_BY: &str = "openedBy";
+
 /// The processors that this process made, by drive. None is a drive whose
 /// factory threw or whose processors are closed. Only a retry opens it again.
 #[derive(Default)]
@@ -222,9 +226,9 @@ impl<'a> Pass<'a> {
         let waiting = self.waiting();
         self.sessions().waiting = waiting;
         self.measurement.to = self.cp.ordinal;
-        result?;
+        let opened = result?;
         saved?;
-        if first {
+        if first && opened {
             self.sessions().started = true;
         }
         let mut active = std::mem::take(&mut self.active);
@@ -254,7 +258,21 @@ impl<'a> Pass<'a> {
                     && sessions.descriptor(key, slot).is_some()
             })
     }
-    async fn advance(&mut self) -> Result<()> {
+    /// Whether only a new event can give this drive something to do, as far
+    /// as the store tells. A new process tries an owed deletion and a factory
+    /// that threw again, so these are work.
+    fn settled(&self, key: &str) -> bool {
+        let drive = &self.drives[key];
+        drive.removal.is_none()
+            && drive.failure.is_none()
+            && drive.joined.is_none()
+            && drive.owed.is_empty()
+            && drive.records.values().all(|record| {
+                record.error.is_some() || (record.cursor.is_none() && record.owed.is_empty())
+            })
+    }
+    /// False if the guest was left alone, so no drive is open yet.
+    async fn advance(&mut self) -> Result<bool> {
         let store = self.runner.reactor.store();
         let high = store.head().await?;
         let read = Instant::now();
@@ -276,10 +294,11 @@ impl<'a> Pass<'a> {
             std::mem::take(&mut sessions.waiting)
         };
         let idle = self.sessions().started && !requested && !told && !self.waiting();
-        if page.is_empty() && purges.markers.is_empty() && idle && self.unopened().is_empty() {
+        let quiet = page.is_empty() && purges.markers.is_empty();
+        if quiet && idle && self.unopened().is_empty() {
             self.cp.ordinal = self.cp.ordinal.max(end);
             self.cp.purges_through = through;
-            return Ok(());
+            return Ok(true);
         }
         // The feed is ahead of the documents until they are projected.
         if self.runner.reactor.projections_enabled() {
@@ -290,7 +309,19 @@ impl<'a> Pass<'a> {
             .await?;
         self.owe(&purges.markers);
         self.cp.purges_through = through;
+        let code = self.host.on_demand();
+        // Other code can make other processors for a drive.
+        let same = code.as_deref() == self.cp.state[OPENED_BY].as_str();
+        let rest = quiet && !requested && !told && code.is_some() && same;
+        if rest && self.active.iter().all(|key| self.settled(key)) {
+            self.cp.ordinal = self.cp.ordinal.max(end);
+            return Ok(false);
+        }
         self.bind().await?;
+        if !same && self.unopened().is_empty() {
+            self.cp.state[OPENED_BY] = json!(code);
+            self.write().await?;
+        }
         self.settle().await?;
         self.deliver_page(&items, end).await?;
         self.remove_drives().await?;
@@ -298,7 +329,7 @@ impl<'a> Pass<'a> {
         if self.measurement.replay {
             self.catch_up().await?;
         }
-        Ok(())
+        Ok(true)
     }
     fn unopened(&self) -> Vec<String> {
         let sessions = self.sessions();
@@ -502,6 +533,7 @@ impl<'a> Pass<'a> {
     fn adopt(&mut self, key: &str, made: &[Descriptor]) {
         let installed = self.cp.state["installedAt"].as_u64().unwrap_or_default();
         let at = self.cp.ordinal;
+        let on_demand = self.host.on_demand().is_some();
         let drive = self.drives.get_mut(key).expect("opened drive");
         let mut changed = drive.failure.take().is_some() || drive.joined.is_some();
         if drive.removal.is_none() && !made.is_empty() {
@@ -550,7 +582,12 @@ impl<'a> Pass<'a> {
                 changed = true;
             }
             let stored = drive.records.get_mut(&record.slot).expect("adopted");
-            if stored.index != record.index || stored.name != record.name {
+            let clearable = on_demand && record.clearable;
+            if stored.index != record.index
+                || stored.name != record.name
+                || stored.clearable != clearable
+            {
+                stored.clearable = clearable;
                 stored.index = record.index;
                 stored.name.clone_from(&record.name);
                 changed = true;
@@ -1259,7 +1296,7 @@ impl Runner {
                     error_at_ms: failure.map(|f| f.at_ms),
                     floor: record.floor,
                     run_from: record.run_from,
-                    clearable: bound.is_some_and(|b| b.clearable),
+                    clearable: bound.map_or(record.clearable, |bound| bound.clearable),
                 });
             }
             if let (Some(failure), true) = (&drive.failure, drive.records.is_empty()) {
@@ -1457,6 +1494,13 @@ impl Runner {
             .processor
             .factory()?
             .context("ProcessorNotFoundError")?;
+        if host.on_demand().is_some() {
+            let mut lease = self.acquire().await?;
+            let opened = self.open_drives(host.as_ref(), &mut lease).await;
+            let release = self.reactor.store().release_lease(&lease).await;
+            opened?;
+            release?;
+        }
         let drives = self.drives(&self.checkpoint().await?).await?.drives;
         let (key, slot) = find(&drives, self.name(), processor_id)?;
         let bound = lock(&self.sessions)
@@ -1527,6 +1571,11 @@ impl Runner {
         let mut pass = Pass::open(self, host, lease, &mut measurement, &budget).await?;
         let through = pass.cp.purges_through.unwrap_or_default();
         pass.find_drives(&[], through).await?;
+        if host.on_demand().is_some() {
+            // The guest may have forgotten what this process still knows.
+            lock(&self.sessions).drives.clear();
+            pass.active = pass.drives.keys().cloned().collect();
+        }
         pass.bind().await?;
         pass.save().await
     }
