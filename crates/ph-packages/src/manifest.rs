@@ -148,11 +148,8 @@ impl PackageManifest {
         });
         let entries = self.extensions.iter().filter_map(|entry| {
             let part = format!("the {} {}", entry.kind, entry.export);
-            if matches!(entry.kind.as_str(), "piece" | "plugin") {
-                return Some(format!(
-                    "{part} needs a process of Node, like each {}",
-                    entry.kind
-                ));
+            if entry.kind == "plugin" {
+                return Some(format!("{part} needs a process of Node, like each plugin"));
             }
             if entry.options["database"] == "memory" {
                 return Some(format!("{part} needs a database for its tables"));
