@@ -1,0 +1,63 @@
+# The copies that answer requests. They come and go with the load.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: "@NAME@"
+  annotations:
+    # Everybody reaches the server. It checks who may do what.
+    run.googleapis.com/invoker-iam-disabled: "true"
+    run.googleapis.com/minScale: "0"
+spec:
+  template:
+    metadata:
+      labels:
+        # `ph-rs cloud deploy` sends the time here, so that each deployment
+        # starts new copies, also if only the settings changed.
+        deployed: "0"
+      annotations:
+        autoscaling.knative.dev/maxScale: "10"
+        run.googleapis.com/cpu-throttling: "true"
+    spec:
+      # It may read the secrets of this server, and nothing else.
+      serviceAccountName: "@NAME@@@PROJECT@.iam.gserviceaccount.com"
+      containerConcurrency: 200
+      # An open subscription counts as a request.
+      timeoutSeconds: 3600
+      containers:
+        - image: "@IMAGE@"
+          args: ["--role", "requests"]
+          ports:
+            - containerPort: 4001
+          env:
+            - name: PH_SWITCHBOARD_CONFIG
+              value: /settings/switchboard.json
+            # The platform keeps nothing on the disk.
+            - name: PH_USER_DATA_DIR
+              value: /tmp/powerhouse
+@SECRETS@
+          resources:
+            limits:
+              cpu: "1"
+              memory: 2Gi
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 4001
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 4001
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: settings
+              mountPath: /settings
+      volumes:
+        - name: settings
+          secret:
+            secretName: "@NAME@-settings"
+            items:
+              - key: latest
+                path: switchboard.json

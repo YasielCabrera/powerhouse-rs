@@ -146,8 +146,67 @@ With `PH_INSTANCES=many` several copies of the same container share one PostgreS
 - **Keep files in S3** with `PH_ATTACHMENT_STORAGE=s3`. The folder `/data` then has nothing that must survive, so the copies need no volume.
 - **Bring packages with the image.** A package that you install later goes to all copies that run, but a new copy has to load it from its registry.
 - **Use the strategy `RollingUpdate`** with `replicas: 2` or more. For a version that changes how records are stored, set `replicas: 0` first.
-- **On a platform that stops containers without requests**, such as Cloud Run or Fly.io, set `PH_ROLE=requests` on the copies with an address, and run one more copy with `PH_ROLE=background` that always stays. If nothing can always stay, let a timer of the platform [call `/operator/run-due`](operations.md#separate-the-requests-from-the-background-work) each minute.
+- **On a platform that stops containers without requests**, such as Vercel or Cloud Run, set `PH_ROLE=requests` on the copies with an address, and run one more copy with `PH_ROLE=background` that always stays. If nothing can always stay, let a timer of the platform [call `/operator/run-due`](operations.md#separate-the-requests-from-the-background-work) each minute.
 - **Count the connections.** Each copy opens up to `REACTOR_DB_POOL_SIZE_HOST` connections, 8 by default. Behind a pooler in transaction mode, add `statement-cache-capacity=0` to the URL.
+
+## Deploy to Vercel, Cloud Run or Fly.io
+
+`ph-rs cloud` makes a project with the files of the platform, and deploys it with the tool of the platform. For Cloudflare, use [the Worker](worker.md).
+
+**No command was tested on a real account.** The tests run the containers of a project for Vercel [on one computer](qualification.md#several-servers), and check the commands with false tools that record their calls.
+
+| Platform | What the project has | Tool |
+| --- | --- | --- |
+| `vercel` | A service for requests, and a daemon for the background work. They share PostgreSQL and a bucket | `vercel` 64.6 or later |
+| `cloudrun` | The same, as two services of Cloud Run | `gcloud` |
+| `fly` | One machine with SQLite and its files on a volume. The simplest one | `fly` |
+
+**Before you start**, build [the image](#use-the-image) for `linux/amd64`, and push it to a registry that the platform can read. The target `slim` is enough without TypeScript packages. For Vercel and Cloud Run you also need a PostgreSQL database and an S3 bucket.
+
+1. Make the project. Take a region near the database, because each request asks it several times:
+
+   ```sh
+   ph-rs cloud init team-docs --platform vercel \
+     --image registry.example.org/switchboard:1 --region fra1 \
+     --admin 0x1111111111111111111111111111111111111111 \
+     --bucket https://s3.eu-central-1.amazonaws.com/team-files
+   cd team-docs
+   ```
+
+   For Cloud Run, also name your Google Cloud project with `--project`. Fly.io needs no `--bucket`. If you have several teams at Vercel or organizations at Fly.io, name one with `--organization`.
+2. Write the missing values into `.prod.vars`: the URL of the database and the two keys of the bucket. Git does not take this file. It also has the identity of the server, so keep a copy at a safe place.
+3. Look at the plan. This needs no account, and it shows no secret:
+
+   ```sh
+   ph-rs cloud deploy --dry-run
+   ```
+
+4. Sign in with the tool of the platform, and deploy:
+
+   ```sh
+   ph-rs cloud deploy
+   ```
+
+You can interrupt the command and run it again. It stores only secrets that the platform does not have. To change one, use the tool of the platform. For a new version of the server, change the tag of the image in the project and deploy again. The settings are in `server/switchboard.json`, and the [operations guide](operations.md) describes them.
+
+**What your account pays for while nobody edits:**
+
+| Platform | Always | As long as somebody is connected |
+| --- | --- | --- |
+| Vercel | The daemon, PostgreSQL and the bucket | A copy for requests. Its memory counts during each open subscription, and its processor only while it works |
+| Cloud Run | The background service, PostgreSQL and the bucket | A copy for requests. An open subscription counts as a request that runs |
+| Fly.io | The machine and its volume | Nothing more |
+
+A Connect that stays open in a browser has a subscription, so one open tab keeps a copy awake. Without the background copy, schedules, workflow runs and links to other servers stand still.
+
+**The limits of the platforms:**
+
+- **A connection ends after some time**: 800 seconds on Vercel and an hour on Cloud Run. The project sets `server.limits.connectionSeconds` a little lower. The server then [ends it with a code that means "try again"](operations.md#request-limits), and the clients open it again without a lost change.
+- **Vercel needs the plan Pro or Enterprise.** The plan Hobby allows only 300 seconds. If you use fewer, set `maxDuration` in `vercel.json` and `connectionSeconds` 30 seconds below it.
+- **Vercel takes at most 4.5 MB in a request, and Cloud Run 32 MiB.** Files go directly to the bucket. TypeScript clients that send more need [a second address](operations.md#run-on-a-platform-with-small-requests), which you name with `--sync-url`. `ph-rs` warns if there is none.
+- **Without `--bucket`, a server on Vercel or Cloud Run takes no attachments.** `ph-rs` warns about this, too.
+- **Each copy opens at most 2 connections to PostgreSQL.** For many copies, put a pooler such as PgBouncer in front of it, and add `statement-cache-capacity=0` to the URL. [Tables of packages](operations.md#several-servers-with-one-store) then need `DATABASE_URL` with the direct address. Write it into `.prod.vars`.
+- **The volume of Fly.io belongs to one machine.** Do not add a second machine. Fly.io makes a snapshot of the volume each day. Make [backups](operations.md#backup-and-recovery-drill) if a day is too much to lose.
 
 ## Spread drives over several servers
 

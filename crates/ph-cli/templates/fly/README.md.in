@@ -1,0 +1,18 @@
+# @NAME@
+
+A Powerhouse Switchboard on Fly.io. `ph-rs cloud init --platform fly` made this project.
+
+| File | What it is for |
+| --- | --- |
+| `fly.toml` | The machine, its volume and its address |
+| `server/Dockerfile` | The image of the server |
+| `server/switchboard.json` | The settings of the server. A secret does not belong here |
+| `.prod.vars` | The secrets. Git and Fly.io do not take this file. Keep a copy at a safe place |
+| `cloud.json` | What `ph-rs cloud deploy` needs to know |
+
+1. Look at the plan: `ph-rs cloud deploy --dry-run`. This needs no account.
+2. Sign in with `fly auth login`, and run `ph-rs cloud deploy`.
+
+**Your account pays for** the machine and its volume at all times. The volume is on one computer of Fly.io. It has a snapshot of each day, so [make backups](https://github.com/YasielCabrera/powerhouse-rs/blob/main/docs/operations.md) if a day is too much to lose.
+
+The guide: https://github.com/YasielCabrera/powerhouse-rs/blob/main/docs/deployment.md#deploy-to-vercel-cloud-run-or-flyio

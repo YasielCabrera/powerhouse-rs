@@ -1,0 +1,19 @@
+# @NAME@
+
+A Powerhouse Switchboard on Vercel. `ph-rs cloud init --platform vercel` made this project.
+
+| File | What it is for |
+| --- | --- |
+| `vercel.json` | The service `switchboard`, which answers requests, and the daemon `background`, which does the rest |
+| `server/Dockerfile` | The image of the server |
+| `server/switchboard.json` | The settings of the server. A secret does not belong here |
+| `.prod.vars` | The secrets. Git and Vercel do not take this file. Keep a copy at a safe place |
+| `cloud.json` | What `ph-rs cloud deploy` needs to know |
+
+1. Write the missing values into `.prod.vars`.
+2. Look at the plan: `ph-rs cloud deploy --dry-run`. This needs no account.
+3. Sign in with `vercel login`, and run `ph-rs cloud deploy`.
+
+**Your account pays for** the daemon at all times, for each open subscription, for PostgreSQL and for the bucket. The plan has to be Pro or Enterprise, because a connection lasts up to 800 seconds.
+
+The guide: https://github.com/YasielCabrera/powerhouse-rs/blob/main/docs/deployment.md#deploy-to-vercel-cloud-run-or-flyio

@@ -8,6 +8,7 @@ mod build;
 mod bundle;
 mod cloud;
 mod commands;
+mod containers;
 mod dev_watch;
 mod install;
 mod installed;

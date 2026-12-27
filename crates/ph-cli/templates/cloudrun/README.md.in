@@ -1,0 +1,19 @@
+# @NAME@
+
+A Powerhouse Switchboard on Cloud Run. `ph-rs cloud init --platform cloudrun` made this project.
+
+| File | What it is for |
+| --- | --- |
+| `requests.yaml` | The service that answers requests |
+| `background.yaml` | The service that does the rest. One copy always runs |
+| `server/switchboard.json` | The settings of the server. A secret does not belong here |
+| `.prod.vars` | The secrets. Git does not take this file. Keep a copy at a safe place |
+| `cloud.json` | What `ph-rs cloud deploy` needs to know |
+
+1. Write the missing values into `.prod.vars`.
+2. Look at the plan: `ph-rs cloud deploy --dry-run`. This needs no account.
+3. Sign in with `gcloud auth login`, and run `ph-rs cloud deploy`.
+
+**Your account pays for** the background copy at all times, for a copy of `requests` as long as one subscription is open, for PostgreSQL and for the bucket.
+
+The guide: https://github.com/YasielCabrera/powerhouse-rs/blob/main/docs/deployment.md#deploy-to-vercel-cloud-run-or-flyio

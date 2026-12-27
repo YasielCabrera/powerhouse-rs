@@ -696,7 +696,7 @@ A schedule and a change from another server can then be late by the time between
 
 #### Run on a platform with small requests
 
-Some platforms refuse large requests before the server sees them. Vercel takes at most 4.5 MB for a request, and for an answer that is not a stream. Tell the server about it with `server.limits.platform` `"vercel"` or `PH_PLATFORM=vercel`:
+Some platforms refuse large requests before the server sees them. Vercel takes at most 4.5 MB for a request, and for an answer that is not a stream. [`ph-rs cloud init --platform vercel`](deployment.md#deploy-to-vercel-cloud-run-or-flyio) makes a project with these settings. Otherwise, tell the server about it with `server.limits.platform` `"vercel"` or `PH_PLATFORM=vercel`:
 
 - **Requests**: `maxBodyBytes` and `routeBodyBytes` are at most 4.4 MB. A Rust peer hears of this limit and sends its operations in smaller parts.
 - **Answers**: a page of sync ends below 4 MiB, and any larger answer is a stream.

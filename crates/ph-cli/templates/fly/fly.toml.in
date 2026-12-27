@@ -1,0 +1,42 @@
+# One machine with SQLite and the files on its volume. A volume belongs to one
+# machine, so do not add a second one.
+app = "@NAME@"
+primary_region = "@REGION@"
+kill_signal = "SIGTERM"
+kill_timeout = 60
+
+[build]
+  dockerfile = "server/Dockerfile"
+
+[deploy]
+  strategy = "rolling"
+
+[mounts]
+  source = "data"
+  destination = "/data"
+  initial_size = "10gb"
+  snapshot_retention = 14
+
+[http_service]
+  internal_port = 4001
+  force_https = true
+  # The server also works without requests, such as for schedules and peers.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 800
+    hard_limit = 1000
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/ready"
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "60s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"

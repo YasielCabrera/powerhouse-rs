@@ -1,0 +1,5 @@
+# Only these files go to Vercel, so no secret does.
+*
+!vercel.json
+!server
+!server/**

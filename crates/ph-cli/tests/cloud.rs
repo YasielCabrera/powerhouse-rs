@@ -9,38 +9,47 @@ use std::{
     process::{Command, Stdio},
 };
 
-const ADMIN: &str = "0x00000000000000000000000000000000000012aB";
+pub const ADMIN: &str = "0x00000000000000000000000000000000000012aB";
 const PACKAGE: &str = "node_modules/@powerhousedao/ph-worker/package.json";
 const LIST: &str = "secret list --format json";
 const BUCKET: &str = "r2 bucket lifecycle list notes-files";
 const STATUS: &str = "deployments status --json";
 const UPLOAD: &str = "deploy --domain docs.example.org";
 
-struct Cloud {
+pub struct Cloud {
     folder: tempfile::TempDir,
     /// Everything that the commands printed.
-    printed: String,
+    pub printed: String,
     /// A key in the environment.
     key: String,
 }
 impl Cloud {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let folder = tempfile::tempdir()?;
         let bin = folder.path().join("bin");
         fs::create_dir(&bin)?;
         let script = include_str!("fixtures/wrangler.mjs");
         fs::write(bin.join("wrangler.mjs"), script)?;
-        if cfg!(windows) {
-            let text = "@node \"%~dp0wrangler.mjs\" %*\r\n";
-            fs::write(bin.join("wrangler.cmd"), text)?;
-        } else {
-            let text = "#!/bin/sh\nexec node \"$(dirname \"$0\")/wrangler.mjs\" \"$@\"\n";
-            fs::write(bin.join("wrangler"), text)?;
+        let script = include_str!("fixtures/platform.mjs");
+        fs::write(bin.join("platform.mjs"), script)?;
+        for (name, script) in [
+            ("wrangler", "wrangler.mjs\""),
+            ("vercel", "platform.mjs\" vercel"),
+            ("gcloud", "platform.mjs\" gcloud"),
+            ("fly", "platform.mjs\" fly"),
+        ] {
+            if cfg!(windows) {
+                let text = format!("@node \"%~dp0{script} %*\r\n");
+                fs::write(bin.join(format!("{name}.cmd")), text)?;
+                continue;
+            }
+            let text = format!("#!/bin/sh\nexec node \"$(dirname \"$0\")/{script} \"$@\"\n");
+            fs::write(bin.join(name), text)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = fs::Permissions::from_mode(0o755);
-                fs::set_permissions(bin.join("wrangler"), mode)?;
+                fs::set_permissions(bin.join(name), mode)?;
             }
         }
         fs::write(folder.path().join("server.tgz"), "a package")?;
@@ -50,14 +59,19 @@ impl Cloud {
             key: String::new(),
         })
     }
-    fn path(&self, name: &str) -> PathBuf {
+    pub fn path(&self, name: &str) -> PathBuf {
         self.folder.path().join("notes").join(name)
     }
-    fn read(&self, name: &str) -> Result<String> {
+    pub fn read(&self, name: &str) -> Result<String> {
         fs::read_to_string(self.path(name)).with_context(|| name.to_owned())
     }
     /// `ph-rs cloud ARGS notes`, with these lines as the answers.
-    fn run(&mut self, args: &[&str], answers: &str, fail: &str) -> Result<Result<Value, String>> {
+    pub fn run(
+        &mut self,
+        args: &[&str],
+        answers: &str,
+        fail: &str,
+    ) -> Result<Result<Value, String>> {
         let path = std::env::var_os("PATH").context("PATH")?;
         let own = std::iter::once(self.folder.path().join("bin"));
         let path = std::env::join_paths(own.chain(std::env::split_paths(&path)))?;
@@ -92,16 +106,16 @@ impl Cloud {
             Err(err)
         })
     }
-    fn done(&mut self, args: &[&str], answers: &str) -> Result<Value> {
+    pub fn done(&mut self, args: &[&str], answers: &str) -> Result<Value> {
         self.run(args, answers, "")?.map_err(anyhow::Error::msg)
     }
-    fn refused(&mut self, args: &[&str], reason: &str) -> Result<()> {
+    pub fn refused(&mut self, args: &[&str], reason: &str) -> Result<()> {
         let error = self.run(args, "", "")?.err().context("no error")?;
         ensure!(error.contains(reason), "{error}");
         Ok(())
     }
     /// The calls since the last time.
-    fn calls(&self) -> Result<Vec<String>> {
+    pub fn calls(&self) -> Result<Vec<String>> {
         let file = self.folder.path().join("bin/calls.jsonl");
         let text = fs::read_to_string(&file).unwrap_or_default();
         let _ = fs::remove_file(file);
@@ -115,13 +129,22 @@ impl Cloud {
     }
 }
 /// The signing key in a file of secrets.
-fn key(text: &str) -> Result<String> {
+pub fn key(text: &str) -> Result<String> {
     let (_, value) = text
         .split_once("PH_RENOWN_PRIVATE_KEY='")
         .context("no key")?;
     Ok(value.split('\'').next().unwrap_or_default().to_owned())
 }
-fn private(path: &Path) -> Result<()> {
+/// The folder of the project becomes a repository of Git.
+pub fn repository(cloud: &Cloud) -> Result<()> {
+    let git = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(cloud.path("."))
+        .status()?;
+    ensure!(git.success(), "git init");
+    Ok(())
+}
+pub fn private(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -224,11 +247,7 @@ fn a_deployment_can_stop_anywhere_and_creates_everything_once() -> Result<()> {
     );
     let made = cloud.done(&init, &format!("docs.example.org\n{ADMIN}\n"))?;
     assert_eq!(made["worker"], "notes");
-    let git = Command::new("git")
-        .args(["init", "--quiet"])
-        .arg(cloud.path(""))
-        .status()?;
-    ensure!(git.success(), "git init");
+    repository(&cloud)?;
     private(&cloud.path(".dev.vars"))?;
     let (config, local) = (cloud.read("wrangler.jsonc")?, cloud.read(".dev.vars")?);
     let lock: Value = serde_json::from_str(&cloud.read("package-lock.json")?)?;

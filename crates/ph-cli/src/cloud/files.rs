@@ -64,8 +64,8 @@ const IGNORED: &str = include_str!("../../templates/cloud/gitignore.in");
 pub struct Init {
     /// The folder of the deployment. It can be a new one.
     #[arg(default_value = ".")]
-    folder: PathBuf,
-    /// The name of the Worker. The default is the name of the folder.
+    pub folder: PathBuf,
+    /// The name of the server on the platform. The default is the name of the folder.
     #[arg(long)]
     name: Option<String>,
     /// The address for the clients: https://docs.example.org for a domain of
@@ -85,6 +85,8 @@ pub struct Init {
     /// of this repository.
     #[arg(long, value_name = "IMAGE")]
     companion: Option<String>,
+    #[command(flatten)]
+    pub containers: containers::Options,
 }
 
 /// What the templates leave open.
@@ -101,6 +103,9 @@ struct Answers {
 }
 impl Init {
     pub fn run(&self) -> Result<Value> {
+        if !self.containers.is_cloudflare()? {
+            return containers::init(self);
+        }
         let package = Package::read()?;
         fs::create_dir_all(&self.folder)?;
         let folder = dunce::canonicalize(&self.folder)?;
@@ -191,7 +196,15 @@ impl Init {
             "start": ["ph-rs cloud dev", "ph-rs cloud deploy"],
         }))
     }
-    fn ask(&self, folder: &Path, source: String) -> Result<Answers> {
+    pub fn only_for_cloudflare(&self) -> Result<()> {
+        ensure!(
+            self.server.is_none() && self.companion.is_none(),
+            "--server and --companion are only for Cloudflare. The other platforms run an image"
+        );
+        Ok(())
+    }
+    /// The name of the server, or of the folder.
+    pub fn name(&self, folder: &Path, longest: usize, what: &str) -> Result<String> {
         let name = match &self.name {
             Some(name) => name.clone(),
             None => {
@@ -199,52 +212,68 @@ impl Init {
                 own.unwrap_or_default().to_ascii_lowercase()
             }
         };
-        // The bucket has six letters more, and can have 63.
         let known = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
         ensure!(
-            (1..=57).contains(&name.len())
+            (1..=longest).contains(&name.len())
                 && name.bytes().all(known)
                 && !name.starts_with('-')
                 && !name.ends_with('-'),
-            "\"{name}\" is not a name for a Worker. Choose one with --name, of at most 57 lowercase letters, digits and hyphens"
+            "\"{name}\" is not a name for {what}. Choose one with --name, of at most {longest} lowercase letters, digits and hyphens"
         );
-        let given = |value: Option<String>, question: String, option: &str| match value {
-            Some(value) => Ok(value),
-            None => crate::release::ask(&question)?
-                .map(|line| line.trim().to_owned())
-                .filter(|line| !line.is_empty())
-                .with_context(|| format!("the server needs {option}")),
-        };
-        let address = given(
+        Ok(name)
+    }
+    /// The address for the clients.
+    pub fn address(&self, example: &str) -> Result<String> {
+        given(
             self.url.clone(),
             format!(
-                "The address for the clients, such as https://docs.example.org for your own domain, or https://{name}.TEAM.workers.dev:"
+                "The address for the clients, such as https://docs.example.org for your own domain, or {example}:"
             ),
             "its address. Name it with --url",
-        )?;
-        let address = deploy::address(&address, &name)?.to_string();
-        // On a public address, nobody could claim the server safely.
+        )
+    }
+    /// The accounts of the administrators. On a public address, nobody could
+    /// claim the server safely.
+    pub fn admins(&self) -> Result<Vec<String>> {
         let admins = (!self.admin.is_empty()).then(|| self.admin.join(","));
         let admins = given(
             admins,
             "The account of the first administrator, as 0x with 40 digits:".into(),
             "an administrator. Name the account with --admin",
         )?;
-        for admin in admins.split(',') {
-            let digits = admin.trim().strip_prefix("0x").unwrap_or_default();
+        let admins: Vec<_> = admins.split(',').map(|own| own.trim().to_owned()).collect();
+        for admin in &admins {
+            let digits = admin.strip_prefix("0x").unwrap_or_default();
             ensure!(
                 digits.len() == 40 && digits.bytes().all(|b| b.is_ascii_hexdigit()),
                 "{admin} is not the address of an account. It has 0x and 40 digits"
             );
         }
+        Ok(admins)
+    }
+    fn ask(&self, folder: &Path, source: String) -> Result<Answers> {
+        // The bucket has six letters more, and can have 63.
+        let name = self.name(folder, 57, "a Worker")?;
+        let address = self.address(&format!("https://{name}.TEAM.workers.dev"))?;
+        let address = deploy::address(&address, &name)?.to_string();
         Ok(Answers {
             name,
             address: address.trim_end_matches('/').to_owned(),
-            admins,
+            admins: self.admins()?.join(","),
             source,
             container: self.companion.is_some(),
             companion: self.companion.clone(),
         })
+    }
+}
+/// The option, or the answer of a person.
+fn given(value: Option<String>, question: String, option: &str) -> Result<String> {
+    match value {
+        Some(value) => Ok(value),
+        None => crate::release::ask(&question)?
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .with_context(|| format!("the server needs {option}")),
     }
 }
 
