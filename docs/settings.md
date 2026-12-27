@@ -378,6 +378,7 @@ The store, the identity and the models. `ph-rs --config` and the desktop app rea
 | `node.limits` | object |  | Works | What one job can hold, and how many jobs can wait. |
 | `node.limits.maxActions` | number |  | Works | Actions in one job. |
 | `node.limits.maxJobBytes` | number |  | Works | The actions of one job as JSON. |
+| `node.limits.maxStateBytes` | number |  | Works | The `global` and `local` state of one document: the bytes of its JSON, with 32 more for each value and 320 for each object. The state and an edit of it can have half as much again together. No limit if absent, except on a Worker. The nodes of a `powerhouse/document-drive` do not count. |
 | `node.limits.maxQueuedJobs` | number |  | Works | Jobs that can wait for one document. |
 | `node.limits.maxRetries` | number |  | Works | Runs of a job after a failure that can go away, such as a model process that ended. |
 | `node.limits.readSeconds` | number |  | Works | The wait for a job, or for a write that a read asks for. |

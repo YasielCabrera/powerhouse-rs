@@ -7,7 +7,7 @@ use ph_identity::IdentityError;
 use ph_rt::time::Instant;
 use ph_signing::{RefusalCode, SignatureError};
 use ph_wire::Fault;
-use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, parse_millis};
+use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, Weight, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -422,10 +422,7 @@ impl Reactor {
         );
         if let Some(value) = &receipt {
             ensure!(value.is_object(), "invalid creation receipt");
-            let (size, most) = (
-                serde_json::to_vec(value)?.len(),
-                self.config().max_job_bytes,
-            );
+            let (size, most) = (Weight::measure(value)?.bytes(), self.config().max_job_bytes);
             let what = || format!("a creation receipt has {size} bytes");
             ensure!(size <= most, exceeded(what(), "maxJobBytes", most));
         }
@@ -489,7 +486,7 @@ impl Reactor {
             actions.iter().try_for_each(crate::refusal::check_new)?;
         }
         let (size, most) = (
-            serde_json::to_vec(&actions)?.len(),
+            Weight::measure(&actions)?.bytes(),
             self.config().max_job_bytes,
         );
         ensure!(

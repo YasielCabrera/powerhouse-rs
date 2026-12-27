@@ -197,6 +197,7 @@ mod channel;
 mod fault;
 mod formats;
 mod reason;
+mod weight;
 use anyhow::{Context, ensure};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 pub use channel::*;
@@ -206,6 +207,7 @@ pub use reason::{reason, redact};
 use serde_json::json;
 use sha2::Sha256;
 use std::cmp::Ordering;
+pub use weight::Weight;
 
 pub const MAIN: &str = "main";
 pub const DOCUMENT: &str = "document";

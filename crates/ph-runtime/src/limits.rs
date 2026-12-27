@@ -13,6 +13,13 @@ pub struct Limits {
     /// The actions of one job as JSON.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_job_bytes: Option<usize>,
+    /// The `global` and `local` state of one document: the bytes of its JSON,
+    /// with 32 more for each value and 320 for each object. The state and an
+    /// edit of it can have half as much again together. No limit if absent,
+    /// except on a Worker. The nodes of a `powerhouse/document-drive` do not
+    /// count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_state_bytes: Option<usize>,
     /// Jobs that can wait for one document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_queued_jobs: Option<usize>,
@@ -38,6 +45,7 @@ impl Limits {
         };
         check("maxActions", self.max_actions, 10..=100_000)?;
         check("maxJobBytes", self.max_job_bytes, 1 << 20..=512 << 20)?;
+        check("maxStateBytes", self.max_state_bytes, 1 << 20..=512 << 20)?;
         check("maxQueuedJobs", self.max_queued_jobs, 1..=100_000)?;
         check("maxRetries", self.max_retries, 0..=10)?;
         check("readSeconds", self.read_seconds, 1..=3600)
@@ -51,6 +59,7 @@ impl Limits {
         ] {
             *field = value.unwrap_or(*field);
         }
+        config.max_state_bytes = self.max_state_bytes.or(config.max_state_bytes);
         if let Some(seconds) = self.read_seconds {
             config.read_timeout = Duration::from_secs(seconds as u64);
         }

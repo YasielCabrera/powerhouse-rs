@@ -1,0 +1,91 @@
+use serde::Serialize;
+use std::io;
+
+/// What one value of a JSON text counts for, next to its bytes.
+const VALUE: usize = 32;
+/// An object needs as much as so many other values, because the map for its
+/// fields has room for some of them from the start.
+const OBJECT: usize = 10;
+
+/// How much memory a JSON text needs as a value, for hosts that have little of
+/// it. The text alone does not tell it: a list of a million small numbers has
+/// 2 MB as text and many times as much in the memory. So each value counts for
+/// 32 bytes more, and each object for 320.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Weight {
+    bytes: usize,
+    values: usize,
+    in_string: bool,
+    escaped: bool,
+}
+impl Weight {
+    /// The weight of a complete text.
+    pub fn of(text: &[u8]) -> Self {
+        let mut weight = Self::default();
+        weight.add(text);
+        weight
+    }
+    /// The weight of a value, without a copy of its text.
+    pub fn measure(value: &impl Serialize) -> serde_json::Result<Self> {
+        let mut weight = Self::default();
+        serde_json::to_writer(&mut weight, value)?;
+        Ok(weight)
+    }
+    /// The next part of the text.
+    pub fn add(&mut self, part: &[u8]) {
+        self.bytes += part.len();
+        for byte in part {
+            match byte {
+                _ if self.escaped => self.escaped = false,
+                b'\\' if self.in_string => self.escaped = true,
+                b'"' => self.in_string = !self.in_string,
+                // Each list, and all items of a list or an object but the first.
+                b',' | b'[' if !self.in_string => self.values += 1,
+                b'{' if !self.in_string => self.values += OBJECT,
+                _ => {}
+            }
+        }
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn total(&self) -> usize {
+        self.bytes + self.values * VALUE
+    }
+}
+impl io::Write for Weight {
+    fn write(&mut self, part: &[u8]) -> io::Result<usize> {
+        self.add(part);
+        Ok(part.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_value_weighs_more_than_its_text() {
+        for (text, values) in [
+            (r#""a, [b] {c}""#, 0),
+            (r#""a \", [""#, 0),
+            (r#"["\\",1]"#, 2),
+            (r#"{"a":[1,2],"b":{}}"#, 3 + 2 * OBJECT),
+        ] {
+            let whole = Weight::of(text.as_bytes());
+            assert_eq!(whole.bytes(), text.len());
+            assert_eq!(whole.total(), text.len() + values * VALUE, "{text}");
+            let mut parts = Weight::default();
+            text.bytes().for_each(|byte| parts.add(&[byte]));
+            assert_eq!(parts.total(), whole.total(), "{text}");
+        }
+        let value = json!({"a": [1, 2, "x,"]});
+        let measured = Weight::measure(&value).unwrap();
+        let text = serde_json::to_vec(&value).unwrap();
+        assert_eq!(measured.total(), Weight::of(&text).total());
+    }
+}

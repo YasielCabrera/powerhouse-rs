@@ -4,7 +4,7 @@ use crate::idle;
 use anyhow::{Context, Result};
 use ph_model::{Model, ModelBuilder, ModelType, Registry, Value};
 use ph_reactor::{
-    Action, Admission, Creation, DocumentKey, Job, JobStatus, MemoryStore, Operation, Plan,
+    Action, Admission, Config, Creation, DocumentKey, Job, JobStatus, MemoryStore, Operation, Plan,
     PurgeOptions, Reactor, Row, Store, Subject,
 };
 use ph_store::{Commit, MAX_JSON_DEPTH};
@@ -343,5 +343,81 @@ async fn accepted_history_with_a_nul_stays_readable() -> Result<()> {
     assert_eq!(goal_of(&reactor, &key).await?, "a\0b");
     reactor.execute(&key, vec![goal("ab")]).await?;
     assert!(reactor.check().await?.problems.is_empty());
+    Ok(())
+}
+
+/// An edit cannot make a state larger than the limit of the server. A state
+/// that was larger before stays readable, and an edit can make it smaller.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_above_the_limit_is_refused_and_can_only_shrink() -> Result<()> {
+    const MOST: usize = 100_000;
+    let open = |store: &Arc<dyn Store>, max_state_bytes| {
+        let config = Config {
+            max_state_bytes,
+            ..Default::default()
+        };
+        let builder = Reactor::builder(ph_examples::registry()?).store(store.clone());
+        builder.config(config).build()
+    };
+    let name = |size: usize| Action::new("RENAME_SPRINT", json!({"name": "x".repeat(size)}));
+    let goal = |size: usize| Action::new("SET_GOAL", json!({"goal": "x".repeat(size)}));
+    let sizes = async |reactor: &Reactor, key: &DocumentKey| -> Result<[Option<usize>; 2]> {
+        let state = &reactor.local().require(key).await?.state[GLOBAL];
+        Ok(["name", "goal"].map(|field| state[field].as_str().map(str::len)))
+    };
+    let store = memory();
+    let reactor = open(&store, None)?;
+    let key = create(&reactor, ph_examples::SPRINT).await?;
+    reactor.execute(&key, vec![name(3 * MOST)]).await?;
+    reactor.execute(&key, vec![goal(100)]).await?;
+    let other = create(&reactor, ph_examples::SPRINT).await?;
+    reactor.execute(&other, vec![name(3 * MOST)]).await?;
+    drop(reactor);
+
+    let reactor = open(&store, Some(MOST))?;
+    reactor.recover().await?;
+    let refused = async |actions| -> Result<String> {
+        let error = reactor.execute(&key, actions).await.err();
+        let error = format!("{:#}", error.context("the edit was stored")?);
+        assert!(error.starts_with("WriteRefusedError: "), "{error}");
+        assert!(error.contains("maxStateBytes is 100000"), "{error}");
+        Ok(error)
+    };
+    assert_eq!(sizes(&reactor, &key).await?, [Some(3 * MOST), Some(100)]);
+    let error = refused(vec![goal(101)]).await?;
+    assert!(error.contains("the state of the document would"), "{error}");
+    reactor.execute(&key, vec![goal(10)]).await?;
+    assert_eq!(sizes(&reactor, &key).await?, [Some(3 * MOST), Some(10)]);
+    reactor.execute(&key, vec![name(10)]).await?;
+
+    // Only the end of a job counts, because nothing else is stored.
+    reactor.execute(&key, vec![name(MOST), name(20)]).await?;
+    refused(vec![name(MOST)]).await?;
+    // Both together need too much memory, even if the new state would fit.
+    let large = Action::new("RENAME_SPRINT", json!({"name": "y".repeat(MOST - 10_000)}));
+    reactor.execute(&key, vec![large.clone()]).await?;
+    let error = refused(vec![name(MOST - 10_000)]).await?;
+    assert!(error.contains("beside a state"), "{error}");
+    // An edit that is stored already does not get this answer.
+    let again = reactor.execute(&key, vec![large]).await.err();
+    let again = format!("{:#}", again.context("an edit was stored twice")?);
+    assert!(again.contains("DUPLICATE_ACTION"), "{again}");
+    assert_eq!(
+        sizes(&reactor, &key).await?,
+        [Some(MOST - 10_000), Some(10)]
+    );
+    // An old one does not take a new one with it.
+    let old = reactor
+        .local()
+        .operations(&key, &Default::default())
+        .await?;
+    let old = old.last().context("no operation")?.operation.action.clone();
+    refused(vec![old, name(MOST - 10_000)]).await?;
+
+    // Only what the model keeps counts, so such a document can still go.
+    let delete = json!({"documentId": other.document_id});
+    let delete = Action::scoped(DOCUMENT, "DELETE_DOCUMENT", delete);
+    let deleted = reactor.execute(&other, vec![delete]).await?;
+    deleted.ensure_applied()?;
     Ok(())
 }

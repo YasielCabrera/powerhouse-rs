@@ -137,6 +137,12 @@ pub struct Config {
     /// The actions of one job as JSON. Leave room for the envelope around the
     /// largest request body that a server accepts.
     pub max_job_bytes: usize,
+    /// How large an edit can make the `global` and `local` state of a document,
+    /// as the bytes of its JSON with 32 more for each value and 320 for each
+    /// object. The nodes of a drive that the store has apart do not count. The
+    /// state and an edit of it can have half as much again. `None` has no
+    /// limit.
+    pub max_state_bytes: Option<usize>,
     pub queue_capacity: usize,
     /// How often a job runs again after a failure that can go away.
     pub max_retries: usize,
@@ -170,6 +176,7 @@ impl Default for Config {
             max_rewind: 1000,
             max_actions: 4096,
             max_job_bytes: 64 * 1024 * 1024,
+            max_state_bytes: None,
             queue_capacity: 8192,
             max_retries: 3,
             retry_delay: Duration::from_millis(250),

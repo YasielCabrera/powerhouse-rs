@@ -8,7 +8,7 @@ use futures::stream::{self, StreamExt};
 use ph_reactor::Reactor;
 use ph_store::Commit;
 use ph_wire::Fault;
-use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, protocols};
+use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, Weight, protocols};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
@@ -825,8 +825,9 @@ impl SyncManager {
         receipt: &mut ProgressReceipt,
     ) -> Option<Failure> {
         let mut done = 0;
-        for (chunk, job) in rows.chunks(self.reactor.config().max_actions).zip(run.jobs) {
-            done += chunk.len();
+        for (length, job) in run.jobs {
+            let chunk = &rows[done..][..length];
+            done += length;
             if let Some(result) = job.result {
                 receipt.duplicates += result.duplicates;
                 receipt.applied += result.operations.len() - result.duplicates;
@@ -855,7 +856,8 @@ impl SyncManager {
 }
 async fn run_rows(reactor: &Reactor, channel: &str, rows: &[Row]) -> Result<Run> {
     let mut run = Run::default();
-    for chunk in rows.chunks(reactor.config().max_actions) {
+    let config = reactor.config();
+    for chunk in chunks(rows, config.max_actions, config.max_state_bytes)? {
         let job = match reactor.ingest(channel, chunk).await {
             Ok(job) => job,
             Err(error) if temporary(&error) => return Err(error),
@@ -865,14 +867,37 @@ async fn run_rows(reactor: &Reactor, channel: &str, rows: &[Row]) -> Result<Run>
             }
         };
         reactor.wait_for(&job.consistency_token).await?;
-        run.jobs.push(job);
+        run.jobs.push((chunk.len(), job));
     }
     Ok(run)
 }
-/// The jobs of the rows of one document, and why the next one failed.
+/// The rows of each job. One job can also weigh only half as much as a state,
+/// so that a job of small edits finds room beside every state.
+fn chunks(mut rows: &[Row], most: usize, state: Option<usize>) -> Result<Vec<&[Row]>> {
+    let Some(state) = state else {
+        return Ok(rows.chunks(most).collect());
+    };
+    let (mut chunks, mut count, mut weight) = (vec![], 0, 0);
+    while let Some(row) = rows.get(count) {
+        let more = Weight::measure(&row.operation.action)?.total() + BETWEEN;
+        if count == most || count > 0 && weight + more > state / 2 {
+            let (chunk, rest) = rows.split_at(count);
+            chunks.push(chunk);
+            (rows, count, weight) = (rest, 0, 0);
+        }
+        count += 1;
+        weight += more;
+    }
+    chunks.extend((count > 0).then_some(rows));
+    Ok(chunks)
+}
+/// More than two actions of a list have between them.
+const BETWEEN: usize = 64;
+/// The jobs of the rows of one document with the number of their rows, and why
+/// the next one failed.
 #[derive(Default)]
 struct Run {
-    jobs: Vec<ph_reactor::Job>,
+    jobs: Vec<(usize, ph_reactor::Job)>,
     error: Option<anyhow::Error>,
 }
 
@@ -887,6 +912,27 @@ pub struct ProgressReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_takes_only_so_many_rows_and_so_much_weight() -> Result<()> {
+        let page: ph_wire::Page =
+            serde_json::from_str(include_str!("../../../contracts/v1/ledger.json"))?;
+        let rows = vec![page.envelopes[0].rows()[0].clone(); 10];
+        let each = Weight::measure(&rows[0].operation.action)?.total() + BETWEEN;
+        for (most, state, expected) in [
+            (4, None, vec![4, 4, 2]),
+            (4, Some(100 * each), vec![4, 4, 2]),
+            (4, Some(6 * each), vec![3, 3, 3, 1]),
+            // Its job then says that it is too large.
+            (4, Some(each), vec![1; 10]),
+        ] {
+            let chunks = chunks(&rows, most, state)?;
+            let sizes: Vec<_> = chunks.iter().map(|chunk| chunk.len()).collect();
+            assert_eq!(sizes, expected);
+        }
+        assert!(chunks(&[], 4, Some(1))?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn no_step_acknowledges_a_position_of_a_later_one() -> Result<()> {
