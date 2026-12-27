@@ -279,7 +279,7 @@ impl RuntimeGraph {
             return view.map_or(Ok(Value::Null), |view| view.runtime_record());
         }
         if let Some(id) = a["workflowId"].as_str() {
-            ensure!(self.reads(ctx, id).await?, "workflow not available");
+            ensure!(self.reads(ctx, id).await?, super::hidden());
         }
         let paging = field == "runsPage";
         let size = match field {

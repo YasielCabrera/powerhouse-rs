@@ -14,11 +14,13 @@ enum Gets {
     /// `null` or an empty list.
     Nothing,
     Error(&'static str),
+    /// The code `FORBIDDEN` with this text.
+    Denied(&'static str),
 }
-use Gets::{Data, Error, Nothing};
+use Gets::{Data, Denied, Error, Nothing};
 const ANONYMOUS: Gets = Error("UNAUTHENTICATED");
 const FORBIDDEN: Gets = Error("FORBIDDEN");
-const NO_FLOW: Gets = Error("workflow not available");
+const NO_FLOW: Gets = Denied("workflow not available");
 const NO_RUN: Gets = Error("workflow run not found");
 const NO_WAIT: Gets = Error("pending waitpoint not found");
 const NO_CONNECTION: Gets = Error("no connection with this identifier");
@@ -388,6 +390,12 @@ async fn every_field_answers_each_caller_by_its_grant() -> Result<()> {
                     Data => reply["errors"].is_null() && !empty,
                     Nothing => reply["errors"].is_null() && empty,
                     Error(text) => reply["errors"].to_string().contains(text) && empty,
+                    Denied(text) => {
+                        let error = &reply["errors"][0];
+                        error["message"] == *text
+                            && error["extensions"]["code"] == "FORBIDDEN"
+                            && empty
+                    }
                 };
                 assert!(
                     right,
