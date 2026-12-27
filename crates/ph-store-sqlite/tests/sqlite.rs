@@ -66,18 +66,18 @@ async fn newer_schema_fails_closed() -> Result<()> {
     let dir = scratch();
     let path = dir.path().join("v2.sqlite");
     let db = SqliteStore::open(&path).await?;
-    sqlx::query("UPDATE ph_store_clock SET version=5")
+    sqlx::query("UPDATE ph_store_clock SET version=6")
         .execute(db.pool())
         .await?;
     assert!(matches!(
         db.commit(Commit::default()).await,
-        Err(StoreError::Schema(5))
+        Err(StoreError::Schema(6))
     ));
-    assert!(matches!(db.export().await, Err(StoreError::Schema(5))));
+    assert!(matches!(db.export().await, Err(StoreError::Schema(6))));
     db.close().await;
     assert!(matches!(
         SqliteStore::open(path).await,
-        Err(StoreError::Schema(5))
+        Err(StoreError::Schema(6))
     ));
     Ok(())
 }

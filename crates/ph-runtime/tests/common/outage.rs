@@ -164,6 +164,9 @@ impl<S: Store> Store for Outage<S> {
         }
         Ok(receipt)
     }
+    async fn purge_rest(&self) -> Result<bool> {
+        self.connect()?.purge_rest().await
+    }
     async fn export(&self) -> Result<Snapshot> {
         self.connect()?.export().await
     }

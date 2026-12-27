@@ -484,7 +484,8 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     race(a.clone(), b.clone()).await?;
     fenced_races(a.clone(), b.clone()).await?;
     consistent_snapshots(a.clone(), b.clone()).await?;
-    large_batch(a.as_ref(), b.as_ref()).await
+    large_batch(a.as_ref(), b.as_ref()).await?;
+    a_long_history_is_gone_at_once(a, b).await
 }
 
 async fn race(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
@@ -680,6 +681,50 @@ async fn large_batch(a: &dyn Store, b: &dyn Store) -> Result<()> {
     assert_eq!(b.get("bulk", "unexpected").await?, Record::default());
     let image = b.export().await?;
     image.validate()?;
+    assert_eq!(a.export().await?, image);
+    Ok(())
+}
+
+/// A store may delete the rows of a purge later, and nobody sees that.
+async fn a_long_history_is_gone_at_once(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
+    let mut write = Commit::default();
+    for index in 0..600 {
+        write.append(append("long", "main", "global", index));
+        write.append(append("long", "draft", "global", index));
+    }
+    write.append(append("short", "main", "global", 0));
+    let ordinals = a.commit(write).await?.ordinals;
+    let (first, last) = (ordinals[0], ordinals[1200]);
+    let hidden = async |store: &dyn Store| -> Result<()> {
+        let left = store.feed(first - 1, 10).await?;
+        let left = left.iter().map(|event| event.ordinal);
+        assert!(left.eq([last]));
+        let both = ["long", "short"];
+        let found = store.collection(&both, "main", first - 1, last, 10).await?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(store.events_at(&[last - 1, last]).await?.len(), 1);
+        assert!(store.document("long", "draft", 0, 10).await?.is_empty());
+        let stream = Stream::new("long", "main", "global");
+        assert!(store.stream(&stream, 0, 10).await?.is_empty());
+        Ok(())
+    };
+    let mut purge = Commit::default();
+    a.commit(purge.purge("long").clone()).await?;
+    hidden(b.as_ref()).await?;
+    let image = b.export().await?;
+    image.validate()?;
+    let mut write = Commit::default();
+    write.append(append("long", "main", "global", 600));
+    assert!(matches!(b.commit(write).await, Err(StoreError::Purged(_))));
+
+    // Another process goes on with it.
+    let mut pages = 0;
+    while b.purge_rest().await? {
+        hidden(a.as_ref()).await?;
+        pages += 1;
+        assert!(pages < 9, "it does not end");
+    }
+    assert!(!a.purge_rest().await?);
     assert_eq!(a.export().await?, image);
     Ok(())
 }

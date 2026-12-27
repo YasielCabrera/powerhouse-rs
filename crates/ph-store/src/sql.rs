@@ -475,6 +475,13 @@ where
         Ok(receipt)
     }
 
+    async fn purge_rest(&self) -> Result<bool> {
+        let (_turn, mut tx, _) = writer(self).await?;
+        let found = engine::purge_rest(&mut Connected::<B>(&mut tx)).await?;
+        tx.commit().await?;
+        Ok(found)
+    }
+
     async fn export(&self) -> Result<Snapshot> {
         let mut tx = snapshot(self).await?;
         let image = engine::export(&mut Connected::<B>(&mut tx)).await?;

@@ -214,7 +214,8 @@ impl Commit {
         self
     }
     /// Remove history across all branches and fence future appends. The host
-    /// stages deletion of its projections in this same batch.
+    /// stages deletion of its projections in this same batch. Then call
+    /// [`Store::purge_rest`].
     pub fn purge(&mut self, document_id: impl Into<String>) -> &mut Self {
         self.purges.push(document_id.into());
         self
@@ -498,6 +499,14 @@ pub trait Store: Send + Sync {
     }
     async fn head(&self) -> Result<u64>;
     async fn is_purged(&self, document_id: &str) -> Result<bool>;
+    /// Delete the next rows that a purge left. A commit with
+    /// [`Commit::purge`] hides the document from every reader at once. But a
+    /// store may delete only the first rows of a long history there, so that no
+    /// transaction takes long. Call this until it is false. Then no store has a
+    /// row of a purged document.
+    async fn purge_rest(&self) -> Result<bool> {
+        Ok(false)
+    }
     /// The commit is durable when this returns.
     async fn commit(&self, batch: Commit) -> Result<Receipt>;
     /// This store with its waiting commits: a commit returns before it is

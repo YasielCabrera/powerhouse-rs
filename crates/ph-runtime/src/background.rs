@@ -66,6 +66,7 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(crate) const RECEIPTS: &str = "powerhouse/receipts";
 /// Deletes expired job receipts, and what the jobs of an earlier version left.
+/// It also ends a purge whose program ended between two pages.
 struct Receipts {
     reactor: Reactor,
     place: Mutex<(Pruning, usize)>,
@@ -74,7 +75,20 @@ struct Receipts {
 }
 impl Receipts {
     const INTERVAL: Duration = Duration::from_secs(60 * 60);
+    /// After an error of the store in the middle of a purge.
+    const RETRY: Duration = Duration::from_secs(60);
 
+    /// False if the budget ended first.
+    async fn purge(&self, budget: &Budget) -> Result<bool> {
+        while self.reactor.store().purge_rest().await? {
+            budget.item();
+            budget.rows(500);
+            if budget.spent() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     /// False if the budget ended first.
     async fn sweep(&self, budget: &Budget) -> Result<bool> {
         let mut place = lock(&self.sweep).clone();
@@ -97,6 +111,15 @@ impl Duty for Receipts {
         RECEIPTS
     }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let mut pause = Self::INTERVAL;
+        match self.purge(budget).await {
+            Ok(false) => return Ok(Next::Now),
+            Ok(true) => {}
+            Err(e) => {
+                tracing::warn!(target: LOG, "the rows of an erased document were not deleted: {e:#}");
+                pause = Self::RETRY;
+            }
+        }
         match self.sweep(budget).await {
             Ok(false) => return Ok(Next::Now),
             Ok(true) => {}
@@ -127,7 +150,10 @@ impl Duty for Receipts {
         if count > 0 {
             tracing::debug!(target: LOG, count, "deleted expired job receipts");
         }
-        Ok(Next::after(Self::INTERVAL))
+        Ok(Next::after(pause))
+    }
+    async fn woken(&self) {
+        self.reactor.purge_waits().await;
     }
 }
 

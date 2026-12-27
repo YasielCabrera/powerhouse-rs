@@ -1,11 +1,15 @@
-use crate::idle;
+use crate::{idle, outage::Outage};
 use anyhow::Result;
 use ph_rt::duty::{Budget, Next};
 use ph_runtime::{AppKey, Config, Parts, Registry, Runtime};
 use ph_sdk::{Action, Admission};
-use ph_store::{Commit, MemoryStore, Store};
+use ph_store::{Append, Commit, MemoryStore, Store, Stream};
+use ph_store_sqlite::SqliteStore;
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering::SeqCst},
+    time::Duration,
+};
 
 #[tokio::test]
 async fn stable_signer_recovery_keep_missing_models_read_only_and_fence_old_writer() -> Result<()> {
@@ -180,6 +184,48 @@ async fn a_host_deletes_receipts_in_passes_of_one_row() -> Result<()> {
     for duty in duties.iter().filter(|d| d.name() != "powerhouse/receipts") {
         assert_eq!(duty.pass(&Budget::new(1, 1)).await?, Next::Change(None));
     }
+    runtime.close().await
+}
+
+#[tokio::test]
+async fn a_host_ends_a_purge_also_after_an_outage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Outage::over(SqliteStore::open(dir.path().join("store.db")).await?);
+    let (key, registry) = (AppKey::generate(), Registry::new());
+    let parts = Parts::in_store(store.clone(), key, None, registry, Config::in_memory());
+    let runtime = Runtime::assemble(parts.await?).await?;
+    let mut batch = Commit::default();
+    for index in 0..1100 {
+        batch.append(Append {
+            stream: Stream::new("long", "main", "global"),
+            index,
+            operation_id: format!("op-{index}"),
+            payload: json!(index),
+            source_peer: None,
+        });
+    }
+    store.inner.commit(batch).await?;
+    // The program ended after the first step of the purge.
+    let mut purge = Commit::default();
+    purge.purge("long");
+    store.inner.commit(purge).await?;
+    let duties = runtime.duties();
+    let duty = duties.iter().find(|d| d.name() == "powerhouse/receipts");
+    let duty = duty.unwrap();
+    store.down.store(true, SeqCst);
+    // An error here would end the work until the next start.
+    let next = duty.pass(&Budget::new(1, 1)).await?;
+    assert!(next.at() < Next::after(Duration::from_secs(600)).at());
+    store.down.store(false, SeqCst);
+    runtime.reactor().purge_later();
+    duty.woken().await;
+    let mut passes = 1;
+    while duty.pass(&Budget::new(1, 1)).await? == Next::Now {
+        passes += 1;
+        assert!(passes < 50, "it does not end");
+    }
+    assert!(passes > 1);
+    assert!(!store.inner.purge_rest().await?);
     runtime.close().await
 }
 

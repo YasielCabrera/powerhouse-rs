@@ -77,6 +77,8 @@ Acquire a named lease with `acquire_lease(name, owner, ttl_ms)`. Include `batch.
 
 `batch.purge(document_id)` removes history across branches and permanently rejects new events for that document. It leaves the ordinal unchanged, so readers can encounter gaps. Include the corresponding metadata deletions in the same batch. The host manages external attachment bytes, old backups and peer notification.
 
+The commit deletes only the first 500 rows of a long history. No reader sees the others, and `purge_rest()` deletes the next 500 in a transaction of its own. Call it until it returns `false`, also after a restart. The namespace `store.purges` belongs to the store, and has a row for each document with rows left.
+
 `export` materializes a consistent snapshot in memory. It includes tombstones and purge fences. Authenticate external snapshots before import. `restore` validates the version, identifiers and ordering, accepts an empty destination and revokes imported leases. A restore preserves database ordinals. A peer still tracks its own delivery positions.
 
 ## Errors
