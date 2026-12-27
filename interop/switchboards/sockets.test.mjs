@@ -107,11 +107,14 @@ export const tests = [
       heard.push(() => names(id, legacy.answers("a")));
       await listening(server, id, heard);
       const all = ["One", "Two", "Three"];
-      for (const name of all) await server.edit(id, name);
+      // An event has the state at its delivery, so a later edit can be in it.
+      for (const name of all) {
+        await server.edit(id, name);
+        await until("the event of " + name, () =>
+          heard.every((list) => list().includes(name)),
+        );
+      }
       const own = (list) => list.filter((name) => all.includes(name));
-      await until("all events", () =>
-        heard.every((list) => list().includes("Three")),
-      );
       for (const list of heard) assert.deepEqual(own(list()), all);
 
       // After its end, a subscription is silent and the connection goes on.
