@@ -108,9 +108,18 @@ impl RequestContext {
         self.admission_with_drafts(&key, &changes, &pending).await?;
         let mut children = Vec::with_capacity(drafts.len());
         for draft in drafts {
-            children.push(self.create_draft(draft).await?);
+            let child = self.create_draft(draft).await;
+            let first: Option<&WriteHandle> = children.first();
+            children.push(match (child, first) {
+                (Err(error), Some(first)) => return Err(first.moved().unwrap_or(error)),
+                (child, _) => child?,
+            });
         }
-        let handle = self.submit(&key, changes).await?;
+        let handle = match (self.submit(&key, changes).await, children.first()) {
+            // The new server has the children, so nobody may send all again.
+            (Err(error), Some(child)) => return Err(child.moved().unwrap_or(error)),
+            (handle, _) => handle?,
+        };
         Ok((handle, children))
     }
 
@@ -227,8 +236,10 @@ impl RequestContext {
                     return Err(error);
                 }
                 let handle = accepted?;
+                // The archive of a move has the job already.
+                let moved = |error| handle.moved().unwrap_or(error);
                 if !restricted {
-                    host.reactor.run(&key).await?;
+                    host.reactor.run(&key).await.map_err(moved)?;
                     return Ok(handle);
                 }
                 let done = host.finish_creation(&handle).await;
@@ -260,7 +271,10 @@ impl RequestContext {
                         }
                     });
                 }
-                done.map(|()| handle)
+                match done {
+                    Ok(()) => Ok(handle),
+                    Err(error) => Err(handle.moved().unwrap_or(error)),
+                }
             }
             .with_current_context(),
         )
@@ -324,7 +338,9 @@ impl Host {
     }
     /// The owner of an interrupted creation is recorded under every policy, so
     /// that a later change back finds it.
-    pub(super) async fn recover_creations(&self) -> Result<()> {
+    /// In a store that moved, these documents stay hidden. The new server has
+    /// them too, and does this there.
+    pub async fn recover_creations(&self) -> Result<()> {
         if self.reactor.store().shared().is_some() {
             // Another server can still do this. `Guardian::adopt` does it for
             // one that ended.
@@ -341,7 +357,12 @@ impl Host {
                 break;
             };
             after = Some(last.key.clone());
+            let closed = self.reactor.store().moved_to().is_some();
             for row in rows {
+                if closed {
+                    self.permissions.hidden()?.left.insert(row.key);
+                    continue;
+                }
                 // The request that creates this document still records it.
                 if self.permissions.hidden()?.here.contains(&row.key) {
                     continue;

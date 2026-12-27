@@ -366,6 +366,8 @@ async fn give_up(State(route): State<Route>, headers: HeaderMap, body: String) -
         let order = order(&body)?;
         tracing::info!(target: crate::LOG, account = crate::archive::name(&caller), "an administrator opens the store again");
         ph_rt::sendable(reopen(&route.host.reactor, &order.id)).await?;
+        // A document that was not complete stayed hidden.
+        ph_rt::sendable(route.host.recover_creations()).await?;
         Ok(private(describe(&route.host.reactor, &route.fixed).await?))
     };
     answer(work.await)

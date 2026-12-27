@@ -115,6 +115,9 @@ impl RemoteDrives {
     }
     /// Remove the channels that a crash left behind.
     async fn finish_all(&self) -> Result<()> {
+        if self.store.moved_to().is_some() {
+            return Ok(());
+        }
         let mut after: Option<String> = None;
         loop {
             let page = self.store.scan(ENDED, "", after.as_deref(), 512).await?;

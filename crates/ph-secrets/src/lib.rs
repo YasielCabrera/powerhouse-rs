@@ -192,6 +192,7 @@ impl Vault {
         key: MasterKey,
         next: Option<MasterKey>,
     ) -> Result<Self> {
+        let mut first = None;
         let check = store.get(CHECK, "master").await?;
         if check.value.is_none() {
             ensure!(
@@ -205,14 +206,13 @@ impl Vault {
                 .put(CHECK, "master", json!(key.check()));
             match store.commit(init).await {
                 Err(StoreError::Conflict(_)) | Ok(_) => {}
+                // It only reads, and it has no secret.
+                Err(StoreError::Moved(_)) => first = Some(json!(key.check())),
                 Err(e) => return Err(e.into()),
             }
         }
-        let check = store
-            .get(CHECK, "master")
-            .await?
-            .value
-            .context("workflow key missing")?;
+        let check = store.get(CHECK, "master").await?.value.or(first);
+        let check = check.context("workflow key missing")?;
         let check = check.as_str().context("invalid workflow key metadata")?;
         let changed = next.as_ref().is_some_and(|key| key.verify(check).is_ok());
         let (current, other) = match next {

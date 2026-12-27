@@ -11,6 +11,7 @@ use axum::{
 use futures::TryStreamExt;
 use ph_api::{Host, Identity, RequestContext};
 use ph_sdk::{DocumentKey, Fault, Subject};
+use ph_store::StoreError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -190,6 +191,13 @@ impl<T: Into<anyhow::Error>> From<T> for Failure {
 }
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
+        let mut chain = self.0.chain();
+        if let Some(to) = chain.find_map(|cause| match cause.downcast_ref()? {
+            StoreError::Moved(to) => Some(to),
+            _ => None,
+        }) {
+            return ph_api::moved(to);
+        }
         let (status, value) = match self.0.downcast_ref::<Error>() {
             Some(Error::AlreadyExists(r)) => (409, json!({"error":"already_exists","ref":r})),
             Some(Error::HashMismatch { claimed, actual }) => (

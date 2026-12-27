@@ -729,7 +729,10 @@ impl Host {
     /// [`SyncManager::recover_channels_page`].
     pub async fn restore(&self) -> Result<()> {
         self.load_rights().await?;
-        self.reactor.recover_at_start().await?;
+        // A closed store only reads. What is not complete stays hidden.
+        if self.reactor.store().moved_to().is_none() {
+            self.reactor.recover_at_start().await?;
+        }
         self.recover_creations().await?;
         self.sync.join().await
     }
@@ -916,6 +919,10 @@ impl Host {
         if previous.is_some_and(|previous| previous != next || callers != checked) {
             let admins = settings.admins().len();
             tracing::info!(admins, "access settings changed: {now}");
+        }
+        if self.reactor.store().moved_to().is_some() {
+            // It takes no change, so the settings hold for this process.
+            return self.permissions.install(next);
         }
         let mut batch = Commit::default();
         batch
