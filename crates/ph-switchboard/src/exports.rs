@@ -1,5 +1,5 @@
 //! Start the exports of packages: subgraphs, processors and jobs.
-use crate::{failures, pieces::Pieces, provision::Provision};
+use crate::{failures, provision::Provision};
 use anyhow::{Context, Result, bail};
 use futures::{StreamExt, TryStreamExt};
 use ph_api::Host;
@@ -37,7 +37,6 @@ pub(crate) async fn start(
     provision: &Provision,
     host: &Host,
     package: &Arc<VerifiedPackage>,
-    pieces: Option<&Pieces>,
 ) -> Result<Vec<Export>> {
     provision.check_analytics(package);
     let runs = |kind: &str| matches!(kind, "subgraph" | "processor" | "job" | "piece" | "plugin");
@@ -79,8 +78,8 @@ pub(crate) async fn start(
                 let job = job.following(host.reactor.growth());
                 Export::Job(job.kept_in(host.reactor.store().clone()))
             }
-            "piece" if provision.hosted() && pieces.is_some() => {
-                let pieces = pieces.context("no workflow runtime")?;
+            "piece" if provision.hosted() && provision.pieces.is_some() => {
+                let pieces = provision.pieces.as_ref().context("no workflow runtime")?;
                 let piece = pieces.open(entry, options).await.context(part)?;
                 Export::Piece(Box::new(piece))
             }
@@ -102,12 +101,11 @@ pub(crate) async fn start_all(
     provision: &Provision,
     host: &Host,
     packages: Vec<Arc<VerifiedPackage>>,
-    pieces: Option<&Pieces>,
 ) -> Result<Vec<(Arc<VerifiedPackage>, Started)>> {
     futures::stream::iter(packages)
         .map(|package| {
             Box::pin(async move {
-                let started = match start(provision, host, &package, pieces).await {
+                let started = match start(provision, host, &package).await {
                     Ok(exports) => Started::Runs(exports),
                     Err(error) if error.is::<StartsLater>() => Started::Later,
                     Err(error) if provision.hosted() => Started::Fails(error),

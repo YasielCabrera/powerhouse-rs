@@ -2,6 +2,7 @@
 //! without any variable of this server, and only the settings add to it.
 use crate::{
     Config,
+    pieces::Pieces,
     place::{Code, Place, Variables},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -126,6 +127,8 @@ pub(crate) struct Provision {
     code: Code,
     /// Who does the work of the packages.
     pub background: Background,
+    /// Only on a host without processes, and with the workflow runtime.
+    pub pieces: Option<Pieces>,
     /// What the processes of this computer share.
     #[cfg(feature = "native")]
     processes: Option<Processes>,
@@ -176,6 +179,7 @@ impl Provision {
             variables: place.variables.clone(),
             code: place.code.clone(),
             background: place.background.clone(),
+            pieces: None,
             #[cfg(feature = "native")]
             processes: match place.code {
                 Code::Processes => Some(Processes::new(config, &place.variables)?),
