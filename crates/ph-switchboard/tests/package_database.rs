@@ -140,8 +140,22 @@ async fn many_queries_wait_for_one_new_start_of_the_database() -> Result<()> {
         .args(["-KILL", database])
         .status()?;
     ensure!(killed.success());
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    ensure!(server.ask("probe", "together", "20").await? == 20);
+    // Until the package notices the end, its queries still go to the old process.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let answers = loop {
+        match server.ask("probe", "together", "20").await {
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("database of the package stopped")
+                    && std::time::Instant::now() < end =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            answers => break answers?,
+        }
+    };
+    ensure!(answers == 20);
     ensure!(server.ask("probe", "process", "").await? == process);
     server.stop()
 }
