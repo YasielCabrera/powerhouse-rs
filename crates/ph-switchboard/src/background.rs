@@ -29,7 +29,8 @@ impl Task for Resume {
 
 /// Goes on with what the channels of peers left at the end of the last server:
 /// a page that arrived, and the documents that wait for a model or an access.
-/// A channel that a peer uses first resumes its page by itself.
+/// A channel that a peer uses first resumes its page by itself. Where the host
+/// has little memory, this also applies each large push, one step at a time.
 pub(crate) struct Channels {
     sync: ph_sync::SyncManager,
     /// The last channel, or `None` at the end.
@@ -46,6 +47,9 @@ impl Duty for Channels {
     fn name(&self) -> &str {
         "powerhouse/channels"
     }
+    async fn woken(&self) {
+        self.sync.step_waits().await;
+    }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         let mut place = self.place.lock().await;
         while let Some(after) = &mut *place {
@@ -57,6 +61,13 @@ impl Duty for Channels {
             }
             budget.item();
             budget.rows(rows as usize);
+            if budget.spent() {
+                return Ok(Next::Now);
+            }
+        }
+        while let Some(rows) = self.sync.apply_step().await? {
+            budget.item();
+            budget.rows(rows);
             if budget.spent() {
                 return Ok(Next::Now);
             }

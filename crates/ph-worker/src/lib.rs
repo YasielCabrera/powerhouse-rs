@@ -8,6 +8,8 @@
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod alarm;
 #[cfg(target_arch = "wasm32")]
+mod bodies;
+#[cfg(target_arch = "wasm32")]
 mod exchange;
 #[cfg(target_arch = "wasm32")]
 mod files;

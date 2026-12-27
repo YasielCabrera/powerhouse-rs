@@ -267,6 +267,8 @@ impl Config {
         }
         let limits = &mut config.server.limits;
         if !has("/server/limits/maxBodyBytes") {
+            // A push goes through the storage, so it keeps its usual limit.
+            limits.max_push_bytes = Some(limits.max_body_bytes);
             limits.max_body_bytes = BODY;
         }
         if !has("/server/limits/maxMessageBytes") {

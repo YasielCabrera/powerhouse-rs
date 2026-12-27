@@ -142,11 +142,21 @@ If a setting or a secret is wrong, each request gets the status 503 with the cod
 
 These are the limits of requests. [Uploads](#install-a-package), [models](#limits-of-a-model) and [code](#limits-of-package-code) of packages have others. An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
 
-- **`server.limits.maxBodyBytes` is 4 MiB if you do not set it**, and not 50 MiB. A request needs several times the size of its body. A Rust peer hears of the limit and sends its edits in smaller parts. A TypeScript peer that sends many edits at once can need more. The limit does not count for files and for [the archive of a package](#install-a-package). Measure the memory before you raise the limit.
+- **`server.limits.maxBodyBytes` is 4 MiB if you do not set it**, and not 50 MiB. A request needs several times the size of its body. The limit does not count for [the pushes of a sync client](#large-pushes), for files and for [the archive of a package](#install-a-package). Measure the memory before you raise the limit.
 - `server.limits.maxMessageBytes`, for one message over a WebSocket, is 4 MiB too if you do not set it. A longer message closes the socket with 1009. If all messages that wait have more together, for example during the sign-in, it closes with 1013.
 - `server.limits.maxConnections` counts only event streams and WebSockets here, because the platform owns the connections. Seven eighths of the number can be open. The next one gets status 503 with the code `TOO_MANY_STREAMS`.
 - [The subscriptions](#subscriptions-while-the-object-sleeps) of one WebSocket can have 1 MiB together, with their variables. The next one gets the error `PAYLOAD_TOO_LARGE`. An event stream can have 512 KiB, and a larger one gets status 413.
 - **The server keeps the permissions and the parents of 4,096 documents in memory**, each grant and each parent counted as one more. Without a limit, a database with many documents would not fit. The server reads the others from its own database at the moment when a request needs them, so nobody gets a wrong answer. A list for somebody who can read few of many documents then takes more time.
+
+#### Large pushes
+
+A TypeScript peer sends what it wrote offline in pushes of up to 10,000 operations, and one long job can make a push larger. **If you do not set `server.limits.maxBodyBytes`, such a push can have 50 MiB and 100,000 operations**, as on a native server. A push above 1 MiB goes into the database of the object first, and the server reads it from there in pieces. The answer comes when all operations are stored, and it is the answer of a native server. The object applies the operations after it.
+
+- If you set `maxBodyBytes` or `routeBodyBytes`, a push has that limit too.
+- One operation of a push can have as much as any other body, so 4 MiB. An envelope can have 64 KiB besides its operations, and all of them 16 MiB. A push with more gets status 413, and nothing of it is stored.
+- **The object takes three large pushes at the same time, and one of each caller.** The third place is only for callers with an account. The next one gets status 503 with the code `SERVER_BUSY` and the header `Retry-After`. The object gives the same answer while it still applies the last large push. Peers in TypeScript and Rust wait and send again.
+- If the object ends before the answer, it stores nothing of the push, and the peer sends it again. If it ends after the answer, it continues with the operations at the next start.
+- `server.requestSeconds` counts from the last progress. So a large push can take longer than 60 seconds, but a client that needs more than that for 1 MB of it gets status 504 and loses its place.
 
 ## How it works
 
@@ -373,8 +383,9 @@ These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd`
 | Rows of the database for one file | Reservation: 8 written and 8 read. Upload: 14 and 20. Download: 2 and 16 |
 | Sleep after the last event | Between 9 and 10 seconds later |
 | Growth of the database | About 3 KB for each edit |
+| A push of 47 MB with 50,000 signed edits of a TypeScript peer | The answer comes after 51 s, and all edits are there after 191 s. The program has 32 MB of memory. For each edit the database writes 4 rows and reads 8 |
 
-Measure them again with `node crates/ph-worker/tests/edit.mjs 1000` and `node crates/ph-worker/tests/large.mjs`. The nightly workflow has the size, the times and the rows in the summary of each run.
+Measure them again with `node crates/ph-worker/tests/edit.mjs 1000`, `node crates/ph-worker/tests/large.mjs` and `node crates/ph-worker/tests/push.mjs 50000 960`. The nightly workflow has the size, the times and the rows in the summary of each run.
 
 Models of packages need more time. These numbers are from a Linux laptop, with `node crates/ph-worker/tests/models.mjs`:
 
@@ -407,6 +418,7 @@ The other tests look inside the object:
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
 - [workflows.mjs](../crates/ph-worker/tests/workflows.mjs) runs a schedule without a request, a run with a delay over five kills, the page of an approval after a sleep, and requests that wait for their run. Some of these tests run with a faster clock.
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
+- [push.mjs](../crates/ph-worker/tests/push.mjs) sends a large push from a TypeScript peer, ends the object in the middle of it and after its answer, and sends ten large pushes at once. Give it the number of edits and the size of each one for more than its 3 MB.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
 - [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, the settings of a native server, a start without a key or an administrator, the page that this gives, streams, and peers that never answer.
 - [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server.

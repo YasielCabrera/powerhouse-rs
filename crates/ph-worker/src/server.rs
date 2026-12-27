@@ -1,7 +1,7 @@
 //! The server of one object.
 use crate::{
     alarm::{Armed, Timer},
-    exchange,
+    bodies, exchange,
     files::{Bucket, Files, Uploads},
     log, models, packages,
     sockets::Sockets,
@@ -16,6 +16,7 @@ use axum::{
 };
 use futures::{StreamExt, future::join_all};
 use js_sys::{Array, Function, Reflect};
+use ph_api::Large;
 use ph_api::socket::{ByHost, Connection, Events};
 use ph_attachments::{Order, Report, Service};
 use ph_rt::duty::{Budget, Changes, Duty, Next};
@@ -480,6 +481,7 @@ async fn open(
     parts.step_limit = Some(STEP);
     let waits = host.clone();
     parts.wake = Some(Arc::new(move || waits.wake()));
+    parts.large = Some(Large::new(Arc::new(bodies::Table::open(store.clone())?)));
     let isolates = host.isolates();
     let isolates = isolates.map(|loader| packages::host(loader, host.name(), store.clone()));
     parts.packages = isolates.clone().map(|isolates| isolates as _);
