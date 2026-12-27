@@ -10,6 +10,7 @@ use ph_sdk::{Action, Admission, Client, Creation, DOCUMENT, DocumentKey, JobStat
 use ph_store::{
     Commit, Entry, Event, Keys, MemoryStore, Receipt, Record, Snapshot, Store, Stream, Visitor,
 };
+use ph_sync::Remote;
 use serde_json::json;
 use std::{
     sync::{
@@ -464,5 +465,25 @@ async fn a_check_of_a_subscriber_does_not_stop_its_reads() -> Result<()> {
         event.with_context(|| format!("the {name} stands still"))??;
     }
     server.stop().await?;
+    Ok(())
+}
+
+/// Servers with the same settings follow the same peers, and can store the
+/// channel of one at the same moment.
+#[tokio::test]
+async fn two_servers_register_the_same_peer_at_once() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let member = Member::of(&store);
+    let first = host(member.clone(), false)?;
+    let second = host(Member::of(&store), false)?;
+    let remote = Remote::drive("office", "drive");
+    let other = remote.clone();
+    let work = async move {
+        second.sync.register(&other, None).await?;
+        Ok(())
+    };
+    member.after_read("sync.channel", Box::pin(work));
+    first.sync.register(&remote, None).await?;
+    ensure!(member.after.lock().unwrap().is_none(), "nobody was faster");
     Ok(())
 }
