@@ -91,7 +91,7 @@ const DUTIES = {
   },
 };
 
-/** What the log says when a run of a workflow gets this status. */
+/** What the log says when a run of a workflow has this status in the store. */
 const RUN = [
   ['"WAITING"', "run waits"],
   ['"SUCCEEDED"', "run ended"],
@@ -130,7 +130,11 @@ export class Switchboard extends Base {
           }
           if (has("workflow.runs"))
             for (const [status, line] of RUN)
-              if (has(status)) console.log(line);
+              if (has(status))
+                // A test can end the server when it sees the line.
+                void Promise.resolve()
+                  .then(() => storage.sync())
+                  .then(() => console.log(line));
           return sql.exec(text, ...params);
         },
       },

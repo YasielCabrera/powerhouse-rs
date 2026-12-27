@@ -354,9 +354,11 @@ check("Jobs and processors after a restart", OPEN, async (host) => {
   const id = await host.create({ parent });
   const both = async (name, count) => {
     await host.edit(id, name);
-    // No request comes meanwhile, so the alarm does the work.
-    await until(name, () => lines(host, `processed ${name} ${name}`).length);
-    await until("the job", () => lines(host, "the fast job ran").length > 1);
+    // No request comes meanwhile, so the alarm does the work. The processor
+    // stores its place after the line, and before the second job after it.
+    const [line, job] = [`processed ${name} ${name}`, "the fast job ran"];
+    const jobs = () => host.server.log().split(line)[1]?.split(job).length - 1;
+    await until(name, () => jobs() > 1);
     assert.equal(lines(host, "the slow job ran").length, count);
   };
   await until("the first run", () => lines(host, "the slow job ran").length);
