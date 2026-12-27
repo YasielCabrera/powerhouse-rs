@@ -139,6 +139,9 @@ pub(crate) struct Place {
     /// Whether the server connects the drives on other servers. A desktop app
     /// has its own way.
     pub connects: bool,
+    /// Whether the platform ends the server when it has nothing to do, and
+    /// counts the time until then. A quiet peer then waits longer.
+    pub sleeps: bool,
     /// Whether the settings can name files of this computer. What is not there
     /// yet then opens at its turn.
     #[cfg(feature = "native")]
@@ -166,6 +169,7 @@ impl Place {
             notice: None,
             platform: None,
             connects: true,
+            sleeps: false,
             files: true,
         }
     }

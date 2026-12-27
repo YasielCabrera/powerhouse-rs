@@ -320,6 +320,7 @@ mod tests {
         });
         SyncReport {
             operations: serde_json::from_value(operations).unwrap(),
+            transferring: false,
             attachments: Default::default(),
         }
     }

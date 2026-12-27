@@ -12,7 +12,7 @@ mod account;
 mod assemble;
 pub use assemble::{Models, Parts};
 pub mod drives;
-pub use drives::{DriveDeclaration, DriveReport, RemoteDrive, SharingType};
+pub use drives::{DriveDeclaration, DriveLink, DriveReport, RemoteDrive, SharingType};
 #[cfg(feature = "native")]
 mod due;
 #[cfg(feature = "native")]

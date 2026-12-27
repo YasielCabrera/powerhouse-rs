@@ -1,16 +1,15 @@
 //! Drives of other servers that an administrator connected with the MCP tool
 //! `addRemoteDrive`. The store keeps them, so a restart connects them again until
 //! somebody ends the connection.
-use crate::{background::Follower, fleet::REMOTES};
+use crate::{background::Followers, fleet::REMOTES};
 use anyhow::{Context, Result, ensure};
 use ph_api::{async_trait, json};
-use ph_attachments::Service;
-use ph_extensions::{Duties, Supervisor, Task};
+use ph_extensions::{Supervisor, Task};
 use ph_mcp::{Code, ToolError};
-use ph_runtime::{Client, Peer};
+use ph_runtime::{Client, DriveLink, Peer};
 use ph_sdk::DocumentKey;
 use ph_store::{Commit, Store, StoreError, changes};
-use ph_sync::{Role, SyncManager, Transport};
+use ph_sync::{Role, SyncManager};
 use ph_sync_graphql::{DriveLinkError, Graphql, Refused};
 use ph_wire::Fault;
 use serde_json::Value;
@@ -33,12 +32,16 @@ pub(crate) struct RemoteDrives {
     client: Client,
     sync: SyncManager,
     store: Arc<dyn Store>,
-    attachments: Option<Service>,
+    followers: Followers,
+    /// The declared drives whose server did not answer before this start.
+    links: Vec<DriveLink>,
     state: Mutex<State>,
 }
 struct State {
     /// The drives with a connection. Those of the settings have no worker here.
     connected: BTreeMap<String, Option<Worker>>,
+    /// The names of the declared drives that this server found since its start.
+    found: BTreeSet<String>,
     /// Loaded before the server is ready.
     waiting: Vec<Arc<dyn Task>>,
     /// Absent before the start and after the stop.
@@ -67,16 +70,19 @@ impl RemoteDrives {
         client: Client,
         sync: SyncManager,
         store: Arc<dyn Store>,
-        attachments: Option<Service>,
+        followers: Followers,
+        links: Vec<DriveLink>,
         configured: BTreeSet<String>,
     ) -> Result<Self> {
         let remotes = Self {
             client,
             sync,
             store,
-            attachments,
+            followers,
+            links,
             state: Mutex::new(State {
                 connected: configured.into_iter().map(|id| (id, None)).collect(),
+                found: BTreeSet::new(),
                 waiting: vec![],
                 workers: None,
             }),
@@ -140,6 +146,34 @@ impl RemoteDrives {
         }
         Ok(())
     }
+    /// Whether this server follows the declared drive already.
+    pub async fn has(&self, link: &DriveLink) -> bool {
+        self.state.lock().await.found.contains(&link.slug)
+    }
+    /// Follow a declared drive that was found after the start.
+    pub async fn adopt(&self, link: &DriveLink, peer: Peer) -> Result<()> {
+        self.adopt_into(&mut *self.state.lock().await, link, peer)
+            .await?;
+        if self.shared() {
+            self.store(Commit::default()).await?;
+        }
+        Ok(())
+    }
+    async fn adopt_into(&self, state: &mut State, link: &DriveLink, peer: Peer) -> Result<()> {
+        if state.found.contains(&link.slug) {
+            return Ok(());
+        }
+        let task = Arc::new(self.followers.follow(&peer, None).await?);
+        // The settings win over a connection of addRemoteDrive, as at a start.
+        state.unmount(&peer.drive).await;
+        match &mut state.workers {
+            Some(workers) => workers.mount(task)?,
+            None => state.waiting.push(task),
+        }
+        state.connected.insert(peer.drive, None);
+        state.found.insert(link.slug.clone());
+        Ok(())
+    }
     /// Take over what other servers with this store connected or disconnected.
     pub async fn follow(&self) -> Result<()> {
         if !self.shared() {
@@ -184,6 +218,13 @@ impl RemoteDrives {
             workers.mount(task)?;
             state.connected.insert(drive, Some(worker));
         }
+        for link in &self.links {
+            if !state.found.contains(&link.slug)
+                && let Some(peer) = link.known().await?
+            {
+                self.adopt_into(state, link, peer).await?;
+            }
+        }
         Ok(())
     }
     /// The last step of a disconnection. False if nothing was left to do.
@@ -216,15 +257,7 @@ impl RemoteDrives {
         let endpoint = record["url"].as_str().unwrap_or_default();
         let channel = Self::channel(record, drive)?;
         let peer = Peer::new(&channel, endpoint, drive);
-        let session = peer.anonymous_session(&self.sync, self.attachments.as_ref())?;
-        let source = Transport::source(&session.transport);
-        self.sync.register(&session.remote, source).await?;
-        let follower = Follower {
-            session,
-            interval: Duration::from_millis(peer.interval_ms),
-        };
-        let changes = self.client.reactor().growth();
-        let task = Duties::one(follower, changes);
+        let task = self.followers.follow(&peer, None).await?;
         let name = task.name().to_owned();
         Ok((Arc::new(task), Worker { name, channel }))
     }

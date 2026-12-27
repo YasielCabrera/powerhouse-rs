@@ -51,6 +51,15 @@ pub struct TransferReport {
     /// The transfers that wait for another attempt after a failure.
     #[serde(skip)]
     pub failures: Vec<FailedTransfer>,
+    /// When the next transfer can begin, in milliseconds since 1970. This time
+    /// is over if the call ended at its limit.
+    #[serde(skip)]
+    pub next_at: Option<u64>,
+}
+impl TransferReport {
+    fn wait_until(&mut self, at: u64) {
+        self.next_at = Some(self.next_at.map_or(at, |next| next.min(at)));
+    }
 }
 
 /// One side-effect of an already authorized document operation. Missing
@@ -221,18 +230,20 @@ pub async fn reconcile(
                 failed_at: last["failedAt"].as_u64().unwrap_or(0),
                 next_attempt_at: last["next"].as_u64().unwrap_or(0),
             });
-            if last["next"].as_u64().is_some_and(|n| n > now) {
+            if let Some(next) = last["next"].as_u64().filter(|next| *next > now) {
                 if last["sent"] == true {
                     report.cached += 1;
                     completed.insert(digest);
                 } else {
                     report.pending += 1;
+                    report.wait_until(next);
                     report.failures.extend(known);
                 }
                 continue;
             }
             if requests >= budget {
                 report.pending += 1;
+                report.wait_until(now);
                 report.failures.extend(known);
                 continue;
             }
@@ -287,6 +298,9 @@ pub async fn reconcile(
             };
             let mut batch = Commit::default();
             let next = now.saturating_add(next.as_millis() as u64);
+            if !sent {
+                report.wait_until(next);
+            }
             let mut receipt = json!({"sent":sent,"attempts":attempts,"next":next});
             if let Some(reason) = failure {
                 receipt["reason"] = json!(reason);

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use futures::{StreamExt, stream};
-use ph_attachments::{Options, Service, Upload, hash, reference};
+use ph_attachments::{Options, Service, TransferMode, Upload, hash, reference};
 use ph_identity::{AppKey, Claims};
 use ph_switchboard::{
     Config, Switchboard,
@@ -209,6 +209,65 @@ async fn pending_transfer_resumes_after_process_restart_without_new_edits() -> R
     assert_eq!(report.applied, 0);
     assert_eq!(report.attachments.downloaded, 1);
     sb.stop().await
+}
+
+/// One exchange transfers only 32 files.
+#[tokio::test]
+async fn a_quiet_peer_gets_many_files_without_a_pause() -> Result<()> {
+    const FILES: usize = 40;
+    let mut cfg = Config::default();
+    cfg.node.examples = true;
+    cfg.node.memory = true;
+    cfg.server.port = 0;
+    let hub = Switchboard::start(cfg).await?;
+    let (client, subject) = (&hub.app.runtime.client, hub.app.runtime.reactor().subject());
+    let root = client.create_named(system_models::DRIVE, "Papers").await?;
+    let drive = client.drive(&root.key());
+    let file = drive.create(ph_examples::files::ID, "Papers", None).await?;
+    let service = hub.app.attachments.as_ref().unwrap();
+    let mut hashes = vec![];
+    for n in 0..FILES {
+        let text = Box::leak(format!("Paper {n}").into_boxed_str());
+        let paper = put(service, &subject, "paper.txt", text.as_bytes()).await?;
+        let action = add(text, &paper.reference);
+        client.apply(&file.key(), action).await?;
+        hashes.push(paper.hash);
+    }
+
+    let dir = tempfile::tempdir()?;
+    let mut config = Config::default();
+    config.node.data_dir = dir.path().into();
+    config.node.examples = true;
+    config.server.port = 0;
+    let url = format!("{}/graphql/r", hub.url());
+    let mut peer = Peer::new("papers", &url, &root.header.id);
+    (peer.interval_ms, peer.idle_ms) = (50, Some(3_600_000));
+    peer.attachments = TransferMode::Off;
+    config.peers.push(peer);
+    let copy = Switchboard::start(config.clone()).await?;
+    let expected = client.read().require(&file.key()).await?.state;
+    tokio::time::timeout(DEADLINE * 3, async {
+        let reader = copy.app.runtime.client.read();
+        while !(reader.get(&file.key()).await?).is_some_and(|found| found.state == expected) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    crate::drives::stop_for_an_hour(copy, &config).await?;
+    config.peers[0].attachments = TransferMode::Auto;
+    let copy = Switchboard::start(config).await?;
+    let local = copy.app.attachments.as_ref().unwrap();
+    tokio::time::timeout(DEADLINE * 3, async {
+        for hash in &hashes {
+            while local.get(hash).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    })
+    .await?;
+    copy.stop().await?;
+    hub.stop().await
 }
 
 /// Passes connections on. Each one waits after `free` bytes of an answer until

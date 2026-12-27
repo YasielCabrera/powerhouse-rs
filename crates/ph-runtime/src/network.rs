@@ -41,6 +41,12 @@ pub struct Peer {
     /// The time between two exchanges.
     #[serde(default = "interval")]
     pub interval_ms: u64,
+    /// The longest time between two exchanges while nothing changes. The time
+    /// doubles from `intervalMs` up to this. By default a Worker has 60000, or
+    /// `intervalMs` if that is more, and a native server always waits for
+    /// `intervalMs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ms: Option<u64>,
     /// Permit an `http://` address outside this computer. Everybody on the
     /// network can read the documents and the tokens of this connection.
     #[serde(default)]
@@ -60,31 +66,35 @@ impl Peer {
     /// and canonical drive ID, rather than the mutable slug, pin the peer.
     /// The work does not borrow the runtime, so it can run in its own task.
     pub fn resolve_link(
-        mut self,
+        self,
         runtime: &Runtime,
     ) -> impl Future<Output = Result<Self>> + Send + use<> {
         let token = self
             .authenticated
             .then(|| runtime.token_provider(60, self.audience.clone()));
-        async move {
-            if Self::is_drive_link(&self.url) {
-                let mut graph = self.graphql()?;
-                if let Some(token) = token {
-                    graph = graph.authenticated(token);
-                }
-                let (_, info) = graph.discover_drive().await?;
-                ensure!(
-                    self.drive.is_empty() || self.drive == info.id,
-                    "drive link does not match the requested ID"
-                );
-                self.drive = info.id;
-                self.url = info.graphql_endpoint;
+        self.resolve(token)
+    }
+    pub(crate) async fn resolve(
+        mut self,
+        token: Option<impl Fn() -> Result<String> + Send + Sync + 'static>,
+    ) -> Result<Self> {
+        if Self::is_drive_link(&self.url) {
+            let mut graph = self.graphql()?;
+            if let Some(token) = token {
+                graph = graph.authenticated(token);
             }
-            ph_wire::validate_name(&self.drive).map_err(|_| {
-                anyhow::anyhow!("supply a drive ID after the GraphQL URL, or use a /d/ link")
-            })?;
-            Ok(self)
+            let (_, info) = graph.discover_drive().await?;
+            ensure!(
+                self.drive.is_empty() || self.drive == info.id,
+                "drive link does not match the requested ID"
+            );
+            self.drive = info.id;
+            self.url = info.graphql_endpoint;
         }
+        ph_wire::validate_name(&self.drive).map_err(|_| {
+            anyhow::anyhow!("supply a drive ID after the GraphQL URL, or use a /d/ link")
+        })?;
+        Ok(self)
     }
     pub fn new(id: &str, url: &str, drive: &str) -> Self {
         Self {
@@ -98,6 +108,7 @@ impl Peer {
             audience: None,
             attachments: TransferMode::Auto,
             interval_ms: interval(),
+            idle_ms: None,
             allow_insecure_http: false,
         }
     }
@@ -124,6 +135,13 @@ impl Peer {
             self.interval_ms >= 50 && self.interval_ms <= 86_400_000,
             "invalid poll interval"
         );
+        if let Some(idle) = self.idle_ms {
+            ensure!(
+                (self.interval_ms..=86_400_000).contains(&idle),
+                "idleMs of the peer {:?} must be between intervalMs and 86400000",
+                self.id
+            );
+        }
         self.graphql()
     }
     pub fn transport(&self, runtime: &Runtime) -> Result<Graphql> {

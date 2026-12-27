@@ -5,11 +5,11 @@ use crate::{Config, Peer, Runtime};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ph_sdk::Client;
-use ph_store::Commit;
+use ph_store::{Commit, Store};
 use ph_system_models::{DRIVE, document_drive::ID};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, io::ErrorKind, path::Path};
+use std::{collections::BTreeSet, io::ErrorKind, path::Path, sync::Arc};
 
 pub use ph_sdk::seed::*;
 pub trait ResolveDrive: Sized {
@@ -149,99 +149,137 @@ impl Config {
     }
 }
 
-impl Runtime {
-    /// Discover a link once and persist the canonical endpoint, the ID and the
+/// A drive of the settings that is on another server.
+#[derive(Clone)]
+pub struct DriveLink {
+    /// The name of the drive in the settings.
+    pub slug: String,
+    key: String,
+    remote: RemoteDrive,
+    /// The ID that the settings expect.
+    drive: Option<String>,
+    store: Arc<dyn Store>,
+}
+const LINKS: &str = "runtime.drive-links";
+impl DriveLink {
+    fn peer(&self, channel: &str, url: &str, drive: &str) -> Peer {
+        Peer {
+            allow_insecure_http: self.remote.allow_insecure_http,
+            ..Peer::new(channel, url, drive)
+        }
+    }
+    fn read(&self, stored: &Value) -> Result<Peer> {
+        let target = stored["url"].as_str().context("missing stored endpoint")?;
+        let document = stored["drive"]
+            .as_str()
+            .context("missing stored drive id")?;
+        // An earlier version named it after the declaration.
+        let channel = match stored["channel"].as_str() {
+            Some(id) => id.to_owned(),
+            None => format!("host-drive-{}", self.key),
+        };
+        ensure!(
+            url::Url::parse(target)?.origin() == url::Url::parse(&self.remote.url)?.origin(),
+            "drive link endpoint changed origin"
+        );
+        let peer = self.peer(&channel, target, document);
+        peer.channel()?;
+        Ok(peer)
+    }
+    /// What [`DriveLink::find`] found before. This does not use the network.
+    pub async fn known(&self) -> Result<Option<Peer>> {
+        let stored = self.store.get(LINKS, &self.key).await?.value;
+        stored.map(|stored| self.read(&stored)).transpose()
+    }
+    /// Discover the link once and persist the canonical endpoint, the ID and the
     /// channel. A later offline start reuses the same sync channel. A changed
     /// URL gets a new channel and cannot inherit another drive's cursor. The
     /// same declaration in another store gets another channel too, because the
-    /// source remembers for each channel what it already sent. The work does
-    /// not borrow the runtime, so it can run in its own task.
+    /// source remembers for each channel what it already sent.
+    pub async fn find(&self) -> Result<Peer> {
+        match self.known().await? {
+            Some(peer) => Ok(peer),
+            None => self.keep(self.ask().await?).await,
+        }
+    }
+    /// The first half of [`DriveLink::find`]. It uses only the network, so the
+    /// caller can give it up.
+    pub async fn ask(&self) -> Result<Peer> {
+        let channel = format!("host-drive-{}", uuid::Uuid::new_v4());
+        let expected = self.drive.as_deref().unwrap_or("");
+        let peer = self.peer(&channel, &self.remote.url, expected);
+        // Without a token, so this needs no account.
+        let peer = peer.resolve(None::<fn() -> Result<String>>).await?;
+        peer.channel()?;
+        Ok(peer)
+    }
+    /// The second half, which stores the answer.
+    pub async fn keep(&self, peer: Peer) -> Result<Peer> {
+        let stored = self.store.get(LINKS, &self.key).await?;
+        if let Some(stored) = &stored.value {
+            return self.read(stored);
+        }
+        let mut batch = Commit::default();
+        batch.guard(LINKS, &self.key, stored.revision).put(
+            LINKS,
+            &self.key,
+            json!({"url":peer.url,"drive":peer.drive,"channel":peer.id}),
+        );
+        match self.store.commit(batch).await {
+            // Another server found it first.
+            Err(error) if error.is_conflict() => {
+                self.known().await?.context("missing stored endpoint")
+            }
+            stored => Ok(stored.map(|_| peer)?),
+        }
+    }
+}
+
+impl Runtime {
+    /// The drives of the settings that are on other servers.
+    pub fn drive_links(&self) -> Result<Vec<DriveLink>> {
+        let mut links = vec![];
+        for drive in &self.config.drives {
+            if let Some(remote) = &drive.remote {
+                links.push(DriveLink {
+                    slug: drive.slug.clone(),
+                    key: ph_wire::digest(&json!([drive.slug, remote.url, drive.id]))?,
+                    remote: remote.clone(),
+                    drive: drive.id.clone(),
+                    store: self.store().clone(),
+                });
+            }
+        }
+        Ok(links)
+    }
+    /// Find all of them, see [`DriveLink::find`]. The work does not borrow the
+    /// runtime, so it can run in its own task.
     ///
     /// A server that does not answer does not stop the search for the others.
     /// `known_peers` then has these.
     pub fn declared_peers(&self) -> impl Future<Output = Result<Vec<Peer>>> + Send + use<> {
-        self.links(true)
+        let links = self.drive_links();
+        async move {
+            let (mut peers, mut silent) = (vec![], None);
+            for link in links? {
+                match link.find().await {
+                    Ok(peer) => peers.push(peer),
+                    Err(error) => drop(silent.get_or_insert(error)),
+                }
+            }
+            silent.map_or(Ok(peers), Err)
+        }
     }
     /// The declared links that `declared_peers` found before. This does not use
     /// the network.
     pub fn known_peers(&self) -> impl Future<Output = Result<Vec<Peer>>> + Send + use<> {
-        self.links(false)
-    }
-    fn links(&self, discover: bool) -> impl Future<Output = Result<Vec<Peer>>> + Send + use<> {
-        const NS: &str = "runtime.drive-links";
-        let store = self.store().clone();
-        let mut declared = Vec::new();
-        for drive in &self.config.drives {
-            if let Some(remote) = &drive.remote {
-                // Without a token, so this needs no account.
-                let resolve = |id: &str| {
-                    Peer {
-                        allow_insecure_http: remote.allow_insecure_http,
-                        ..Peer::new(id, &remote.url, drive.id.as_deref().unwrap_or(""))
-                    }
-                    .resolve_link(self)
-                };
-                let key = ph_wire::digest(&json!([drive.slug, remote.url, drive.id]));
-                declared.push(key.map(|key| {
-                    let found = resolve(&format!("host-drive-{}", uuid::Uuid::new_v4()));
-                    (key, remote.clone(), found)
-                }));
-            }
-        }
+        let links = self.drive_links();
         async move {
-            let mut peers = Vec::new();
-            let mut silent = None;
-            for entry in declared {
-                let (key, remote, found) = entry?;
-                let known = |v: serde_json::Value| {
-                    let target = v["url"].as_str().context("missing stored endpoint")?;
-                    let document = v["drive"].as_str().context("missing stored drive id")?;
-                    // An earlier version named it after the declaration.
-                    let id = match v["channel"].as_str() {
-                        Some(id) => id.to_owned(),
-                        None => format!("host-drive-{key}"),
-                    };
-                    ensure!(
-                        url::Url::parse(target)?.origin() == url::Url::parse(&remote.url)?.origin(),
-                        "drive link endpoint changed origin"
-                    );
-                    anyhow::Ok(Peer {
-                        allow_insecure_http: remote.allow_insecure_http,
-                        ..Peer::new(&id, target, document)
-                    })
-                };
-                let stored = store.get(NS, &key).await?;
-                let peer = match stored.value {
-                    Some(value) => known(value)?,
-                    None if !discover => continue,
-                    None => {
-                        let peer = match found.await {
-                            Ok(peer) => peer,
-                            Err(error) => {
-                                silent.get_or_insert(error);
-                                continue;
-                            }
-                        };
-                        let mut batch = Commit::default();
-                        batch.guard(NS, &key, stored.revision).put(
-                            NS,
-                            &key,
-                            json!({"url":peer.url,"drive":peer.drive,"channel":peer.id}),
-                        );
-                        match store.commit(batch).await {
-                            // Another server that starts found it first.
-                            Err(error) if error.is_conflict() => {
-                                let stored = store.get(NS, &key).await?.value;
-                                known(stored.context("missing stored endpoint")?)?
-                            }
-                            result => result.map(|_| peer)?,
-                        }
-                    }
-                };
-                peer.channel()?;
-                peers.push(peer);
+            let mut peers = vec![];
+            for link in links? {
+                peers.extend(link.known().await?);
             }
-            silent.map_or(Ok(peers), Err)
+            Ok(peers)
         }
     }
 }

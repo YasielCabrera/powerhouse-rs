@@ -691,6 +691,7 @@ Other servers to synchronize with. Value: list of object. See [synchronize with 
 | `peers[].audience` | text |  | Works | The audience of that token. |
 | `peers[].attachments` | `off`, `download`, `auto` | `"auto"` | Works | Which files to exchange. |
 | `peers[].intervalMs` | number | `2000` | Works | The time between two exchanges. |
+| `peers[].idleMs` | number |  | Works | The longest time between two exchanges while nothing changes. The time doubles from `intervalMs` up to this. By default a Worker has 60000, or `intervalMs` if that is more, and a native server always waits for `intervalMs`. |
 | `peers[].allowInsecureHttp` | `true` or `false` | `false` | Works | Permit an `http://` address outside this computer. Everybody on the network can read the documents and the tokens of this connection. |
 
 <!-- /settings -->

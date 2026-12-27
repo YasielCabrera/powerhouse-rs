@@ -80,6 +80,8 @@ impl SyncManager {
             }
         }
         self.save(&mut ch, Commit::default()).await?;
+        // This ends the pause of a follower.
+        self.reactor.growth().tell();
         Ok(ch.info())
     }
 }

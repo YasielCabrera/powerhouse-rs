@@ -7,6 +7,7 @@ import { createServer, request } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   check,
+  clock,
   finish,
   LATER,
   OPEN,
@@ -262,6 +263,69 @@ const push = check("A push with a slow body", OPEN, async (office) => {
   );
 });
 
+const follower = check("A Worker that others follow", OPEN, async (office) => {
+  // The link of a drive has the address of its server.
+  await office.publish();
+  const parent = await office.drive();
+  const id = await office.create({ parent });
+  const remote = { url: `${office.url}/d/${parent}` };
+  const node = { ...OPEN.node, drives: [{ slug: "office", remote }] };
+  await office.stop();
+  const FASTER = 10;
+  const run = async (home) => {
+    // The other server is away, and this one works nevertheless.
+    await home.edit(await home.create(), "Alone");
+    const failed = "the drive office waits for its server";
+    await until("a try", () => home.server.log().includes(failed));
+    await office.start();
+    await until("the drive", () => home.read(id).catch(() => undefined));
+    await office.edit(id, "From the office");
+    const has = (host, name) => async () =>
+      (await host.names(id)).includes(name);
+    await until("the edit of the office", has(home, "From the office"));
+
+    // The pause grows, although the object starts again in between.
+    const rests = async (when) => {
+      await until(`a long pause ${when}`, async () => {
+        const { alarm } = await home.usage();
+        return alarm >= Date.now() + 20_000 / FASTER;
+      });
+      // The timer of the last counters does not follow the fast clock, so it
+      // can take most of the pause.
+      const awake = async () => (await home.usage()).timers;
+      await until(
+        `the end of all timers ${when}`,
+        async () => !(await awake()),
+      );
+    };
+    await rests("at first");
+    await home.restart();
+    await rests("after a start");
+    const before = await home.usage();
+    // The object also sleeps soon after an edit for nobody else.
+    await home.edit(await home.create(), "Alone");
+    await rests("after an edit");
+
+    const after = await home.usage();
+    assert.equal(after.number, before.number, "the object ended");
+
+    // Many edits in a row share the exchanges, here in the time of a clock.
+    Object.assign(home.secrets, clock(1, 3_600_000));
+    await home.restart();
+    await home.edit(id, "Now");
+    await until("an edit", has(office, "Now"));
+    const { alarms } = await home.usage();
+    const names = Array.from({ length: 30 }, (_, n) => `Edit ${n}`);
+    for (const name of names) await home.edit(id, name);
+    await until("the last edit", has(office, names.at(-1)));
+    const changes = (await home.usage()).alarms - alarms;
+    assert(changes < names.length, `${changes} changes of the alarm`);
+    return `${changes} changes of the alarm for ${names.length} edits`;
+  };
+  const secrets = clock(FASTER);
+  await check("A Worker follows another one", { ...OPEN, node }, run, secrets);
+});
+
 const refused = check(
   "Work waits for a server that starts",
   OPEN,
@@ -281,5 +345,14 @@ const refused = check(
   },
 );
 
-await Promise.all([refused, jobs, ...steps, idle, mutation, hook, push]);
+await Promise.all([
+  refused,
+  jobs,
+  ...steps,
+  idle,
+  mutation,
+  hook,
+  push,
+  follower,
+]);
 finish();
