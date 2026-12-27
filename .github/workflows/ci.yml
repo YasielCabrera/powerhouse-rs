@@ -105,8 +105,10 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          cache: workspace
-          save-cache: ${{ matrix.part == 'apps' }}
+          # Each part selects other features of the same crates, so the files of
+          # one part do not fit the others. `workspace` is also for other workflows.
+          cache: ${{ matrix.part == 'apps' && 'workspace' || matrix.part }}
+          save-cache: true
       # The usual folder is on a drive that writes small files much more slowly.
       # Tests of credentials need one that other accounts cannot read.
       - name: Temporary files on the fast drive
