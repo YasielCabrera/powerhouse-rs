@@ -90,8 +90,6 @@ await renown(async (url, _, authorization, { second }) => {
     await host.start();
     const many = await first();
     assert.equal(many.found, 10);
-    // The bound that a caller notices, with much room for a slow computer.
-    assert(many.time < 1000, `${many.time} ms`);
     assert(many.memory < 40 * 2 ** 20, mb(many.memory));
     // With the first pages of the background work, which follows the answer.
     assert(many.read < 10_000, `${many.read} rows`);

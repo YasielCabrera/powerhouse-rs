@@ -73,7 +73,19 @@ runs:
     # GitHub shows a pull request only its own caches and those of main. Only
     # main saves, so that pull requests do not push the shared caches out.
     - name: Cargo cache
+      id: cargo
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: ${{ inputs.cache }}
         save-if: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}
+
+    # A new cache starts from the files of the one before it. The action does not
+    # remove the versions of a package that nothing uses any more, so each cache
+    # would grow until GitHub removes others for it.
+    - name: Leave out the old files of a new Cargo cache
+      if: inputs.save-cache == 'true' && github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        size="$( (du -sm target 2> /dev/null || true) | cut -f 1)"
+        echo "The files of the previous cache: ${size:-0} MB"
+        if [ "${size:-0}" -gt 4000 ]; then rm -rf target; fi
