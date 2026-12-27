@@ -597,8 +597,11 @@ together("A quiet socket for a minute", OPEN, async (host) => {
 
 together("What a subscription costs", OPEN, async (host) => {
   const costs = [];
-  // The first work after a start writes its times.
-  await until("a quiet object", async () => (await host.usage()).timers === 0);
+  // The first work after a start writes its times. Its alarm is a near one.
+  await until("a quiet object", async () => {
+    const { alarm, timers } = await host.usage();
+    return timers === 0 && (alarm === null || alarm >= Date.now() + 60_000);
+  });
   for (const size of [0, 100_000]) {
     const client = await new Client(host).start();
     const rows = [await host.usage()];
