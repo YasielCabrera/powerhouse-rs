@@ -36,6 +36,7 @@ async function closeSubscription(stream) {
  */
 function owner() {
   const own = local.getStore();
+  if (own.operation) return (work) => own.operation.run(work);
   return (work) => {
     const live = subscriptions.get(own.stream)?.scope;
     const scope = live?.active ? live : own;
@@ -71,20 +72,13 @@ const background = {
   controller: new AbortController(),
 };
 let component, graph, kind, config;
-// Wait for this request's outstanding host calls, whatever their outcome.
-async function drainCalls() {
-  const id = local.getStore().id;
-  const mine = () => [...pending.values()].filter((item) => item.id === id);
-  while (mine().length)
-    await Promise.allSettled(mine().map((item) => item.settled));
-}
 // A processor may start a host call without awaiting it, or fail before one
 // ends. Its own answer counts.
 async function settled(answer) {
   try {
     return await answer;
   } finally {
-    await drainCalls();
+    await drain(local.getStore().id);
   }
 }
 async function paged(method, args) {
@@ -381,19 +375,6 @@ function writeClient() {
     throw serverError("write client requires a mutation", "FORBIDDEN");
   return write;
 }
-/** The clients of `ctx`, with the rights of its caller only. */
-function callerClients() {
-  const run = owner();
-  let reads, writes;
-  return Object.freeze({
-    get read() {
-      return (reads ??= bound(read, run));
-    },
-    get write() {
-      return (writes ??= bound(run(writeClient), run));
-    },
-  });
-}
 function select(source, path) {
   let value = source;
   for (const part of path.split(".")) {
@@ -541,98 +522,14 @@ async function dispatch({ request: q, user, write }) {
       // The host ends this request with the stream.
       subscription(q.stream).scope = local.getStore();
       return new Promise((_, fail) => (subscription(q.stream).fail = fail));
-    case "next": {
-      const slot = subscriptions.get(q.stream);
-      if (!slot?.iterator) throw new Error("No live subscription");
-      const { iterator, resolver, parameters, field } = slot;
-      const { done, value } = await iterator.next();
-      if (done) return { done: true };
-      const data = resolver.resolve
-        ? await resolver.resolve(value, ...parameters)
-        : (value?.[field] ?? value);
-      return { done: false, value: data };
-    }
+    case "next":
+      return nextEvent(q);
     case "resolve":
-    case "subscribe": {
-      const f = q.field;
-      const sourceGraph = q.pluginGraph
-        ? pluginGraphs.get(q.pluginGraph)
-        : graph;
-      const resolver = sourceGraph?.resolvers[f.parentType]?.[f.field];
-      if (!resolver)
-        throw new Error("Unknown field " + f.parentType + "." + f.field);
-      const ctx = refuseMembers(
-        {
-          user: user ?? undefined,
-          clients: callerClients(),
-          headers: q.headers,
-          signal: local.getStore().controller.signal,
-        },
-        "ctx",
-        ["db", "driveId"],
-      );
-      const info = {
-        fieldName: f.field,
-        parentType: { name: f.parentType },
-        operation: {
-          operation: write
-            ? "mutation"
-            : q.method === "subscribe"
-              ? "subscription"
-              : "query",
-        },
-        selection: f.selection,
-        fieldNodes: [
-          {
-            kind: "Field",
-            name: { kind: "Name", value: f.field },
-            selectionSet: selectionSet(f.selection),
-          },
-        ],
-      };
-      const parameters = [f.arguments, ctx, info];
-      if (q.method === "subscribe") {
-        const slot = subscription(q.stream);
-        if (slot.controller) throw new Error("Invalid subscription stream");
-        Object.assign(slot, {
-          controller: local.getStore().controller,
-          resolver,
-          parameters,
-          field: f.field,
-        });
-        try {
-          const source = await (resolver.subscribe ?? resolver)(
-            f.parent,
-            ...parameters,
-          );
-          slot.iterator = source[Symbol.asyncIterator]();
-          if (slot.controller.signal.aborted) {
-            await slot.iterator.return?.();
-            throw new Error("Subscription cancelled");
-          }
-          return true;
-        } catch (error) {
-          await closeSubscription(q.stream);
-          throw error;
-        }
-      }
-      return await (resolver.resolve ?? resolver)(f.parent, ...parameters);
-    }
+      return resolveField(q, user);
+    case "subscribe":
+      return subscribeField(q, user);
     default:
       throw new Error("Unknown host method");
   }
-}
-function selectionSet(value) {
-  return {
-    kind: "SelectionSet",
-    selections: (value ?? []).map((item) => ({
-      kind: "Field",
-      name: { kind: "Name", value: item.name },
-      alias: item.alias ? { kind: "Name", value: item.alias } : undefined,
-      selectionSet: item.selection?.length
-        ? selectionSet(item.selection)
-        : undefined,
-    })),
-  };
 }
 export { dispatch };

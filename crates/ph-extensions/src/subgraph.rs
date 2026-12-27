@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use futures::StreamExt;
-use ph_api::{Events, FieldRequest, OperationKind, Refusal, Subgraph};
+use ph_api::{Ended, Events, FieldRequest, OperationKind, Refusal, Subgraph};
 use ph_processors::{FactoryHost, HandlerFailed};
 use ph_rt::{
     duty::{Budget, Changes, Duty, Next},
@@ -26,6 +26,10 @@ pub struct NodeGraph {
     name: String,
     sdl: String,
     fields: BTreeSet<String>,
+    /// The enums and scalars whose values its code changes.
+    leaves: BTreeSet<String>,
+    /// The operations whose context its code can forget.
+    ended: Ended,
 }
 impl NodeGraph {
     pub async fn open(entry: PackageEntry, options: NodeOptions) -> Result<Self> {
@@ -50,13 +54,22 @@ impl NodeGraph {
             .context("subgraph has no schema")?
             .to_owned();
         let fields = serde_json::from_value(d["fields"].clone())?;
+        // A host of another program can leave them out.
+        let leaves = serde_json::from_value(d["leaves"].clone()).unwrap_or_default();
         Ok(Self {
             attached,
             worker: worker.clone(),
             name,
             sdl,
             fields,
+            leaves,
+            ended: Ended::default(),
         })
+    }
+    fn request(&self, ctx: &RequestContext, field: FieldRequest) -> Value {
+        json!({"method":"resolve","field":field,"headers":**ctx.headers(),
+            "operation":ctx.operation().follow(&self.ended),"driveId":ctx.drive(),
+            "pluginGraph":self.attached.then_some(&self.name)})
     }
     pub async fn close(&self) -> Result<()> {
         if self.attached {
@@ -86,13 +99,20 @@ impl Subgraph for NodeGraph {
     fn custom_field(&self, parent: &str, field: &str) -> bool {
         self.fields.contains(&format!("{parent}.{field}"))
     }
+    fn needs_info(&self) -> bool {
+        true
+    }
+    fn converts(&self, leaf: &str) -> bool {
+        self.leaves.contains(leaf)
+    }
     fn holds_state(&self) -> bool {
         true
     }
     async fn resolve(&self, ctx: &RequestContext, field: FieldRequest) -> Result<Value> {
         let write = field.operation == OperationKind::Mutation;
-        let request = json!({"method":"resolve","field":field,"headers":**ctx.headers(),
-            "pluginGraph":self.attached.then_some(&self.name)});
+        let mut request = self.request(ctx, field);
+        let told = Told::new(&self.ended);
+        request["ended"] = json!(told.operations);
         let (worker, ctx) = (self.worker.clone(), ctx.clone());
         // Code of the package can block its process until the server answers.
         // A client that reads slowly must not keep that answer back.
@@ -100,18 +120,41 @@ impl Subgraph for NodeGraph {
         let _end = ended.clone().drop_guard();
         let call = async move {
             let answer = worker.request(request, Some(&ctx), write);
-            ended.run_until_cancelled(answer).await
+            let answer = ended.run_until_cancelled(answer).await;
+            told.done(matches!(answer, Some(Ok(_))));
+            answer
         };
         let answer = ph_rt::spawn(call.in_current_span()).await?;
         answer.context("the call stopped")?.map_err(shown)
     }
     async fn subscribe(&self, ctx: RequestContext, field: FieldRequest) -> Result<Events> {
         let place = ctx.package_subscription()?;
-        let request = json!({"field":field,"headers":**ctx.headers(),
-            "pluginGraph":self.attached.then_some(&self.name)});
+        let request = self.request(&ctx, field);
         let events = self.worker.subscribe(request, ctx, place).await;
         let events = events.map_err(shown)?;
         Ok(events.map(|event| event.map_err(shown)).boxed())
+    }
+}
+/// The ended operations in one message. The next one repeats them if the code
+/// maybe did not get it.
+struct Told {
+    operations: Vec<u64>,
+    list: Ended,
+}
+impl Told {
+    fn new(list: &Ended) -> Self {
+        let (operations, list) = (list.take(), list.clone());
+        Self { operations, list }
+    }
+    fn done(mut self, arrived: bool) {
+        if arrived {
+            self.operations.clear();
+        }
+    }
+}
+impl Drop for Told {
+    fn drop(&mut self) {
+        self.list.extend(std::mem::take(&mut self.operations));
     }
 }
 /// The client reads why the package could not answer, such as an answer that

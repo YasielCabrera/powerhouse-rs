@@ -1,6 +1,6 @@
 //! The JavaScript that runs the code of packages, on every host.
 /// The names that a part of a package takes from its session.
-pub(crate) const IMPORTS: &str = "RequestEnded, call, documentFeed, hostModels, library, local, nextNumber, pending, prepareSources, printer, resolveEntry, send, serverError, tables, track";
+pub(crate) const IMPORTS: &str = "RequestEnded, call, documentFeed, drain, hostModels, library, local, nextNumber, pending, prepareSources, printer, resolveEntry, send, serverError, tables, track";
 /// One part of a package.
 pub(crate) const PART: &str = concat!(
     include_str!("../http.mjs"),
@@ -36,6 +36,8 @@ pub(crate) const PART: &str = concat!(
     include_str!("../piece.mjs"),
     "\n",
     include_str!("../plugin.mjs"),
+    "\n",
+    include_str!("../resolvers.mjs"),
     "\n",
     include_str!("../extension.mjs"),
 );

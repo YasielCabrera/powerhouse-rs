@@ -106,10 +106,10 @@ async function invokePiece(piece, q, writable) {
   try {
     const value = await runPiece(piece, block, q, args, writable);
     // A piece may start a host call without awaiting it. Finish those first.
-    await drainCalls();
+    await drain(local.getStore().id);
     return { ok: true, ...value };
   } catch (error) {
-    await drainCalls();
+    await drain(local.getStore().id);
     return { ok: false, error: pieceError(error) };
   }
 }

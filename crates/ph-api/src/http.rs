@@ -444,6 +444,9 @@ async fn admission(
         .map_err(refused)?
         .map_err(|error| unauthenticated(&error))
 }
+/// The drive that the `drive-id` header of a request names, if it is here.
+#[derive(Clone)]
+pub(crate) struct Drive(pub String);
 async fn authenticate(
     api: &Api,
     headers: &HeaderMap,
@@ -461,15 +464,22 @@ async fn authenticate(
     // Holding a drive is a fact about the storage. A caller who may not read
     // the drive gets the ordinary answer for that, and not a wrong address.
     // The request also goes on when the lookup fails, and then fails here.
-    if !id.is_empty()
-        && matches!(api.host.holds_drive(&id).await, Ok(false))
-        && !creating_drive(request, &id)
-    {
-        return Err((
-            StatusCode::MISDIRECTED_REQUEST,
-            Json(json!({"error":"wrong-shard","driveId":id})),
-        )
-            .into_response());
+    if id.is_empty() {
+        return Ok(identity);
+    }
+    match api.host.holds_drive(&id).await {
+        Ok(true) => {
+            let named = std::mem::replace(request, Request::new(""));
+            *request = named.data(Drive(id));
+        }
+        Ok(false) if !creating_drive(request, &id) => {
+            return Err((
+                StatusCode::MISDIRECTED_REQUEST,
+                Json(json!({"error":"wrong-shard","driveId":id})),
+            )
+                .into_response());
+        }
+        _ => {}
     }
     Ok(identity)
 }

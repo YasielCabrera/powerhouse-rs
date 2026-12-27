@@ -1,0 +1,178 @@
+//! What the resolvers of a package get, and what they may return.
+use crate::support::{Place, on_each_host, root};
+use anyhow::{Result, ensure};
+use futures::StreamExt;
+use ph_api::{Api, ApiBuilder, Host, Identity, Request, RequestContext};
+use ph_extensions::*;
+use ph_sdk::Reactor;
+
+on_each_host! {
+    a_nested_mutation_field_can_write_and_a_query_cannot,
+    the_fields_of_one_operation_share_their_context,
+    a_result_can_have_promises_methods_and_iterables,
+    the_info_tells_about_the_operation_and_the_field,
+    enums_and_scalars_have_the_values_of_the_package,
+    a_call_without_await_does_not_lose_the_result,
+    an_event_with_an_empty_field_is_null,
+}
+
+struct Fixture {
+    api: Api,
+    graph: NodeGraph,
+}
+impl Fixture {
+    async fn open(place: Place, file: &str, export: &str) -> Result<Self> {
+        let path = format!("./crates/ph-extensions/tests/fixtures/{file}.ts");
+        let entry = place.entry(&path, export, "subgraph", json!({}))?;
+        let options = NodeOptions {
+            project_root: root(),
+            output: ph_extensions::Output::Print,
+            ..Default::default()
+        };
+        let graph = NodeGraph::open(entry, options).await?;
+        let host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+        let api = ApiBuilder::new(host).graph(graph.clone())?.build()?;
+        Ok(Self { api, graph })
+    }
+    async fn answer(&self, query: &str) -> Result<(Value, Vec<String>)> {
+        let answer = self.api.execute("", Identity::default(), query).await?;
+        let errors = answer.errors.iter().map(|error| {
+            let code = error.extensions.as_ref().and_then(|e| e.get("code"));
+            format!("{} {}", json!(code), error.message)
+        });
+        let errors = errors.collect();
+        Ok((answer.data.into_json()?, errors))
+    }
+    async fn data(&self, query: &str) -> Result<Value> {
+        let (data, errors) = self.answer(query).await?;
+        ensure!(errors.is_empty(), "{query}: {data} {errors:?}");
+        Ok(data)
+    }
+    async fn error(&self, query: &str) -> Result<String> {
+        let (data, mut errors) = self.answer(query).await?;
+        ensure!(errors.len() == 1, "{query}: {data} {errors:?}");
+        Ok(errors.remove(0))
+    }
+    fn context(&self) -> RequestContext {
+        self.api.host.request(Identity::default())
+    }
+    async fn events(&self, query: &str) -> Result<Vec<Value>> {
+        let request = Request::new(query).data(self.context());
+        let events = self.api.schema("")?.execute_stream(request);
+        let events: Vec<_> = events.collect().await;
+        let events = events.into_iter().map(|event| {
+            ensure!(event.errors.is_empty(), "{:?}", event.errors);
+            Ok(event.data.into_json()?)
+        });
+        events.collect()
+    }
+}
+
+async fn a_nested_mutation_field_can_write_and_a_query_cannot(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    let nested = r#"mutation { notes { operation create(name: "One")
+        again { operation create(name: "Two") } } }"#;
+    let notes = fixture.data(nested).await?["notes"].take();
+    assert_eq!(notes["operation"], "mutation");
+    assert_eq!(notes["again"]["operation"], "mutation");
+    ensure!(notes["create"].is_string() && notes["again"]["create"].is_string());
+    let written = json!({"names":["One","Two"]});
+    assert_eq!(fixture.data("{ names }").await?, written);
+    let query = r#"{ notes { operation create(name: "Three") } }"#;
+    let refused = fixture.error(query).await?;
+    assert_eq!(refused, "\"FORBIDDEN\" write client requires a mutation");
+    assert_eq!(fixture.data("{ names }").await?, written);
+    let query = "{ notes { operation } spread }";
+    let expected = json!({"notes":{"operation":"query"},"spread":["read"]});
+    assert_eq!(fixture.data(query).await?, expected);
+    fixture.graph.close().await
+}
+
+async fn the_fields_of_one_operation_share_their_context(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    for _ in 0..2 {
+        let data = fixture
+            .data("{ a: count b: count later { count signal } }")
+            .await?;
+        let mut seen = [&data["a"], &data["b"], &data["later"]["count"]].map(Value::as_u64);
+        seen.sort();
+        assert_eq!(seen, [Some(1), Some(2), Some(3)]);
+        assert_eq!(data["later"]["signal"], false);
+        assert_eq!(data["later"]["count"], 3);
+    }
+    // All events of a subscription are one operation, as in TypeScript.
+    let events = fixture
+        .events("subscription { tick { n context } }")
+        .await?;
+    let expected = [(1, 2), (2, 3)].map(|(n, context)| json!({"tick":{"n":n,"context":context}}));
+    assert_eq!(events, expected);
+    fixture.graph.close().await
+}
+
+async fn a_result_can_have_promises_methods_and_iterables(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    let query = "{
+        lazy { promised method short: method(times: 1) three: method(times: 3)
+            getter set absent left children { getter children { set } ...Rest } }
+        many { left promised }
+    }
+    fragment Rest on Lazy { promised children { getter } }";
+    let expected = json!({
+        "lazy": {
+            "promised": "kept", "method": "mm", "short": "m", "three": "mmm",
+            "getter": "got", "set": [1, 2], "absent": null, "left": "kept",
+            "children": [{"getter": "got", "children": [], "promised": "kept"}],
+        },
+        "many": [{"left": "kept", "promised": "kept"}, {"left": "kept", "promised": "kept"}],
+    });
+    assert_eq!(fixture.data(query).await?, expected);
+    let (data, errors) = fixture.answer("{ failing { promised } count }").await?;
+    assert_eq!(data, json!({"failing": null, "count": 1}));
+    assert_eq!(errors, ["\"INTERNAL_SERVER_ERROR\" broken"]);
+    fixture.graph.close().await
+}
+
+async fn the_info_tells_about_the_operation_and_the_field(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    let query = r#"query Ask($text: String = "given") { own: info(text: $text) {
+        operation path returnType alias argument variables schema } }"#;
+    let expected = json!({"own": {
+        "operation": "query Ask", "path": ["own"], "returnType": "Info!", "alias": "own",
+        "argument": "text=given", "variables": r#"{"text":"given"}"#,
+        "schema": "given info.schema is not supported by this host. See the package contract in docs/packages.md",
+    }});
+    assert_eq!(fixture.data(query).await?, expected);
+    fixture.graph.close().await
+}
+
+async fn enums_and_scalars_have_the_values_of_the_package(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    let query = r#"{ order(order: {price: "12.5", sizes: [SMALL, LARGE]}) price sizes }"#;
+    let expected = json!({
+        "order": r#"[1250,[1,{"inches":40}]]"#, "price": "12.50", "sizes": ["SMALL", "LARGE"],
+    });
+    assert_eq!(fixture.data(query).await?, expected);
+    fixture.graph.close().await
+}
+
+async fn a_call_without_await_does_not_lose_the_result(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    let write = r#"mutation { forget(name: "Left alone") }"#;
+    assert_eq!(fixture.data(write).await?, json!({"forget": true}));
+    let written = json!({"names":["Left alone"]});
+    assert_eq!(fixture.data("{ names }").await?, written);
+    let read = fixture.data("{ unawaited }").await?;
+    assert_eq!(read, json!({"unawaited": 1}));
+    let after = fixture.data("{ remembered }").await?;
+    assert_eq!(after, json!({"remembered": 1}));
+    fixture.graph.close().await
+}
+
+async fn an_event_with_an_empty_field_is_null(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    let events = fixture.events("subscription { empty }").await?;
+    assert_eq!(events, [json!({"empty": null}), json!({"empty": 3})]);
+    let plain = fixture.events("subscription { plain { n } }").await?;
+    assert_eq!(plain, [json!({"plain": {"n": 7}})]);
+    fixture.graph.close().await
+}

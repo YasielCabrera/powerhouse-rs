@@ -84,6 +84,13 @@ function call(method, args = {}) {
   send({ id: request.id, call, method, args });
   return reply;
 }
+/** The calls of a request that the server did not answer yet. */
+const waiting = (id) => [...pending.values()].filter((item) => item.id === id);
+/** Wait for them, whatever their outcome. */
+async function drain(id) {
+  for (let calls; (calls = waiting(id)).length;)
+    await Promise.allSettled(calls.map((item) => item.settled));
+}
 /** Answer a request once. Its code can use no host service after that. */
 function finish(scope, answer) {
   if (!scope.active) return;
@@ -183,8 +190,13 @@ function serve(load, end = () => {}) {
             pc.resolve(null);
           }
         }
-        if ([...pending.values()].some((item) => item.id === id))
-          throw new Error("Unawaited service call");
+        const calls = waiting(id).map((item) => item.method);
+        if (calls.length) {
+          console.warn(
+            `The package answered before a call of the server ended: ${calls.join(", ")}. The answer waits for it. Use \`await\` to see its errors.`,
+          );
+          await drain(id);
+        }
         finish(scope, { value: value ?? null });
       } catch (error) {
         finish(scope, describeError(error));
@@ -203,6 +215,7 @@ export {
   hostModels,
   documentFeed,
   call,
+  drain,
   serverError,
   RequestEnded,
   resolveEntry,
