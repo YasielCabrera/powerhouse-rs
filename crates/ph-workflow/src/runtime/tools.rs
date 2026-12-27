@@ -162,11 +162,9 @@ impl RuntimeGraph {
     /// Ask the graph as the caller, with its checks and without its tokens.
     async fn ask(&self, ctx: &RequestContext, field: &str, arguments: Value) -> Result<Value> {
         let request = FieldRequest {
-            parent_type: String::new(),
             field: field.into(),
             arguments,
-            parent: Value::Null,
-            selection: Value::Null,
+            ..Default::default()
         };
         self.resolve(ctx, request).await
     }

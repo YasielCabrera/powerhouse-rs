@@ -59,8 +59,7 @@ pub(crate) async fn service(
                 parent_type: if changes { "Mutation" } else { "Query" }.into(),
                 field: text(args, "field")?.into(),
                 arguments: args["input"].clone(),
-                parent: Value::Null,
-                selection: Value::Null,
+                ..Default::default()
             };
             AuthGraph.resolve(ctx, request).await
         }

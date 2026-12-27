@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use futures::StreamExt;
-use ph_api::{Events, FieldRequest, Refusal, Subgraph};
+use ph_api::{Events, FieldRequest, OperationKind, Refusal, Subgraph};
 use ph_processors::{FactoryHost, HandlerFailed};
 use ph_rt::{
     duty::{Budget, Changes, Duty, Next},
@@ -90,7 +90,7 @@ impl Subgraph for NodeGraph {
         true
     }
     async fn resolve(&self, ctx: &RequestContext, field: FieldRequest) -> Result<Value> {
-        let write = field.parent_type == "Mutation";
+        let write = field.operation == OperationKind::Mutation;
         let request = json!({"method":"resolve","field":field,"headers":**ctx.headers(),
             "pluginGraph":self.attached.then_some(&self.name)});
         let (worker, ctx) = (self.worker.clone(), ctx.clone());

@@ -1,10 +1,13 @@
 //! What callers may see and do after the answer of a commit was lost.
 use crate::common;
 use crate::outage;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use outage::Outage;
-use ph_api::{Host, Identity};
+use ph_api::{
+    ApiBuilder, FieldRequest, Host, Identity, ModelGraph, RequestContext, Subgraph, Value,
+    async_trait, json,
+};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
@@ -110,6 +113,51 @@ async fn a_new_document_appears_with_its_owner_after_a_lost_answer() -> Result<(
     let stored = host.authorization()?;
     assert!(stored.can_manage(id, Some(OWNER)));
     assert!(!stored.can_manage(id, Some(GUEST)));
+    Ok(())
+}
+
+/// The graph of a model on a server that loses its lease after each write.
+struct Fenced(ModelGraph, Arc<Outage>);
+#[async_trait]
+impl Subgraph for Fenced {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn sdl(&self) -> &str {
+        self.0.sdl()
+    }
+    fn custom_field(&self, parent: &str, field: &str) -> bool {
+        self.0.custom_field(parent, field)
+    }
+    async fn resolve(&self, ctx: &RequestContext, request: FieldRequest) -> Result<Value> {
+        let writes = request.parent_type.ends_with("Mutations");
+        let answer = self.0.resolve(ctx, request).await;
+        self.1.fenced.fetch_or(writes, SeqCst);
+        answer
+    }
+}
+#[tokio::test]
+async fn a_finished_write_of_a_model_is_no_failure_without_the_lease() -> Result<()> {
+    let store = Outage::new();
+    let host = Host::open(
+        common::builder(ph_examples::registry()?)
+            .store(store.clone())
+            .build()?,
+    );
+    let registry = ph_examples::registry()?;
+    let model = registry.latest(ph_examples::SPRINT).context("no model")?;
+    let graph = Fenced(ModelGraph::new(model)?, store.clone());
+    let api = ApiBuilder::new(host).graph(graph)?.build()?;
+    let ask = async |query: &str| api.execute("", Identity::default(), query).await;
+    let create = r#"mutation { Sprint { createDocument(name: "Once") { name } } }"#;
+    let answer = ask(create).await?;
+    assert!(answer.errors.is_empty(), "{:?}", answer.errors);
+    let expected = json!({"Sprint": {"createDocument": {"name": "Once"}}});
+    assert_eq!(answer.data.into_json()?, expected);
+    // A read can miss something, so it is still refused.
+    let read = ask("{ Sprint { documents { items { name } } } }").await?;
+    let error = format!("{:?}", read.errors);
+    assert!(error.contains("STORE_UNAVAILABLE"), "{error}");
     Ok(())
 }
 
