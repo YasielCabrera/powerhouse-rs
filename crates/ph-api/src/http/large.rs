@@ -240,7 +240,13 @@ pub(super) async fn answer(
             }
         }
         Ok(false) => match ticket.as_ref().map_or(Ok(()), Ticket::weigh) {
-            Ok(()) => return super::asked(api, route, client, whole(headers, body.held)).await,
+            Ok(()) => {
+                let mut request = whole(headers, body.held);
+                if let Some(ticket) = ticket {
+                    request.extensions_mut().insert(ticket);
+                }
+                return super::asked(api, route, client, request).await;
+            }
             // A push with many values fits in pieces.
             Err(Full::Never(_)) => {}
             Err(full) => return full.answer(),
@@ -297,7 +303,10 @@ pub(super) async fn answer(
                     if let Err(full) = large.room.grow(&mut place, weight) {
                         return full.answer();
                     }
-                    super::asked(api, route, client, whole(headers, held.into_bytes())).await
+                    let ticket = Ticket::holding(large.room.clone(), place);
+                    let mut request = whole(headers, held.into_bytes());
+                    request.extensions_mut().insert(ticket);
+                    super::asked(api, route, client, request).await
                 }
                 Err(error) => broken(&error),
             };

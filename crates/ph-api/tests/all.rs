@@ -22,6 +22,7 @@ mod permissions;
 mod polls;
 mod query_limits;
 mod readiness;
+mod room;
 mod shared;
 mod sockets;
 mod streams;

@@ -5,7 +5,10 @@ use axum::{
 };
 use futures::{StreamExt, TryStreamExt};
 use js_sys::{Array, Reflect, Uint8Array};
-use ph_api::Peer;
+use ph_api::{
+    Peer,
+    sending::{PIECE, pieces},
+};
 use send_wrapper::SendWrapper;
 use std::io;
 use wasm_bindgen::prelude::*;
@@ -66,10 +69,11 @@ pub fn upgraded(answer: axum::response::Response, client: &JsValue) -> Result<Re
     Response::new_with_opt_str_and_init(None, &init)
 }
 
-/// The answer for the platform. A body that is not complete yet, such as an
-/// event stream, leaves in the parts in which it comes.
+/// The answer for the platform. A body that is large or not complete yet, such
+/// as an event stream, leaves in pieces. So the program has no second copy of
+/// it, and keeps its place in the memory until the client has it.
 pub async fn outgoing(answer: axum::response::Response) -> Result<Response, JsValue> {
-    let (parts, body) = answer.into_parts();
+    let (mut parts, body) = answer.into_parts();
     let init = start(&parts)?;
     // JavaScript refuses even an empty body with these.
     let bare = [
@@ -80,13 +84,14 @@ pub async fn outgoing(answer: axum::response::Response) -> Result<Response, JsVa
     if bare.contains(&parts.status) {
         return Response::new_with_opt_str_and_init(None, &init);
     }
-    if body.size_hint().exact().is_some() {
+    let size = body.size_hint().exact();
+    if size.is_some_and(|size| size <= PIECE as u64) {
         let body = to_bytes(body, usize::MAX).await;
         let body = body.map_err(|error| JsError::new(&error.to_string()))?;
         let body = Uint8Array::from(&body[..]);
         return Response::new_with_opt_buffer_source_and_init(Some(&body), &init);
     }
-    let blocks = body.into_data_stream();
+    let blocks = pieces(body, std::mem::take(&mut parts.extensions));
     let blocks = blocks
         .map_ok(|block| Uint8Array::from(&block[..]).into())
         .map_err(|error| JsError::new(&error.to_string()).into());

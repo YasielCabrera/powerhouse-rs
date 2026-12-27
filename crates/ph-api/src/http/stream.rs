@@ -213,6 +213,10 @@ fn run(
         if let Some(listening)=again{
             request=request.data(listening);
         }
+        let answer=ctx.host.answer();
+        if let Some(answer)=&answer{
+            request=request.data(answer.clone());
+        }
         let mut events=schema.execute_stream(request);
         loop{
             tokio::select!{
@@ -223,6 +227,8 @@ fn run(
                     let Some(event)=next else{break};
                     if signed&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
                     yield event;
+                    // The client has this one, because it asks for the next.
+                    if let Some(answer)=&answer{answer.clear();}
                 }
                 _=check.due(),if signed=>{
                     if let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
@@ -323,8 +329,9 @@ fn bytes(events: impl Stream<Item = Written> + Send + 'static) -> BoxStream<'sta
 }
 fn written(events: impl Stream<Item = Payload> + Send + 'static) -> impl Stream<Item = Written> {
     let events = events.map(|event| {
-        let message = serde_json::to_string(&event)
+        let message = text_of(&event)
             .unwrap_or_else(|_| r#"{"errors":[{"message":"SERIALIZATION_FAILED"}]}"#.into());
+        drop(event);
         Ok(Event::default().event("next").data(message))
     });
     events.chain(once(async {
@@ -378,7 +385,7 @@ async fn stream(
     let left = server.by_host && lasts;
     // The operation runs after the answer began, and needs its place until it
     // has a result. A subscription would keep it for ever.
-    let mut place = place.filter(|_| !lasts);
+    let place = place.filter(|_| !lasts);
     let mut response = match left.then(|| serde_json::to_string(&request)) {
         Some(Ok(text)) => {
             let mut response = Sse::new(stream::empty::<Written>()).into_response();
@@ -390,8 +397,15 @@ async fn stream(
             response
         }
         _ => {
+            if let Some(Extension(ticket)) = &place {
+                request = request.data(ticket.clone());
+            }
             let events = operation(&connection, identity, request, None);
-            let events = events.inspect(move |_| drop(place.take()));
+            let events = events.inspect(move |_| {
+                if let Some(Extension(ticket)) = &place {
+                    ticket.release();
+                }
+            });
             let events = events.take_until(server.stop.cancelled_owned());
             Sse::new(kept_alive(written(events))).into_response()
         }
@@ -478,7 +492,7 @@ async fn query(
     if let Some(server) = server {
         stream(api, route, client, server, headers, None, request).await
     } else {
-        execute(api, route, client, headers, request).await
+        execute(api, route, client, headers, None, request).await
     }
 }
 pub(super) async fn get(

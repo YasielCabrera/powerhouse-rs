@@ -3,6 +3,8 @@
 //! traverses types reachable from executable roots in introspection. Use
 //! Apollo's introspection executor for the catalog while leaving every
 //! application field, including mixed queries, with its normal resolver.
+mod scale;
+use crate::http::room::Answer;
 use crate::weight::{BAD_USER_INPUT, RESOLUTION_FAILED, VALIDATION_FAILED, refusal};
 use crate::{FieldRequest, RequestContext, Subgraph};
 use anyhow::{Result, anyhow, ensure};
@@ -108,7 +110,11 @@ struct Inspect {
     request: OnceLock<(String, Variables)>,
 }
 impl Inspect {
-    fn execute_fields(&self, name: Option<&str>) -> ServerResult<Option<(Response, bool)>> {
+    fn execute_fields(
+        &self,
+        name: Option<&str>,
+        answer: Option<&Answer>,
+    ) -> ServerResult<Option<(Response, bool)>> {
         let refuse = |code| move |message: String| refusal(message, code, None);
         let (invalid, unusable) = (refuse(VALIDATION_FAILED), refuse(BAD_USER_INPUT));
         let internal = |error: serde_json::Error| {
@@ -138,6 +144,16 @@ impl Inspect {
             .map_err(internal)?;
         let vars = coerce_variable_values(schema, op, &vars)
             .map_err(|e| unusable(e.message().to_string()))?;
+        if let Some(answer) = answer {
+            let (index, doc) = (&*self.index, &*doc);
+            let scale = scale::Scale {
+                index,
+                doc,
+                answer,
+                weight: 0,
+            };
+            scale.count(op, &vars).map_err(|full| full.error())?;
+        }
         let result =
             introspection::partial_execute(schema, &self.index.implementers, &doc, op, &vars)
                 .map_err(|e| unusable(e.message().to_string()))?;
@@ -172,7 +188,7 @@ impl Extension for Inspect {
         name: Option<&str>,
         next: NextExecute<'_>,
     ) -> Response {
-        match self.execute_fields(name) {
+        match self.execute_fields(name, ctx.data_opt()) {
             Ok(None) => next.run(ctx, name).await,
             Ok(Some((result, true))) => result,
             Ok(Some((result, false))) => {

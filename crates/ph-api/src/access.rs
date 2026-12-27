@@ -353,6 +353,11 @@ pub struct Host {
     policy_lock: Arc<tokio::sync::Mutex<()>>,
 }
 impl Host {
+    /// The place of one more answer, on a host with little memory.
+    pub(crate) fn answer(&self) -> Option<crate::Answer> {
+        let large = self.large.as_ref()?;
+        Some(crate::Answer::new(large.room.clone()))
+    }
     pub fn open(reactor: Reactor) -> Self {
         Self::new(
             reactor,
@@ -1141,6 +1146,7 @@ impl RequestContext {
         filter: &ph_sdk::OperationFilter,
     ) -> Result<Vec<ph_sdk::reactor::Row>> {
         let key = self.outline(key).await?.key();
+        let _turn = self.host.reactor.turn().await;
         self.view.operations(&key, filter).await
     }
     pub async fn operation_page(
@@ -1299,6 +1305,7 @@ impl RequestContext {
             ))
             .await?;
         }
+        let _turn = self.host.reactor.turn().await;
         let mut docs = self.view.find(filter).await?;
         self.leased()?;
         let readable = self.reader();
