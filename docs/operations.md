@@ -1636,7 +1636,7 @@ ph-rs cloud move --from https://old.example.org --to https://new.example.workers
 
 #### While the old server is closed
 
-A closed server answers queries, downloads and `/ready` as before, also after a restart, and each server with the same store does so. It starts with changed settings too, but it stores none of them. It refuses everything that changes the store, with status 421, the code `STORE_MOVED`, and the new address in `movedTo`. Its workflows, schedules and other background work stand still. The new server finishes an edit or a new document that the old one accepted before. The client then gets the code `JOB_TIMEOUT` with this reason, and must not send it again.
+A closed server answers queries, downloads and `/ready` as before, also after a restart, and each server with the same store does so. It starts with changed settings too, but it stores none of them. It refuses everything that changes the store, with status 421, the code `STORE_MOVED`, and the new address in `movedTo`. Its workflows, schedules and other background work stand still. The new server finishes an edit or a new document that the old one accepted before. The client then gets an error whose text begins with `JobTimeoutError` and says so, and it must not send the request again. If one request creates documents and also puts them into another one, the text says what the client has to look for.
 
 Plan for a short pause. On one computer, 100,000 operations with 143 MB of JSON were closed for 15 seconds, until the new server was ready. Over a network, add the time to send the compressed archive twice, from the old server to you and from you to the new one.
 
@@ -1656,7 +1656,9 @@ Add `--target-is-gone` only if nobody can ever use the new server again. You nee
 - The new server does not answer.
 - The new server is a folder, and the copy into it has begun. An empty folder is no proof, because the store can be in a copy of it.
 
-A reserved server never becomes a normal empty one. Use it for the next move, or take another `PH_SWITCHBOARD_NAME`.
+A reserved server never becomes a normal empty one. Use it for the next move from the same `--work` folder, or take another `PH_SWITCHBOARD_NAME`.
+
+If you changed the settings of the old server while it was closed, start it again after the give-up. It stored none of them.
 
 #### What does not move
 

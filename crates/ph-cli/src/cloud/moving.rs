@@ -105,6 +105,12 @@ struct Plan {
     files: Option<String>,
     archive: Option<Saved>,
 }
+impl Plan {
+    /// What the mark of the old server says about the new one.
+    fn target(&self) -> &str {
+        named(&self.to)
+    }
+}
 /// What the archive has.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -265,11 +271,12 @@ impl Source {
     async fn close(&self, plan: &Plan) -> Result<()> {
         match self {
             Self::Server(server) => {
-                let order = json!({"to": plan.address, "id": plan.id});
+                let order = json!({"to": plan.address, "id": plan.id, "target": plan.target()});
                 asked(server.call(Method::POST, PATH, &[], Some(order)).await?).map(drop)
             }
             Self::Folder(runtime, _) => {
-                moving::close(runtime.reactor(), &plan.address, &plan.id).await
+                let target = Some(plan.target());
+                moving::close(runtime.reactor(), &plan.address, &plan.id, target).await
             }
         }
     }
@@ -546,6 +553,14 @@ impl Report {
     }
 }
 
+/// The new server for the mark of the old one. A path of this computer is
+/// nothing for that.
+fn named(to: &str) -> &str {
+    match is_url(to) {
+        true => to,
+        false => moving::FOLDER,
+    }
+}
 fn is_url(place: &str) -> bool {
     place.starts_with("http://") || place.starts_with("https://")
 }
@@ -751,7 +766,7 @@ impl Move {
             (State::Open(new), _) => *new,
             (State::Waits, Some(before)) => before,
             (State::Waits, None) => bail!(
-                "the new server waits for an archive that is not of this move. Take another new server, or finish that one with `ph-rs restore --url`"
+                "the new server waits for an archive that is not of this move. Go on in the folder of that move, or take another new server. A server that waits never becomes a normal empty one"
             ),
         };
         let report = compare(old, &new);
@@ -806,7 +821,9 @@ impl Move {
             if let Target::Server(server) = target {
                 // Somebody can have given the move up in another folder. The new
                 // server then refuses this, or the old one is open below.
-                server.reserve(&work.plan.id).await?;
+                server.reserve(&work.plan.id).await.context(
+                    "the new server does not take this move. If somebody began to give it up, end that with `--give-up`, and begin a new move",
+                )?;
             }
             let mark = source.side().await?.moved;
             ensure!(
@@ -847,6 +864,10 @@ impl Move {
         };
         if side.arrived.as_ref() == Some(&work.plan.id) {
             return Ok(true);
+        }
+        // An earlier version of the server did not note the move.
+        if work.plan.step == Step::Done && side.arrived.is_none() && side.head >= saved.head {
+            return Ok(side.head > 0);
         }
         // The command ended before it could note that in a folder.
         if let Target::Folder(config) = target
@@ -919,6 +940,14 @@ impl Move {
         let Some(mark) = old.moved else {
             bail!("the old server takes changes, so there is no move to give up");
         };
+        ensure!(
+            self.target_is_gone || mark.target.as_deref().is_none_or(|own| own == named(to)),
+            "the move goes to {}, and not to {to}. Name that one with `--to`",
+            match mark.target.as_deref().unwrap_or_default() {
+                moving::FOLDER => "a folder",
+                address => address,
+            }
+        );
         self.agreed(&format!(
             "The old server takes changes again, and {} never gets its store with this move. Go on?",
             work.plan.to

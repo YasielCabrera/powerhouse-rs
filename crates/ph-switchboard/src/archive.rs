@@ -20,11 +20,11 @@ use futures::{SinkExt, StreamExt, channel::mpsc, stream};
 use ph_api::{Host, RequestContext};
 use ph_rt::{async_trait, time::timeout};
 use ph_store::{
-    Commit, Moved, StoreError,
+    Commit, Moved, Moves, StoreError,
     archive::{Header, Writer},
 };
 use ph_wire::Fault;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -195,13 +195,18 @@ fn named(ask: Named) -> Result<String> {
     id.ok_or_else(|| Fault::BAD_USER_INPUT.because("name the `move`").into())
 }
 fn given_up() -> Response {
-    let message = "This server does not wait for this move. Somebody gave the move up, or the server waits for another one. Run `ph-rs cloud move` again.";
+    let message = "This server does not wait for this move. Somebody gave the move up, or the server waits for another one.";
     conflict(message, json!({"code": "MOVE_GIVEN_UP"}))
 }
 /// The new server has the store, so nobody may open the old one.
 fn arrived() -> Response {
     let message = "This server has the store of the move already.";
     conflict(message, json!({"code": "MOVE_ARRIVED"}))
+}
+/// An earlier version did not note which move brought a store.
+fn has_data() -> Response {
+    let message = "This server has data already, so it can have the store of the move.";
+    conflict(message, json!({"code": "MOVE_NOT_KNOWN"}))
 }
 
 /// This server has a store. If it has nothing in it yet, the next start of the
@@ -229,7 +234,7 @@ async fn reserve(State(route): State<Route>, ask: Named, headers: HeaderMap) -> 
         {
             return Ok(arrived());
         }
-        if Moved::is_refused(store.as_ref(), &id).await? {
+        if Moves::read(store.as_ref()).await?.1.refused.contains(&id) {
             return Ok(given_up());
         }
         Ok(restart(&route, &caller).await)
@@ -241,14 +246,19 @@ async fn cancel(State(route): State<Route>, ask: Named, headers: HeaderMap) -> R
         operator(&route.host, &headers).await?;
         let id = named(ask)?;
         let store = route.host.reactor.store();
-        if Moved::arrived(store.as_ref())
-            .await?
-            .is_some_and(|own| own == id)
-        {
+        let own = Moved::arrived(store.as_ref()).await?;
+        if own.as_ref() == Some(&id) {
             return Ok(arrived());
         }
+        if own.is_some() || store.head().await? > 0 {
+            return Ok(has_data());
+        }
         // The request that reserves the server can still be on its way.
-        ph_rt::sendable(store.commit(Commit::default().refuse_move(&id).clone())).await?;
+        let (revision, mut moves) = Moves::read(store.as_ref()).await?;
+        moves.refuse(&id);
+        let mut batch = Commit::default();
+        batch.moves_of_new(revision, &moves);
+        ph_rt::sendable(store.commit(batch)).await?;
         anyhow::Ok(Json(json!({"cancelled": id})).into_response())
     };
     work.await.unwrap_or_else(|error| refused(&error))
@@ -328,34 +338,16 @@ pub trait Fill: Send + Sync {
         digest: &str,
         part: Bytes,
     ) -> Result<Option<Filled>>;
-    /// The move that this store waits for.
-    async fn bound(&self) -> Result<Option<Bound>>;
-    /// Change that, unless the store is complete or a part is on its way.
-    async fn bind(&self, bound: Bound) -> Result<Binding>;
-}
-/// Which archives a new store takes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Bound {
-    /// Only the one of this move.
-    Waits(String),
-    /// Any one except that of this move.
-    GivenUp(String),
-}
-impl Bound {
-    /// Whether the store takes an archive for this move, or for none.
-    pub fn admits(own: Option<&Self>, id: Option<&str>) -> bool {
-        match (own, id) {
-            (Some(Self::Waits(own)), Some(id)) => own == id,
-            (Some(Self::Waits(_)), None) | (_, Some(_)) => false,
-            (_, None) => true,
-        }
-    }
+    /// The moves that this store takes.
+    async fn moves(&self) -> Result<Moves>;
+    /// Wait for this move, or refuse it for good, unless the store is complete
+    /// or a part is on its way.
+    async fn bind(&self, id: &str, wait: bool) -> Result<Binding>;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Binding {
     Bound,
-    /// It waits for a move that somebody gave up. Nothing changed.
+    /// Somebody gave this move up. Nothing changed.
     GivenUp,
     Complete,
     Busy,
@@ -460,12 +452,7 @@ async fn bind(state: Filling, ask: Named, headers: HeaderMap, wait: bool) -> Res
     let work = async {
         operator(&state.host, &headers).await?;
         let id = named(ask)?;
-        let bound = if wait {
-            Bound::Waits(id)
-        } else {
-            Bound::GivenUp(id)
-        };
-        Ok(match ph_rt::sendable(state.fill.bind(bound)).await? {
+        Ok(match ph_rt::sendable(state.fill.bind(&id, wait)).await? {
             Binding::Bound => position(&state, ph_rt::sendable(state.fill.filled()).await?),
             Binding::GivenUp => given_up(),
             Binding::Complete => arrived(),
@@ -519,8 +506,8 @@ async fn part(
         }
     };
     let work = async {
-        let bound = ph_rt::sendable(state.fill.bound()).await?;
-        if !Bound::admits(bound.as_ref(), at.id.as_deref()) {
+        let moves = ph_rt::sendable(state.fill.moves()).await?;
+        if !moves.admits(at.id.as_deref()) {
             return Ok(None);
         }
         let Some((part, _turn)) = body else {

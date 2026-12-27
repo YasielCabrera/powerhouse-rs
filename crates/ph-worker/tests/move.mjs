@@ -147,6 +147,8 @@ function isDone({ status, data, errors }) {
   const [{ message, extensions }] = errors;
   // The job was stored before the end, so the new server has it.
   if (/store of this server moved .* finishes it/.test(message)) return true;
+  // Only for a document in a drive, which needs two jobs.
+  if (/send only what is missing/.test(message)) return undefined;
   assert.deepEqual([status, extensions.code], [421, "STORE_MOVED"], message);
   assert.equal(extensions.movedTo, PUBLIC);
   return false;
@@ -273,11 +275,14 @@ await renown(async (url, address, _, { first, second }) => {
             // And one creates documents.
             const folder = await old.drive();
             const made = [];
+            const parts = new Set();
             const author = (async () => {
               for (let n = 0; !ends; n++) {
                 const name = `New ${n}`;
                 const answer = await old.ask(CREATE, { parent: folder, name });
-                if (isDone(answer)) made.push(name);
+                const done = isDone(answer);
+                if (done) made.push(name);
+                if (done === undefined) parts.add(name);
               }
             })();
             const work = join(old.disk, "move");
@@ -317,9 +322,10 @@ await renown(async (url, address, _, { first, second }) => {
             }
 
             assert(made.length > 0);
-            const all = async () => (await created(worker)).length;
-            await until("all", async () => (await all()) >= made.length);
-            assert.deepEqual(await created(worker), made.sort());
+            const all = async () =>
+              (await created(worker)).filter((name) => !parts.has(name));
+            await until("all", async () => (await all()).length >= made.length);
+            assert.deepEqual(await all(), made.sort());
 
             // The old server reads, and takes nothing, also after a start with
             // other settings.
@@ -413,6 +419,14 @@ await renown(async (url, address, _, { first, second }) => {
               }),
               /--target-is-gone/,
             );
+            // An address that never had the store proves nothing either.
+            const wrong = join(last.disk, "wrong");
+            await assert.rejects(
+              command(moving(worker.url, PUBLIC, wrong, "--give-up"), {
+                token,
+              }),
+              /the move goes to a folder/,
+            );
             assert((await worker.json(ROUTE)).moved);
             downloads.clear();
             peers.target = last;
@@ -497,7 +511,15 @@ await renown(async (url, address, _, { first, second }) => {
                 }
                 end = Infinity;
                 const other = join(old.disk, "other");
-                await command(moving(from.url, to.url, other, "--give-up"), {
+                // Another new server knows nothing about this move.
+                await assert.rejects(
+                  command(moving(from.url, PUBLIC, other, "--give-up"), {
+                    token,
+                  }),
+                  /the move goes to/,
+                );
+                const real = join(old.disk, "real");
+                await command(moving(from.url, to.url, real, "--give-up"), {
                   token,
                 });
                 await old.edit(ids[0], "Open once more");
@@ -625,6 +647,11 @@ await renown(async (url, address, _, { first, second }) => {
         assert.equal(stops.length, 1);
         assert.match(stops[0], /has data already[^]*only after the move/);
         await assert.rejects(command(to, { token }), /has data already/);
+        // An earlier version did not note which move brought a store, so data
+        // is a reason to refuse.
+        const path = "/operator/archive?move=any";
+        const answer = await worker.fetch(path, { method: "DELETE" });
+        assert.equal(answer.status, 409);
         // Nothing happened to the two.
         assert.equal((await old.json(ROUTE)).moved, null);
         await worker.edit(await worker.create(), "Open");

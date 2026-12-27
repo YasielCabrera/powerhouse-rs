@@ -26,7 +26,7 @@ use async_trait::async_trait;
 pub use layout::Layout;
 pub use lease::{Lease, acquire as acquire_lease, stored as stored_lease};
 pub use memory::MemoryStore;
-pub use moved::Moved;
+pub use moved::{Moved, Moves};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{

@@ -5,9 +5,8 @@
 //! means.
 
 use crate::{
-    Commit, Deleted, Entry, Event, Keys, Layout, Receipt, Record, Result, StoreError, StoredRecord,
-    Stream, Visitor,
-    layout::{self, UNNOTED},
+    Commit, Deleted, Entry, Event, Keys, Layout, Moves, Receipt, Record, Result, StoreError,
+    StoredRecord, Stream, Visitor, layout, moved,
     transfer::{Checks, IMPORT, Line, PAGE, Page, ROW, Room, Text},
     validation,
 };
@@ -366,6 +365,8 @@ fn prefix_end(prefix: &str) -> Option<String> {
 /// What a closed store adds to the version of its tables, see [`crate::Moved`].
 /// So a program that knows no such mark refuses the store.
 const CLOSED: i64 = 1_000_000;
+/// The last form whose stores do not have the record of [`Layout`].
+const UNNOTED: i64 = 6;
 /// The version of the tables, and whether the store is closed.
 pub(crate) fn form(version: i64) -> (i64, bool) {
     match version >= CLOSED {
@@ -1541,7 +1542,11 @@ async fn append<S: Session>(s: &mut S, events: &[Event<Text>]) -> Result<()> {
 /// rows left.
 pub(crate) async fn finish<S: Session>(s: &mut S, checks: &Checks, head: u64) -> Result<()> {
     checks.end(head)?;
-    forget(s, &[(IMPORT, IMPORT), (IMPORT, BOUND)]).await?;
+    let moves = get(s, moved::NAMESPACE, moved::MOVES).await?.value;
+    forget(s, &[(IMPORT, IMPORT), (moved::NAMESPACE, moved::MOVES)]).await?;
+    if let Some(id) = Moves::of(moves)?.waits {
+        write_mark(s, moved::ARRIVED, 0, id.into()).await?;
+    }
     s.rows(Statement::fixed(
         "UPDATE ph_store_clock SET head=$1, version=$2 WHERE singleton=1",
         [
@@ -1558,25 +1563,46 @@ pub(crate) async fn finish<S: Session>(s: &mut S, checks: &Checks, head: u64) ->
     }
 }
 
-/// The move that an unfinished store waits for, beside the place of the import.
-pub(crate) const BOUND: &str = "move";
-/// Keep the place of an import, or what it waits for.
+/// Keep the place of an import.
 #[cfg(feature = "embedded")]
-pub(crate) async fn keep<S: Session>(s: &mut S, key: &str, place: &Value) -> Result<()> {
+pub(crate) async fn keep<S: Session>(s: &mut S, place: &Value) -> Result<()> {
     let record = StoredRecord {
         namespace: IMPORT.into(),
-        key: key.into(),
+        key: IMPORT.into(),
         revision: 1,
         value: Some(place),
     };
     write_rows::<S, &Value>(s, &[record], &[], &[], None).await
 }
 #[cfg(feature = "embedded")]
-pub(crate) async fn kept<S: Session>(s: &mut S, key: &str) -> Result<Option<Value>> {
+pub(crate) async fn kept<S: Session>(s: &mut S) -> Result<Option<Value>> {
     if head_row(s, false).await?.int(1)? != importing::<S>() {
         return Ok(None);
     }
-    Ok(get(s, IMPORT, key).await?.value)
+    Ok(get(s, IMPORT, IMPORT).await?.value)
+}
+/// The moves of a store that waits for an archive. An earlier version of this
+/// program can have closed it.
+#[cfg(feature = "embedded")]
+pub(crate) async fn moves<S: Session>(s: &mut S) -> Result<Option<Moves>> {
+    if head_row(s, false).await?.int(1)? >= 0 {
+        return Ok(None);
+    }
+    Moves::of(get(s, moved::NAMESPACE, moved::MOVES).await?.value).map(Some)
+}
+#[cfg(feature = "embedded")]
+pub(crate) async fn set_moves<S: Session>(s: &mut S, moves: &Moves) -> Result<()> {
+    let revision = get(s, moved::NAMESPACE, moved::MOVES).await?.revision;
+    write_mark(s, moved::MOVES, revision, serde_json::json!(moves)).await
+}
+async fn write_mark<S: Session>(s: &mut S, key: &str, revision: u64, value: Value) -> Result<()> {
+    let record = StoredRecord {
+        namespace: moved::NAMESPACE.into(),
+        key: key.into(),
+        revision: revision + 1,
+        value: Some(value),
+    };
+    write_rows::<S, Value>(s, &[record], &[], &[], None).await
 }
 /// Close a store that has nothing except records in these namespaces.
 #[cfg(feature = "embedded")]
@@ -1629,7 +1655,7 @@ async fn version<S: Session>(s: &mut S, version: i64) -> Result<()> {
     .map(drop)
 }
 /// Delete some of the rows that such an import left. Returns whether there
-/// were any.
+/// were any. The moves of the store stay.
 #[cfg(feature = "embedded")]
 pub(crate) async fn clear<S: Session>(s: &mut S) -> Result<bool> {
     let mut found = false;
@@ -1637,7 +1663,8 @@ pub(crate) async fn clear<S: Session>(s: &mut S) -> Result<bool> {
         "DELETE FROM ph_store_events WHERE ordinal IN
          (SELECT ordinal FROM ph_store_events LIMIT 500) RETURNING 1",
         "DELETE FROM ph_store_kv WHERE (namespace,entry_key) IN
-         (SELECT namespace,entry_key FROM ph_store_kv LIMIT 500) RETURNING 1",
+         (SELECT namespace,entry_key FROM ph_store_kv
+          WHERE namespace<>'runtime.moved' OR entry_key<>'new' LIMIT 500) RETURNING 1",
         "DELETE FROM ph_store_purges WHERE document_id IN
          (SELECT document_id FROM ph_store_purges LIMIT 500) RETURNING 1",
     ] {

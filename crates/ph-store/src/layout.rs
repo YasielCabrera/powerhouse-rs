@@ -1,5 +1,5 @@
 //! What a store says about its own form, after a migration that came later than
-//! [`UNNOTED`]. The number of the form is in the clock of the store, and every
+//! form 6. The number of the form is in the clock of the store, and every
 //! program compares it with its own.
 //!
 //! A quick migration is complete after its script. A slow one only prepares:
@@ -12,8 +12,6 @@ use std::collections::BTreeSet;
 
 pub(crate) const NAMESPACE: &str = "runtime.layout";
 pub(crate) const KEY: &str = "store";
-/// The last form whose stores do not have this record.
-pub(crate) const UNNOTED: i64 = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

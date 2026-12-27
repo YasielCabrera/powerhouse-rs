@@ -3,7 +3,7 @@
 use crate::{common, host::Host};
 
 use ph_store::{
-    Commit, Import, Keys, Layout, MemoryStore, Result, Store, StoreError,
+    Commit, Import, Keys, Layout, MemoryStore, Moved, Moves, Result, Store, StoreError,
     embedded::{Cell, EmbeddedStore, Param, Sql},
     sql::{Migration, SQLITE_MIGRATIONS},
     transfer::copy,
@@ -231,6 +231,64 @@ async fn a_later_version_is_refused_and_kept() -> Result<()> {
     Ok(())
 }
 
+/// A new store waits for one move, and never forgets one that somebody gave up.
+#[tokio::test]
+async fn a_new_store_takes_only_the_move_that_it_waits_for() -> Result<()> {
+    let (_, source) = open().await;
+    let mut batch = Commit::default();
+    batch.put("records", "a", json!(1));
+    source.commit(batch).await?;
+
+    let (host, store) = open().await;
+    let (revision, mut moves) = Moves::read(store.as_ref()).await?;
+    assert!(moves.admits(None) && !moves.admits(Some("one")));
+    moves.refuse("one");
+    let mut batch = Commit::default();
+    store
+        .commit(batch.moves_of_new(revision, &moves).clone())
+        .await?;
+    assert_eq!(store.import_moves().await?, None);
+    store.give_up(&["runtime.moved"]).await?;
+
+    let set = async |id: &str, wait: bool| {
+        let store = EmbeddedStore::unfinished(host.clone());
+        let mut moves = store.import_moves().await?.expect("an unfinished store");
+        let takes = !wait || moves.wait(id);
+        if !wait {
+            moves.refuse(id);
+        }
+        store.set_import_moves(&moves).await?;
+        Ok::<_, StoreError>((takes, moves))
+    };
+    assert!(!set("one", true).await?.0);
+    assert!(set("two", true).await?.0);
+    assert!(!set("two", false).await?.1.admits(Some("two")));
+    // A later one changes nothing for the two before it, also after a later
+    // version of the program came.
+    assert!(set("three", true).await?.0);
+    host.change("UPDATE ph_store_clock SET version=version+1");
+    assert!(!set("one", true).await?.0 && !set("two", true).await?.0);
+    let (_, moves) = set("three", true).await?;
+    assert!(moves.admits(Some("three")) && !moves.admits(None));
+    host.change("UPDATE ph_store_clock SET version=version-1");
+
+    // The parts of an earlier import go, and the moves stay.
+    let store = EmbeddedStore::unfinished(host.clone());
+    let mut export = source.begin_export().await?;
+    let mut import = store.start_import().await?;
+    assert_eq!(store.import_moves().await?, Some(moves));
+    let page = export.next().await?;
+    import.add(page.lines).await?;
+    Box::new(import)
+        .finish(page.head.expect("one page"))
+        .await?;
+    let store = EmbeddedStore::open(host)?;
+    assert_eq!(Moved::arrived(&store).await?.as_deref(), Some("three"));
+    assert_eq!(Moves::read(&store).await?.1, Moves::default());
+    assert_eq!(store.export().await?, source.export().await?);
+    Ok(())
+}
+
 /// The program after the present one. The present one can still read a store
 /// after its first change, and not after the second one.
 #[derive(Clone)]
@@ -393,6 +451,7 @@ async fn an_earlier_version_of_a_moved_store_stays_closed() -> Result<()> {
         to: "https://new.example".into(),
         id: "move".into(),
         at: 1,
+        target: None,
     });
     store.commit(batch).await?;
     assert_eq!(store.moved_to().as_deref(), Some("https://new.example"));

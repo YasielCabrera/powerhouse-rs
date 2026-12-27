@@ -33,10 +33,10 @@ async fn a_moved_server_reads_and_names_the_new_one() -> Result<()> {
     assert_eq!(status, 200);
     let id = &made["data"]["Sprint"]["createDocument"]["id"];
     let reactor = server.app.runtime.reactor();
-    moving::close(reactor, NEW, "one").await?;
+    moving::close(reactor, NEW, "one", None).await?;
     // The same command runs again, and another one does not take over.
-    moving::close(reactor, NEW, "one").await?;
-    assert!(moving::close(reactor, NEW, "two").await.is_err());
+    moving::close(reactor, NEW, "one", None).await?;
+    assert!(moving::close(reactor, NEW, "two", None).await.is_err());
 
     let moved = |(status, body): (u16, Value), expected: u16| {
         let error = &body["errors"][0]["extensions"];
