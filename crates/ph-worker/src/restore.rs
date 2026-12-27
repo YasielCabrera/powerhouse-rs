@@ -12,14 +12,14 @@ use ph_identity::foreign_account;
 use ph_rt::time::Instant;
 use ph_runtime::{Runtime, SigningKeys};
 use ph_store::{
-    Import, MemoryStore, Moved,
+    Import, MemoryStore, Moves,
     archive::{Place, Reader},
     embedded::EmbeddedStore,
 };
 use ph_store_object::{DurableObjectStorage, ObjectDatabase, ObjectStore};
 use ph_switchboard::{
     Embedded, Parts, Services, Variables,
-    archive::{Binding, Bound, Fill, Filled, GiveUp, filling},
+    archive::{Binding, Fill, Filled, GiveUp, filling},
 };
 use ph_sync::SyncManager;
 use send_wrapper::SendWrapper;
@@ -197,26 +197,23 @@ impl Fill for Archive {
     async fn filled(&self) -> Result<Filled> {
         Ok(self.at(self.place().await?.as_ref()))
     }
-    async fn bound(&self) -> Result<Option<Bound>> {
-        let bound = self.store.import_bound().await?;
-        Ok(bound.map(serde_json::from_value).transpose()?)
+    async fn moves(&self) -> Result<Moves> {
+        Ok(self.store.import_moves().await?.unwrap_or_default())
     }
-    async fn bind(&self, bound: Bound) -> Result<Binding> {
+    async fn bind(&self, id: &str, wait: bool) -> Result<Binding> {
         let Ok(_turn) = self.turn.try_lock() else {
             return Ok(Binding::Busy);
         };
         if self.head.get().is_some() {
             return Ok(Binding::Complete);
         }
-        let before = self.bound().await?;
-        if let (Some(Bound::GivenUp(old)), Bound::Waits(new)) = (&before, &bound)
-            && old == new
-        {
-            return Ok(Binding::GivenUp);
+        let mut moves = self.moves().await?;
+        match wait {
+            true if !moves.wait(id) => return Ok(Binding::GivenUp),
+            true => {}
+            false => moves.refuse(id),
         }
-        self.store
-            .bind_import(&serde_json::to_value(bound)?)
-            .await?;
+        self.store.set_import_moves(&moves).await?;
         Ok(Binding::Bound)
     }
     async fn add(
@@ -244,8 +241,7 @@ impl Fill for Archive {
             }
         };
         // It could change while the bytes came.
-        let bound = self.bound().await?;
-        if !Bound::admits(bound.as_ref(), id) {
+        if !self.moves().await?.admits(id) {
             return Ok(None);
         }
         // Before the import, because something else must not delete an earlier
@@ -256,15 +252,7 @@ impl Fill for Archive {
                 let found = self.store.continue_import().await?;
                 found.context("the place in the archive is gone")?.0
             }
-            None => {
-                let import = self.store.start_import().await?;
-                if let Some(bound) = &bound {
-                    self.store
-                        .bind_import(&serde_json::to_value(bound)?)
-                        .await?;
-                }
-                import
-            }
+            None => self.store.start_import().await?,
         };
         while !reader.is_ended() {
             // Each page is a transaction, and the store lets others go on between
@@ -276,9 +264,6 @@ impl Fill for Archive {
             if let Some(head) = page.head {
                 if let Some(line) = foreign_account(&self.store, &self.identity).await? {
                     import.add(vec![line]).await?;
-                }
-                if let Some(Bound::Waits(id)) = &bound {
-                    import.add(vec![Moved::arrival(id)]).await?;
                 }
                 let filled = self.at(Some(&reader.place()));
                 Box::new(import).finish(head).await?;

@@ -295,6 +295,7 @@ mod tests {
             changed: false,
         };
         let vault = Vault {
+            unknown: false,
             store: Arc::new(MemoryStore::default()),
             keys: Arc::new(keys.into()),
         };

@@ -496,6 +496,7 @@ async fn a_moved_store_only_reads(a: &dyn Store, b: &dyn Store) -> Result<()> {
         to: "https://new.example".into(),
         id: "move-1".into(),
         at: 1,
+        target: None,
     };
     let before = a.export().await?;
     let mut close = Commit::default();

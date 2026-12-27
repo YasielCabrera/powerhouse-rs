@@ -152,6 +152,7 @@ async fn a_moved_store_takes_changes_from_no_instance() -> Result<()> {
         to: "https://new.example".into(),
         id: "move".into(),
         at: 1,
+        target: None,
     });
     nodes[0].store().commit(close).await?;
     let refused = nodes[1].reactor().submit(&key, goal("Late")).await;

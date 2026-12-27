@@ -22,11 +22,11 @@ mod old;
 
 pub use crate::engine::Param;
 use crate::{
-    AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Moved, Receipt, Record, Result,
-    Space, Store, StoreError, Stream, Visitor, at_once,
+    AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Moved, Moves, Receipt, Record,
+    Result, Space, Store, StoreError, Stream, Visitor, at_once,
     engine::{self, Dialect, Migration, Reading, Row, SQLITE_MIGRATIONS, Session, Statement},
     segments::{Files, Segments},
-    transfer::{Checks, IMPORT, Line, Page},
+    transfer::{Checks, Line, Page},
     validation,
 };
 use async_trait::async_trait;
@@ -172,25 +172,25 @@ impl<S: Sql> EmbeddedStore<S> {
     }
     /// The last note of the import that did not end, if it left one.
     pub async fn import_note(&self) -> Result<Option<Value>> {
-        let kept = at_once(engine::kept(&mut self.session().await, IMPORT))?;
+        let kept = at_once(engine::kept(&mut self.session().await))?;
         let kept = kept.map(serde_json::from_value::<Kept>).transpose();
         let kept = kept.map_err(|e| StoreError::Backend(format!("invalid place: {e}")))?;
         Ok(kept.map(|kept| kept.note))
     }
-    /// What this unfinished store waits for, see [`Self::bind_import`].
-    pub async fn import_bound(&self) -> Result<Option<Value>> {
-        at_once(engine::kept(&mut self.session().await, engine::BOUND))
+    /// Which moves this unfinished store takes. `None` if it is complete.
+    pub async fn import_moves(&self) -> Result<Option<Moves>> {
+        at_once(engine::moves(&mut self.session().await))
     }
-    /// Note what this unfinished store waits for. [`Self::start_import`] forgets
-    /// it, and so does the end of the import.
-    pub async fn bind_import(&self, value: &Value) -> Result<()> {
+    /// The end of the import turns the move that it waits for into
+    /// [`crate::Moved::arrived`].
+    pub async fn set_import_moves(&self, moves: &Moves) -> Result<()> {
         let mut session = self.session().await;
-        self.transaction(|| at_once(engine::keep(&mut session, engine::BOUND, value)))
+        self.transaction(|| at_once(engine::set_moves(&mut session, moves)))
     }
     /// Go on with the import that did not end, after the lines before its last
     /// note. No earlier [`Importing`] can write after this.
     pub async fn continue_import(&self) -> Result<Option<(Importing<'_, S>, Value)>> {
-        let kept = at_once(engine::kept(&mut self.session().await, IMPORT))?;
+        let kept = at_once(engine::kept(&mut self.session().await))?;
         let Some(kept) = kept else {
             return Ok(None);
         };
@@ -663,7 +663,7 @@ impl<'a, S: Sql> Importing<'a, S> {
                     };
                     let kept = serde_json::to_value(kept);
                     let kept = kept.map_err(|e| StoreError::Backend(e.to_string()))?;
-                    engine::keep(&mut session, IMPORT, &kept).await?;
+                    engine::keep(&mut session, &kept).await?;
                 }
                 Ok(())
             })

@@ -215,13 +215,14 @@ impl Heads {
 
 /// Close the store of this reactor for every change, in this process and in
 /// each other one. A second call for the same move does nothing.
-pub async fn close(reactor: &Reactor, to: &str, id: &str) -> Result<()> {
+pub async fn close(reactor: &Reactor, to: &str, id: &str, target: Option<&str>) -> Result<()> {
     let store = reactor.store();
     reactor.settle_writes(WRITES).await;
     let mark = Moved {
         to: to.into(),
         id: id.into(),
         at: store.now_ms().await?,
+        target: target.map(str::to_owned),
     };
     let mut batch = Commit::default();
     batch.close(&mark);
@@ -334,12 +335,18 @@ async fn tell(
     answer(work.await)
 }
 
+/// The target of a move into a folder. The path would say nothing on another
+/// computer, and the mark can be public.
+pub const FOLDER: &str = "folder";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Order {
     /// The address of the new server.
     to: Option<String>,
     id: String,
+    /// The one that it has during the move, or [`FOLDER`].
+    target: Option<String>,
 }
 async fn begin(State(route): State<Route>, headers: HeaderMap, body: String) -> Response {
     let work = async {
@@ -348,6 +355,13 @@ async fn begin(State(route): State<Route>, headers: HeaderMap, body: String) -> 
         let to = order.to.filter(|to| is_address(to)).context(
             Fault::BAD_USER_INPUT.because("`to` has the http or https address of the new server"),
         )?;
+        let target = order.target.as_deref();
+        ensure!(
+            target.is_none_or(|target| target == FOLDER || is_address(target)),
+            Fault::BAD_USER_INPUT.because(
+                "`target` has the http or https address of the new server, or it is `folder`"
+            )
+        );
         ensure!(
             !describe(&route.host.reactor, &route.fixed)
                 .await?
@@ -355,7 +369,7 @@ async fn begin(State(route): State<Route>, headers: HeaderMap, body: String) -> 
             Fault::BAD_USER_INPUT.because("a key of this server is being replaced. End that first")
         );
         tracing::info!(target: crate::LOG, account = crate::archive::name(&caller), "an administrator closes the store");
-        ph_rt::sendable(close(&route.host.reactor, &to, &order.id)).await?;
+        ph_rt::sendable(close(&route.host.reactor, &to, &order.id, target)).await?;
         Ok(private(describe(&route.host.reactor, &route.fixed).await?))
     };
     answer(work.await)

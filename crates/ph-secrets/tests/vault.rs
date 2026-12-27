@@ -1,6 +1,6 @@
 use anyhow::Result;
 use ph_secrets::{MasterKey, Status, Vault, parse_ref};
-use ph_store::{Commit, MemoryStore, Store};
+use ph_store::{Commit, MemoryStore, Moved, Store};
 use std::sync::Arc;
 
 #[tokio::test]
@@ -127,5 +127,33 @@ async fn one_host_setting_across_writers() -> Result<()> {
     assert!(vault.get(&a.reference, None).await.is_err());
     let b = vault.set(label, Some("replaced"), None).await?.unwrap();
     assert_ne!(b.reference, a.reference);
+    Ok(())
+}
+
+/// A server on a closed store starts with its first key. After the way back,
+/// the first secret also tells the store about the key.
+#[tokio::test]
+async fn a_closed_store_learns_the_key_with_the_first_secret() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let mut close = Commit::default();
+    close.close(&Moved {
+        to: "https://new.example".into(),
+        id: "one".into(),
+        at: 1,
+        target: None,
+    });
+    store.commit(close).await?;
+    let folder = tempfile::tempdir()?;
+    let key = || MasterKey::file(folder.path().join("key"));
+    let vault = Vault::open(store.clone(), key()?).await?;
+    let refused = vault.create(None, None, None, "a").await.err();
+    assert!(refused.is_some());
+    store.commit(Commit::default().reopen().clone()).await?;
+    let stat = vault.create(Some("doc"), None, None, "a").await?;
+    vault.create(Some("doc"), None, None, "b").await?;
+    let vault = Vault::open(store.clone(), key()?).await?;
+    assert_eq!(vault.get(&stat.reference, Some("doc")).await?.expose(), "a");
+    let other = MasterKey::file(folder.path().join("other"))?;
+    assert!(Vault::open(store, other).await.is_err());
     Ok(())
 }

@@ -162,6 +162,9 @@ pub struct Vault {
     store: Arc<dyn Store>,
     /// All clones change together.
     keys: Arc<RwLock<Keys>>,
+    /// The store was closed at the start, so it does not know the key. The
+    /// first secret after that tells it.
+    unknown: bool,
 }
 impl Vault {
     fn keys(&self) -> Keys {
@@ -211,6 +214,7 @@ impl Vault {
                 Err(e) => return Err(e.into()),
             }
         }
+        let unknown = first.is_some();
         let check = store.get(CHECK, "master").await?.value.or(first);
         let check = check.context("workflow key missing")?;
         let check = check.as_str().context("invalid workflow key metadata")?;
@@ -231,6 +235,7 @@ impl Vault {
         Ok(Self {
             store,
             keys: Arc::new(keys.into()),
+            unknown,
         })
     }
     fn stage(
@@ -245,6 +250,9 @@ impl Vault {
         let enc = value
             .map(|text| self.keys().current.seal(text, &context))
             .transpose()?;
+        if self.unknown {
+            changes.put(CHECK, "master", json!(self.keys().current.check()));
+        }
         changes.guard(RECORDS, id, revision).put(
             RECORDS,
             id,

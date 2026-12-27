@@ -337,30 +337,44 @@ impl Publisher {
                 .to_owned();
             let secret = client["client_secret"].as_str().filter(|s| !s.is_empty());
             let label = format!("oauth-app:{id}:{kind}");
-            if let Some(secret) = secret {
-                if vault
-                    .setting(&label)
-                    .await?
-                    .as_ref()
-                    .is_none_or(|(_, s)| s.expose() != secret)
-                {
-                    vault.set(&label, Some(secret), None).await?;
-                }
-            } else {
-                ensure!(kind == "desktop", "web OAuth client requires a secret");
-                vault.set(&label, None, None).await?;
-            }
             let client = Client {
                 client_id,
-                label: secret.map(|_| label),
+                label: secret.map(|_| label.clone()),
             };
-            if let Some(store) = kept {
-                let (found, client) = (store.get(KEPT, &key).await?.value, json!(client));
-                if found.as_ref() != Some(&client) {
-                    let mut commit = Commit::default();
-                    commit.put(KEPT, &key, client);
-                    store.commit(commit).await?;
+            let store = async {
+                if let Some(secret) = secret {
+                    if vault
+                        .setting(&label)
+                        .await?
+                        .as_ref()
+                        .is_none_or(|(_, s)| s.expose() != secret)
+                    {
+                        vault.set(&label, Some(secret), None).await?;
+                    }
+                } else {
+                    ensure!(kind == "desktop", "web OAuth client requires a secret");
+                    vault.set(&label, None, None).await?;
                 }
+                if let Some(store) = kept {
+                    let (found, client) = (store.get(KEPT, &key).await?.value, json!(client));
+                    if found.as_ref() != Some(&client) {
+                        let mut commit = Commit::default();
+                        commit.put(KEPT, &key, client);
+                        store.commit(commit).await?;
+                    }
+                }
+                anyhow::Ok(())
+            };
+            match store.await {
+                // The store moved, so it takes no secret, and nobody connects
+                // here. The start after a way back does this again.
+                Err(error) if matches!(error.downcast_ref(), Some(StoreError::Moved(_))) => {
+                    tracing::warn!(
+                        "the OAuth client {key} is not stored, because the store of this server moved"
+                    );
+                    return Ok(None);
+                }
+                stored => stored?,
             }
             Ok(Some(client))
         }
@@ -467,6 +481,20 @@ mod tests {
         assert_eq!(secret.expose(), "hidden-value");
         let kept = store.get(KEPT, "mail:web").await?.value;
         assert!(!kept.context("no record")?.to_string().contains("hidden"));
+        // A store that moved takes no other client, and the server starts.
+        let client = json!({"web":{"client_id":"two","client_secret":"another-value"}});
+        std::fs::write(&file, client.to_string())?;
+        let mut close = Commit::default();
+        close.close(&ph_store::Moved {
+            to: "https://new.example".into(),
+            id: "one".into(),
+            at: 1,
+            target: None,
+        });
+        store.commit(close).await?;
+        let publisher = load(true).await?;
+        let found = publisher.registration(&callback, "https://mail.example/token");
+        assert!(found.is_none());
         Ok(())
     }
 }

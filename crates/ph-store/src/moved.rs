@@ -5,17 +5,17 @@
 //! version of the store also changes with it. So a commit needs no other read
 //! to find out, and a program that does not know the mark refuses the store.
 //! An export leaves the mark out, so a copy of the store takes changes.
-use crate::{Commit, Result, Store, StoreError, StoredRecord, layout, lease, transfer::Line};
+use crate::{Commit, Result, Store, StoreError, layout, lease};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 pub(crate) const NAMESPACE: &str = "runtime.moved";
 const KEY: &str = "store";
 /// The move that brought this store here.
-const ARRIVED: &str = "arrived";
-/// The last move that this store, which was new, must not take any more.
-const REFUSED: &str = "refused";
+pub(crate) const ARRIVED: &str = "arrived";
+/// See [`Moves`].
+pub(crate) const MOVES: &str = "new";
 
 /// What a program notes about itself, and what is not the data of the store. A
 /// server on a closed store starts and reads, so it goes on to write these.
@@ -44,6 +44,50 @@ pub struct Moved {
     pub id: String,
     /// In milliseconds since 1970.
     pub at: u64,
+    /// The new server itself, whose address can be another one than `to`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Which moves a new store takes. It keeps this until it has data.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Moves {
+    /// The only one whose archive it takes. Without it, the store takes an
+    /// archive that is of no move.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waits: Option<String>,
+    /// Somebody gave these up, so it never takes them.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub refused: BTreeSet<String>,
+}
+impl Moves {
+    /// The record of an open store with its revision.
+    pub async fn read(store: &(impl Store + ?Sized)) -> Result<(u64, Self)> {
+        let record = store.get(NAMESPACE, MOVES).await?;
+        Ok((record.revision, Self::of(record.value)?))
+    }
+    pub(crate) fn of(value: Option<serde_json::Value>) -> Result<Self> {
+        let moves = value.map(serde_json::from_value).transpose();
+        let moves = moves.map_err(|e| StoreError::Backend(format!("invalid moves: {e}")))?;
+        Ok(moves.unwrap_or_default())
+    }
+    /// Wait for this move. False if somebody gave it up.
+    pub fn wait(&mut self, id: &str) -> bool {
+        let takes = !self.refused.contains(id);
+        if takes {
+            self.waits = Some(id.into());
+        }
+        takes
+    }
+    pub fn refuse(&mut self, id: &str) {
+        self.waits.take_if(|own| own == id);
+        self.refused.insert(id.into());
+    }
+    /// Whether the store takes an archive of this move, or of none.
+    pub fn admits(&self, id: Option<&str>) -> bool {
+        self.waits.as_deref() == id
+    }
 }
 
 impl Moved {
@@ -55,20 +99,6 @@ impl Moved {
     pub async fn arrived(store: &(impl Store + ?Sized)) -> Result<Option<String>> {
         let record = store.get(NAMESPACE, ARRIVED).await?;
         Ok(record.value.and_then(|id| id.as_str().map(str::to_owned)))
-    }
-    /// The last line of the import that ends this move.
-    pub fn arrival(id: &str) -> Line {
-        Line::Record(StoredRecord {
-            namespace: NAMESPACE.into(),
-            key: ARRIVED.into(),
-            revision: 1,
-            value: serde_json::value::to_raw_value(id).ok(),
-        })
-    }
-    /// Whether somebody gave this move up before the store waited for it.
-    pub async fn is_refused(store: &(impl Store + ?Sized), id: &str) -> Result<bool> {
-        let record = store.get(NAMESPACE, REFUSED).await?;
-        Ok(record.value.is_some_and(|value| value == id))
     }
     pub(crate) fn of(value: Option<serde_json::Value>) -> Result<Option<Self>> {
         let mark = value.map(serde_json::from_value).transpose();
@@ -90,9 +120,10 @@ impl Commit {
     pub fn arrive(&mut self, id: &str) -> &mut Self {
         self.put(NAMESPACE, ARRIVED, json!(id))
     }
-    /// Never take this move.
-    pub fn refuse_move(&mut self, id: &str) -> &mut Self {
-        self.put(NAMESPACE, REFUSED, json!(id))
+    /// Replace the record that had this revision.
+    pub fn moves_of_new(&mut self, revision: u64, moves: &Moves) -> &mut Self {
+        self.guard(NAMESPACE, MOVES, revision)
+            .put(NAMESPACE, MOVES, json!(moves))
     }
     fn mark(&self) -> Option<&Option<serde_json::Value>> {
         let mut marks = self.changes.iter();

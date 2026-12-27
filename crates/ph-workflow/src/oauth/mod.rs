@@ -14,7 +14,7 @@ use apps::{Publisher, Registration, endpoint, loopback};
 pub use callback::router;
 use oauth2::url::Url;
 use ph_secrets::Vault;
-use ph_store::{Commit, Store};
+use ph_store::{Commit, Store, StoreError};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, sync::Arc};
 

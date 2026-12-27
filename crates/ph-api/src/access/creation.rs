@@ -107,19 +107,28 @@ impl RequestContext {
         ensure!(pending.is_subset(&linked), "draft without a relationship");
         self.admission_with_drafts(&key, &changes, &pending).await?;
         let mut children = Vec::with_capacity(drafts.len());
+        // The new server has what this one accepted before its store moved, and
+        // nothing else. So the client must neither send all again nor nothing.
+        let partly = |some: bool, error: anyhow::Error| {
+            let store = self.host.reactor.store();
+            let accepted = some || is_timeout(&error);
+            let Some(to) = store.moved_to().filter(|_| accepted) else {
+                return error;
+            };
+            let ids = pending.iter().cloned().collect::<Vec<_>>().join(", ");
+            Fault::JOB_TIMEOUT
+                .because(format!(
+                    "the store of this server moved to {to} before the end of this request. The server there can have some of the new documents {ids}, but not the change of {} that names them. Look there first, and send only what is missing",
+                    key.document_id
+                ))
+                .into()
+        };
         for draft in drafts {
             let child = self.create_draft(draft).await;
-            let first: Option<&WriteHandle> = children.first();
-            children.push(match (child, first) {
-                (Err(error), Some(first)) => return Err(first.moved().unwrap_or(error)),
-                (child, _) => child?,
-            });
+            children.push(child.map_err(|error| partly(!children.is_empty(), error))?);
         }
-        let handle = match (self.submit(&key, changes).await, children.first()) {
-            // The new server has the children, so nobody may send all again.
-            (Err(error), Some(child)) => return Err(child.moved().unwrap_or(error)),
-            (handle, _) => handle?,
-        };
+        let handle = self.submit(&key, changes).await;
+        let handle = handle.map_err(|error| partly(!children.is_empty(), error))?;
         Ok((handle, children))
     }
 
@@ -380,4 +389,8 @@ impl Host {
         }
         Ok(())
     }
+}
+fn is_timeout(error: &anyhow::Error) -> bool {
+    let fault = error.downcast_ref::<Fault>();
+    fault.is_some_and(|fault| fault.name() == Fault::JOB_TIMEOUT.name())
 }
