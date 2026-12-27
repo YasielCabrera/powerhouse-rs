@@ -77,7 +77,10 @@ impl Place {
         store: Arc<dyn Store>,
     ) -> Result<(PackageEntry, Arc<IsolateHost>)> {
         let bridge = Bridge::get();
-        let entry = package(bridge.bundle(path)?, export, kind, options)?;
+        let mut files = bridge.bundle(path)?;
+        // Equal packages share an isolate, and two tests can have the same code.
+        files.insert("source.txt".into(), path.into());
+        let entry = package(files, export, kind, options)?;
         let host = IsolateHost::new(bridge, store);
         Ok((entry.on(host.clone()), host))
     }

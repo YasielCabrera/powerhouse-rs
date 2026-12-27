@@ -117,7 +117,7 @@ impl IsolateCode {
             "{path} of {} is not a JavaScript module. Bundle the package first",
             entry.owner()
         );
-        if let Some(feature) = node_only(&package, path)? {
+        if let Some(feature) = needs_node(|path| package.bytes(path).ok(), path) {
             return refuse(&format!("node:{feature}"));
         }
         let environment = environment(options)?;
@@ -259,14 +259,17 @@ fn environment(options: &NodeOptions) -> Result<Value> {
 /// The first module of Node that the export imports and an isolate cannot have.
 /// The platform would load most of them, and they fail at their first use. Code
 /// that asks for one with `require` can often do without it.
-fn node_only(package: &VerifiedPackage, entry: &str) -> Result<Option<&'static str>> {
+pub fn needs_node<B: AsRef<[u8]>>(
+    read: impl Fn(&str) -> Option<B>,
+    entry: &str,
+) -> Option<&'static str> {
     let mut open = vec![entry.to_owned()];
     let mut seen = BTreeSet::from([entry.to_owned()]);
     while let Some(path) = open.pop() {
-        let Ok(bytes) = package.bytes(&path) else {
+        let Some(bytes) = read(&path) else {
             continue;
         };
-        for name in imports(&String::from_utf8_lossy(bytes)) {
+        for name in imports(&String::from_utf8_lossy(bytes.as_ref())) {
             if name.starts_with('.') {
                 if let Some(next) = beside(&path, name)
                     && seen.insert(next.clone())
@@ -278,11 +281,11 @@ fn node_only(package: &VerifiedPackage, entry: &str) -> Result<Option<&'static s
             let module = name.strip_prefix("node:").unwrap_or(name);
             let module = module.split('/').next().unwrap_or(module);
             if let Some(found) = NODE_ONLY.iter().find(|only| **only == module) {
-                return Ok(Some(found));
+                return Some(found);
             }
         }
     }
-    Ok(None)
+    None
 }
 /// The path of an import that is relative to a file.
 fn beside(path: &str, import: &str) -> Option<String> {

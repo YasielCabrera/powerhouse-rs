@@ -1,7 +1,7 @@
 // Runs packages in the isolates of workerd for tests/support/mod.rs. Both write
 // one JSON text per line. It also bundles the packages, and it serves files to
 // them, because an isolate has no files.
-import { build } from "esbuild";
+import * as esbuild from "esbuild";
 import { randomBytes } from "node:crypto";
 import {
   appendFileSync,
@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readLines } from "../../../ph-model-js/lines.mjs";
 import { serve } from "../../../../interop/workerd.mjs";
+import { bundleParts } from "../../bundle.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const root = join(here, "../../../..");
@@ -79,13 +80,6 @@ export async function readFile(path) {
   if (!answer.ok) throw Object.assign(Error("no file " + path), { code: "ENOENT" });
   return answer.text();
 }`;
-/** What this program itself imports by name in an isolate. */
-const libraries = [
-  "graphql",
-  "luxon",
-  "@powerhousedao/analytics-engine-core",
-  "@powerhousedao/reactor-attachments/client",
-];
 const bundles = new Map();
 /** The files of a package that needs no others. A file of this repository does
  * not change while the tests run. */
@@ -95,26 +89,10 @@ function bundle(entry) {
   return bundles.get(entry);
 }
 async function newBundle(entry) {
-  const { outputFiles } = await build({
-    absWorkingDir: root,
-    entryPoints: [
-      { in: entry, out: "entry" },
-      ...libraries.map((name) => ({ in: name, out: "library/" + name })),
-    ],
-    outdir: folder,
-    write: false,
-    bundle: true,
-    splitting: true,
-    format: "esm",
-    platform: "node",
-    target: "es2024",
-    logLevel: "error",
-    nodePaths: [join(root, "node_modules")],
-    external: ["cloudflare:*"],
-    define: { __filename: '"/entry.js"', __dirname: '"/"' },
-    banner: {
-      js: 'import { createRequire as nodeRequire } from "node:module"; const require = nodeRequire("/");',
-    },
+  const { files } = await bundleParts(esbuild, {
+    parts: { entry: { source: entry } },
+    root,
+    sdk: root,
     plugins: [
       {
         name: "files",
@@ -124,26 +102,6 @@ async function newBundle(entry) {
               ? undefined
               : { path: "files", namespace: "files" },
           );
-          // A library needs named exports, and the first file of graphql has
-          // none for another bundle.
-          build.onResolve({ filter: /^graphql$/ }, () => ({
-            path: join(root, "node_modules/graphql/index.mjs"),
-          }));
-          // The classes for subgraphs are in the package of the TypeScript
-          // server. Without this, all its libraries would come with them, and
-          // some of these need files.
-          build.onResolve({ filter: /^[^.]/ }, async (args) => {
-            const { path, pluginData, ...rest } = args;
-            if (pluginData === "again" || args.kind === "entry-point") return;
-            const again = { ...rest, pluginData: "again" };
-            const found = await build.resolve(path, again);
-            if (found.errors.length) return { path, external: true };
-            const { external, namespace } = found;
-            const sideEffects =
-              found.sideEffects &&
-              !/node_modules.@powerhousedao/.test(args.importer);
-            return { path: found.path, external, namespace, sideEffects };
-          });
           build.onLoad({ filter: /.*/, namespace: "files" }, () => ({
             contents: shim,
           }));
@@ -151,9 +109,9 @@ async function newBundle(entry) {
       },
     ],
   });
-  return outputFiles.map(({ path, text }) => [
-    path.slice(folder.length + 1).replaceAll("\\", "/"),
-    text,
+  return [...files].map(([path, bytes]) => [
+    path,
+    Buffer.from(bytes).toString(),
   ]);
 }
 

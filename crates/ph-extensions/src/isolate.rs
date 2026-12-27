@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
-pub use code::{IsolateCode, Module, ModuleKind};
+pub use code::{IsolateCode, Module, ModuleKind, needs_node};
 use ph_api::{Events, RequestContext, SubscriptionPlace};
 use ph_model_js::{LOG_TARGET, Secrets};
 use ph_rt::time::{SystemTime, UNIX_EPOCH};
