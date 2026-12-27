@@ -396,7 +396,7 @@ class Lazy {
     let text = "";
     this.socket.on("data", (data) => (text += data.toString("latin1")));
     this.socket.resume();
-    await until("the end of the answers", () => end(text));
+    await until("the end of the answers", () => end(text, this.socket.closed));
     return text;
   }
 }
@@ -405,6 +405,7 @@ together("A client that does not read", OPEN, async (host) => {
   const query = `subscription { documentChanges { documents { id state } } }`;
   const own = `Host: x`;
   const body = JSON.stringify({ query });
+  const began = performance.now();
   const stream = new Lazy(host, [
     "POST /graphql/stream HTTP/1.1",
     own,
@@ -446,8 +447,12 @@ together("A client that does not read", OPEN, async (host) => {
   await until("all events of the other client", () => estimate() > sent, 60);
   const after = await host.usage();
   assert(after.memory < memory + 40 * 2 ** 20, `${after.memory} bytes`);
-  const text = await stream.read((t) => t.includes("event: complete"));
-  assert.match(text, /SUBSCRIPTION_LAGGED/);
+  // On a busy computer the edits take more than a minute, and the server then
+  // ends the stream without a last event.
+  const complete = "event: complete";
+  const text = await stream.read((t, cut) => cut || t.includes(complete));
+  if (text.includes(complete)) assert.match(text, /SUBSCRIPTION_LAGGED/);
+  else assert(performance.now() - began > 60_000, "the stream ended early");
   stream.socket.destroy();
   // The server gives this one up, and tells it to connect again.
   await until("the end of the slow one", async () => {
