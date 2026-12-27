@@ -167,6 +167,8 @@ pub struct Embedded {
     background: Background,
     drain: Duration,
     pub(crate) workflow_engine: Option<workflow::Engine>,
+    /// Lets `/ready` tell about the processors.
+    _looking: ph_api::Looking,
 }
 impl Installation {
     /// Assemble the services beside an application, and start their work.
@@ -854,6 +856,14 @@ impl Installation {
                 router = router.merge(requests.run_due(&api, token, time));
             }
         }
+        let looking = host.behind.ask({
+            let (reactor, runners) = (reactor.clone(), runners.clone());
+            let managed = managed.watch_runners();
+            move || {
+                let runners = runners.iter().cloned().chain(managed());
+                Box::pin(background::lagging(reactor.clone(), runners.collect()))
+            }
+        });
         let mut scrape_router = None;
         if config.server.metrics {
             let sources = metrics::Sources {
@@ -972,6 +982,7 @@ impl Installation {
             router,
             scrape_router,
             workflow_engine,
+            _looking: looking,
         })
     }
 }
@@ -1075,10 +1086,11 @@ impl Embedded {
         let reactor = self.api.host.reactor.clone();
         let shared = reactor.store().shared().is_some();
         for runner in &self.processors {
-            // A host calls this work in steps. With several servers, only the
-            // one that gets the turn delivers.
+            // Each one catches up beside the requests, because this can take a
+            // long time. With several servers, only the one that gets the turn
+            // prepares it.
             if self.background.passes().is_none() && !shared {
-                runner.catch_up().await?;
+                runner.check().await?;
             }
             self.workers.start(runner.clone())?;
         }

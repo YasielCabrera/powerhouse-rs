@@ -21,6 +21,7 @@ pub const PACKAGES_SDL: &str = include_str!("../schema/packages.graphql");
 mod access;
 mod administration;
 mod arguments;
+mod behind;
 mod clients;
 mod discovery;
 mod drives;
@@ -48,6 +49,7 @@ pub use administration::{AuthGraph, SystemGraph};
 pub use anyhow::Result;
 pub use async_graphql::{Request, Response};
 pub use async_trait::async_trait;
+pub use behind::{Behind, Lagging, Looking};
 pub use drives::{DriveGraph, is_drive};
 pub use engine::{
     Api, ApiBuilder, Consequence, Events, FieldRequest, GraphChange, NOT_WRITABLE, Refusal,
