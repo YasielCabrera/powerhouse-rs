@@ -27,6 +27,14 @@ const failures = [];
 let [passed, skipped] = [0, 0];
 const began = performance.now();
 
+/** The end of a log. The tests share the server, so a line that tells why one
+ * failed, for example that the server started again, can be far above it. */
+const news = (log) => {
+  const usual = /"level":"info","message":"(GET|POST|PUT|DELETE|OPTIONS) /;
+  const others = log.split("\n").filter((line) => !usual.test(line));
+  return `${others.join("\n").slice(-3000)}\n...\n${log.slice(-2000)}`;
+};
+
 /** For a test that waits for something that never comes. */
 const LIMIT = 120_000;
 const within = (work) => {
@@ -81,7 +89,7 @@ const run = async (name, { only, because, own }, test) => {
     console.log(`ok   ${name} (${Math.round(performance.now() - started)} ms)`);
   } catch (error) {
     failures.push(name);
-    const logs = [server, ...others].map((s) => s.server?.log().slice(-3000));
+    const logs = [server, ...others].map((s) => news(s.server?.log() ?? ""));
     console.log(`FAIL ${name}`, error, "\nThe servers wrote:", logs.join("\n"));
   } finally {
     await Promise.all(others.map((other) => other.close()));
