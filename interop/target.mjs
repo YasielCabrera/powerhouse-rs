@@ -95,6 +95,10 @@ export class Target {
     this.people?.close();
     rmSync(this.disk, { recursive: true, force: true, maxRetries: 10 });
   }
+  /** Whether the first start already has this package. */
+  include() {
+    return false;
+  }
   /** Installs a package from archive.mjs as an administrator. */
   async install(pack) {
     await this.offer(pack);
@@ -230,15 +234,33 @@ export class Native extends Target {
     };
     return { url, log: () => log, kill: leave("SIGKILL"), stop: leave() };
   }
-  async offer({ digest, files }) {
+  /** Writes the files of a package to the disk and gives its manifest. */
+  keep({ digest, files }) {
     const folder = join(this.disk, "packages", digest);
     for (const [path, bytes] of files) {
       mkdirSync(dirname(join(folder, path)), { recursive: true });
       writeFileSync(join(folder, path), bytes);
     }
-    this.catalog.push({ manifest: join(folder, "powerhouse.json") });
+    return join(folder, "powerhouse.json");
+  }
+  async offer(pack) {
+    this.catalog.push({ manifest: this.keep(pack) });
     // Only a start reads the list.
     await this.restart();
+  }
+  /** A workflow piece starts only with the server. */
+  include(pack) {
+    if (!pack.extensions.some(({ kind }) => kind === "piece")) return false;
+    const { node } = this.settings;
+    node.packages = [...(node.packages ?? []), this.keep(pack)];
+    return true;
+  }
+  /** Pieces may call the server at this port of 127.0.0.1. */
+  meet() {
+    this.settings.workflowLimits = {
+      ...this.settings.workflowLimits,
+      allowAddresses: ["127.0.0.1"],
+    };
   }
 }
 
@@ -269,6 +291,10 @@ export class Worker extends Target {
     });
     // The platform ends an object without a word.
     return { ...server, kill: server.stop };
+  }
+  /** All names of the internet lead to this port of 127.0.0.1. */
+  meet(port) {
+    this.internet = `external = (address = "127.0.0.1:${port}", http = ())`;
   }
   async close() {
     await super.close();
@@ -366,12 +392,14 @@ const HOSTS = { native: Native, worker: Worker };
  *   already and accepts `token`.
  * - `settings`: the settings of a native server. The sign-in is added.
  * - `packages`: packages of archive.mjs, which the administrator installs.
+ * - `internet`: the port of a server that plays the services of pieces.
  */
 export async function start({
   kind,
   settings,
   secrets,
   packages = [],
+  internet,
   url,
   token,
 }) {
@@ -399,14 +427,16 @@ export async function start({
     };
     target = new HOSTS[kind](signedIn, secrets);
     target.people = people;
+    if (internet) target.meet(internet);
     token = await people.first.token(3600);
   }
   target.kind = kind;
   target.token = token;
   if (token) target.headers = { authorization: token };
   try {
+    const later = packages.filter((pack) => !target.include(pack));
     if (target.people) await target.start();
-    for (const pack of packages) await target.install(pack);
+    for (const pack of later) await target.install(pack);
     return target;
   } catch (error) {
     await target.close();

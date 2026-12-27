@@ -50,5 +50,5 @@ export function archive(name, contents, { models = [], extensions = [] }) {
     ...files.flatMap(([path, bytes]) => entry(path, Buffer.from(bytes))),
     Buffer.alloc(1024),
   ]);
-  return { name, digest: sha256(text), files, bytes };
+  return { name, digest: sha256(text), files, bytes, extensions };
 }

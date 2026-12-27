@@ -65,7 +65,8 @@ pub struct Settings {
 }
 /// Gives the JSON of a client for the name that the settings have as its path.
 #[derive(Clone)]
-pub struct ClientSource(pub Arc<dyn Fn(&str) -> Option<String> + Send + Sync>);
+pub struct ClientSource(pub Arc<ReadClient>);
+type ReadClient = dyn Fn(&str) -> Option<String> + Send + Sync;
 impl std::fmt::Debug for ClientSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ClientSource")
