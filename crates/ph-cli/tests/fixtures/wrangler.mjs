@@ -1,6 +1,7 @@
 // A false wrangler. It keeps the account in account.json beside this file and
 // writes each call into calls.jsonl. FAIL names a call that ends with an error,
-// or it is "decline" for a person who says no to the upload.
+// or it is "decline" for a person who says no to the upload, or "silent" for an
+// upload that arrives and ends with an error.
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
 const place = (name) => new URL(name, import.meta.url);
@@ -12,6 +13,10 @@ appendFileSync(place("calls.jsonl"), JSON.stringify(call) + "\n");
 let account = { buckets: [], secrets: {} };
 try {
   account = JSON.parse(readFileSync(place("account.json"), "utf8"));
+} catch {}
+let version = "";
+try {
+  version = readFileSync(place("version"), "utf8");
 } catch {}
 const fail = (text) => {
   console.error(`X [ERROR] ${text}`);
@@ -31,13 +36,25 @@ if (call.startsWith("secret list")) {
 else if (call === "secret bulk") {
   account.worker = true;
   Object.assign(account.secrets, JSON.parse(readFileSync(0, "utf8")));
-} else if (args[0] !== "deploy") fail(`unknown: ${call}`);
+} else if (call === "deployments status --json") {
+  // It creates each version in the hour of its number.
+  if (!account.worker) fail("This Worker does not exist. [code: 10007]");
+  const created_on = `2026-01-01T${version.padStart(2, "0")}:00:00.123Z`;
+  const versions = [{ version_id: version, percentage: 100 }];
+  if (version) console.log(JSON.stringify({ created_on, versions }));
+  else fail("The Worker notes has no deployments.");
+} else if (args[0] === "rollback") writeFileSync(place("version"), args[1]);
+else if (args[0] !== "deploy") fail(`unknown: ${call}`);
 else if (
   process.env.WRANGLER_OUTPUT_FILE_PATH &&
   process.env.FAIL !== "decline"
-)
+) {
+  version = String(Number(version) + 1);
+  writeFileSync(place("version"), version);
+  if (process.env.FAIL === "silent") fail("the network is away");
   writeFileSync(
     process.env.WRANGLER_OUTPUT_FILE_PATH,
-    `{"type":"wrangler-session"}\n{"type":"deploy","version_id":"1"}\n`,
+    `{"type":"wrangler-session"}\n{"type":"deploy","version_id":"${version}"}\n`,
   );
+}
 writeFileSync(place("account.json"), JSON.stringify(account));

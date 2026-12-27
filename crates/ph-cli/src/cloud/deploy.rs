@@ -1,6 +1,9 @@
 //! `ph-rs cloud deploy`. Each step looks first at what is there, so a second
 //! run, also after an interruption, does only what is missing.
-use super::*;
+use super::{
+    history::{Change, FILE, History, Running},
+    *,
+};
 use ph_identity::AuthorizationPolicy;
 use std::{
     collections::BTreeSet,
@@ -62,9 +65,9 @@ pub fn address(text: &str, name: &str) -> Result<Url> {
 const PLATFORM: &str = ".workers.dev";
 
 /// What the deployment is, before anybody asked the account.
-struct Plan<'a> {
+pub struct Plan<'a> {
     project: &'a Project,
-    url: Url,
+    pub url: Url,
     /// `wrangler` connects this domain to the Worker.
     domain: Option<String>,
     /// All domains that it connects, also the ones in the file.
@@ -82,7 +85,7 @@ struct Plan<'a> {
 const CONTAINER: &str =
     "builds the image for code that needs Node with the Docker of this computer, and stores it";
 impl<'a> Plan<'a> {
-    fn read(project: &'a Project) -> Result<Self> {
+    pub fn read(project: &'a Project) -> Result<Self> {
         let settings = project.settings(|_| None)?;
         let worker = &project.worker;
         let access = &settings.authorization;
@@ -159,7 +162,7 @@ impl<'a> Plan<'a> {
             container: settings.extensions.companion.on() && !worker.has_program(),
         })
     }
-    fn upload(&self) -> Vec<&str> {
+    pub fn upload(&self) -> Vec<&str> {
         let mut args = vec!["deploy"];
         if let Some(domain) = &self.domain {
             args.extend(["--domain", domain]);
@@ -167,7 +170,7 @@ impl<'a> Plan<'a> {
         args
     }
     /// The whole plan for `--dry-run`, which cannot know what is there.
-    fn report(&self) -> Value {
+    fn report(&self, server: &Server, change: Option<&Change>) -> Value {
         let worker = &self.project.worker;
         let bucket = worker.bucket().and_then(|b| b.bucket_name.as_deref());
         let mut steps = vec![format!(
@@ -188,6 +191,7 @@ impl<'a> Plan<'a> {
         if self.container {
             steps.push(format!("{CONTAINER}, with wrangler"));
         }
+        steps.extend(change.into_iter().flat_map(Change::lines));
         steps.push(format!("run wrangler {}", self.upload().join(" ")));
         steps.push(format!("wait for {}ready", self.url));
         json!({
@@ -199,7 +203,8 @@ impl<'a> Plan<'a> {
             "container": self.container,
             "connect": self.site,
             "secrets": self.secrets,
-            "server": Package::VERSION,
+            "server": server.version,
+            "storedForm": change.map(Change::report),
             "plan": "Workers Paid",
             "steps": steps,
         })
@@ -217,17 +222,40 @@ impl Deploy {
                 "the value of {KEY} is not a key pair. `ph-rs cloud deploy` makes one if there is none"
             );
         }
+        let mut history = History::read(&project.folder)?;
         let wrangler = project.wrangler().await?;
+        let server = &wrangler.server;
+        let form = server.form.as_ref().with_context(|| {
+            format!(
+                "the project has the server {}, which does not say how it changes the store. Install the version {}, or use the `ph-rs` of that server",
+                server.version,
+                Package::VERSION
+            )
+        })?;
+        if !self.dry_run && !history.is_settled() {
+            history.settle(wrangler.running().await?.as_ref())?;
+        }
+        let change = history.change(form);
+        ensure!(
+            change.as_ref().is_none_or(|change| !change.is_back()),
+            "a later version of the server runs there, and the {} of the project cannot start with its store. Install that version in the project, or take the deployment back with `ph-rs cloud rollback`",
+            server.version
+        );
         if self.dry_run {
             let mut args = plan.upload();
             args.push("--dry-run");
             wrangler.run(&args).await?;
-            return Ok(plan.report());
+            return Ok(plan.report(server, change.as_ref()));
         }
 
         let worker = &project.worker;
         let stored = wrangler.secrets().await?;
-        let mut news = vec![];
+        let mut news = change.as_ref().map(Change::lines).unwrap_or_default();
+        if stored.is_some() && history.is_empty() {
+            eprintln!(
+                "warning: {FILE} does not have the present deployment, so nobody can tell whether this one changes the form of the store"
+            );
+        }
         if stored.is_none() {
             news.push(format!(
                 "creates the Worker {} with a new, empty database",
@@ -261,7 +289,7 @@ impl Deploy {
                 );
             }
         }
-        self.agree(&plan, &news)?;
+        self.agree(&plan, server, &news)?;
 
         if let Some(bucket) = bucket {
             wrangler.create_bucket(bucket).await?;
@@ -275,7 +303,19 @@ impl Deploy {
             let all = missing.iter().map(|name| (name, &plan.values[name].0));
             wrangler.store(all.collect()).await?;
         }
-        wrangler.upload(&plan.upload()).await?;
+        // A secret makes a version too, so this comes after them.
+        let over = wrangler.running().await?;
+        history.begin(&server.version, form, over.as_ref())?;
+        let uploaded = wrangler.upload(&plan.upload()).await;
+        // Without an answer, the next command asks again.
+        let running = wrangler.running().await;
+        let settled = running.and_then(|running| history.settle(running.as_ref()));
+        let version = uploaded?;
+        settled.with_context(|| {
+            format!(
+                "the server is deployed, but {FILE} does not have its time. Run the command again"
+            )
+        })?;
         let ready = self.wait > 0;
         if ready {
             wait(&plan.url.join("ready")?, Duration::from_secs(self.wait)).await?;
@@ -284,12 +324,13 @@ impl Deploy {
         Ok(json!({
             "worker": worker.name,
             "url": url,
+            "version": version,
             "ready": ready.then_some(true),
             "next": [format!("ph-rs install NAME --url {url} --server-token-env VARIABLE")],
         }))
     }
     /// Show the plan, and ask if it creates something.
-    fn agree(&self, plan: &Plan<'_>, news: &[String]) -> Result<()> {
+    fn agree(&self, plan: &Plan<'_>, server: &Server, news: &[String]) -> Result<()> {
         eprintln!("This deployment");
         for line in news {
             eprintln!("- {line}");
@@ -297,7 +338,7 @@ impl Deploy {
         if plan.container {
             eprintln!("- {CONTAINER}. Your account pays while one runs");
         }
-        eprintln!("- uploads the server {} to {}", Package::VERSION, plan.url);
+        eprintln!("- uploads the server {} to {}", server.version, plan.url);
         // Without a terminal, wrangler asks nothing and replaces what is there.
         let replaces = !plan.domains.is_empty() && !terminal();
         for domain in plan.domains.iter().filter(|_| replaces) {
@@ -339,14 +380,23 @@ fn keep_key(folder: &Path) -> Result<String> {
         .context("the new key is not in its file")
 }
 
-/// Ask until the server is ready. A new domain has no certificate at first.
-async fn wait(url: &Url, limit: Duration) -> Result<()> {
-    eprintln!("Waiting for {url}");
+pub fn client() -> Result<reqwest::Client> {
     ph_http::use_ring();
-    let client = reqwest::Client::builder()
+    Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .build()?)
+}
+/// What somebody else wrote, for a terminal.
+pub fn reason(text: &str) -> String {
+    let text = text.chars().filter(|&c| npm::visible(c));
+    text.take(500).collect()
+}
+
+/// Ask until the server is ready. A new domain has no certificate at first.
+pub async fn wait(url: &Url, limit: Duration) -> Result<()> {
+    eprintln!("Waiting for {url}");
+    let client = client()?;
     let end = Instant::now() + limit;
     let mut pause = Duration::from_millis(200);
     loop {
@@ -355,12 +405,7 @@ async fn wait(url: &Url, limit: Duration) -> Result<()> {
             Ok(answer) => {
                 let status = answer.status();
                 let text = answer.text().await.unwrap_or_default();
-                let text: String = text
-                    .chars()
-                    .filter(|&c| npm::visible(c))
-                    .take(500)
-                    .collect();
-                format!("it answers with HTTP {status}: {text}")
+                format!("it answers with HTTP {status}: {}", reason(&text))
             }
             Err(error) => format!("{:#}", anyhow::Error::from(error.without_url())),
         };
@@ -412,6 +457,39 @@ impl Wrangler {
             serde_json::from_str(&text).context("wrangler gave no list of the secrets")?;
         Ok(Some(list.into_iter().map(|secret| secret.name).collect()))
     }
+    /// The version of the Worker that answers now. None without a deployment.
+    pub async fn running(&self) -> Result<Option<Running>> {
+        #[derive(Deserialize)]
+        struct Deployment {
+            created_on: chrono::DateTime<chrono::Utc>,
+            versions: Vec<Version>,
+        }
+        #[derive(Deserialize)]
+        struct Version {
+            version_id: String,
+        }
+        let args = ["deployments", "status", "--json"];
+        let absent = [
+            "\" not found.",
+            "[code: 10007]",
+            "[code: 10090]",
+            "has no deployments",
+        ];
+        let Some(text) = self.exists(&args, &absent).await? else {
+            return Ok(None);
+        };
+        let now: Deployment =
+            serde_json::from_str(&text).context("wrangler does not say which version runs")?;
+        let Ok([version]) = <[Version; 1]>::try_from(now.versions) else {
+            bail!(
+                "more than one version of the Worker answers now. Deploy only one of them with `npx wrangler versions deploy`"
+            );
+        };
+        Ok(Some(Running {
+            version_id: version.version_id,
+            since: now.created_on,
+        }))
+    }
     async fn has_bucket(&self, bucket: &Bucket) -> Result<bool> {
         // `info` also needs the right to read the statistics of the account.
         let args = bucket.named(&["r2", "bucket", "lifecycle", "list"]);
@@ -427,7 +505,7 @@ impl Wrangler {
     }
     /// A person can say no to a question of `wrangler`, and it then ends without
     /// an error. Its report has the version that it uploaded.
-    async fn upload(&self, args: &[&str]) -> Result<()> {
+    pub async fn upload(&self, args: &[&str]) -> Result<String> {
         let folder = tempfile::tempdir()?;
         let report = folder.path().join("report");
         let mut command = self.command(args);
@@ -436,13 +514,11 @@ impl Wrangler {
         ensure!(status.success(), "`wrangler {}` failed", args.join(" "));
         let report = fs::read_to_string(report).unwrap_or_default();
         let mut lines = report.lines().map(serde_json::from_str::<Value>);
-        ensure!(
-            lines.any(
-                |line| line.is_ok_and(|l| l["type"] == "deploy" && l["version_id"].is_string())
-            ),
-            "wrangler uploaded nothing. The server is as it was before"
-        );
-        Ok(())
+        let version = lines.find_map(|line| {
+            let line = line.ok().filter(|line| line["type"] == "deploy")?;
+            line["version_id"].as_str().map(str::to_owned)
+        });
+        version.context("wrangler uploaded nothing. The server is as it was before")
     }
     /// The values go through a pipe, and not into an argument or a file.
     async fn store(&self, secrets: BTreeMap<&String, &String>) -> Result<()> {

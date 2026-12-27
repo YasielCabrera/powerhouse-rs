@@ -13,6 +13,7 @@ const ADMIN: &str = "0x00000000000000000000000000000000000012aB";
 const PACKAGE: &str = "node_modules/@powerhousedao/ph-worker/package.json";
 const LIST: &str = "secret list --format json";
 const BUCKET: &str = "r2 bucket lifecycle list notes-files";
+const STATUS: &str = "deployments status --json";
 const UPLOAD: &str = "deploy --domain docs.example.org";
 
 struct Cloud {
@@ -313,21 +314,114 @@ fn a_deployment_can_stop_anywhere_and_creates_everything_once() -> Result<()> {
     cloud.key = key(&local)?;
     let done = cloud.done(&deploy, "")?;
     assert_eq!(done["url"], "https://docs.example.org");
-    assert_eq!(cloud.calls()?, [LIST, BUCKET, "secret bulk", UPLOAD]);
+    assert_eq!(
+        cloud.calls()?,
+        [LIST, BUCKET, "secret bulk", STATUS, UPLOAD, STATUS]
+    );
     let account = cloud.account()?;
     assert_eq!(account["secrets"], json!({"PH_RENOWN_PRIVATE_KEY": own}));
     ensure!(own != key(&local)?, "both servers have one key");
 
     for _ in 0..2 {
         cloud.done(&deploy, "")?;
-        assert_eq!(cloud.calls()?, [LIST, BUCKET, UPLOAD]);
+        assert_eq!(cloud.calls()?, [LIST, BUCKET, STATUS, UPLOAD, STATUS]);
     }
+    // A secret that this command does not know goes along.
+    let secrets = cloud.read(".prod.vars")? + "SENTRY_DSN='https://key@example.org/1'\n";
+    fs::write(cloud.path(".prod.vars"), secrets)?;
+    cloud.done(&deploy, "")?;
+    assert_eq!(
+        cloud.calls()?,
+        [LIST, BUCKET, "secret bulk", STATUS, UPLOAD, STATUS]
+    );
+    let account = cloud.account()?;
+    assert_eq!(
+        account["secrets"]["SENTRY_DSN"],
+        "https://key@example.org/1"
+    );
+
+    // The way back. Git gets the file for it, which has no secret.
+    let history = cloud.read("deployments.json")?;
+    ensure!(!history.contains("privateKey") && !history.contains("SENTRY"));
+    let mut history: Value = serde_json::from_str(&history)?;
+    let all = history["deployments"].as_array().context("deployments")?;
+    let ids: Vec<_> = all.iter().map(|one| one["versionId"].clone()).collect();
+    assert_eq!(ids, ["1", "2", "3", "4"]);
+    let way = cloud.done(&["rollback", "--dry-run"], "")?;
+    assert_eq!(
+        (&way["version"], &way["storeGoesBackTo"]),
+        (&json!("3"), &Value::Null)
+    );
+    assert_eq!(cloud.calls()?, [""; 0]);
+    cloud.refused(&["rollback"], "--yes")?;
+    assert_eq!(cloud.calls()?, [STATUS]);
+    let back = ["rollback", "--yes", "--wait", "0"];
+    assert_eq!(cloud.done(&back, "")?["version"], "3");
+    let again = "rollback 3 --message ph-rs cloud rollback --yes";
+    assert_eq!(cloud.calls()?, [STATUS, again]);
+    // A later version of the server ran, which this one cannot follow.
+    let last = &mut history["deployments"][3];
+    let layout = last["layout"].as_u64().context("layout")? + 1;
+    last["layout"] = json!(layout);
+    last["reads"] = json!(layout);
+    fs::write(cloud.path("deployments.json"), history.to_string())?;
+    cloud.refused(&deploy, "ph-rs cloud rollback")?;
+    let way = cloud.done(&["rollback", "--dry-run"], "")?;
+    assert_eq!(way["storeGoesBackTo"], history["deployments"][3]["before"]);
+    // To agree to the command is not to agree to the loss.
+    cloud.refused(&["rollback", "--yes"], "--lose-newer-edits")?;
+    assert_eq!(cloud.calls()?, [STATUS]);
+    // The store went back and the version runs, but the last note is missing.
+    history["returned"] = json!("3");
+    fs::write(cloud.path("deployments.json"), history.to_string())?;
+    assert_eq!(cloud.done(&back, "")?["version"], "3");
+    assert_eq!(cloud.calls()?, [STATUS]);
+    let left: Value = serde_json::from_str(&cloud.read("deployments.json")?)?;
+    assert_eq!(left["deployments"].as_array().map(Vec::len), Some(3));
+    assert!(left["returned"].is_null());
+
+    // The project can have another server than this program. Its package says
+    // what it does to the store.
+    let package = cloud.read(PACKAGE)?;
+    let mut later: Value = serde_json::from_str(&package)?;
+    later["version"] = json!("99.0.0");
+    fs::write(cloud.path(PACKAGE), later.to_string())?;
+    cloud.refused(&deploy, "does not say how it changes the store")?;
+    let mut changes = vec![json!({"name": "known"}); layout as usize - 1];
+    changes.push(json!({"name": "names", "slow": true}));
+    later["store"] = json!({"reads": layout, "changes": changes});
+    fs::write(cloud.path(PACKAGE), later.to_string())?;
+    let plan = cloud.done(&["deploy", "--dry-run"], "")?;
+    assert_eq!(plan["server"], "99.0.0");
+    let change = json!([{"name": "names", "kind": "slow"}]);
+    assert_eq!(plan["storedForm"]["changes"], change);
+    cloud.calls()?;
+    // The upload arrived, and only its answer is lost. The time of the way back
+    // is the one of the platform.
+    let error = cloud.run(&deploy, "", "silent")?.err();
+    ensure!(error.is_some_and(|e| e.contains("failed")), "no error");
+    let left: Value = serde_json::from_str(&cloud.read("deployments.json")?)?;
+    let last = &left["deployments"][3];
+    assert_eq!(
+        (&last["versionId"], &last["layout"], &last["server"]),
+        (&json!("4"), &json!(layout), &json!("99.0.0"))
+    );
+    assert_eq!(last["before"], "2026-01-01T03:59:55.123Z");
+    fs::write(cloud.path(PACKAGE), &package)?;
+    cloud.refused(&deploy, "a later version of the server")?;
+    let way = cloud.done(&["rollback", "--dry-run"], "")?;
+    assert_eq!(way["storeGoesBackTo"], last["before"]);
+    fs::remove_file(cloud.path("deployments.json"))?;
+    cloud.calls()?;
+
     // A person said no to a question of wrangler.
     let error = cloud.run(&deploy, "", "decline")?.err();
     ensure!(
         error.is_some_and(|e| e.contains("uploaded nothing")),
         "no upload"
     );
+    let left: Value = serde_json::from_str(&cloud.read("deployments.json")?)?;
+    assert_eq!(left["deployments"], json!([]));
     // The domain can lead to something else, also if the file has the route.
     let route = r#""routes": [{"pattern": "docs.example.org", "custom_domain": true}], "vars": {"#;
     let marked = format!("\u{feff}{}", config.replace("\"vars\": {", route));

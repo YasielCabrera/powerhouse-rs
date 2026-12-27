@@ -3,8 +3,10 @@
 //! tool of the platform, runs and deploys it.
 mod deploy;
 mod files;
+mod history;
 mod jsonc;
 mod moving;
+mod rollback;
 mod site;
 
 use crate::{
@@ -53,6 +55,12 @@ pub enum Command {
     /// or stores a secret. You can interrupt it and run it again. It never
     /// deletes anything.
     Deploy(deploy::Deploy),
+    /// Deploy the version before the present one again, from `deployments.json`.
+    ///
+    /// If that server cannot read the store any more, the store goes back to the
+    /// moment before the change. All later edits are then lost, so the command
+    /// asks for that apart.
+    Rollback(rollback::Rollback),
     /// Write the files of the Connect site in `server.connect` into the
     /// project, for `wrangler` without `ph-rs`. The other commands do it too.
     ///
@@ -76,6 +84,7 @@ impl Command {
             Self::Init(init) => init.run(),
             Self::Dev(dev) => dev.run().await,
             Self::Deploy(deploy) => deploy.run().await,
+            Self::Rollback(rollback) => rollback.run().await,
             Self::Site(site) => site.run(),
             Self::Move(own) => own.run(options).await,
         }
@@ -362,6 +371,30 @@ impl Project {
                 name.into()
             },
             folder: self.folder.clone(),
+            server: Server::read(&installed)?,
+        })
+    }
+}
+
+/// The server that the project deploys.
+#[derive(Clone)]
+struct Server {
+    version: String,
+    form: Option<history::Form>,
+}
+impl Server {
+    /// From the manifest of its package.
+    fn read(installed: &Value) -> Result<Self> {
+        let version = installed["version"].as_str().unwrap_or("without a version");
+        let form = match installed.get("store") {
+            Some(form) => {
+                Some(Deserialize::deserialize(form).context("the package of the server")?)
+            }
+            None => (version == Package::VERSION).then(history::Form::own),
+        };
+        Ok(Self {
+            version: version.into(),
+            form,
         })
     }
 }
@@ -369,6 +402,7 @@ impl Project {
 struct Wrangler {
     program: OsString,
     folder: PathBuf,
+    server: Server,
 }
 impl Wrangler {
     /// What it prints goes to the error output, because the output of `ph-rs`

@@ -9,6 +9,29 @@
   },
   "type": "module",
   "exports": "./worker.js",
+  "store": {
+    "reads": 6,
+    "changes": [
+      {
+        "name": "0001_store"
+      },
+      {
+        "name": "0002_operation_lookup"
+      },
+      {
+        "name": "0003_links_apart"
+      },
+      {
+        "name": "0004_analytics_rows"
+      },
+      {
+        "name": "0005_purges_in_pages"
+      },
+      {
+        "name": "0006_segments"
+      }
+    ]
+  },
   "files": [
     "worker.js",
     "ph_worker.wasm",
