@@ -28,7 +28,7 @@ semver = "1"
 url = "2"
 # It watches the source for `ph-rs dev`. Version 9 is only a few weeks old.
 notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 ph-runtime = { path = "../ph-runtime" }
 ph-sdk = { path = "../ph-sdk" }
 ph-sync = { path = "../ph-sync" }
