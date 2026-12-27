@@ -2494,7 +2494,7 @@ mutation { inspectionRetryProcessor(processorId: "PROCESSOR") }
 mutation { inspectionRerunProcessor(processorId: "PROCESSOR", fromOrdinal: 0, clear: true) }
 ```
 
-`clear: true` first calls the `clear()` of the processor. It is refused if a selected processor has no `clear()`.
+`clear: true` first calls the `clear()` of the processor. It is refused if a selected processor has no `clear()`. The author of a package can also begin a [rebuild with an update](packages.md#update-or-rebuild-a-processor).
 
 **Replay once after an upgrade.** In earlier builds, package processors on a server with the policy `ADMIN_ONLY`, or with `protectedByDefault`, did not receive the operations of protected documents. Positions stay as they were, so these operations are not delivered by themselves. Run `processors replay` for each package processor of such a server.
 

@@ -169,7 +169,7 @@ impl<'a> Pass<'a> {
         measurement: &'a mut Measurement,
         budget: &'a Budget,
     ) -> Result<Self> {
-        let (mut revision, mut cp, installed) = runner.load().await?;
+        let (mut revision, mut cp, installed) = runner.enter(lease).await?;
         // The installation boundary belongs to the first run, even if there
         // is nothing to deliver or the first handler fails.
         if !installed {
@@ -324,15 +324,31 @@ impl<'a> Pass<'a> {
         let code = self.host.on_demand();
         // Other code can make other processors for a drive.
         let same = code.as_deref() == self.cp.state[OPENED_BY].as_str();
-        let rest = quiet && !requested && !told && code.is_some() && same;
+        let rest = quiet && !requested && !told && !self.cp.clear && code.is_some() && same;
         if rest && self.active.iter().all(|key| self.settled(key)) {
             self.cp.ordinal = self.cp.ordinal.max(end);
             return Ok(false);
+        }
+        if self.cp.clear {
+            // The guest may have forgotten what this process still knows.
+            self.sessions().drives.clear();
+            self.active = self.drives.keys().cloned().collect();
         }
         self.bind().await?;
         if !same && self.unopened().is_empty() {
             self.cp.state[OPENED_BY] = json!(code);
             self.write().await?;
+        }
+        if self.cp.clear {
+            self.ensure_open()?;
+            // The clear is a commit of its own, and a purge comes only once.
+            self.save().await?;
+            let mut batch = Commit::default();
+            self.runner.clear(&mut batch).await?;
+            self.cp.clear = false;
+            self.runner
+                .persist(self.lease, &mut self.revision, &self.cp, batch)
+                .await?;
         }
         self.settle().await?;
         self.deliver_page(&items, end).await?;
@@ -342,6 +358,23 @@ impl<'a> Pass<'a> {
             self.catch_up().await?;
         }
         Ok(true)
+    }
+    /// A clear has to reach the processors of every drive. A later one could
+    /// remove what the others derived again.
+    fn ensure_open(&self) -> Result<()> {
+        let sessions = self.sessions();
+        for (key, drive) in &self.drives {
+            let open = matches!(sessions.drives.get(key), Some(Some(_)));
+            let reason = drive.failure.as_ref().map(|failure| &*failure.message);
+            anyhow::ensure!(
+                open || drive.removal.is_some(),
+                "the rebuild of {} waits for drive {}: {}",
+                self.runner.name(),
+                drive.id,
+                reason.unwrap_or("it cannot be read yet")
+            );
+        }
+        Ok(())
     }
     fn unopened(&self) -> Vec<String> {
         let sessions = self.sessions();
@@ -1442,7 +1475,7 @@ impl Runner {
     ) -> Result<()> {
         let mut lease = self.acquire().await?;
         let result = async {
-            let (mut revision, mut cp, _) = self.load().await?;
+            let (mut revision, mut cp, _) = self.enter(&mut lease).await?;
             let mut drives = self
                 .converted_drives(&mut lease, &mut revision, &mut cp)
                 .await?;

@@ -1,6 +1,6 @@
 use crate::{
     CancellationToken, Delivery, Node, NodeOptions, PackageEntry, Processor, RequestContext,
-    Result, Task, Value, async_trait, json,
+    Result, Succession, Task, Value, async_trait, json,
 };
 use anyhow::{Context, ensure};
 use futures::StreamExt;
@@ -127,6 +127,7 @@ pub struct NodeProcessor {
     worker: Node,
     name: String,
     revision: String,
+    succession: Succession,
     initial: Value,
     types: BTreeSet<String>,
     scopes: BTreeSet<String>,
@@ -157,7 +158,13 @@ impl NodeProcessor {
         let types = filters("types")?;
         let scopes = filters("scopes")?;
         let initial = settings.get("initial").cloned().unwrap_or(json!({}));
-        let revision = if let Some(s) = settings["revision"].as_str() {
+        let declared = settings["revision"].as_str();
+        // As in TypeScript, an update goes on unless its author asks for more.
+        let succession = match declared {
+            Some(_) => Succession::Rebuild,
+            None => Succession::Continue,
+        };
+        let revision = if let Some(s) = declared {
             s.into()
         } else {
             let mut sha = Sha256::new();
@@ -183,6 +190,7 @@ impl NodeProcessor {
             worker,
             name,
             revision,
+            succession,
             initial,
             types,
             scopes,
@@ -207,6 +215,9 @@ impl Processor for NodeProcessor {
     }
     fn revision(&self) -> &str {
         &self.revision
+    }
+    fn succession(&self) -> Succession {
+        self.succession
     }
     fn initial(&self) -> Value {
         if let Some(f) = &self.factory {

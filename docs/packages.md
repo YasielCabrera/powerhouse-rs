@@ -90,7 +90,7 @@ mutation { Packages { reloadPackages { name version digest installed } } }
 mutation { Packages { installPackage(name: "@team/boards") { package { name version } } } }
 ```
 
-- **An update** works in the same way: add the new version, reload and install. The server replaces the package and keeps its documents. If the new version does not start, the old one keeps running. **A package with a processor can only be updated if its options had a `revision` from the first installation**, as in `{"kind":"processor","export":"processorFactory","options":{"revision":"1"}}` of a recipe. Without it, the server answers `processor revision changed`.
+- **An update** works in the same way: add the new version, reload and install. The server replaces the package and keeps its documents. If the new version does not start, the old one keeps running. Its processors go on after their last operation, unless the author [asks for a rebuild](#update-or-rebuild-a-processor).
 - **`installPackage` for a name that is not approved** fails, and the error names the command. `reloadPackages` alone installs nothing.
 - **`--at-start`** approves the package for each start of the server, without `installPackage`.
 - **A package with a workflow piece or a lifecycle plugin** starts only with the server, because running workflows and requests use them. ([A server in a Worker](worker.md#pieces-of-workflows) takes a piece while it runs.) The command approves it for the next start and says so. `installPackage` and `uninstallPackage` answer that such a package needs a restart. A server refuses to start with a piece that it cannot load, so test an update before you deploy it. The command finds pieces that the package lists in `./pieces`. Name other exports with `--piece EXPORT` and `--plugin EXPORT`.
@@ -555,6 +555,31 @@ The factory receives this host object:
 | `getReadModel` | `document-view` only. Instead of `document-indexer`, call `read.getOutgoingRelationshipEdges` and `read.getIncomingRelationshipEdges`. Give other read models their own table in `relationalDb` |
 
 A processor can also define `onPurge(documentId)`. Only Rust hosts call it, so prefer `deletedDocumentId`.
+
+### Update or rebuild a processor
+
+**A processor of a new version goes on after the last operation of the version before**, as in TypeScript. The position changes its owner in the commit that installs the version. If the new code does not load, the old version goes on from its position.
+
+If the new version needs its data in another form, ask for a rebuild. Add a `revision` to the options of the processor, or change it:
+
+```json
+{"kind":"processor","export":"processorFactory","options":{"revision":"2"}}
+```
+
+After the installation the server then does this:
+
+1. It calls `clear()` of each processor of the new version that has one. **Your rows are yours: the server deletes none of them itself.** So write a `clear()` that empties your tables, or creates them again. A processor without it gets the operations on top of the old rows.
+2. It delivers every operation from the first one, as a replay. A processor with `startFrom: "current"` begins where it began before.
+
+If `clear()` throws or its process ends, nothing is delivered. The server calls it again after a pause, and the log has the error. So `clear()` must also work when a part of it was done already. A rebuild also waits while the factory throws for a drive, or while a drive cannot be read. The log then names the drive.
+
+- **The same `revision`** goes on without a rebuild. A version without a `revision` never begins one.
+- **The first `revision` counts as a change too.** The version before had none.
+- **A processor with the status `errored`** stays stopped after an update that goes on. [Retry it](operations.md#inspect-retry-and-replay-processors). A rebuild starts it again.
+- **An operation that is delivered during the installation** ends first. The server waits up to `server.drainSeconds` for it. If it takes longer, the server ends the process of the old version, and the new version gets these operations again.
+- **With several servers on one database**, no server begins a delivery with the old code after the installation.
+- **A package that the servers load at their start** has no such moment. The server that gets the work of the processor uses its own files. So give all servers the same files, and do not leave some with the old ones. If their `revision` differs, each change of the server begins a rebuild.
+- **Without a new version**, an administrator can [replay a processor](operations.md#inspect-retry-and-replay-processors) with `clear: true`.
 
 ### Use a published workflow piece
 

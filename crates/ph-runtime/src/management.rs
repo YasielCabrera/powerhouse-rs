@@ -755,6 +755,15 @@ impl PackageManager {
         current.revision = record.revision;
         Ok(None)
     }
+    /// Whether the store names these files for the package. The batch then only
+    /// commits while it does.
+    pub async fn is_current(&self, name: &str, digest: &str, batch: &mut Commit) -> Result<bool> {
+        let record = self.store.get(STATE, KEY).await?;
+        let stored = record.value.map(serde_json::from_value::<Records>);
+        let stored = stored.transpose()?.unwrap_or_default();
+        batch.guard(STATE, KEY, record.revision);
+        Ok(stored.get(name).is_some_and(|p| p.digest == digest))
+    }
     pub async fn uninstall(&self, reactor: &Reactor, name: &str) -> Result<PackageChange> {
         let guard = self.gate.clone().lock_owned().await;
         let info = self.get(name).context("PackageNotInstalledError")?;
@@ -884,12 +893,28 @@ impl PackageChange {
         self.stored = true;
         self
     }
+    /// Whether another server made this change.
+    pub fn is_stored(&self) -> bool {
+        self.stored
+    }
     /// Persist pins and membership atomically. The synchronous publication
     /// callback is used by Switchboard to expose precompiled routes immediately
     /// after the durable commit. Recheck caller authorization before committing.
     pub async fn commit(
+        self,
+        reactor: &Reactor,
+        authorize: impl FnOnce() -> Result<()>,
+        publish: impl FnOnce(),
+    ) -> Result<Installed> {
+        let nothing = async { Ok(Commit::default()) };
+        self.commit_with(reactor, nothing, authorize, publish).await
+    }
+    /// The same, and `more` changes other records with it. A change that the
+    /// store has already does not ask for them.
+    pub async fn commit_with(
         mut self,
         reactor: &Reactor,
+        more: impl Future<Output = Result<Commit>>,
         authorize: impl FnOnce() -> Result<()>,
         publish: impl FnOnce(),
     ) -> Result<Installed> {
@@ -927,8 +952,9 @@ impl PackageChange {
         batch
             .guard(STATE, KEY, self.next.revision)
             .put(STATE, KEY, json!(self.next.records));
-        authorize()?;
         let place = batch.changes.len() - 1;
+        batch.with_records(more.await?);
+        authorize()?;
         let store = self.manager.store.as_ref();
         let receipt = match store.shared() {
             Some(_) => {

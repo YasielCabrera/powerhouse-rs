@@ -1,8 +1,8 @@
 use crate::{
-    CancellationToken, FactoryHost, Priority, Value,
+    CancellationToken, FactoryHost, Installation, Priority, Succession, Value,
     drives::{Pass, RUN, Sessions, known},
     json,
-    records::{Drive, new_run, prefix, put_drive},
+    records::{Drive, Drives, new_run, prefix, put_drive},
     timing::{Measurement, Timing},
 };
 use anyhow::{Context, Result, ensure};
@@ -57,7 +57,17 @@ pub struct Delivery {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Checkpoint {
+    /// The revision of the processor that delivers.
     pub revision: String,
+    /// The build of its code, see [`Installation`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// The revision in the idempotency keys, if a later one went on with them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keys: Option<String>,
+    /// A rebuild has begun, and nothing is cleared yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clear: bool,
     pub ordinal: u64,
     pub state: Value,
     pub processed: u64,
@@ -83,6 +93,10 @@ pub trait Processor: Send + Sync + 'static {
     fn name(&self) -> &str;
     fn revision(&self) -> &str {
         "1"
+    }
+    /// What happens if the stored position is from another revision.
+    fn succession(&self) -> Succession {
+        Succession::Refuse
     }
     fn accepts(&self, _document_type: &str, _scope: &str) -> bool {
         true
@@ -147,6 +161,9 @@ pub struct Runner {
     waits: Arc<Mutex<Option<Wait>>>,
     quiet: Arc<Mutex<Quiet>>,
     priority: Option<Priority>,
+    pub(crate) installation: Option<Arc<dyn Installation>>,
+    /// Another build has taken the place of this one in this process.
+    pub(crate) retired: Arc<AtomicBool>,
     pub timeout: Duration,
     pub page_size: u32,
 }
@@ -175,6 +192,8 @@ impl Runner {
             waits: Default::default(),
             quiet: Default::default(),
             priority: None,
+            installation: None,
+            retired: Default::default(),
             timeout: Duration::from_secs(20),
             page_size: 128,
         })
@@ -185,6 +204,14 @@ impl Runner {
     pub fn controlled_by(mut self, priority: Priority) -> Self {
         self.priority = Some(priority);
         self
+    }
+    /// The code of this processor can change while other servers run.
+    pub fn installed_by(mut self, installation: Arc<dyn Installation>) -> Self {
+        self.installation = Some(installation);
+        self
+    }
+    pub(crate) fn build(&self) -> Option<&str> {
+        self.installation.as_ref().map(|i| i.build())
     }
     pub fn timing(&self, ordinal: u64, head: u64) -> Value {
         self.timing.snapshot(self.name(), ordinal, head)
@@ -225,7 +252,7 @@ impl Runner {
         let _exclusive = self.exclusive.lock().await;
         let mut lease = self.acquire().await?;
         let result = async {
-            let (mut revision, mut cursor, _) = self.load().await?;
+            let (mut revision, mut cursor, _) = self.enter(&mut lease).await?;
             ensure!(
                 from <= cursor.ordinal,
                 Fault::BAD_USER_INPUT.because("rewind cannot advance a checkpoint")
@@ -286,16 +313,119 @@ impl Runner {
         } else {
             Checkpoint {
                 revision: self.processor.revision().into(),
+                build: self.build().map(str::to_owned),
                 state: self.processor.initial(),
                 layout: LAYOUT,
                 ..Default::default()
             }
         };
         ensure!(
-            checkpoint.revision == self.processor.revision(),
+            checkpoint.revision == self.processor.revision()
+                || self.processor.succession() != Succession::Refuse,
             "processor revision changed, rebuild or migrate the checkpoint explicitly"
         );
         Ok((record.revision, checkpoint, installed))
+    }
+    /// Whether this code can go on with the checkpoint as it is.
+    fn fits(&self, checkpoint: &Checkpoint) -> bool {
+        checkpoint.revision == self.processor.revision()
+            && self
+                .build()
+                .is_none_or(|build| checkpoint.build.as_deref() == Some(build))
+    }
+    /// Load the checkpoint to change it. If other code left it, this code takes
+    /// over. It fails if another build has taken its place.
+    pub(crate) async fn enter(&self, lease: &mut Lease) -> Result<(u64, Checkpoint, bool)> {
+        let (mut revision, mut cp, installed) = self.load().await?;
+        let mut batch = Commit::default();
+        let current = match &self.installation {
+            _ if self.retired.load(Ordering::Acquire) => false,
+            Some(installation) => installation.is_current(&mut batch).await?,
+            None => true,
+        };
+        ensure!(
+            current,
+            Fault::SERVER_BUSY.because(format!(
+                "the processor {} does not run with these files of its package, because others are installed. The server takes them over by itself. If it cannot, its log says why",
+                self.name()
+            ))
+        );
+        if !installed || self.fits(&cp) {
+            return Ok((revision, cp, installed));
+        }
+        let changed = cp.revision != self.processor.revision();
+        let rebuild = changed && self.processor.succession() == Succession::Rebuild;
+        if rebuild {
+            if self.processor.factory()?.is_some() {
+                let drives = self.converted_drives(lease, &mut revision, &mut cp);
+                let drives = Box::pin(drives).await?;
+                self.restart_drives(drives, &cp, &mut batch).await?;
+            }
+            cp = self.restarted(&cp)?;
+            cp.keys = None;
+            cp.clear = true;
+        } else if changed {
+            cp.keys.get_or_insert_with(|| cp.revision.clone());
+            cp.revision = self.processor.revision().into();
+        }
+        cp.build = self.build().map(str::to_owned).or(cp.build);
+        self.persist(lease, &mut revision, &cp, batch).await?;
+        *self.sessions.lock().unwrap_or_else(|e| e.into_inner()) = Sessions::default();
+        if rebuild {
+            self.timing.restart(0);
+            tracing::info!(
+                processor = self.name(),
+                "the revision changed, so a rebuild begins"
+            );
+        }
+        Ok((revision, cp, installed))
+    }
+    /// The processors of these drives get everything again.
+    async fn restart_drives(
+        &self,
+        drives: Drives,
+        cp: &Checkpoint,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        let markers = known(&self.reactor.markers().await?, cp);
+        for (key, mut drive) in drives {
+            self.reopen(&key);
+            // A deletion that is still owed survives the rebuild.
+            if drive.removal.is_none() {
+                let earlier = drive.earlier;
+                drive = Drive::new(&drive.key(), &drive.document_type, drive.created);
+                drive.earlier = earlier;
+                markers.iter().for_each(|marker| drive.owe(marker));
+            }
+            put_drive(batch, &prefix(self.name()), &key, &mut drive);
+        }
+        Ok(())
+    }
+    /// The checkpoint before the first operation. The purges stay known,
+    /// because a purge has no second delivery.
+    fn restarted(&self, old: &Checkpoint) -> Result<Checkpoint> {
+        let mut state = self.processor.initial();
+        // The factory was installed once, not at each start.
+        if self.processor.factory()?.is_some()
+            && let Some(at) = old.state.get("installedAt")
+        {
+            state["installedAt"] = at.clone();
+            state[RUN] = json!(new_run());
+        }
+        Ok(Checkpoint {
+            revision: self.processor.revision().into(),
+            build: old.build.clone(),
+            keys: old.keys.clone(),
+            state,
+            purges_through: old.purges_through,
+            layout: LAYOUT,
+            ..Default::default()
+        })
+    }
+    pub(crate) async fn clear(&self, batch: &mut Commit) -> Result<()> {
+        crate::deadline(self.timeout, self.processor.clear(batch))
+            .await
+            .context("processor clear deadline exceeded")?
     }
     async fn prepare(&self) -> Result<()> {
         crate::deadline(
@@ -317,43 +447,19 @@ impl Runner {
                 self.open_drives(host.as_ref(), &mut lease).await?;
                 self.ensure_clearable()?;
                 let cp = self.checkpoint().await?;
-                let markers = known(&self.reactor.markers().await?, &cp);
-                for (key, mut drive) in self.drives(&cp).await?.drives {
-                    self.reopen(&key);
-                    // A deletion that is still owed survives the rebuild.
-                    if drive.removal.is_none() {
-                        let earlier = drive.earlier;
-                        drive = Drive::new(&drive.key(), &drive.document_type, drive.created);
-                        drive.earlier = earlier;
-                        markers.iter().for_each(|marker| drive.owe(marker));
-                    }
-                    put_drive(&mut batch, &prefix(self.name()), &key, &mut drive);
-                }
+                let drives = self.drives(&cp).await?.drives;
+                self.restart_drives(drives, &cp, &mut batch).await?;
             } else {
+                // For the others, the reset is how a new revision begins.
+                if self.processor.succession() != Succession::Refuse {
+                    self.enter(&mut lease).await?;
+                }
                 self.prepare().await?;
             }
             let saved = self.reactor.store().get(CHECKPOINTS, self.name()).await?;
-            crate::deadline(self.timeout, self.processor.clear(&mut batch))
-                .await
-                .context("processor clear deadline exceeded")??;
-            // The purges stay known, because a purge has no second delivery.
+            self.clear(&mut batch).await?;
             if let Some(value) = saved.value {
-                let old: Checkpoint = serde_json::from_value(value)?;
-                let mut state = self.processor.initial();
-                // The factory was installed once, not at each start.
-                if self.processor.factory()?.is_some()
-                    && let Some(at) = old.state.get("installedAt")
-                {
-                    state["installedAt"] = at.clone();
-                    state[RUN] = json!(new_run());
-                }
-                let fresh = Checkpoint {
-                    revision: self.processor.revision().into(),
-                    state,
-                    purges_through: old.purges_through,
-                    layout: LAYOUT,
-                    ..Default::default()
-                };
+                let fresh = self.restarted(&serde_json::from_value(value)?)?;
                 batch.put(CHECKPOINTS, self.name(), json!(fresh));
             }
             batch
@@ -393,7 +499,8 @@ impl Runner {
         let factory = self.processor.factory()?.is_some();
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let backlog = sessions.waiting || checkpoint.ordinal < head;
-        Ok((backlog, factory && sessions.outdated(revision)))
+        let owes = checkpoint.clear || !self.fits(&checkpoint);
+        Ok((backlog, owes || factory && sessions.outdated(revision)))
     }
     async fn follows_live(&self) -> Result<bool> {
         let head = self.reactor.store().head().await?;
@@ -404,19 +511,17 @@ impl Runner {
         (self.timeout.as_millis().min(86_400_000) as u64) + 10_000
     }
     pub(crate) async fn acquire(&self) -> Result<Lease> {
-        Ok(self
-            .reactor
-            .store()
-            .acquire_lease(
-                &format!("processor/{}", self.name()),
-                &uuid::Uuid::new_v4().to_string(),
-                self.ttl(),
-            )
-            .await?)
+        Ok(self.lease(self.ttl()).await?)
     }
-    pub(crate) fn effect_key(&self, id: &str, part: impl Serialize) -> String {
+    pub(crate) async fn lease(&self, ttl: u64) -> ph_store::Result<Lease> {
+        let name = format!("processor/{}", self.name());
+        let owner = uuid::Uuid::new_v4().to_string();
+        self.reactor.store().acquire_lease(&name, &owner, ttl).await
+    }
+    fn effect_key(&self, cp: &Checkpoint, id: &str, part: impl Serialize) -> String {
+        let revision = cp.keys.as_ref().unwrap_or(&cp.revision);
         hex::encode(Sha256::digest(
-            json!([self.name(), self.processor.revision(), id, part]).to_string(),
+            json!([self.name(), revision, id, part]).to_string(),
         ))
     }
     /// Purges that this processor has not received yet, in their order. A purge
@@ -451,7 +556,7 @@ impl Runner {
         } else {
             let mut new = Vec::new();
             for marker in markers {
-                let key = self.effect_key(marker.document_id(), &part);
+                let key = self.effect_key(cp, marker.document_id(), &part);
                 if self.reactor.store().get(ACKS, &key).await?.value.is_none() {
                     new.push(marker);
                 }
@@ -528,7 +633,7 @@ impl Runner {
             pass.run().await?;
             return Ok(pass.count);
         }
-        let (mut revision, mut cp, installed) = self.load().await?;
+        let (mut revision, mut cp, installed) = self.enter(lease).await?;
         // The installation boundary belongs to the first run, even if
         // there is nothing to deliver or the first external effect fails.
         if !installed {
@@ -536,6 +641,12 @@ impl Runner {
                 .await?;
         }
         self.prepare().await?;
+        if cp.clear {
+            let mut batch = Commit::default();
+            self.clear(&mut batch).await?;
+            cp.clear = false;
+            self.persist(lease, &mut revision, &cp, batch).await?;
+        }
         measurement.from = cp.ordinal;
         measurement.to = cp.ordinal;
         let store = self.reactor.store();
@@ -552,7 +663,7 @@ impl Runner {
         let purges = self.new_purges(&cp, &page, end, 0).await?;
         for marker in purges.markers {
             let id = marker.document_id();
-            let key = self.effect_key(id, 0);
+            let key = self.effect_key(&cp, id, 0);
             let d = Delivery {
                 key: DocumentKey::main(id),
                 idempotency_key: key.clone(),
@@ -592,7 +703,7 @@ impl Runner {
                 );
             let d = Delivery {
                 key: DocumentKey::new(&stream.document_id, &stream.branch),
-                idempotency_key: self.effect_key(&stream.document_id, event.ordinal),
+                idempotency_key: self.effect_key(&cp, &stream.document_id, event.ordinal),
                 event: Some(event),
                 correction,
             };
@@ -650,8 +761,10 @@ impl Runner {
                 replay: m.replay,
             });
         self.timing.record(m, result.is_ok() && release.is_ok());
+        // Every update has a moment in which the other servers have the old code.
         if let Err(error) = &result
             && self.timing.fail(format!("{error:#}"))
+            && !Fault::SERVER_BUSY.caused(error)
         {
             tracing::error!(processor = self.name(), error = %format!("{error:#}"), "a processor failed");
         }
