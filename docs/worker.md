@@ -217,6 +217,7 @@ A Worker without a bucket keeps everything in its database. If you add the bucke
 | Size | What the server does |
 | --- | --- |
 | From 7 GB | `/ready` still answers with 200, and its text has the size. Each start of the object writes the same line to the log. Without a bucket, the line says that all old operations stay in the database |
+| From 8 GB | Old operations move about every 6 hours, usually for the first time within 6 hours of this size. Everything moves that each peer and processor has read, and everything else after a day. The operations after the last keyframe still stay, and so does a document with fewer than 100 old operations |
 | From 9.5 GB | The server takes no new documents. The request fails with `StoreFullError`, whose text says what to do. The documents that are there can still change. A new document from a peer waits as a [dead letter](operations.md#repair-one-document-of-a-channel). A drive of the settings that does not exist yet is left out, with a warning in the log, and the next start with room creates it |
 | 10 GB | The platform refuses every write, also edits |
 

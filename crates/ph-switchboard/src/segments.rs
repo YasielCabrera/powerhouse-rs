@@ -7,7 +7,7 @@ use ph_rt::{
     time::UNIX_EPOCH,
 };
 use ph_sdk::{DocumentKey, Reactor};
-use ph_store::{Commit, segments::Segments};
+use ph_store::{Commit, Space, segments::Segments};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -21,6 +21,11 @@ const OLD: u64 = 7 * DAY;
 /// A reader does not hold operations back for longer than this. It can be a
 /// peer that never comes again. It still finds them, only slower.
 const ANYWAY: u64 = 30 * DAY;
+/// When the database is nearly full, everything moves that every reader has,
+/// and what is older than a day in any case.
+const TIGHT: u64 = DAY;
+/// How often a round can begin then.
+const OFTEN: u64 = DAY / 4;
 /// A smaller file is not worth its requests.
 const LEAST: u32 = 100;
 /// Rows that a segment reads, deletes and writes.
@@ -88,12 +93,12 @@ struct Now {
     after: Option<(String, String)>,
 }
 impl Round {
-    /// Note the head once a day. Returns when the next one is due.
-    fn note(&mut self, now: u64, head: u64) -> (bool, u64) {
+    /// Note the head after each period. Returns when the next one is due.
+    fn note(&mut self, now: u64, head: u64, period: u64) -> (bool, u64) {
         let last = self.heads.last().map(|(at, _)| *at);
         // A clock that went back must not stop this for a long time.
         self.heads.retain(|(at, _)| *at <= now);
-        let due = last.is_none_or(|last| last > now || now - last >= DAY);
+        let due = last.is_none_or(|last| last > now || now - last >= period);
         if due {
             self.heads.push((now, head));
             // One that is older than `ANYWAY` is enough.
@@ -102,7 +107,7 @@ impl Round {
             self.heads.drain(..old);
         }
         let last = self.heads.last().map_or(now, |(at, _)| *at);
-        (due, last + DAY)
+        (due, last + period)
     }
     /// The head of this time ago.
     fn before(&self, now: u64, age: u64) -> u64 {
@@ -183,11 +188,22 @@ impl Duty for Mover {
         let mut round: Round = row
             .and_then(|row| serde_json::from_value(row).ok())
             .unwrap_or_default();
-        let (mut changed, next) = round.note(now, store.head().await?);
+        let space = store.space();
+        let over = |percent| space.is_some_and(|space| space.is_over(percent));
+        let tight = over(Space::TIGHT);
+        let (period, old, anyway) = match tight {
+            true => (OFTEN, 0, TIGHT),
+            false => (DAY, OLD, ANYWAY),
+        };
+        let (mut changed, mut next) = round.note(now, store.head().await?, period);
+        // It can get tight before the next day.
+        if over(Space::HIGH) {
+            next = next.min(now + OFTEN);
+        }
         if changed && round.now.is_none() {
             let read = self.read_through(budget).await?;
-            let through = round.before(now, OLD);
-            let through = through.min(read.max(round.before(now, ANYWAY)));
+            let through = round.before(now, old);
+            let through = through.min(read.max(round.before(now, anyway)));
             // Also if a round went as far before. A restored store has all of its
             // operations in the database again.
             if through > 0 {
@@ -245,10 +261,10 @@ mod tests {
     fn the_age_comes_from_the_clock_of_the_server() {
         let mut round = Round::default();
         let start = 1000 * DAY;
-        assert_eq!(round.note(start, 5), (true, start + DAY));
-        assert_eq!(round.note(start + DAY - 1, 9), (false, start + DAY));
+        assert_eq!(round.note(start, 5, DAY), (true, start + DAY));
+        assert_eq!(round.note(start + DAY - 1, 9, DAY), (false, start + DAY));
         for day in 1..=60 {
-            assert!(round.note(start + day * DAY, 5 + day * 10).0);
+            assert!(round.note(start + day * DAY, 5 + day * 10, DAY).0);
         }
         let now = start + 60 * DAY;
         assert_eq!(round.before(now, OLD), 5 + 53 * 10);
@@ -256,8 +272,13 @@ mod tests {
         assert_eq!(round.heads.len(), 31);
         // A server that slept for a long time.
         assert_eq!(round.before(now + 100 * DAY, ANYWAY), 5 + 60 * 10);
+        // The database got full.
+        let next = now + OFTEN;
+        assert_eq!(round.note(next, 900, OFTEN), (true, next + OFTEN));
+        assert_eq!(round.before(next, 0), 900);
+        assert_eq!(round.before(next, TIGHT), 5 + 59 * 10);
         // The clock went back.
-        assert_eq!(round.note(start, 1000), (true, start + DAY));
+        assert_eq!(round.note(start, 1000, DAY), (true, start + DAY));
         assert_eq!(round.heads.last(), Some(&(start, 1000)));
     }
 }

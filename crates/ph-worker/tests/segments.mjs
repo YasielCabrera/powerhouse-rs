@@ -146,7 +146,9 @@ await renown(async (url, address, token, { first }) => {
       const notes = known(host).filter(({ last }) => last === null);
       assert.equal(notes.length, kills + 1);
     }
-    age(host, 8);
+    // A database that is nearly full does not wait for a week.
+    age(host, 2);
+    host.secrets.TEST_SIZE = "8000000000";
     await host.start();
     await host.json("/test/usage");
     await until("the segments", () => files(host).length === 3);
@@ -168,6 +170,7 @@ await renown(async (url, address, token, { first }) => {
     };
     await until("the end of the round", ended, 90);
     await host.server.stop();
+    delete host.secrets.TEST_SIZE;
     const left = count(host, id);
     assert(left < 30, `${left} of ${rows} operations are in the database`);
     // No name in the bucket shows a document.
