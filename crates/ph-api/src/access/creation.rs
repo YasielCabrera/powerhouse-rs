@@ -276,12 +276,15 @@ impl RequestContext {
                                 Err(error) if is_outage(&error) => {}
                                 Err(error) => {
                                     tracing::error!(document = %handle.key.document_id, "the document stays hidden: {error:#}");
+                                    host.leave_creation(&handle.key.document_id).await;
                                     return;
                                 }
                                 Ok(()) => return,
                             }
                         }
                     });
+                } else if done.is_err() {
+                    host.leave_creation(&handle.key.document_id).await;
                 }
                 match done {
                     Ok(()) => Ok(handle),
@@ -306,12 +309,45 @@ impl Host {
         }
         self.publish_id(&handle.key.document_id)
     }
+    /// No request waits for this creation any more, for example after a timeout.
+    /// Whoever ends its job stores the owner.
+    async fn leave_creation(&self, id: &str) {
+        // Several servers find it in the store.
+        let alone = self.reactor.store().shared().is_none();
+        if let Ok(mut hidden) = self.permissions.hidden() {
+            hidden.here.remove(id);
+            if alone {
+                hidden.left.insert(id.into());
+            }
+        }
+        if !alone {
+            return self.reactor.release(id);
+        }
+        // The job can have ended a moment ago.
+        match self.apply_creation(id).await {
+            Ok(()) => self.show_left(id).unwrap_or_default(),
+            Err(error) => {
+                tracing::error!(document = %id, "the document stays hidden, because its owner could not be recorded: {error:#}");
+            }
+        }
+    }
+    /// The document that no request finished has its owner.
+    pub(super) fn show_left(&self, id: &str) -> Result<()> {
+        self.permissions.hidden()?.left.remove(id);
+        self.reactor.release(id);
+        Ok(())
+    }
     fn hide_id(&self, id: &str) -> Result<bool> {
         let mut hidden = self.permissions.hidden()?;
-        Ok(!hidden.elsewhere.contains(id) && hidden.here.insert(id.into()))
+        let new = !hidden.elsewhere.contains(id) && hidden.here.insert(id.into());
+        if new {
+            self.reactor.hold(id);
+        }
+        Ok(new)
     }
     fn publish_id(&self, id: &str) -> Result<()> {
         self.permissions.hidden()?.here.remove(id);
+        self.reactor.release(id);
         Ok(())
     }
     pub(super) async fn apply_creation(&self, id: &str) -> Result<()> {
@@ -380,7 +416,7 @@ impl Host {
                     continue;
                 }
                 let Err(error) = self.apply_creation(&row.key).await else {
-                    self.permissions.hidden()?.left.remove(&row.key);
+                    self.show_left(&row.key)?;
                     continue;
                 };
                 if is_outage(&error) {

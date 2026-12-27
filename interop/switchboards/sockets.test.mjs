@@ -86,6 +86,59 @@ const names = (id, events) =>
 
 export const tests = [
   [
+    "A new document is news for each account that can read it",
+    { own: true },
+    async ({ server }) => {
+      const query = `subscription { documentChanges { type documents { id state } } }`;
+      const watch = async (token) => {
+        const client = new Client(server);
+        client.token = token;
+        await client.start();
+        client.run("a", query);
+        return client;
+      };
+      // With several servers behind the address, some are on another one.
+      const tokens = Array(4).fill(server.token);
+      const own = await Promise.all(tokens.map(watch));
+      const stranger = await watch(await server.people.second.token());
+      // Everybody can read this one, so all of them hear when they listen.
+      const open = await server.create();
+      await server.query(
+        `mutation ($id: String!) {
+          setDocumentProtection(documentIdOrSlug: $id, protected: false) { protected }
+        }`,
+        { id: open },
+      );
+      const all = [...own, stranger];
+      const heard = (client) => (id) => names(id, client.answers("a"));
+      await listening(server, open, all.map(heard).slice(0, -1));
+      const opened = (name) => async () => {
+        await server.edit(open, name);
+        return heard(stranger)(open).includes(name);
+      };
+      await until("the subscription of the stranger", opened("Before"));
+
+      const ids = [];
+      for (let n = 0; n < 5; n++) ids.push(await server.create());
+      const created = (client) =>
+        client
+          .answers("a")
+          .map(({ data }) => data.documentChanges)
+          .filter((event) => event.type === "CREATED")
+          .flatMap((event) => event.documents.map(({ id }) => id))
+          .filter((id) => ids.includes(id));
+      await until("the new documents", () =>
+        own.every((client) => created(client).length >= ids.length),
+      );
+      // The events are in order, so all of the new documents are before this.
+      await until("the last edit", opened("After"));
+      for (const client of own) assert.deepEqual(created(client), ids);
+      // Other tests can give this account their documents.
+      for (const id of ids) assert.deepEqual(heard(stranger)(id), []);
+      for (const client of all) client.socket.close();
+    },
+  ],
+  [
     "The clients of the reference get each change once",
     {},
     async ({ server }) => {

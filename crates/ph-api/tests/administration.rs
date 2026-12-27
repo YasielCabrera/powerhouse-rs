@@ -421,6 +421,43 @@ async fn documents_that_a_pass_creates_have_an_owner_before_anybody_sees_them() 
     Ok(())
 }
 
+/// The queue goes on after the request gave up.
+#[tokio::test]
+async fn a_creation_that_ends_after_its_request_is_news_too() -> Result<()> {
+    use anyhow::Context;
+    use futures::StreamExt;
+    let config = ph_reactor::Config {
+        read_timeout: std::time::Duration::from_millis(50),
+        ..common::config()
+    };
+    let reactor = common::builder(ph_examples::registry()?).config(config);
+    let reactor = reactor.build()?;
+    let host = Host::new(
+        reactor.clone(),
+        Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true),
+        Credentials::default(),
+    );
+    let owner = host.request(login(&host, ALICE)?);
+    let mut changes = owner.changes(Default::default())?;
+    reactor.pause_queue();
+    let late = owner.create(ph_examples::SPRINT, Creation::default());
+    ensure!(late.await.is_err(), "it did not wait");
+    reactor.resume_queue().await?;
+    let limit = std::time::Duration::from_secs(20);
+    let change = tokio::time::timeout(limit, changes.next()).await?;
+    let change = change.context("the subscription ended")??;
+    assert_eq!(change.kind, ph_reactor::Change::Created);
+    let key = change.documents[0].key();
+    assert!(owner.require(&key).await.is_ok());
+    assert!(
+        host.request(login(&host, BOB)?)
+            .require(&key)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_store_names_an_administrator_also_with_few_documents_in_memory() -> Result<()> {
     let mut config = common::config();

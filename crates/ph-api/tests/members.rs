@@ -38,6 +38,10 @@ struct Member {
     inner: Arc<MemoryStore>,
     /// What happens after the next read of this namespace or key.
     after: Mutex<Option<(&'static str, Work)>>,
+    /// What happens before the store gets the owner of a new document.
+    before_owner: Mutex<Option<Work>>,
+    /// No other server has the same store.
+    alone: bool,
     /// The only connection, if the test counts them. A read has it until its
     /// end.
     connection: Option<Arc<Semaphore>>,
@@ -49,6 +53,8 @@ impl Member {
         Arc::new(Self {
             inner: inner.clone(),
             after: Mutex::default(),
+            before_owner: Mutex::default(),
+            alone: false,
             connection: None,
             checks: Arc::default(),
         })
@@ -81,7 +87,7 @@ impl Store for Member {
         true
     }
     fn shared(&self) -> Option<u64> {
-        Some(1)
+        (!self.alone).then_some(1)
     }
     async fn get(&self, namespace: &str, key: &str) -> ph_store::Result<Record> {
         let _connection = self.connection(key).await;
@@ -126,6 +132,13 @@ impl Store for Member {
         self.inner.is_purged(document_id).await
     }
     async fn commit(&self, batch: Commit) -> ph_store::Result<Receipt> {
+        let mut changes = batch.changes.iter();
+        if changes.any(|(space, _, value)| space == ph_reactor::CREATED && value.is_none()) {
+            let work = self.before_owner.lock().unwrap().take();
+            if let Some(work) = work {
+                work.await.unwrap();
+            }
+        }
         self.inner.commit(batch).await
     }
     async fn export(&self) -> ph_store::Result<Snapshot> {
@@ -225,6 +238,127 @@ async fn a_new_document_is_hidden_until_the_other_server_knows_its_parent() -> R
     assert!(!is_open(&second, &child).await?);
     let owner = second.request(there);
     assert!(owner.authorize(&child, Right::Read).await?);
+    Ok(())
+}
+
+/// The write of a new document is news before the store has its owner.
+#[tokio::test]
+async fn a_subscriber_hears_of_a_new_document_after_it_has_an_owner() -> Result<()> {
+    for alone in [true, false] {
+        let store = Arc::new(MemoryStore::default());
+        let mut member = Member::of(&store);
+        Arc::get_mut(&mut member).context("shared")?.alone = alone;
+        let mut hosts = vec![host(member.clone(), true)?];
+        if !alone {
+            hosts.push(host(Member::of(&store), true)?);
+        }
+        let app = AppKey::generate();
+        let (heard, strange) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+        let mut listeners = tokio::task::JoinSet::new();
+        for (n, host) in hosts.iter().enumerate() {
+            host.recover().await?;
+            host.reactor.report_news(Some(store.head().await?)).await?;
+            for (who, list) in [
+                (login(host, &app)?, &heard),
+                (Identity::default(), &strange),
+            ] {
+                let mut feed = host.request(who).changes(Default::default())?;
+                let list = list.clone();
+                listeners.spawn(async move {
+                    while let Some(change) = feed.next().await {
+                        let change = change.unwrap();
+                        let ids = change.documents.iter().map(|doc| doc.header.id.clone());
+                        let ids = ids.collect::<Vec<_>>();
+                        list.lock()
+                            .unwrap()
+                            .push((n, format!("{:?}", change.kind), ids));
+                    }
+                });
+            }
+        }
+        let news = {
+            let hosts = hosts.clone();
+            async move || -> Result<()> {
+                for host in &hosts {
+                    host.reactor.report_news(None).await?;
+                }
+                // The listeners take all that is there.
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            }
+        };
+        let early = news.clone();
+        *member.before_owner.lock().unwrap() = Some(async move { early().await }.boxed());
+        let owner = hosts[0].request(login(&hosts[0], &app)?);
+        let sprint = owner.create(ph_examples::SPRINT, Creation::default());
+        let made = sprint.await?.header.id;
+        ensure!(member.before_owner.lock().unwrap().is_none(), "no commit");
+        news().await?;
+
+        // The server that accepted this one ended before it stored the owner.
+        let first = &hosts[0].reactor;
+        let draft = Creation::default().prepare(&ph_examples::sprint()?, first.identity())?;
+        let left = draft.key.document_id.clone();
+        let receipt = Some(json!({"creator":OWNER,"parents":[]}));
+        let accepted = first.accept_creation(&draft.key, draft.actions, Admission::Local, receipt);
+        accepted.await?;
+        first.run(&draft.key).await?;
+        news().await?;
+        if !alone {
+            let known = heard
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, ids)| ids.contains(&left));
+            ensure!(!known, "it has no owner");
+            // A later change does not wait for it.
+            Client::new(first.clone())
+                .rename(&DocumentKey::main(&made), "Later")
+                .await?;
+            news().await?;
+            ensure!(
+                heard
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, kind, _)| kind == "Updated")
+            );
+            let _ = hosts[1].reactor.take_over(&mut Default::default()).await?;
+        }
+        news().await?;
+        news().await?;
+        let mut created = heard.lock().unwrap().clone();
+        created.retain(|(_, kind, _)| kind == "Created");
+        for n in 0..hosts.len() {
+            let ids = created
+                .iter()
+                .filter(|(at, ..)| *at == n)
+                .map(|(_, _, ids)| ids.concat());
+            assert_eq!(
+                ids.collect::<Vec<_>>(),
+                [made.clone(), left.clone()],
+                "alone: {alone}"
+            );
+        }
+
+        // The stranger listens, and hears only this.
+        ensure!(strange.lock().unwrap().is_empty(), "alone: {alone}");
+        hosts[0]
+            .edit_permissions(|all| all.set_protected(&made, false))
+            .await?;
+        Client::new(first.clone())
+            .rename(&DocumentKey::main(&made), "Open")
+            .await?;
+        news().await?;
+        let known = strange.lock().unwrap().clone();
+        let all = (0..hosts.len()).map(|n| (n, "Updated".to_owned(), vec![made.clone()]));
+        assert_eq!(
+            known.into_iter().collect::<std::collections::BTreeSet<_>>(),
+            all.collect()
+        );
+    }
     Ok(())
 }
 

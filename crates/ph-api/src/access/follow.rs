@@ -146,6 +146,9 @@ impl Guardian for Follower {
         // The request that makes it here shows it.
         if !hidden.here.contains(document) {
             hidden.left.insert(document.into());
+            if let Some(reactor) = self.reactor.upgrade() {
+                reactor.hold(document);
+            }
         }
         Ok(())
     }
@@ -158,7 +161,6 @@ impl Guardian for Follower {
             return Ok(());
         }
         host.apply_creation(document).await?;
-        self.permissions.hidden()?.left.remove(document);
-        Ok(())
+        host.show_left(document)
     }
 }
