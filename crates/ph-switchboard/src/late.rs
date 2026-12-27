@@ -1,7 +1,7 @@
 //! The start of a package after the server, on a host that cannot run code
 //! before that.
 use crate::packages::Packages;
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, ensure};
 use ph_extensions::Task;
 use ph_packages::VerifiedPackage;
 use ph_rt::{
@@ -55,11 +55,9 @@ impl Duty for Late {
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         budget.item();
         let started = Box::pin(self.packages.start_late(&self.package)).await;
-        let Err(error) = started else {
+        let Err(failed) = started else {
             return Ok(Next::Change(None));
         };
-        let failed = anyhow!("the package {} did not start", self.package.name);
-        self.packages.set_aside(&self.package, error);
         // The host tries again after a pause that grows with each failure.
         ensure!(budget.stop().is_cancelled(), failed);
         Ok(Next::after(PAUSE))

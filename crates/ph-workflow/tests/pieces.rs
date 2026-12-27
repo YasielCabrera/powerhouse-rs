@@ -838,6 +838,10 @@ async fn pieces_come_and_go_while_the_engine_runs() -> Result<()> {
     for starts in [true, false] {
         engine.suspend_pieces(PACKAGE, Some(names()), absent(starts));
         assert!(engine.poll_now("feed").await.is_err());
+        let key = format!("while absent, {starts}");
+        let run = engine.fire("props", &key, json!({})).await?;
+        let run = engine.drive(&run.id).await?;
+        assert_eq!(run.status, Status::Pending);
         engine.tick().await?;
         engine.replace_pieces(PACKAGE, vec![open().await?])?;
         engine.tick().await?;

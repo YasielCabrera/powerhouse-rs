@@ -278,10 +278,10 @@ Its actions, triggers and dynamic fields work as on a native server. [All ten of
 
 - **The workflows get a new piece at once, without a restart.** Triggers keep their position when you replace a piece. If you uninstall it, they lose it, and its workflows cannot start.
 - **A piece needs the workflow runtime**, and so an administrator and the key of the vault. Without them, `installPackage` refuses it.
-- **While a piece starts, its workflows wait.** This happens after an update of the Worker, because the server then asks each piece again what it offers. Runs that need the piece go on when it is there. If it fails, `/ready` names the package, and the triggers and the waiting deliveries stay until it works.
+- **While a piece starts, its workflows wait.** This happens after an update of the Worker, because the server then asks each piece again what it offers. Runs that need the piece go on when it is there. If it fails, `/ready` names the package, and the server tries it again by itself. Triggers and deliveries stay until then, and new runs wait.
 - **A step sees only the connection that it names.** No other piece shares its isolate. The server writes nothing that a piece prints into the log, because it could be the token of a connection.
 - **A piece reaches only [public hosts](#the-network-of-a-package)**, and `workflowLimits.allowAddresses` and the `allowAddresses` of a package have no effect. Limit it further with `extensionNetwork`.
-- **Three steps with a piece work at the same time**, also in one package. The others wait for a place as long as a step may take. A step that calls another workflow and waits for its answer keeps its place.
+- **Three steps with a piece work at the same time**, also in one package. The next step begins when one of them ends, and the wait does not count for its time limit. Triggers and the editor have two places of their own, and wait up to 30 seconds for one.
 - **If a step with an effect outside is lost**, for example because the object ended before the answer came, its run fails with the status `INDETERMINATE` for this step. The server never sends such a call twice. [Say what happened](operations.md#settle-a-step-whose-outcome-is-unknown), and run it again.
 - **A trigger that polls wakes the object each time**, by default every minute. Set `pollEverySeconds` higher if you do not need that, because the platform counts the time.
 
@@ -355,7 +355,7 @@ A package that cannot start does not stop the server or other packages. **`/read
 
 - A subgraph that fails is left out, and the rest of its package runs. If a processor, a job or a piece fails, all code of the package is set aside.
 - A start may take 20 seconds.
-- The database keeps the failure, and the server does not try the code again before a pause is over. This is 5 seconds after the first failure, and it doubles up to half an hour. The next try then comes with the alarm or with a later start of the object. Other files of the package are tried at once.
+- The database keeps the failure, and the server does not try the code again before a pause is over. This is 5 seconds after the first failure, and it doubles up to half an hour. The next try then comes with the alarm. For a subgraph it comes with a later start of the object. Other files of the package are tried at once.
 - The documents of a package that cannot be read or checked are read-only, as after an uninstall. [The server tries it again](#install-a-package) by itself.
 - [`strictExtensions`](operations.md#packages-that-fail-at-startup) stops the start of the server for the failures that it knows then. It has no effect on code that starts later.
 

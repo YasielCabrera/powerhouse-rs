@@ -211,15 +211,15 @@ impl Engine {
         self.wake.notify_one();
         self.sources_wake.notify_one();
     }
-    /// Write into the log which workflows of the settings cannot run, because
-    /// a piece is not there or does not fit.
+    /// Write into the log which workflows cannot run, because a piece is not
+    /// there or does not fit.
     pub fn report_unusable(&self) {
-        for flow in self.flows.values() {
-            let absent = self.absent_piece(flow);
+        for flow in self.flows() {
+            let absent = self.absent_piece(&flow);
             let reason = match &absent {
                 Some(absent) if absent.starts => continue,
                 Some(absent) => absent.reason.clone(),
-                None => match self.check(flow) {
+                None => match self.check(&flow) {
                     Err(error) => format!("{error:#}"),
                     Ok(()) => continue,
                 },
