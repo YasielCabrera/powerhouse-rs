@@ -93,7 +93,7 @@ mutation { Packages { installPackage(name: "@team/boards") { package { name vers
 - **An update** works in the same way: add the new version, reload and install. The server replaces the package and keeps its documents. If the new version does not start, the old one keeps running. **A package with a processor can only be updated if its options had a `revision` from the first installation**, as in `{"kind":"processor","export":"processorFactory","options":{"revision":"1"}}` of a recipe. Without it, the server answers `processor revision changed`.
 - **`installPackage` for a name that is not approved** fails, and the error names the command. `reloadPackages` alone installs nothing.
 - **`--at-start`** approves the package for each start of the server, without `installPackage`.
-- **A package with a workflow piece or a lifecycle plugin** starts only with the server, because running workflows and requests use them. The command approves it for the next start and says so. `installPackage` and `uninstallPackage` answer that such a package needs a restart. A server refuses to start with a piece that it cannot load, so test an update before you deploy it. The command finds pieces that the package lists in `./pieces`. Name other exports with `--piece EXPORT` and `--plugin EXPORT`.
+- **A package with a workflow piece or a lifecycle plugin** starts only with the server, because running workflows and requests use them. ([A server in a Worker](worker.md#pieces-of-workflows) takes a piece while it runs.) The command approves it for the next start and says so. `installPackage` and `uninstallPackage` answer that such a package needs a restart. A server refuses to start with a piece that it cannot load, so test an update before you deploy it. The command finds pieces that the package lists in `./pieces`. Name other exports with `--piece EXPORT` and `--plugin EXPORT`.
 - **`--switchboard-config FILE`** adds the package to `node.catalog` or `node.packages` of that settings file instead. The files go to `ph-packages` beside it. You can copy both to another machine with the same operating system and architecture. A server reads the settings file and the project folder, so the command refuses a package that is already in the other one.
 - **A failed or stopped command** leaves the approved packages as they were. The files of earlier versions stay in `ph-packages`, because a server can still use them. Delete them when no server does.
 - **No lifecycle script** of the package or of its dependencies runs. The command does load the code of the package once, to read its models and exports, so add only packages that you trust.
@@ -580,6 +580,25 @@ A step selects the piece with `pieceName`, `pieceVersion` and `actionName`. **If
 A version without the action or trigger is skipped. `pieceVersion` must be a complete version, not a range. [`blockResolutions`](operations.md#test-a-draft) shows the match and the reason for each block before you publish. The steps of a run and `triggerStates` have them as `versionMatch` and `versionNote`. When you add another version of a piece, it replaces the one before it, and the workflows go on with the new one. A trigger registers again with the new version (`isRepublish`) and keeps its place, so it finds no item twice.
 
 Some actions have fields that depend on other fields, such as the body of an HTTP request. Put the resolved fields in the step's `propertySettings`. The engine uses them to refuse a missing required field and to open the files of a form upload. The [engine tests](../crates/ph-workflow/tests/activepieces.rs) and [server test](../crates/ph-switchboard/tests/workflow_pieces.rs) run five published packages. [Workflow limits and addresses](operations.md#workflow-limits-and-addresses) covers network access.
+
+#### Pieces in a Worker
+
+[A server in a Worker](worker.md#pieces-of-workflows) runs a piece in an isolate and not in Node. `ph-rs package bundle` makes one file of the piece and its libraries, and its output says in `needsNode` if the file uses a part of Node that an isolate does not have. These were the ten most used pieces of npm that talk to a service, by their downloads in the 30 days before 26 December 2026. A [script](../interop/pieces.mjs) bundles each one, installs it into a Worker, and calls one action that reads from a stand-in for its service:
+
+| Piece | Downloads in a month | Archive | Action | Runs in | Result |
+| --- | --- | --- | --- | --- | --- |
+| `@activepieces/piece-slack` 0.24.8 | 1,049,300 | 1.3 MB | `slack-find-user-by-email` | Isolate | works |
+| `@activepieces/piece-http` 0.13.8 | 753,930 | 1.3 MB | `send_request` | Isolate | works |
+| `@activepieces/piece-gmail` 0.19.13 | 341,923 | 2.7 MB | `gmail_get_profile` | Isolate | works |
+| `@activepieces/piece-google-sheets` 0.21.11 | 309,520 | 1.4 MB | `sheets_get_spreadsheet` | Isolate | works |
+| `@activepieces/piece-linear` 0.9.7 | 306,383 | 2.6 MB | `linear_viewer_get` | Isolate | works |
+| `@activepieces/piece-microsoft-outlook` 0.9.2 | 282,551 | 1.0 MB | `outlook_get_my_profile` | Isolate | works |
+| `@activepieces/piece-notion` 0.10.2 | 251,163 | 1.9 MB | `notion_list_users` | Isolate | works |
+| `@activepieces/piece-google-drive` 0.14.10 | 224,783 | 1.5 MB | `drive_get_file` | Isolate | works |
+| `@activepieces/piece-salesforce` 0.11.2 | 180,010 | 1.1 MB | `get_current_user` | Isolate | works |
+| `@activepieces/piece-google-calendar` 0.15.5 | 124,971 | 1.3 MB | `google_calendar_list_calendars` | Isolate | works |
+
+A real provider can still behave differently than its stand-in. The script needs the network, so run it yourself after an update of a piece: `node interop/pieces.mjs`, or with the names of other pieces.
 
 ### Mount a lifecycle plugin
 
