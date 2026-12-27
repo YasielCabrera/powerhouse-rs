@@ -209,7 +209,14 @@ async fn push(
 impl SyncManager {
     pub async fn register(&self, remote: &Remote, source: Option<String>) -> Result<Channel> {
         let _guard = self.lock(&Role::Request.key(&remote.id)).await;
-        self.register_unlocked(remote, source).await
+        let mut tries = 0;
+        loop {
+            // Servers with one store have the same peers and start together.
+            match self.register_unlocked(remote, source.clone()).await {
+                Err(error) if self.raced(&error, &mut tries).await => {}
+                registered => return registered,
+            }
+        }
     }
     async fn register_unlocked(&self, remote: &Remote, source: Option<String>) -> Result<Channel> {
         let input = remote.touch(self);
