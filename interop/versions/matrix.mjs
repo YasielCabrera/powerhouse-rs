@@ -147,7 +147,7 @@ if (!process.argv.includes("--cross-only")) {
   for (const dir of [root, previous]) {
     const result = await promisify(execFile)(
       process.execPath,
-      [join(dir, "interop/mesh.mjs")],
+      [join(dir, "interop/mesh.mjs"), "native"],
       { cwd: root, timeout: 180000 },
     );
     process.stdout.write(result.stdout);

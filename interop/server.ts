@@ -40,6 +40,7 @@ import { ConsoleLogger, inspectDocumentModelDefinition } from "document-model";
 import { labDrive } from "./drive.ts";
 import { Sprint } from "./sprint.ts";
 import { ledger } from "./ledger.ts";
+import { stored } from "./histories.mjs";
 
 // Disposable loopback fixture, with an open host policy. The reactor still
 // checks v2 signatures. No access to a user's drives or credentials is needed.
@@ -218,6 +219,7 @@ export async function startConnect(
       write: peer.write,
       module: peer.reactorModule!,
       driveNodes: peer.driveNodes,
+      operations: (id: string) => stored(peer.reactorModule!.reactor, id),
       channel: () => syncManager.getByName("switchboard").channel,
       close: () => shutdown(peer),
     };
@@ -371,6 +373,7 @@ export async function startServer(
       reactor,
       module: built.reactorModule!,
       driveNodes: built.driveNodes,
+      operations: (id: string) => stored(reactor, id),
       syncManager,
       syncServingGate,
       driveId,

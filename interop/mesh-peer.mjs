@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { hashDocumentStateForScope } from "document-model";
+import { agree } from "./histories.mjs";
 
 export async function until(fn, label, ms = 16000) {
   const deadline = Date.now() + ms;
@@ -89,6 +90,7 @@ export async function rust(...authorities) {
     apply: (id, kind, input) => call("apply", { id, kind, input }),
     get: (id) => call("get", { id }),
     marker: (id) => call("marker", { id }),
+    operations: (id) => call("operations", { id }),
   };
 }
 
@@ -115,5 +117,6 @@ export async function equivalent(ts, node, id) {
     native.operations.toSorted(),
     expected.operations.toSorted(),
   );
+  await agree(id, ts, node);
   return native;
 }

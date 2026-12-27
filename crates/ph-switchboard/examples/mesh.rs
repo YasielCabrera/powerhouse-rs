@@ -186,6 +186,13 @@ async fn command(server: &Switchboard, req: Value) -> Result<Value> {
                 })
                 .collect())
         }
+        "operations" => {
+            let filter = OperationFilter::default();
+            let rows = c.read().operations(&key()?, &filter).await?;
+            Ok(json!(
+                rows.iter().map(|row| &row.operation).collect::<Vec<_>>()
+            ))
+        }
         "import" => {
             let bytes = std::fs::read(field("path")?)?;
             Ok(json!(c.import_bytes(&bytes).await?.document.header.id))
