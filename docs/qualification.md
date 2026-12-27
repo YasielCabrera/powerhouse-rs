@@ -318,6 +318,16 @@ A late edit sorts before edits the host already holds, so the host appends that 
 
 Compare the same machine, build profile, persistence settings, payload distribution and peer count. Set operational limits against the target workload. The examples are small regression checks and do not predict production throughput.
 
+### Measure a backup
+
+[This script](../scripts/measure-backup.mjs) fills a SQLite store with signed operations, creates a backup and restores it. It prints the time and the most memory of both commands. It works only on Linux. With 500,000 operations it needs about five minutes and 3 GB of free space in the temporary folder:
+
+```sh
+node scripts/measure-backup.mjs 500000
+```
+
+[A test](../crates/ph-store-sqlite/tests/memory.rs) moves two small stores in the same way, one of them eight times as large, and checks that both need about the same memory.
+
 ### Checks with real services
 
 The suites above use local stand-ins for hosted services. The scripts in [interop/live](../interop/live) check the same functions with a real service. Run them by hand from the repository root, after `npm ci --ignore-scripts` and `cargo build -p ph-cli -p ph-switchboard`. Each script reads its access from the environment. Without it, the script names the missing variables and ends without a failure. It hides the secrets in its output, removes what it created and prints a row for this table. Two approvals stay until you remove them in your account: the app key at Renown and the client at the OAuth provider.
