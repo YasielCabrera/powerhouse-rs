@@ -645,7 +645,7 @@ The start is also refused with `privacy`, with `authorization.ownerClaim`, with 
 
 **What to expect:**
 
-- **A permission that you remove on one server ends at the next request to any other.** Each request asks the store for changes before it reads a document. A new document is hidden on the other servers until its owner is stored. Accepted credentials and drive links follow in the same way.
+- **A permission that you remove on one server ends at the next request to any other.** Each request asks the store for changes before it reads a document. A new document is hidden on the other servers until its owner is stored, and its `CREATED` event comes after that. Accepted credentials and drive links follow in the same way.
 - **An installed package works on the other servers without a restart**, usually after about 2 seconds and the start of its processes. An uninstalled one leaves in the same time. If another server creates a document of its type in these seconds, the document stays and is read-only.
 - **A subscriber gets the changes of all servers**, each one once and in order. As on one server, two edits of a document at the same moment can share one event, which has the state with both. A change from another server arrives after about a quarter of a second, or after up to 2 seconds if the store was quiet before. A server reads these changes only while somebody subscribes.
 - **An accepted write is never lost with its server.** Another server continues its jobs and workflow runs when the lease of the dead one ends. This takes 5 to 7 seconds. A step of a workflow that can run twice is repeated. Any other step ends [with an unknown outcome](#settle-a-step-whose-outcome-is-unknown), as after a restart of one server.

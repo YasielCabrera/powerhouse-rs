@@ -236,8 +236,8 @@ impl Reactor {
         changes: Vec<Publication>,
     ) {
         let started = ph_rt::time::Instant::now();
-        for event in changes.iter().flat_map(Publication::told) {
-            self.emit(event.into());
+        for told in changes.iter().flat_map(Publication::told) {
+            self.tell(told);
         }
         self.observe(crate::Observation::Published {
             id: &job.id,

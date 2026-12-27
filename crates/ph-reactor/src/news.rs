@@ -11,7 +11,7 @@ use ph_store::{Commit, Receipt, changes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -42,6 +42,9 @@ pub trait Guardian: Send + Sync {
     /// process that made it ended.
     async fn adopt(&self, document: &str) -> Result<()>;
 }
+
+/// The changes that wait, for each new document.
+pub(crate) type Ownerless = BTreeMap<String, Vec<Event>>;
 
 /// An event in the store.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -82,6 +85,8 @@ struct At {
     told: u64,
     /// The job that is not readable yet, and since when.
     waits: Option<(String, Instant)>,
+    /// The jobs whose new document had no owner yet. They hold up nothing.
+    ownerless: Vec<Job>,
 }
 
 impl Reactor {
@@ -144,6 +149,58 @@ impl Reactor {
             }
         }
     }
+    /// Keep back the changes of a new document until [`Reactor::release`].
+    /// A subscriber may not see it before its owner is stored, so it would
+    /// drop them.
+    pub fn hold(&self, document: &str) {
+        self.ownerless().entry(document.into()).or_default();
+    }
+    /// Everybody with the right can see the document now, or nobody made it.
+    pub fn release(&self, document: &str) {
+        // Under the lock, so that no later change overtakes these.
+        let mut ownerless = self.ownerless();
+        for event in ownerless.remove(document).into_iter().flatten() {
+            self.emit(event);
+        }
+    }
+    fn ownerless(&self) -> MutexGuard<'_, Ownerless> {
+        let ownerless = self.0.ownerless.lock();
+        ownerless.unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Tell about a change, or keep it if it names a document without an owner.
+    pub(crate) fn tell(&self, told: Told) {
+        let mut ownerless = self.ownerless();
+        let held = match &told {
+            Told::Document(key, _, None) => ownerless.get_mut(&key.document_id),
+            Told::Document(key, _, Some(related)) => match ownerless.contains_key(related) {
+                true => ownerless.get_mut(related),
+                false => ownerless.get_mut(&key.document_id),
+            },
+            Told::Purged(..) => None,
+        };
+        match held {
+            Some(events) => events.push(told.into()),
+            None => {
+                drop(ownerless);
+                self.emit(told.into());
+            }
+        }
+    }
+    /// The new documents of these jobs that have no owner yet.
+    async fn without_owner(&self, jobs: impl Iterator<Item = &Job>) -> Result<BTreeSet<String>> {
+        let ids = jobs.filter(|job| job.creates()).map(|job| &job.document_id);
+        let ids: Vec<_> = ids.map(String::as_str).collect();
+        if ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let found = self.store().lookup(crate::CREATED, &ids).await?;
+        let mut waits: BTreeSet<_> = found.into_iter().map(|row| row.key).collect();
+        // This process can have stored the owner a moment ago.
+        let held = self.ownerless();
+        let held = ids.into_iter().filter(|id| held.contains_key(*id));
+        waits.extend(held.map(str::to_owned));
+        Ok(waits)
+    }
     /// Name the writer of each operation for the readers in other processes.
     pub(crate) fn sign_log(&self, job: &Job, batch: &mut Commit) {
         if self.shares() {
@@ -205,6 +262,7 @@ impl Reactor {
                 job: None,
                 told: extra.revision,
                 waits: None,
+                ownerless: vec![],
             }),
         };
         if !self.report_jobs(at).await? {
@@ -236,10 +294,6 @@ impl Reactor {
         loop {
             let page = self.store().feed(at.ordinal, PAGE).await?;
             let last = page.len() < PAGE as usize;
-            if !page.is_empty() {
-                // Nobody gets a change that they may no longer see.
-                self.renew().await?;
-            }
             let ids: Vec<_> = page
                 .iter()
                 .filter_map(|row| row.payload[WRITER].as_str())
@@ -248,6 +302,20 @@ impl Reactor {
             let mut jobs = BTreeMap::new();
             for entry in found {
                 jobs.insert(entry.key, serde_json::from_value::<Job>(entry.value)?);
+            }
+            let ownerless = jobs.values().chain(&at.ownerless);
+            let ownerless = self.without_owner(ownerless).await?;
+            if !page.is_empty() || !at.ownerless.is_empty() {
+                // Nobody gets a change that they may no longer see. Each owner
+                // that is stored is known after this.
+                self.renew().await?;
+            }
+            // Before the page, which can have the next change of the document.
+            for job in std::mem::take(&mut at.ownerless) {
+                match ownerless.contains(&job.document_id) {
+                    true => at.ownerless.push(job),
+                    false => self.report_job(job),
+                }
             }
             for row in page {
                 let id = row.payload[WRITER].as_str().map(str::to_owned);
@@ -260,7 +328,10 @@ impl Reactor {
                         if job.status != JobStatus::ReadReady && at.waits_for(&job.id) {
                             return Ok(false);
                         }
-                        self.report_job(job);
+                        match job.creates() && ownerless.contains(&job.document_id) {
+                            true => at.ownerless.push(job),
+                            false => self.report_job(job),
+                        }
                     }
                     // The receipt expired, or an earlier version wrote this.
                     None => {
@@ -294,6 +365,13 @@ impl Reactor {
             // Nobody waits longer for it, so its change is a gap.
             self.report(Event::Missed);
         }
+    }
+}
+impl Job {
+    /// Whether subscribers hear about a new document.
+    fn creates(&self) -> bool {
+        let created = |told: &Told| matches!(told, Told::Document(_, Change::Created, _));
+        self.told.iter().any(created)
     }
 }
 impl At {

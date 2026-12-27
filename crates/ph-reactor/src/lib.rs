@@ -323,6 +323,8 @@ struct Inner {
     parents: std::sync::OnceLock<ParentIndex>,
     recovery: tokio::sync::Mutex<recovery::Waiting>,
     guardians: std::sync::Mutex<Vec<Arc<dyn Guardian>>>,
+    /// The events of new documents that wait for their owner.
+    ownerless: std::sync::Mutex<news::Ownerless>,
     /// One at a time applies what other processes did to the parents.
     following: tokio::sync::Mutex<()>,
     read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
@@ -414,6 +416,7 @@ impl Builder {
                 refresh_retries: AtomicBool::new(false),
                 recovery: Default::default(),
                 guardians: Default::default(),
+                ownerless: Default::default(),
                 following: Default::default(),
                 parents: Default::default(),
                 read_only: Default::default(),
