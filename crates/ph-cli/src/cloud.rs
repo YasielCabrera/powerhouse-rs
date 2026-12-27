@@ -161,6 +161,8 @@ struct Worker {
     #[serde(default)]
     r2_buckets: Vec<Bucket>,
     #[serde(default)]
+    hyperdrive: Vec<Database>,
+    #[serde(default)]
     containers: Vec<Container>,
     #[serde(default)]
     services: Vec<Service>,
@@ -184,6 +186,12 @@ struct Object {
 #[derive(Deserialize)]
 struct Container {
     class_name: Option<String>,
+}
+#[derive(Deserialize)]
+struct Database {
+    binding: String,
+    #[serde(default)]
+    id: String,
 }
 #[derive(Deserialize)]
 struct Service {
@@ -222,6 +230,23 @@ impl Worker {
     /// Whether another program than a container runs the code for Node.
     fn has_program(&self) -> bool {
         self.services.iter().any(|own| own.binding == "COMPANION")
+    }
+    /// Look at the databases for the tables of packages. `stored` tells whether
+    /// a secret has a value. Its URL has a password.
+    fn check_databases(&self, settings: &Config, stored: impl Fn(&str) -> bool) -> Result<()> {
+        for name in settings.database_bindings() {
+            ensure!(
+                !self.vars.contains_key(name),
+                "{CONFIG} has the database {name} in `vars`, where everybody who sees the deployment can read its password. Remove it there, and give it as a secret or as a \"hyperdrive\" binding"
+            );
+            let pool = self.hyperdrive.iter().find(|pool| pool.binding == name);
+            ensure!(
+                pool.map_or_else(|| stored(name), |pool| !pool.id.is_empty()),
+                "the settings name {name} as the database for the tables of packages, but {CONFIG} has no binding for it. `npx wrangler hyperdrive create {name_of} --connection-string=\"postgres://…\" --caching-disabled` makes one and prints its ID. Then add \"hyperdrive\": [{{ \"binding\": \"{name}\", \"id\": \"<ID>\" }}] there. Without the pool of the platform, write {name} with the URL into {SECRETS}",
+                name_of = name.to_ascii_lowercase().replace('_', "-"),
+            );
+        }
+        Ok(())
     }
     /// What the file needs for a container of the companion.
     fn lacks_companion(&self) -> Vec<&'static str> {

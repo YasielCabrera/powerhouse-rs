@@ -275,6 +275,16 @@ fn a_deployment_can_stop_anywhere_and_creates_everything_once() -> Result<()> {
             "`vars`",
         ),
         ("\"ASSETS\"", "\"FILES\"", "static files"),
+        (
+            "\"authorization\": {",
+            "\"extensionDatabase\": \"TABLES\", \"authorization\": {",
+            "wrangler hyperdrive create tables",
+        ),
+        (
+            "\"PH_CONFIG\": {",
+            "\"TABLES\": \"postgres://a:b@c/d\", \"PH_CONFIG\": { \"extensionDatabase\": \"TABLES\",",
+            "password",
+        ),
     ] {
         ensure!(config.contains(part), "{part}");
         fs::write(cloud.path("wrangler.jsonc"), config.replace(part, other))?;
