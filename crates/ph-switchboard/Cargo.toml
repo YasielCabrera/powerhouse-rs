@@ -16,7 +16,7 @@ dunce = "1"
 ph-connect={path="../ph-connect"}
 ph-ai={path="../ph-ai", default-features=false}
 ph-secrets={path="../ph-secrets"}
-ph-telemetry={path="../ph-telemetry", default-features=false}
+ph-telemetry={path="../ph-telemetry", default-features=false, features=["json"]}
 futures.workspace=true
 memory-stats = { version = "1.2", optional = true }
 ph-wire = { path = "../ph-wire" }

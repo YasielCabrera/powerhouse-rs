@@ -1,4 +1,4 @@
-use crate::place::Variables;
+use crate::{place::Variables, reports};
 use anyhow::{Result, ensure};
 use axum::{
     Router,
@@ -16,9 +16,13 @@ use prometheus_client::{
     metrics::{counter::Counter, family::Family, gauge::Gauge},
     registry::Registry,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 use subtle::ConstantTimeEq;
 
 /// The token of a scraper, or of the timer that calls `/operator/run-due`. It
@@ -67,12 +71,62 @@ impl Token {
 }
 
 type Labels = [(&'static str, String); 2];
-/// What only the Reactor and the workflows can count, from their start on.
+/// The counters of `/metrics`. They begin with the program, or go on from what
+/// its host kept.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Counts {
+    requests: Counter,
+    errors: Counter,
+    // Only the Reactor and the workflows can count these.
     completed: Counter,
     failed: Counter,
     runs: Family<Labels, Counter>,
+    /// The library does not list the labels of a family.
+    seen: Arc<Mutex<BTreeMap<(String, String), Counter>>>,
+}
+/// The values of the counters at one moment, for a host that keeps them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Totals {
+    requests: u64,
+    errors: u64,
+    completed: u64,
+    failed: u64,
+    /// The status and the trigger of workflow runs, and how many ended so.
+    runs: Vec<(String, String, u64)>,
+}
+impl Counts {
+    fn runs(&self, status: &str, trigger: &str) -> Counter {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let made = seen.entry((status.into(), trigger.into()));
+        let counter = made.or_insert_with(|| {
+            let labels = [("status", status.into()), ("trigger", trigger.into())];
+            self.runs.get_or_create(&labels).clone()
+        });
+        counter.clone()
+    }
+    pub fn totals(&self) -> Totals {
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let runs = seen.iter();
+        Totals {
+            requests: self.requests.get(),
+            errors: self.errors.get(),
+            completed: self.completed.get(),
+            failed: self.failed.get(),
+            runs: runs
+                .map(|((status, trigger), count)| (status.clone(), trigger.clone(), count.get()))
+                .collect(),
+        }
+    }
+    pub fn restore(&self, earlier: &Totals) {
+        self.requests.inc_by(earlier.requests);
+        self.errors.inc_by(earlier.errors);
+        self.completed.inc_by(earlier.completed);
+        self.failed.inc_by(earlier.failed);
+        for (status, trigger, count) in &earlier.runs {
+            self.runs(status, trigger).inc_by(*count);
+        }
+    }
 }
 impl Observer for Counts {
     fn record(&self, event: Observation<'_>) {
@@ -90,8 +144,7 @@ impl Observer for Counts {
                 status, trigger, ..
             } => {
                 let trigger = trigger.split(':').next().unwrap_or_default();
-                let labels = [("status", status.into()), ("trigger", trigger.into())];
-                self.runs.get_or_create(&labels).inc();
+                self.runs(status, trigger).inc();
             }
             _ => {}
         }
@@ -191,6 +244,8 @@ pub(crate) struct Sources<'a> {
     pub token: Option<Token>,
     /// `None` if the Reactor has an observer of its own application.
     pub counts: Option<Counts>,
+    /// More values from the host.
+    pub numbers: Option<reports::Numbers>,
     /// Whether the server has the console of the operator.
     pub console: bool,
 }
@@ -208,11 +263,13 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
         workflows,
         token,
         counts,
+        numbers,
         console,
     } = sources;
     let mut registry = Registry::default();
-    let requests = Counter::default();
-    let errors = Counter::default();
+    let Counts {
+        requests, errors, ..
+    } = counts.clone().unwrap_or_default();
     let lag = Gauge::default();
     let holds = Gauge::default();
     let head = Gauge::default();
@@ -257,6 +314,9 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
                 counts.runs,
             );
         }
+    }
+    if let Some(numbers) = numbers {
+        registry.register_collector(Box::new(numbers));
     }
     let backend = if runtime.config.memory {
         "Memory"
@@ -323,6 +383,9 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
     (router, scrape)
 }
 async fn count(State(m): State<Metrics>, req: Request, next: Next) -> Response {
+    if reports::repeats(&req) {
+        return next.run(req).await;
+    }
     m.requests.inc();
     let response = next.run(req).await;
     if response.status().is_server_error() {

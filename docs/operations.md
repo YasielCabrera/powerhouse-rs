@@ -1279,6 +1279,8 @@ scrape_configs:
       - targets: ["switchboard:9464"]
 ```
 
+A [Worker](worker.md#logs-metrics-traces-and-error-reports) has no other address, and more values than the ones below.
+
 `/metrics` on the main address accepts the same token. A request without it is still refused there. Use the separate address to keep the metrics off the public network. It checks host names [like the main address](#addresses-browsers-and-proxies).
 
 | Name | Value |
@@ -1311,6 +1313,8 @@ A server sends nothing to another service by default. These settings start an ex
 | `SENTRY_ENV`, `SENTRY_RELEASE` | Environment and release in each report. The release is `powerhouse-rs@<version>` by default |
 
 The `telemetry` and `errorReports` sections of the `--config` file have the same settings. `telemetry.sampleRatio` sends only a part of the traces.
+
+A [Worker](worker.md#logs-metrics-traces-and-error-reports) reads the same variables from its bindings.
 
 **Workflows** have seven metrics with the names, units and labels of TypeScript: `workflow.runs`, `workflow.run.duration`, `workflow.step.duration`, `workflow.phase.duration`, `workflow.runs.in_flight`, `workflow.runs.waiting` and `workflow.runs.suspended`. A run that waits for an approval counts once with the status `WAITING`, and again when it ends. A firing that starts no run counts with the status `REFUSED`: the caller may not start the workflow, the workflow is not published or not enabled, an input of its manual trigger does not fit, or its publisher lost the access to a connection. If a trigger tries again, each attempt counts. A run that `SINGLETON`, a full queue or `PARK` refuses is in the history and counts as `CANCELLED`. TypeScript also uses `REFUSED` for a run that somebody cancels between its wait and its next step. Rust counts it as `CANCELLED`. The phases of Rust are `load`, `journal.start`, `journal.step`, `journal.finish` and `worker.run`.
 

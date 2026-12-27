@@ -19,7 +19,9 @@ use ph_packages::{
 use ph_rt::duty::{Budget, CancellationToken, Duty, Next};
 use ph_runtime::{AppKey, Approved, Aside, Claims, Models, Runtime, VerifiedPackage, now};
 use ph_store::MemoryStore;
-use ph_switchboard::{AccessMode, Config, Embedded, Parts, Services, Switchboard, Variables};
+use ph_switchboard::{
+    AccessMode, Config, Embedded, Number, Parts, Reports, Route, Services, Switchboard, Variables,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -861,4 +863,60 @@ async fn an_administrator_uploads_a_package() -> Result<()> {
     ensure!(graphql(&services, &token, "{notes}").await.is_err());
     services.close().await?;
     runtime.close().await
+}
+
+/// A host whose program ends often keeps the counters itself.
+#[tokio::test]
+async fn the_counters_go_on_and_the_host_learns_the_route() -> Result<()> {
+    const TOKEN: &str = "a-token-that-only-the-scraper-has";
+    let mut config = config();
+    config.telemetry = Some(Default::default());
+    let runtime = runtime(&config).await?;
+    let refused = Services::build(Parts::new(config.clone(), &runtime)).await;
+    let refused = refused.err().context("nobody sends the telemetry")?;
+    ensure!(refused.to_string().contains("telemetry"), "{refused}");
+
+    let size = || Number {
+        name: "powerhouse_database_size_bytes",
+        help: "The size",
+        counts: false,
+        value: 5.,
+    };
+    let mut totals = None;
+    for round in 1..3 {
+        let reports = Reports::open(&config, move || vec![size()])?;
+        if let Some(totals) = &totals {
+            reports.restore(totals);
+        }
+        let mut parts = Parts::new(config.clone(), &runtime);
+        parts.variables = variables(&[("PH_METRICS_TOKEN", TOKEN.into())]);
+        parts.reports = Some(reports.clone());
+        parts.notice = Some(Arc::new(|| async { Some("nearly full".into()) }.boxed()));
+        let services = Services::build(parts).await?;
+        let (_, ready) = get(&services, "/ready").await?;
+        ensure!(ready.ends_with("\nnearly full"), "{ready}");
+        for (path, route) in [
+            ("/health", Some("/health")),
+            ("/attachments/a-secret", None),
+            ("/a-secret", None),
+        ] {
+            let request = Request::get(path).body(Body::empty())?;
+            let answer = services.router().oneshot(request).await?;
+            let found = answer.extensions().get::<Route>().map(Route::pattern);
+            ensure!(found == route, "{path}: {found:?}");
+        }
+        ensure!(reports.telemetry_waits().is_some(), "the requests are news");
+        let request = Request::get("/metrics").header("authorization", format!("Bearer {TOKEN}"));
+        let (status, text) = send(&services, request.body(Body::empty())?).await?;
+        ensure!(status == StatusCode::OK, "{status}: {text}");
+        for line in [
+            format!("powerhouse_http_requests_total {}", round * 5),
+            "powerhouse_database_size_bytes 5.0".into(),
+        ] {
+            ensure!(text.lines().any(|one| one == line), "{line}: {text}");
+        }
+        totals = reports.totals();
+        services.close().await?;
+    }
+    Ok(())
 }

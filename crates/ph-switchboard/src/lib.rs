@@ -23,6 +23,7 @@ pub mod plugins;
 mod provision;
 mod remotes;
 mod renown;
+mod reports;
 #[cfg(feature = "native")]
 mod requests;
 #[cfg(feature = "native")]
@@ -37,6 +38,7 @@ pub use config::{
     Access, AccessControl, AccessMode, Approvals, Attachments, Config, ConfigFile, Connect,
     Missing, PACKAGES_FOLDER, ServerConfig, WorkerSettings, project_catalog,
 };
+pub use metrics::Totals;
 pub use package_http::Scope;
 pub use packages::starts_live;
 pub use ph_ai as ai;
@@ -53,6 +55,7 @@ pub use ph_secrets as secrets;
 pub use ph_workflow as workflow;
 pub use place::{Parts, Variables};
 pub use provision::ExtensionLimits;
+pub use reports::{Number, Reports, Route};
 #[cfg(feature = "native")]
 pub use server::{App, Builder, Switchboard, log};
 pub use services::{Embedded, Services};

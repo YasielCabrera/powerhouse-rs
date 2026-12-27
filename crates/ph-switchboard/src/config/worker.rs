@@ -33,7 +33,6 @@ const MEMORY: &str = "the platform gives 128 MB to each part of a package";
 const NO_TABLES: &str = "the code of packages has no database for tables in a Worker yet";
 const NO_FILES: &str = "a Worker has no files. Upload the package to the server instead";
 const BUCKET: &str = "the files are in the R2 bucket with the binding PH_ATTACHMENTS";
-const NO_EXPORT: &str = "a Worker sends none yet. Read its log on the platform";
 
 /// Every setting that does not work, with the names of `docs/settings.md`. A
 /// mark counts for everything below its setting.
@@ -132,8 +131,6 @@ const MARKS: &[(&str, Mark)] = &[
             "a Worker has no files. Give it the key as a secret, and set `ai.demoKeyEnv` to the name of this secret",
         ),
     ),
-    ("telemetry", OtherForm(NO_EXPORT)),
-    ("errorReports", OtherForm(NO_EXPORT)),
     ("hostPlugins", OtherForm(NO_NODE)),
     ("extensionDatabases", NoMeaning(NO_TABLES)),
     ("extensionDatabase", NoMeaning(NO_TABLES)),
@@ -281,7 +278,7 @@ impl Config {
         // The Worker in front overwrites these headers.
         server.trust_forwarded_headers = true;
         let mut missing = vec![];
-        let binding = |name| read(name).map(|text| text.trim().to_owned());
+        let binding = |name: &str| read(name).map(|text| text.trim().to_owned());
         if let Some(address) = binding(ADDRESS).filter(|text| !text.is_empty()) {
             server.public_url = Some(address);
         }
@@ -311,6 +308,8 @@ impl Config {
             server.allowed_hosts.push(host.to_owned());
         }
         server.public_url = Some(address);
+        // The address for error reports has a key, so it can be a secret.
+        config.telemetry_environment(&|name| binding(name).filter(|text| !text.is_empty()))?;
         Ok(WorkerSettings {
             config,
             warnings: found.warnings,

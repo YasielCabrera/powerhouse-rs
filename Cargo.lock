@@ -6620,6 +6620,8 @@ name = "ph-telemetry"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "getrandom 0.2.17",
  "http 1.6.0",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -6633,9 +6635,11 @@ dependencies = [
  "ph-workflow",
  "sentry",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]

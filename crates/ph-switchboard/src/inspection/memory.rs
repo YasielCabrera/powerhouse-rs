@@ -87,6 +87,10 @@ impl Memory {
     }
     pub fn configure(&self, args: &Value) -> Result<()> {
         let enabled = args["enabled"].as_bool().context(Fault::BAD_USER_INPUT)?;
+        ensure!(
+            !enabled || process_memory().is_some(),
+            Fault::BAD_USER_INPUT.because("this server cannot tell the memory of its process, so it has no memory telemetry. Look at the numbers of its platform")
+        );
         let mut s = self.state();
         let interval = if args["intervalMs"].is_null() {
             s.interval

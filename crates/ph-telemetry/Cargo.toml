@@ -7,20 +7,30 @@ license.workspace = true
 
 [features]
 default = ["native"]
-# The exporters. Without it there are only the settings.
+# The exporters of a program, with the libraries of OpenTelemetry and Sentry.
 native = [
-    "dep:http", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk",
-    "dep:ph-extensions", "dep:ph-http", "dep:ph-reactor", "dep:ph-rt", "dep:ph-store", "dep:ph-sync",
-    "dep:ph-workflow", "dep:sentry", "dep:tokio", "dep:tracing",
+    "record", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:sentry", "dep:tokio",
+    "ph-extensions/native", "ph-workflow/native",
+]
+# The exporters of a host without threads. They send the JSON form of both
+# protocols and are small enough for a Worker.
+json = ["record", "dep:getrandom", "dep:serde_json", "dep:uuid"]
+# What both observe. Without it there are only the settings.
+record = [
+    "dep:http", "dep:opentelemetry", "dep:ph-extensions", "dep:ph-http", "dep:ph-reactor",
+    "dep:ph-rt", "dep:ph-store", "dep:ph-sync", "dep:ph-workflow", "dep:tracing",
 ]
 
 [dependencies]
 http = { version = "1", optional = true }
 anyhow.workspace = true
+getrandom = { version = "0.2", features = ["js"], optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "rt", "time"], optional = true }
 tracing = { workspace = true, optional = true }
 url = "2.5"
+uuid = { workspace = true, optional = true }
 opentelemetry = {version = "0.33.1", default-features=false, features=["trace","metrics"], optional=true}
 opentelemetry_sdk = {version = "0.33.1", default-features=false,features=["trace","metrics"], optional=true}
 opentelemetry-otlp = {version = "0.33.1", default-features=false, features=["http-proto","trace","metrics","reqwest-blocking-client"], optional=true}
@@ -29,7 +39,10 @@ ph-reactor={path="../ph-reactor", optional=true}
 ph-rt={path="../ph-rt", optional=true}
 ph-store={path="../ph-store", optional=true}
 ph-sync={path="../ph-sync", optional=true}
-ph-extensions={path="../ph-extensions", optional=true}
-ph-workflow={path="../ph-workflow", optional=true}
+ph-extensions={path="../ph-extensions", default-features=false, optional=true}
+ph-workflow={path="../ph-workflow", default-features=false, optional=true}
 sentry={version="0.49.6", default-features=false, features=["reqwest","rustls-no-provider"], optional=true}
 
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { workspace = true, features = ["macros", "net", "rt"] }
