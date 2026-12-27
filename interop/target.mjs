@@ -130,9 +130,12 @@ export class Target {
     return (await this.query(query, { name: pack.name })).Packages
       .installPackage.package;
   }
-  /** A header without a value is not sent, also if the target has one. */
+  /** A header without a value is not sent, also if the target has one. Each
+   * request has its own connection, because the server can end a quiet one at
+   * the moment when the next request uses it. */
   fetch(path, { headers, ...init } = {}) {
-    const all = Object.entries({ ...this.headers, ...headers });
+    const own = { connection: "close", ...this.headers, ...headers };
+    const all = Object.entries(own);
     return fetch(this.url + path, {
       signal: AbortSignal.timeout(60_000),
       headers: all.filter(([, value]) => value !== undefined),
