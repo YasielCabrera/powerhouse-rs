@@ -476,10 +476,10 @@ async fn a_clean_up_in_passes_of_one_row_leaves_the_same_runs() -> Result<()> {
             ..Default::default()
         };
         let engine = Builder::new(s.store.clone()).limits(limits).build()?;
+        let mut duties = engine.duties().into_iter();
+        let duty = duties.find(|duty| duty.name() == "workflows/clean-up");
+        let duty = duty.context("duty")?;
         if small {
-            let mut duties = engine.duties().into_iter();
-            let duty = duties.find(|duty| duty.name() == "workflows/clean-up");
-            let duty = duty.context("duty")?;
             let mut passes = 1;
             while duty.pass(&Budget::new(1, 1)).await? == Next::Now {
                 passes += 1;
@@ -488,7 +488,8 @@ async fn a_clean_up_in_passes_of_one_row_leaves_the_same_runs() -> Result<()> {
             // One for each run in each of the two parts.
             assert!(passes >= 120, "{passes} passes are no small steps");
         } else {
-            upgrade(&s).await?;
+            let next = duty.pass(&Budget::unlimited()).await?;
+            assert_ne!(next, Next::Now, "one pass does everything");
         }
         assert!(old > 10 && is_indexed(&s.store).await?);
         let mut counts = vec![];
