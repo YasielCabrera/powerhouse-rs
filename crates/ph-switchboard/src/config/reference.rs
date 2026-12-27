@@ -665,7 +665,7 @@ const INTERNAL: [&str; 27] = [
 ];
 
 /// Text in the shape of a variable that is something else.
-const WORDS: [&str; 20] = [
+const WORDS: [&str; 21] = [
     "ADMIN_ONLY",
     "BASE_URL",
     "DOCUMENT_PERMISSIONS",
@@ -676,6 +676,7 @@ const WORDS: [&str; 20] = [
     "FILE",
     "FOLDER",
     "FORBIDDEN",
+    "GRAPHQL_VALIDATION_FAILED",
     "GET",
     "ID",
     "NAME",

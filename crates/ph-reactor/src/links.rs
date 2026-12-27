@@ -3,8 +3,13 @@
 //! so that one more child adds one entry and rewrites none. Every record here
 //! changes in the commit that also changes the head, whose revision guards it.
 use crate::{
-    Action, Document, DocumentKey, Edge, HEAD, MAX_TRIES, Reactor, VIEW, conflict,
-    contents::visible, execution::Head, over_limit, protocol::SETTINGS,
+    Action, Document, DocumentKey, Edge, HEAD, MAX_TRIES, Reactor, VIEW,
+    check::{RELATIONSHIPS, TYPES_LABEL},
+    conflict,
+    contents::visible,
+    execution::Head,
+    over_limit,
+    protocol::SETTINGS,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::{EdgeChange, Link};
@@ -209,6 +214,23 @@ pub(crate) fn inherited(batch: &Commit) -> BTreeMap<String, BTreeMap<String, boo
         }
     }
     changes
+}
+
+/// The relationships that start at a document, with the keys of their entries.
+fn incoming_rows(source: &DocumentKey, links: &[Link]) -> BTreeMap<String, Value> {
+    let mut batch = Commit::default();
+    for change in last(links).into_values() {
+        insert(&mut batch, source, change);
+    }
+    let rows = batch.changes.into_iter();
+    rows.filter_map(|(_, key, value)| Some((key, value.filter(|v| v.get("edge").is_some())?)))
+        .collect()
+}
+/// A document that has relationships to others.
+pub(crate) struct Source {
+    key: DocumentKey,
+    /// `None` if the document cannot be read.
+    rows: Option<BTreeMap<String, Value>>,
 }
 
 impl Reactor {
@@ -687,56 +709,84 @@ impl Reactor {
         batch.delete(INCOMING, key);
     }
 
-    /// Compare both indexes with the replay of the documents. The result names
-    /// the documents with wrong entries. `unread` are the ones without a replay,
-    /// so nothing is known about their entries.
+    /// Compare the entries of both indexes with the replay of a document. The
+    /// result names the indexes that differ.
     pub(crate) async fn differing_links(
         &self,
-        replayed: &BTreeMap<String, (Document, Vec<Link>)>,
-        unread: &BTreeSet<String>,
-    ) -> Result<BTreeSet<(DocumentKey, &'static str)>> {
-        let mut incoming = BTreeMap::new();
-        let mut types = BTreeMap::new();
-        for (name, (document, links)) in replayed {
-            types.insert(type_key(document), json!(name));
-            let mut batch = Commit::default();
-            for change in last(links).into_values() {
-                insert(&mut batch, &document.key(), change);
-            }
-            for (_, key, value) in batch.changes {
-                if let Some(value) = value.filter(|v| v.get("edge").is_some()) {
-                    incoming.insert(key, value);
-                }
+        document: &Document,
+        links: &[Link],
+    ) -> Result<Vec<&'static str>> {
+        let expected = incoming_rows(&document.key(), links);
+        let mut found = vec![];
+        let names: Vec<_> = expected.keys().map(String::as_str).collect();
+        for names in names.chunks(256) {
+            let rows = self.store().lookup(INCOMING, names).await?;
+            let right = rows.iter().filter(|row| expected[&row.key] == row.value);
+            if right.count() < names.len() {
+                found.push(RELATIONSHIPS);
+                break;
             }
         }
-        let mut found = BTreeSet::new();
-        for (namespace, label, mut expected) in [
-            (INCOMING, "the index of relationships", incoming),
-            (TYPES, "the index of types", types),
-        ] {
-            let document = |value: &Value| match namespace {
-                TYPES => DocumentKey::from_storage_key(value.as_str().unwrap_or_default()),
-                _ => Ok(serde_json::from_value(value["source"].clone())?),
-            };
-            for row in self.entries(namespace).await? {
-                if namespace == INCOMING && row.value.get("edge").is_none() {
-                    continue;
-                }
-                let expected = expected.remove(&row.key);
-                if expected.as_ref() == Some(&row.value) {
-                    continue;
-                }
-                let owner = document(expected.as_ref().unwrap_or(&row.value))
-                    .unwrap_or_else(|_| DocumentKey::new(&row.key, "unknown"));
-                if !unread.contains(&owner.storage_key()) {
-                    found.insert((owner, label));
-                }
-            }
-            for value in expected.values() {
-                found.insert((document(value)?, label));
-            }
+        let entry = self.store().get(TYPES, &type_key(document)).await?.value;
+        if entry != Some(json!(document.key().storage_key())) {
+            found.push(TYPES_LABEL);
         }
         Ok(found)
+    }
+    /// The document of an entry in one of both indexes, if the stored document
+    /// has no such entry. `source` is the document of the last entry.
+    pub(crate) async fn stray_link(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &Value,
+        source: &mut Option<Source>,
+    ) -> Result<Option<(DocumentKey, &'static str)>> {
+        if namespace == TYPES {
+            // The branch comes first, and the ID last.
+            let id = key.rsplit(':').next().unwrap_or_default();
+            let branch = key.split(':').next().unwrap_or_default();
+            let owner = DocumentKey::from_storage_key(&format!("{branch}:{id}"))
+                .unwrap_or_else(|_| DocumentKey::new(key, "unknown"));
+            let name = owner.storage_key();
+            let head = self.store().get(HEAD, &name).await?.value;
+            let head = head.map(serde_json::from_value::<Head>);
+            let right = match head {
+                Some(Ok(head)) => type_key(&head.document) == key && *value == json!(name),
+                // The check of the document says what is wrong.
+                Some(Err(_)) => true,
+                None => false,
+            };
+            return Ok((!right).then_some((owner, TYPES_LABEL)));
+        }
+        if value.get("edge").is_none() {
+            return Ok(None);
+        }
+        let Ok(owner) = serde_json::from_value::<DocumentKey>(value["source"].clone()) else {
+            return Ok(Some((DocumentKey::new(key, "unknown"), RELATIONSHIPS)));
+        };
+        if source.as_ref().is_none_or(|known| known.key != owner) {
+            let name = owner.storage_key();
+            let head = self.store().get(HEAD, &name).await?.value;
+            let rows = match head.map(serde_json::from_value::<Head>) {
+                Some(Ok(head)) => {
+                    let slots = self.readable(self.slots(&name, head.links).await).await?;
+                    let slots = slots.ok().flatten();
+                    slots.map(|slots| {
+                        let links: Vec<_> = slots.into_iter().map(|slot| slot.link).collect();
+                        incoming_rows(&owner, &links)
+                    })
+                }
+                Some(Err(_)) => None,
+                None => Some(BTreeMap::new()),
+            };
+            *source = Some(Source { key: owner, rows });
+        }
+        let known = source.as_ref().and_then(|known| {
+            let rows = known.rows.as_ref()?;
+            (rows.get(key) != Some(value)).then(|| (known.key.clone(), RELATIONSHIPS))
+        });
+        Ok(known)
     }
 
     /// Convert the records of a version that kept every link inside its

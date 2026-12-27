@@ -104,6 +104,37 @@ impl Server {
             error.context(advice)
         })
     }
+    /// The graph with the levers of an administrator.
+    pub fn admin(&self) -> Result<Admin> {
+        self.admin_with(self.authorization.clone())
+    }
+    pub fn admin_with(&self, authorization: Option<String>) -> Result<Admin> {
+        let missing = "the server does not serve this. Set server.inspectionAdmin or INSPECTION_ADMIN_ENABLED to true";
+        self.graph("/graphql/inspection-admin", authorization, missing)
+    }
+    /// The graph that shows the parts of the server.
+    pub fn inspection(&self) -> Result<Admin> {
+        let missing =
+            "the server does not serve this. Set server.inspection or INSPECTION_ENABLED to true";
+        self.graph("/graphql/inspection", self.authorization.clone(), missing)
+    }
+    fn graph(
+        &self,
+        path: &str,
+        authorization: Option<String>,
+        missing: &'static str,
+    ) -> Result<Admin> {
+        let endpoint = self.endpoint(path);
+        let client = Graphql::with_timeout(endpoint.as_str(), Duration::from_secs(60))?;
+        Ok(Admin {
+            token: authorization.is_some(),
+            client: match authorization {
+                Some(value) => client.authenticated(move || Ok(value.clone())),
+                None => client,
+            },
+            missing,
+        })
+    }
     /// What the caller can do about a refusal of the server.
     pub fn advice(&self, status: u16) -> Option<&'static str> {
         match status {
@@ -121,6 +152,45 @@ impl Server {
             ),
             _ => None,
         }
+    }
+}
+
+/// A graph that only an administrator can use.
+pub struct Admin {
+    client: Graphql,
+    token: bool,
+    /// What to do if the server does not have the graph.
+    missing: &'static str,
+}
+impl Admin {
+    pub async fn ask(
+        &self,
+        operation: &str,
+        field: &str,
+        call: &str,
+        answer: &str,
+    ) -> Result<Value> {
+        let document = format!("{operation} {{ {field}{call} {answer} }}");
+        self.send(&document, json!({}), field).await
+    }
+    pub async fn send(&self, document: &str, variables: Value, field: &str) -> Result<Value> {
+        let answer = self.client.request(document, variables, field).await;
+        answer.map_err(|error: anyhow::Error| {
+            let Some(refused) = error.downcast_ref::<Refused>() else {
+                return error.context("no answer from the server. Is the address in `--url` right?");
+            };
+            let code = refused.code.as_deref();
+            let advice = match (code, refused.status) {
+                (Some("FORBIDDEN" | "UNAUTHENTICATED"), _) | (_, 401) if !self.token => {
+                    "the server needs the token of an administrator. Put one in an environment variable, and add `--token-env` with the name of that variable. `ph-rs access-token` prints a token"
+                }
+                (Some("FORBIDDEN"), _) => "the account must be one of the administrators of the server",
+                (Some("UNAUTHENTICATED"), _) | (_, 401) => "the server refused the token",
+                (_, 404) | (Some("GRAPHQL_VALIDATION_FAILED"), _) => self.missing,
+                _ => return error,
+            };
+            error.context(advice)
+        })
     }
 }
 
@@ -188,7 +258,11 @@ pub fn check(command: &Command, branch: &str) -> Result<()> {
         Command::Drive(Drive::Create { protected, .. }) => &[(*protected, "--protected")],
         Command::Drive(Drive::Remove { delete_files, .. }) => &[(*delete_files, "--delete-files")],
         Command::Drive(Drive::Copy { .. }) => &[(true, "drive copy")],
-        Command::Drive(_)
+        Command::Doctor
+        | Command::Rebuild
+        | Command::Compact
+        | Command::Processors(_)
+        | Command::Drive(_)
         | Command::Document(Task::Get { .. })
         | Command::Document(Task::Undo { .. })
         | Command::Document(Task::Redo { .. })

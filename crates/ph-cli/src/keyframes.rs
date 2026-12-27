@@ -1,8 +1,11 @@
 //! The keyframes of a running server, over the `inspection-admin` part of its
 //! GraphQL API. The names, options and texts are the ones of the TypeScript CLI.
-use crate::{identity, online::Server, shared::Shared};
+use crate::{
+    identity,
+    online::{Admin, Server},
+    shared::Shared,
+};
 use anyhow::{Context, Result, bail};
-use ph_sync_graphql::{Graphql, Refused};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
@@ -62,29 +65,7 @@ struct Totals {
     removed_bytes: f64,
 }
 
-struct Admin {
-    client: Graphql,
-}
 impl Admin {
-    async fn ask(&self, operation: &str, field: &str, call: &str, answer: &str) -> Result<Value> {
-        let document = format!("{operation} {{ {field}{call} {answer} }}");
-        let answer = self.client.request(&document, json!({}), field).await;
-        answer.map_err(|error: anyhow::Error| {
-            let Some(refused) = error.downcast_ref::<Refused>() else {
-                return error.context("no answer from the server. Is the address in `--url` right?");
-            };
-            let code = refused.code.as_deref();
-            let advice = match (code, refused.status) {
-                (Some("FORBIDDEN"), _) => "the account must be one of the administrators of the server",
-                (Some("UNAUTHENTICATED"), _) | (_, 401) => "the server refused the token",
-                (_, 404) | (Some("GRAPHQL_VALIDATION_FAILED"), _) => {
-                    "the server does not serve this. Set server.inspectionAdmin or INSPECTION_ADMIN_ENABLED to true"
-                }
-                _ => return error,
-            };
-            error.context(advice)
-        })
-    }
     /// Ask until the work ends. `seen` gets each answer.
     async fn follow(
         &self,
@@ -171,11 +152,7 @@ impl Keyframes {
             }
             _ => identity::bearer(settings, true, LIFETIME, None).await?,
         };
-        let endpoint = server.endpoint("/graphql/inspection-admin");
-        let client = Graphql::with_timeout(endpoint.as_str(), Duration::from_secs(60))?;
-        let admin = Admin {
-            client: client.authenticated(move || Ok(token.clone())),
-        };
+        let admin = server.admin_with(Some(token))?;
         let done = match self.action {
             Action::Preview | Action::Clean => {
                 let run = admin.clean(matches!(self.action, Action::Preview)).await?;

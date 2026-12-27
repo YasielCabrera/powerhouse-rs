@@ -4,7 +4,7 @@ import { allowed } from "./switchboards/differences.mjs";
 
 test("only a documented difference lets a host skip a test", () => {
   allowed("node.dataDir");
-  allowed("Commands of `ph-rs` that open a data directory");
+  allowed("Other commands of `ph-rs` that open a data directory");
   for (const reason of [
     undefined,
     "node.nothing",

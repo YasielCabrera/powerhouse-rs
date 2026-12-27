@@ -15,7 +15,12 @@ pub const IDENTITY_ADMIN_SDL: &str = concat!(
     "scalar JSONObject\n",
     include_str!("../schema/identity-admin.graphql")
 );
-pub const INSPECTION_ADMIN_SDL: &str = include_str!("../schema/inspection-admin.graphql");
+/// The second part is only for a Rust server.
+pub const INSPECTION_ADMIN_SDL: &str = concat!(
+    "scalar JSONObject\n",
+    include_str!("../schema/inspection-admin.graphql"),
+    include_str!("../schema/maintenance.graphql")
+);
 pub const PACKAGES_SDL: &str = include_str!("../schema/packages.graphql");
 
 mod access;

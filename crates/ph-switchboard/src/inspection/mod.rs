@@ -4,7 +4,7 @@ mod identity_admin;
 mod keyframes;
 mod memory;
 mod sync_admin;
-use crate::Config;
+use crate::{Config, maintenance};
 pub(super) use admin::Admin;
 use anyhow::{Context, Result, bail, ensure};
 pub(super) use identity_admin::IdentityAdmin;
@@ -30,6 +30,7 @@ pub(super) struct Inspector {
     managed: crate::packages::Packages,
     pub memory: memory::Memory,
     pub(super) keyframes: keyframes::Service,
+    pub(super) maintenance: maintenance::Service,
     cache: Option<Service>,
     peers: Vec<String>,
     kind: &'static str,
@@ -53,7 +54,7 @@ impl Inspector {
         host: &Host,
         runners: &[Runner],
         cache: Option<Service>,
-        monitor: Monitor,
+        (monitor, maintenance): (Monitor, maintenance::Service),
         managed: crate::packages::Packages,
     ) -> Self {
         let (engine, storage) = if config.node.memory {
@@ -93,6 +94,7 @@ impl Inspector {
             monitor,
             keyframes: keyframes::Service::new(host.reactor.clone(), managed.priority().clone()),
             managed,
+            maintenance,
             memory: memory::Memory::new(config, host.reactor.clone()),
             facts,
             cache,

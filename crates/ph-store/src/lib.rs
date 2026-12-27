@@ -345,6 +345,8 @@ pub enum Reclaim {
     Done {
         before: u64,
         after: u64,
+        /// Another call can give more space back.
+        more: bool,
         message: &'static str,
     },
 }

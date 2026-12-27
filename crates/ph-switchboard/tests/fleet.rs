@@ -733,3 +733,75 @@ async fn a_stop_during_20_requests_loses_none() -> Result<()> {
     ensure!(leases.is_empty(), "{leases:?}");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a temporary isolated PostgreSQL cluster using initdb and pg_ctl"]
+async fn one_server_maintains_the_store_while_people_edit_on_another() -> Result<()> {
+    let mut group = Group::new().await?;
+    group.settings["server"]["inspectionAdmin"] = json!(true);
+    let (_front, url) = group.start_as("front", "requests").await?;
+    // The setting is only for the graph, so this server does not need it.
+    group.settings["server"]["inspectionAdmin"] = json!(false);
+    let (_back, _) = group.start_as("back", "background").await?;
+    let admin = &group.admin;
+    let mut ids = vec![];
+    for _ in 0..20 {
+        ids.push(admin.create(&url, SPRINT).await?);
+    }
+    let over = AtomicBool::new(false);
+    let write = async {
+        let mut last = None;
+        for n in 0.. {
+            if over.load(SeqCst) {
+                break;
+            }
+            let goal = n.to_string();
+            let edit = Action::new("SET_GOAL", json!({"goal":goal}));
+            let input = json!({"id":ids[0],"actions":[edit]});
+            admin.ask(&url, EDIT, input).await?;
+            last = Some(goal);
+        }
+        anyhow::Ok(last)
+    };
+    let work = async {
+        let ask = async |query: String| {
+            let to = format!("{url}/graphql/inspection-admin");
+            let answer = admin.post(to, json!({"query":query})).await?;
+            ensure!(answer["errors"].is_null(), "{answer}");
+            anyhow::Ok(answer["data"].clone())
+        };
+        let mut reports = vec![];
+        for kind in ["rebuild", "compact", "check"] {
+            ask(format!(
+                "mutation{{startMaintenance(kind:\"{kind}\"){{id}}}}"
+            ))
+            .await?;
+            let last = Mutex::new(Value::Null);
+            until(kind, async || {
+                let run = ask("{maintenance{kind state report error}}".into()).await?;
+                let ended = run["maintenance"]["state"] != "running";
+                *last.lock().unwrap() = run["maintenance"].clone();
+                Ok(ended)
+            })
+            .await?;
+            reports.push(last.into_inner().unwrap());
+        }
+        over.store(true, SeqCst);
+        anyhow::Ok(reports)
+    };
+    let (goal, reports) = tokio::try_join!(write, work)?;
+    for run in &reports {
+        assert_eq!(run["state"], "done", "{run}");
+    }
+    assert!(reports[0]["report"]["rebuilt"].as_u64() >= Some(20));
+    let bytes = &reports[1]["report"]["bytes"];
+    assert!(bytes["after"].is_u64(), "{bytes}");
+    let check = &reports[2]["report"]["check"];
+    assert_eq!(check["problems"], json!([]), "{check}");
+    // No edit is lost.
+    until("the last edit", async || {
+        let read = admin.ask(&url, READ, json!({"id":ids[0]})).await?;
+        Ok(read["document"]["document"]["state"]["global"]["goal"].as_str() == goal.as_deref())
+    })
+    .await
+}

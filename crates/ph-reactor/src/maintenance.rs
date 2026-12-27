@@ -19,6 +19,7 @@ use ph_wire::Fault;
 pub(crate) const REBUILDS: &str = "rebuilds";
 use anyhow::{Context, Result};
 use ph_store::{Commit, StoreError, Stream};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -354,28 +355,82 @@ impl Reactor {
         }
         Err(over_limit())
     }
+    /// Rebuild every document whose model is there. Gives their number.
     pub async fn rebuild_all(&self) -> Result<usize> {
-        let mut keys = Vec::new();
-        for entry in self.entries(HEAD).await? {
-            let head: Head = serde_json::from_value(entry.value)?;
-            keys.push((
-                head.document.header.document_type != ph_policy::GROUP_DOCUMENT_TYPE,
-                head.document.key(),
-            ));
-        }
-        keys.sort();
+        let mut place = Rebuilding::default();
         let mut count = 0;
-        for (_, key) in &keys {
-            match self.rebuild(key).await {
-                Err(error) if is_unavailable(&error) => {
-                    tracing::warn!(document = %key.document_id, "not rebuilt: {error}");
-                }
-                result => {
-                    result?;
-                    count += 1;
-                }
-            }
+        while !place.is_done() {
+            count += self.rebuild_page(&mut place, 64).await?.rebuilt;
         }
         Ok(count)
     }
+    /// As [`Reactor::rebuild_all`], but look at the next documents of this
+    /// number. `place` is where the next call goes on. Each document changes in
+    /// one commit, so a reader always gets a complete one, and an edit at the
+    /// same time wins. A call that ended in the middle can run again.
+    pub async fn rebuild_page(&self, place: &mut Rebuilding, documents: u32) -> Result<Rebuilt> {
+        let after = place.after.as_deref();
+        let page = self.store().scan(HEAD, "", after, documents).await?;
+        let mut done = Rebuilt {
+            seen: page.len(),
+            ..Rebuilt::default()
+        };
+        let Some(last) = page.last() else {
+            place.pass = match place.pass {
+                Pass::Groups => Pass::Others,
+                Pass::Others | Pass::Done => Pass::Done,
+            };
+            place.after = None;
+            return Ok(done);
+        };
+        let after = last.key.clone();
+        for entry in page {
+            let head: Head = serde_json::from_value(entry.value)?;
+            let group = head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
+            if group != (place.pass == Pass::Groups) {
+                continue;
+            }
+            let key = head.document.key();
+            match self.rebuild(&key).await {
+                Err(error) if is_unavailable(&error) => {
+                    tracing::warn!(document = %key.document_id, "not rebuilt: {error}");
+                }
+                // A purge removed it after the read of the page.
+                Err(_) if self.head(&key).await?.1.is_none() => {}
+                result => {
+                    result.with_context(|| format!("document {}", key.document_id))?;
+                    done.rebuilt += 1;
+                }
+            }
+        }
+        place.after = Some(after);
+        Ok(done)
+    }
+}
+
+/// Where [`Reactor::rebuild_page`] goes on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rebuilding {
+    pass: Pass,
+    after: Option<String>,
+}
+impl Rebuilding {
+    pub fn is_done(&self) -> bool {
+        self.pass == Pass::Done
+    }
+}
+/// A document can depend on its groups, so they come first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Pass {
+    #[default]
+    Groups,
+    Others,
+    Done,
+}
+/// What one page did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rebuilt {
+    pub seen: usize,
+    pub rebuilt: usize,
 }

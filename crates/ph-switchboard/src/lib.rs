@@ -13,6 +13,7 @@ mod failures;
 mod fleet;
 mod inspection;
 mod late;
+pub mod maintenance;
 mod memory;
 pub use memory::Memory;
 mod metrics;

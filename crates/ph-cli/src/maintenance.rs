@@ -1,0 +1,134 @@
+//! The commands for a whole store: `doctor`, `compact` and `rebuild`. They take
+//! the same steps on a store that no server uses, and in a running server.
+use crate::{
+    Command,
+    online::{Admin, Server},
+};
+use anyhow::{Context, Result, bail};
+use clap::Subcommand;
+use ph_runtime::Runtime;
+use ph_sdk::reactor::Check;
+use ph_switchboard::maintenance::{self, Compact, Facts, Kind, Rebuild};
+use ph_sync::SyncManager;
+use ph_sync_graphql::Refused;
+use serde_json::{Map, Value, json};
+use std::time::{Duration, Instant};
+
+const RUN: &str = "{ id kind state startedAtUtcMs finishedAtUtcMs documents report error }";
+/// A server that starts again is back within this time.
+const AWAY: Duration = Duration::from_secs(120);
+
+#[derive(Subcommand)]
+pub enum Maintenance {
+    /// Show the running or the last work of `doctor`, `compact` or `rebuild`.
+    Status,
+    /// Stop the running work. What it did stays.
+    Cancel,
+}
+impl Maintenance {
+    pub async fn run(&self, server: &Server) -> Result<Value> {
+        let admin = server.admin()?;
+        match self {
+            Self::Status => admin.ask("query", "maintenance", "", RUN).await,
+            Self::Cancel => admin.ask("mutation", "cancelMaintenance", "", RUN).await,
+        }
+    }
+}
+
+/// The report of a command on a store that no server uses.
+pub async fn offline(runtime: &Runtime, command: &Command) -> Result<Option<Value>> {
+    let reactor = runtime.reactor().clone();
+    let kind: Box<dyn Kind> = match command {
+        Command::Doctor => {
+            let facts = Facts::of(runtime, SyncManager::new(reactor.clone()));
+            let most = usize::MAX;
+            Box::new(maintenance::Check {
+                reactor,
+                facts,
+                most,
+            })
+        }
+        Command::Compact => Box::new(Compact {
+            reactor,
+            online: false,
+        }),
+        Command::Rebuild => Box::new(Rebuild { reactor }),
+        _ => return Ok(None),
+    };
+    report(command, maintenance::run(&*kind).await?).map(Some)
+}
+
+/// The report of a command that a running server does.
+pub async fn online(server: &Server, command: &Command) -> Result<Option<Value>> {
+    let kind = match command {
+        Command::Doctor => "check",
+        Command::Compact => "compact",
+        Command::Rebuild => "rebuild",
+        Command::Processors(command) => return command.online(server).await.map(Some),
+        _ => return Ok(None),
+    };
+    let run = follow(&server.admin()?, kind).await?;
+    report(command, maintenance::finished(&run)?).map(Some)
+}
+
+fn report(command: &Command, found: Value) -> Result<Value> {
+    let Command::Doctor = command else {
+        return Ok(found);
+    };
+    let check: Check = serde_json::from_value(found["check"].clone())
+        .context("this version of ph-rs cannot read the report of the server")?;
+    for problem in &check.uncertain {
+        eprintln!("Warning: {problem}. An earlier version could have written this hash.");
+    }
+    for document in &check.waiting {
+        eprintln!("Note: {document}.");
+    }
+    if check.more > 0 {
+        eprintln!(
+            "Note: the check found {} more entries like these.",
+            check.more
+        );
+    }
+    check.passed()?;
+    let mut report: Map<_, _> = serde_json::from_value(found["server"].clone())?;
+    report.insert("verifiedDocuments".into(), json!(check.documents));
+    Ok(report.into())
+}
+
+/// Start the work, or join the same work that runs already, and wait for it.
+async fn follow(admin: &Admin, kind: &str) -> Result<Value> {
+    let call = format!("(kind: {})", json!(kind));
+    let mut run = admin
+        .ask("mutation", "startMaintenance", &call, RUN)
+        .await?;
+    let id = run["id"].clone();
+    eprintln!(
+        "The server does this work, also when you stop this command. `ph-rs maintenance status` shows it, and `ph-rs maintenance cancel` stops it."
+    );
+    let mut pause = Duration::from_millis(100);
+    let mut seen = Value::Null;
+    let mut answered = Instant::now();
+    while run["state"] == "running" {
+        if run["documents"] != seen && run["documents"] != 0. {
+            seen = run["documents"].clone();
+            eprintln!("{seen} documents");
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(2));
+        run = match admin.ask("query", "maintenance", "", RUN).await {
+            Ok(run) if run["id"] == id => run,
+            Ok(_) => bail!("the server does other work now, so this command has no report"),
+            // It goes on after a restart.
+            Err(error) if is_away(&error) && answered.elapsed() < AWAY => continue,
+            Err(error) => return Err(error),
+        };
+        answered = Instant::now();
+    }
+    Ok(run)
+}
+/// Whether the server gave no answer of its own.
+fn is_away(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Refused>()
+        .is_none_or(|refused| refused.status == 429 || refused.status >= 500)
+}

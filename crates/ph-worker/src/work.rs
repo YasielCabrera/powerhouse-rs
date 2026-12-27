@@ -234,7 +234,13 @@ impl Work {
         let (news, growth) = (news.listen(), reactor.growth().listen());
         let stored = stored(reactor.store().as_ref()).await?;
         let mut times = stored.clone();
-        let aside = reactor.take_set_aside();
+        let first = duties();
+        let gives_up = |name: &String| {
+            let duty = first.iter().find(|duty| duty.name() == name);
+            duty.is_some_and(|duty| duty.gives_up())
+        };
+        let mut aside = reactor.take_set_aside();
+        aside.retain(|name| !gives_up(name));
         for name in &aside {
             let time = times.duties.entry(name.clone()).or_default();
             time.crashes = time.crashes.saturating_add(1);
@@ -243,7 +249,7 @@ impl Work {
         }
         let turn = |duty| Turn::new(duty, &times);
         let mut work = Self {
-            turns: duties().into_iter().map(turn).collect(),
+            turns: first.into_iter().map(turn).collect(),
             duties: Box::new(duties),
             news,
             growth,
@@ -747,6 +753,22 @@ mod tests {
         assert_eq!(store.get(NAMESPACE, KEY).await.unwrap().revision, revision);
     }
 
+    /// Counts its tries, as the maintenance of a store does.
+    struct Own(AtomicUsize);
+    #[ph_rt::async_trait]
+    impl Duty for Own {
+        fn name(&self) -> &str {
+            "own"
+        }
+        async fn pass(&self, _: &Budget) -> Result<Next> {
+            self.0.fetch_add(1, SeqCst);
+            Ok(Next::Change(None))
+        }
+        fn gives_up(&self) -> bool {
+            true
+        }
+    }
+
     /// The runs of a program that a duty ended each time.
     #[derive(Default)]
     struct Crashed(Arc<Mutex<Option<String>>>);
@@ -801,6 +823,27 @@ mod tests {
         let next = far(work.settle(|| false).await);
         assert_eq!((bad.passes(), fine.2.load(SeqCst)), (0, 1));
         assert!(next < ASIDE + LOOK && next > ASIDE / 2, "{next:?}");
+
+        // One that counts its own tries goes on at once.
+        for _ in 0..3 {
+            let reactor = start().await;
+            *last.lock().unwrap() = Some("nothing".into());
+            let mut crash = std::pin::pin!(reactor.watch_duty("own", std::future::pending::<()>()));
+            assert!(crash.as_mut().now_or_never().is_none());
+        }
+        let own = Arc::new(Own(AtomicUsize::new(0)));
+        let all = { own.clone() };
+        let all = move || vec![all.clone() as Arc<dyn Duty>];
+        let mut work = Work::open(all, &news, start().await).await.unwrap();
+        assert_eq!(work.settle(|| false).await, None);
+        assert_eq!(own.0.load(SeqCst), 1);
+        assert!(
+            !stored(store.as_ref())
+                .await
+                .unwrap()
+                .duties
+                .contains_key("own")
+        );
 
         // Work after a pass is to blame too, and stays the only one.
         for _ in 0..2 {

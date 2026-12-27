@@ -390,6 +390,7 @@ impl Service {
                 message,
                 before,
                 after,
+                ..
             }) => ("done", message, Some(before), Some(after)),
             Ok(Reclaim::Unsupported(message)) => ("unsupported", message, None, None),
             Err(error) => {

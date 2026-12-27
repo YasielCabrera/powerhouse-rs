@@ -86,11 +86,12 @@ An option that Rust does not have is an error.
 | `cases` | Run portable model cases |
 | `bindings` | Write typed Rust access to a model |
 | `doctor` | Print the schema version of a store, and check its documents. It runs no migration. See [Check a store](operations.md#check-a-store) |
-| `rebuild` | Replay the projections |
+| `rebuild` | Calculate the documents again from their operations |
 | `compact` | Make a store smaller |
 | `backup` | Save a store |
 | `restore` | Restore a backup |
 | `processors` | Inspect and replay processors |
+| `maintenance` | Show or stop the work of `doctor`, `compact` or `rebuild` [on a running server](operations.md#maintain-a-running-server) |
 | `workflow` | Maintain workflow data |
 | `import-desktop` | Move the documents of a TypeScript desktop app |
 | `import-server` | Move the documents of a TypeScript server |

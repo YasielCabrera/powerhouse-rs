@@ -1,17 +1,21 @@
-//! The check of a stopped store. It reads every document, goes on after a
-//! problem and repairs nothing.
+//! The check of a store. It reads every document, goes on after a problem and
+//! repairs nothing. It works in pages, and the store can be in use.
 use crate::{
-    DocumentKey, HEAD, Reactor, VIEW,
+    DocumentKey, HEAD, PROJECT, Reactor, VIEW,
     admission::check_signature,
     execution::{Head, Log},
+    index::{ACCESS, CARD, DRIVE, RECENT},
+    links::{INCOMING, Source, TYPES},
     maintenance::REBUILDS,
     protocol::SETTINGS,
 };
 use anyhow::{Result, ensure};
 use ph_drive::document_drive;
 use ph_history::{Document, Link, Projection};
-use ph_store::{Commit, Event, StoreError, Stream};
+use ph_rt::time::Duration;
+use ph_store::{Commit, Entry, Event, StoreError, Stream};
 use ph_wire::Operation;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -22,9 +26,56 @@ use std::{
 const NAMED: usize = 20;
 /// How many earlier points of one document are replayed to judge its hashes.
 const REPLAYS: usize = 32;
+/// How often to look at something that others change, and the first pause.
+const LOOKS: u32 = 6;
+const PAUSE: Duration = Duration::from_millis(20);
+
+pub(crate) const RELATIONSHIPS: &str = "the index of relationships";
+pub(crate) const TYPES_LABEL: &str = "the index of types";
+pub(crate) const ACCESS_LABEL: &str = "the index of permissions";
+pub(crate) const PAGES: &str = "the index of pages";
+const LOST_VIEW: &str = "a read view has no document";
+
+/// The records that belong to a document and can stay behind without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Kept {
+    Links,
+    Types,
+    Access,
+    Cards,
+    Drives,
+    Recent,
+    Views,
+}
+impl Kept {
+    const FIRST: Self = Self::Links;
+    fn next(self) -> Option<Self> {
+        Some(match self {
+            Self::Links => Self::Types,
+            Self::Types => Self::Access,
+            Self::Access => Self::Cards,
+            Self::Cards => Self::Drives,
+            Self::Drives => Self::Recent,
+            Self::Recent => Self::Views,
+            Self::Views => return None,
+        })
+    }
+    fn space(self) -> &'static str {
+        match self {
+            Self::Links => INCOMING,
+            Self::Types => TYPES,
+            Self::Access => ACCESS,
+            Self::Cards => CARD,
+            Self::Drives => DRIVE,
+            Self::Recent => RECENT,
+            Self::Views => VIEW,
+        }
+    }
+}
 
 /// What is wrong, and where. The scope and the index name an operation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
     pub document: DocumentKey,
     pub position: Option<(String, u64)>,
@@ -44,7 +95,8 @@ impl fmt::Display for Problem {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Check {
     pub documents: usize,
     pub problems: Vec<Problem>,
@@ -55,11 +107,38 @@ pub struct Check {
     /// Documents that a server would still check after a change of a group.
     /// Their stored results are not compared.
     pub waiting: Vec<Problem>,
+    /// How many more there are, if the report is a short one.
+    pub more: usize,
 }
 impl Check {
     /// Fail with every problem, including the wrong hashes.
     pub fn passed(&self) -> Result<()> {
         none(self.problems.iter().chain(&self.hashes))
+    }
+    /// Keep only so many entries of each list, and count the others.
+    pub fn shorten(&mut self, most: usize) {
+        for list in [
+            &mut self.problems,
+            &mut self.hashes,
+            &mut self.uncertain,
+            &mut self.waiting,
+        ] {
+            self.more += list.len().saturating_sub(most);
+            list.truncate(most);
+        }
+    }
+    /// Whether nothing needs another look.
+    fn is_clean(&self) -> bool {
+        self.problems.is_empty()
+            && self.hashes.is_empty()
+            && self.uncertain.is_empty()
+            && self.waiting.is_empty()
+    }
+    fn append(&mut self, other: Check) {
+        self.problems.extend(other.problems);
+        self.hashes.extend(other.hashes);
+        self.uncertain.extend(other.uncertain);
+        self.waiting.extend(other.waiting);
     }
     fn add(&mut self, document: &DocumentKey, reason: impl Into<String>) {
         self.problems.push(Problem {
@@ -99,32 +178,62 @@ fn named(key: &str) -> DocumentKey {
     DocumentKey::from_storage_key(key).unwrap_or_else(|_| DocumentKey::new(key, "unknown"))
 }
 
-/// The operations of the store, as far as the check has read them.
+/// Where [`Reactor::check_part`] goes on.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Checking {
+    part: Part,
+    /// The last key of this part that was looked at.
+    after: Option<String>,
+    /// The same for the log.
+    ordinal: u64,
+    /// The documents without a replay. Nothing is known about their entries.
+    unread: BTreeSet<String>,
+    /// The entries that the report already has.
+    named: BTreeSet<(String, String)>,
+}
+impl Checking {
+    pub fn is_done(&self) -> bool {
+        self.part == Part::Done
+    }
+}
+/// First each document with all that belongs to it, and then what is left
+/// without one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Part {
+    #[default]
+    Documents,
+    Log,
+    Entries(Kept),
+    Done,
+}
+
+/// The operations of one document, as far as the check has read them.
 #[derive(Default)]
 struct Rows {
-    documents: BTreeMap<String, DocumentKey>,
-    /// The documents that cannot be replayed.
-    damaged: BTreeSet<String>,
+    any: bool,
+    /// The document cannot be replayed.
+    damaged: bool,
     lengths: HashMap<Stream, u64>,
 }
 impl Rows {
     fn read(&mut self, event: &Event, check: &mut Check) {
         let stream = &event.stream;
         let key = DocumentKey::new(&stream.document_id, &stream.branch);
-        let name = key.storage_key();
+        self.any = true;
         let expected = self.lengths.entry(stream.clone()).or_default();
         if event.index != *expected {
             check.at(stream, *expected, "the operation is missing");
-            self.damaged.insert(name.clone());
+            self.damaged = true;
         }
         *expected = event.index + 1;
         let checked = crate::event_row(event)
             .and_then(|row| Ok(check_signature(&key, &row.operation.action, None)?));
         if let Err(error) = checked {
             check.at(stream, event.index, cause(&error));
-            self.damaged.insert(name.clone());
+            self.damaged = true;
         }
-        self.documents.entry(name).or_insert(key);
     }
 }
 
@@ -237,87 +346,257 @@ impl Reactor {
     /// Compare all branches and scopes with a replay, including deleted and
     /// protected documents. The report has no content of a document.
     pub async fn check(&self) -> Result<Check> {
+        let mut check = Check::default();
+        let mut place = Checking::default();
+        while !place.is_done() {
+            self.check_part(&mut place, 256, &mut check).await?;
+        }
+        Ok(check)
+    }
+    /// As [`Reactor::check`], but look at the next records of this number.
+    /// `place` is where the next call goes on, and `check` is for all calls.
+    /// Gives how many records it looked at.
+    ///
+    /// Others can write meanwhile. So a problem counts only if it is there
+    /// while nobody writes, or again and again.
+    pub async fn check_part(
+        &self,
+        place: &mut Checking,
+        rows: u32,
+        check: &mut Check,
+    ) -> Result<usize> {
         self.verify_profile().await?;
         // A changed group must not change its documents during the check.
         let _turn = self.0.refreshing.lock().await;
-        let mut check = Check::default();
-        let views = self.entries(VIEW).await?.into_iter().map(|e| e.key);
-        let mut views: BTreeSet<_> = views.collect();
-        let heads = self.entries(HEAD).await?;
+        match place.part {
+            Part::Documents => {
+                // A document can be large, and a page is in the memory as a
+                // whole.
+                let after = place.after.as_deref();
+                let page = self.store().scan(HEAD, "", after, rows.min(8)).await?;
+                let names: Vec<_> = page.into_iter().map(|entry| entry.key).collect();
+                for name in &names {
+                    self.check_alone(name, place, check).await?;
+                }
+                match names.last() {
+                    Some(last) => place.after = Some(last.clone()),
+                    None => (place.part, place.after) = (Part::Log, None),
+                }
+                Ok(names.len())
+            }
+            Part::Log => self.check_log(place, rows, check).await,
+            Part::Entries(kept) => {
+                let after = place.after.as_deref();
+                let page = self.store().scan(kept.space(), "", after, rows).await?;
+                let count = page.len();
+                place.after = page.last().map(|row| row.key.clone());
+                if place.after.is_none() {
+                    place.part = kept.next().map_or(Part::Done, Part::Entries);
+                }
+                let mut source = None;
+                for row in page {
+                    let stray = self.stray(kept, row, &mut source).await?;
+                    if let Some((document, label)) = stray {
+                        self.name_entry(place, check, document, label);
+                    }
+                }
+                Ok(count)
+            }
+            Part::Done => Ok(0),
+        }
+    }
+    fn name_entry(
+        &self,
+        place: &mut Checking,
+        check: &mut Check,
+        document: DocumentKey,
+        label: &str,
+    ) {
+        let name = document.storage_key();
+        if !place.unread.contains(&name) && place.named.insert((name, label.to_owned())) {
+            check.add(
+                &document,
+                match label {
+                    LOST_VIEW => LOST_VIEW.to_owned(),
+                    PAGES | ACCESS_LABEL => format!("{label} differs from the document"),
+                    _ => format!("{label} differs from the replay"),
+                },
+            );
+        }
+    }
+    /// Check one document and its entries, and again if somebody writes.
+    async fn check_alone(&self, name: &str, place: &mut Checking, check: &mut Check) -> Result<()> {
+        let mut last = None;
+        for n in 0..LOOKS {
+            let before = self.quiet_at(name).await?;
+            let mut found = Check::default();
+            let mut entries = BTreeSet::new();
+            let Some(read) = self.check_whole(name, &mut found, &mut entries).await? else {
+                // A purge removed it.
+                return Ok(());
+            };
+            let clean = found.is_clean() && entries.is_empty();
+            let still = before.is_some() && before == self.quiet_at(name).await?;
+            let same = last.as_ref() == Some(&(found.clone(), entries.clone()));
+            if clean || still || (same && n + 1 == LOOKS) {
+                check.documents += 1;
+                check.append(found);
+                if !read {
+                    place.unread.insert(name.to_owned());
+                }
+                for label in entries {
+                    self.name_entry(place, check, named(name), label);
+                }
+                return Ok(());
+            }
+            last = Some((found, entries));
+            ph_rt::time::sleep(PAUSE * (1 << n)).await;
+        }
+        check.waiting.push(Problem {
+            document: named(name),
+            position: None,
+            reason:
+                "it changed again and again during the check. Check the store at a quieter time"
+                    .into(),
+        });
+        Ok(())
+    }
+    /// Moves when somebody writes to the log or to this document. `None` while a
+    /// job has not published yet.
+    async fn quiet_at(&self, name: &str) -> Result<Option<[u64; 3]>> {
+        let store = self.store();
+        let waiting = store.scan(PROJECT, "", None, 1).await?;
+        let end = store.head().await?;
+        // The change of a group calculates a document again without an operation.
+        let head = store.get(HEAD, name).await?.revision;
+        let view = store.get(VIEW, name).await?.revision;
+        Ok(waiting.is_empty().then_some([end, head, view]))
+    }
+    /// Whether the document can be replayed. `None` if it does not exist.
+    async fn check_whole(
+        &self,
+        name: &str,
+        check: &mut Check,
+        entries: &mut BTreeSet<&'static str>,
+    ) -> Result<Option<bool>> {
+        let Some(value) = self.store().get(HEAD, name).await?.value else {
+            return Ok(None);
+        };
+        let key = named(name);
         let mut log = Rows::default();
-        if let Err(error) = self.check_feed(&mut log, &mut check).await {
-            let error = self.readable::<()>(Err(error)).await?;
-            // One damaged row stops the feed. Read each document apart.
-            check.problems.clear();
-            log = Rows::default();
-            for entry in &heads {
-                let key = named(&entry.key);
-                let rows = self.check_rows(&key, &mut log, &mut check).await;
-                if let Err(error) = self.readable(rows).await? {
-                    let cause = cause(&error);
-                    check.add(&key, format!("the operations cannot be read: {cause}"));
-                    log.damaged.insert(entry.key.clone());
-                    log.documents.entry(entry.key.clone()).or_insert(key);
-                }
-            }
-            if log.damaged.is_empty() {
-                error?;
-            }
+        let rows = self.check_rows(&key, &mut log, check).await;
+        if let Err(error) = self.readable(rows).await? {
+            let cause = cause(&error);
+            // The rows that it could read say nothing about the others.
+            *check = Check::default();
+            check.add(&key, format!("the operations cannot be read: {cause}"));
+            (log.any, log.damaged) = (true, true);
         }
-        let (mut logs, damaged) = (log.documents, log.damaged);
-        let mut links = BTreeMap::new();
-        let mut unread: BTreeSet<_> = heads.iter().map(|e| e.key.clone()).collect();
-        unread.extend(logs.keys().cloned());
-        check.documents = heads.len();
-        for entry in heads {
-            let view = views.remove(&entry.key);
-            let key = logs.remove(&entry.key);
-            let logged = key.is_some();
-            let key = match key {
-                Some(key) => key,
-                None => named(&entry.key),
-            };
-            let head = match serde_json::from_value::<Head>(entry.value) {
-                Ok(head) if head.document.key() == key => head,
-                Ok(_) => {
-                    check.add(&key, "the head is of another document");
-                    continue;
-                }
-                Err(_) => {
-                    check.add(&key, "the head cannot be read");
-                    continue;
-                }
-            };
-            if !logged {
-                check.add(&key, "the operations are missing");
+        let head = match serde_json::from_value::<Head>(value) {
+            Ok(head) if head.document.key() == key => head,
+            Ok(_) => {
+                check.add(&key, "the head is of another document");
+                return Ok(Some(false));
             }
-            if !view {
-                check.add(&key, "the read view is missing");
+            Err(_) => {
+                check.add(&key, "the head cannot be read");
+                return Ok(Some(false));
             }
-            // The first problem of the log explains every other difference.
-            if logged
-                && !damaged.contains(&entry.key)
-                && let Some(replayed) = self.check_document(&key, head, view, &mut check).await?
+        };
+        if !log.any {
+            check.add(&key, "the operations are missing");
+        }
+        let view = self.store().get(VIEW, name).await?.value.is_some();
+        if !view {
+            check.add(&key, "the read view is missing");
+        }
+        // The first problem of the log explains every other difference.
+        if !log.any || log.damaged {
+            return Ok(Some(false));
+        }
+        let Some((document, links)) = self.check_document(&key, head, view, check).await? else {
+            return Ok(Some(false));
+        };
+        entries.extend(self.differing_links(&document, &links).await?);
+        entries.extend(Box::pin(self.differing_pages(name)).await?);
+        Ok(Some(true))
+    }
+
+    /// Find the operations of documents that have no head.
+    async fn check_log(&self, place: &mut Checking, rows: u32, check: &mut Check) -> Result<usize> {
+        let page = self.store().feed(place.ordinal, rows).await;
+        let page = match self.readable(page.map_err(Into::into)).await? {
+            Ok(page) => page,
+            // One damaged row stops the feed. Its document has a problem then.
+            Err(error) => {
+                if place.unread.is_empty() {
+                    return Err(error);
+                }
+                vec![]
+            }
+        };
+        let Some(last) = page.last() else {
+            (place.part, place.after) = (Part::Entries(Kept::FIRST), None);
+            return Ok(0);
+        };
+        place.ordinal = last.ordinal;
+        let keys = page.iter().map(|event| {
+            let stream = &event.stream;
+            DocumentKey::new(&stream.document_id, &stream.branch).storage_key()
+        });
+        for name in keys.collect::<BTreeSet<_>>() {
+            if place.unread.contains(&name) || self.store().get(HEAD, &name).await?.value.is_some()
             {
-                unread.remove(&entry.key);
-                links.insert(entry.key, replayed);
+                continue;
+            }
+            let key = named(&name);
+            let mut found = Check::default();
+            let mut log = Rows::default();
+            let read = self.check_rows(&key, &mut log, &mut found).await;
+            self.readable(read).await?.ok();
+            // A purge removed it meanwhile.
+            if log.any {
+                check.append(found);
+                check.add(&key, "the head is missing");
+                place.unread.insert(name);
             }
         }
-        for (document, index) in self.differing_links(&links, &unread).await? {
-            check.add(&document, format!("{index} differs from the replay"));
-        }
-        for (document, index) in Box::pin(self.differing_pages(&unread)).await? {
-            check.add(&document, format!("{index} differs from the document"));
-        }
-        for key in logs.values() {
-            check.add(key, "the head is missing");
-        }
-        for name in views {
-            if !logs.contains_key(&name) {
-                check.add(&named(&name), "a read view has no document");
+        Ok(page.len())
+    }
+    /// The document whose entry this is, if it has no such entry. `source` is
+    /// what the last call read.
+    async fn stray(
+        &self,
+        kept: Kept,
+        row: Entry,
+        source: &mut Option<Source>,
+    ) -> Result<Option<(DocumentKey, &'static str)>> {
+        let (space, key) = (kept.space(), row.key.clone());
+        let mut value = row.value;
+        for n in 0..LOOKS {
+            let found = match kept {
+                Kept::Views => self.stray_view(&key).await?,
+                Kept::Types | Kept::Links => self.stray_link(space, &key, &value, source).await?,
+                Kept::Access | Kept::Cards | Kept::Drives | Kept::Recent => {
+                    self.stray_page(space, &key, &value).await?
+                }
+            };
+            if found.is_none() || n + 1 == LOOKS {
+                return Ok(found);
+            }
+            // Somebody can have changed both since the page was read.
+            *source = None;
+            match self.store().get(space, &key).await?.value {
+                Some(now) if now == value && n > 0 => return Ok(found),
+                Some(now) => value = now,
+                None => return Ok(None),
             }
         }
-        Ok(check)
+        Ok(None)
+    }
+    async fn stray_view(&self, name: &str) -> Result<Option<(DocumentKey, &'static str)>> {
+        let head = self.store().get(HEAD, name).await?.value;
+        Ok(head.is_none().then(|| (named(name), LOST_VIEW)))
     }
 
     /// A record that cannot be read is a problem of its document. A store that
@@ -329,17 +608,6 @@ impl Reactor {
         }
     }
 
-    async fn check_feed(&self, log: &mut Rows, check: &mut Check) -> Result<()> {
-        let mut after = 0;
-        loop {
-            let page = self.store().feed(after, 512).await?;
-            let Some(last) = page.last() else {
-                return Ok(());
-            };
-            after = last.ordinal;
-            page.iter().for_each(|event| log.read(event, check));
-        }
-    }
     async fn check_rows(&self, key: &DocumentKey, log: &mut Rows, check: &mut Check) -> Result<()> {
         let mut after = 0;
         loop {
@@ -414,8 +682,8 @@ impl Reactor {
                 check.waiting.push(Problem {
                     document: key.clone(),
                     position: None,
-                    reason: "a group of its permissions changed, and the document waits for the \
-                             check that follows"
+                    reason: "a group of its permissions changed, and a running server still has \
+                             to calculate the document again"
                         .into(),
                 });
                 return Ok(None);

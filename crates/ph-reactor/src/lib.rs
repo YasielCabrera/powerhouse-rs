@@ -13,11 +13,12 @@ pub use catalog::ModelUpdate;
 mod batch;
 mod check;
 mod checked;
-pub use check::{Check, Problem};
+pub use check::{Check, Checking, Problem};
 mod client;
 mod compaction;
 mod contents;
-pub use compaction::{Compaction, Pruning, Sweep};
+pub use compaction::{Compacting, Compaction, Pruning, Sweep};
+pub use maintenance::{Rebuilding, Rebuilt};
 mod deletion;
 pub use client::{
     ActionCandidate, ActionEvaluations, Evaluation, UndoRedoAvailability, WriteTargetDescription,

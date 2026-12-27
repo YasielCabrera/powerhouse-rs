@@ -306,6 +306,104 @@ fn options_of_the_local_store_do_not_reach_a_server() {
     }
 }
 
+/// Copies the files of a server that does not run.
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+#[test]
+fn the_work_on_a_whole_store_has_the_same_report_on_a_running_server() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let mut settings = private(folder);
+    settings["server"] = json!({"inspectionAdmin":true});
+    settings["analytics"] = json!(true);
+    let server = Server::start(folder, settings.clone());
+    let token = Server::token(folder);
+    let online = |server: &Server, args: &[&str]| {
+        let args = [args, &["--url", &server.url, "--token-env", TOKEN]].concat();
+        json(command(elsewhere.path(), &args).env(TOKEN, &token))
+    };
+    for i in 0..5 {
+        let name = format!("Sprint {i}");
+        online(&server, &["document", "create", "lab/sprint", &name]);
+    }
+    // The processor reads them.
+    for _ in 0..200 {
+        let list = online(&server, &["processors", "list"]);
+        if list["processors"][0]["lastOrdinal"] == list["head"] {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    drop(server);
+    copy(&folder.join("data"), &folder.join("copy"));
+
+    let server = Server::start(folder, settings);
+    let offline = |args: &[&str]| {
+        let store = ["--switchboard-config", "server.json", "--data-dir", "copy"];
+        json(&mut command(folder, &[&store, args].concat()))
+    };
+    for args in [
+        &["doctor"][..],
+        &["compact"],
+        &["rebuild"],
+        &["processors", "list"],
+    ] {
+        let mut reports = [online(&server, args), offline(args)];
+        for report in &mut reports {
+            // The files differ in what the server wrote after its start.
+            report.as_object_mut().unwrap().remove("bytes");
+        }
+        assert_eq!(reports[0], reports[1], "{args:?}");
+    }
+    let last = online(&server, &["maintenance", "status"]);
+    assert_eq!(
+        (&last["kind"], &last["state"]),
+        (&json!("rebuild"), &json!("done"))
+    );
+    assert_eq!(last["report"], json!({"rebuilt":5}));
+    let list = online(&server, &["processors", "list"]);
+    let id = list["processors"][0]["processorId"].as_str().unwrap();
+    for args in [
+        &["processors", "retry", id][..],
+        &["processors", "replay", id],
+    ] {
+        let list = online(&server, args);
+        assert_eq!(list["processors"][0]["processorId"], id, "{args:?}");
+    }
+
+    // Without the token, the server refuses each of them.
+    for args in [
+        &["doctor"][..],
+        &["compact"],
+        &["rebuild"],
+        &["processors", "list"],
+        &["maintenance", "status"],
+        &["maintenance", "cancel"],
+    ] {
+        let args = [args, &["--url", &server.url]].concat();
+        let text = error(&command(elsewhere.path(), &args).output().unwrap());
+        assert!(text.contains("--token-env"), "{text}");
+    }
+    let text = error(
+        &command(folder, &["maintenance", "status"])
+            .output()
+            .unwrap(),
+    );
+    assert!(text.contains("--url"), "{text}");
+}
+
 /// Reads one HTTP request and answers it.
 fn answer(stream: &mut TcpStream, head: &str) -> String {
     let mut reader = BufReader::new(stream.try_clone().unwrap());

@@ -19,6 +19,7 @@ mod hypercore;
 mod identity;
 mod install;
 mod keyframes;
+mod maintenance;
 mod mcp;
 mod names;
 mod notices;
@@ -44,8 +45,7 @@ mod workflow;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use ph_runtime::{Config, Peer, Runtime};
-use ph_sdk::{Action, Creation, DocumentKey, Filter, OperationFilter, Propagation, Reactor};
-use ph_store::Reclaim;
+use ph_sdk::{Action, Creation, DocumentKey, Filter, OperationFilter, Propagation};
 use ph_sync::SyncManager;
 use serde_json::{Value, json};
 use shared::{Shared, uses, within};
@@ -240,7 +240,7 @@ enum Command {
     ImportServer(server_import::Options),
     /// Print the schema version of a store, and check its documents against a
     /// fresh replay. It runs no migration.
-    #[command(args = uses(shared::RUNTIME))]
+    #[command(args = uses(shared::MAINTENANCE))]
     Doctor,
     /// Show model IDs and pinned versions.
     #[command(args = uses(shared::CATALOG))]
@@ -305,15 +305,19 @@ enum Command {
     },
     #[command(args = uses(shared::RUNTIME))]
     Channels,
-    #[command(args = uses(shared::RUNTIME))]
+    /// Calculate the documents again from their operations.
+    #[command(args = uses(shared::MAINTENANCE))]
     Rebuild,
     /// Make the store smaller: convert the records of earlier versions and
     /// delete expired job receipts. You can stop it and run it again.
-    #[command(args = uses(shared::RUNTIME))]
+    #[command(args = uses(shared::MAINTENANCE))]
     Compact,
-    /// Inspect, retry or replay the processors of a stopped server.
-    #[command(subcommand, args = uses(shared::RUNTIME))]
+    /// Inspect, retry or replay the processors of a server.
+    #[command(subcommand, args = uses(shared::MAINTENANCE))]
     Processors(processors::Processors),
+    /// Show or stop the work of doctor, compact or rebuild on a running server.
+    #[command(subcommand, args = uses(shared::REMOTE))]
+    Maintenance(maintenance::Maintenance),
 }
 impl Command {
     /// These find the store of a server in the same places as the server.
@@ -758,10 +762,19 @@ async fn execute(options: Options) -> Result<()> {
         match &options.command {
             Command::Backup { path } => return print(&transfer::save(server, path).await?),
             Command::Restore { path } => return print(&transfer::restore(server, path).await?),
+            Command::Maintenance(command) => return print(&command.run(&server).await?),
             _ => {}
+        }
+        if let Some(report) = maintenance::online(&server, &options.command).await? {
+            return print(&report);
         }
         let run = online::run(&server, options.command, &options.shared.branch);
         return print(&run.await?);
+    }
+    if let Command::Maintenance(_) = options.command {
+        anyhow::bail!(
+            "name the running server with `--url`, such as `ph-rs maintenance status --url http://localhost:4001`"
+        );
     }
     let mut settings = options.config()?;
     let mut config = settings.node.clone();
@@ -847,15 +860,12 @@ async fn execute(options: Options) -> Result<()> {
         Command::Doctor => config.schema().await?,
         _ => None,
     };
-    let schema = schema.map(|found| {
-        let report = json!({"schemaVersion":found.version,"pendingMigrations":found.pending});
-        (report, found.pending.len())
-    });
-    if let Some((report, pending @ 1..)) = &schema {
-        print(report)?;
+    if let Some(found) = schema.filter(|found| !found.pending.is_empty()) {
+        print(&json!({"schemaVersion":found.version,"pendingMigrations":found.pending}))?;
+        let pending = found.pending.len();
         anyhow::bail!(
             "the documents were not checked. The store needs {pending} migration{}. The next start of the server runs what is missing, and this command does not",
-            if *pending == 1 { "" } else { "s" }
+            if pending == 1 { "" } else { "s" }
         );
     }
     let online = online::check(&options.command, &options.shared.branch).is_ok();
@@ -888,14 +898,8 @@ async fn execute(options: Options) -> Result<()> {
         eprintln!("Note: a changed group still waits for its documents: {error:#}");
     }
     let closed = runtime.close().await;
-    let mut value = result?;
+    let value = result?;
     closed?;
-    if let Some((Value::Object(report), _)) = schema {
-        value
-            .as_object_mut()
-            .context("the report of doctor")?
-            .extend(report);
-    }
     print(&value)
 }
 fn json_arg(input: &str) -> serde_json::Result<Value> {
@@ -938,25 +942,15 @@ async fn run(
     branch: &str,
     attachments: &ph_switchboard::Attachments,
 ) -> Result<Value> {
+    if let Some(report) = maintenance::offline(runtime, &command).await? {
+        return Ok(report);
+    }
     let c = &runtime.client;
     let r = c.reactor();
     let key = |id: &str| DocumentKey::new(id, branch);
     let sync = SyncManager::new(r.clone());
     let drive = |id: &str| c.drive(&key(id));
     let value = match command {
-        Command::Doctor => {
-            let check = r.check().await?;
-            for problem in &check.uncertain {
-                eprintln!("Warning: {problem}. An earlier version could have written this hash.");
-            }
-            for document in &check.waiting {
-                eprintln!("Note: {document}. The server does it after its next start.");
-            }
-            check.passed()?;
-            let verified = check.documents;
-            let channels = sync.states().await?;
-            json!({"head":r.store().head().await?,"key":runtime.key.did(),"address":runtime.account.address,"verifiedDocuments":verified,"models":r.registry().iter().count(),"channels":channels.len(),"held":channels.iter().map(|c|c.holds.len()).sum::<usize>(),"drives":runtime.drives,"replayFingerprint":r.config().replay.fingerprint(),"featureFlags":ph_sdk::FeatureFlags::from(r.config().replay)})
-        }
         Command::Document(Document::Create {
             model,
             name,
@@ -1208,49 +1202,9 @@ async fn run(
         Command::Channels => json!(sync.channels().await?),
         Command::Backup { path } => backup::save(runtime, attachments, &path).await?,
         Command::Processors(command) => command.run(r).await?,
-        Command::Rebuild => json!({"rebuilt":r.rebuild_all().await?}),
-        Command::Compact => compact(r).await?,
         _ => anyhow::bail!("command requires a different runtime"),
     };
     Ok(value)
-}
-
-async fn compact(reactor: &Reactor) -> Result<Value> {
-    let changed = reactor.compact(|| false).await?;
-    // The database gives free space back in steps of limited length.
-    let mut size: Option<(u64, u64)> = None;
-    let mut message = "";
-    let mut busy = 0;
-    loop {
-        match reactor.store().reclaim(10_000).await? {
-            Reclaim::Busy if busy < 5 => {
-                busy += 1;
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            Reclaim::Busy => {
-                message = "The database was busy, so its files may still hold free space. Run the command again.";
-                break;
-            }
-            Reclaim::Unsupported(reason) => {
-                message = reason;
-                break;
-            }
-            Reclaim::Done { before, after, .. } => {
-                size = Some((size.map_or(before, |(first, _)| first), after));
-                if after >= before {
-                    break;
-                }
-            }
-        }
-    }
-    let mut result = json!(changed);
-    if let Some((before, after)) = size {
-        result["bytes"] = json!({"before":before,"after":after});
-    }
-    if !message.is_empty() {
-        result["message"] = json!(message);
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

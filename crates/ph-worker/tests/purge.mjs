@@ -105,7 +105,7 @@ await renown(async (url, address, _, { first }) => {
         if (kill > 1) await hidden();
         // The page that does not end can begin before the answer leaves.
         const opened = host.text("/test/purge").catch(() => {});
-        await until("a page of the purge", () => host.count("purge stopped"));
+        await until("a page of the purge", () => host.count("page stopped"));
         await host.server.stop();
         await opened;
         const now = left(host, id);
