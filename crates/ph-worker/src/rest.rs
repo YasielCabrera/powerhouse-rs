@@ -55,7 +55,11 @@ mod platform {
     use anyhow::{Context, Result};
     use ph_rt::time::{Duration, Instant, sleep};
     use ph_sdk::Reactor;
-    use ph_store::embedded::{Cell, EmbeddedStore, Param, Sql};
+    use ph_store::{
+        Space, Store,
+        embedded::{Cell, EmbeddedStore, Param, Sql},
+    };
+    use ph_store_object::ObjectDatabase;
     use ph_switchboard::{Number, Reports, Totals};
     use serde::{Deserialize, Serialize};
     use std::{
@@ -64,10 +68,6 @@ mod platform {
     };
     use tokio::sync::Notify;
 
-    /// The platform refuses to write more.
-    const LIMIT: u64 = 10_000_000_000;
-    /// `/ready` tells about the size from here on.
-    const HIGH: u64 = LIMIT / 10 * 7;
     /// How often the counters are written while the object works.
     const KEEP: Duration = Duration::from_secs(60);
 
@@ -154,7 +154,7 @@ mod platform {
                     "powerhouse_database_limit_bytes",
                     "The largest size that the platform allows",
                     false,
-                    LIMIT as f64,
+                    ObjectDatabase::LIMIT as f64,
                 ),
                 number(
                     "powerhouse_database_rows_written",
@@ -219,13 +219,23 @@ mod platform {
 
     /// A line for `/ready` when the database is nearly full.
     pub fn limit_notice(store: &EmbeddedStore<Armed>) -> Option<String> {
-        let size = store.sql().database.size();
+        let space = store.space()?;
         let gigabytes = |bytes| bytes as f64 / 1e9;
-        (size >= HIGH).then(|| {
+        space.is_over(Space::HIGH).then(|| {
+            let full = match space.is_over(Space::FULL) {
+                true => ", so it takes no new documents",
+                false => "",
+            };
+            let bucket = match store.segments() {
+                Some(_) => "",
+                None => {
+                    " The deployment has no R2 bucket with the binding PH_ATTACHMENTS, so all old operations stay in the database. Add one, and they move there."
+                }
+            };
             format!(
-                "the database has {:.1} GB, and the platform allows {:.0} GB. Remove documents, or use another PH_SWITCHBOARD_NAME for new ones",
-                gigabytes(size),
-                gigabytes(LIMIT),
+                "the database has {:.1} GB, and the platform allows {:.0} GB{full}.{bucket} Erase documents, or use another PH_SWITCHBOARD_NAME for new ones",
+                gigabytes(space.used),
+                gigabytes(space.limit),
             )
         })
     }

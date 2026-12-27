@@ -210,7 +210,21 @@ The platform permits 10 GB for the database of an object. **A Worker with the bu
 
 In our test, 100,000 operations needed 117 MB in the database. After 90,000 of them had moved, it had 13 MB, and the files had 44 MB. The space is free at once: the platform counts only the pages that the database uses.
 
-A Worker without a bucket keeps everything in its database.
+A Worker without a bucket keeps everything in its database. If you add the bucket later, its old operations move there then.
+
+### A database that is nearly full
+
+| Size | What the server does |
+| --- | --- |
+| From 7 GB | `/ready` still answers with 200, and its text has the size. Each start of the object writes the same line to the log. Without a bucket, the line says that all old operations stay in the database |
+| From 9.5 GB | The server takes no new documents. The request fails with `StoreFullError`, whose text says what to do. The documents that are there can still change. A new document from a peer waits as a [dead letter](operations.md#repair-one-document-of-a-channel). A drive of the settings that does not exist yet is left out, with a warning in the log, and the next start with room creates it |
+| 10 GB | The platform refuses every write, also edits |
+
+To make room, [erase documents](#analytics-privacy-and-the-ai-gateway) that nobody needs. A deleted document still has its whole history, so only an erasure gives its space back. Give new documents to another server, with another `PH_SWITCHBOARD_NAME`.
+
+**The documents of peers that wait need space too.** Their operations are in the database, so a peer that sends many new documents can still fill it up to 10 GB. Make room soon.
+
+When there is room again, each start of the object tries all waiting documents. To do it at once, use `syncResetChannel`, or `syncRequeueDeadLetter` for one of them. A channel lists only 100 dead letters, but more documents can wait.
 
 ### Attachments
 
@@ -325,7 +339,7 @@ These values exist only here:
 | `powerhouse_alarm_delay_seconds` | How late the last alarm came |
 | `powerhouse_careful` | 1 while the server is [careful](#work-that-ends-the-server) |
 
-**From 7 GB on, `/ready` has a line about the size of the database**, and still answers 200. A full database takes no more edits.
+**From 7 GB on, `/ready` has a line about the size of the database**, and still answers 200. [A database that is nearly full](#a-database-that-is-nearly-full) has the later steps.
 
 **Metrics and traces go to an OpenTelemetry collector** if `telemetry` is in the settings, and error reports go to Sentry if `SENTRY_DSN` is set. They have the [settings and the content](operations.md#metrics-traces-and-error-reports) of a native server, with these differences:
 

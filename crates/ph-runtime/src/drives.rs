@@ -7,6 +7,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ph_sdk::Client;
 use ph_store::{Commit, Store};
 use ph_system_models::{DRIVE, document_drive::ID};
+use ph_wire::Fault;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, io::ErrorKind, path::Path, sync::Arc};
@@ -143,7 +144,13 @@ impl Config {
     pub(crate) async fn provision(&self, client: &Client) -> Result<DriveReport> {
         let mut report = DriveReport::default();
         for drive in &self.drives {
-            drive.seed(client, &mut report).await?;
+            match drive.seed(client, &mut report).await {
+                // The server has to start, because somebody must make room.
+                Err(error) if Fault::STORE_FULL.caused(&error) => {
+                    tracing::warn!(slug = %drive.slug, "the declared drive does not exist yet: {error}");
+                }
+                done => done?,
+            }
         }
         Ok(report)
     }

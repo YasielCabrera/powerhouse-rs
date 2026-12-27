@@ -1,8 +1,8 @@
 //! What a store cannot keep. New writes are checked at admission. A job that
 //! the store refuses later fails, because it would be refused each time.
-use crate::{Action, Operation};
+use crate::{Action, DocumentKey, Operation, Reactor};
 use anyhow::Result;
-use ph_store::{MAX_JSON_DEPTH, StoreError};
+use ph_store::{MAX_JSON_DEPTH, Space, StoreError};
 use ph_wire::{AUTH, DOCUMENT, Fault, validate_name};
 use serde_json::Value;
 
@@ -50,6 +50,33 @@ pub(crate) fn check_done(op: &Operation) -> Result<(), StoreError> {
     Err(StoreError::Invalid(format!(
         "a record can have {MAX_JSON_DEPTH} levels of lists and objects"
     )))
+}
+
+impl Reactor {
+    /// Refuse a new document when the store is nearly full. The other ones can
+    /// still change, and an erasure can still make room.
+    pub(crate) async fn check_space(&self, key: &DocumentKey, actions: &[Action]) -> Result<()> {
+        let mut kinds = actions.iter().map(|action| action.kind.as_str());
+        if !kinds.any(|kind| kind == "CREATE_DOCUMENT") {
+            return Ok(());
+        }
+        let space = self.store().space();
+        let Some(space) = space.filter(|space| space.is_over(Space::FULL)) else {
+            return Ok(());
+        };
+        // It is no new one, or a peer sends its beginning again.
+        if self.head(key).await?.1.is_some() {
+            return Ok(());
+        }
+        let gigabytes = |bytes| bytes as f64 / 1e9;
+        Err(Fault::STORE_FULL
+            .because(format!(
+                "this server takes no new documents, because its database has {:.1} of {:.0} GB. Its operator has to erase documents or give new ones another server",
+                gigabytes(space.used),
+                gigabytes(space.limit),
+            ))
+            .into())
+    }
 }
 
 /// Refuse a new write that no job could store, or that no TypeScript peer

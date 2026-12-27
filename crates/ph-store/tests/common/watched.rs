@@ -346,6 +346,9 @@ impl Store for Watched {
         self.written.fetch_add(written, SeqCst);
         Ok(receipt)
     }
+    fn space(&self) -> Option<ph_store::Space> {
+        self.inner.space()
+    }
     fn segments(&self) -> Option<&dyn ph_store::segments::Segments> {
         self.inner.segments()
     }

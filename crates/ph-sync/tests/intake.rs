@@ -4,10 +4,13 @@ use async_trait::async_trait;
 use ph_reactor::Config;
 use ph_sdk::{Action, Client, DocumentKey, Reactor, Subject};
 use ph_store::{
-    Commit, Entry, Event, Keys, MemoryStore, Receipt, Record, Snapshot, Store, StoreError, Stream,
-    Visitor,
+    Commit, Entry, Event, Keys, MemoryStore, Receipt, Record, Snapshot, Space, Store, StoreError,
+    Stream, Visitor,
 };
-use ph_sync::{Access, Channel, Envelope, Place, Poll, Remote, Role, Row, Rows, SyncManager};
+use ph_sync::{
+    Access, Channel, Envelope, Place, Poll, Remote, Repair, Role, Row, Rows, SyncManager,
+};
+use ph_wire::Fault;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -279,6 +282,8 @@ struct Faulty {
     inner: MemoryStore,
     fails: AtomicUsize,
     pages: AtomicUsize,
+    /// How often somebody asked for the waiting rows.
+    retries: AtomicUsize,
 }
 const NOTHING: usize = 0;
 /// The third page of a push.
@@ -287,12 +292,22 @@ const PAGE: usize = 1;
 const OPERATIONS: usize = 2;
 /// The state of a channel.
 const CHANNELS: usize = 3;
+/// Nothing fails, but the database is nearly full.
+const FULL: usize = 4;
 type Answer<T> = std::result::Result<T, StoreError>;
 fn lost<T>() -> Answer<T> {
     Err(StoreError::Backend("connection refused".into()))
 }
 #[async_trait]
 impl Store for Faulty {
+    fn space(&self) -> Option<Space> {
+        let used = if self.fails.load(SeqCst) == FULL {
+            95
+        } else {
+            94
+        };
+        Some(Space { used, limit: 100 })
+    }
     async fn get(&self, namespace: &str, key: &str) -> Answer<Record> {
         if self.fails.load(SeqCst) == CHANNELS && namespace.starts_with("sync.") {
             return lost();
@@ -306,6 +321,9 @@ impl Store for Faulty {
         after: Option<&str>,
         limit: u32,
     ) -> Answer<Vec<Entry>> {
+        if namespace == "sync.quarantine" {
+            self.retries.fetch_add(1, SeqCst);
+        }
         self.inner.scan(namespace, prefix, after, limit).await
     }
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Answer<()> {
@@ -448,5 +466,53 @@ async fn an_accepted_push_keeps_its_permission() -> Result<()> {
     access.0.store(true, SeqCst);
     while steps.apply_step().await?.is_some() {}
     assert_eq!(count(&host, &keys).await?, rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_full_store_takes_no_new_documents() -> Result<()> {
+    let (store, host, sync) = faulty().await?;
+    let (keys, push) = edits().await?;
+    let peer = sync.peer(Subject::default());
+    // The first envelope of the first document.
+    let known = push[8..].to_vec();
+    assert!(ph_sync::Transport::push(&peer, known, None).await?);
+    while sync.apply_step().await?.is_some() {}
+
+    store.fails.store(FULL, SeqCst);
+    let error = host.create_named(ph_examples::SPRINT, "New").await;
+    let error = error.expect_err("a new document");
+    assert!(Fault::STORE_FULL.caused(&error), "{error:#}");
+    host.execute(
+        &keys[0],
+        vec![Action::new("SET_GOAL", json!({"goal":"mine"}))],
+    )
+    .await?
+    .written()
+    .await?;
+
+    // The other documents go on, and the new ones of a peer wait.
+    let rows: usize = push.iter().map(|envelope| envelope.rows().len()).sum();
+    ph_sync::Transport::push(&peer, push, None).await?;
+    while sync.apply_step().await?.is_some() {}
+    assert!(count(&host, &keys[..1]).await? > rows / 3);
+    assert_eq!(count(&host, &keys[1..]).await?, 0);
+    let letters = sync.load(Role::Serve, CHANNEL).await?.dead_letters;
+    assert_eq!(letters.len(), 2);
+    for letter in &letters {
+        assert!(letter.error.contains("StoreFullError"), "{}", letter.error);
+    }
+
+    // A start does not try them again before there is room.
+    let start = || SyncManager::new(host.reactor().clone()).with_steps();
+    store.retries.store(0, SeqCst);
+    assert_eq!(start().recover_channels().await?, 0);
+    assert_eq!(store.retries.load(SeqCst), 0);
+    store.fails.store(NOTHING, SeqCst);
+    let retry = Repair::Retry(&letters[0].job_id);
+    sync.repair(Role::Serve, CHANNEL, retry).await?;
+    assert_eq!(count(&host, &keys[1..]).await?, rows / 3);
+    assert_eq!(start().recover_channels().await?, 1);
+    assert_eq!(count(&host, &keys[1..]).await?, rows / 3 * 2);
     Ok(())
 }

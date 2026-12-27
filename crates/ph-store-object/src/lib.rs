@@ -14,7 +14,7 @@
 
 use js_sys::Array;
 use ph_store::{
-    Result, StoreError,
+    Result, Space, StoreError,
     embedded::{Cell, EmbeddedStore, Param, Sql},
 };
 use send_wrapper::SendWrapper;
@@ -92,6 +92,9 @@ impl ObjectDatabase {
             written: AtomicU64::new(0),
         }
     }
+    /// The platform refuses to write more into one database.
+    pub const LIMIT: u64 = 10_000_000_000;
+
     /// The bytes of the database, which the platform limits.
     pub fn size(&self) -> u64 {
         self.sql.database_size() as u64
@@ -148,6 +151,12 @@ impl Sql for ObjectDatabase {
         });
         result?;
         done.map_err(failed)
+    }
+    fn space(&self) -> Option<Space> {
+        Some(Space {
+            used: self.size(),
+            limit: Self::LIMIT,
+        })
     }
     fn now_ms(&self) -> u64 {
         js_sys::Date::now() as u64

@@ -622,6 +622,9 @@ async fn open(
     parts.recovery = Some(RECOVERY);
     parts.output = OUTPUT;
     parts.reports = Some(reports.clone());
+    if let Some(notice) = limit_notice(&store) {
+        tracing::warn!("{notice}");
+    }
     let full = store.clone();
     parts.notice = Some(Arc::new(move || {
         std::future::ready(limit_notice(&full)).boxed()
