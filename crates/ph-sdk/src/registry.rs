@@ -16,6 +16,9 @@ const CURRENT: &str = "current";
 /// The operations or documents that a limited check has in memory at once. It
 /// runs while an app opens its window, so this comes on top of all the rest.
 const BESIDE: u32 = 128;
+/// The same in WebAssembly, where the memory is small and one operation can have
+/// megabytes. Many small pages cost little if the store answers without a wait.
+const FEW: u32 = 4;
 
 /// A document type and a version. Version 0 stands for any version, for a
 /// document that was created and never initialized.
@@ -122,8 +125,11 @@ impl Used {
     /// can be more.
     async fn read(&mut self, store: &dyn Store, limit: Option<u32>) -> Result<bool> {
         let mut left = limit;
+        let few = store.at_once().filter(|_| cfg!(target_arch = "wasm32"));
+        let few = few.map(|_| FEW);
         loop {
             let page = left.map_or(1024, |left| left.min(BESIDE));
+            let page = page.min(few.unwrap_or(page));
             let items = store.feed(self.through, page).await?;
             let done = items.len() < page as usize;
             for item in items {
