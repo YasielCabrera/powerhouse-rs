@@ -48,6 +48,8 @@ const FILE: &str = "ph-file";
 /// Bytes of a removed file stay for this time, because the platform can take
 /// the database back to any moment of the last 30 days.
 const KEPT_DAYS: u32 = 35;
+/// Nobody can remove a document from this recovery of the platform.
+const RECOVERY: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The longest step of a workflow. An alarm keeps the object awake for it, and
 /// the platform can end the object at any time.
 const STEP: Duration = Duration::from_secs(10 * 60);
@@ -479,6 +481,7 @@ async fn open(
         service
     });
     parts.step_limit = Some(STEP);
+    parts.recovery = Some(RECOVERY);
     let waits = host.clone();
     parts.wake = Some(Arc::new(move || waits.wake()));
     parts.large = Some(Large::new(Arc::new(bodies::Table::open(store.clone())?)));

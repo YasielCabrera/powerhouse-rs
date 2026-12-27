@@ -178,8 +178,18 @@ The bytes of a file are in an R2 bucket, and everything else about it is in the 
 - The server copies files to and from native servers and other Workers, in both directions.
 - The attachment client of TypeScript downloads with signed links. As on a native server, these need the secret `PH_ATTACHMENT_URL_SIGNING_SECRET`.
 - **The bytes of a removed file stay for 35 days**, because you can take the database of an object back to any moment of the last 30 days. Then its files are still there. Once a day the server compares the bucket with its database and deletes files that are older than 35 days and that it does not know.
-- **The erasure of a document deletes its files at once**, if no other document uses them. If you take the database back to a moment before the erasure, the document returns without these files.
+- **The erasure of a document deletes its files at once**, if no other document uses them. If you take the database back to a moment [before the erasure](#analytics-privacy-and-the-ai-gateway), the document returns without these files. Erase it again.
 - Each object has its own folders in the bucket, `files/<id of the object>/` and `packages/<id of the object>/`, so several can share one. Do not write into these folders, and set no lifecycle rule for them.
+
+### Analytics, privacy and the AI gateway
+
+They have the settings and the rights of a native server. Three things are special here:
+
+- **An erasure goes in small steps.** The document, its history and its files are gone for everybody at once. Background work then deletes the operations, 500 in one transaction, and goes on at the same place if the object ends, at most a minute later. See [erase documents](operations.md#erase-documents).
+- **The recovery of the platform still has an erased document for 30 days.** You can take the database back to any moment of this time, and nobody can remove one document from that. The field `recoverableUntil` of `erasureRequest` has the time after which no copy is left. Name this time when you answer a request of a person.
+- **`ai.demoKeyFile` is refused**, because a Worker has no files. Put the key into a secret, and its name into `ai.demoKeyEnv`.
+
+`privacy` needs the secret `PH_PRIVACY_DEPLOYMENT_SECRET`, and `ai` needs `PH_WORKFLOWS_SECRETS_MASTER_KEY`. `ph-rs cloud deploy` asks for the secrets that your settings need.
 
 ### Subscriptions while the object sleeps
 

@@ -83,6 +83,7 @@ impl Services<'_> {
             wake,
             step_limit,
             large,
+            recovery,
             setup,
         } = parts;
         ensure!(
@@ -116,6 +117,7 @@ impl Services<'_> {
             wake,
             step_limit,
             large,
+            recovery,
             connects: true,
             #[cfg(feature = "native")]
             files: false,
@@ -594,6 +596,7 @@ impl Installation {
                 ph_privacy::Secret::new(secret)?,
                 options.clone(),
             )?;
+            let service = service.with_recovery(place.recovery);
             builder.mount(Arc::new(service.clone()))?;
             tasks.push(Arc::new(service));
         }
