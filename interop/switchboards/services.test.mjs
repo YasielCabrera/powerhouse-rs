@@ -6,7 +6,7 @@ import { globSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import { until } from "../target.mjs";
-import { SECRETS, SETTINGS } from "./settings.mjs";
+import { SECRETS, settings } from "./settings.mjs";
 
 const KEY = "sk-or-v1-0123456789abcdef";
 /** The first piece of an answer. The other one is a long one of its own. */
@@ -75,7 +75,11 @@ export const tests = [
   ],
   [
     "An erasure removes a document, its history and its file",
-    { own: true },
+    {
+      own: true,
+      not: "fleet",
+      because: "The start is also refused with `privacy`",
+    },
     async ({ kind, server }) => {
       const data = Buffer.from(`A file of ${Math.random()}`);
       const hash = createHash("sha256").update(data).digest("hex");
@@ -163,7 +167,7 @@ export const tests = [
   [
     "An AI answer arrives in pieces, with the demo key of a secret",
     { own: true },
-    async ({ start }) => {
+    async ({ kind, start }) => {
       const service = await provider();
       try {
         const ai = {
@@ -171,7 +175,7 @@ export const tests = [
           defaultModel: "test/model",
           demoKeyEnv: "DEMO_KEY",
         };
-        const { authorization, node } = SETTINGS;
+        const { authorization, node } = settings(kind);
         const server = await start(
           { authorization, node, ai },
           { secrets: { ...SECRETS, DEMO_KEY: KEY } },

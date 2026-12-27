@@ -1,16 +1,18 @@
 // The behavior that a Switchboard has on each host, as one list of tests with
 // only HTTP and WebSocket. The files of the folder `switchboards` have them.
-//   node interop/switchboards.mjs --kind native|worker [part of a name]
+//   node interop/switchboards.mjs --kind native|worker|fleet [part of a name]
+//     [--pooler pgbouncer|stand-in]   between a fleet and its PostgreSQL
 //   PH_TOKEN=... node interop/switchboards.mjs --kind url --url http://...
 // Each file exports `tests`: a name, options and the test. The options are
 // - `own`: it needs a server of its own or a second account.
 // - `only` and `because`: the one host that it is for, and the difference.
+// - `not` and `because`: the one host that it is not for, and the difference.
 import assert from "node:assert/strict";
 import { globSync } from "node:fs";
 import { basename } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
-import { SETTINGS, SECRETS } from "./switchboards/settings.mjs";
+import { SECRETS, settings } from "./switchboards/settings.mjs";
 import { allowed } from "./switchboards/differences.mjs";
 import { start } from "./target.mjs";
 
@@ -19,9 +21,14 @@ const { values, positionals } = parseArgs({
   options: {
     kind: { type: "string" },
     url: { type: "string" },
+    pooler: { type: "string" },
   },
 });
 const { kind, url } = values;
+if (values.pooler) {
+  assert.equal(kind, "fleet", "only a fleet has a pooler");
+  process.env.PH_TEST_POOLER = values.pooler;
+}
 const folder = fileURLToPath(new URL("switchboards/", import.meta.url));
 const failures = [];
 let [passed, skipped] = [0, 0];
@@ -49,20 +56,21 @@ const server = await start({
   kind,
   url,
   token: process.env.PH_TOKEN,
-  settings: SETTINGS,
+  settings: settings(kind),
   secrets: SECRETS,
 });
-const run = async (name, { only, because, own }, test) => {
-  // This counts for both hosts, so a wrong reason is never seen on only one.
-  if (only) {
-    assert(["native", "worker"].includes(only), `no host is ${only}`);
+const run = async (name, { only, not, because, own }, test) => {
+  // This counts for all hosts, so a wrong reason is never seen on only one.
+  for (const host of [only, not].filter(Boolean)) {
+    const hosts = ["native", "worker", "fleet"];
+    assert(hosts.includes(host), `no host is ${host}`);
     allowed(because);
   }
   if (positionals.length && !positionals.some((part) => name.includes(part)))
     return;
   const unable =
     kind === "url" && own && "it needs more than this server and a token";
-  if (unable || (only && only !== kind)) {
+  if (unable || (only && only !== kind) || not === kind) {
     skipped++;
     return console.log(`skip ${name}: ${unable || because}`);
   }
@@ -98,9 +106,11 @@ const run = async (name, { only, because, own }, test) => {
 try {
   const files = globSync("*.test.mjs", { cwd: folder }).sort();
   assert(files.length, "there are no tests");
-  // The tests of one file run in order. The files share the server.
-  await Promise.all(
-    files.map(async (file) => {
+  // The tests of one file run in order. The files share the server. A fleet of
+  // a test has four processes, so only some of the files run at the same time.
+  const lanes = kind === "fleet" ? 3 : files.length;
+  const lane = async () => {
+    for (let file; (file = files.shift());) {
       const { tests } = await import(`./switchboards/${file}`);
       for (const [name, options, test] of tests)
         await run(
@@ -111,8 +121,9 @@ try {
           failures.push(name);
           console.log(`FAIL ${name}`, error);
         });
-    }),
-  );
+    }
+  };
+  await Promise.all(Array.from({ length: lanes }, lane));
 } finally {
   await server.close();
 }

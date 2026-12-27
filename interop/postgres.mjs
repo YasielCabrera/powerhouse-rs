@@ -22,7 +22,7 @@ function tool(name) {
 }
 
 /** A port that nobody has now. */
-async function free() {
+export async function free() {
   const server = createServer();
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   const { port } = server.address();
@@ -37,17 +37,18 @@ export class Postgres {
   #log = "";
   #admin;
 
-  static async start() {
+  /** `more` has settings of the server. */
+  static async start(more = {}) {
     const server = new Postgres();
     try {
-      await server.#start();
+      await server.#start(more);
     } catch (error) {
       await server.stop();
       throw error;
     }
     return server;
   }
-  async #start() {
+  async #start(more) {
     const data = join(this.#folder, "data");
     const password = join(this.#folder, "password");
     writeFileSync(password, this.#password, { mode: 0o600 });
@@ -67,6 +68,7 @@ export class Postgres {
       port: this.port,
       unix_socket_directories: "",
       fsync: "off",
+      ...more,
     };
     const given = Object.entries(settings).flatMap(([name, value]) => [
       "-c",
@@ -96,8 +98,11 @@ export class Postgres {
     }
   }
   /** The address for this role, which has the password of the server. */
-  url(role = "postgres", database = "postgres") {
-    return `postgres://${role}:${this.#password}@127.0.0.1:${this.port}/${database}?sslmode=disable`;
+  url(role = "postgres", database = "postgres", port = this.port) {
+    return `postgres://${role}:${this.#password}@127.0.0.1:${port}/${database}?sslmode=disable`;
+  }
+  get password() {
+    return this.#password;
   }
   /** Runs SQL as the superuser, and gives the rows. */
   async query(text, values) {

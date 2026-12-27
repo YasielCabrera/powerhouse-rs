@@ -1,5 +1,6 @@
 // One Switchboard for a test, on each host that this repository has: the native
-// program, the Worker in workerd, or a server that runs already. A test sees
+// program, several of them with one store (fleet.mjs), the Worker in workerd, or
+// a server that runs already. A test sees
 // only its address, a token and how to end it, so it runs against all of them.
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -117,6 +118,11 @@ export class Target {
     this.people?.close();
     rmSync(this.disk, { recursive: true, force: true, maxRetries: 10 });
   }
+  /** Runs a check on each server behind the address, until it passes there. An
+   * installed package can come later to the others. */
+  async everywhere(check) {
+    await check(this);
+  }
   /** Whether the first start already has this package. */
   include() {
     return false;
@@ -216,52 +222,64 @@ export class Target {
   }
 }
 
+/** Starts the program `ph-switchboard` in this folder, with these settings and
+ * variables. */
+export async function program(folder, settings, variables) {
+  mkdirSync(folder, { recursive: true });
+  const file = join(folder, "settings.json");
+  writeFileSync(file, JSON.stringify(settings));
+  const child = spawn(
+    join(root, "target/debug/ph-switchboard"),
+    ["--config", file],
+    {
+      cwd: folder,
+      env: { ...process.env, ...variables },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    },
+  );
+  let log = "";
+  child.stderr.on("data", (data) => (log += data));
+  const end = () => child.kill("SIGKILL");
+  process.once("exit", end);
+  const exit = once(child, "close").finally(() => process.off("exit", end));
+  const late = setTimeout(end, 60_000);
+  const line = await Promise.race([
+    once(createInterface({ input: child.stdout }), "line"),
+    exit.then(() => {
+      throw Error(`the native server ended: ${log.slice(-3000)}`);
+    }),
+  ]).finally(() => clearTimeout(late));
+  const { url, status } = JSON.parse(line[0]);
+  const leave = (signal) => async () => {
+    child.kill(signal);
+    await exit;
+  };
+  const graphs = status.subgraphs;
+  return { url, graphs, log: () => log, kill: leave("SIGKILL"), stop: leave() };
+}
+
 /** The program `ph-switchboard` with a folder of its own. */
 export class Native extends Target {
   /** The packages that its operator approved. */
   catalog = [];
   /** The routes of its GraphQL schemas, which only its output tells. */
   graphs;
-  async launch() {
-    const file = join(this.disk, "settings.json");
+  /** All settings of the program. */
+  complete() {
     const { node, server, ...rest } = this.settings;
     // A start after a kill waits for the end of the lease.
     const own = { dataDir: "data", leaseMs: 3000, catalog: this.catalog };
-    const settings = {
+    return {
       node: { ...node, ...own },
       server: { ...server, port: this.port ?? 0 },
       ...rest,
     };
-    writeFileSync(file, JSON.stringify(settings));
-    const child = spawn(
-      join(root, "target/debug/ph-switchboard"),
-      ["--config", file],
-      {
-        cwd: this.disk,
-        env: { ...process.env, ...this.secrets },
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
-    let log = "";
-    child.stderr.on("data", (data) => (log += data));
-    const end = () => child.kill("SIGKILL");
-    process.once("exit", end);
-    const exit = once(child, "close").finally(() => process.off("exit", end));
-    const late = setTimeout(end, 60_000);
-    const line = await Promise.race([
-      once(createInterface({ input: child.stdout }), "line"),
-      exit.then(() => {
-        throw Error(`the native server ended: ${log.slice(-3000)}`);
-      }),
-    ]).finally(() => clearTimeout(late));
-    const { url, status } = JSON.parse(line[0]);
-    this.graphs = status.subgraphs;
-    const leave = (signal) => async () => {
-      child.kill(signal);
-      await exit;
-    };
-    return { url, log: () => log, kill: leave("SIGKILL"), stop: leave() };
+  }
+  async launch() {
+    const server = await program(this.disk, this.complete(), this.secrets);
+    this.graphs = server.graphs;
+    return server;
   }
   /** Writes the files of a package to the disk and gives its manifest. */
   keep({ digest, files }) {
@@ -423,14 +441,19 @@ export async function renown(run) {
   }
 }
 
-const HOSTS = { native: Native, worker: Worker };
+/** The hosts of a test. A fleet needs PostgreSQL, so only its tests load it. */
+const HOSTS = {
+  native: () => Native,
+  worker: () => Worker,
+  fleet: async () => (await import("./fleet.mjs")).Fleet,
+};
 /**
  * Starts a server and signs in as its administrator. `token` of the target is
  * the one of this account, and each request has it if it names no other.
  * `people.second` is an account without rights.
  *
- * - `kind`: `native`, `worker`, or `url` for a server that runs at `url`
- *   already and accepts `token`.
+ * - `kind`: `native`, `worker`, `fleet`, or `url` for a server that runs at
+ *   `url` already and accepts `token`.
  * - `settings`: the settings of a native server. The sign-in is added.
  * - `packages`: packages of archive.mjs, which the administrator installs.
  * - `internet`: the port of a server that plays the services of pieces.
@@ -450,7 +473,7 @@ export async function start({
     token &&= `Bearer ${token}`;
   } else {
     if (!HOSTS[kind])
-      throw Error(`A server is native, worker or url, and not ${kind}`);
+      throw Error(`A server is native, worker, fleet or url, and not ${kind}`);
     const people = await accounts();
     const { node, authorization, ...rest } = settings;
     const signedIn = {
@@ -466,7 +489,8 @@ export async function start({
         ...authorization,
       },
     };
-    target = new HOSTS[kind](signedIn, secrets);
+    const Host = await HOSTS[kind]();
+    target = new Host(signedIn, secrets);
     target.people = people;
     if (internet) target.meet(internet);
     token = await people.first.token(3600);
