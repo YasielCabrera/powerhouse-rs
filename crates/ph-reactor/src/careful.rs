@@ -406,6 +406,17 @@ impl Reactor {
         careful.leave(store, &work).await?;
         Ok(answer)
     }
+    /// Run work that a duty began and that goes on in a task of its own. If this
+    /// ends the program while [`watch_duty`](Self::watch_duty) waits for it, the
+    /// duty is to blame.
+    pub async fn watch_rest<T>(&self, name: &str, work: impl Future<Output = T>) -> T {
+        let Some(careful) = &self.0.careful else {
+            return work.await;
+        };
+        let duty = Work::Duty(name.into());
+        let began = || careful.state().running.contains(&duty).then(|| duty.name());
+        careful.watch(began, work).await
+    }
     /// The duties that this start set aside. Each is told once.
     pub fn take_set_aside(&self) -> Vec<String> {
         let careful = self.0.careful.as_ref();

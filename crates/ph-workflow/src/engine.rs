@@ -170,6 +170,7 @@ pub struct Engine {
     pub(crate) wake: Arc<Notify>,
     pub(crate) sources_wake: Arc<Notify>,
     pub(crate) states: crate::watching::States,
+    pub(crate) around: Option<Around>,
     /// The longest time for one attempt of a step.
     pub(crate) step_limit: Duration,
     pub(crate) changes: Changes,
@@ -188,6 +189,13 @@ pub struct Engine {
     pub(crate) ending: CancellationToken,
 }
 pub struct Builder(pub(crate) Engine, Option<ph_api::Host>);
+/// The task that executes a run, see [`Builder::around_runs`].
+#[cfg(not(target_arch = "wasm32"))]
+pub type Drive = futures::future::BoxFuture<'static, ()>;
+/// The task that executes a run, see [`Builder::around_runs`].
+#[cfg(target_arch = "wasm32")]
+pub type Drive = futures::future::LocalBoxFuture<'static, ()>;
+pub(crate) type Around = Arc<dyn Fn(Drive) -> Drive + Send + Sync>;
 impl Builder {
     pub fn new(store: Arc<dyn Store>) -> Self {
         let engine = Engine {
@@ -205,6 +213,7 @@ impl Builder {
             wake: Arc::new(Notify::new()),
             sources_wake: Arc::new(Notify::new()),
             states: Default::default(),
+            around: None,
             step_limit: crate::pieces::MAX_TIMEOUT,
             changes: Changes::default(),
             files: None,
@@ -239,6 +248,12 @@ impl Builder {
     /// runs the engine only at certain times, and it must not wait itself.
     pub fn on_wait(mut self, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.0.states.on_wait = Some(wake);
+        self
+    }
+    /// Put something around the task of each run, for example to know what ran
+    /// when the program ended.
+    pub fn around_runs(mut self, around: impl Fn(Drive) -> Drive + Send + Sync + 'static) -> Self {
+        self.0.around = Some(Arc::new(around));
         self
     }
     /// The longest time for one attempt of a step on this host, whatever the
