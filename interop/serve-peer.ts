@@ -10,7 +10,7 @@ import {
 } from "graphql";
 import { WebSocket } from "ws";
 import { hashDocumentStateForScope } from "document-model";
-import { agree } from "./histories.mjs";
+import { agree } from "./histories.ts";
 import { startConnect } from "./server.ts";
 import { Sprint } from "./sprint.ts";
 import { operations } from "./target.mjs";
@@ -182,7 +182,9 @@ async function serves(name: string, start: () => Promise<Hub>) {
     await close();
   }
 }
-await Promise.all([
+const ends = await Promise.allSettled([
   serves("Rust Switchboard", native),
   serves("Worker", hosted),
 ]);
+const failed = ends.filter((end) => end.status === "rejected");
+if (failed.length) throw new AggregateError(failed.map((end) => end.reason));

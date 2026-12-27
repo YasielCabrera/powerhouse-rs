@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { hashDocumentStateForScope } from "document-model";
-import { agree } from "./histories.mjs";
+import { agree } from "./histories.ts";
 
 export async function until(fn, label, ms = 16000) {
   const deadline = Date.now() + ms;

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { createServer, request } from "node:http";
 import { once } from "node:events";
 import assert from "node:assert/strict";
-import { agree } from "../../../../interop/histories.mjs";
+import { agree } from "../../../../interop/histories.ts";
 import { rust, until } from "../../../../interop/mesh-peer.mjs";
 import { worker as hosted } from "../../../../interop/worker-peer.mjs";
 import { hashDocumentStateForScope } from "document-model";

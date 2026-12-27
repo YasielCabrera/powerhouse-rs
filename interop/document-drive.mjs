@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { inspectDocumentModelDefinition } from "document-model";
 import { loadRustModel } from "../crates/ph-model-wasm/js/model.mjs";
+import { agree } from "./histories.ts";
 import { startServer } from "./server.ts";
 import { rust, snapshot, until } from "./mesh-peer.mjs";
 const model = loadRustModel(
@@ -97,6 +98,7 @@ try {
       actual.sharedOperations.toSorted(),
       expected.operations.toSorted(),
     );
+    await agree(drive, ts, node);
   };
   await until(compare, "same code-first drive state");
   let onServer = (await ts.read.get(drive)).state;

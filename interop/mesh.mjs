@@ -9,7 +9,7 @@ import { findPurged } from "@powerhousedao/reactor";
 import { startServer, startConnect } from "./server.ts";
 import { Sprint } from "./sprint.ts";
 
-import { agree } from "./histories.mjs";
+import { agree } from "./histories.ts";
 import { until, rust, snapshot, equivalent } from "./mesh-peer.mjs";
 const HOSTS = {
   native: (ts, did) => rust(did),
@@ -244,6 +244,45 @@ async function relays(kind, hub) {
     if (errors.length) throw new AggregateError(errors, "mesh shutdown");
   }
 }
+/** The object of a Worker sleeps between two exchanges with TypeScript. */
+async function sleeper() {
+  const ts = await startServer();
+  let relay;
+  try {
+    const { worker } = await import("./worker-peer.mjs");
+    const { url, driveId: drive } = ts;
+    const peers = [{ id: "upstream", url, drive, intervalMs: 100 }];
+    relay = await worker({ peers });
+    const id = (await ts.create("lab/sprint")).header.id;
+    const goal = async (text) =>
+      (
+        await ts.write.execute(id, "main", [
+          Sprint.actions.setGoal({ goal: text }),
+        ])
+      ).readable;
+    await goal("Before the sleep");
+    // Without changes, the next exchange can take up to a minute.
+    await until(() => equivalent(ts, relay, id), "the first exchange", 70_000);
+    await relay.sleep();
+    await goal("After the sleep");
+    await relay.apply(id, "ADD_TASK", { id: "late", title: "Late" });
+    await until(() => equivalent(ts, relay, id), "after the sleep", 70_000);
+    const { goal: last, tasks } = (await relay.get(id)).state;
+    assert.deepEqual([last, tasks.length], ["After the sleep", 1]);
+    console.log(
+      "PASS  worker: Edits of both sides after a sleep of the object",
+    );
+  } finally {
+    await relay?.close();
+    await ts.close();
+  }
+}
 const kinds =
   process.argv.length > 2 ? process.argv.slice(2) : Object.keys(HOSTS);
-await Promise.all(kinds.map((kind) => relays(kind, HOSTS[kind])));
+const parts = kinds.map((kind) => relays(kind, HOSTS[kind]));
+if (kinds.includes("worker")) parts.push(sleeper());
+// Each part closes its own servers, also if another one failed.
+const failed = (await Promise.allSettled(parts)).filter(
+  ({ status }) => status === "rejected",
+);
+if (failed.length) throw new AggregateError(failed.map((end) => end.reason));
