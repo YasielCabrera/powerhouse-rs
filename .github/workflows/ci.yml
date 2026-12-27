@@ -188,6 +188,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
+      pull-requests: read
     steps:
       - name: Keep the newest one of each name
         env:
@@ -198,6 +199,19 @@ jobs:
             --jq 'group_by(.key | sub("-[0-9a-f]+-[0-9a-f]+$"; ""))[] | sort_by(.createdAt) | .[:-1][] | "\(.id) \(.key)"' |
             while read -r id key; do
               echo "$key"
+              gh cache delete "$id" || echo "It is gone already."
+            done
+      # Only the pull request itself can use these. Each has about 400 MB.
+      - name: Remove those of closed pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api "repos/$GH_REPO/pulls?state=open&per_page=100" --jq '.[] | "refs/pull/\(.number)/merge"' > open
+          gh cache list --limit 1000 --json id,key,ref --jq '.[] | select(.ref | startswith("refs/pull/")) | "\(.id) \(.ref) \(.key)"' |
+            while read -r id ref key; do
+              grep -qxF "$ref" open && continue
+              echo "$ref $key"
               gh cache delete "$id" || echo "It is gone already."
             done
 
