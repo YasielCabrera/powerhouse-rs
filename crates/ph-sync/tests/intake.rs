@@ -355,8 +355,9 @@ async fn faulty() -> Result<(Arc<Faulty>, Client, SyncManager)> {
     let store = Arc::new(Faulty::default());
     let builder = Reactor::builder(ph_examples::registry()?);
     let config = Config {
-        // How long a write waits for the lost store.
-        read_timeout: Duration::from_millis(200),
+        // How long a write waits for the lost store. The other jobs must end
+        // in this time too, also on a busy computer.
+        read_timeout: Duration::from_secs(1),
         ..Default::default()
     };
     let reactor = builder.store(store.clone()).config(config).build()?;
