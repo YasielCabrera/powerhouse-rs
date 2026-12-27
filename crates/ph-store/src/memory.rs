@@ -421,7 +421,7 @@ impl Store for MemoryStore {
         let mut lines = Vec::new();
         lines.extend(data.events.values().cloned().map(Shared::Event));
         let records = data.records.iter();
-        for (namespace, keys) in records.filter(|(ns, _)| !crate::moved::is_mark(ns)) {
+        for (namespace, keys) in records.filter(|(ns, _)| !crate::moved::stays(ns)) {
             lines.extend(
                 keys.iter().map(|(key, cell)| {
                     Shared::Record(namespace.clone(), key.clone(), cell.clone())

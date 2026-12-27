@@ -93,6 +93,7 @@ impl Services<'_> {
             platform,
             output,
             other_key,
+            changes: slow,
             setup,
         } = parts;
         ensure!(
@@ -133,6 +134,7 @@ impl Services<'_> {
             notice,
             platform,
             other_key,
+            changes: slow,
             connects: true,
             sleeps: true,
             #[cfg(feature = "native")]
@@ -808,7 +810,9 @@ impl Installation {
                 handover: place.handover(runtime),
             }),
         ];
-        let upkeep = maintenance::Service::new(reactor.clone(), kinds);
+        let slow = place.changes.clone();
+        let slow = slow.unwrap_or_else(|| maintenance::changes(&reactor));
+        let upkeep = maintenance::Service::new(reactor.clone(), kinds, slow);
         // Another server with this store can have a graph that starts it.
         own_tasks.push(Arc::new(Duties::one(upkeep.clone(), changes)));
         let inspection = inspection::Inspector::new(

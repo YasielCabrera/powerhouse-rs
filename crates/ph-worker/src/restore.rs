@@ -43,6 +43,7 @@ const START: &[&str] = &[
     "runtime.checked",
     "runtime.definitions",
     "runtime.duties",
+    "runtime.layout",
     // A move that somebody gave up.
     "runtime.moved",
     // The packages of the deployment. An uploaded one has other entries too.

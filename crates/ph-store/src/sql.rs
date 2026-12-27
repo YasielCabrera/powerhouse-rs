@@ -3,7 +3,9 @@
 //! Only native stores enable this module. The concrete adapter supplies a typed
 //! connection pool and a dialect. There is no process-wide driver registry.
 
-pub use crate::engine::{Dialect, Migration, SEGMENTS, SQLITE_MIGRATIONS, no_segments};
+pub use crate::engine::{
+    Dialect, Migration, SEGMENTS, SQLITE_MIGRATIONS, lowest_reader, no_segments,
+};
 use crate::{
     Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Store,
     StoreError, Stream, Visitor,
@@ -318,7 +320,7 @@ where
             .fetch_optional(&mut *db)
             .await?
     };
-    let (version, _) = engine::layout(version.map_or(Ok(0), |row| row.try_get(0))?);
+    let (version, _) = engine::form(version.map_or(Ok(0), |row| row.try_get(0))?);
     // An object marks a store like this while an import fills it.
     let done = usize::try_from(version).map_err(|_| StoreError::Unfinished)?;
     let pending = B::MIGRATIONS.iter().skip(done).map(|step| step.name);

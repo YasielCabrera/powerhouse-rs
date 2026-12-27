@@ -3,7 +3,9 @@
 use crate::{common, host::Host};
 
 use ph_store::{
-    Commit, Import, Keys, MemoryStore, Result, Store, StoreError, embedded::EmbeddedStore,
+    Commit, Import, Keys, Layout, MemoryStore, Result, Store, StoreError,
+    embedded::{Cell, EmbeddedStore, Param, Sql},
+    sql::{Migration, SQLITE_MIGRATIONS},
     transfer::copy,
 };
 use serde_json::{Value, json};
@@ -226,6 +228,138 @@ async fn a_later_version_is_refused_and_kept() -> Result<()> {
     assert!(later(EmbeddedStore::open(host.clone()).map(drop)));
     assert_eq!(host.count("ph_store_kv"), 0);
     assert_eq!(host.count("ph_store_clock WHERE version=99"), 1);
+    Ok(())
+}
+
+/// The program after the present one. The present one can still read a store
+/// after its first change, and not after the second one.
+#[derive(Clone)]
+struct Later<const CHANGES: usize>(Host);
+impl<const CHANGES: usize> Sql for Later<CHANGES> {
+    const MIGRATIONS: &'static [Migration] = {
+        const ALL: [Migration; SQLITE_MIGRATIONS.len() + 2] = {
+            let mut all = [SQLITE_MIGRATIONS[0]; SQLITE_MIGRATIONS.len() + 2];
+            let own = SQLITE_MIGRATIONS.len();
+            let mut at = 0;
+            while at < own {
+                all[at] = SQLITE_MIGRATIONS[at];
+                at += 1;
+            }
+            let slow = Migration::slow("slow", "CREATE TABLE test_slow (id INTEGER)");
+            all[own] = slow.readable_from(own as u32);
+            all[own + 1] = Migration::new("quick", "CREATE TABLE test_quick (id INTEGER)");
+            all
+        };
+        ALL.split_at(SQLITE_MIGRATIONS.len() + CHANGES).0
+    };
+    fn run(&self, text: &str, params: &[Param<'_>]) -> Result<Vec<Vec<Cell>>> {
+        self.0.run(text, params)
+    }
+    fn transaction(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        self.0.transaction(work)
+    }
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+}
+async fn layout(store: &impl Store) -> Result<Layout> {
+    Ok(Layout::read(store).await?.1.expect("a record of the form"))
+}
+
+#[tokio::test]
+async fn an_earlier_program_uses_only_a_store_that_it_can_read() -> Result<()> {
+    let (host, first) = open().await;
+    let write = |n: u64| {
+        let mut batch = Commit::default();
+        batch.put("records", n.to_string(), json!(n)).clone()
+    };
+    first.commit(write(1)).await?;
+    // A store that never had another form says nothing about it.
+    assert_eq!(Layout::read(first.as_ref()).await?, (0, None));
+
+    let later = EmbeddedStore::open(Later::<1>(host.clone()))?;
+    let own = SQLITE_MIGRATIONS.len() as u32;
+    let found = layout(&later).await?;
+    assert_eq!((found.reads, found.mixed), (own, false));
+    assert_eq!(Vec::from_iter(&found.slow), ["slow"]);
+
+    // The program that already runs, and a new start of it, go on. What they
+    // write has the old form, so the conversion looks at everything again.
+    first.commit(write(2)).await?;
+    let again = EmbeddedStore::open(host.clone())?;
+    again.commit(write(3)).await?;
+    let (revision, mut found) = Layout::read(&later).await?;
+    let found = found.as_mut().expect("a record of the form");
+    assert!(found.mixed && !found.complete("slow", ["slow", "other"]));
+    assert_eq!(Vec::from_iter(&found.slow), ["other", "slow"]);
+    found.slow.remove("other");
+    let mut batch = Commit::default();
+    later.commit(batch.layout(revision, found).clone()).await?;
+    let (revision, mut found) = Layout::read(&later).await?;
+    let found = found.as_mut().expect("a record of the form");
+    assert!(found.complete("slow", ["slow"]));
+    let mut batch = Commit::default();
+    later.commit(batch.layout(revision, found).clone()).await?;
+    let done = EmbeddedStore::open(Later::<1>(host.clone()))?;
+    assert!(layout(&done).await?.slow.is_empty());
+    // It writes about itself all the time, and that is in no old form.
+    let mut batch = Commit::default();
+    batch.put("runtime.workers", "first", json!(1));
+    first.commit(batch).await?;
+    assert!(!layout(&done).await?.mixed);
+    // It also closes and opens the store without a change of its form.
+    let version = format!("ph_store_clock WHERE version % 1000000={}", own + 1);
+    let moved = ph_store::Moved {
+        to: "https://new.example".into(),
+        id: "move".into(),
+        at: 1,
+        target: None,
+    };
+    for closes in [true, false] {
+        let mut batch = Commit::default();
+        match closes {
+            true => batch.close(&moved),
+            false => batch.reopen(),
+        };
+        first.commit(batch).await?;
+        assert_eq!(host.count(&version), 1);
+    }
+    // An earlier program that wrote after the end makes work again.
+    first.commit(write(4)).await?;
+    let back = EmbeddedStore::open(Later::<1>(host.clone()))?;
+    assert_eq!(Vec::from_iter(layout(&back).await?.slow), ["slow"]);
+
+    // An archive does not have the record, and a store from one looks at all.
+    let image = back.export().await?;
+    assert_eq!(image, first.export().await?);
+    let copy = EmbeddedStore::open(Later::<1>(Host::new().await))?;
+    assert!(layout(&copy).await?.slow.is_empty());
+    copy.restore(image.clone()).await?;
+    assert_eq!(Vec::from_iter(layout(&copy).await?.slow), ["slow"]);
+
+    // An import would give the store the form of the earlier program.
+    let empty = Host::new().await;
+    EmbeddedStore::open(Later::<1>(empty.clone()))?;
+    let earlier = EmbeddedStore::open(empty.clone())?;
+    let refused = |result: Result<()>| matches!(result, Err(StoreError::Newer(_)));
+    assert!(refused(earlier.give_up(&[]).await));
+    assert!(refused(earlier.start_import().await.map(drop)));
+    let later = EmbeddedStore::open(Later::<1>(empty.clone()))?;
+    later.give_up(&["runtime.layout"]).await?;
+    assert!(refused(earlier.start_import().await.map(drop)));
+    assert_eq!(
+        empty.count(&format!("ph_store_clock WHERE version=-{}", own + 1)),
+        1
+    );
+
+    // The next change is too much for it.
+    EmbeddedStore::open(Later::<2>(host.clone()))?;
+    let records = host.count("ph_store_kv");
+    let refused = |result: Result<()>| matches!(result, Err(StoreError::Newer(version)) if version == env!("CARGO_PKG_VERSION"));
+    assert!(refused(first.commit(write(5)).await.map(drop)));
+    assert!(refused(first.head().await.map(drop)));
+    assert!(refused(EmbeddedStore::open(host.clone()).map(drop)));
+    assert_eq!(host.count("ph_store_kv"), records);
     Ok(())
 }
 

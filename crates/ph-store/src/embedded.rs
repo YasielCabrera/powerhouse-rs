@@ -58,6 +58,8 @@ pub trait Sql: Send + Sync + 'static {
     fn transaction(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()>;
     /// Milliseconds since 1970. Leases compare it.
     fn now_ms(&self) -> u64;
+    /// The changes of the form. Only a test has others.
+    const MIGRATIONS: &'static [Migration] = SQLITE_MIGRATIONS;
     /// The size of the database, if the host limits it. It is asked often, so
     /// it must cost nothing.
     fn space(&self) -> Option<Space> {
@@ -370,7 +372,7 @@ struct Open<'a, S>(&'a EmbeddedStore<S>);
 impl<S: Sql> Session for Open<'_, S> {
     type Row = Vec<Cell>;
     const DIALECT: Dialect = Dialect::Embedded;
-    const MIGRATIONS: &'static [Migration] = SQLITE_MIGRATIONS;
+    const MIGRATIONS: &'static [Migration] = S::MIGRATIONS;
 
     async fn rows(&mut self, s: Statement<'_>) -> Result<Vec<Self::Row>> {
         self.0.query(s)

@@ -5,7 +5,7 @@
 //! version of the store also changes with it. So a commit needs no other read
 //! to find out, and a program that does not know the mark refuses the store.
 //! An export leaves the mark out, so a copy of the store takes changes.
-use crate::{Commit, Result, Store, StoreError, StoredRecord, lease, transfer::Line};
+use crate::{Commit, Result, Store, StoreError, StoredRecord, layout, lease, transfer::Line};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
@@ -117,26 +117,28 @@ impl Commit {
             (false, None) | (true, Some(false)) => Ok(()),
             (false, Some(closes)) if closes => Ok(()),
             (_, Some(_)) => Err(StoreError::Conflict("the mark of a move".into())),
-            (true, None) => {
-                let mut names = self.changes.iter().map(|(ns, ..)| ns);
-                let own = |ns: &String| PROGRAM.contains(&ns.as_str());
-                let passes = names.all(own)
-                    && self.forgotten.iter().all(|(ns, _)| own(ns))
-                    && self.appends.is_empty()
-                    && self.purges.is_empty()
-                    && self.marker_after.is_none();
-                match passes {
-                    true => Ok(()),
-                    false => Err(StoreError::Moved(String::new())),
-                }
-            }
+            (true, None) => match self.is_of_program() {
+                true => Ok(()),
+                false => Err(StoreError::Moved(String::new())),
+            },
         }
+    }
+    /// Whether this changes nothing of the data.
+    pub(crate) fn is_of_program(&self) -> bool {
+        let mut names = self.changes.iter().map(|(ns, ..)| ns);
+        let own = |ns: &String| PROGRAM.contains(&ns.as_str());
+        names.all(own)
+            && self.forgotten.iter().all(|(ns, _)| own(ns))
+            && self.appends.is_empty()
+            && self.purges.is_empty()
+            && self.marker_after.is_none()
     }
 }
 
-/// Whether an export leaves this record out.
-pub(crate) fn is_mark(namespace: &str) -> bool {
-    namespace == NAMESPACE
+/// Whether an export leaves this record out, because it is about this store and
+/// not about its data.
+pub(crate) fn stays(namespace: &str) -> bool {
+    [NAMESPACE, layout::NAMESPACE].contains(&namespace)
 }
 /// The record of the mark, for a commit that needs its address.
 pub(crate) const RECORD: (&str, &str) = (NAMESPACE, KEY);
