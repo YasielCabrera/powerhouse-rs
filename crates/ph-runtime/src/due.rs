@@ -203,7 +203,8 @@ impl Crew {
         loop {
             if !stop.is_cancelled() {
                 all = duties();
-                all.retain(|duty| duty.place() == Place::Store);
+                let changes = self.reactor.growth();
+                all.retain(|duty| duty.place() == Place::Store && !changes.holds(&**duty));
                 match round.begin(&all).await {
                     Ok(work) => running.extend(work),
                     // No pass may go on after this call, so wait for them.

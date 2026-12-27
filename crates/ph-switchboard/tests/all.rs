@@ -18,6 +18,7 @@ mod limits;
 mod local_access;
 mod mcp;
 mod metrics;
+mod moved;
 #[path = "../../ph-runtime/tests/common/outage.rs"]
 mod outage;
 mod package_access;

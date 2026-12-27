@@ -1,6 +1,6 @@
 use ph_store::{
-    Append, Commit, Deleted, Keys, MAX_JSON_DEPTH, MAX_PAGE, MemoryStore, Record, Result, Snapshot,
-    Store, StoreError, Stream,
+    Append, Commit, Deleted, Keys, MAX_JSON_DEPTH, MAX_PAGE, MemoryStore, Moved, Record, Result,
+    Snapshot, Store, StoreError, Stream,
     transfer::{Line, Page, copy},
 };
 use serde_json::{Value, json};
@@ -482,11 +482,66 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     let restored = MemoryStore::default();
     restored.restore(current.clone()).await?;
     assert_eq!(current, restored.export().await?);
+    a_moved_store_only_reads(a.as_ref(), b.as_ref()).await?;
     race(a.clone(), b.clone()).await?;
     fenced_races(a.clone(), b.clone()).await?;
     consistent_snapshots(a.clone(), b.clone()).await?;
     large_batch(a.as_ref(), b.as_ref()).await?;
     a_long_history_is_gone_at_once(a, b).await
+}
+
+/// The mark is in the store, so `b` sees it as well as `a`.
+async fn a_moved_store_only_reads(a: &dyn Store, b: &dyn Store) -> Result<()> {
+    let mark = Moved {
+        to: "https://new.example".into(),
+        id: "move-1".into(),
+        at: 1,
+    };
+    let before = a.export().await?;
+    let mut close = Commit::default();
+    close.close(&mark);
+    a.commit(close.clone()).await?;
+    assert_eq!(Moved::read(b).await?.as_ref(), Some(&mark));
+    assert!(a.commit(close).await.unwrap_err().is_conflict());
+
+    let head = b.head().await?;
+    let mut writes: [Commit; 5] = Default::default();
+    writes[0].put("jobs", "late", json!(1));
+    writes[1].append(append("late", "main", "global", 0));
+    writes[2].purge("one");
+    writes[3].forget("jobs", "alpha");
+    // One allowed change does not open the door for another one.
+    writes[4]
+        .put("runtime.duties", "x", json!(1))
+        .put("jobs", "late", json!(1));
+    for write in writes {
+        for store in [a, b] {
+            let refused = store.commit(write.clone()).await.unwrap_err();
+            assert!(matches!(&refused, StoreError::Moved(to) if *to == mark.to));
+        }
+    }
+    // What a server notes about itself is no data of the store.
+    let mut note = Commit::default();
+    note.put("runtime.duties", "x", json!(1));
+    b.commit(note).await?;
+    let mut note = Commit::default();
+    note.forget("runtime.duties", "x");
+    b.commit(note).await?;
+    assert_eq!(b.head().await?, head);
+    // The copy is not closed.
+    assert_eq!(b.export().await?, before);
+
+    let mut open = Commit::default();
+    open.reopen();
+    b.commit(open.clone()).await?;
+    assert!(a.commit(open).await.unwrap_err().is_conflict());
+    assert_eq!(Moved::read(a).await?, None);
+    let mut write = Commit::default();
+    write.put("jobs", "late", json!(1));
+    a.commit(write).await?;
+    let mut write = Commit::default();
+    write.forget("jobs", "late");
+    b.commit(write).await.map(drop)
 }
 
 async fn race(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {

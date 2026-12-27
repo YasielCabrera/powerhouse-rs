@@ -14,8 +14,8 @@ use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use ph_sdk::CancellationToken;
 use ph_store::{
-    AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Lease, Receipt, Record, Result,
-    Store, StoreError, Stream, Visitor,
+    AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Lease, Moved, Receipt, Record,
+    Result, Store, StoreError, Stream, Visitor,
 };
 use std::{
     sync::{
@@ -144,8 +144,14 @@ pub(crate) struct GuardedStore {
     uncertain: AtomicBool,
     /// The bytes of memory for the records of one term.
     records: usize,
+    /// Set in a store that moved, see [`Store::moved_to`]. Another instance can
+    /// close it, and the next commit of this one then finds out.
+    moved: Mutex<Option<Arc<str>>>,
 }
 impl GuardedStore {
+    fn moves(&self, to: Option<Arc<str>>) {
+        *self.moved.lock().unwrap_or_else(PoisonError::into_inner) = to;
+    }
     pub fn term(&self) -> Option<Arc<Term>> {
         let term = self.term.read().unwrap_or_else(PoisonError::into_inner);
         term.clone()
@@ -357,6 +363,19 @@ impl Keeper {
             sleep(RETRY).await;
         }
     }
+    /// Another instance can take a move back. True if this one has to go on
+    /// with the work that waited.
+    async fn reopened(&self) -> bool {
+        if self.store.moved_to().is_none() {
+            return false;
+        }
+        let mark = timeout(self.ttl / 3, Moved::read(self.store.backend.as_ref())).await;
+        let open = matches!(mark, Ok(Ok(None)));
+        if open {
+            self.store.moves(None);
+        }
+        open
+    }
     async fn run(mut self) {
         // The platform stops such a server between two requests, so the end of
         // its lease is no news for the operator.
@@ -375,6 +394,10 @@ impl Keeper {
                 Renewal::Kept { retried } => {
                     if let Some(records) = &term.records {
                         records.forget_unused(UNUSED);
+                    }
+                    if self.reopened().await {
+                        outages += 1;
+                        self.regained.send_replace(outages);
                     }
                     // A short outage can end before the next renewal.
                     let uncertain = self.store.uncertain.swap(false, Relaxed);
@@ -502,7 +525,15 @@ impl Owner {
             }
             sleep(RETRY.min(wait.time - waited)).await;
         };
+        let mark = Moved::read(backend.as_ref()).await?;
+        if let Some(mark) = &mark {
+            tracing::warn!(
+                "{name} moved to {}, so this server only reads it. `ph-rs cloud move --give-up` takes the move back",
+                mark.to
+            );
+        }
         let store = Arc::new(GuardedStore {
+            moved: Mutex::new(mark.map(|mark| mark.to.into())),
             backend,
             sharing,
             terms: AtomicU64::new(0),
@@ -617,6 +648,10 @@ pub(crate) async fn released() {
 impl Store for GuardedStore {
     fn writable(&self) -> bool {
         self.term().is_some_and(|term| term.valid())
+    }
+    fn moved_to(&self) -> Option<Arc<str>> {
+        let moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
+        moved.clone()
     }
     fn at_once(&self) -> Option<&dyn AtOnce> {
         self.backend.at_once()
@@ -753,6 +788,7 @@ impl Store for GuardedStore {
     }
     async fn commit(&self, mut batch: Commit) -> Result<Receipt> {
         let term = self.term().filter(|t| t.valid()).ok_or_else(lost)?;
+        let moves = batch.moves()?;
         let write = async {
             // Hold it until the store answers. A renewal replaces the fence.
             let lease = timeout_at(term.until(), term.lease.read()).await;
@@ -782,6 +818,11 @@ impl Store for GuardedStore {
             result = write => result,
             _ = term.over.cancelled() => Err(lost()),
         };
+        match (&result, moves) {
+            (Ok(_), Some(to)) => self.moves(to),
+            (Err(StoreError::Moved(to)), _) => self.moves(Some(to.as_str().into())),
+            _ => {}
+        }
         match &result {
             // A computer that slept finds out here.
             Err(StoreError::LeaseLost(name)) if *name == term.name => self.refused.notify_one(),

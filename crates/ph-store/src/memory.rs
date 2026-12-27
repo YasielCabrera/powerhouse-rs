@@ -399,6 +399,10 @@ impl Store for MemoryStore {
     async fn head(&self) -> Result<u64> {
         Ok(self.read()?.head)
     }
+    fn moved_to(&self) -> Option<Arc<str>> {
+        let mark = mark(&*self.read().ok()?).ok().flatten();
+        mark.map(|mark| mark.to.into())
+    }
     async fn now_ms(&self) -> Result<u64> {
         now()
     }
@@ -416,7 +420,8 @@ impl Store for MemoryStore {
         let data = self.read()?;
         let mut lines = Vec::new();
         lines.extend(data.events.values().cloned().map(Shared::Event));
-        for (namespace, keys) in &data.records {
+        let records = data.records.iter();
+        for (namespace, keys) in records.filter(|(ns, _)| !crate::moved::is_mark(ns)) {
             lines.extend(
                 keys.iter().map(|(key, cell)| {
                     Shared::Record(namespace.clone(), key.clone(), cell.clone())
@@ -548,7 +553,19 @@ impl MemoryStore {
     }
 }
 
+fn mark(data: &Data) -> Result<Option<Moved>> {
+    let (namespace, key) = crate::moved::RECORD;
+    let cell = data.record(namespace, key);
+    Moved::of(cell.map(|cell| cell.value()).transpose()?.flatten())
+}
 fn decide(data: &Data, batch: &Commit) -> Result<Receipt> {
+    let mark = mark(data)?;
+    batch
+        .admitted(mark.is_some())
+        .map_err(|refused| match (refused, mark) {
+            (StoreError::Moved(_), Some(mark)) => StoreError::Moved(mark.to),
+            (refused, _) => refused,
+        })?;
     let mut inputs = batch.inputs()?;
     for (&(ns, key), record) in &mut inputs.records {
         if let Some(current) = data.record(ns, key) {

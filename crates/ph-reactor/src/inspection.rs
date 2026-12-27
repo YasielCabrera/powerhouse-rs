@@ -106,10 +106,11 @@ impl Reactor {
             .queue_paused
             .store(true, std::sync::atomic::Ordering::Release);
     }
+    /// It also pauses while the store is closed. Its jobs are then for the
+    /// server that the store moved to.
     pub fn queue_paused(&self) -> bool {
-        self.0
-            .queue_paused
-            .load(std::sync::atomic::Ordering::Acquire)
+        let paused = &self.0.queue_paused;
+        paused.load(std::sync::atomic::Ordering::Acquire) || self.0.growth.are_closed()
     }
     /// Let the queue go on, and run the jobs that waited.
     pub async fn resume_queue(&self) -> Result<usize> {

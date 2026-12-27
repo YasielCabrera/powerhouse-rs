@@ -14,6 +14,7 @@ mod engine;
 pub mod journal;
 mod lease;
 mod memory;
+mod moved;
 pub mod segments;
 #[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
 pub mod sql;
@@ -23,6 +24,7 @@ mod validation;
 use async_trait::async_trait;
 pub use lease::{Lease, acquire as acquire_lease, stored as stored_lease};
 pub use memory::MemoryStore;
+pub use moved::Moved;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -57,6 +59,9 @@ pub enum StoreError {
     /// See [`Import`].
     #[error("a restore into this store did not end. Restore it again")]
     Unfinished,
+    /// It has the address of the new server, see [`Moved`].
+    #[error("this store moved to {0} and takes no changes any more")]
+    Moved(String),
     #[error("storage backend failure: {0}")]
     Backend(String),
 }
@@ -66,14 +71,16 @@ impl StoreError {
         matches!(self, Self::Conflict(_))
     }
     /// Whether the same request can succeed later: after an outage, a
-    /// conflict, a lost lease or an update of this software. The store refuses
-    /// the others each time, so nobody should wait for them.
+    /// conflict, a lost lease or an update of this software. After a move, the
+    /// new server can still do it. The store refuses the others each time, so
+    /// nobody should wait for them.
     pub fn is_temporary(&self) -> bool {
         match self {
             Self::Conflict(_)
             | Self::LeaseLost(_)
             | Self::Schema(_)
             | Self::Unfinished
+            | Self::Moved(_)
             | Self::Backend(_) => true,
             Self::Invalid(_) | Self::Purged(_) => false,
         }
@@ -647,6 +654,12 @@ pub trait Store: Send + Sync {
     /// write. Reading can still work. A store has no such state of its own.
     fn writable(&self) -> bool {
         true
+    }
+    /// Where this store moved to, as far as this process knows without a read.
+    /// Every commit with data then fails with [`StoreError::Moved`], so nobody
+    /// should begin such work.
+    fn moved_to(&self) -> Option<Arc<str>> {
+        None
     }
     /// Whether several processes can write to this store at the same time, and
     /// each one reads the commits of the others.

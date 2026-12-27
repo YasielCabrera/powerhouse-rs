@@ -312,10 +312,37 @@ pub async fn check_models(reactor: &Reactor, policy: &ModelPolicy) -> Result<Mod
         report.read_only = found.unwrap_or_default();
     }
     report.held = match policy.limit() {
+        // The writes of a store that moved wait for the new server.
+        _ if store.moved_to().is_some() => Default::default(),
         None => reactor.hold_unrunnable().await?,
         Some(_) => reactor.hold_at_start().await?,
     };
     Ok(report)
+}
+
+/// The versions of each document type that the history uses. Reads about this
+/// many operations, and none if there are more. The next call goes on there.
+pub async fn used_models(
+    store: &dyn Store,
+    limit: u32,
+) -> Result<Option<BTreeMap<String, BTreeSet<u32>>>> {
+    let record = store.get(USED, CURRENT).await?;
+    let stored: Option<Used> = record.value.map(serde_json::from_value).transpose()?;
+    let mut used = stored.unwrap_or_default();
+    let before = used.clone();
+    let done = used.read(store, Some(limit)).await?;
+    if used != before {
+        let mut batch = Commit::default();
+        batch
+            .guard(USED, CURRENT, record.revision)
+            .put(USED, CURRENT, json!(used));
+        match store.commit(batch).await {
+            // Somebody else reads them too.
+            Err(error) if error.is_conflict() => {}
+            result => drop(result?),
+        }
+    }
+    Ok(done.then_some(used.versions))
 }
 
 /// The rest of a check that ended at the limit of its [`ModelPolicy`], in pages.

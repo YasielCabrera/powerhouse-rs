@@ -22,8 +22,8 @@ mod old;
 
 pub use crate::engine::Param;
 use crate::{
-    AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Space,
-    Store, StoreError, Stream, Visitor, at_once,
+    AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Moved, Receipt, Record, Result,
+    Space, Store, StoreError, Stream, Visitor, at_once,
     engine::{self, Dialect, Migration, Reading, Row, SQLITE_MIGRATIONS, Session, Statement},
     segments::{Files, Segments},
     transfer::{Checks, Line, Page},
@@ -121,6 +121,8 @@ pub struct EmbeddedStore<S> {
     /// Where the segments are.
     files: Option<Arc<dyn Files>>,
     old: old::Old,
+    /// Set in a store that moved.
+    moved: Mutex<Option<Arc<str>>>,
 }
 
 /// Nothing fails while it has one of these locks.
@@ -138,6 +140,9 @@ impl<S: Sql> EmbeddedStore<S> {
             store.sql.run(PARTS, &[]).map(drop)
         })?;
         store.find_old()?;
+        let (namespace, key) = crate::moved::RECORD;
+        let mark = at_once(engine::get(&mut Open(&store), namespace, key))?;
+        *lock(&store.moved) = Moved::of(mark.value)?.map(|mark| mark.to.into());
         Ok(store)
     }
     /// Keep old operations in these files. A store that has some there cannot
@@ -214,6 +219,7 @@ impl<S: Sql> EmbeddedStore<S> {
             imports: AtomicU32::new(0),
             files: None,
             old: old::Old::default(),
+            moved: Mutex::default(),
         }
     }
     /// The database of the host.
@@ -410,6 +416,9 @@ impl<S: Sql> Store for EmbeddedStore<S> {
     fn space(&self) -> Option<Space> {
         self.sql.space()
     }
+    fn moved_to(&self) -> Option<Arc<str>> {
+        lock(&self.moved).clone()
+    }
     fn segments(&self) -> Option<&dyn Segments> {
         self.files.is_some().then_some(self as &dyn Segments)
     }
@@ -526,7 +535,8 @@ impl<S: Sql> Store for EmbeddedStore<S> {
         self.work.fetch_add(COMMIT, Relaxed);
         // Also if the commit fails, because an export reads what is there.
         self.note(&batch);
-        self.transaction(|| {
+        let moved = batch.moves()?;
+        let receipt = self.transaction(|| {
             if !batch.purges.is_empty() {
                 self.old.forget();
             }
@@ -536,7 +546,11 @@ impl<S: Sql> Store for EmbeddedStore<S> {
                 engine::write(&mut session, batch, &receipt, head).await?;
                 Ok(receipt)
             })
-        })
+        })?;
+        if let Some(moved) = moved {
+            *lock(&self.moved) = moved;
+        }
+        Ok(receipt)
     }
     async fn purge_rest(&self) -> Result<bool> {
         let (mut after, mut failed) = (String::new(), None);

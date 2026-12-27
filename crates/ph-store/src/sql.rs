@@ -92,7 +92,7 @@ pub struct Schema {
 type Writer<'a, DB> = (
     Option<tokio::sync::MutexGuard<'a, ()>>,
     Transaction<'static, DB>,
-    u64,
+    engine::Head,
 );
 
 pub trait Backend: Send + Sync {
@@ -318,7 +318,7 @@ where
             .fetch_optional(&mut *db)
             .await?
     };
-    let version = version.map_or(Ok(0), |row| row.try_get(0))?;
+    let (version, _) = engine::layout(version.map_or(Ok(0), |row| row.try_get(0))?);
     // An object marks a store like this while an import fills it.
     let done = usize::try_from(version).map_err(|_| StoreError::Unfinished)?;
     let pending = B::MIGRATIONS.iter().skip(done).map(|step| step.name);

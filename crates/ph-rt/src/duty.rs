@@ -70,6 +70,11 @@ pub trait Duty: Send + Sync + 'static {
     fn gives_up(&self) -> bool {
         false
     }
+    /// Whether the duty only reads the store. Any other one stops while the
+    /// store is closed, see [`Changes::closed_when`].
+    fn only_reads(&self) -> bool {
+        false
+    }
     /// Where the duty runs when several processes share one store.
     fn place(&self) -> Place {
         Place::Store
@@ -319,6 +324,7 @@ pub async fn run_all(
 pub struct Changes {
     news: watch::Sender<()>,
     turns: Arc<OnceLock<Arc<dyn Turns>>>,
+    closed: Arc<OnceLock<Box<dyn Fn() -> bool + Send + Sync>>>,
 }
 impl std::fmt::Debug for Changes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -340,7 +346,22 @@ impl Changes {
     pub fn share(&self, turns: Arc<dyn Turns>) {
         let _ = self.turns.set(turns);
     }
+    /// The store refuses every change while this is true, so no duty begins a
+    /// pass that writes. Only the first call counts.
+    pub fn closed_when(&self, closed: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.closed.set(Box::new(closed));
+    }
+    /// Whether the store refuses every change now.
+    pub fn are_closed(&self) -> bool {
+        self.closed.get().is_some_and(|closed| closed())
+    }
+    /// Whether this duty has to wait until the store takes changes again.
+    pub fn holds(&self, duty: &dyn Duty) -> bool {
+        self.are_closed() && !duty.only_reads()
+    }
 }
+/// The pause before another look at a closed store.
+const CLOSED: Duration = Duration::from_secs(5);
 
 /// Run passes with these budgets until no more work is there already.
 pub async fn settle(duty: &dyn Duty, budget: impl Fn() -> Budget) -> Result<Next> {
@@ -379,6 +400,10 @@ async fn run_in_turn(
     const PAUSE: Duration = Duration::from_millis(250);
     let mut called: Option<Instant> = None;
     while !stop.is_cancelled() {
+        if changes.holds(duty) {
+            stop.run_until_cancelled(sleep(CLOSED)).await;
+            continue;
+        }
         let woken = async {
             if let Some(called) = called {
                 sleep(PAUSE.saturating_sub(called.elapsed())).await;
@@ -423,6 +448,10 @@ async fn run_here(
 ) -> Result<()> {
     let mut news = changes.listen();
     while !stop.is_cancelled() {
+        if changes.holds(duty) {
+            stop.run_until_cancelled(sleep(CLOSED)).await;
+            continue;
+        }
         let budget = Budget::unlimited().stopped_by(stop.clone());
         let pass = match turn {
             Some(turn) => turn.pass(duty.pass(&budget)).await,

@@ -310,8 +310,11 @@ async fn resume(
     let report = ph_sdk::check_models(reactor, &policy).await?;
     registry::log_changes(&report);
     registry::log_missing(&report, cfg.examples);
-    reactor.recover_at_start().await?;
-    if cfg.rebuild {
+    let closed = reactor.store().moved_to().is_some();
+    if !closed {
+        reactor.recover_at_start().await?;
+    }
+    if cfg.rebuild && !closed {
         reactor.recover().await?;
         reactor.rebuild_all().await?;
     }

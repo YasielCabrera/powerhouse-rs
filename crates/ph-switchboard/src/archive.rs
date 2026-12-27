@@ -65,12 +65,12 @@ pub(crate) fn router(host: Host, identity: &str, platform: Option<Platform>) -> 
         .route(PATH, get(download).put(replace))
         .with_state(route)
 }
-async fn operator(host: &Host, headers: &HeaderMap) -> Result<RequestContext> {
+pub(crate) async fn operator(host: &Host, headers: &HeaderMap) -> Result<RequestContext> {
     let caller = caller(host, headers).await?;
     ensure!(caller.is_operator()?, Fault::FORBIDDEN);
     Ok(caller)
 }
-fn name(caller: &RequestContext) -> &str {
+pub(crate) fn name(caller: &RequestContext) -> &str {
     caller.subject.address.as_deref().unwrap_or_default()
 }
 
