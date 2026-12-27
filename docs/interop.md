@@ -1,6 +1,6 @@
 # Code-first interop findings
 
-This page has the findings of the [original proof](proof.md), which syncs one document, and a few later results. Its sections about the proof do not describe the Reactor, the server and the clients in `crates/`. For those, read [compatibility and verification](qualification.md) and the [differences from TypeScript](differences.md).
+This page has the findings of the [original proof](proof.md), which syncs one document, and a few later results. One of them is [which TypeScript peers work with which Rust server](#typescript-peers-and-the-hosts-of-a-server). Its sections about the proof do not describe the Reactor, the server and the clients in `crates/`. For those, read [compatibility and verification](qualification.md) and the [differences from TypeScript](differences.md).
 
 ## Decision
 
@@ -48,6 +48,34 @@ The bridge assumes a deterministic state transition. It creates a per-model temp
 ### Unusual reducer results
 
 The Reactor's JavaScript hosts store what a TypeScript Reactor stores when a reducer throws, returns `undefined` or `NaN`, or leaves its state schema. Neither runtime checks the resulting state of a JavaScript model against its schema, for new writes or for replay. Models written in Rust keep that check. The [reducer cases](../interop/reducer-cases.json) hold the rows of a real TypeScript Reactor, and the [comparison](../interop/reducer-cases.mjs) imports its archive and repeats the writes on a Rust server. The Node, QuickJS and browser hosts run the same cases. [Differences from TypeScript](differences.md#documents) lists what stays different.
+
+## TypeScript peers and the hosts of a server
+
+A Rust Switchboard runs as a native program, or as a [Worker in a Durable Object](worker.md). The same scripts run TypeScript peers against both. The relay, the served peer and the journey start the two hosts beside each other. The shared list takes the host as an argument.
+
+| TypeScript peer | Native | Worker | Script |
+| --- | --- | --- | --- |
+| A Switchboard that the Rust server follows, and a Connect Reactor that follows the Rust server. The server ends three times during their exchange | Yes | Yes | [Shared list](../interop/switchboards/peers.test.mjs) |
+| A Switchboard that the Rust server follows, with a second Connect Reactor and a second Rust server behind it. Late edits, undo, deletion and purge. The object of a Worker sleeps between two exchanges | Yes | Yes | [Relay](../interop/mesh.mjs) |
+| One Connect Reactor that has only the API of the server | Yes | Yes | [Served peer](../interop/serve-peer.ts) |
+| The online client without a store of its own, with a signed identity | Yes | Yes | [Shared list](../interop/switchboards/peers.test.mjs) |
+| The Connect UI in a browser: with the worker of TypeScript, with the one of Rust, online and with the router. The object of the Worker sleeps in the middle | Yes | Yes | [Journey](../crates/ph-connect-worker/tests/product/journey.mjs) |
+
+At the end, [one comparison](../interop/histories.ts) checks that all peers have the same operations in effect, in the same order and with the same hashes, errors, refusals, signers and signatures. It also verifies each signature. The online client has no store, so its test verifies the signatures on the server.
+
+The other scripts with a TypeScript peer run only the native server, because the Reactor and the GraphQL answers are the same code on both hosts. The [shared list](worker.md#test-it) covers these answers for both. Those that test an exchange between two servers end with the same comparison, with these exceptions:
+
+- [A start time](../interop/start-time.mjs) and an older copy of a server in [replaced servers](../interop/replaced.ts) leave the peers with different histories on purpose.
+- Scripts that exchange a document only to test something else check its state, and some also its hash. Examples are [links of a drive](../interop/drive-links.mjs), [Renown](../interop/renown.mjs), [designs](../interop/design-documents.mjs), [Hypercore](../interop/hypercore.mjs) and [npm packages](../interop/npm.mjs). The [request side](../interop/request-peer.ts) belongs to the original proof.
+- The scripts that send the same requests to two servers, such as [the GraphQL answers](../interop/graphql-answers.mjs), have no common document.
+
+### What TypeScript does
+
+These are properties of the pinned TypeScript packages. The Rust server cannot change them.
+
+- **A Reactor that follows a drive asks the server every 2 seconds** ([`pollIntervalMs`](https://github.com/powerhouse-inc/powerhouse/blob/9d50bea2271f1350df2ad9ae87afeef76e9be629/packages/reactor/src/sync/channels/gql-request-channel-factory.ts)), also if nothing changes. So one open Connect with a synchronized drive [keeps a Durable Object awake](worker.md#typescript-clients). An online Connect only holds a socket, and the object sleeps.
+- **The online client gives up its live events after one failed attempt to connect again** ([subscriptions](https://github.com/powerhouse-inc/powerhouse/blob/9d50bea2271f1350df2ad9ae87afeef76e9be629/packages/reactor-browser/src/graphql-client/subscriptions.ts)). It tries again when a socket closes, but not when a new socket cannot open. If the server is away for longer than the first pause, which is 1 to 4 seconds, the page still reads and writes later, but it shows no edits of others until somebody loads it again. A native server that was killed can wait for [`node.leaseMs`](settings.md#node), 30 seconds by default, before its next start. One that stopped cleanly starts at once.
+- **In Node 24 this client also gives up when a connection breaks**, because the built-in `WebSocket` reports an error before the close. In Chromium it connects again.
 
 ## Designs of document models
 

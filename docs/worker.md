@@ -291,6 +291,14 @@ The server exchanges documents with [other servers](operations.md#enroll-a-clien
 - **The configuration needs the compatibility flag `global_fetch_strictly_public`**, which `ph-rs cloud init` writes. Without it, a Worker cannot reach another one in the same zone, for example two under one `workers.dev` name. The log then names the error 1042. The same error comes when no Worker runs at the address.
 - A start is no news for the peers. They negotiate again only after `ph-rs restore`, or a change of the version, the models, the replay rules or the limit for a request.
 
+### TypeScript clients
+
+Connect and other TypeScript clients work with a Worker as with a native server, also over a sleep and after an end of the object. [The matrix](interop.md#typescript-peers-and-the-hosts-of-a-server) names each case and its test.
+
+- **An open Connect with a synchronized drive keeps the object awake.** Its Reactor asks for news every 2 seconds, so the object never rests for 10 seconds, and the platform counts all of this time. After the last page closes, the object sleeps.
+- **An online Connect does not.** It has no Reactor and waits on a WebSocket, which stays open during a sleep. Use the [mode `remote`](connect.md#select-a-deployment) if pages stay open for long and nobody needs to work offline.
+- Set `server.publicUrl` to the address that the browser uses if a proxy is in front of the Worker. Links and the check of the origin use it.
+
 ### Workflows
 
 [Workflows](operations.md#run-the-first-workflow) run in the object, with their schedules, pauses, retries, webhooks and approvals. They need no request: the [alarm](#the-alarm) wakes the object for the next one.
@@ -627,6 +635,8 @@ PH_TOKEN=<token of an administrator> node interop/switchboards.mjs --kind url --
 ```
 
 The last command writes documents into the server, and leaves out the tests that need a server of their own or a second account. A test can run for only one host if it names the difference: a setting without a meaning in a Worker, a row of [Differences from TypeScript](differences.md), or a point of [What does not work yet](#what-does-not-work-yet). Without that the run fails.
+
+Two more scripts with [TypeScript peers](interop.md#typescript-peers-and-the-hosts-of-a-server) and the one with the Connect UI in a browser run a native server and a Worker beside each other. They are in the profiles `interop` and `browser`, which run each night.
 
 The other tests look inside the object:
 
