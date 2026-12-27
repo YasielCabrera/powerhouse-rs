@@ -101,6 +101,11 @@ export class Switchboard extends Base {
   number = ++started;
   begun = false;
   pause = 2000;
+  /** With `TEST_PURGE`, the background work waits for `/test/purge`. The page
+   * of a purge with this number then never ends, so that a test can kill the
+   * process in the middle of its transaction. */
+  pages = 0;
+  gate = new Promise((open) => (this.open = open));
   /** The models that a test gives in place of a storage. */
   async packages() {
     const bytes = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
@@ -123,6 +128,16 @@ export class Switchboard extends Base {
           // The start that runs a kept subscription again ends the program.
           if (this.env.TEST_RESUME && text.startsWith("SELECT part"))
             this.trap();
+          if (
+            this.env.TEST_PURGE &&
+            text.startsWith("DELETE FROM ph_store_events") &&
+            ++this.pages === this.env.TEST_PURGE
+          ) {
+            sql.exec(text, ...params);
+            console.log("purge stopped");
+            // For some minutes, in case nobody kills it.
+            for (let n = 0; n < 1e11; n++);
+          }
           const has = (part) => params.some((p) => String(p).includes(part));
           if (text.startsWith("INSERT INTO ph_store_events") && has(POISON)) {
             if (!this.env.TEST_BUSY) this.trap();
@@ -151,6 +166,10 @@ export class Switchboard extends Base {
   /** Adds the duties of the test after each start. */
   begin() {
     const names = this.begun ? undefined : this.env.TEST_DUTIES;
+    if (!this.begun && this.env.TEST_PURGE) {
+      const work = this.server.work.bind(this.server);
+      this.server.work = () => this.gate.then(work);
+    }
     this.begun = true;
     for (const name of names?.split(" ") ?? [])
       this.server.duty(`test/${name}`, async () =>
@@ -160,6 +179,7 @@ export class Switchboard extends Base {
   async alarm() {
     console.log("alarm began");
     this.begin();
+    if (this.env.TEST_PURGE) await this.gate;
     await super.alarm();
     console.log("alarm ended");
   }
@@ -198,6 +218,11 @@ export class Switchboard extends Base {
       return new Response();
     }
     if (pathname === "/test/trap") return this.trap();
+    if (pathname === "/test/purge") {
+      this.open();
+      this.ctx.waitUntil(this.server.work());
+      return new Response();
+    }
     this.begin();
     return super.fetch(request);
   }

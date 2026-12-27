@@ -447,7 +447,7 @@ The second row grows with the document, because the server hashes the whole stat
 
 `npm run verify -- worker` builds the Worker and runs its tests in `workerd`. It needs no account.
 
-What a client can see is the same on each host, so one list has the tests for it: [switchboards](../interop/switchboards). They use only HTTP and WebSocket: queries, mutations, errors, permissions, both protocols for subscriptions, sync, files, packages, webhooks, workflow pieces, a sign-in with OAuth, the MCP tools, and an end without a warning. One of them compares the text of all GraphQL schemas with those of a native server. Run the list, or the tests with a part of a name:
+What a client can see is the same on each host, so one list has the tests for it: [switchboards](../interop/switchboards). They use only HTTP and WebSocket: queries, mutations, errors, permissions, both protocols for subscriptions, sync, files, packages, webhooks, workflow pieces, a sign-in with OAuth, the MCP tools, analytics, an erasure, the AI gateway, and an end without a warning. One of them compares the text of all GraphQL schemas with those of a native server. Run the list, or the tests with a part of a name:
 
 ```sh
 node interop/switchboards.mjs --kind worker
@@ -468,6 +468,7 @@ The other tests look inside the object:
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
 - [push.mjs](../crates/ph-worker/tests/push.mjs) sends a large push from a TypeScript peer, ends the object in the middle of it and after its answer, and sends ten large pushes at once. Give it the number of edits and the size of each one for more than its 3 MB.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
+- [purge.mjs](../crates/ph-worker/tests/purge.mjs) erases a document with 20,000 operations, and kills the process three times in the middle of a page. Nobody sees the document in between.
 - [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, the settings of a native server, a start without a key or an administrator, the page that this gives, streams, and peers that never answer.
 - [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server.
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.
