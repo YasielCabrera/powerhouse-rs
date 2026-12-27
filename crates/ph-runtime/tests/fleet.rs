@@ -143,7 +143,7 @@ async fn three_instances_start_at_once_and_write_the_same_documents() -> Result<
 async fn a_moved_store_takes_changes_from_no_instance() -> Result<()> {
     let (pg, dir) = (Cluster::start(), tempfile::tempdir()?);
     let url = pg.url();
-    let nodes = try_join_all((0..2).map(|_| open(dir.path(), &url))).await?;
+    let nodes = try_join_all((0..3).map(|_| open(dir.path(), &url))).await?;
     let sprint = nodes[0].client.create_named(ph_examples::SPRINT, "Release");
     let key = sprint.await?.key();
     let goal = |goal: &str| vec![Action::new("SET_GOAL", json!({"goal": goal}))];
@@ -161,8 +161,11 @@ async fn a_moved_store_takes_changes_from_no_instance() -> Result<()> {
         Some(StoreError::Moved(to)) if to == "https://new.example"
     ));
     for node in &nodes {
-        let known = node.store().moved_to();
-        assert_eq!(known.as_deref(), Some("https://new.example"));
+        // One of them never tries to write.
+        until("the new address", async || {
+            Ok(node.store().moved_to().as_deref() == Some("https://new.example"))
+        })
+        .await;
         assert_eq!(
             node.client.read().require(&key).await?.header.name,
             "Release"

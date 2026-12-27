@@ -318,6 +318,16 @@ impl WriteHandle {
         job.ensure_applied()?;
         self.reactor.view(subject).require(&self.key).await
     }
+    /// The answer to the client if the store moved after it took this job. The
+    /// archive of the move has the job, so nobody may send it again.
+    pub fn moved(&self) -> Option<anyhow::Error> {
+        let to = self.reactor.store().moved_to()?;
+        let reason = format!(
+            "job {} is not finished. The store of this server moved to {to}, and the server there finishes it",
+            self.id
+        );
+        Some(Fault::JOB_TIMEOUT.because(reason).into())
+    }
     pub async fn wait_status(&self, readable: bool) -> Result<Job> {
         let start = Instant::now();
         let mut events = self.reactor.0.events.subscribe();
@@ -329,12 +339,8 @@ impl WriteHandle {
             {
                 return Ok(info);
             }
-            if let Some(to) = self.reactor.store().moved_to() {
-                // The archive of the move has the job.
-                bail!(Fault::JOB_TIMEOUT.because(format!(
-                    "job {} is not finished. The store of this server moved to {to}, and the server there finishes it",
-                    self.id
-                )));
+            if let Some(moved) = self.moved() {
+                return Err(moved);
             }
             ensure!(
                 start.elapsed() < self.reactor.config().read_timeout,

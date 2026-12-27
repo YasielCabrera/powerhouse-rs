@@ -119,15 +119,30 @@ async function heads(server) {
   }
   return found.heads;
 }
+const CREATE = `mutation ($parent: String, $name: String!) {
+  Sprint { createDocument(name: $name, parentIdentifier: $parent) { id } }
+}`;
+const FIND = `query ($cursor: String) {
+  findDocuments(search: { type: "lab/sprint" }, paging: { limit: 200, cursor: $cursor }) { items { name } cursor hasNextPage }
+}`;
+/** The names of the documents that somebody created during the move. */
+async function created(server) {
+  const names = [];
+  let page = { hasNextPage: true };
+  while (page.hasNextPage) {
+    const variables = { cursor: page.cursor };
+    page = (await server.query(FIND, variables)).findDocuments;
+    names.push(...page.items.map((item) => item.name));
+  }
+  return names.filter((name) => name.startsWith("New ")).sort();
+}
 const GRANT = `mutation ($id: String!, $user: String!) {
   grantDocumentPermission(documentId: $id, userAddress: $user, permission: READ) { permission }
 }`;
 /** An edit that says what became of it. */
-async function attempt(server, query, id, name) {
-  const { status, data, errors } = await server.ask(query, {
-    id,
-    actions: rename(name),
-  });
+const attempt = async (server, query, id, name) =>
+  isDone(await server.ask(query, { id, actions: rename(name) }));
+function isDone({ status, data, errors }) {
   if (data && !errors) return true;
   const [{ message, extensions }] = errors;
   // The job was stored before the end, so the new server has it.
@@ -255,6 +270,16 @@ await renown(async (url, address, _, { first, second }) => {
                 } else refused++;
               }
             });
+            // And one creates documents.
+            const folder = await old.drive();
+            const made = [];
+            const author = (async () => {
+              for (let n = 0; !ends; n++) {
+                const name = `New ${n}`;
+                const answer = await old.ask(CREATE, { parent: folder, name });
+                if (isDone(answer)) made.push(name);
+              }
+            })();
             const work = join(old.disk, "move");
             const checked = await command(
               [...moving(old.url, worker.url, work), "--check"],
@@ -268,7 +293,7 @@ await renown(async (url, address, _, { first, second }) => {
               { token },
             );
             ends = true;
-            await Promise.all(people);
+            await Promise.all([...people, author]);
             assert(
               accepted.length > 0 && refused > 0,
               `${accepted.length} ${refused}`,
@@ -291,11 +316,22 @@ await renown(async (url, address, _, { first, second }) => {
               );
             }
 
-            // The old server reads, and takes nothing, also after a start.
+            assert(made.length > 0);
+            const all = async () => (await created(worker)).length;
+            await until("all", async () => (await all()) >= made.length);
+            assert.deepEqual(await created(worker), made.sort());
+
+            // The old server reads, and takes nothing, also after a start with
+            // other settings.
             const answers = await readable(old, ids);
             assert(answers.includes(true) && answers.includes(false));
             for (let start = 0; start < 2; start++) {
-              if (start) await old.restart();
+              if (start) {
+                const admins = [address, second.address];
+                const authorization = { ...settings.authorization, admins };
+                old.settings = { ...old.settings, authorization };
+                await old.restart();
+              }
               assert.equal((await old.read(ids[0])).name, "Protected 0");
               assert.equal(await attempt(old, EDIT, ids[0], "Late"), false);
               const upload = await old.fetch("/attachments/reservations", {
@@ -366,6 +402,15 @@ await renown(async (url, address, _, { first, second }) => {
             await last.start();
             assert.deepEqual(await heads(last), expected);
             assert.deepEqual(await readable(last, ids), answers);
+            // Its folder says nothing about a copy on another computer.
+            const undo = [...home, "--address", PUBLIC, "--give-up"];
+            await assert.rejects(
+              command([...undo, "--switchboard-config", file], {
+                ...{ token, secrets },
+              }),
+              /--target-is-gone/,
+            );
+            assert((await worker.json(ROUTE)).moved);
             downloads.clear();
             peers.target = last;
             await last.edit(ids.at(-1), "At home");
@@ -436,11 +481,42 @@ await renown(async (url, address, _, { first, second }) => {
                 assert(report, error);
                 await old.edit(ids[0], "Open again");
 
+                // Somebody else gives it up while a part is on its way.
+                const file = join(work, "move.json");
+                let id;
+                for (end = 1; ; end++) {
+                  await run(from, to);
+                  const plan = JSON.parse(readFileSync(file));
+                  if (plan.step === "sending") {
+                    id = plan.id;
+                    break;
+                  }
+                }
+                end = Infinity;
+                const other = join(old.disk, "other");
+                await command(moving(from.url, to.url, other, "--give-up"), {
+                  token,
+                });
+                await old.edit(ids[0], "Open once more");
+                for (const method of ["PUT", "POST"]) {
+                  const part = await worker.fetch(
+                    `/operator/archive?position=0&digest=&move=${id}`,
+                    {
+                      method,
+                      ...(method === "PUT" && {
+                        body: readFileSync(join(work, "store.jsonl.gz")),
+                      }),
+                    },
+                  );
+                  assert.equal(part.status, 409);
+                  const { code } = (await part.json()).errors[0].extensions;
+                  assert.equal(code, "MOVE_GIVEN_UP");
+                }
+
                 let ways = 0;
                 for (end = 1; ; end++, ways++) {
                   assert(end < 60, "the move does not end");
                   const { report, error, stopped } = await run(from, to);
-                  const file = join(work, "move.json");
                   if (existsSync(file))
                     steps.add(JSON.parse(readFileSync(file)).step);
                   // Never both.
@@ -455,7 +531,10 @@ await renown(async (url, address, _, { first, second }) => {
                 const again = await run(from, to);
                 assert(again.report, again.error);
                 const back = await run(from, to, "--give-up");
-                assert.match(back.error.message, /has the store already/);
+                assert.match(
+                  back.error.message,
+                  /has the store of the move already/,
+                );
                 return ways;
               },
               { seen },
@@ -464,7 +543,7 @@ await renown(async (url, address, _, { first, second }) => {
         );
         for (const step of ["begun", "closing", "saved", "sending", "done"])
           assert(steps.has(step), `no end after ${step}: ${[...steps]}`);
-        assert.equal((await worker.read(ids[0])).name, "Open again");
+        assert.equal((await worker.read(ids[0])).name, "Open once more");
         assert.deepEqual(await heads(worker), await heads(old));
         return `${ways} times`;
       } finally {

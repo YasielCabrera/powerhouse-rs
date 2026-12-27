@@ -363,17 +363,19 @@ impl Keeper {
             sleep(RETRY).await;
         }
     }
-    /// Another instance can take a move back. True if this one has to go on
-    /// with the work that waited.
+    /// Another instance can close the store, or take the move back. True if this
+    /// one has to go on with the work that waited.
     async fn reopened(&self) -> bool {
-        if self.store.moved_to().is_none() {
+        let before = self.store.moved_to();
+        if before.is_none() && self.store.shared().is_none() {
             return false;
         }
         let mark = timeout(self.ttl / 3, Moved::read(self.store.backend.as_ref())).await;
-        let open = matches!(mark, Ok(Ok(None)));
-        if open {
-            self.store.moves(None);
-        }
+        let Ok(Ok(mark)) = mark else {
+            return false;
+        };
+        let open = before.is_some() && mark.is_none();
+        self.store.moves(mark.map(|mark| mark.to.into()));
         open
     }
     async fn run(mut self) {

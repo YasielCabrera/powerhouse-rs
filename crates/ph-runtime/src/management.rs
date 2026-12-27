@@ -11,7 +11,7 @@ use futures::future::join_all;
 use ph_packages::{
     PackageLoader, PackageManifest, Prepared, Starting, VerifiedPackage, verify, verify_to_start,
 };
-use ph_store::Commit;
+use ph_store::{Commit, StoreError};
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -467,6 +467,9 @@ impl PackageManager {
                     records = found.context("another server changed the installed packages during this start. Start again, with the same settings for every server")?;
                     record.revision
                 }
+                // It only reads, so the packages of the settings hold for this
+                // process.
+                Err(StoreError::Moved(_)) => revision,
                 stored => stored?.revisions[0],
             };
         }
