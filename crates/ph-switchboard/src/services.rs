@@ -777,10 +777,13 @@ impl Installation {
         }
         if let Some(uploads) = runtime.manager.uploads() {
             tasks.push(Arc::new(Duties::one(uploads.unused(), changes)));
-            if !runtime.manager.aside().is_empty() {
-                let repair = uploads::Repair(managed.clone());
-                tasks.push(Arc::new(Duties::one(repair, changes)));
-            }
+        }
+        if !runtime.manager.aside().is_empty() {
+            let repair = uploads::Repair {
+                packages: managed.clone(),
+                renew: place.renew.clone(),
+            };
+            tasks.push(Arc::new(Duties::one(repair, changes)));
         }
         builder.mount(Arc::new(managed.clone()))?;
         let kinds: Vec<Box<dyn maintenance::Kind>> = vec![

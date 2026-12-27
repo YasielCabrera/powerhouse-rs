@@ -463,18 +463,19 @@ The reason of the first error is also in the log. Correct the model before you s
 
 ## Models of packages
 
-The server runs the models of packages inside the object, in one of three ways:
+The server runs the models of packages inside the object, and only the last kind of this table in another program:
 
 | Model | How it runs |
 | --- | --- |
 | Rust | Compiled into the program |
 | WebAssembly | In the interpreter of the program |
 | JavaScript or TypeScript | As one file in QuickJS, a second WebAssembly module of the Worker |
+| JavaScript or TypeScript that needs Node | In [the companion](#models-that-need-node), only with `extensions.companion` |
 
 The model cases of the [contracts](../contracts/README.md) give equal states and hashes in all of them. The engine of JavaScript is the one of a native server with QuickJS, in the same version. [Some functions differ from Node](packages.md#run-a-typescript-model-without-node), so write cases for your reducers.
 
-- **A model in TypeScript must be [bundled for QuickJS](packages.md#run-a-typescript-model-without-node).** A package whose models need Node is set aside. The log and `/ready` name it, and its documents can only be read.
-- **A model has no network, no files and no clock of its own.** `Date` gives the time of the action, and the time zone is UTC.
+- **A model in TypeScript must be [bundled for QuickJS](packages.md#run-a-typescript-model-without-node), or the server needs a companion.** Without one, a package whose models need Node is set aside. The log and `/ready` name it, and its documents can only be read.
+- **A model has no network, no files and no clock of its own.** `Date` gives the time of the action, and the time zone is UTC. This is not so in the companion, where a model has all of Node.
 - A Rust model can only become part of the program in a build of your own. Its crate must not export the functions of a WebAssembly model, so leave out the feature `guest` of `ph-model`.
 
 ### Limits of a model
@@ -539,7 +540,7 @@ mutation { Packages { installPackage(name: "@team/boards") { package { name vers
 - **Only an administrator of the server can upload a package**, as for `installPackage`. A caller without a sign-in or without this right gets status 403. The server checks the right again after the last byte, and when the package starts.
 - **An upload starts nothing.** The package runs after `installPackage`. The answer of the upload is the name, the version, the digest and the types of the package. `reloadPackages` lists the last upload of each name.
 - **The server checks the digest of each file while the bytes arrive.** It refuses a wrong archive with status 400 and the reason, and deletes the files that it stored for it. It checks everything again each time that it reads a package.
-- **A package that needs Node is refused at once**, with the reason: a model that runs only in Node, a plugin, or a file that its manifest marks for Node.
+- **A package that needs Node is refused at once**, with the reason: a model that runs only in Node, a plugin, or a file that its manifest marks for Node. With [a companion](#code-that-needs-node), only a plugin is a reason.
 - **If the server ends** during the upload or before `installPackage`, the old state stays. Send the archive again.
 - **An update** is another upload and another `installPackage`. The old version runs until then, and also if the new one does not start.
 - **After `uninstallPackage`, the documents of the package are read-only.** A native server refuses this while documents use the models. The last upload stays, so you can install it again, and then edit the documents. `node.strictModels` refuses to remove a package that documents use.
@@ -577,12 +578,24 @@ On Cloudflare the companion is a container that belongs to the class `Companion`
 - **Only a call opens the connection.** Ten seconds after the last one the processes end, and then the connection. A start of the server, a look at `/ready` and an alarm without work for the package do not open it. An edit opens it if a package there has processors, because only its code knows which documents they want. So does a start with other code of the package, or while a processor still has something to get, such as a deletion that failed. The next call begins with new variables, so keep data in documents. A listener of `subscribeToSource` also ends with its process.
 - **If the companion ends during a call**, a query gets an error, and the next one works. A step of a workflow is [`INDETERMINATE`](operations.md#settle-a-step-whose-outcome-is-unknown), because it can have done its work.
 - **The container runs only when it is needed.** The first call starts it. It ends five minutes after the last connection, and your account pays for this time. Each start makes a new token, which only the class and the container have. The server reaches the container through its class, and the container has no address on the internet.
-- The companion has nothing of the server: no key, no secret and no document. It gets the files of a package by their digest and checks them, the variables of the package when its process starts, and the connection of a piece only with its call.
-- The rights of a call, the eight places, the limits of time and the 8 MiB for one message are the ones of an isolate. `extensionLimits.workerMemoryMb` and `workflowLimits.workerMemoryMb` count here.
+- The companion has nothing of the server: no key and no secret. It gets the state of a document only if an edit or a replay needs [a model for Node](#models-that-need-node), and keeps nothing of it. It gets the files of a package by their digest and checks them, the variables of the package when its process starts, and the connection of a piece only with its call.
+- The rights of a call, the eight places of the other code, the limits of time and the 8 MiB for one message are the ones of an isolate. `extensionLimits.workerMemoryMb` and `workflowLimits.workerMemoryMb` count here.
 - **`extensionNetwork` is weaker here than in an isolate.** It stops the usual requests of Node, and the code can go around it, as on a [native server](operations.md#limit-the-network-of-a-package). Pieces also cannot reach private addresses in the usual way.
 - The code of all packages runs as one user of the companion, as on a native server. Install only packages that you trust.
 
-If the setting is on and the deployment has no companion, `/ready` says so. A model that needs Node stays refused.
+If the setting is on and the deployment has no companion, `/ready` says so.
+
+### Models that need Node
+
+With `extensions.companion`, a package can have models that use modules of Node. The companion runs their reducers, their checks of inputs and their upgrades. The object still decides everything else: it checks the size of each answer, computes the hashes and stores the operations. The model cases of the contracts give the same hashes there as in QuickJS and on a native server. **A model that runs in QuickJS never goes to the companion**, also if the setting is `"always"`.
+
+- **One job needs few messages.** The object sends the actions of a job together, with the state of the document once. So 400 edits in one mutation are as many messages as one edit. Many mutations with one edit each need one message or more for each, so send edits together.
+- **Only work that needs the model opens the connection.** The server keeps the definitions of the models from the installation, so a start opens none. A read opens none while the stored state of the document is good. An old revision, or a document whose stored state is lost, needs the model.
+- **While the companion does not answer, edits wait and do not fail.** The server tries again after a second, and then after pauses that grow up to a minute. The edit is in the database, so it also waits over an end of the object. Edits of documents with other models go on. A request that needs the model for its own answer, for example a query for an old revision, gets the error `SERVER_BUSY`, and the client can send it again.
+- **A reducer that throws an error gives an operation with this error**, as everywhere. If a new process ends at an action, or needs too long for it, the package is the reason. Then the edit fails like one on a native server, after the repeats of `node.limits.maxRetries`.
+- **Documents of one model are edited beside each other**, each in its own process. Up to four documents wait for the companion at once, also of different models. `node.modelLimits.callSeconds` counts for each action, and the default is the 10 seconds of a model in Node.
+- The other limits of a document stay: 4 MiB for its state, and 2,048 actions for one job.
+- If the companion is away while the server meets a package for the first time, `installPackage` fails with `SERVER_BUSY`. A package that comes with the deployment is set aside until the companion answers, and the server tries it again by itself.
 
 ### Host plugins
 
@@ -681,7 +694,7 @@ The server works without them, and only their downloads fail until you have copi
 
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
-- Code of packages with [tables](packages.md#store-tables), and models that cannot run in QuickJS, also with [a companion](#code-that-needs-node).
+- Code of packages with [tables](packages.md#store-tables), also with [a companion](#code-that-needs-node).
 - Other commands of `ph-rs` that open a data directory. `doctor`, `compact`, `rebuild` and `processors` work with [`--url`](operations.md#maintain-a-running-server). For the others, [move the server to your computer](operations.md#move-a-server-to-a-worker-or-back).
 
 ## Size and speed
@@ -772,6 +785,7 @@ The other tests look inside the object:
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.
 - [packages.mjs](../crates/ph-worker/tests/packages.mjs) runs the code of 12 packages at once, and packages that cannot start. It checks what a package can reach, with and without `extensionNetwork`, a call that never ends, jobs and processors after a restart, and subscriptions that keep the object awake.
 - [companion.mjs](../crates/ph-worker/tests/companion.mjs) runs code that needs Node in a companion on the same computer. It kills the companion during a query and during a step, ends the object during a step, and counts the connections: none without the setting, and none without work. It also starts the class of the container with a program in place of the container, and runs a host plugin over a restart, a pause and a stop.
+- [node-models.mjs](../crates/ph-worker/tests/node-models.mjs) runs the model cases in a companion and compares the hashes with QuickJS and a native server. It counts the messages for 400 edits, and ends the companion and the object in the middle of a job. With `--measure` it tells the time and the memory for a state of 3 MB.
 - [container.mjs](../crates/ph-worker/tests/container.mjs) runs code that needs Node in a real container, kills it during a call, and lets it sleep. It needs Docker on Linux, and the internet for one image.
 - [uploads.mjs](../crates/ph-worker/tests/uploads.mjs) uploads, installs and removes a package. It ends the server in the middle of the upload and before the installation, and sends wrong archives.
 - [site.mjs](../crates/ph-worker/tests/site.mjs) asks a native server and a Worker with the same Connect site for the same paths and compares the answers. It counts the starts of the object, and gives it sites that do not fit. The [browser test](../crates/ph-connect/tests/site.mjs) runs Connect from a Worker with `--worker`.

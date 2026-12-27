@@ -20,6 +20,7 @@ use ph_runtime::Uploads;
 use ph_wire::Fault;
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 
 /// The path of the route, without the digest.
 pub(crate) const PATH: &str = "/operator/packages/";
@@ -99,8 +100,13 @@ pub(crate) fn refused(error: &anyhow::Error) -> Response {
 }
 
 /// Starts the packages that this start had to leave out, for example because
-/// the storage of the files did not answer.
-pub(crate) struct Repair(pub Packages);
+/// the storage of the files did not answer, or because it does not know their
+/// models yet.
+pub(crate) struct Repair {
+    pub packages: Packages,
+    /// Starts the server again.
+    pub renew: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 #[async_trait]
 impl Duty for Repair {
     fn name(&self) -> &str {
@@ -112,8 +118,17 @@ impl Duty for Repair {
     }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         budget.item();
+        let before = self.packages.aside();
         // The host tries again after a pause that grows with each failure.
-        Box::pin(self.0.repair()).await?;
+        let repaired = Box::pin(self.packages.repair()).await;
+        // Writes that wait for a model of them run at the next start.
+        if let Some(renew) = &self.renew
+            && self.packages.aside() < before
+            && self.packages.holds_writes()
+        {
+            renew();
+        }
+        repaired?;
         Ok(Next::Change(None))
     }
 }

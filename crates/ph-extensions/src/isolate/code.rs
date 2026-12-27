@@ -1,11 +1,12 @@
 //! What an isolate runs: the program of this crate, and the files of a package.
+use super::models::KIND;
 use crate::{
     Hosts, NodeOptions, Output, PackageEntry, Result, Value,
     guest::{IMPORTS, PART},
     json,
 };
 use anyhow::{Context, bail, ensure};
-use ph_packages::{Binding, Runs, VerifiedPackage};
+use ph_packages::{Binding, ModelExport, Runs, VerifiedPackage};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -183,6 +184,37 @@ impl IsolateCode {
             limit: options.max_frame_bytes,
             log: matches!(options.output, Output::Log | Output::Print),
             companion,
+        })
+    }
+    /// The models of an export, which always need Node here.
+    pub(super) fn models(
+        package: Arc<VerifiedPackage>,
+        export: &ModelExport,
+        options: &NodeOptions,
+    ) -> Result<Self> {
+        let ModelExport { path, export, args } = export;
+        let setup = json!({
+            "package": package.digest()?, "path": path, "export": export, "args": args
+        });
+        // A factory can make several models.
+        let own = match args.is_empty() {
+            true => String::new(),
+            false => format!(" {}", hex::encode(Sha256::digest(json!(args).to_string()))),
+        };
+        Ok(Self {
+            key: format!("{} {KIND} {path} {export}{}", package.name, own),
+            identity: hex::encode(Sha256::digest(setup.to_string())),
+            network: None,
+            environment: "{}".into(),
+            compute: COMPUTE,
+            name: String::new(),
+            session: String::new(),
+            kind: KIND.into(),
+            heap_mb: options.heap_mb,
+            limit: options.max_frame_bytes,
+            log: matches!(options.output, Output::Log | Output::Print),
+            companion: true,
+            package,
         })
     }
     pub(super) fn companion(&self) -> bool {

@@ -112,6 +112,11 @@ impl Place {
         Ok((entry.on(host.clone()), host))
     }
 }
+/// The companion of a Worker.
+#[cfg(not(windows))]
+pub fn companion() -> Arc<dyn Isolates> {
+    Arc::new(Companion(Bridge::get()))
+}
 /// A package without a folder. Its code is `entry.js`.
 pub fn package(
     files: BTreeMap<String, String>,

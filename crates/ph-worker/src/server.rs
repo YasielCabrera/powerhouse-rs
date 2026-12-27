@@ -22,6 +22,7 @@ use ph_api::Large;
 use ph_api::socket::{ByHost, Connection, Events};
 use ph_attachments::{Order, Report, Service};
 use ph_extensions::{Output, isolate::Companion};
+use ph_packages::ModelCompanion;
 use ph_rt::{
     duty::{Budget, Changes, Duty, Next},
     time::Instant,
@@ -387,9 +388,10 @@ impl Server {
 
     /// Run a file of model cases against the models of this server.
     #[cfg(feature = "examples")]
-    pub fn cases(&self, suite: &[u8]) -> Result<String, JsError> {
+    pub async fn cases(&self, suite: Vec<u8>) -> Result<String, JsError> {
         let models = self.runtime.reactor().registry();
-        let result = ph_model::cases::verify(&models, suite)?;
+        let work = || ph_model::cases::verify(&models, &suite);
+        let result = ph_model::run::Run::complete(work).await?;
         Ok(result.to_string())
     }
 
@@ -646,6 +648,13 @@ async fn open(
         .uploads()
         .map(|files| Arc::new(Uploads::new(files)) as _);
     models.companion = config.extensions.companion.on();
+    let companion = packages::companion(models.companion, host.companion(), &host.name());
+    let node_models = packages::models(&companion, store.clone(), OUTPUT);
+    models.loader.companion = match (&companion, &node_models) {
+        (Companion::Off, _) => ModelCompanion::Off,
+        (_, Some(models)) => ModelCompanion::On(models.clone()),
+        (_, None) => ModelCompanion::Missing,
+    };
     let mut parts =
         ph_runtime::Parts::with_models(store.clone(), key, account, models, node).await?;
     parts.reactor.access_cache = Some(ACCESS);
@@ -666,8 +675,6 @@ async fn open(
         );
     }
     let lacks_administrator = config.lacks_administrator();
-    let companion = config.extensions.companion.on();
-    let companion = packages::companion(companion, host.companion(), &host.name());
     let lacks_companion = matches!(companion, Companion::Missing);
     if lacks_companion {
         tracing::warn!("{NO_COMPANION}");
@@ -732,6 +739,9 @@ async fn open(
     // While an object starts, no isolate would get an answer from it.
     if let Some(isolates) = isolates {
         isolates.begin();
+    }
+    if let Some(models) = node_models {
+        models.begin();
     }
     Ok(Server {
         store,

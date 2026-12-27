@@ -297,9 +297,8 @@ fn accept(manifest: &PackageManifest, companion: bool) -> Result<()> {
         node.join(", ")
     );
     // The other parts would stay refused.
-    if !companion && manifest.needs_node(true).is_empty() {
-        text +=
-            ". Set extensions.companion to true, and a companion container runs what needs Node";
+    if let Some(advice) = manifest.node_advice().filter(|_| !companion) {
+        text += &format!(". {advice}");
     }
     Err(Fault::BAD_USER_INPUT.because(text).into())
 }

@@ -34,6 +34,7 @@ ph-sdk = { path = "../ph-sdk" }
 ph-wire = { path = "../ph-wire" }
 ph-store = { path = "../ph-store" }
 ph-packages = { path = "../ph-packages" }
+ph-model = { path = "../ph-model" }
 ph-model-js = { path = "../ph-model-js" }
 async-trait.workspace = true
 async-stream.workspace = true

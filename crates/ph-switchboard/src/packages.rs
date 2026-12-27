@@ -14,7 +14,7 @@ use ph_api::{FieldRequest, RequestContext, WeakApi, async_trait};
 use ph_extensions::{
     self as extensions, Background, Node, NodeGraph, Runner, Supervisor, Task, isolate::TriesLater,
 };
-use ph_packages::VerifiedPackage;
+use ph_packages::{NotYet, VerifiedPackage};
 use ph_runtime::{self as runtime, Runtime};
 use ph_sdk as sdk;
 use ph_wire::Fault;
@@ -605,6 +605,14 @@ impl Packages {
         }
         failed
     }
+    /// How many installed packages do not run.
+    pub fn aside(&self) -> usize {
+        self.manager().aside().len()
+    }
+    /// Whether accepted writes wait for a model.
+    pub fn holds_writes(&self) -> bool {
+        self.0.reactor.held_writes() > 0
+    }
     async fn start_again(&self, package: Arc<VerifiedPackage>) -> Result<()> {
         let started = Box::pin(self.start_late(&package)).await;
         match &started {
@@ -738,7 +746,10 @@ impl Packages {
 }
 /// The operator needs the reason and not only the last step.
 fn explained(error: anyhow::Error) -> anyhow::Error {
-    if Fault::of(&error).is_some() || ph_api::store_unavailable(&error).is_some() {
+    if error.is::<NotYet>() {
+        let text = format!("{error:#}. Install the package again later");
+        Fault::SERVER_BUSY.because(text).into()
+    } else if Fault::of(&error).is_some() || ph_api::store_unavailable(&error).is_some() {
         error
     } else {
         anyhow::anyhow!("{error:#}")

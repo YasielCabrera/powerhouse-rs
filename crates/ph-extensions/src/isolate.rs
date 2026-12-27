@@ -11,6 +11,7 @@
 //! is another implementation of the same trait: `companion-host.mjs` starts a
 //! process of Node for each session, through the program of `companion.rs`.
 mod code;
+mod models;
 mod pieces;
 mod places;
 use crate::{
@@ -21,6 +22,9 @@ use crate::{
 use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 pub use code::{IsolateCode, Module, ModuleKind, needs_node};
+pub use models::CompanionModels;
+#[cfg(feature = "native")]
+pub(crate) use models::KIND as MODELS;
 use ph_api::{Events, RequestContext, SubscriptionPlace};
 use ph_model_js::{LOG_TARGET, Output, Secrets};
 use ph_rt::time::{SystemTime, UNIX_EPOCH};
@@ -588,7 +592,7 @@ impl Isolate {
             live: Arc::downgrade(&running.live),
         });
         isolate.away.store(false, Ordering::Relaxed);
-        let events = IsolateEvents(Arc::downgrade(&isolate));
+        let events = IsolateEvents(Target::Export(Arc::downgrade(&isolate)));
         let port = running.isolates.open(code, events)?;
         ph_rt::spawn(async move {
             tokio::select! {
@@ -763,10 +767,25 @@ impl Place for Isolate {
 }
 
 /// What the isolate of an export sends to the server.
-pub struct IsolateEvents(Weak<Isolate>);
+pub struct IsolateEvents(Target);
+enum Target {
+    Export(Weak<Isolate>),
+    /// The models of a package only run in the companion.
+    Models(Weak<models::Process>),
+}
 impl IsolateEvents {
     fn isolate(&self) -> Result<Arc<Isolate>> {
-        self.0.upgrade().context("the export has closed")
+        match &self.0 {
+            Target::Export(isolate) => isolate.upgrade(),
+            Target::Models(_) => None,
+        }
+        .context("the export has closed")
+    }
+    fn models(&self) -> Option<Arc<models::Process>> {
+        match &self.0 {
+            Target::Export(_) => None,
+            Target::Models(process) => process.upgrade(),
+        }
     }
     /// The answer to a request.
     pub fn receive(&self, request: u64, text: &str) {
@@ -788,24 +807,23 @@ impl IsolateEvents {
     }
     /// Text that the code wrote with `console`.
     pub fn log(&self, level: &str, text: &str) {
+        if let Some(models) = self.models() {
+            return models.log(level, text);
+        }
         let Ok(isolate) = self.isolate() else { return };
         if matches!(isolate.options.output, Output::Reasons | Output::Discard) {
             return;
         }
         let (package, extension) = (isolate.entry.owner(), isolate.entry.export());
         let text = isolate.secrets.redact(text);
-        for line in text.lines() {
-            match level {
-                "error" => tracing::error!(target: LOG_TARGET, package, extension, "{line}"),
-                "warn" => tracing::warn!(target: LOG_TARGET, package, extension, "{line}"),
-                "debug" => tracing::debug!(target: LOG_TARGET, package, extension, "{line}"),
-                _ => tracing::info!(target: LOG_TARGET, package, extension, "{line}"),
-            }
-        }
+        print(package, extension, level, &text);
     }
     /// A request failed in a way that the code did not choose. The isolate can
     /// be gone, or it needed too much time or memory.
     pub fn lost(&self, reason: &str) {
+        if let Some(models) = self.models() {
+            return models.end(models::End::Lost(reason.into()));
+        }
         if let Ok(isolate) = self.isolate() {
             isolate.lost(reason);
         }
@@ -813,6 +831,9 @@ impl IsolateEvents {
     /// The connection to the companion ended or did not open, which is not the
     /// fault of the code.
     pub fn away(&self, reason: &str) {
+        if let Some(models) = self.models() {
+            return models.end(models::End::Away(reason.into()));
+        }
         if let Ok(isolate) = self.isolate() {
             isolate.away.store(true, Ordering::Relaxed);
             isolate.lost(reason);
@@ -821,6 +842,9 @@ impl IsolateEvents {
     /// A line of the process in the companion: an answer, a call of the code or
     /// a message without an answer.
     pub fn message(&self, text: &str) {
+        if let Some(models) = self.models() {
+            return models.message(text);
+        }
         if let Ok(isolate) = self.isolate()
             && let Err(error) = isolate.message(text)
         {
@@ -830,6 +854,9 @@ impl IsolateEvents {
     /// End the process in the companion if no call needs it. The next call
     /// starts another one. Returns whether it ends.
     pub fn rest(&self) -> bool {
+        if let Some(models) = self.models() {
+            return models.rest();
+        }
         let Ok(isolate) = self.isolate() else {
             return true;
         };
@@ -847,6 +874,9 @@ impl IsolateEvents {
     /// The program of the companion is about to end, and waits a few seconds
     /// for its processes. The next call starts another one.
     pub fn leave(&self) {
+        if let Some(models) = self.models() {
+            models.rest();
+        }
         let Ok(isolate) = self.isolate() else { return };
         match isolate.replay.get().cloned() {
             None => drop(isolate.usage.unused(|| isolate.wire.stop.cancel())),
@@ -862,5 +892,17 @@ impl IsolateEvents {
         let opened = ph_rt::time::timeout(limit, isolate.open()).await;
         opened.map_err(|_| isolate.entry.overdue("start", limit))??;
         Ok(())
+    }
+}
+
+/// Write what code printed into the log.
+fn print(package: &str, extension: &str, level: &str, text: &str) {
+    for line in text.lines() {
+        match level {
+            "error" => tracing::error!(target: LOG_TARGET, package, extension, "{line}"),
+            "warn" => tracing::warn!(target: LOG_TARGET, package, extension, "{line}"),
+            "debug" => tracing::debug!(target: LOG_TARGET, package, extension, "{line}"),
+            _ => tracing::info!(target: LOG_TARGET, package, extension, "{line}"),
+        }
     }
 }

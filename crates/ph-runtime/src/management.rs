@@ -3,13 +3,13 @@
 //! inject a filesystem path or cause an unreviewed npm install. A server
 //! without folders takes the packages that an administrator uploads instead.
 use crate::{
-    Aside, Catalog, Config, Packages, Reactor, Registry, Store,
+    Aside, Catalog, Config, Packages, Reactor, Registry, Store, registry,
     uploads::{Uploads, version_in},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures::future::join_all;
 use ph_packages::{
-    PackageLoader, PackageManifest, Starting, VerifiedPackage, verify, verify_to_start,
+    PackageLoader, PackageManifest, Prepared, Starting, VerifiedPackage, verify, verify_to_start,
 };
 use ph_store::Commit;
 use ph_wire::Fault;
@@ -209,6 +209,8 @@ pub struct PackageManager {
     allowed: Arc<RwLock<Sources>>,
     /// Only on a server without folders.
     uploads: Option<Uploads>,
+    /// Packages of the host that this start had to leave out for now.
+    later: Arc<Packages>,
     /// Packages that were approved for the next start since this one.
     waiting: Arc<RwLock<BTreeSet<String>>>,
     development: Option<String>,
@@ -297,7 +299,7 @@ fn in_memory(package: &VerifiedPackage) -> usize {
 }
 
 /// The installed uploads by their names, and why one cannot be read.
-type Opened = BTreeMap<String, Result<Arc<VerifiedPackage>>>;
+type Opened = BTreeMap<String, Result<registry::Ready>>;
 
 /// Install what was active before. `opened` is for a server without folders.
 /// Nobody can correct it before it starts, so a package that fails stays in the
@@ -310,7 +312,7 @@ fn reopen(
     loader: &PackageLoader,
 ) -> Result<(Catalog, Records)> {
     let mut records = Records::new();
-    for package in &catalog.packages {
+    for package in catalog.packages.iter().chain(&catalog.later) {
         let mut entry = Installed::entry(package, None)?;
         if let Some(old) = prior.get(&entry.name)
             && old.digest == entry.digest
@@ -328,7 +330,7 @@ fn reopen(
         if let Some(upload) = opened.as_mut().and_then(|all| all.remove(name)) {
             records.insert(name.clone(), old.clone());
             match upload {
-                Ok(package) => drop(pending.insert(name.clone(), package)),
+                Ok(ready) => drop(pending.insert(name.clone(), ready)),
                 Err(reason) => catalog.aside.push(Aside {
                     package: name.clone(),
                     reason: reason.context("its stored files cannot be used"),
@@ -350,10 +352,11 @@ fn reopen(
             "active package pin changed: {name}. If you changed it yourself, approve it again with its digest"
         );
         records.insert(name.clone(), current);
-        pending.insert(name.clone(), source.package.clone());
+        let ready = (source.package.clone(), Ok(Prepared::default()));
+        pending.insert(name.clone(), ready);
     }
     while !pending.is_empty() {
-        let ready = pending.iter().find(|(_, package)| {
+        let ready = pending.iter().find(|(_, (package, _))| {
             let mut pins = package.requires().iter();
             pins.all(|pin| catalog.registry.get(&pin.id, pin.version).is_some())
         });
@@ -367,17 +370,20 @@ fn reopen(
             }));
             break;
         };
-        let Some(package) = pending.remove(&name) else {
+        let Some((package, prepared)) = pending.remove(&name) else {
             break;
         };
-        // The registry stays as it was after an error.
-        match loader.install_verified(&mut catalog.registry, &package) {
+        let installed = prepared.and_then(|prepared| {
+            // The registry stays as it was after an error.
+            Ok(loader.install_prepared(&mut catalog.registry, &package, prepared)?)
+        });
+        match installed {
             Ok(_) => catalog.packages.push(package),
             Err(error) if opened.is_some() => catalog.aside.push(Aside {
                 package: name,
-                reason: error.into(),
+                reason: error,
             }),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         }
     }
     Ok((catalog, records))
@@ -400,13 +406,21 @@ impl PackageManager {
             .unwrap_or_default();
         let approved = cfg.catalog.clone();
         let opened = if catalog.lenient {
-            let fixed: BTreeSet<_> = catalog.packages.iter().map(|p| &p.name).collect();
+            let own = catalog.packages.iter().chain(&catalog.later);
+            let fixed: BTreeSet<_> = own.map(|p| &p.name).collect();
             let packages = prior.values();
             let packages = packages.filter(|p| p.managed && !fixed.contains(&p.name));
             let packages = packages.map(async |package| {
                 let opened = match &uploads {
                     Some(uploads) => uploads.open(&package.digest).await,
                     None => Err(anyhow!("this server has no storage for packages")),
+                };
+                let opened = match opened {
+                    Ok(opened) => {
+                        let prepared = loader.prepare(&opened).await;
+                        Ok((opened, prepared))
+                    }
+                    Err(error) => Err(error),
                 };
                 (package.name.clone(), opened)
             });
@@ -416,8 +430,9 @@ impl PackageManager {
         };
         let development = cfg.development.as_ref().map(|d| d.name.clone());
         let factory = loader.clone();
-        let (allowed, catalog, mut records, changed) = ph_rt::spawn_blocking(move || {
-            let fixed = catalog.packages.iter().map(|p| p.name.clone()).collect();
+        let (allowed, mut catalog, mut records, changed) = ph_rt::spawn_blocking(move || {
+            let own = catalog.packages.iter().chain(&catalog.later);
+            let fixed = own.map(|p| p.name.clone()).collect();
             let (allowed, starting) = sources(approved, &fixed)?;
             let (mut catalog, records) = reopen(catalog, &allowed, opened, &prior, &factory)?;
             catalog.starting.extend(starting);
@@ -455,6 +470,7 @@ impl PackageManager {
                 stored => stored?.revisions[0],
             };
         }
+        let later = Arc::new(std::mem::take(&mut catalog.later));
         let state = State {
             revision,
             records,
@@ -465,6 +481,7 @@ impl PackageManager {
             Self {
                 allowed: Arc::new(RwLock::new(allowed)),
                 uploads,
+                later,
                 waiting: Default::default(),
                 development,
                 current: Arc::new(RwLock::new(state)),
@@ -657,22 +674,31 @@ impl PackageManager {
     fn runs(&self, name: &str) -> bool {
         self.packages().iter().any(|package| package.name == name)
     }
+    fn of_host(&self, name: &str) -> Option<&Arc<VerifiedPackage>> {
+        self.later.iter().find(|package| package.name == name)
+    }
     /// The installed packages that this start runs without, because it could
     /// not read or install them.
     pub fn aside(&self) -> Vec<String> {
         let mut names = self.installed();
-        names.retain(|package| package.managed && !self.runs(&package.name));
+        names.retain(|package| {
+            let can = package.managed || self.of_host(&package.name).is_some();
+            can && !self.runs(&package.name)
+        });
         names.into_iter().map(|package| package.name).collect()
     }
     /// Try to run one of [`PackageManager::aside`] after all, for example when
     /// the storage of the files answers again. None if it runs already.
     pub async fn repair(&self, reactor: &Reactor, name: &str) -> Result<Option<PackageChange>> {
         let guard = self.gate.clone().lock_owned().await;
-        let (Some(info), Some(uploads), false) = (self.get(name), &self.uploads, self.runs(name))
-        else {
+        let (Some(info), false) = (self.get(name), self.runs(name)) else {
             return Ok(None);
         };
-        let package = uploads.open(&info.digest).await?;
+        let package = match (self.of_host(name), &self.uploads) {
+            (Some(package), _) => package.clone(),
+            (None, Some(uploads)) => uploads.open(&info.digest).await?,
+            (None, None) => return Ok(None),
+        };
         self.fits(name, &package)?;
         let change = self.stage(guard, reactor, info, Some(package)).await?;
         // The store has it already.
@@ -798,10 +824,11 @@ impl PackageManager {
         let starting = new.as_ref().map(|package| package.starting());
         if let Some(package) = &new {
             let loader = self.loader.clone();
+            let prepared = loader.prepare(package).await?;
             let draft = package.clone();
             registry = ph_rt::spawn_blocking(move || {
                 draft.recheck()?;
-                loader.install_verified(&mut registry, &draft)?;
+                loader.install_prepared(&mut registry, &draft, prepared)?;
                 Ok::<_, anyhow::Error>(registry)
             })
             .await??;

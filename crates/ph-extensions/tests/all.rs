@@ -9,6 +9,8 @@ mod factories;
 mod host;
 mod isolates;
 mod listeners;
+#[cfg(not(windows))]
+mod models;
 mod packages;
 mod processors;
 mod sharing;

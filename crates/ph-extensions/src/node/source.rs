@@ -2,6 +2,7 @@
 use crate::{
     Result,
     guest::{IMPORTS, PART},
+    isolate::MODELS,
 };
 
 /// How a process reads its messages.
@@ -17,6 +18,9 @@ const SESSION: &str = concat!(
 /// A function of the command line may need the main thread of Node. Everything
 /// else runs in a worker, which can wait for an answer of the host.
 pub(super) fn source(kind: &str) -> Result<String> {
+    if kind == MODELS {
+        return Ok(ph_model_js::REMOTE_HOST.into());
+    }
     if kind == "function" {
         return Ok(format!(
             "{LINES}\n{SESSION}\n{PART}\nserveProcess(async () => dispatch);"
