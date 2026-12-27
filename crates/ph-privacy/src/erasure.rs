@@ -565,7 +565,14 @@ impl Privacy {
                     let marker = reactor.purge_in_pages(id, options).await?;
                     // Nobody sees the document any more. Its operations go in
                     // pages, and the store knows which ones are left.
-                    while reactor.store().purge_rest().await? {
+                    loop {
+                        match reactor.store().purge_rest().await {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            // The rest of another document failed.
+                            Err(_) if reactor.store().is_purge_done(id).await? => break,
+                            Err(error) => return Err(error.into()),
+                        }
                         budget.item();
                         budget.rows(PURGE_ROWS);
                         if budget.spent() {

@@ -2458,7 +2458,7 @@ Both commands read and write the store in parts, so their memory does not grow w
 | --- | --- |
 | A folder that an earlier version of `ph-rs` wrote, with `manifest.json` and `store.json`. This needs memory for the whole store | In the folder |
 | Only the file `store.jsonl.gz` | Not in it |
-| The SQLite file of a [Worker](worker.md), from `cf durable-objects export`, or `reactor.sqlite3` of a stopped server | Not in it |
+| The SQLite file of a [Worker](worker.md), from `cf durable-objects export`, or `reactor.sqlite3` of a stopped server. `restore` refuses the file of a Worker whose [old operations are in its bucket](worker.md#old-operations). Use `ph-rs backup --url` for that one | Not in it |
 | A folder with `store.jsonl.gz` or, for the SQLite file, `store.sqlite3` | In the folder `attachments` beside it, also with [the names of a Worker](worker.md#the-attachments-of-a-moved-store) |
 
 If the input has no attachments, `restore` looks for each file in the place that the new settings name. `missingAttachments` in its answer counts the ones that are not there. The store works without them, and only their downloads fail. Copy them from the earlier folder or bucket to the same names, `content/`, the first two characters of the digest, `/` and the digest.

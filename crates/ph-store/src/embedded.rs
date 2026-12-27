@@ -15,12 +15,17 @@
 //!   database can have only one.
 //! - A cursor has no stable view after a wait. [`Sql::run`] therefore returns
 //!   all rows, and a call never waits between two of its statements.
+//! - Old operations can lie in files, see [`crate::segments`]. The module `old`
+//!   has the reads that wait for them.
+
+mod old;
 
 pub use crate::engine::Param;
 use crate::{
     AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Store,
     StoreError, Stream, Visitor, at_once,
     engine::{self, Dialect, Migration, Reading, Row, SQLITE_MIGRATIONS, Session, Statement},
+    segments::{Files, Segments},
     transfer::{Checks, Line, Page},
     validation,
 };
@@ -108,6 +113,9 @@ pub struct EmbeddedStore<S> {
     exports: Mutex<Vec<Weak<Mutex<Reading>>>>,
     /// The number of imports that began. Only the last one may write.
     imports: AtomicU32,
+    /// Where the segments are.
+    files: Option<Arc<dyn Files>>,
+    old: old::Old,
 }
 
 /// Nothing fails while it has one of these locks.
@@ -124,7 +132,18 @@ impl<S: Sql> EmbeddedStore<S> {
             at_once(engine::migrate(&mut Open(&store)))?;
             store.sql.run(PARTS, &[]).map(drop)
         })?;
+        store.find_old()?;
         Ok(store)
+    }
+    /// Keep old operations in these files. A store that has some there cannot
+    /// read them without this.
+    pub fn with_files(mut self, files: Arc<dyn Files>) -> Self {
+        self.files = Some(files);
+        self
+    }
+    /// Whether operations of this store are in files.
+    pub fn has_segments(&self) -> bool {
+        self.old_after(0)
     }
     /// Open a store in which an import did not end, see
     /// [`StoreError::Unfinished`]. Only [`Store::begin_import`] and
@@ -188,6 +207,8 @@ impl<S: Sql> EmbeddedStore<S> {
             turns: AtomicU32::new(0),
             exports: Mutex::default(),
             imports: AtomicU32::new(0),
+            files: None,
+            old: old::Old::default(),
         }
     }
     /// The database of the host.
@@ -333,6 +354,9 @@ impl<S: Sql> Session for Open<'_, S> {
     async fn rows(&mut self, s: Statement<'_>) -> Result<Vec<Self::Row>> {
         self.0.query(s)
     }
+    fn has_files(&self) -> bool {
+        self.0.files.is_some()
+    }
     async fn script(&mut self, text: &'static str) -> Result<()> {
         self.0.sql.run(text, &[]).map(drop)
     }
@@ -378,6 +402,9 @@ impl<S: Sql> Store for EmbeddedStore<S> {
     fn at_once(&self) -> Option<&dyn AtOnce> {
         Some(self)
     }
+    fn segments(&self) -> Option<&dyn Segments> {
+        self.files.is_some().then_some(self as &dyn Segments)
+    }
     async fn get(&self, ns: &str, key: &str) -> Result<Record> {
         engine::get(&mut self.session().await, ns, key).await
     }
@@ -404,16 +431,37 @@ impl<S: Sql> Store for EmbeddedStore<S> {
         self.transaction(|| at_once(engine::visit(&mut session, ranges, each)))
     }
     async fn stream(&self, stream: &Stream, from_index: u64, limit: u32) -> Result<Vec<Event>> {
-        engine::stream(&mut self.session().await, stream, from_index, limit).await
+        self.old_stream(stream, from_index, limit).await
+    }
+    async fn place(&self, stream: &Stream, index: u64, id: &str) -> Result<Option<u64>> {
+        self.old_place(stream, index, id).await
     }
     async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Result<Vec<Event>> {
-        engine::document(&mut self.session().await, id, branch, after, limit).await
+        let mut session = self.session().await;
+        if !self.old_after(after) {
+            let found = engine::document(&mut session, id, branch, after, limit).await?;
+            // On a host with threads, a move can have ended before the statement.
+            if !self.old_after(after) {
+                return Ok(found);
+            }
+        }
+        validation::selected(&[id], branch, after, old::END, limit)?;
+        self.old_between(Some((&[id], branch)), (after, old::END), limit)
+            .await
     }
     async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {
-        engine::has_operations(&mut self.session().await, id, branch, ids).await
+        self.old_operations(id, branch, ids).await
     }
     async fn feed(&self, after: u64, limit: u32) -> Result<Vec<Event>> {
-        engine::feed(&mut self.session().await, after, limit).await
+        let mut session = self.session().await;
+        if !self.old_after(after) {
+            let found = engine::feed(&mut session, after, limit).await?;
+            if !self.old_after(after) {
+                return Ok(found);
+            }
+        }
+        validation::page(after, limit)?;
+        self.old_between(None, (after, old::END), limit).await
     }
     async fn collection(
         &self,
@@ -424,10 +472,23 @@ impl<S: Sql> Store for EmbeddedStore<S> {
         limit: u32,
     ) -> Result<Vec<Event>> {
         let mut session = self.session().await;
-        engine::collection(&mut session, ids, branch, after, through, limit).await
+        if !self.old_after(after) {
+            let found = engine::collection(&mut session, ids, branch, after, through, limit);
+            let found = found.await?;
+            if !self.old_after(after) {
+                return Ok(found);
+            }
+        }
+        let names = validation::selected(ids, branch, after, through, limit)?;
+        let names: Vec<_> = names.into_iter().collect();
+        if after >= through || names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.old_between(Some((&names, branch)), (after, through), limit)
+            .await
     }
     async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
-        engine::events_at(&mut self.session().await, ordinals).await
+        self.old_at(ordinals).await
     }
     async fn head(&self) -> Result<u64> {
         engine::head(&mut self.session().await).await
@@ -442,6 +503,9 @@ impl<S: Sql> Store for EmbeddedStore<S> {
         // Also if the commit fails, because an export reads what is there.
         self.note(&batch);
         self.transaction(|| {
+            if !batch.purges.is_empty() {
+                self.old.forget();
+            }
             at_once(async {
                 let head = engine::locked_head(&mut session).await?;
                 let receipt = engine::decide(&mut session, &batch, batch.inputs()?, head).await?;
@@ -451,14 +515,33 @@ impl<S: Sql> Store for EmbeddedStore<S> {
         })
     }
     async fn purge_rest(&self) -> Result<bool> {
-        let mut session = self.session().await;
-        self.work.fetch_add(COMMIT, Relaxed);
-        self.transaction(|| at_once(engine::purge_rest(&mut session)))
+        let (mut after, mut failed) = (String::new(), None);
+        loop {
+            let mut session = self.session().await;
+            self.work.fetch_add(COMMIT, Relaxed);
+            let left = self.transaction(|| at_once(engine::purge_rest(&mut session, &after)))?;
+            match left {
+                Some((id, engine::Left::Files)) => match self.purge_files(&id).await {
+                    Ok(()) => return Ok(true),
+                    // The files of one document must not hold up the others.
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                        after = id;
+                    }
+                },
+                Some(_) => return Ok(true),
+                None => return failed.map_or(Ok(false), Err),
+            }
+        }
     }
     async fn begin_export(&self) -> Result<Box<dyn Export + '_>> {
         let at = Arc::new(Mutex::new(Reading::default()));
         lock(&self.exports).push(Arc::downgrade(&at));
-        Ok(Box::new(Exporting { store: self, at }))
+        Ok(Box::new(Exporting {
+            store: self,
+            at,
+            held: Default::default(),
+        }))
     }
     async fn begin_import(&self) -> Result<Box<dyn Import + '_>> {
         Ok(Box::new(self.start_import().await?))
@@ -471,14 +554,14 @@ impl<S: Sql> Store for EmbeddedStore<S> {
 struct Exporting<'a, S> {
     store: &'a EmbeddedStore<S>,
     at: Arc<Mutex<Reading>>,
+    /// Operations of segments for the next page.
+    held: old::Held,
 }
 #[async_trait]
 impl<S: Sql> Export for Exporting<'_, S> {
     /// Nobody else gets a turn within a page.
     async fn next(&mut self) -> Result<Page> {
-        let mut session = self.store.session().await;
-        let mut at = lock(&self.at);
-        at_once(engine::export(&mut session, &mut at))
+        self.next_page().await
     }
 }
 
@@ -547,8 +630,8 @@ impl<S: Sql> Import for Importing<'_, S> {
     async fn finish(self: Box<Self>, head: u64) -> Result<()> {
         exact(head)?;
         loop {
-            let mut session = self.session().await?;
-            if !(self.store).transaction(|| at_once(engine::purge_rest(&mut session)))? {
+            self.session().await?;
+            if !self.store.purge_rest().await? {
                 break;
             }
         }

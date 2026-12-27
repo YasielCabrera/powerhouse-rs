@@ -599,6 +599,13 @@ impl Reactor {
         }
     }
 
+    /// The place of the newest keyframe up to this place in the log. A read of a
+    /// later state, and an edit that belongs to a later place, need nothing from
+    /// before it, except to replay the whole history.
+    pub async fn last_keyframe(&self, key: &DocumentKey, ordinal: u64) -> Result<Option<u64>> {
+        let found = self.keyframe_through(key, ordinal).await?;
+        Ok(found.map(|(at, ..)| at))
+    }
     /// The newest usable keyframe at or before this event, and its place.
     async fn keyframe_through(
         &self,
@@ -723,12 +730,9 @@ impl Reactor {
             {
                 let anchor = Stream::new(&key.document_id, &key.branch, &meta.anchor_scope);
                 let index = u64::from(meta.anchor_index);
-                let events = self.store().stream(&anchor, index, 1).await?;
-                if let Some(event) = events.first()
-                    && event.index == index
-                    && event.operation_id == meta.anchor_id
-                {
-                    return Ok(Some((event.ordinal, row.key, meta)));
+                let place = self.store().place(&anchor, index, &meta.anchor_id).await?;
+                if let Some(place) = place {
+                    return Ok(Some((place, row.key, meta)));
                 }
             }
             after = Some(row.key);

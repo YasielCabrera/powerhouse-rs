@@ -54,6 +54,10 @@ pub struct Watched {
     pub slow: AtomicBool,
     /// How many milliseconds the clock of the store is late.
     pub late: AtomicU64,
+    /// Move everything that can be there into segments after this number of new
+    /// operations. Zero is never.
+    pub archive: AtomicU32,
+    appended: AtomicU32,
 }
 
 /// The next scan of this namespace tells `read` that it has its rows, and gives
@@ -97,6 +101,8 @@ impl Watched {
             lost: AtomicU64::new(0),
             unreadable: AtomicU64::new(0),
             rival: Mutex::new(None),
+            archive: AtomicU32::new(0),
+            appended: AtomicU32::new(0),
         })
     }
     /// The work since the last call.
@@ -241,6 +247,17 @@ impl Store for Watched {
         self.ask();
         self.events(self.inner.stream(stream, from, limit).await?)
     }
+    async fn place(&self, stream: &Stream, index: u64, id: &str) -> Result<Option<u64>> {
+        self.ask();
+        let found = self.inner.place(stream, index, id).await?;
+        // The same answer as the one of a store without another way.
+        let event = self.inner.stream(stream, index, 1).await?;
+        let event = event
+            .first()
+            .filter(|event| event.index == index && event.operation_id == id);
+        assert_eq!(found, event.map(|event| event.ordinal));
+        Ok(found)
+    }
     async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Result<Vec<Event>> {
         self.ask();
         self.events(self.inner.document(id, branch, after, limit).await?)
@@ -310,7 +327,15 @@ impl Store for Watched {
         let bytes = values.chain(payloads).map(|v| v.to_string().len()).sum();
         let written = batch.changes.len() + batch.appends.len();
         let appends = !batch.appends.is_empty();
+        let new = batch.appends.len() as u32;
         let receipt = self.inner.commit(batch).await?;
+        let archive = self.archive.load(SeqCst);
+        if archive > 0 && self.appended.fetch_add(new, SeqCst) + new >= archive {
+            self.appended.store(0, SeqCst);
+            // A server does both in the background.
+            while self.inner.purge_rest().await? {}
+            archive_all(self.inner.as_ref()).await?;
+        }
         if appends && self.cut.swap(false, SeqCst) {
             self.broken.store(true, SeqCst);
         }
@@ -321,6 +346,18 @@ impl Store for Watched {
         self.written.fetch_add(written, SeqCst);
         Ok(receipt)
     }
+    fn segments(&self) -> Option<&dyn ph_store::segments::Segments> {
+        self.inner.segments()
+    }
+    async fn purge_rest(&self) -> Result<bool> {
+        self.inner.purge_rest().await
+    }
+    async fn begin_export(&self) -> Result<Box<dyn ph_store::Export + '_>> {
+        self.inner.begin_export().await
+    }
+    async fn begin_import(&self) -> Result<Box<dyn ph_store::Import + '_>> {
+        self.inner.begin_import().await
+    }
     async fn export(&self) -> Result<Snapshot> {
         self.inner.export().await
     }
@@ -329,5 +366,21 @@ impl Store for Watched {
     }
     async fn now_ms(&self) -> Result<u64> {
         Ok(self.inner.now_ms().await? - self.late.load(SeqCst))
+    }
+}
+
+/// Move everything into segments that can be there.
+#[allow(dead_code, reason = "each test file uses its own part")]
+pub async fn archive_all(store: &dyn Store) -> Result<()> {
+    let segments = store.segments().expect("a store with files");
+    let mut last: Option<(String, String)> = None;
+    loop {
+        let after = last.as_ref().map(|(id, branch)| (&**id, &**branch));
+        let Some(next) = segments.next_document(after, u64::MAX >> 1, 1).await? else {
+            return Ok(());
+        };
+        let (id, branch) = (next.document_id, next.branch);
+        while segments.move_out(&id, &branch, u64::MAX >> 1, 1).await? > 0 {}
+        last = Some((id, branch));
     }
 }

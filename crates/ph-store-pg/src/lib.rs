@@ -100,6 +100,10 @@ impl Backend for PgStore {
             "0005_purges_in_pages",
             include_str!("../migrations/0005_purges_in_pages.sql"),
         ),
+        Migration::new(
+            "0006_segments",
+            include_str!("../migrations/0006_segments.sql"),
+        ),
     ];
     fn pool(&self) -> &PgPool {
         &self.pool

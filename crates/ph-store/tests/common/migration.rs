@@ -13,8 +13,9 @@ impl<B: Backend> Backend for BrokenUpgrade<'_, B> {
         B::MIGRATIONS[2],
         B::MIGRATIONS[3],
         B::MIGRATIONS[4],
+        B::MIGRATIONS[5],
         Migration::new(
-            "0006_broken",
+            "0007_broken",
             "CREATE TABLE ph_upgrade_probe (id BIGINT);
              INSERT INTO ph_no_such_table(id) VALUES(0);",
         ),

@@ -30,7 +30,9 @@ tokio = { workspace = true, features = ["macros", "sync"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 ph-examples = { path = "../ph-examples" }
-ph-store = { path = "../ph-store", features = ["journal"] }
+ph-store = { path = "../ph-store", features = ["embedded", "journal"] }
+parking_lot = "0.12"
+sqlx = { version = "0.9", default-features = false, features = ["sqlite-bundled", "runtime-tokio"] }
 ph-store-sqlite = { path = "../ph-store-sqlite" }
 ph-system-models = { path = "../ph-system-models" }
 tempfile.workspace = true

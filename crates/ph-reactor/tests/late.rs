@@ -1,10 +1,12 @@
 //! An edit that is older than the newest operation must give what a replay of
 //! the whole history gives, without that replay. An action that the server
 //! makes itself should not be older at all.
+use crate::host::{Folder, Host};
 use anyhow::{Context, Result};
 use ph_model::{DomainError, Model, ModelBuilder, ModelType, Registry};
 use ph_reactor::{Action, Config, Creation, DocumentKey, MemoryStore, Reactor, Store, is_replay};
 use ph_signing::{Identity, User};
+use ph_store::{embedded::EmbeddedStore, segments::Segments};
 use ph_wire::{
     AUTH, Coordinates, GLOBAL, LOCAL, Operation, Row, millis_iso, parse_millis, timestamp,
 };
@@ -189,6 +191,107 @@ async fn a_late_edit_costs_the_same_in_a_long_history() -> Result<()> {
     }
     assert_eq!((most[0], most[2]), (most[1], most[3]));
     assert!(most.iter().all(|calls| *calls <= 40), "{most:?}");
+    Ok(())
+}
+
+/// Old operations lie in files. A late edit before them reads them, and the
+/// result and the limit are the same as without files.
+#[tokio::test]
+async fn an_edit_from_before_a_segment_is_like_any_late_edit() -> Result<()> {
+    let folder = Folder::default();
+    let store = EmbeddedStore::open(Host::new().await)?;
+    let store = Arc::new(store.with_files(Arc::new(folder.clone())));
+    let calls = Default::default();
+    let r = open_over(store.clone(), 10, 31, &calls)?;
+    let plain = open(10, &calls)?;
+    let key = r
+        .create(KIND, Creation::default())
+        .await?
+        .document()
+        .await?;
+    let key = key.key();
+    let origin = r.history(&key).await?;
+    let rows = origin.streams.values().flatten();
+    plain
+        .execute(&key, rows.map(|op| op.action.clone()).collect())
+        .await?;
+    let who = Identity::ephemeral();
+    let start = parse_millis(&timestamp())? + 1_000;
+    for n in 0..15 {
+        let action = vec![fold(&who, &key, LOCAL, start - 100 + n, n)?];
+        r.execute(&key, action.clone()).await?.ensure_success()?;
+        plain.execute(&key, action).await?.ensure_success()?;
+    }
+    for part in 0..24 {
+        let actions = (0..50).map(|n| part * 50 + n);
+        let actions = actions.map(|n| fold(&who, &key, GLOBAL, start + 10 * n, n));
+        let actions = actions.collect::<Result<Vec<_>>>()?;
+        r.execute(&key, actions.clone()).await?.ensure_success()?;
+        plain.execute(&key, actions).await?.ensure_success()?;
+    }
+    // The last 100 operations are new, and many keyframes are among them. The
+    // only keyframe of the other scope is old.
+    let through = store.head().await? - 100;
+    let keyframe = r.last_keyframe(&key, through).await?;
+    let keyframe = keyframe.context("a keyframe")?;
+    let (id, mut moved) = (key.document_id.as_str(), 0);
+    loop {
+        match store.move_out(id, "main", keyframe - 1, 1).await? {
+            0 => break,
+            count => moved += count,
+        }
+    }
+    assert!(moved > 1000, "{moved} operations");
+
+    // The next edits and reads need no file, also in the next program.
+    folder.reads.store(0, SeqCst);
+    let r = {
+        let store = EmbeddedStore::open(store.sql().clone())?;
+        let store = store.with_files(Arc::new(folder.clone()));
+        open_over(Arc::new(store), 10, 31, &calls)?
+    };
+    let now = start + 20_000;
+    let next = vec![fold(&who, &key, GLOBAL, now, 5)?];
+    r.execute(&key, next.clone()).await?.ensure_success()?;
+    plain.execute(&key, next).await?.ensure_success()?;
+    let document = r.local().require(&key).await?;
+    assert_eq!(document, plain.local().require(&key).await?);
+    assert_eq!(folder.reads.load(SeqCst), 0);
+
+    // One belongs among the new operations. 100 operations are after the second
+    // one, and more than 1,000 after the last one, which `maxRewind` does not
+    // allow.
+    for (at, allowed) in [(11_505, true), (11_005, true), (505, false)] {
+        folder.reads.store(0, SeqCst);
+        let late = vec![fold(&who, &key, GLOBAL, start + at, 77)?];
+        let got = r.execute(&key, late.clone()).await;
+        let got = got.and_then(|report| report.ensure_success());
+        let document = r.local().require(&key).await?;
+        if at > 11_100 {
+            assert_eq!(folder.reads.load(SeqCst), 0);
+        }
+        let expected = plain.execute(&key, late).await;
+        let expected = expected.and_then(|report| report.ensure_success());
+        assert_eq!(got.is_ok(), allowed, "{got:?}");
+        assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+        let (got, expected) = (r.history(&key).await?, plain.history(&key).await?);
+        assert_eq!(got.streams, expected.streams);
+        assert_eq!(document, plain.local().require(&key).await?);
+    }
+    // Someone sends an operation again that is only in a file, as an edit and as
+    // a peer.
+    let before = r.history(&key).await?;
+    let first = before.stream(GLOBAL)[3].clone();
+    let again = r.execute(&key, vec![first.action.clone()]).await?;
+    again.ensure_success()?;
+    let again = again.result.context("a result")?;
+    assert_eq!((again.appended, again.duplicates), (0, 1));
+    let rows = r.local().operations(&key, &Default::default()).await?;
+    let row = rows.into_iter().find(|row| row.operation.id == first.id);
+    r.ingest("peer", &[row.context("the operation")?]).await?;
+    assert_eq!(r.history(&key).await?.streams, before.streams);
+    assert_eq!(r.rebuild(&key).await?, r.local().require(&key).await?);
+    assert!(r.check().await?.problems.is_empty());
     Ok(())
 }
 
