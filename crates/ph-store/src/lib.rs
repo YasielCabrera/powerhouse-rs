@@ -14,6 +14,7 @@ mod engine;
 pub mod journal;
 mod lease;
 mod memory;
+pub mod segments;
 #[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
 pub mod sql;
 pub mod transfer;
@@ -38,7 +39,7 @@ pub const MAX_JSON_DEPTH: u8 = 120;
 pub const SNAPSHOT_VERSION: u32 = 1;
 /// The version of the data in a store. Each migration of the tables is one, also
 /// if it changes only the records. A program reads the data of earlier versions.
-pub const LAYOUT: u32 = 5;
+pub const LAYOUT: u32 = 6;
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 #[derive(Clone, Debug, Error)]
@@ -417,6 +418,10 @@ pub trait Store: Send + Sync {
     fn at_once(&self) -> Option<&dyn AtOnce> {
         None
     }
+    /// None if this store keeps all operations in its database.
+    fn segments(&self) -> Option<&dyn segments::Segments> {
+        None
+    }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record>;
     /// Like a scan limited to an explicit set of keys. Only live entries,
     /// once per key in UTF-8 byte order. Missing names and tombstones are
@@ -461,6 +466,16 @@ pub trait Store: Send + Sync {
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()>;
     /// Inclusive stream index.
     async fn stream(&self, stream: &Stream, from_index: u64, limit: u32) -> Result<Vec<Event>>;
+    /// The ordinal of the operation with this index, if it has this ID. A store
+    /// with segments does not read them for this, so a wrong ID can pass there,
+    /// about once in ten thousand times.
+    async fn place(&self, stream: &Stream, index: u64, id: &str) -> Result<Option<u64>> {
+        let found = self.stream(stream, index, 1).await?;
+        let found = found
+            .first()
+            .filter(|event| event.index == index && event.operation_id == id);
+        Ok(found.map(|event| event.ordinal))
+    }
     /// Exclusive database ordinal.
     async fn document(
         &self,
@@ -545,8 +560,13 @@ pub trait Store: Send + Sync {
     /// store may delete only the first rows of a long history there, so that no
     /// transaction takes long. Call this until it is false. Then no store has a
     /// row of a purged document.
+    /// An error about one document does not hold up the others.
     async fn purge_rest(&self) -> Result<bool> {
         Ok(false)
+    }
+    /// Whether [`Store::purge_rest`] has nothing left of this purged document.
+    async fn is_purge_done(&self, document_id: &str) -> Result<bool> {
+        Ok(self.get("store.purges", document_id).await?.value.is_none())
     }
     /// The commit is durable when this returns.
     async fn commit(&self, batch: Commit) -> Result<Receipt>;

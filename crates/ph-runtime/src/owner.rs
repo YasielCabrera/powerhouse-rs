@@ -621,6 +621,10 @@ impl Store for GuardedStore {
     fn at_once(&self) -> Option<&dyn AtOnce> {
         self.backend.at_once()
     }
+    /// A move changes nothing that a reader sees, and it checks its rows itself.
+    fn segments(&self) -> Option<&dyn ph_store::segments::Segments> {
+        self.backend.segments()
+    }
     fn shared(&self) -> Option<u64> {
         (self.sharing != Sharing::One).then(|| self.terms.load(Relaxed))
     }
@@ -692,6 +696,9 @@ impl Store for GuardedStore {
     }
     async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
         self.backend.stream(stream, from, limit).await
+    }
+    async fn place(&self, stream: &Stream, index: u64, id: &str) -> Result<Option<u64>> {
+        self.backend.place(stream, index, id).await
     }
     async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {
         self.backend.has_operations(id, branch, ids).await

@@ -6142,6 +6142,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
+ "parking_lot 0.12.5",
  "ph-drive",
  "ph-examples",
  "ph-history",
@@ -6157,6 +6158,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "tempfile",
  "tokio",
  "tracing",
@@ -6375,6 +6377,7 @@ name = "ph-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "flate2",
  "futures",
  "parking_lot 0.12.5",
@@ -6428,6 +6431,7 @@ name = "ph-store-object"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "js-sys",
  "ph-examples",
  "ph-reactor",

@@ -114,6 +114,39 @@ async fn the_file_of_an_object_is_read_and_not_changed() -> Result<()> {
     Ok(())
 }
 
+/// Old operations of an object lie in a bucket, so its file has not all of them.
+#[tokio::test]
+async fn a_file_with_operations_elsewhere_is_refused() -> Result<()> {
+    let dir = scratch();
+    let path = dir.path().join("object.sqlite");
+    let store = SqliteStore::open(&path).await?;
+    let mut batch = Commit::default();
+    batch.append(common::append("a", "main", "global", 0));
+    store.commit(batch).await?;
+    let add =
+        "INSERT INTO ph_store_segments(name,document_id,branch,noted_at) VALUES('n','a','main',1)";
+    sqlx::query(add).execute(store.pool()).await?;
+    store.close().await;
+    // The operations of a move that did not end are still in the database.
+    let read = SqliteStore::exported(&path).await?;
+    assert_eq!(read.export().await?.events.len(), 1);
+    read.close().await;
+    let store = SqliteStore::open(&path).await?;
+    sqlx::query("UPDATE ph_store_segments SET first_ordinal=1,last_ordinal=1,contents='{}'")
+        .execute(store.pool())
+        .await?;
+    store.close().await;
+    for refused in [
+        SqliteStore::exported(&path).await,
+        SqliteStore::open(&path).await,
+    ] {
+        let error = refused.map(drop).expect_err("a refusal").to_string();
+        assert!(error.contains("1 files of a bucket"), "{error}");
+        assert!(error.contains("ph-rs backup --url"), "{error}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn rollback_uncommitted_metadata_and_events() -> Result<()> {
     let db = SqliteStore::memory().await?;
@@ -145,18 +178,18 @@ async fn newer_schema_fails_closed() -> Result<()> {
     let dir = scratch();
     let path = dir.path().join("v2.sqlite");
     let db = SqliteStore::open(&path).await?;
-    sqlx::query("UPDATE ph_store_clock SET version=6")
+    sqlx::query("UPDATE ph_store_clock SET version=7")
         .execute(db.pool())
         .await?;
     assert!(matches!(
         db.commit(Commit::default()).await,
-        Err(StoreError::Schema(6))
+        Err(StoreError::Schema(7))
     ));
-    assert!(matches!(db.export().await, Err(StoreError::Schema(6))));
+    assert!(matches!(db.export().await, Err(StoreError::Schema(7))));
     db.close().await;
     assert!(matches!(
         SqliteStore::open(path).await,
-        Err(StoreError::Schema(6))
+        Err(StoreError::Schema(7))
     ));
     Ok(())
 }
@@ -193,9 +226,12 @@ async fn v1_store_upgrades_with_all_history_and_relocated_rows() -> Result<()> {
         .append(again);
     db.commit(write).await?;
     let before = db.export().await?;
-    sqlx::raw_sql("DROP INDEX ph_store_operation; UPDATE ph_store_clock SET version=1")
-        .execute(db.pool())
-        .await?;
+    sqlx::raw_sql(
+        "DROP INDEX ph_store_operation; DROP TABLE ph_store_segments;
+         UPDATE ph_store_clock SET version=1",
+    )
+    .execute(db.pool())
+    .await?;
     db.close().await;
     let db = SqliteStore::open(path).await?;
     assert_eq!(db.export().await?, before);

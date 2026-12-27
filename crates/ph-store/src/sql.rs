@@ -3,7 +3,7 @@
 //! Only native stores enable this module. The concrete adapter supplies a typed
 //! connection pool and a dialect. There is no process-wide driver registry.
 
-pub use crate::engine::{Dialect, Migration, SQLITE_MIGRATIONS};
+pub use crate::engine::{Dialect, Migration, SEGMENTS, SQLITE_MIGRATIONS, no_segments};
 use crate::{
     Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Store,
     StoreError, Stream, Visitor,
@@ -479,7 +479,9 @@ where
 
     async fn purge_rest(&self) -> Result<bool> {
         let (_turn, mut tx, _) = writer(self).await?;
-        let found = engine::purge_rest(&mut Connected::<B>(&mut tx)).await?;
+        let found = engine::purge_rest(&mut Connected::<B>(&mut tx), "")
+            .await?
+            .is_some();
         tx.commit().await?;
         Ok(found)
     }
@@ -579,7 +581,7 @@ where
     }
     async fn finish(mut self: Box<Self>, head: u64) -> Result<()> {
         let mut session = Connected::<B>(&mut self.tx);
-        while engine::purge_rest(&mut session).await? {}
+        while engine::purge_rest(&mut session, "").await?.is_some() {}
         engine::finish(&mut session, &self.checks, head).await?;
         self.tx.commit().await?;
         Ok(())

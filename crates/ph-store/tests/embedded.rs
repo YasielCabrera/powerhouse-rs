@@ -1,105 +1,16 @@
 //! The embedded store on a native SQLite that refuses what a Durable Object
 //! refuses. `crates/ph-store-object/tests` has the same contract in workerd.
-use crate::common;
+use crate::{common, host::Host};
 
-use futures::executor::block_on;
-use parking_lot::ReentrantMutex;
 use ph_store::{
-    Commit, Import, Keys, MemoryStore, Result, Store, StoreError,
-    embedded::{Cell, EmbeddedStore, Param, Sql},
+    Commit, Import, Keys, MemoryStore, Result, Store, StoreError, embedded::EmbeddedStore,
     transfer::copy,
 };
 use serde_json::{Value, json};
-use sqlx::{
-    AssertSqlSafe, Column, Connection, Executor, Row, SqliteConnection, TypeInfo, ValueRef,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
 };
-use std::{
-    cell::RefCell,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-    },
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-/// All clones have the same database. The thread of sqlx runs the statements,
-/// so waiting for them here blocks no executor.
-#[derive(Clone)]
-struct Host(Arc<ReentrantMutex<RefCell<SqliteConnection>>>);
-
-impl Host {
-    async fn new() -> Self {
-        let db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
-        Self(Arc::new(ReentrantMutex::new(RefCell::new(db))))
-    }
-    fn change(&self, text: &'static str) {
-        self.run(text, &[]).unwrap();
-    }
-    fn count(&self, table: &str) -> i64 {
-        let rows = self.run(&format!("SELECT COUNT(*) FROM {table}"), &[]);
-        match rows.unwrap()[0][0] {
-            Cell::Int(n) => n,
-            _ => panic!("no number"),
-        }
-    }
-}
-
-impl Sql for Host {
-    fn run(&self, text: &str, params: &[Param<'_>]) -> Result<Vec<Vec<Cell>>> {
-        assert!(text.len() < 100_000, "a statement of {}", text.len());
-        assert!(params.len() <= 100, "{} parameters", params.len());
-        let db = self.0.lock();
-        let mut db = db.borrow_mut();
-        let text = AssertSqlSafe(text.to_owned());
-        if params.is_empty() {
-            // Several statements are possible.
-            let rows = block_on(db.fetch_all(sqlx::raw_sql(text))).map_err(backend)?;
-            return rows.into_iter().map(cells).collect();
-        }
-        let mut query = sqlx::query(text);
-        for param in params {
-            query = match param {
-                Param::Int(n) => query.bind(*n),
-                Param::Text(text) => {
-                    assert!(text.len() < 2_000_000, "a value of {}", text.len());
-                    query.bind(text.to_string())
-                }
-                Param::Null => query.bind(None::<String>),
-            };
-        }
-        let rows = block_on(query.fetch_all(&mut *db)).map_err(backend)?;
-        rows.into_iter().map(cells).collect()
-    }
-    fn transaction(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-        let _others_wait = self.0.lock();
-        self.run("SAVEPOINT work", &[])?;
-        let result = work();
-        if result.is_err() {
-            self.run("ROLLBACK TO work", &[])?;
-        }
-        self.run("RELEASE work", &[])?;
-        result
-    }
-    fn now_ms(&self) -> u64 {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        now.as_millis() as u64
-    }
-}
-fn backend(e: sqlx::Error) -> StoreError {
-    StoreError::Backend(e.to_string())
-}
-fn cells(row: sqlx::sqlite::SqliteRow) -> Result<Vec<Cell>> {
-    let cell = |column: &sqlx::sqlite::SqliteColumn| {
-        let n = column.ordinal();
-        let value = row.try_get_raw(n).map_err(backend)?;
-        Ok(match value.type_info().name() {
-            _ if value.is_null() => Cell::Null,
-            "TEXT" => Cell::Text(row.try_get(n).map_err(backend)?),
-            _ => Cell::Int(row.try_get(n).map_err(backend)?),
-        })
-    };
-    row.columns().iter().map(cell).collect()
-}
 
 async fn open() -> (Host, Arc<EmbeddedStore<Host>>) {
     let host = Host::new().await;
@@ -155,7 +66,7 @@ async fn a_store_opens_only_after_the_end_of_an_import() -> Result<()> {
     assert!(unfinished(EmbeddedStore::open(host.clone()).map(drop)));
 
     // It can come from a program with an earlier version of the tables.
-    host.change("UPDATE ph_store_clock SET version=-3");
+    host.change("UPDATE ph_store_clock SET version=-3; DROP TABLE ph_store_segments");
     let store = EmbeddedStore::unfinished(host.clone());
     assert!(unfinished(store.head().await.map(drop)));
     // Only the last import may write.
@@ -331,7 +242,7 @@ async fn an_earlier_version_is_converted_in_one_transaction() -> Result<()> {
     assert_eq!(host.count("ph_store_clock WHERE version=1"), 1);
     assert_eq!(host.count("sqlite_master WHERE name='ph_store_parts'"), 0);
 
-    host.change("DROP INDEX ph_store_operation");
+    host.change("DROP INDEX ph_store_operation; DROP TABLE ph_store_segments");
     let store = EmbeddedStore::open(host.clone())?;
     assert_eq!(host.count(index), 1);
     assert_eq!(store.export().await?, image);

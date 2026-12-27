@@ -20,8 +20,8 @@ pub struct SqliteStore {
 
 /// An import converts the records of an earlier version.
 const EXPORTED_CLOCK: &str = "CREATE TEMP VIEW ph_store_clock AS
-    SELECT singleton, 5 AS version, head FROM main.ph_store_clock";
-const _: () = assert!(ph_store::LAYOUT == 5);
+    SELECT singleton, 6 AS version, head FROM main.ph_store_clock";
+const _: () = assert!(ph_store::LAYOUT == 6);
 /// See `ph_store::embedded` for the name of the parts, such as `!7-9`.
 const EXPORTED_VALUES: &str = "
 CREATE TEMP VIEW ph_store_kv AS
@@ -154,11 +154,22 @@ impl SqliteStore {
         if !(1..=i64::from(ph_store::LAYOUT)).contains(&schema.version) {
             return Err(StoreError::Schema(schema.version));
         }
-        let parts = "SELECT COUNT(*) FROM main.sqlite_master WHERE name='ph_store_parts'";
-        let parts: i64 = sqlx::query_scalar(parts).fetch_one(&pool).await?;
+        let table = "SELECT COUNT(*) FROM main.sqlite_master WHERE name=$1";
+        let table = async |name: &str| -> Result<bool> {
+            let found: i64 = sqlx::query_scalar(table)
+                .bind(name)
+                .fetch_one(&pool)
+                .await?;
+            Ok(found > 0)
+        };
+        let parts = table("ph_store_parts").await?;
+        if table("ph_store_segments").await? {
+            let old = sqlx::query_scalar(ph_store::sql::SEGMENTS);
+            ph_store::sql::no_segments(old.fetch_one(&pool).await?)?;
+        }
         // A temporary view hides the table with its name.
         sqlx::raw_sql(EXPORTED_CLOCK).execute(&pool).await?;
-        if parts > 0 {
+        if parts {
             sqlx::raw_sql(EXPORTED_VALUES).execute(&pool).await?;
         }
         Ok(Self {

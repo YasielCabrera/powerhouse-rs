@@ -53,6 +53,10 @@ pub const SQLITE_MIGRATIONS: &[Migration] = &[
         "0005_purges_in_pages",
         include_str!("../migrations/sqlite/0005_purges_in_pages.sql"),
     ),
+    Migration::new(
+        "0006_segments",
+        include_str!("../migrations/sqlite/0006_segments.sql"),
+    ),
 ];
 const _: () = assert!(SQLITE_MIGRATIONS.len() == crate::LAYOUT as usize);
 
@@ -274,6 +278,10 @@ pub(crate) trait Session: Send {
     const MIGRATIONS: &'static [Migration];
 
     fn rows(&mut self, s: Statement<'_>) -> impl Future<Output = Result<Vec<Self::Row>>> + Send;
+    /// Whether there can be files of segments that no row knows, see [`purge_page`].
+    fn has_files(&self) -> bool {
+        false
+    }
     /// Run several statements without parameters.
     fn script(&mut self, text: &'static str) -> impl Future<Output = Result<()>> + Send;
     fn now_ms(&mut self) -> impl Future<Output = Result<u64>> + Send;
@@ -358,6 +366,11 @@ pub(crate) async fn migrate<S: Session>(s: &mut S) -> Result<()> {
     ] {
         s.rows(Statement::new(sql)).await?;
     }
+    if S::DIALECT == Dialect::Sqlite
+        && let Some(mut row) = s.first(Statement::new(SEGMENTS)).await?
+    {
+        no_segments(row.int(0)?)?;
+    }
     // An indexed tail check rejects a truncated or mismatched backup. A
     // purge can legitimately leave the final ordinal absent from the log.
     let inconsistent = s
@@ -371,6 +384,19 @@ pub(crate) async fn migrate<S: Session>(s: &mut S) -> Result<()> {
         return Err(StoreError::Backend("inconsistent event log head".into()));
     }
     Ok(())
+}
+
+/// The segments of a store in SQLite, see [`crate::segments`].
+pub const SEGMENTS: &str = "SELECT COUNT(*) FROM ph_store_segments WHERE first_ordinal IS NOT NULL";
+/// Only a store in a Durable Object can read segments. Everywhere else, their
+/// operations would be missing without a word.
+pub fn no_segments(found: i64) -> Result<()> {
+    if found == 0 {
+        return Ok(());
+    }
+    Err(StoreError::Invalid(format!(
+        "this database is not complete, because the old operations of its server are in {found} files of a bucket. Read the complete store from the running server with `ph-rs backup --url`"
+    )))
 }
 
 async fn head_row<S: Session>(s: &mut S, lock: bool) -> Result<S::Row> {
@@ -922,9 +948,9 @@ async fn write_rows<S: Session, V: Display>(
 /// `store.purges` has a row for it, which hides them from every reader. So a
 /// program that ends between two pages goes on with the rows that are there.
 ///
-/// An archive of old operations outside of these tables joins the purge here:
-/// its row in this namespace may go only after its copies are gone.
-async fn purge_page<S: Session>(s: &mut S, id: &str) -> Result<()> {
+/// The document can also have operations in segments. The row in this namespace
+/// may go only after their files are gone, see [`purge_segments`].
+async fn purge_page<S: Session>(s: &mut S, id: &str) -> Result<Left> {
     // The order of the index, so that a page reads only its own rows.
     let page = Statement::fixed(
         "DELETE FROM ph_store_events WHERE ordinal IN (
@@ -933,29 +959,54 @@ async fn purge_page<S: Session>(s: &mut S, id: &str) -> Result<()> {
          ) RETURNING ordinal",
         [id.into(), PURGE_PAGE.into()],
     );
-    let more = s.rows(page).await?.len() == PURGE_PAGE as usize;
-    let mark = if more {
+    let mut left = Left::Nothing;
+    if s.rows(page).await?.len() == PURGE_PAGE as usize {
+        left = Left::Rows;
+    } else if S::DIALECT == Dialect::Embedded {
+        // Also the file of a move that did not end. A database that went back to
+        // an earlier moment does not know its later files.
+        let files = Statement::fixed(
+            "SELECT 1 FROM ph_store_segments WHERE document_id=$1 LIMIT 1",
+            [id.into()],
+        );
+        if s.has_files() || s.first(files).await?.is_some() {
+            left = Left::Files;
+        }
+    }
+    let mark = if left != Left::Nothing {
         "INSERT INTO ph_store_kv(namespace,entry_key,revision,payload)
          VALUES('store.purges',$1,1,'true') ON CONFLICT(namespace,entry_key) DO NOTHING"
     } else {
         "DELETE FROM ph_store_kv WHERE namespace='store.purges' AND entry_key=$1"
     };
     s.rows(Statement::fixed(mark, [id.into()])).await?;
-    Ok(())
+    Ok(left)
+}
+/// What a purge still has to delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Left {
+    Rows,
+    Files,
+    Nothing,
 }
 
-/// One more page of a purge that has rows left. False if there is none. The
-/// caller holds the transaction of a writer.
-pub(crate) async fn purge_rest<S: Session>(s: &mut S) -> Result<bool> {
-    let left = Statement::new(
+/// One more page of the first purge after this document that has something
+/// left. `None` if there is none. The caller holds the transaction of a writer.
+pub(crate) async fn purge_rest<S: Session>(
+    s: &mut S,
+    after: &str,
+) -> Result<Option<(String, Left)>> {
+    let left = Statement::fixed(
         "SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges'
-         ORDER BY entry_key LIMIT 1",
+         AND entry_key>$1 ORDER BY entry_key LIMIT 1",
+        [after.into()],
     );
     let Some(mut row) = s.first(left).await? else {
-        return Ok(false);
+        return Ok(None);
     };
-    purge_page(s, &row.name(0)?).await?;
-    Ok(true)
+    let id = row.name(0)?;
+    let left = purge_page(s, &id).await?;
+    Ok(Some((id, left)))
 }
 
 /// Rows whose sizes an export looks up at once. It begins with a few, and then
@@ -1046,6 +1097,42 @@ fn size(dialect: Dialect) -> &'static str {
     }
 }
 
+/// The next ordinals of the log in the database, with the size of each.
+async fn sizes<S: Session>(s: &mut S, after: u64, through: u64, limit: i64) -> Result<Vec<S::Row>> {
+    let mut sizes = Statement::new("SELECT ordinal,");
+    sizes
+        .push(size(S::DIALECT))
+        .push(
+            " FROM ph_store_events WHERE document_id NOT IN
+             (SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges')
+             AND ordinal > ",
+        )
+        .bind(after as i64)
+        .push(" AND ordinal <= ")
+        .bind(validation::counter(through)?)
+        .push(" ORDER BY ordinal LIMIT ")
+        .bind(limit);
+    s.rows(sizes).await
+}
+/// These operations with the text of their payloads.
+async fn texts<S: Session>(s: &mut S, statement: Statement<'_>) -> Result<Vec<Event<Text>>> {
+    let rows = s.rows(statement.payload(6)).await?;
+    let read = |row: S::Row| {
+        event(row, |row| {
+            let payload = row.raw(6)?;
+            payload.ok_or_else(|| StoreError::Backend("missing stored JSON".into()))
+        })
+    };
+    rows.into_iter().map(read).collect()
+}
+async fn page<S: Session>(s: &mut S, after: u64, through: u64) -> Result<Vec<Event<Text>>> {
+    let page = Statement::fixed(
+        events!(" AND ordinal > $1 AND ordinal <= $2 ORDER BY ordinal"),
+        [(after as i64).into(), (through as i64).into()],
+    );
+    texts(s, page).await
+}
+
 /// Each of these returns whether it reached the end.
 async fn log<S: Session>(
     s: &mut S,
@@ -1055,33 +1142,13 @@ async fn log<S: Session>(
 ) -> Result<bool> {
     while !room.is_full() {
         let limit = at.sizes();
-        let mut sizes = Statement::new("SELECT ordinal,");
-        sizes
-            .push(size(S::DIALECT))
-            .push(
-                " FROM ph_store_events WHERE document_id NOT IN
-                 (SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges')
-                 AND ordinal > ",
-            )
-            .bind(at.event as i64)
-            .push(" ORDER BY ordinal LIMIT ")
-            .bind(limit);
-        let mut rows = s.rows(sizes).await?;
+        let mut rows = sizes(s, at.event, i64::MAX as u64, limit).await?;
         let fitting = fitting(&mut rows, 1, room)?;
         at.fitting = fitting;
         if fitting > 0 {
             let last = rows[fitting - 1].counter(0)?;
-            let page = Statement::fixed(
-                events!(" AND ordinal > $1 AND ordinal <= $2 ORDER BY ordinal"),
-                [(at.event as i64).into(), (last as i64).into()],
-            );
-            for row in s.rows(page.payload(6)).await? {
-                let event = event(row, |row| {
-                    let payload = row.raw(6)?;
-                    payload.ok_or_else(|| StoreError::Backend("missing stored JSON".into()))
-                })?;
-                lines.push(Line::Event(event));
-            }
+            let events = page(s, at.event, last).await?;
+            lines.extend(events.into_iter().map(Line::Event));
             at.event = last;
         }
         if fitting == rows.len() && rows.len() < limit as usize {
@@ -1412,4 +1479,424 @@ pub(crate) async fn clear<S: Session>(s: &mut S) -> Result<bool> {
         found |= !s.rows(Statement::new(text)).await?.is_empty();
     }
     Ok(found)
+}
+
+#[cfg(feature = "embedded")]
+pub(crate) use old::*;
+/// The rows of [`crate::segments`]. Every reader leaves out the documents of a
+/// purge that has something left.
+#[cfg(feature = "embedded")]
+mod old {
+    use super::*;
+    use crate::segments::{BYTES, Contents, MOST};
+
+    /// A segment whose operations are not in the database any more.
+    #[derive(Debug)]
+    pub(crate) struct Known {
+        pub name: String,
+        pub first: u64,
+        pub last: u64,
+        pub contents: Contents,
+    }
+    fn known<R: Row>(mut row: R) -> Result<Known> {
+        let contents = serde_json::from_str(&row.name(3)?);
+        Ok(Known {
+            name: row.name(0)?,
+            first: row.counter(1)?,
+            last: row.counter(2)?,
+            contents: contents
+                .map_err(|e| StoreError::Backend(format!("invalid segment row: {e}")))?,
+        })
+    }
+    /// Some or all documents.
+    pub(crate) type Names<'a> = Option<(&'a [&'a str], &'a str)>;
+    fn named<'a, S: Session>(s: &mut Statement<'a>, names: Names<'a>) -> Result<()> {
+        if let Some((ids, branch)) = names {
+            s.push(" AND branch=")
+                .bind(branch)
+                .push(" AND document_id")
+                .within(S::DIALECT, ids)?;
+        }
+        Ok(())
+    }
+    /// The lists of names that fit into one statement each.
+    pub(crate) fn lists<'a, S: Session>(names: Names<'a>) -> Vec<Names<'a>> {
+        match names {
+            None => vec![None],
+            Some((ids, branch)) => {
+                let lists = S::DIALECT.lists(ids, |id| id.len());
+                lists.into_iter().map(|ids| Some((ids, branch))).collect()
+            }
+        }
+    }
+
+    /// The last ordinal in any segment, or 0.
+    pub(crate) async fn last_archived<S: Session>(s: &mut S) -> Result<u64> {
+        let last = "SELECT COALESCE(MAX(last_ordinal),0) FROM ph_store_segments";
+        let row = s.first(Statement::new(last)).await?;
+        row.map_or(Ok(0), |mut row| row.counter(0))
+    }
+    /// Whether a document has at most this many segments.
+    pub(crate) async fn has_few_segments<S: Session>(
+        s: &mut S,
+        id: &str,
+        branch: &str,
+        most: u32,
+    ) -> Result<bool> {
+        let next = Statement::fixed(
+            "SELECT 1 FROM ph_store_segments INDEXED BY ph_store_segment_document
+             WHERE document_id=$1 AND branch=$2 LIMIT 1 OFFSET $3",
+            [id.into(), branch.into(), most.into()],
+        );
+        Ok(s.first(next).await?.is_none())
+    }
+    /// The segments of one document and branch, in the order of their beginnings.
+    pub(crate) async fn segments_of<S: Session>(
+        s: &mut S,
+        id: &str,
+        branch: &str,
+    ) -> Result<Vec<Known>> {
+        let segments = Statement::fixed(
+            "SELECT name,first_ordinal,last_ordinal,contents FROM ph_store_segments
+             WHERE document_id=$1 AND branch=$2 AND first_ordinal IS NOT NULL
+             AND document_id NOT IN
+             (SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges')
+             ORDER BY first_ordinal",
+            [id.into(), branch.into()],
+        );
+        s.rows(segments).await?.into_iter().map(known).collect()
+    }
+    /// The next segments that can have an operation after `after` and up to
+    /// `through`, among those that begin after `begin`.
+    pub(crate) async fn segments_between<S: Session>(
+        s: &mut S,
+        names: Names<'_>,
+        (after, through): (u64, u64),
+        begin: u64,
+        limit: u32,
+    ) -> Result<Vec<Known>> {
+        let index = match names {
+            Some(_) => "ph_store_segment_document",
+            None => "ph_store_segment_ordinals",
+        };
+        let mut segments = Statement::new(
+            "SELECT name,first_ordinal,last_ordinal,contents FROM ph_store_segments
+             INDEXED BY ",
+        );
+        segments
+            .push(index)
+            .push(
+                " WHERE document_id NOT IN
+                 (SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges')
+                 AND last_ordinal>",
+            )
+            .bind(after as i64)
+            .push(" AND first_ordinal>")
+            .bind(begin as i64)
+            .push(" AND first_ordinal<=")
+            .bind(validation::counter(through)?);
+        named::<S>(&mut segments, names)?;
+        segments.push(" ORDER BY first_ordinal LIMIT ").bind(limit);
+        s.rows(segments).await?.into_iter().map(known).collect()
+    }
+
+    /// The ordinal of the row with this number in this part of the log.
+    pub(crate) async fn nth<S: Session>(
+        s: &mut S,
+        names: Names<'_>,
+        (after, through): (u64, u64),
+        number: u32,
+    ) -> Result<Option<u64>> {
+        let mut row = Statement::new(
+            "SELECT ordinal FROM ph_store_events WHERE document_id NOT IN
+             (SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges')
+             AND ordinal>",
+        );
+        row.bind(after as i64)
+            .push(" AND ordinal<=")
+            .bind(validation::counter(through)?);
+        named::<S>(&mut row, names)?;
+        row.push(" ORDER BY ordinal LIMIT 1 OFFSET ")
+            .bind(number.saturating_sub(1));
+        let row = s.first(row).await?;
+        row.map(|mut row| row.counter(0)).transpose()
+    }
+    /// The rows of this part of the log.
+    pub(crate) async fn between<S: Session>(
+        s: &mut S,
+        names: Names<'_>,
+        (after, through): (u64, u64),
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let mut rows = Statement::new(events!(" AND ordinal>"));
+        rows.bind(after as i64)
+            .push(" AND ordinal<=")
+            .bind(validation::counter(through)?);
+        named::<S>(&mut rows, names)?;
+        rows.push(" ORDER BY ordinal LIMIT ").bind(limit);
+        events(s, rows).await
+    }
+
+    /// The next page of an export, in the part of the log that has segments.
+    /// `held` has the operations of the segments up to `through`.
+    pub(crate) async fn export_old<S: Session>(
+        s: &mut S,
+        at: &mut Reading,
+        held: &BTreeMap<u64, Event<Text>>,
+        through: u64,
+        limit: u32,
+    ) -> Result<Page> {
+        let mut room = Room::new(PAGE);
+        let mut found = BTreeMap::new();
+        for mut row in sizes(s, at.event, through, limit.into()).await? {
+            found.insert(row.counter(0)?, row.int(1)? as usize);
+        }
+        let old = held.range(at.event + 1..=through);
+        found.extend(old.map(|(n, event)| (*n, event.payload.get().len())));
+        let mut last = None;
+        for (ordinal, size) in &found {
+            if !room.take(size + ROW) {
+                break;
+            }
+            last = Some(*ordinal);
+        }
+        // Without this, an end that a purge removed would repeat forever.
+        let end = match found.last_key_value() {
+            Some((end, _)) if last != Some(*end) => last.unwrap_or(at.event),
+            _ => through,
+        };
+        let mut events = page(s, at.event, end).await?;
+        events.extend(
+            held.range(at.event + 1..=end)
+                .map(|(_, event)| event.clone()),
+        );
+        events.sort_unstable_by_key(|event| event.ordinal);
+        at.event = end;
+        Ok(Page {
+            lines: events.into_iter().map(Line::Event).collect(),
+            head: None,
+        })
+    }
+    impl Reading {
+        pub fn event(&self) -> u64 {
+            self.event
+        }
+    }
+
+    /// The first document and branch after this one that has rows, and whether
+    /// at least this number of them are up to this ordinal.
+    pub(crate) async fn next_document<S: Session>(
+        s: &mut S,
+        after: Option<(&str, &str)>,
+        through: u64,
+        least: u32,
+    ) -> Result<Option<(String, String, bool)>> {
+        let (id, branch) = after.unwrap_or_default();
+        let next = Statement::fixed(
+            "SELECT document_id,branch FROM ph_store_events
+             WHERE (document_id,branch) > ($1,$2) ORDER BY document_id,branch LIMIT 1",
+            [id.into(), branch.into()],
+        );
+        let Some(mut row) = s.first(next).await? else {
+            return Ok(None);
+        };
+        let (id, branch) = (row.name(0)?, row.name(1)?);
+        let old = Statement::fixed(
+            "SELECT 1 FROM ph_store_events WHERE document_id=$1 AND branch=$2
+             AND ordinal<=$3 ORDER BY ordinal LIMIT 1 OFFSET $4",
+            [
+                id.as_str().into(),
+                branch.as_str().into(),
+                validation::counter(through)?.into(),
+                least.saturating_sub(1).into(),
+            ],
+        );
+        let enough = s.first(old).await?.is_some();
+        Ok(Some((id, branch, enough)))
+    }
+
+    /// The oldest operations of a document for one segment. The last one of each
+    /// stream stays, because a commit reads the next index from it.
+    pub(crate) async fn oldest<S: Session>(
+        s: &mut S,
+        id: &str,
+        branch: &str,
+        through: u64,
+        least: u32,
+    ) -> Result<Vec<Event<Text>>> {
+        let mut sizes = Statement::new("SELECT ordinal,scope,stream_index,");
+        sizes
+            .push(size(S::DIALECT))
+            .push(" FROM ph_store_events WHERE document_id=")
+            .bind(id)
+            .push(" AND branch=")
+            .bind(branch)
+            .push(" AND ordinal<=")
+            .bind(validation::counter(through)?)
+            .push(
+                " AND document_id NOT IN
+                 (SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges')
+                 ORDER BY ordinal LIMIT ",
+            )
+            .bind(MOST as i64);
+        let mut lasts = BTreeMap::<String, u64>::new();
+        let mut picked = Vec::new();
+        for mut row in s.rows(sizes).await? {
+            let scope = row.name(1)?;
+            let last = match lasts.get(&scope) {
+                Some(last) => *last,
+                None => {
+                    let last = Statement::fixed(
+                        "SELECT MAX(stream_index) FROM ph_store_events
+                         WHERE document_id=$1 AND branch=$2 AND scope=$3",
+                        [id.into(), branch.into(), scope.as_str().into()],
+                    );
+                    let last = s.first(last).await?;
+                    let last = last.map_or(Ok(0), |mut row| row.counter(0))?;
+                    lasts.insert(scope, last);
+                    last
+                }
+            };
+            if row.counter(2)? != last {
+                picked.push((row.counter(0)?, row.int(3)? as usize + ROW));
+            }
+        }
+        if picked.is_empty() || picked.len() < least as usize {
+            return Ok(Vec::new());
+        }
+        let mut room = Room::new(BYTES);
+        let picked = picked.into_iter().take_while(|(_, size)| room.take(*size));
+        let picked = picked.map(|(ordinal, _)| ordinal).collect::<BTreeSet<_>>();
+        let (Some(first), Some(last)) = (picked.first(), picked.last()) else {
+            return Ok(Vec::new());
+        };
+        let rows = Statement::fixed(
+            events!(
+                " AND document_id=$1 AND branch=$2 AND ordinal BETWEEN $3 AND $4
+                 ORDER BY ordinal"
+            ),
+            [
+                id.into(),
+                branch.into(),
+                (*first as i64).into(),
+                (*last as i64).into(),
+            ],
+        );
+        let mut events = texts(s, rows).await?;
+        events.retain(|event| picked.contains(&event.ordinal));
+        Ok(events)
+    }
+
+    /// Note the name of a file before its upload. Returns the ID of the row.
+    pub(crate) async fn note_segment<S: Session>(
+        s: &mut S,
+        name: &str,
+        id: &str,
+        branch: &str,
+        now: u64,
+    ) -> Result<i64> {
+        let note = Statement::fixed(
+            "INSERT INTO ph_store_segments(name,document_id,branch,noted_at)
+             SELECT $1,$2,$3,$4 WHERE NOT EXISTS (SELECT 1 FROM ph_store_segments
+             WHERE document_id=$2 AND branch=$3 AND name=$1) RETURNING id",
+            [
+                name.into(),
+                id.into(),
+                branch.into(),
+                validation::counter(now)?.into(),
+            ],
+        );
+        let row = s.first(note).await?;
+        // Otherwise the clean-up after the earlier upload could delete this file.
+        let twice = "the same operations moved twice in one millisecond";
+        row.ok_or_else(|| StoreError::Conflict(twice.into()))?
+            .int(0)
+    }
+    /// The file of this note is safe, so its operations leave the database. This
+    /// fails if the database does not have all of them any more.
+    pub(crate) async fn close_segment<S: Session>(
+        s: &mut S,
+        note: i64,
+        id: &str,
+        ordinals: &[i64],
+        contents: &Contents,
+    ) -> Result<()> {
+        if is_purged(s, id).await? {
+            return Err(StoreError::Purged(id.into()));
+        }
+        // By ordinal. The index of the document would read its whole history.
+        let mut rows = Statement::new("DELETE FROM ph_store_events WHERE +document_id=");
+        rows.bind(id)
+            .push(" AND ordinal")
+            .within(S::DIALECT, ordinals)?
+            .push(" RETURNING 1");
+        let gone = s.rows(rows).await?.len();
+        let (Some(first), Some(last)) = (ordinals.first(), ordinals.last()) else {
+            return Err(StoreError::Backend("a segment without operations".into()));
+        };
+        let contents = serde_json::to_string(contents)
+            .map_err(|e| StoreError::Backend(format!("a segment row: {e}")))?;
+        let row = Statement::fixed(
+            "UPDATE ph_store_segments SET first_ordinal=$1,last_ordinal=$2,contents=$3
+             WHERE id=$4 AND first_ordinal IS NULL RETURNING 1",
+            [
+                (*first).into(),
+                (*last).into(),
+                contents.into(),
+                note.into(),
+            ],
+        );
+        if gone != ordinals.len() || s.first(row).await?.is_none() {
+            let text = "the operations of a segment changed";
+            return Err(StoreError::Conflict(text.into()));
+        }
+        Ok(())
+    }
+
+    /// A file whose move did not end.
+    pub(crate) struct Noted {
+        pub id: i64,
+        pub name: String,
+        pub at: u64,
+    }
+    pub(crate) async fn noted<S: Session>(s: &mut S, limit: u32) -> Result<Vec<Noted>> {
+        let notes = Statement::fixed(
+            "SELECT id,name,noted_at FROM ph_store_segments
+             INDEXED BY ph_store_segment_ordinals
+             WHERE first_ordinal IS NULL ORDER BY noted_at LIMIT $1",
+            [limit.into()],
+        );
+        let rows = s.rows(notes).await?.into_iter();
+        let note = |mut row: S::Row| {
+            Ok(Noted {
+                id: row.int(0)?,
+                name: row.name(1)?,
+                at: row.counter(2)?,
+            })
+        };
+        rows.map(note).collect()
+    }
+    pub(crate) async fn forget_notes<S: Session>(s: &mut S, notes: &[i64]) -> Result<()> {
+        let mut rows =
+            Statement::new("DELETE FROM ph_store_segments WHERE first_ordinal IS NULL AND id");
+        rows.within(S::DIALECT, notes)?;
+        s.rows(rows).await.map(drop)
+    }
+    /// The files of this purged document are gone, so its rows and the mark of
+    /// its purge go too. A note stays, because its upload can still arrive.
+    /// False if there are more rows.
+    pub(crate) async fn purge_segments<S: Session>(s: &mut S, id: &str) -> Result<bool> {
+        let rows = Statement::fixed(
+            "DELETE FROM ph_store_segments WHERE id IN (
+                 SELECT id FROM ph_store_segments
+                 WHERE document_id=$1 AND first_ordinal IS NOT NULL LIMIT $2
+             ) RETURNING 1",
+            [id.into(), PURGE_PAGE.into()],
+        );
+        if s.rows(rows).await?.len() == PURGE_PAGE as usize {
+            return Ok(false);
+        }
+        forget(s, &[("store.purges", id)]).await?;
+        Ok(true)
+    }
 }

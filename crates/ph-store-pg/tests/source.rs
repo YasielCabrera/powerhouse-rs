@@ -80,8 +80,8 @@ async fn a_failed_login_database_and_migration_differ() {
     }
     let store = source.open(limits()).await;
     assert_eq!(store.unwrap().head().await.unwrap(), 0);
-    pg.sql("postgres", "UPDATE ph_store_clock SET version=4");
+    pg.sql("postgres", "UPDATE ph_store_clock SET version=5");
     let earlier = source.schema(limits()).await.unwrap();
-    assert_eq!(earlier.version, 4);
-    assert_eq!(earlier.pending, ["0005_purges_in_pages"]);
+    assert_eq!(earlier.version, 5);
+    assert_eq!(earlier.pending, ["0006_segments"]);
 }

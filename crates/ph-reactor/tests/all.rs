@@ -6,6 +6,8 @@ mod crashes;
 mod decided;
 mod groups;
 mod growth;
+#[path = "../../ph-store/tests/common/host.rs"]
+mod host;
 mod idle;
 mod imports;
 mod keyframes;
