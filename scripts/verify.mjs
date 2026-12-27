@@ -40,10 +40,12 @@ const names = [
   "projects",
   "worker",
 ];
-// The parts of core, rust and worker. They let several machines share the work.
+// The parts of core, rust, servers and worker. They let several machines share
+// the work.
 const parts = {
   core: ["rust", "hosts"],
   rust: ["servers", "apps", "crates"],
+  servers: ["ph-cli", "ph-switchboard"],
   worker: ["bundle", "adapters", "cell"],
 };
 const partial = Object.values(parts).flat();
@@ -151,7 +153,8 @@ const cell = profiles.has("cell");
 // Each part takes about as long as the others. `crates` needs none of the crates
 // in the other two, which need most of each other.
 const rustParts = {
-  servers: ["ph-cli", "ph-switchboard"],
+  "ph-cli": ["ph-cli"],
+  "ph-switchboard": ["ph-switchboard"],
   apps: [
     "ph-desktop",
     "ph-extensions",
@@ -162,7 +165,9 @@ const rustParts = {
     "ph-workflow",
   ],
 };
-const rust = parts.rust.some((name) => profiles.has(name));
+const rust = Object.keys(rustParts)
+  .concat("crates")
+  .some((name) => profiles.has(name));
 const packages = (flag, wanted) =>
   Object.entries(rustParts)
     .filter(([name]) => profiles.has(name) === wanted)
@@ -177,7 +182,9 @@ const everyTest = ["--all-features", "--tests"];
 const ignored = rust && pg && source;
 // These need no guests, bundles or separate executables of the workspace.
 const onlyRust = [...profiles].every((name) =>
-  ["rust", ...parts.rust, "worker", ...parts.worker].includes(name),
+  ["rust", ...parts.rust, ...parts.servers, "worker", ...parts.worker].includes(
+    name,
+  ),
 );
 if (!values["no-build"]) {
   if (!onlyRust)
