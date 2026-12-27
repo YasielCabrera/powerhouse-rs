@@ -355,3 +355,68 @@ async fn a_running_processor_takes_its_lease_once_for_a_write() -> Result<()> {
     assert!(steps <= WRITES + ticks, "{steps} steps for {WRITES} writes");
     Ok(())
 }
+
+/// A guest that keeps its position beside its rows compares it only after a
+/// start or a failure. A replay is another run, so an old position of the
+/// guest hides nothing from it.
+#[tokio::test]
+async fn a_delivery_names_the_position_that_its_guest_keeps() -> Result<()> {
+    let client = client(Arc::new(MemoryStore::default()))?;
+    let drive = client.create_named(DRIVE, "Drive").await?.key();
+    let file = client.create_named(FILE, "File").await?.key();
+    let log = Log::default();
+    let positions = |log: &Log| -> Vec<Value> {
+        let mut log = log.lock().unwrap();
+        log.drain(..).map(|call| call["position"].clone()).collect()
+    };
+    let filter = json!({"documentType":[FILE],"scope":["global"]});
+    let record = json!({"positions":true,"onPurge":true,"filter":filter});
+    let open = || runner_with("rows", client.reactor(), &log, record.clone());
+    let mut runner = open()?;
+    let edit = async |runner: &ph_processors::Runner, text: &str| -> Result<Value> {
+        client.apply(&file, goal(text)).await?;
+        runner.catch_up().await?;
+        let mut all = positions(&log);
+        assert_eq!(all.len(), 1, "{all:?}");
+        Ok(all.remove(0))
+    };
+    let first = edit(&runner, "one").await?;
+    let head = client.reactor().store().head().await?;
+    assert_eq!(first["key"], format!("rows:{}:0", drive.document_id));
+    assert_eq!(first["check"], true);
+    assert_eq!(
+        (&first["last"], &first["head"]),
+        (&json!(head), &json!(head))
+    );
+    let second = edit(&runner, "two").await?;
+    assert!(second["check"].is_null());
+    assert_eq!(second["run"], first["run"]);
+    runner = open()?;
+    let third = edit(&runner, "three").await?;
+    assert_eq!(third["check"], true);
+    assert_eq!(third["run"], first["run"]);
+
+    // Each way back begins a run that the guest does not know.
+    let mut runs = vec![first["run"].clone()];
+    for way in ["rewind", "reset", "rewind"] {
+        match way {
+            "reset" => runner.reset().await?,
+            _ => runner.rewind(0).await?,
+        }
+        runner.catch_up().await?;
+        let all = positions(&log);
+        let run = all.last().expect("a delivery")["run"].clone();
+        assert!(all.iter().all(|position| position["run"] == run));
+        assert!(!runs.contains(&run), "{way}: {run} in {runs:?}");
+        runs.push(run);
+    }
+
+    // A purge has a position of its own.
+    delete(&client, &file).await?;
+    client.reactor().purge(&file.document_id).await?;
+    runner.catch_up().await?;
+    let purge = positions(&log).pop().expect("the purge");
+    let key = format!("rows:{}:0 purges", drive.document_id);
+    assert_eq!(purge["key"], key);
+    Ok(())
+}

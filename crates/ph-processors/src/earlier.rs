@@ -111,6 +111,8 @@ impl Drive {
                 run_from: old.run_from,
                 owed: old.owed,
                 clearable: false,
+                born: 0,
+                run: 0,
             };
             (slot, record)
         });
