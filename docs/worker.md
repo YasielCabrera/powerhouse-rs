@@ -144,7 +144,7 @@ If a setting or a secret is wrong, each request gets the status 503 with the cod
 
 ### Limits
 
-These are the limits of requests. [Uploads](#install-a-package), [models](#limits-of-a-model) and [code](#limits-of-package-code) of packages have others. An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
+These are the limits of requests and [answers](#memory). [Uploads](#install-a-package), [models](#limits-of-a-model) and [code](#limits-of-package-code) of packages have others. An object has 128 MB of memory for the program, its documents and the requests. So two [limits of a server](operations.md#request-limits) matter more here:
 
 - **`server.limits.maxBodyBytes` is 4 MiB if you do not set it**, and not 50 MiB. A request needs several times the size of its body. The limit does not count for [the pushes of a sync client](#large-pushes), for files and for [the archive of a package](#install-a-package). A higher limit helps only up to [what fits into the memory](#memory).
 - `server.limits.maxMessageBytes`, for one message over a WebSocket, is 4 MiB too if you do not set it. A longer message closes the socket with 1009. If all messages that wait have more together, for example during the sign-in, it closes with 1013.
@@ -154,24 +154,32 @@ These are the limits of requests. [Uploads](#install-a-package), [models](#limit
 
 #### Memory
 
-The platform ends an object that needs more memory than it has. The clients then get no answer, or [an error that does not say what happened](#how-it-works). So a Worker refuses what is too large before it runs:
+The platform ends an object that needs more memory than it has. The clients then get no answer, or [an error that does not say what happened](#how-it-works). So a Worker refuses a request that is too large before it runs, and an answer before it is written:
 
 | What | Limit | Answer |
 | --- | --- | --- |
 | One request, such as an edit with its variables or one operation of a push | 5 MiB as a weight, below the 4 MiB of its body | 413 with `PAYLOAD_TOO_LARGE`. A WebSocket closes with 1009 |
 | All requests that run at the same time | 5 MiB as a weight, together | 503 with `SERVER_BUSY` and `Retry-After`. A WebSocket closes with 1013 |
+| One answer | 20 MiB as a weight | 200 with the error `ANSWER_TOO_LARGE` at the fields that have no place, 100 times at most. A route without GraphQL has status 500 |
+| All answers that the object prepares or sends | A quarter of their weight, in the 5 MiB of the requests | 503 with `SERVER_BUSY` and `Retry-After`. A subscription ends after an event with one of the two errors |
+| One page of documents, operations or a sync client | 4 MiB as a weight | None. The page ends early, and its cursor names the next one |
 | The actions of one job | 4 MiB as JSON, and 2,048 actions | The error of the edit names the setting |
 | The state of one document | 4 MiB as a weight | `WriteRefusedError` |
 | The state of a document and an edit of it | 6 MiB as a weight, together | `WriteRefusedError` |
 
-**The weight of JSON is its size in bytes, 32 more for each value and 320 for each object.** A list of 100,000 small numbers has 0.2 MB as text, and its weight is 3.4 MB. A text is one value.
+**The weight of JSON is its size in bytes, 32 more for each value and 320 for each object.** A list of 100,000 small numbers has 0.2 MB as text, and its weight is 3.4 MB. A text is one value. In an answer, the names of the fields count too, and a field about the schema (`__schema` and `__type`) can count for 160 instead of 32.
 
 - An answer with 503 is about this moment, and the same request can work a few seconds later. All others stay. Send less at once, or put large data into [an attachment](#attachments).
 - The first 64 KiB of each request are free, so small requests go on while the object works at large ones.
 - A request above 1 MiB can wait up to 30 seconds for others before it gets the answer 503. A smaller one gets it at once.
 - A client that sends nothing for 10 seconds in the middle of a large body loses its place, and gets status 504 with `REQUEST_TIMEOUT`.
 - **A push can weigh more than the 5 MiB**, because the server reads it [in pieces](#large-pushes). Only one operation of it with its envelope must fit.
-- The body of a package route counts only with its bytes. The limits are for requests and not for answers.
+- The body and the answer of a package route count only with their bytes, and so do the answers of the MCP tools. If packages ask for documents, the server also does this for one call after the other.
+- **The largest document fits into an answer**, over HTTP, an event stream and a WebSocket. An answer with several large documents may not. Ask for fewer of them, or select fewer fields. If a field with the error `ANSWER_TOO_LARGE` can be null, the others keep their values.
+- **A list can have fewer items than its `limit`, and still say `hasNextPage`.** Follow the cursor, and do not count the items. The first item of a page always fits, so a document that a peer made larger does not stop a list.
+- **An edit can be done although its answer has no place.** It then has the code `ANSWER_TOO_LARGE` and not `SERVER_BUSY`, and its message says that a change can be done already. A route without GraphQL says this for each request with `POST`, also if it only reads. Read the document before you send the edit again. An edit that asks only for the `id` does not have this problem.
+- An answer keeps its place until the client has it. A client that takes less than 1 MB in 60 seconds, while the server waits for it, is cut off within two minutes.
+- The object loads one document or page after the other, so many large queries at the same time take longer.
 - You can change the limits of jobs and states with `maxActions`, `maxJobBytes` and `maxStateBytes` in [`node.limits`](operations.md#job-and-model-limits). The state and an edit can always have half as much again as `maxStateBytes`. The 5 MiB for requests are fixed. **An object with higher limits can end during an edit**, so measure them with your own documents.
 - A document that a peer made larger elsewhere does not take the operation that goes over the limit. It becomes a [dead letter](operations.md#repair-one-document-of-a-channel), and other documents go on. A state that is larger already can still get smaller, with edits of up to 512 KiB. You can also delete such a document and change its permissions.
 - Only what the model keeps counts for the state of a document, so its `global` and `local` scope. The nodes of a `powerhouse/document-drive` do not count, because the server keeps them apart.
@@ -626,6 +634,8 @@ These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd`
 | Highest memory of the program for one edit | A text of 3.9 MB: 78 MB. 150,000 small numbers: 71 MB. 14,000 small objects: 75 MB. 2,000 actions: 57 MB |
 | A [restore](#back-up-and-move-a-store) and a backup of 40,000 operations, 49 MB | 3 s and 2 s on a Linux laptop. The program has 13 MB of memory after each |
 | Highest memory for ten edits of 3.9 MB at once | 75 to 82 MB. One or two get their answer, and the others 503 |
+| Highest memory of the program for answers | A document of 4 MB: 29 MB over HTTP, 40 MB as an event stream, 36 MB over a WebSocket, 79 MB after an edit that asks for all of it. Eight aliases for a document of 3 MB: 56 MB. Ten such queries at once: 64 MB. 1,000 operations with 400 small fields each: 48 MB. A backup beside twelve large queries: 72 MB |
+| Highest memory for lists and a sync channel with 24 MB | 32 MB. A page of small documents reads as many rows as without the limit. The first poll of a new sync client reads up to twice as many, 11,000 for a drive with 300 documents |
 
 Measure them again with `node crates/ph-worker/tests/edit.mjs 1000`, `node crates/ph-worker/tests/large.mjs`, `node crates/ph-worker/tests/memory.mjs` and `node crates/ph-worker/tests/push.mjs 50000 960`. The nightly workflow has the size, the times and the rows in the summary of each run.
 
@@ -665,7 +675,7 @@ The other tests look inside the object:
 - [archive.mjs](../crates/ph-worker/tests/archive.mjs) moves a store from a native server into an object and back, and compares every line. Kills, lost answers and wrong archives come in between.
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
 - [push.mjs](../crates/ph-worker/tests/push.mjs) sends a large push from a TypeScript peer, ends the object in the middle of it and after its answer, and sends ten large pushes at once. It also counts how often a TypeScript peer negotiates while the object starts three times. Give it the number of edits and the size of each one for more than its 3 MB.
-- [memory.mjs](../crates/ph-worker/tests/memory.mjs) sends the largest edits that are allowed, larger ones, and many at once. The program must stay below 90 MB. It also checks that a full object starts again, but not under an open WebSocket or an answer that a client reads slowly.
+- [memory.mjs](../crates/ph-worker/tests/memory.mjs) sends the largest edits that are allowed, larger ones, and many at once. The program must stay below 90 MB. Then it reads eight large documents in one query, ten such queries at once, many small fields and names of the schema, the largest document over each protocol, and lists and a sync channel with 24 MB. It also checks that a full object starts again, but not under an open WebSocket or an answer that a client reads slowly.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
 - [telemetry.mjs](../crates/ph-worker/tests/telemetry.mjs) reads each line of the log, compares the counters after a sleep and an end, and sends metrics, traces and one report about a panic to a server on the same computer. The object still sleeps.
 - [purge.mjs](../crates/ph-worker/tests/purge.mjs) erases a document with 20,000 operations, and kills the process three times in the middle of a page. Nobody sees the document in between.

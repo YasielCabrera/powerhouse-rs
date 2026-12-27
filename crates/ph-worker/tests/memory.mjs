@@ -1,8 +1,10 @@
 // The platform ends an object that needs too much memory, and the program has
-// 104 MB. So the largest requests must fit, and larger ones get an answer.
+// 104 MB. So the largest requests and answers must fit, and larger ones get an
+// error with a code.
 //   node crates/ph-worker/js/build.mjs --examples
 //   node crates/ph-worker/tests/memory.mjs
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { check, EDIT, finish, OPEN, rename, until } from "./harness.mjs";
@@ -125,6 +127,264 @@ const many = check("Many requests at once", OPEN, async (host) => {
   return notes.join(", ");
 });
 
+const document = (id) => `document(identifier: "${id}") { document { state } }`;
+async function query(host, query, variables, path = "/graphql") {
+  const answer = await host.fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query, variables }),
+  });
+  const { data, errors = [] } = await answer.json();
+  const codes = new Set(errors.map((error) => error.extensions?.code));
+  return { status: answer.status, data, codes: [...codes], errors };
+}
+/** The data of an answer without errors. */
+async function data(...asked) {
+  const { data, errors } = await query(...asked);
+  assert.deepEqual(errors, []);
+  return data;
+}
+
+const answers = check("Many large answers", OPEN, async (host) => {
+  const id = await host.create();
+  await host.edit(id, text("x", 3));
+  const small = await host.create();
+  const aliases = (count) => {
+    const all = Array.from(
+      { length: count },
+      (_, n) => `a${n}: ${document(id)}`,
+    );
+    return `{ ${all.join(" ")} }`;
+  };
+  const whole = ({ data }) =>
+    Object.values(data ?? {}).filter((a) => a !== null).length;
+  const notes = [];
+  const at = async (name, run) =>
+    notes.push(`${name}: ${await measured(host, run)}`);
+  await at("four in one", async () => {
+    assert.equal(whole({ data: await data(host, aliases(4)) }), 4);
+  });
+  await at("eight in one", async () => {
+    const answer = await query(host, aliases(8));
+    assert.deepEqual(answer.codes, ["ANSWER_TOO_LARGE"]);
+    assert.match(answer.errors[0].message, /20971520 bytes as JSON/);
+    // Its other fields still have their values.
+    assert(whole(answer) >= 4);
+  });
+  await at("ten at once", async () => {
+    const all = Array.from({ length: 10 }, () => data(host, aliases(1)));
+    for (const answer of await Promise.all(all))
+      assert.equal(whole({ data: answer }), 1);
+  });
+  await at("ten times eight at once", async () => {
+    const all = Array.from({ length: 10 }, () => query(host, aliases(8)));
+    // Small ones go on meanwhile.
+    await host.read(small);
+    for (const { status, codes } of await Promise.all(all)) {
+      assert.equal(status, codes.includes("SERVER_BUSY") ? 503 : 200);
+      for (const code of codes)
+        assert(["SERVER_BUSY", "ANSWER_TOO_LARGE"].includes(code), code);
+    }
+  });
+  // The room is free again.
+  assert.equal(whole({ data: await data(host, aliases(4)) }), 4);
+  return notes.join(", ");
+});
+
+const fields = check("Many small fields", OPEN, async (host) => {
+  const id = await host.create();
+  const rename = { type: "RENAME_SPRINT", scope: "global" };
+  for (let n = 0; n < 5; n++) {
+    const actions = Array.from({ length: 200 }, (_, i) => ({
+      ...rename,
+      input: { name: `${n} ${i}` },
+    }));
+    await data(host, EDIT, { id, actions });
+  }
+  const many = (count, field) =>
+    Array.from({ length: count }, (_, n) => `a${n}: ${field}`).join(" ");
+  const operations = (fields) => `{ documentOperations(
+    filter: { documentId: "${id}" }, paging: { limit: 1000 }
+  ) { items { ${fields} } } }`;
+  const types = (count) => `{ __schema { types { ${many(count, "name")} } } }`;
+  const notes = [];
+  const at = async (name, large, ...asked) => {
+    const memory = await measured(host, async () => {
+      const { codes, errors } = await query(host, ...asked);
+      assert.deepEqual(codes, large ? ["ANSWER_TOO_LARGE"] : []);
+      assert(errors.length <= 100, `${errors.length} errors`);
+    });
+    notes.push(`${name}: ${memory}`);
+  };
+  await at("100 fields", false, operations(many(100, "index")));
+  await at("900 fields", true, operations(many(900, "index")));
+  await at("120 objects", true, operations(many(120, "action { id }")));
+  await at("a long name", true, operations(`${"n".repeat(100_000)}: index`));
+  for (const path of ["/graphql", "/graphql/r"]) {
+    await at(`types of ${path}`, false, types(20), {}, path);
+    await at(`5,000 names of ${path}`, true, types(5000), {}, path);
+  }
+  return notes.join(", ");
+});
+
+const read = check("The largest document", OPEN, async (host) => {
+  const id = await host.create();
+  const name = "y".repeat(4 * MB - 4096);
+  const notes = [];
+  const at = async (kind, run) =>
+    notes.push(
+      `${kind}: ${await measured(host, async () => {
+        const { state } = await run();
+        assert.equal(state.global.name.length, name.length);
+      })}`,
+    );
+  // An edit can also answer with all of it.
+  await at("edit", async () => {
+    const asks = EDIT.replace("{ id }", "{ id state }");
+    const variables = { id, actions: rename(name) };
+    const [done] = Object.values(await data(host, asks, variables));
+    return done;
+  });
+  const query = `{ ${document(id)} }`;
+  await at("HTTP", async () => (await data(host, query)).document.document);
+  await at("SSE", async () => {
+    const answer = await host.fetch("/graphql/stream", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "text/event-stream",
+      },
+      body: JSON.stringify({ query }),
+    });
+    const [, event] = (await answer.text()).match(/^data: (.*)$/m);
+    return JSON.parse(event).data.document.document;
+  });
+  await at("WebSocket", async () => {
+    const socket = await open(host);
+    const next = async () => {
+      const [{ data }] = await once(socket, "message");
+      return JSON.parse(data);
+    };
+    socket.send('{"type":"connection_init"}');
+    await next();
+    const type = "subscribe";
+    socket.send(JSON.stringify({ id: "1", type, payload: { query } }));
+    const { payload } = await next();
+    socket.close();
+    return payload.data.document.document;
+  });
+  return notes.join(", ");
+});
+
+/** A new sync client of a drive. The result asks for its next operations. */
+async function peer(host, drive) {
+  const touch = async (input) => {
+    const query = `mutation ($input: TouchChannelInput!) {
+      touchChannel(input: $input) { success manifest } }`;
+    return (await data(host, query, { input }, "/graphql/r")).touchChannel;
+  };
+  const channel = {
+    id: randomUUID(),
+    name: "peer",
+    collectionId: `drive.main.${drive}`,
+    filter: { documentId: [], scope: [], branch: "main" },
+    sinceTimestampUtcMs: "0",
+  };
+  const { manifest } = await touch({ ...channel, id: randomUUID() });
+  await touch({ ...channel, manifest });
+  const query = `query ($channel: String!, $ack: Int!, $revision: String) {
+    pollSyncEnvelopes(channelId: $channel, outboxAck: $ack, outboxLatest: $ack, manifestRevision: $revision) {
+      envelopes { operations { operation { index action { type input } } context { documentId ordinal } } } } }`;
+  return async (ack) => {
+    const asked = { channel: channel.id, revision: manifest.revision, ack };
+    const answer = await data(host, query, asked, "/graphql/r");
+    const { envelopes } = answer.pollSyncEnvelopes;
+    return envelopes.flatMap((envelope) => envelope.operations);
+  };
+}
+
+const rows = check("The rows of a new sync client", OPEN, async (host) => {
+  const drive = await host.drive();
+  const count = 100;
+  for (let n = 0; n < count; n++) await host.create({ parent: drive });
+  const poll = await peer(host, drive);
+  const before = await host.usage();
+  assert.equal((await poll(0)).length, 128);
+  const read = (await host.usage()).read - before.read;
+  // They grow with the documents of the drive, and not with their square.
+  assert(read < 50 * count, `${read} rows`);
+  return `${read} rows for a drive with ${count} documents`;
+});
+
+const lists = check("Lists of large documents", OPEN, async (host) => {
+  const drive = await host.drive();
+  const first = await host.create({ parent: drive });
+  const count = 12;
+  const names = Array.from({ length: count }, (_, n) =>
+    String.fromCharCode(97 + n).repeat(2 * MB),
+  );
+  for (const name of names) await host.edit(first, name);
+  const others = [];
+  for (const name of names) {
+    others.push(await host.create());
+    await host.edit(others.at(-1), name);
+  }
+  const notes = [];
+  /** Follows the cursors, and gives all items and the number of pages. */
+  const follow = async (query, variables) => {
+    const all = [];
+    for (let cursor = null, pages = 1; ; pages++) {
+      const answer = await data(host, query, { ...variables, cursor });
+      const [page] = Object.values(answer);
+      assert(page.items.length > 0);
+      all.push(...page.items);
+      if (!page.hasNextPage) return { all, pages };
+      cursor = page.cursor;
+    }
+  };
+  const documents = await measured(host, async () => {
+    const { all, pages } = await follow(`query ($cursor: String) {
+      findDocuments(search: { type: "lab/sprint" }, paging: { cursor: $cursor, limit: 20 }) {
+        items { id state } hasNextPage cursor } }`);
+    const ids = all.map((doc) => doc.id);
+    assert.deepEqual(ids.toSorted(), [first, ...others].toSorted());
+    notes.push(`${pages} pages of documents`);
+  });
+  const operations = await measured(host, async () => {
+    const { all, pages } = await follow(
+      `query ($id: String!, $cursor: String) {
+        documentOperations(filter: { documentId: $id, scopes: ["global"] }, paging: { cursor: $cursor }) {
+          items { index action { input } } hasNextPage cursor } }`,
+      { id: first },
+    );
+    const sent = all.map(({ action }) => action.input.name[0]).join("");
+    assert.equal(sent, names.map((name) => name[0]).join(""));
+    notes.push(`${pages} pages of operations`);
+  });
+  // A new peer gets all of them too.
+  const sync = await measured(host, async () => {
+    const poll = await peer(host, drive);
+    const got = [];
+    for (let ack = 0, polls = 1; ; polls++) {
+      const rows = await poll(ack);
+      if (!rows.length) {
+        notes.push(`${polls} polls`);
+        break;
+      }
+      got.push(...rows);
+      ack = Math.max(...rows.map((row) => row.context.ordinal));
+    }
+    const edits = got.filter(
+      ({ operation, context }) =>
+        context.documentId === first &&
+        operation.action.type === "RENAME_SPRINT",
+    );
+    const sent = edits.map(({ operation }) => operation.action.input.name[0]);
+    assert.equal(sent.join(""), names.map((name) => name[0]).join(""));
+  });
+  return `${notes.join(", ")}: ${documents}, ${operations}, ${sync}`;
+});
+
 const TOKEN = "token-of-this-test-".padEnd(40, "x");
 const renew = async (host) => {
   const id = await host.create();
@@ -186,5 +446,5 @@ const renewed = check("The object gives memory back", OPEN, renew, {
   PH_METRICS_TOKEN: TOKEN,
 });
 
-await Promise.all([largest, many, renewed]);
+await Promise.all([largest, many, answers, fields, read, rows, lists, renewed]);
 finish();

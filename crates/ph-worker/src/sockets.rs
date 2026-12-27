@@ -29,7 +29,7 @@ use futures::{
 };
 use js_sys::{Array, JsString, Uint8Array};
 use ph_api::{
-    Api, Full, Identity, Place, Response as Answer, Room,
+    Api, Full, Identity, Place, Response as Answer, Room, Ticket as Held,
     socket::{Close, Connection, Events, INIT_TIME, Output, Running, Session},
 };
 use ph_rt::{
@@ -500,7 +500,8 @@ impl Sockets {
                         started = true;
                     }
                     Output::Open { key, request } => {
-                        for refused in talk.begin(key, *request, std::mem::take(&mut place)) {
+                        let held = Held::holding(self.room.clone(), std::mem::take(&mut place));
+                        for refused in talk.begin(key, *request, held) {
                             if let Output::Text(text) = refused {
                                 frames.push(text);
                             }
@@ -604,12 +605,12 @@ struct Talk {
 }
 impl Talk {
     /// Run an operation. The answer is there only if the server refuses it.
-    fn begin(&mut self, key: u64, mut request: ph_api::Request, place: Place) -> Vec<Output> {
+    fn begin(&mut self, key: u64, mut request: ph_api::Request, held: Held) -> Vec<Output> {
         let holds = self.connection.holds_state(&mut request);
         let message = self.session.take_message(key);
         if message.is_none() {
             // It is no subscription, so it ends soon and then gives this back.
-            request = request.data(place);
+            request = request.data(held);
         }
         let kept = match message.filter(|_| !holds) {
             Some(message) => self.kept.put(key as i64, message),

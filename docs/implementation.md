@@ -115,6 +115,12 @@ A checkpoint remembers the revision of each group that it used. It is still good
 - One part of the work still grows with the drive: each operation writes the canonical JSON of the state into one SHA-1. [The benchmark](qualification.md#growth-with-the-size-of-a-server) shows how long that takes.
 - A package can bring its own model for this type. Its reducer needs the complete state, so the nodes of such a drive stay in the state.
 
+**A host with little memory limits its answers in three places.** Only the Worker does this:
+
+- `Config::page_weight` ends a page of documents, operations or a sync poll early. With it, [`Reactor::turn`](../crates/ph-reactor/src/loads.rs) also lets one caller at a time load a document or a page, because nobody knows the size before that. A sync channel first reads only the positions of its operations, with `Store::positions`, and then a few operations at once. Never wait for a package with this turn.
+- [`Answer`](../crates/ph-api/src/http/room.rs) counts what the resolvers return and what goes into the answer, with the names of its fields, in the same `Room` as the requests. A query about the schema has no resolver here. [`Paths`](../crates/ph-api/src/paths.rs) counts its fields, and [`Scale`](../crates/ph-api/src/discovery/scale.rs) does it for the executor of `/graphql/r`, which makes its whole answer at once. The fields of a value point into it and need no copy.
+- [`sending`](../crates/ph-api/src/http/sending.rs) gives a large answer to the client in small parts and watches that the client takes them.
+
 **A page of a drive or of a search must not read the rest.** [`DrivePages`](../crates/ph-reactor/src/drives.rs) gives one node, some nodes, a page of a folder or everything below a folder. [`find_page` and `edge_page`](../crates/ph-reactor/src/pages.rs) give a part of a search and of the relationships of a document. They read the indexes above, and no document of a file. The commit that changes the name or the place of a node also changes its entries. So a page needs no tree of the drive in memory, and the memory of the server does not grow with the readers. Four rules hold:
 
 - **A file that the reader may not open leaves no trace:** no gap, no cursor, no count, and no number in another name. A page looks up the permission record of each of its files and reads on until it is full. Two kinds of documents need their head as well: one with a permission that depends on its content (`doc.` in a condition), and a group that the reader can only see as a member.

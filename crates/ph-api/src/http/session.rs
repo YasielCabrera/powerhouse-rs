@@ -317,7 +317,7 @@ enum Reply<'a> {
 }
 fn text(reply: &Reply) -> Output {
     // An answer that cannot be written as JSON is a fault of this server.
-    match serde_json::to_string(reply) {
+    match super::text_of(reply) {
         Ok(text) => Output::Text(text),
         Err(_) => close(1011, "Internal server error"),
     }

@@ -1,12 +1,6 @@
 use serde::Serialize;
 use std::io;
 
-/// What one value of a JSON text counts for, next to its bytes.
-const VALUE: usize = 32;
-/// An object needs as much as so many other values, because the map for its
-/// fields has room for some of them from the start.
-const OBJECT: usize = 10;
-
 /// How much memory a JSON text needs as a value, for hosts that have little of
 /// it. The text alone does not tell it: a list of a million small numbers has
 /// 2 MB as text and many times as much in the memory. So each value counts for
@@ -19,6 +13,12 @@ pub struct Weight {
     escaped: bool,
 }
 impl Weight {
+    /// What one value counts for, next to its bytes.
+    pub const VALUE: usize = 32;
+    /// The same for an object. The map for its fields has room for some of them
+    /// from the start.
+    pub const OBJECT: usize = 10 * Self::VALUE;
+
     /// The weight of a complete text.
     pub fn of(text: &[u8]) -> Self {
         let mut weight = Self::default();
@@ -41,7 +41,7 @@ impl Weight {
                 b'"' => self.in_string = !self.in_string,
                 // Each list, and all items of a list or an object but the first.
                 b',' | b'[' if !self.in_string => self.values += 1,
-                b'{' if !self.in_string => self.values += OBJECT,
+                b'{' if !self.in_string => self.values += Self::OBJECT / Self::VALUE,
                 _ => {}
             }
         }
@@ -50,7 +50,7 @@ impl Weight {
         self.bytes
     }
     pub fn total(&self) -> usize {
-        self.bytes + self.values * VALUE
+        self.bytes + self.values * Self::VALUE
     }
 }
 impl io::Write for Weight {
@@ -67,6 +67,9 @@ impl io::Write for Weight {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const VALUE: usize = Weight::VALUE;
+    const OBJECT: usize = Weight::OBJECT / VALUE;
 
     #[test]
     fn a_value_weighs_more_than_its_text() {

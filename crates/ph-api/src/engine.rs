@@ -1,4 +1,7 @@
-use crate::http::large::Handover;
+use crate::http::{
+    large::Handover,
+    room::{Answer, Held, NoAnswer, Ticket},
+};
 use crate::{Host, Identity, ReactorGraph, RequestContext, arguments::Inputs};
 use anyhow::{Context, Result, ensure};
 use async_graphql::{
@@ -21,7 +24,7 @@ use ph_policy::PolicyError;
 use ph_reactor::{Failure, ModelUnavailable, Observation};
 use ph_signing::SignatureError;
 use ph_store::StoreError;
-use ph_wire::Fault;
+use ph_wire::{Fault, Weight};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -677,7 +680,7 @@ fn context(
             parent: ctx
                 .parent_value
                 .downcast_ref::<Item>()
-                .map(|item| item.value.clone())
+                .map(|item| item.value().clone())
                 .unwrap_or_default(),
             selection: selection(ctx.field()),
         },
@@ -970,11 +973,75 @@ fn same(a: &Arc<dyn Subgraph>, b: &Arc<dyn Subgraph>) -> bool {
     std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
 
-/// A value and the subgraph that gave it. Several packages can define the same
-/// type, and each one resolves its own values.
-struct Item {
+/// What a resolver returned, and the subgraph that it belongs to. Several
+/// packages can define the same type, and each one resolves its own values.
+struct Source {
     value: Value,
-    source: Arc<dyn Subgraph>,
+    graph: Arc<dyn Subgraph>,
+    /// Its place in the memory of a small host.
+    held: Option<Held>,
+}
+/// An object inside of such a value. The fields of a large document need no
+/// copy of it.
+#[derive(Clone)]
+struct Item {
+    source: Arc<Source>,
+    path: Vec<Step>,
+}
+#[derive(Clone)]
+enum Step {
+    Field(Arc<str>),
+    Entry(usize),
+}
+impl Item {
+    fn value(&self) -> &Value {
+        let steps = self.path.iter();
+        steps.fold(&self.source.value, |value, step| match step {
+            Step::Field(name) => &value[&**name],
+            Step::Entry(n) => &value[*n],
+        })
+    }
+    fn at(&self, step: Step) -> Self {
+        let mut item = self.clone();
+        item.path.push(step);
+        item
+    }
+}
+/// Count this value for the answer.
+fn hold(answer: Option<&Answer>, value: &Value) -> async_graphql::Result<Option<Held>> {
+    let answer = answer.filter(|_| !value.is_null());
+    let held = answer.map(|answer| answer.hold(value)).transpose();
+    held.map_err(no_place)
+}
+fn no_place(full: NoAnswer) -> Error {
+    let refusal = full.error();
+    let mut error = Error::new(refusal.message);
+    error.extensions = refusal.extensions;
+    error
+}
+/// What each object of this field weighs in the answer without its values. Its
+/// fields can have long names, and one that repeats a small value costs more
+/// than the value.
+struct Below<'a> {
+    answer: Option<&'a Answer>,
+    weight: usize,
+}
+impl<'a> Below<'a> {
+    fn new(answer: Option<&'a Answer>, ctx: &ResolverContext<'_>) -> Self {
+        let name =
+            |field: async_graphql::SelectionField<'_>| field.alias().unwrap_or(field.name()).len();
+        let mut weight = Weight::OBJECT;
+        if answer.is_some() {
+            let fields = ctx.field();
+            let fields = fields.selection_set();
+            weight += fields.map(|f| Weight::VALUE + name(f)).sum::<usize>();
+        }
+        Self { answer, weight }
+    }
+    fn count(&self) -> async_graphql::Result<()> {
+        let added = self.answer.map(|answer| answer.add(self.weight));
+        added.transpose().map(drop).map_err(no_place)
+    }
 }
 
 #[derive(Default)]
@@ -988,49 +1055,63 @@ impl Catalog {
     fn field(
         &self,
         ty: &TypeRef,
-        value: Value,
-        source: &Arc<dyn Subgraph>,
+        item: Item,
+        below: &Below<'_>,
     ) -> async_graphql::Result<FieldValue<'static>> {
+        let value = item.value();
         if value.is_null() {
             return Ok(FieldValue::value(ConstValue::Null));
         }
-        let item = |value| {
-            let source = source.clone();
-            FieldValue::owned_any(Item { value, source })
-        };
         match ty {
-            TypeRef::NonNull(inner) => self.field(inner, value, source),
+            TypeRef::NonNull(inner) => self.field(inner, item, below),
             TypeRef::List(inner) => {
                 let Value::Array(list) = value else {
                     return Err(Error::new("expected list"));
                 };
                 Ok(FieldValue::list(
-                    list.into_iter()
-                        .map(|item| self.field(inner, item, source))
+                    (0..list.len())
+                        .map(|n| self.field(inner, item.at(Step::Entry(n)), below))
                         .collect::<async_graphql::Result<Vec<_>>>()?,
                 ))
             }
             TypeRef::Named(name) if self.abstracts.contains_key(name.as_ref()) => {
                 let graphs = &self.abstracts[name.as_ref()];
-                let graph = graphs.iter().find(|graph| same(graph, source));
+                let graph = graphs.iter().find(|graph| same(graph, &item.source.graph));
                 let ty = graph
                     .unwrap_or(&graphs[0])
-                    .concrete_type(name, &value)
+                    .concrete_type(name, value)
                     .ok_or_else(|| Error::new("missing abstract type discriminator"))?;
-                Ok(item(value).with_type(ty))
+                below.count()?;
+                Ok(FieldValue::owned_any(item).with_type(ty))
             }
-            TypeRef::Named(name) if self.objects.contains(name.as_ref()) => Ok(item(value)),
+            TypeRef::Named(name) if self.objects.contains(name.as_ref()) => {
+                below.count()?;
+                Ok(FieldValue::owned_any(item))
+            }
             TypeRef::Named(name) if self.enums.contains(name.as_ref()) => {
                 let text = value
                     .as_str()
                     .ok_or_else(|| Error::new("expected enum name"))?;
                 Ok(FieldValue::value(ConstValue::Enum(Name::new(text))))
             }
-            _ => Ok(FieldValue::value(ConstValue::from_json(value)?)),
+            _ => {
+                // This part goes into the answer. The whole value can go too.
+                match &item.source.held {
+                    Some(held) if item.path.is_empty() => held.keep(),
+                    _ => hold(below.answer, value)?.iter().for_each(Held::keep),
+                }
+                Ok(FieldValue::value(ConstValue::from_json(value.clone())?))
+            }
         }
     }
 }
 
+/// Whether the operation has no other field at its root.
+fn is_alone(ctx: &ResolverContext<'_>) -> bool {
+    let operation = &ctx.ctx.query_env.operation.node;
+    let items = &operation.selection_set.node.items;
+    matches!(&items[..], [item] if matches!(item.node, Selection::Field(_)))
+}
 fn declared(field: &FieldDefinition) -> Arc<[InputValueDefinition]> {
     field.arguments.iter().map(|arg| arg.node.clone()).collect()
 }
@@ -1055,7 +1136,9 @@ fn field(
         })
         .collect();
     let declared = declared(def);
+    let step: Arc<str> = name.as_str().into();
     let mut field = Field::new(name.clone(), ty.clone(), move |ctx| {
+        let step = step.clone();
         let owners = owners.clone();
         let declared = declared.clone();
         let parent = parent.clone();
@@ -1064,12 +1147,18 @@ fn field(
         let catalog = catalog.clone();
         FieldFuture::new(async move {
             let item = ctx.parent_value.downcast_ref::<Item>();
-            let own = item.and_then(|item| owners.iter().find(|(g, _)| same(g, &item.source)));
+            let own =
+                item.and_then(|item| owners.iter().find(|(g, _)| same(g, &item.source.graph)));
             let (graph, custom) = own.unwrap_or(&owners[0]);
-            let (value, source) = if *custom {
+            let answer = ctx.data_opt::<Answer>();
+            let item = if *custom {
                 let result = async {
                     let (session, request) =
                         context(&ctx, &parent, &name, &catalog.inputs, &declared)?;
+                    let answer = answer.filter(|_| parent == "Mutation");
+                    if let Some(answer) = answer {
+                        answer.changes();
+                    }
                     let result = graph.resolve(&session, request).await;
                     // A read without the lease can miss what the caller may
                     // see. A write that is done stays done.
@@ -1083,11 +1172,29 @@ fn field(
                         parent: &parent,
                         field: &name,
                     };
-                    result.map_err(|error| place.failed(&session.host, error))
+                    let value = result.map_err(|error| place.failed(&session.host, error))?;
+                    // The change is done, and only its answer needs memory.
+                    if let Some(ticket) = ctx.data_opt::<Ticket>()
+                        && parent == "Mutation"
+                        && is_alone(&ctx)
+                    {
+                        ticket.ease();
+                    }
+                    let held = match hold(ctx.data_opt(), &value) {
+                        // The parts that the client asked for can be small.
+                        Err(_) if parent == "Mutation" => None,
+                        held => held?,
+                    };
+                    let graph = graph.clone();
+                    let source = Arc::new(Source { value, graph, held });
+                    Ok(Item {
+                        source,
+                        path: vec![],
+                    })
                 }
                 .await;
                 match result {
-                    Ok(value) => (value, graph),
+                    Ok(item) => item,
                     Err(err) if !matches!(ty, TypeRef::NonNull(_)) => {
                         ctx.add_error(ctx.set_error_path(err.into_server_error(ctx.item.pos)));
                         return Ok(None);
@@ -1096,13 +1203,12 @@ fn field(
                 }
             } else {
                 let item = ctx.parent_value.try_downcast_ref::<Item>()?;
-                let value = item.value.get(&name).cloned().unwrap_or_default();
-                (value, &item.source)
+                item.at(Step::Field(step))
             };
-            if value.is_null() {
+            if item.value().is_null() {
                 Ok(None)
             } else {
-                Ok(Some(catalog.field(&ty, value, source)?))
+                Ok(Some(catalog.field(&ty, item, &Below::new(answer, &ctx))?))
             }
         })
     });
@@ -1178,6 +1284,8 @@ fn subscription(
             };
             // Retire only the affected package when a schema changes.
             // An already running query may finish against its old snapshot.
+            let answer = ctx.data_opt::<Answer>().cloned();
+            let weight = Below::new(answer.as_ref(), &ctx).weight;
             let stream = tokio::select! {
                 biased;
                 _=session.host.shutdown.cancelled()=>return Err(ended("SERVER_SHUTDOWN")),
@@ -1190,7 +1298,16 @@ fn subscription(
             drop(listening);
             Ok(stream.map(move |result| {
                 session.valid().map_err(graphql_error)?;
-                catalog.field(&ty, result.map_err(&failed)?, &graph)
+                let value = result.map_err(&failed)?;
+                let held = hold(answer.as_ref(), &value)?;
+                let graph = graph.clone();
+                let source = Arc::new(Source { value, graph, held });
+                let item = Item {
+                    source,
+                    path: vec![],
+                };
+                let answer = answer.as_ref();
+                catalog.field(&ty, item, &Below { answer, weight })
             }))
         })
     });

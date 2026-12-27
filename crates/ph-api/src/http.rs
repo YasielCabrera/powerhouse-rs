@@ -4,6 +4,7 @@ mod discovery;
 pub(crate) mod large;
 mod outline;
 pub(crate) mod room;
+pub mod sending;
 #[cfg(feature = "native")]
 pub(crate) mod server;
 mod session;
@@ -17,7 +18,7 @@ use anyhow::{Context, Result};
 use async_graphql::http::{GraphiQLSource, graphiql_plugin_explorer};
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::{Body, Bytes, HttpBody},
     extract::{
         DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, RawPathParams, State,
         rejection::RawPathParamsRejection,
@@ -480,6 +481,7 @@ async fn execute(
     route: &str,
     client: Client,
     headers: HeaderMap,
+    ticket: Option<room::Ticket>,
     mut request: Request,
 ) -> Response {
     let identity = match authenticate(&api, &headers, &mut request, route, "").await {
@@ -488,9 +490,22 @@ async fn execute(
     };
     let origin = origin(&headers);
     let _running = client.enter(&api.host, &identity).await;
-    let request = request.data(crate::Headers::new(&headers));
+    let mut request = request.data(crate::Headers::new(&headers));
+    let answer = api.host.answer();
+    if let Some(answer) = &answer {
+        request = request.data(answer.clone());
+    }
+    if let Some(ticket) = ticket {
+        request = request.data(ticket);
+    }
     match api.execute_admitted(route, identity, request, origin).await {
-        Ok(response) => answered(response),
+        Ok(response) => {
+            let written = answered(response);
+            match answer {
+                Some(answer) => sending(written, answer),
+                None => written,
+            }
+        }
         Err(_) => no_route(),
     }
 }
@@ -500,6 +515,14 @@ fn origin(headers: &HeaderMap) -> Option<String> {
 }
 fn no_route() -> Response {
     denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND")
+}
+/// The values are gone, and the text keeps a smaller place until it is sent.
+fn sending(mut response: Response, answer: crate::Answer) -> Response {
+    let size = response.body().size_hint().exact().unwrap_or_default();
+    // The text is not larger than its values were.
+    let _ = answer.sends(size as usize);
+    response.extensions_mut().insert(answer);
+    response
 }
 fn answered(response: async_graphql::Response) -> Response {
     let has = |name: &str| {
@@ -517,11 +540,30 @@ fn answered(response: async_graphql::Response) -> Response {
     } else {
         StatusCode::OK
     };
-    let mut answer = (status, Json(response)).into_response();
+    let mut answer = (status, json_of(&response)).into_response();
+    drop(response);
     if busy {
         large::later(&mut answer);
     }
     answer
+}
+/// JSON that needs only its own size, and not up to three times as much while
+/// it grows.
+fn text_of(value: &impl serde::Serialize) -> serde_json::Result<String> {
+    let size = ph_wire::Weight::measure(value)?.bytes();
+    let mut text = Vec::with_capacity(size);
+    serde_json::to_writer(&mut text, value)?;
+    String::from_utf8(text).map_err(serde::ser::Error::custom)
+}
+fn json_of(response: &async_graphql::Response) -> Response {
+    match text_of(response) {
+        Ok(text) => ([(header::CONTENT_TYPE, "application/json")], text).into_response(),
+        Err(_) => failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_SERVER_ERROR",
+            "The answer cannot be written as JSON.",
+        ),
+    }
 }
 /// The field of an operation that has only this one.
 fn only_field(
@@ -630,8 +672,9 @@ async fn ask(
 }
 async fn asked(api: Api, route: &str, client: Client, request: axum::extract::Request) -> Response {
     let headers = request.headers().clone();
+    let ticket = request.extensions().get().cloned();
     match Asked::from_request(request, &api).await {
-        Ok(Asked(request)) => execute(api, route, client, headers, request).await,
+        Ok(Asked(request)) => execute(api, route, client, headers, ticket, request).await,
         Err(refusal) => refusal,
     }
 }
