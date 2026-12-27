@@ -111,13 +111,14 @@ The Worker reads these bindings:
 | `PH_SWITCHBOARD_PUBLIC_URL` | Text | The address for the clients. It wins over `server.publicUrl` |
 | `ADMINS` | Text | The administrators, with commas. It wins over `authorization.admins` |
 | `PH_RENOWN_PRIVATE_KEY` | Secret | Required. The signing key, as [for a server with its identity in the store](operations.md#keep-the-identity-in-the-store) |
+| `PH_WORKFLOWS_SECRETS_MASTER_KEY` | Secret | Required if the server runs [workflows](#workflows). The key of their vault |
 | `PH_ACCOUNT_CREDENTIAL` | Secret | Optional. The signed credential of the account of the server, as JSON |
 | `PH_ATTACHMENTS` | R2 bucket | Optional. The bucket for the [attachments](#attachments) and the [packages](#install-a-package). Without it, the server has no attachment routes and takes no packages, and its log has a warning |
 | `PH_SWITCHBOARD_NAME` | Text | Optional. The name of the object. The default is `switchboard`. **Another name is another, empty server** |
 
 Every other secret has the name of the [environment variable](settings.md#environment-variables) that the settings ask for. A secret in `PH_CONFIG` would be readable for everybody who can see the deployment.
 
-- **The key is enough for a start.** Without a credential, the server signs as a device and not for an account. The accepted credentials and the owner are always in the database of the object, so `node.identityStore` has no effect. No command can write an account into this database, so `PH_ACCOUNT_CREDENTIAL` is the way to give the server one.
+- **Without workflows, `PH_RENOWN_PRIVATE_KEY` is the only secret that a start needs.** Without a credential, the server signs as a device and not for an account. The accepted credentials and the owner are always in the database of the object, so `node.identityStore` has no effect. No command can write an account into this database, so `PH_ACCOUNT_CREDENTIAL` is the way to give the server one.
 - **You can start with the settings file of a native server.** The platform has no folder, no port and no process, so some settings cannot work. The column "In a Worker" of the [reference](settings.md#settings-file) shows them:
   - *No meaning*: the server starts without this setting, and its log has one warning for it.
   - *Refused*: without this setting, the server would do something else than you asked for. It does not start, and the log names all such settings with the reason.
@@ -207,7 +208,7 @@ An object has one alarm. The platform wakes the object at its time, also after t
 - **A synchronous webhook gets its answer from the same object.** Its run begins at once, and the end of the run wakes the request. The object stays awake for that time.
 - **The test of a webhook in the editor waits in the memory of the object**, as long as its request is open. If the object ends meanwhile, start the test again.
 - **One attempt of a step takes at most 10 minutes**, also if the step or [`workflowLimits`](operations.md#workflow-limits-and-addresses) permits more. The error of a longer step tells both numbers. A native server permits a day. The object stays awake for the whole step, and the platform counts this time. Divide longer work into steps, or let the other server call back and wait for it.
-- The keys of webhooks and all other values of the vault are encrypted in the database. This needs the secret `PH_WORKFLOWS_SECRETS_MASTER_KEY`, because an object has no disk for a `secrets.key`. A server that runs workflows does not start without it.
+- The keys of webhooks and all other values of the vault are encrypted in the database. This needs the secret `PH_WORKFLOWS_SECRETS_MASTER_KEY`, because an object has no disk for a `secrets.key`. A server that runs workflows does not start without it, and `ph-rs cloud deploy` tells when it is missing. Make one with `openssl rand -hex 32`, and keep a copy: without this key nobody can read the vault again.
 
 ### Work that ends the server
 

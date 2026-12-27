@@ -5,6 +5,7 @@
 use super::{AccessMode, Config, with_scheme};
 use anyhow::{Context, Result, bail};
 use ph_identity::AuthorizationPolicy;
+use ph_secrets::MASTER_ENV;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -317,7 +318,20 @@ impl Config {
         let gate = (access.mode == AccessMode::Licensed).then_some(&access.gate_token_env);
         let packages = self.extension_environment.values().flatten();
         let named = self.server.metrics_token_env.iter().chain(gate);
-        named.chain(packages).map(String::as_str).collect()
+        let named = named.chain(packages).map(String::as_str);
+        named
+            .chain(self.needs_vault().then_some(MASTER_ENV))
+            .collect()
+    }
+    /// Whether a server with these settings opens the store of credentials.
+    fn needs_vault(&self) -> bool {
+        let access = &self.authorization;
+        let open = access.policy == AuthorizationPolicy::Open;
+        let managed = !open && !access.admins.is_empty();
+        let gateway = self.ai.as_ref();
+        !self.workflows.is_empty()
+            || (self.wants_workflows() && managed)
+            || gateway.is_some_and(|options| !open || options.allow_without_auth)
     }
     /// Whether the settings let nobody become an administrator, not even of a
     /// document. Then only a permission that is in the store already can help.
