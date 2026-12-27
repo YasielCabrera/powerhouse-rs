@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 const MOMENT: u64 = 5 * 60;
 
 /// Ask on the terminal, or read the answer of a script. None: no answer came.
-pub fn confirm(question: &str) -> Result<Option<bool>> {
+pub fn ask(question: &str) -> Result<Option<String>> {
     eprint!("{question} ");
     std::io::stderr().flush()?;
     let mut line = String::new();
@@ -32,8 +32,12 @@ pub fn confirm(question: &str) -> Result<Option<bool>> {
         eprintln!();
         return Ok(None);
     }
-    let line = line.trim().to_ascii_lowercase();
-    Ok(Some(matches!(line.as_str(), "y" | "yes")))
+    Ok(Some(line))
+}
+/// The same for a question with yes or no.
+pub fn confirm(question: &str) -> Result<Option<bool>> {
+    let line = ask(question)?.map(|line| line.trim().to_ascii_lowercase());
+    Ok(line.map(|line| matches!(line.as_str(), "y" | "yes")))
 }
 
 #[derive(Args)]

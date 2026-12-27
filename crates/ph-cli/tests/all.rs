@@ -6,6 +6,7 @@ mod bins;
 #[path = "../build.rs"]
 mod build;
 mod bundle;
+mod cloud;
 mod commands;
 mod dev_watch;
 mod install;

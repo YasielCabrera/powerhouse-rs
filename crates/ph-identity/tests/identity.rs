@@ -55,6 +55,18 @@ fn app_key_reopens_and_rotates_without_implicit_authority() {
 }
 
 #[test]
+fn a_key_pair_is_read_back_and_can_sign_elsewhere() {
+    let key = AppKey::generate();
+    let text = key.key_pair();
+    assert_eq!(AppKey::from_key_pair(&text).unwrap().did(), key.did());
+    let pair: Value = serde_json::from_str(&text).unwrap();
+    // WebCrypto refuses a use that the key does not name.
+    assert_eq!(pair["privateKey"]["key_ops"], json!(["sign"]));
+    assert_eq!(pair["publicKey"]["key_ops"], json!(["verify"]));
+    assert!(pair["publicKey"].get("d").is_none());
+}
+
+#[test]
 fn simultaneous_openers_use_one_key_and_preserve_registry_updates() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("app.p8");

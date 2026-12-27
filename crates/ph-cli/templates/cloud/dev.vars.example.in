@@ -1,0 +1,3 @@
+# The secrets of the server. Copy this file to .dev.vars for your own computer.
+# `ph-rs cloud init` does this and makes the key.
+PH_RENOWN_PRIVATE_KEY=""

@@ -1,0 +1,8 @@
+node_modules/
+.wrangler/
+# Secrets
+.dev.vars*
+.prod.vars*
+.env*
+# This one has only names.
+!.dev.vars.example

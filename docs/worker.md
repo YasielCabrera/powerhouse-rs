@@ -1,6 +1,6 @@
 # Run a Switchboard in a Durable Object
 
-[ph-worker](../crates/ph-worker) is a Switchboard for Cloudflare Workers. One Durable Object is one server: the program runs as WebAssembly in the object, and its documents are in the SQLite database of the object. This guide runs it on your own computer in `workerd`, the open source runtime of Cloudflare Workers. You need no account.
+[ph-worker](../crates/ph-worker) is a Switchboard for Cloudflare Workers. One Durable Object is one server: the program runs as WebAssembly in the object, and its documents are in the SQLite database of the object. This guide first runs it on your own computer in `workerd`, the open source runtime of Cloudflare Workers, without an account. Then it [deploys it](#deploy-it).
 
 **It is not ready for production yet.** It was only tested in `workerd` on one computer and never on a real account. [Some work does not run yet](#what-does-not-work-yet), and the settings and the data can still change without a way to move them.
 
@@ -28,6 +28,77 @@ The program has the system models, for example the drive, but not the example mo
 
 The first start creates a signing key in `key.json` in the folder of the data. It takes the key from `PH_RENOWN_PRIVATE_KEY` instead if you set this variable. Keep the key together with the data: with another key, the server is another signer.
 
+## Deploy it
+
+`ph-rs cloud` makes a small project for a deployment, runs it on your computer, and deploys it to your Cloudflare account. The project has settings and no code of the server, which comes from an npm package. So it needs Node 24 and [`ph-rs`](install.md), but no Rust.
+
+**The npm package is not published yet**, and so there is no public template and no button either. Until then, build the package in a checkout of this repository, with the tools of [Start it](#start-it), and name the file with `--server`:
+
+```sh
+npm run build:worker
+npm run pack:worker        # prints the path of the .tgz file
+
+ph-rs cloud init notes --server powerhousedao-ph-worker-0.1.0.tgz
+ph-rs cloud dev notes
+ph-rs cloud deploy notes
+```
+
+**No command was tested on a real account.** The tests use the real `wrangler`, the tool of Cloudflare, only without an account, and a false one that records its calls.
+
+### Make the project
+
+`ph-rs cloud init` asks for two things, or takes them as options:
+
+| Option | Meaning |
+| --- | --- |
+| `--url` | The address for the clients. `https://docs.example.org` is a domain of your Cloudflare account. `https://notes.TEAM.workers.dev` is free, and `TEAM` is the name of your account there |
+| `--admin` | The account of the first administrator, `0x` with 40 digits. [`ph-rs login`](commands.md#commands-of-typescript) prints the one of your sign-in. Repeat it for more |
+| `--name` | The name of the Worker. The default is the name of the folder |
+| `--server` | The packed file. The command copies it into the project |
+
+It writes `wrangler.jsonc` with all bindings, limits and settings, and a `README.md`. **A second run writes only what is missing**, so you can change each file. The file `.dev.vars` gets a new signing key for your computer. Only your account can read it, and `.gitignore` names it.
+
+### Run it on your computer
+
+`ph-rs cloud dev` needs no account. The first run installs `wrangler` with `npm ci`, which takes 230 MB. The server answers only this computer, at `http://127.0.0.1:4001` or the port of `--port`. Its data is in `.wrangler/` of the project. The settings are the ones of the deployment, only the address is another one.
+
+### Deploy it to your account
+
+**A server needs the plan Workers Paid**, because the free one permits neither a program of this size nor its time for one request. It costs money each month, and your account also pays for what the server uses.
+
+Sign in with `npx wrangler login` in the project, or set `CLOUDFLARE_API_TOKEN`. Then `ph-rs cloud deploy` does this:
+
+1. It checks the settings with the code of the server. A wrong setting, a missing administrator or a configuration that would delete the class of the object stops it before the first request.
+2. It asks your account what is there, and shows what it will create: the Worker with a new database, the R2 bucket, and each secret that the settings need. **It asks before it creates anything.** `--yes` agrees, for a script.
+3. It makes the signing key if there is none, and writes a copy into `.prod.vars` before it stores the secret. **Keep this copy at a safe place.** Cloudflare never shows a secret again, and with another key the server is another signer.
+4. It calls `wrangler deploy`, waits until `/ready` answers, and prints the address. `--wait SECONDS` changes the limit of 300 seconds.
+
+- **You can stop it at any moment and run it again.** It creates only what is missing. It never deletes a class, a bucket or a secret, and never replaces a secret that is there. To change one, use `npx wrangler secret put NAME`.
+- `--dry-run` prints the whole plan as JSON, and needs no account. It builds the Worker with `wrangler deploy --dry-run` and sends nothing.
+- For other secrets, for example the one of `server.metricsTokenEnv`, write a line `NAME='…'` into `.prod.vars` or set the variable. The file wins, and the plan names the source. The command says which one is missing. It gives secrets to `wrangler` through a pipe, and never as an argument.
+- **A domain needs no other step.** The command gives the domain of the address to `wrangler`, which makes the DNS record and the certificate. The domain must be in the same account. If it already leads to something else, `wrangler` asks. Without a terminal it does not ask and replaces the record, and so `ph-rs` names this in the plan and needs `--yes`. If `wrangler.jsonc` has `routes` of its own, the command uses these.
+- **The name must be free in your account**, because a deployment replaces the code of a Worker with the same name. If one is there without a signing key, the plan says so before you agree. Environments of `wrangler` have no effect, because each would be another, empty server.
+- **An update** is a newer package in `package.json`, `npm install`, and another `ph-rs cloud deploy`. If the version differs from the one of `ph-rs`, the command warns, because it checks the settings with its own code.
+- The next step is often [a package](#install-a-package).
+
+### If something is missing
+
+A deployment without a key, an address or an administrator does not start a server. **It never makes a key by itself**, because nobody would have a copy. A browser gets a page that names what is missing, and can make a key that stays in the browser. Every other request gets the status 503.
+
+### A template with a button
+
+[examples/cloud](../examples/cloud) is what `ph-rs cloud init` writes for a person who answered nothing, and a test compares both. It is ready for a public repository and a [Deploy to Cloudflare button](https://developers.cloudflare.com/workers/platform/deploy-buttons/). By its documentation, the button makes the Durable Object and the bucket, and asks for the address, the administrator and the signing key. **What only an account can show:** if the form accepts an empty key, and if it needs help with `PH_CONFIG` or the Worker Loader. The page above covers what the form leaves out.
+
+A maintainer publishes it in these steps:
+
+1. Publish the package, with the steps in [pack.mjs](../crates/ph-worker/js/pack.mjs). The name is only in [its manifest](../crates/ph-worker/npm/package.json).
+2. Copy `examples/cloud` into a public repository, and try the button from there on a real account.
+3. Add the button to the `README.md` of that repository:
+
+   ```md
+   [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=ADDRESS_OF_THE_REPOSITORY)
+   ```
+
 ## Settings and secrets
 
 The Worker reads these bindings:
@@ -47,17 +118,13 @@ The Worker reads these bindings:
 Every other secret has the name of the [environment variable](settings.md#environment-variables) that the settings ask for. A secret in `PH_CONFIG` would be readable for everybody who can see the deployment.
 
 - **The key is enough for a start.** Without a credential, the server signs as a device and not for an account. The accepted credentials and the owner are always in the database of the object, so `node.identityStore` has no effect. No command can write an account into this database, so `PH_ACCOUNT_CREDENTIAL` is the way to give the server one.
-- **You can start with the settings file of a native server.** The platform has no folder, no port and no process, so some settings cannot work. The column "In a Worker" of the [reference](settings.md#settings) shows them:
+- **You can start with the settings file of a native server.** The platform has no folder, no port and no process, so some settings cannot work. The column "In a Worker" of the [reference](settings.md#settings-file) shows them:
   - *No meaning*: the server starts without this setting, and its log has one warning for it.
   - *Refused*: without this setting, the server would do something else than you asked for. It does not start, and the log names all such settings with the reason.
   - A setting with its default value counts as absent.
 - The server counts as one with a public address. So it refuses the policy `OPEN` without `server.allowPublicOpen`, and it gives no rights to callers from the same computer.
 
 If a setting or a secret is wrong, each request gets the status 503 with the code `SERVER_NOT_STARTED`. The answer names the key, the address and the administrators [if one of them is missing](#if-something-is-missing). Every other reason is only in the log, which never has a secret.
-
-### If something is missing
-
-A deployment without a key, an address or an administrator does not start a server. **It never makes a key by itself**, because nobody would have a copy. A browser gets a page that names what is missing, and can make a key that stays in the browser. Every other request gets the status 503.
 
 ### The address and the administrators
 

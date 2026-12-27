@@ -1,0 +1,50 @@
+// A Switchboard in one Durable Object. `ph-rs cloud init` wrote this file, and
+// you can change it. It needs the plan "Workers Paid" of Cloudflare.
+// The guide: https://github.com/YasielCabrera/powerhouse-rs/blob/main/docs/worker.md
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Another name is another, empty server.
+  "name": "switchboard",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-01",
+  // Two servers of one zone can then call each other.
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "vars": {
+    // The address for the clients: "https://docs.example.org" for a domain of
+    // your Cloudflare account, or "https://switchboard.<your team>.workers.dev".
+    // `ph-rs cloud deploy` connects a domain. Without `ph-rs`, also add
+    // "routes": [{ "pattern": "docs.example.org", "custom_domain": true }].
+    "PH_SWITCHBOARD_PUBLIC_URL": "",
+    // The accounts that administer the server, such as "0x…", with commas.
+    "ADMINS": "",
+    // The settings of the server. Everybody who sees the deployment can read
+    // them, so a secret does not belong here.
+    "PH_CONFIG": {
+      "node": {
+        "systemModels": true,
+        "renown": { "source": "rest", "url": "https://www.renown.id" }
+      },
+      "server": { "modelGraphs": true },
+      "authorization": { "policy": "DOCUMENT_PERMISSIONS" }
+    }
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "SWITCHBOARD", "class_name": "Switchboard" }]
+  },
+  // The database with all documents belongs to this class. Do not change this
+  // entry, and never add "deleted_classes".
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Switchboard"] }],
+  // The attachments and the uploaded packages.
+  "r2_buckets": [
+    { "binding": "PH_ATTACHMENTS", "bucket_name": "switchboard-files" }
+  ],
+  // Runs the code of packages.
+  "worker_loaders": [{ "binding": "LOADER" }],
+  // These files need no server. A file hides a route with the same path.
+  "assets": { "directory": "./public" },
+  // Five minutes, the most that the platform permits.
+  "limits": { "cpu_ms": 300000 },
+  // Keeps the log, which has the reason if the server does not start.
+  "observability": { "enabled": true },
+  "preview_urls": false
+}

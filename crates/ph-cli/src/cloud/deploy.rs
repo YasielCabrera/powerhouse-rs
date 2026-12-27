@@ -1,0 +1,486 @@
+//! `ph-rs cloud deploy`. Each step looks first at what is there, so a second
+//! run, also after an interruption, does only what is missing.
+use super::*;
+use ph_identity::AuthorizationPolicy;
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
+use tokio::io::AsyncWriteExt;
+use url::{Host, Url};
+use zeroize::Zeroizing;
+
+#[derive(clap::Args)]
+pub struct Deploy {
+    /// The folder of the deployment.
+    #[arg(default_value = ".")]
+    folder: PathBuf,
+    /// Check everything and print the plan. This needs no account, and changes
+    /// nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// Create what is missing without a question, for a script.
+    #[arg(long, short)]
+    yes: bool,
+    /// How long the new server may need until it is ready. A new domain can
+    /// take some minutes. With 0, the command does not wait.
+    #[arg(long, value_name = "SECONDS", default_value_t = 300)]
+    wait: u64,
+}
+
+/// The address of a deployment. The platform gives each Worker a name below
+/// the one of its account, or a domain of the account.
+pub fn address(text: &str, name: &str) -> Result<Url> {
+    let url = if text.contains("://") {
+        Url::parse(text)
+    } else {
+        Url::parse(&format!("https://{text}"))
+    };
+    let url = url.with_context(|| format!("\"{text}\" is not an address"))?;
+    let host = match url.host() {
+        Some(Host::Domain(host)) if host.contains('.') => host,
+        _ => "",
+    };
+    ensure!(
+        url.scheme() == "https"
+            && !host.is_empty()
+            && url.port().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.username().is_empty(),
+        "{text} is not the public address of a Worker. It needs a form such as https://docs.example.org"
+    );
+    if let Some(own) = host.strip_suffix(PLATFORM) {
+        let team = own.strip_prefix(name).and_then(|own| own.strip_prefix('.'));
+        ensure!(
+            team.is_some_and(|team| !team.is_empty() && !team.contains('.')),
+            "the Worker {name} has the address https://{name}.TEAM{PLATFORM}, and not {text}. TEAM is the name of your account"
+        );
+    }
+    Ok(url)
+}
+const PLATFORM: &str = ".workers.dev";
+
+/// What the deployment is, before anybody asked the account.
+struct Plan<'a> {
+    project: &'a Project,
+    url: Url,
+    /// `wrangler` connects this domain to the Worker.
+    domain: Option<String>,
+    /// All domains that it connects, also the ones in the file.
+    domains: BTreeSet<String>,
+    administrators: Vec<String>,
+    /// The secrets that must be there, and the ones of the file.
+    secrets: BTreeSet<String>,
+    /// Their values, and where each comes from.
+    values: BTreeMap<String, (String, &'static str)>,
+}
+impl<'a> Plan<'a> {
+    fn read(project: &'a Project) -> Result<Self> {
+        let settings = project.settings(|_| None)?;
+        let worker = &project.worker;
+        let access = &settings.authorization;
+        // The server itself also starts without one, if somebody can sign in.
+        // Then nobody could install a package or give a right.
+        ensure!(
+            access.policy == AuthorizationPolicy::Open || !access.admins.is_empty(),
+            "the server has no administrator. Name an account in ADMINS of {CONFIG}. On a public address nobody can claim the server later"
+        );
+        let public = settings.server.public_url.as_deref().unwrap_or_default();
+        let url = address(public, &worker.name)?;
+        let mut objects = worker.durable_objects.bindings.iter();
+        ensure!(
+            objects.any(|o| o.name == "SWITCHBOARD" && o.class_name == "Switchboard"),
+            "{CONFIG} needs the Durable Object SWITCHBOARD with the class Switchboard"
+        );
+        let mut steps = worker.migrations.iter();
+        ensure!(
+            steps.any(|step| step.new_sqlite_classes.iter().any(|c| c == "Switchboard")),
+            "{CONFIG} needs a migration with \"new_sqlite_classes\": [\"Switchboard\"]"
+        );
+        ensure!(
+            worker
+                .migrations
+                .iter()
+                .all(|step| step.deleted_classes.is_empty() && step.renamed_classes.is_empty()),
+            "{CONFIG} deletes or renames the class of an object. This can delete all documents, so `ph-rs` does not deploy it"
+        );
+        let own = worker.route.is_some() || worker.routes.is_some();
+        let host = url.host_str().unwrap_or_default();
+        let domain = (!own && !host.ends_with(PLATFORM)).then(|| host.to_owned());
+        let mut domains: BTreeSet<_> = worker.domains().map(str::to_owned).collect();
+        domains.extend(domain.clone());
+        ensure!(
+            !worker.vars.contains_key(KEY),
+            "{CONFIG} has the signing key in `vars`, where everybody who sees the deployment can read it. Remove it there, and use a new key as a secret"
+        );
+        // The file wins: it is the copy that somebody keeps.
+        let mut values: BTreeMap<_, _> = secrets(&project.folder.join(SECRETS))?
+            .into_iter()
+            .map(|(name, value)| (name, (value, SECRETS)))
+            .collect();
+        let needed = settings.needed_variables().into_iter();
+        let mut names: BTreeSet<String> = needed.chain([KEY]).map(str::to_owned).collect();
+        for name in &names {
+            if worker.vars.contains_key(name) {
+                eprintln!(
+                    "warning: everybody who sees the deployment can read {name}, because it is in `vars` of {CONFIG}"
+                );
+            } else if !values.contains_key(name)
+                && let Some(value) = dotenv::variable(name)
+            {
+                values.insert(name.clone(), (value, "the environment"));
+            }
+        }
+        names.extend(values.keys().cloned());
+        names.retain(|name| !worker.vars.contains_key(name));
+        Ok(Self {
+            project,
+            url,
+            domain,
+            domains,
+            administrators: access.admins.clone(),
+            secrets: names,
+            values,
+        })
+    }
+    fn upload(&self) -> Vec<&str> {
+        let mut args = vec!["deploy"];
+        if let Some(domain) = &self.domain {
+            args.extend(["--domain", domain]);
+        }
+        args
+    }
+    /// The whole plan for `--dry-run`, which cannot know what is there.
+    fn report(&self) -> Value {
+        let worker = &self.project.worker;
+        let bucket = worker.bucket().and_then(|b| b.bucket_name.as_deref());
+        let mut steps = vec![format!(
+            "create the Worker {} with a new, empty database, if it is not there",
+            worker.name
+        )];
+        steps.extend(bucket.map(|b| format!("create the R2 bucket {b}, if it is not there")));
+        for name in &self.secrets {
+            let source = match self.values.get(name) {
+                Some((_, source)) => format!(", from {source}"),
+                None if name == KEY => format!(". It is a new key, with a copy in {SECRETS}"),
+                None => ". It has no value yet".to_owned(),
+            };
+            steps.push(format!(
+                "store the secret {name}, if it is not there{source}"
+            ));
+        }
+        steps.push(format!("run wrangler {}", self.upload().join(" ")));
+        steps.push(format!("wait for {}ready", self.url));
+        json!({
+            "worker": worker.name,
+            "url": self.url.as_str().trim_end_matches('/'),
+            "domain": self.domain,
+            "administrators": self.administrators,
+            "bucket": bucket,
+            "secrets": self.secrets,
+            "server": Package::VERSION,
+            "plan": "Workers Paid",
+            "steps": steps,
+        })
+    }
+}
+
+impl Deploy {
+    pub async fn run(&self) -> Result<Value> {
+        let project = Project::open(&self.folder)?;
+        let mut plan = Plan::read(&project)?;
+        if let Some((key, _)) = plan.values.get(KEY) {
+            // The reason could show a part of the key.
+            ensure!(
+                AppKey::from_key_pair(key).is_ok(),
+                "the value of {KEY} is not a key pair. `ph-rs cloud deploy` makes one if there is none"
+            );
+        }
+        let wrangler = project.wrangler().await?;
+        if self.dry_run {
+            let mut args = plan.upload();
+            args.push("--dry-run");
+            wrangler.run(&args).await?;
+            return Ok(plan.report());
+        }
+
+        let worker = &project.worker;
+        let stored = wrangler.secrets().await?;
+        let mut news = vec![];
+        if stored.is_none() {
+            news.push(format!(
+                "creates the Worker {} with a new, empty database",
+                worker.name
+            ));
+        } else if stored.as_ref().is_some_and(|all| !all.contains(KEY)) {
+            // It can be another program with the same name.
+            news.push(format!(
+                "replaces the code of the Worker {}, which is there and is no complete Switchboard",
+                worker.name
+            ));
+        }
+        let bucket = match worker.bucket() {
+            Some(bucket) if !wrangler.has_bucket(bucket).await? => Some(bucket),
+            _ => None,
+        };
+        let name = bucket.and_then(|bucket| bucket.bucket_name.as_deref());
+        news.extend(name.map(|name| format!("creates the R2 bucket {name}")));
+        let stored = stored.unwrap_or_default();
+        let missing: Vec<_> = plan.secrets.difference(&stored).cloned().collect();
+        for name in &missing {
+            if let Some((_, source)) = plan.values.get(name) {
+                news.push(format!("stores the secret {name} from {source}"));
+            } else if name == KEY {
+                news.push(format!(
+                    "makes the signing key of the server, keeps a copy in {SECRETS}, and stores it as the secret {KEY}"
+                ));
+            } else {
+                bail!(
+                    "the settings need the secret {name}, and the Worker does not have it. Write it into {SECRETS}, as {name}='…'"
+                );
+            }
+        }
+        self.agree(&plan, &news)?;
+
+        if let Some(bucket) = bucket {
+            wrangler.create_bucket(bucket).await?;
+        }
+        if missing.iter().any(|name| name == KEY) && !plan.values.contains_key(KEY) {
+            // The copy comes first. Nobody can read a stored secret again.
+            let key = keep_key(&project.folder)?;
+            plan.values.insert(KEY.into(), (key, SECRETS));
+        }
+        if !missing.is_empty() {
+            let all = missing.iter().map(|name| (name, &plan.values[name].0));
+            wrangler.store(all.collect()).await?;
+        }
+        wrangler.upload(&plan.upload()).await?;
+        let ready = self.wait > 0;
+        if ready {
+            wait(&plan.url.join("ready")?, Duration::from_secs(self.wait)).await?;
+        }
+        let url = plan.url.as_str().trim_end_matches('/');
+        Ok(json!({
+            "worker": worker.name,
+            "url": url,
+            "ready": ready.then_some(true),
+            "next": [format!("ph-rs install NAME --url {url} --server-token-env VARIABLE")],
+        }))
+    }
+    /// Show the plan, and ask if it creates something.
+    fn agree(&self, plan: &Plan<'_>, news: &[String]) -> Result<()> {
+        eprintln!("This deployment");
+        for line in news {
+            eprintln!("- {line}");
+        }
+        eprintln!("- uploads the server {} to {}", Package::VERSION, plan.url);
+        // Without a terminal, wrangler asks nothing and replaces what is there.
+        let replaces = !plan.domains.is_empty() && !terminal();
+        for domain in plan.domains.iter().filter(|_| replaces) {
+            eprintln!(
+                "- points {domain} to this Worker, also if it has a DNS record or belongs to another Worker"
+            );
+        }
+        if self.yes || (news.is_empty() && !replaces) {
+            return Ok(());
+        }
+        if !news.is_empty() {
+            eprintln!(
+                "It needs the plan \"Workers Paid\" of Cloudflare, and your account pays for what the server uses."
+            );
+        }
+        match confirm("Go on? [y/N]")? {
+            Some(true) => Ok(()),
+            Some(false) => bail!("nothing changed"),
+            None => bail!("nothing changed. Without a terminal, add --yes to agree to this plan"),
+        }
+    }
+}
+
+/// Make the key of the public server, in a file that only this account can read.
+fn keep_key(folder: &Path) -> Result<String> {
+    let path = folder.join(SECRETS);
+    let mut text = match fs::read_to_string(&path) {
+        // The other secrets of the file stay.
+        Ok(old) => Zeroizing::new(format!("{}\n", old.trim_end())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Zeroizing::default(),
+        Err(error) => return Err(error).with_context(|| format!("could not read {SECRETS}")),
+    };
+    text.push_str(&new_key(
+        "The key of the public server. Keep a copy at a safe place.",
+    ));
+    write_secrets(folder, SECRETS, &text)?;
+    secrets(&path)?
+        .remove(KEY)
+        .context("the new key is not in its file")
+}
+
+/// Ask until the server is ready. A new domain has no certificate at first.
+async fn wait(url: &Url, limit: Duration) -> Result<()> {
+    eprintln!("Waiting for {url}");
+    ph_http::use_ring();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let end = Instant::now() + limit;
+    let mut pause = Duration::from_millis(200);
+    loop {
+        let last = match client.get(url.clone()).send().await {
+            Ok(answer) if answer.status().is_success() => return Ok(()),
+            Ok(answer) => {
+                let status = answer.status();
+                let text = answer.text().await.unwrap_or_default();
+                let text: String = text
+                    .chars()
+                    .filter(|&c| npm::visible(c))
+                    .take(500)
+                    .collect();
+                format!("it answers with HTTP {status}: {text}")
+            }
+            Err(error) => format!("{:#}", anyhow::Error::from(error.without_url())),
+        };
+        ensure!(
+            Instant::now() < end,
+            "the server is deployed, but {url} is not ready: {last}. `npx wrangler tail` shows its log. You can run this command again"
+        );
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(5));
+    }
+}
+
+impl Bucket {
+    /// A call of `wrangler` for this bucket.
+    fn named<'a>(&'a self, call: &[&'a str]) -> Vec<&'a str> {
+        let mut args = call.to_vec();
+        if let Some(place) = &self.jurisdiction {
+            args.extend(["--jurisdiction", place]);
+        }
+        args.extend(self.bucket_name.as_deref());
+        args
+    }
+}
+impl Wrangler {
+    /// An answer that says no is good too. Another error ends the command.
+    async fn exists(&self, args: &[&str], absent: &[&str]) -> Result<Option<String>> {
+        match self.ask(args).await? {
+            Ok(text) => Ok(Some(text)),
+            Err(text) if absent.iter().any(|word| text.contains(word)) => Ok(None),
+            Err(text) => bail!(
+                "`wrangler {}` failed. If you are not signed in, run `npx wrangler login`, or set CLOUDFLARE_API_TOKEN.\n{}",
+                args.join(" "),
+                text.trim()
+            ),
+        }
+    }
+    /// The names of the secrets of the Worker, or nothing if there is no Worker.
+    async fn secrets(&self) -> Result<Option<BTreeSet<String>>> {
+        #[derive(Deserialize)]
+        struct Secret {
+            name: String,
+        }
+        let args = ["secret", "list", "--format", "json"];
+        let list = self.exists(&args, &["\" not found.", "[code: 10007]", "[code: 10090]"]);
+        let Some(text) = list.await? else {
+            return Ok(None);
+        };
+        let list: Vec<Secret> =
+            serde_json::from_str(&text).context("wrangler gave no list of the secrets")?;
+        Ok(Some(list.into_iter().map(|secret| secret.name).collect()))
+    }
+    async fn has_bucket(&self, bucket: &Bucket) -> Result<bool> {
+        // `info` also needs the right to read the statistics of the account.
+        let args = bucket.named(&["r2", "bucket", "lifecycle", "list"]);
+        let absent = ["[code: 10006]", "bucket does not exist"];
+        Ok(self.exists(&args, &absent).await?.is_some())
+    }
+    async fn create_bucket(&self, bucket: &Bucket) -> Result<()> {
+        let args = bucket.named(&["r2", "bucket", "create"]);
+        // Somebody can have made it in between.
+        let there = ["[code: 10004]", "you own it"];
+        self.exists(&args, &there).await?;
+        Ok(())
+    }
+    /// A person can say no to a question of `wrangler`, and it then ends without
+    /// an error. Its report has the version that it uploaded.
+    async fn upload(&self, args: &[&str]) -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let report = folder.path().join("report");
+        let mut command = self.command(args);
+        command.env("WRANGLER_OUTPUT_FILE_PATH", &report);
+        let status = command.status().await.context(MISSING)?;
+        ensure!(status.success(), "`wrangler {}` failed", args.join(" "));
+        let report = fs::read_to_string(report).unwrap_or_default();
+        let mut lines = report.lines().map(serde_json::from_str::<Value>);
+        ensure!(
+            lines.any(
+                |line| line.is_ok_and(|l| l["type"] == "deploy" && l["version_id"].is_string())
+            ),
+            "wrangler uploaded nothing. The server is as it was before"
+        );
+        Ok(())
+    }
+    /// The values go through a pipe, and not into an argument or a file.
+    async fn store(&self, secrets: BTreeMap<&String, &String>) -> Result<()> {
+        let text = Zeroizing::new(serde_json::to_string(&secrets)?);
+        let mut command = self.command(&["secret", "bulk"]);
+        let mut child = command.stdin(Stdio::piped()).spawn().context(MISSING)?;
+        let mut input = child.stdin.take().context("no input")?;
+        let written = input.write_all(text.as_bytes()).await;
+        drop(input);
+        // An early end of wrangler explains a broken pipe better.
+        ensure!(
+            child.wait().await?.success(),
+            "wrangler did not store the secrets"
+        );
+        Ok(written?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_must_reach_the_worker() {
+        for (text, good) in [
+            ("https://docs.example.org", true),
+            ("docs.example.org", true),
+            ("https://notes.team.workers.dev/", true),
+            ("https://other.team.workers.dev", false),
+            ("https://notes.workers.dev", false),
+            ("http://docs.example.org", false),
+            ("https://docs.example.org:8443", false),
+            ("https://docs.example.org/api", false),
+            ("https://127.0.0.1", false),
+            ("https://localhost", false),
+            ("", false),
+        ] {
+            assert_eq!(address(text, "notes").is_ok(), good, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_command_waits_until_the_server_is_ready() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let ready = move || {
+            let first = asked.fetch_add(1, Ordering::Relaxed) == 0;
+            let status = if first { 503 } else { 200 };
+            std::future::ready(axum::http::StatusCode::from_u16(status).unwrap())
+        };
+        let router = axum::Router::new().route("/ready", axum::routing::get(ready));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        wait(
+            &Url::parse(&format!("{base}/ready"))?,
+            Duration::from_secs(60),
+        )
+        .await?;
+        let error = wait(&Url::parse(&base)?, Duration::ZERO).await.unwrap_err();
+        assert!(error.to_string().contains("HTTP 404"), "{error}");
+        Ok(())
+    }
+}

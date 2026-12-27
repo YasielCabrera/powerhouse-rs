@@ -8,8 +8,8 @@ use p256::{
 use serde_json::{Value, json};
 use std::path::Path;
 
-/// Application signing material. Only the public DID and JWK are exportable
-/// as JSON. Hosts can inject their own protected signing key at startup.
+/// Application signing material. [`AppKey::key_pair`] alone gives out the
+/// private part. Hosts can inject their own protected signing key at startup.
 #[derive(Clone)]
 pub struct AppKey {
     key: SigningKey,
@@ -56,6 +56,19 @@ impl AppKey {
             return Err(IdentityError::Key);
         }
         Ok(key)
+    }
+
+    /// The text that [`AppKey::from_key_pair`] reads. It is a secret.
+    pub fn key_pair(&self) -> zeroize::Zeroizing<String> {
+        let secret = zeroize::Zeroizing::new(self.key.to_bytes().to_vec());
+        let public = self.public_jwk();
+        let mut private = public.clone();
+        // Other programs refuse to sign with a key that can only verify.
+        private["key_ops"] = json!(["sign"]);
+        private["d"] = json!(URL_SAFE_NO_PAD.encode(&secret));
+        json!({"privateKey": private, "publicKey": public})
+            .to_string()
+            .into()
     }
 
     pub fn did(&self) -> &str {
