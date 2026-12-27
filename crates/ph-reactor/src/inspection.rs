@@ -338,8 +338,8 @@ impl Reactor {
                 registry: &registry,
                 options,
             };
-            let result = history.and_then(|history| {
-                let result = replay.derive(&key, &history, &Evidence::default())?;
+            let result = history.as_ref().map_err(|error| anyhow::anyhow!("{error:#}")).and_then(|history| {
+                let result = replay.derive(&key, history, &Evidence::default())?;
                 Ok((history, result))
             });
             let (history, result) = match result {

@@ -24,6 +24,7 @@ pub use client::{
     ActionCandidate, ActionEvaluations, Evaluation, UndoRedoAvailability, WriteTargetDescription,
 };
 pub use deletion::{DeleteTarget, Propagation};
+mod distant;
 mod drives;
 mod execution;
 mod index;
@@ -248,10 +249,16 @@ pub enum Event {
     Missed,
 }
 
-/// The last part is the state that this handle uses. Only the executor works
-/// ahead of the durable state, and no caller gets such a handle.
+/// The third part is the state that this handle uses. Only the executor works
+/// ahead of the durable state, and no caller gets such a handle. It also has the
+/// answers of distant models for its job.
 #[derive(Clone)]
-pub struct Reactor(Arc<Inner>, Arc<LocalAuthor>, State);
+pub struct Reactor(
+    Arc<Inner>,
+    Arc<LocalAuthor>,
+    State,
+    Option<Arc<distant::Answers>>,
+);
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Durable,
@@ -269,7 +276,12 @@ struct LocalAuthor {
 pub struct WeakReactor(std::sync::Weak<Inner>, Arc<LocalAuthor>);
 impl WeakReactor {
     pub fn upgrade(&self) -> Option<Reactor> {
-        Some(Reactor(self.0.upgrade()?, self.1.clone(), State::Durable))
+        Some(Reactor(
+            self.0.upgrade()?,
+            self.1.clone(),
+            State::Durable,
+            None,
+        ))
     }
 }
 impl Reactor {
@@ -305,6 +317,7 @@ struct Inner {
     structure: tokio::sync::Mutex<structure::Structure>,
     reads: reads::Reads,
     loads: loads::Loads,
+    waiting: distant::Waiting,
     states: states::States,
     checked: checked::Checked,
     parents: std::sync::OnceLock<ParentIndex>,
@@ -377,6 +390,7 @@ impl Builder {
                 structure: Default::default(),
                 reads: Default::default(),
                 loads: Default::default(),
+                waiting: Default::default(),
                 states: states::States::new(self.config.state_cache),
                 checked: checked::Checked::default(),
                 store: self.store,
@@ -415,6 +429,7 @@ impl Builder {
                 check: None,
             }),
             State::Durable,
+            None,
         );
         let closed = move || store.moved_to().is_some();
         reactor.growth().closed_when(closed);
@@ -461,6 +476,7 @@ impl Reactor {
                 check: Some(Arc::new(check)),
             }),
             State::Durable,
+            None,
         )
     }
     pub fn check_author(&self) -> Result<()> {

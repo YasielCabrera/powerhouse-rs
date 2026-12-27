@@ -6152,6 +6152,7 @@ dependencies = [
  "ph-history",
  "ph-identity",
  "ph-model",
+ "ph-model-js",
  "ph-policy",
  "ph-rt",
  "ph-signing",

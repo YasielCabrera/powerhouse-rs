@@ -142,6 +142,23 @@ impl RequestContext {
         self.valid()?;
         self.view.is_served(key, scopes).await
     }
+    /// Run this apart from the requests. It can run several times, because a
+    /// model can be on another computer.
+    pub async fn compute<T: Send + 'static>(
+        &self,
+        work: impl Fn() -> Result<T> + Send + Sync + 'static,
+    ) -> Result<T> {
+        self.host.reactor.compute(work).await
+    }
+    async fn one(
+        &self,
+        key: &DocumentKey,
+        scopes: Option<&[String]>,
+    ) -> Result<Option<ph_sdk::Document>> {
+        let ids = std::slice::from_ref(&key.document_id);
+        let work = self.view.documents(ids, &key.branch, scopes);
+        Ok(self.host.reactor.in_turn(work).await?.0.pop())
+    }
     /// A document as a client sees it. A deleted one is missing, also when the
     /// Reactor can still show its state at the deletion. It comes without its
     /// relationships, because no answer has them in the document.
@@ -152,20 +169,12 @@ impl RequestContext {
     ) -> Result<ph_sdk::Document> {
         self.valid()?;
         key.validate()?;
-        let _turn = self.host.reactor.turn().await;
-        let ids = std::slice::from_ref(&key.document_id);
-        let mut doc = self.view.documents(ids, &key.branch, scopes).await?.0.pop();
+        let mut doc = self.one(key, scopes).await?;
         if doc.is_none() {
             // Most callers name the ID.
             let named = self.host.reactor.resolve(key).await?;
             if named != *key {
-                let ids = std::slice::from_ref(&named.document_id);
-                doc = self
-                    .view
-                    .documents(ids, &named.branch, scopes)
-                    .await?
-                    .0
-                    .pop();
+                doc = self.one(&named, scopes).await?;
             }
         }
         doc.filter(|doc| self.can_read(&doc.header.id))
@@ -177,8 +186,8 @@ impl RequestContext {
         scopes: Option<&[String]>,
     ) -> Result<Vec<ph_sdk::Document>> {
         self.valid()?;
-        let _turn = self.host.reactor.turn().await;
-        let mut docs = self.view.get_many(keys, scopes, None).await?;
+        let work = self.view.get_many(keys, scopes, None);
+        let mut docs = self.host.reactor.in_turn(work).await?;
         let readable = self.reader();
         for doc in &mut docs {
             doc.retain_children(&readable);

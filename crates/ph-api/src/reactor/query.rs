@@ -219,9 +219,8 @@ pub(super) async fn operations(
         None if !cursor.is_empty() => Some(100),
         _ => None,
     };
-    let turn = ctx.host.reactor.turn().await;
-    let page = ctx.view.operation_page(&key, &opts, cursor, limit).await?;
-    drop(turn);
+    let work = ctx.view.operation_page(&key, &opts, cursor, limit);
+    let page = ctx.host.reactor.in_turn(work).await?;
     // A deleted document keeps its history. The answer for one that never
     // existed is the same as for a hidden one.
     ensure!(

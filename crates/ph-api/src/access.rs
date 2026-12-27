@@ -1146,8 +1146,8 @@ impl RequestContext {
         filter: &ph_sdk::OperationFilter,
     ) -> Result<Vec<ph_sdk::reactor::Row>> {
         let key = self.outline(key).await?.key();
-        let _turn = self.host.reactor.turn().await;
-        self.view.operations(&key, filter).await
+        let work = self.view.operations(&key, filter);
+        self.host.reactor.in_turn(work).await
     }
     pub async fn operation_page(
         &self,
@@ -1157,8 +1157,8 @@ impl RequestContext {
         limit: Option<u32>,
     ) -> Result<ph_reactor::OperationPage> {
         let key = self.outline(key).await?.key();
-        let _turn = self.host.reactor.turn().await;
-        self.view.operation_page(&key, filter, cursor, limit).await
+        let work = self.view.operation_page(&key, filter, cursor, limit);
+        self.host.reactor.in_turn(work).await
     }
     pub async fn job(&self, id: &str) -> Result<ph_sdk::Job> {
         self.valid()?;
@@ -1247,8 +1247,7 @@ impl RequestContext {
         if !self.can_read(&k.document_id) {
             return Ok(None);
         }
-        let _turn = self.host.reactor.turn().await;
-        let Some(mut value) = self.view.get(&k).await? else {
+        let Some(mut value) = self.host.reactor.in_turn(self.view.get(&k)).await? else {
             return Ok(None);
         };
         value.retain_children(self.reader());
@@ -1265,8 +1264,7 @@ impl RequestContext {
         if !self.can_read(&k.document_id) {
             return Ok(None);
         }
-        let _turn = self.host.reactor.turn().await;
-        self.view.get_bare(&k).await
+        self.host.reactor.in_turn(self.view.get_bare(&k)).await
     }
     pub async fn require_bare(&self, key: &DocumentKey) -> Result<Document> {
         let doc = self.get_bare(key).await?;
@@ -1280,8 +1278,8 @@ impl RequestContext {
         if !self.can_read(&k.document_id) {
             return Ok(None);
         }
-        let _turn = self.host.reactor.turn().await;
-        self.view.outline(&k, false).await
+        let work = self.view.outline(&k, false);
+        self.host.reactor.in_turn(work).await
     }
     pub async fn outline(&self, key: &DocumentKey) -> Result<Document> {
         let doc = self.get_outline(key).await?;
@@ -1305,8 +1303,8 @@ impl RequestContext {
             ))
             .await?;
         }
-        let _turn = self.host.reactor.turn().await;
-        let mut docs = self.view.find(filter).await?;
+        let work = self.view.find(filter);
+        let mut docs = self.host.reactor.in_turn(work).await?;
         self.leased()?;
         let readable = self.reader();
         docs.retain(|doc| readable(&doc.header.id));
@@ -1329,12 +1327,11 @@ impl RequestContext {
             let branch = filter.branch.as_deref().unwrap_or("main");
             self.outline(&DocumentKey::new(parent, branch)).await?;
         }
-        let _turn = self.host.reactor.turn().await;
         let page = {
             let readable = self.reader();
-            self.view
-                .find_page(filter, &window(&readable, range))
-                .await?
+            let window = window(&readable, range);
+            let work = self.view.find_page(filter, &window);
+            self.host.reactor.in_turn(work).await?
         };
         self.valid()?;
         self.leased()?;
@@ -1352,13 +1349,11 @@ impl RequestContext {
     ) -> Result<(Vec<ph_reactor::Edge>, bool)> {
         self.valid()?;
         // The view reads the whole document for its relationships.
-        let _turn = self.host.reactor.turn().await;
         let page = {
             let readable = self.reader();
             let window = window(&readable, range);
-            self.view
-                .edge_page(key, incoming, kind, live, &window)
-                .await?
+            let work = self.view.edge_page(key, incoming, kind, live, &window);
+            self.host.reactor.in_turn(work).await?
         };
         self.valid()?;
         self.leased()?;
@@ -1380,8 +1375,8 @@ impl RequestContext {
             false => edge.target_id,
         });
         let ids: Vec<_> = ids.collect();
-        let _turn = self.host.reactor.turn().await;
-        let page = self.view.documents(&ids, &key.branch, scopes).await?;
+        let work = self.view.documents(&ids, &key.branch, scopes);
+        let page = self.host.reactor.in_turn(work).await?;
         self.valid()?;
         let (documents, read) = page;
         let more = more || read < ids.len();

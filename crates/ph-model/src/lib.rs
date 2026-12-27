@@ -11,6 +11,7 @@ mod input_issues;
 mod naming;
 mod presentation;
 mod registry;
+pub mod run;
 mod scalar;
 mod types;
 mod values;
@@ -78,6 +79,15 @@ pub enum ModelError {
     /// The host ended earlier and could not start again yet.
     #[error("model unavailable: {0}")]
     Restarting(String),
+    /// The computer of the host does not answer now. The model said nothing, so
+    /// the same call can succeed at any time.
+    #[error("model unavailable: {cause}")]
+    Away {
+        /// Why it does not answer.
+        cause: String,
+        /// The next try makes sense after this time.
+        pause: std::time::Duration,
+    },
 }
 
 impl ModelError {
@@ -88,7 +98,12 @@ impl ModelError {
             // Each attempt can take the whole time of a call.
             Self::TimedOut(_) => most.min(1),
             Self::Stopped(_) | Self::Restarting(_) => most,
-            Self::Domain(_) | Self::Invalid(_) | Self::Host(_) | Self::Unavailable(_) => 0,
+            Self::Domain(_)
+            | Self::Invalid(_)
+            | Self::Host(_)
+            | Self::Unavailable(_)
+            // This is no attempt. Its caller waits.
+            | Self::Away { .. } => 0,
         }
     }
 }

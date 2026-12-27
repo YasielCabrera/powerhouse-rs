@@ -4,4 +4,5 @@ mod checkout;
 mod engines;
 mod quickjs;
 mod reducers;
+mod remote;
 mod runtime;

@@ -11,7 +11,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Mutex as Gate, MutexGuard, Semaphore};
+use tokio::sync::{AcquireError, Mutex as Gate, MutexGuard, OwnedSemaphorePermit, Semaphore};
 
 // No queues are stored in the lock table. The fixed number of stripes
 // bounds memory even for a long-running server with many deleted keys.
@@ -88,6 +88,10 @@ impl Scheduler {
         let number = (0..).find(|n| !busy.contains(n)).unwrap_or_default();
         busy.insert(number);
         Worker(number, self)
+    }
+    /// A place among the reductions.
+    pub async fn reduction(&self) -> Result<OwnedSemaphorePermit, AcquireError> {
+        self.reductions.clone().acquire_owned().await
     }
     /// The job runs until the result is dropped.
     pub fn run(&self, id: &str) -> Running<'_> {
@@ -190,23 +194,6 @@ impl Drop for Flight {
 }
 
 impl Reactor {
-    /// Native reducers and package hosts are synchronous. Run them away
-    /// from network and storage tasks, even on a single-threaded runtime.
-    /// The permit follows a cancelled request until its work actually ends.
-    pub(crate) async fn compute<T: Send + 'static>(
-        &self,
-        work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-    ) -> anyhow::Result<T> {
-        if ph_rt::in_runtime() {
-            let ticket = self.0.scheduler.reductions.clone().acquire_owned().await?;
-            return ph_rt::spawn_blocking(move || {
-                let _ticket = ticket;
-                work()
-            })
-            .await?;
-        }
-        work()
-    }
     /// Whether this process has accepted work that did not end yet. It also
     /// counts a job and a changed group that wait for another attempt.
     pub fn is_busy(&self) -> bool {

@@ -107,7 +107,11 @@ pub fn exchange(models: Result<&[Model]>, bytes: &[u8]) -> Vec<u8> {
         Err(ModelError::Host(e) | ModelError::TimedOut(e) | ModelError::Stopped(e)) => {
             json!({"error":{"kind":"host","message":e}})
         }
-        Err(ModelError::Unavailable(e) | ModelError::Restarting(e)) => {
+        Err(
+            ModelError::Unavailable(e)
+            | ModelError::Restarting(e)
+            | ModelError::Away { cause: e, .. },
+        ) => {
             json!({"error":{"kind":"unavailable","message":e}})
         }
     }
