@@ -642,6 +642,8 @@ ph-rs backup ./store.jsonl.gz --url https://documents.example.org --token-env TO
 - **The archive has the operations that [moved into the bucket](#old-operations)**, in their place in the history. The file of `cf durable-objects export` does not have them. So `restore` refuses such a file if any operation has moved, and says so.
 - The platform permits 10,000 calls of the bucket for one request. A backup of more than about 300,000 operations from the bucket can need more, and then it ends early. Set a higher number in `wrangler.jsonc`, for example `"limits": { "subrequests": 1000000 }`. This needs a paid plan of the platform.
 
+**To change a server that people use to another host, take [`ph-rs cloud move`](operations.md#move-a-server-to-a-worker-or-back).** It makes and restores the archive for you, and takes care that the two servers never both accept edits. The commands here are for a copy, and for a server that nobody uses.
+
 ### Restore into a Worker
 
 1. Deploy the Worker with the same models, and with a new [`PH_SWITCHBOARD_NAME`](#settings-and-secrets) if the old one has data. Nobody may use it yet, and you install [packages](#install-a-package) only after the restore. **The server never replaces a store with data.**
@@ -680,7 +682,7 @@ The server works without them, and only their downloads fail until you have copi
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
 - Code of packages with [tables](packages.md#store-tables), and models that cannot run in QuickJS, also with [a companion](#code-that-needs-node).
-- Other commands of `ph-rs` that open a data directory. `doctor`, `compact`, `rebuild` and `processors` work with [`--url`](operations.md#maintain-a-running-server). For the others, [move the store to your computer](#back-up-and-move-a-store).
+- Other commands of `ph-rs` that open a data directory. `doctor`, `compact`, `rebuild` and `processors` work with [`--url`](operations.md#maintain-a-running-server). For the others, [move the server to your computer](operations.md#move-a-server-to-a-worker-or-back).
 
 ## Size and speed
 
@@ -755,6 +757,7 @@ The other tests look inside the object:
 - [workflows.mjs](../crates/ph-worker/tests/workflows.mjs) runs a schedule without a request, a run with a delay over five kills, the page of an approval after a sleep, and requests that wait for their run. Some of these tests run with a faster clock.
 - [pieces.mjs](../crates/ph-worker/tests/pieces.mjs) runs a trigger that polls over a sleep and kills, and ends the object during calls with an effect outside. [Another script](../interop/pieces.mjs) runs [published pieces](packages.md#pieces-in-a-worker). It needs the network, so CI does not run it.
 - [archive.mjs](../crates/ph-worker/tests/archive.mjs) moves a store from a native server into an object and back, and compares every line. Kills, lost answers and wrong archives come in between.
+- [move.mjs](../crates/ph-worker/tests/move.mjs) runs `ph-rs cloud move` from a native server into an object and back, while people edit, a workflow waits and a TypeScript peer is connected. It ends the command at each of its requests, gives a move up, and moves a store of the TypeScript server. Give it the number of documents, such as 2000.
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
 - [push.mjs](../crates/ph-worker/tests/push.mjs) sends a large push from a TypeScript peer, ends the object in the middle of it and after its answer, and sends ten large pushes at once. It also counts how often a TypeScript peer negotiates while the object starts three times. Give it the number of edits and the size of each one for more than its 3 MB.
 - [memory.mjs](../crates/ph-worker/tests/memory.mjs) sends the largest edits that are allowed, larger ones, and many at once. The program must stay below 90 MB. Then it reads eight large documents in one query, ten such queries at once, many small fields and names of the schema, the largest document over each protocol, and lists and a sync channel with 24 MB. It also checks that a full object starts again, but not under an open WebSocket or an answer that a client reads slowly.

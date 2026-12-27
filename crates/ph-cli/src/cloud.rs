@@ -4,9 +4,14 @@
 mod deploy;
 mod files;
 mod jsonc;
+mod moving;
 mod site;
 
-use crate::{backup, npm, release::confirm};
+use crate::{
+    Options, backup, npm,
+    release::confirm,
+    shared::{self, uses},
+};
 use anyhow::{Context, Result, bail, ensure};
 use ph_identity::{AppKey, private};
 use ph_switchboard::{Config, dotenv};
@@ -54,15 +59,25 @@ pub enum Command {
     /// The command refuses a site with other models or replay settings than the
     /// server has.
     Site(site::Site),
+    /// Move the store of a server to a new server: from this computer to a Worker,
+    /// or back. The settings options are for the one that is a folder.
+    ///
+    /// The command compares both servers, closes the old one for changes, copies
+    /// its store and compares the copy. The old server stays readable, and never
+    /// takes a change again unless you give the move up. You can interrupt the
+    /// command and run it again. It deletes nothing.
+    #[command(args = uses(shared::REPLACE))]
+    Move(Box<moving::Move>),
 }
 impl Command {
     /// The report of the command, or nothing.
-    pub async fn run(&self) -> Result<Value> {
+    pub async fn run(&self, options: &Options) -> Result<Value> {
         match self {
             Self::Init(init) => init.run(),
             Self::Dev(dev) => dev.run().await,
             Self::Deploy(deploy) => deploy.run().await,
             Self::Site(site) => site.run(),
+            Self::Move(own) => own.run(options).await,
         }
     }
 }

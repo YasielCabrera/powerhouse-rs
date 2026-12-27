@@ -342,6 +342,7 @@ impl Command {
                 | Self::Sync { .. }
                 | Self::Backup { .. }
                 | Self::Restore { .. }
+                | Self::Cloud(cloud::Command::Move(_))
                 | Self::Channels
                 | Self::Rebuild
                 | Self::Compact
@@ -725,7 +726,7 @@ async fn execute(options: Options) -> Result<()> {
             return notices.write(output, bundle::LICENSE);
         }
         Command::Worker(worker) => return print(&worker.build()?),
-        Command::Cloud(command) => return print(&Box::pin(command.run()).await?),
+        Command::Cloud(command) => return print(&Box::pin(command.run(&options)).await?),
         Command::Connect(command) => return print(&command.run(&options.shared.package)?),
         Command::Run(run) => return run.start(&options).await,
         Command::App(app) => return app.start().await,

@@ -261,6 +261,7 @@ mod tests {
             ("csd--------u", "identity revoke 0x1 did:key:x"),
             ("csd--gh----u", "workflow secrets rotate"),
             ("cs--p--en---", "models"),
+            ("cs--p--en---", "cloud move --from http://x --to y"),
             ("cs--p--en---", "model inspect lab/sprint"),
             ("cs--p--en---", "bindings lab/sprint"),
             ("cs--p--en---", "cases x.json"),
