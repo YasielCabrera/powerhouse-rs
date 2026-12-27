@@ -117,5 +117,12 @@ async fn serve(socket: WebSocket, connection: Connection) {
         code: close.code,
         reason: close.reason.as_ref().into(),
     }));
-    let _ = ph_rt::time::timeout(Duration::from_secs(2), output.send(frame)).await;
+    // A connection that ends with unread messages is reset, and the client can
+    // lose the reason. So this reads until the client has answered.
+    let end = async {
+        if output.send(frame).await.is_ok() {
+            while let Some(Ok(_)) = input.next().await {}
+        }
+    };
+    let _ = ph_rt::time::timeout(Duration::from_secs(2), end).await;
 }
