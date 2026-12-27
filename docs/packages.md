@@ -520,7 +520,9 @@ A package schema can name the types that TypeScript adds to every subgraph, with
 - `IDocument`, `GqlDocument`, `DriveDocument`, `Operation` and the types of its signer
 - for each installed model, the document type and the state types, for example `Sprint` and `Sprint_SprintState`
 
-The server adds only the types that a schema names. [A comparison](../interop/model-schema.mjs) checks the names and definitions against TypeScript. The value of an interface or union needs a `__typename`. The server does not check the values of a scalar, so a `JSONObject` argument can be a number, which TypeScript refuses. A scalar that another package exports is not shared. Declare it in the schema. Two packages may define the same type [if the definitions are equal](operations.md#packages-that-fail-at-startup).
+The server adds only the types that a schema names. [A comparison](../interop/model-schema.mjs) checks the names and definitions against TypeScript. The server does not check the values of a scalar, so a `JSONObject` argument can be a number, which TypeScript refuses. A scalar that another package exports is not shared. Declare it in the schema. Two packages may define the same type [if the definitions are equal](operations.md#packages-that-fail-at-startup).
+
+A value of an interface or union needs a type. The server asks the resolver `__resolveType` of the interface or union, which `schema.resolveType(...)` also makes. Without one, it reads `__typename` from the value, and then asks `__isTypeOf` of the possible types. This works for a single value, in a list and at each depth of a result.
 
 The server refuses these subgraphs, and the error names the subgraph and the type:
 

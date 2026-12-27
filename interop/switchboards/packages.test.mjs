@@ -14,11 +14,26 @@ export const Notes = ({ http }) => {
     new Response(request.body, { status: 201, headers: { "x-from": "notes" } }));
   return {
     name: "notes",
-    sdl: "type Query { note(id: String!): String } type Mutation { retitle(id: String!, to: String!): String! } type Subscription { tick(to: Int!): Int! }",
+    sdl: \`
+      type Query { note(id: String!): String drive: String count: Int! things: [Thing!]! }
+      type Mutation { retitle(id: String!, to: String!): String! nested: Nested! }
+      type Nested { name(id: String!, to: String!): String! }
+      type Subscription { tick(to: Int!): Int! }
+      union Thing = Book | Pen
+      type Book { title: String! }
+      type Pen { color: String! }\`,
     resolvers: {
       Query: { note: async (_, { id }, { clients }) =>
-        (await clients.read.get(id)).state.global.name },
-      Mutation: { retitle: async (_, { id, to }, { clients }) => {
+        (await clients.read.get(id)).state.global.name,
+        drive: (_, __, { driveId }) => driveId,
+        count: (_, __, ctx) => (ctx.count = (ctx.count ?? 0) + 1),
+        things: () => new Set([{ title: () => "One" }, Promise.resolve({ color: "red" })]) },
+      Thing: { __resolveType: (thing) => (thing.title ? "Book" : "Pen") },
+      Nested: { name: async (_, { id, to }, { clients }) => {
+        await clients.write.rename(id, to);
+        return (await clients.read.get(id)).header.name;
+      } },
+      Mutation: { nested: () => ({}), retitle: async (_, { id, to }, { clients }) => {
         const input = { name: to };
         await clients.write.execute(id, "main", [{ type: "RENAME_SPRINT", scope: "global", input }]);
         return (await clients.read.get(id)).state.global.name;
@@ -98,6 +113,22 @@ export const tests = [
       const retitle = `mutation ($id: String!) { retitle(id: $id, to: "Two") }`;
       assert.equal((await server.query(retitle, { id })).retitle, "Two");
       assert.equal((await server.query(NOTE, { id })).note, "Two");
+      const nested = `($id: String!) { nested { name(id: $id, to: "Three") } }`;
+      const renamed = await server.query(`mutation ${nested}`, { id });
+      assert.equal(renamed.nested.name, "Three");
+      const shared = `{ drive a: count b: count
+        things { __typename ... on Book { title } ... on Pen { color } } }`;
+      const things = [
+        { __typename: "Book", title: "One" },
+        { __typename: "Pen", color: "red" },
+      ];
+      for (const drive of [parent, null]) {
+        const headers = drive ? { "drive-id": drive } : {};
+        const { data } = await server.ask(shared, {}, { headers });
+        assert.deepEqual([data.drive, data.things], [drive, things]);
+        // Both fields run at the same time.
+        assert.deepEqual([data.a, data.b].sort(), [1, 2]);
+      }
       // Its code has the rights of the caller.
       const { errors: hidden } = await server.ask(
         NOTE,
