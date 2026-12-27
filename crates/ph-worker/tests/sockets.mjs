@@ -8,6 +8,7 @@ import { connect } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { createClient as eventStreams } from "graphql-sse";
 import { createClient as webSockets } from "graphql-ws";
+import WebSocket from "ws";
 import {
   check as checked,
   EDIT,
@@ -40,15 +41,17 @@ const name = ({ data, errors }) => {
   return data.documentChanges.documents[0]?.state.global.name;
 };
 
-/** One WebSocket without a library, which keeps all that it hears. */
+/**
+ * One WebSocket, which keeps all that it hears. The client of Node 24 says
+ * 1006 if the end arrives while it still unpacks compressed messages.
+ */
 class Client {
   heard = [];
   constructor(host, { protocol = TRANSPORT, headers, path } = {}) {
     this.legacy = protocol === LEGACY;
-    this.socket = new WebSocket(socketUrl(host, path), {
-      protocols: protocol,
-      headers,
-    });
+    this.socket = new WebSocket(socketUrl(host, path), protocol, { headers });
+    // The end comes after an error too.
+    this.socket.onerror = () => {};
     this.socket.onmessage = ({ data }) => this.heard.push(JSON.parse(data));
     this.closed = new Promise((done) => {
       this.socket.onclose = ({ code, reason }) => {
