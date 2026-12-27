@@ -8,7 +8,7 @@ on:
       only:
         description: Run only this check. Empty runs all of them.
         type: choice
-        options: ["", desktop-numbers, safari]
+        options: ["", desktop-numbers, safari, fleet]
 
 permissions:
   contents: read
@@ -125,6 +125,42 @@ jobs:
         with:
           name: ${{ matrix.name }}
           path: target/verification
+
+  # The plain list of tests for a fleet is in the profile `postgres`.
+  fleet:
+    name: several servers behind PgBouncer
+    if: ${{ !inputs.only || inputs.only == 'fleet' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+      - name: PostgreSQL server tools and PgBouncer
+        run: |
+          bin="$(pg_config --bindir)"
+          test -x "$bin/initdb"
+          echo "$bin" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pgbouncer > /dev/null
+          pgbouncer --version
+      - run: cargo build --quiet --locked -p ph-switchboard -p ph-cli -p ph-extensions
+      # The TypeScript Reactor of one test loads this model.
+      - run: cargo build --quiet --locked -p ledger --features guest --release --target wasm32-unknown-unknown
+      - name: Behavior behind PgBouncer
+        timeout-minutes: 10
+        run: node interop/switchboards.mjs --kind fleet --pooler pgbouncer
+      - name: Random work while servers are killed
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: node interop/fleet-random.mjs --runs 20
+      - name: Random work behind PgBouncer
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: node interop/fleet-random.mjs --runs 5 --pooler pgbouncer
 
   macos:
     name: core on macOS arm64
