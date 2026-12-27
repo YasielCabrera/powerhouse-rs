@@ -13,6 +13,7 @@ ph-store = { path = "../ph-store" }
 ph-wire = { path = "../ph-wire" }
 ph-drive = { path = "../ph-drive" }
 anyhow.workspace = true
+async-trait.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,7 +23,6 @@ ph-rt = { path = "../ph-rt" }
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
-async-trait.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 ph-examples = {path="../ph-examples"}
 ph-identity = {path="../ph-identity"}

@@ -59,7 +59,7 @@ impl SyncManager {
         }
         Ok(changed)
     }
-    async fn served(&self, id: &str, subject: &Subject) -> Result<Channel> {
+    pub(crate) async fn served(&self, id: &str, subject: &Subject) -> Result<Channel> {
         let mut channel = self.load(Role::Serve, id).await?;
         if self.authorize(&mut channel, subject)? {
             self.save(&mut channel, Commit::default()).await?;
@@ -92,7 +92,7 @@ impl SyncManager {
         channel.revision = revision;
         channel.negotiate(input.manifest)?;
         self.save_request(&mut channel, before.as_ref()).await?;
-        self.resume_inbox(&mut channel).await?;
+        self.settle(&mut channel, false).await?;
         Ok(Touched {
             success: true,
             ack_ordinal: channel.progress.processed,
@@ -125,7 +125,8 @@ impl SyncManager {
         let id = &first.channel_meta.id;
         let _guard = self.lock(&Role::Serve.key(id)).await;
         let mut channel = self.served(id, subject).await?;
-        self.resume_inbox(&mut channel).await?;
+        self.settle(&mut channel, false).await?;
+        self.settled(&channel)?;
         let parts = self.stage(&mut channel, envelopes).await?.0;
         match self
             .finish_parts(&mut channel, parts, &mut Default::default())
@@ -159,7 +160,7 @@ impl SyncManager {
             "processed position exceeds received position"
         );
         if channel.parts > 0
-            && let Err(error) = self.resume_inbox(&mut channel).await
+            && let Err(error) = self.settle(&mut channel, false).await
         {
             tracing::warn!(
                 channel = channel.name,

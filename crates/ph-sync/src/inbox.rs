@@ -9,7 +9,10 @@ use ph_reactor::Reactor;
 use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, protocols};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 /// How many documents of a page run at the same time, if the store can put
 /// their commits in one write. Otherwise as many as there are executors.
@@ -87,8 +90,7 @@ fn group_page(envelopes: &[Envelope]) -> Result<Vec<Vec<Row>>> {
 
 /// One internal page is one durable step. A larger push takes several, so that
 /// no step holds a long write transaction.
-const PAGE_ROWS: usize = 512;
-const PAGE_BYTES: usize = 4 * 1024 * 1024;
+const PAGE: (usize, usize) = (512, 4 * 1024 * 1024);
 
 /// The stored form of a step.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -98,57 +100,79 @@ pub(crate) struct Part {
     processed: u64,
 }
 
+/// What the steps need to know about a received row.
+pub(crate) trait Weighed {
+    fn ordinal(&self) -> u64;
+    /// The bytes of its JSON.
+    fn size(&self) -> Result<usize>;
+}
+impl Weighed for Row {
+    fn ordinal(&self) -> u64 {
+        self.context.ordinal
+    }
+    fn size(&self) -> Result<usize> {
+        Ok(serde_json::to_vec(self)?.len())
+    }
+}
+/// The rows of a step by document, and its last processed position.
+pub(crate) type Step<T> = (Vec<Vec<T>>, u64);
+
 /// Cut the documents of a page into steps. The order stays the same as when
 /// the whole page is processed at once.
-fn steps(channel: &str, groups: Vec<Vec<Row>>, high: u64) -> Result<Vec<Part>> {
+pub(crate) fn steps<T: Weighed>(
+    groups: Vec<Vec<T>>,
+    high: u64,
+    (most_rows, most_bytes): (usize, usize),
+) -> Result<Vec<Step<T>>> {
     let mut steps = vec![];
-    let mut envelopes = Vec::<Envelope>::new();
+    let mut step = Vec::<Vec<T>>::new();
     let (mut count, mut bytes) = (0, 0);
     for rows in groups {
         let mut part = vec![];
         for row in rows {
-            let size = serde_json::to_vec(&row)?.len();
-            if count == PAGE_ROWS || count > 0 && bytes + size > PAGE_BYTES {
-                push_part(channel, &mut envelopes, std::mem::take(&mut part));
-                steps.push(std::mem::take(&mut envelopes));
+            let size = row.size()?;
+            if count == most_rows || count > 0 && bytes + size > most_bytes {
+                step.push(std::mem::take(&mut part));
+                steps.push(std::mem::take(&mut step));
                 (count, bytes) = (0, 0);
             }
             count += 1;
             bytes += size;
             part.push(row);
         }
-        push_part(channel, &mut envelopes, part);
+        step.push(part);
     }
-    steps.push(envelopes);
+    steps.push(step);
     // A later step can hold an earlier position, because one document follows
     // another. The peer must not take such a row as processed.
     let mut limit = high;
     let mut result = Vec::with_capacity(steps.len());
-    for envelopes in steps.into_iter().rev() {
-        let positions = envelopes.iter().flat_map(Envelope::rows);
-        let first = positions.map(|r| r.context.ordinal).min();
-        result.push(Part {
-            envelopes,
-            processed: limit,
-        });
+    for mut step in steps.into_iter().rev() {
+        step.retain(|rows| !rows.is_empty());
+        let first = step.iter().flatten().map(Weighed::ordinal).min();
+        result.push((step, limit));
         limit = first.map_or(limit, |first| limit.min(first - 1));
     }
     result.reverse();
     Ok(result)
 }
-fn push_part(channel: &str, envelopes: &mut Vec<Envelope>, rows: Vec<Row>) {
-    if !rows.is_empty() {
-        let key = envelopes.len().to_string();
-        envelopes.push(Envelope::operations(channel, key, vec![], rows));
+impl Part {
+    pub fn new(channel: &str, (documents, processed): Step<Row>) -> Self {
+        let envelope =
+            |(key, rows): (usize, _)| Envelope::operations(channel, key.to_string(), vec![], rows);
+        let envelopes = documents.into_iter().enumerate().map(envelope).collect();
+        Self {
+            envelopes,
+            processed,
+        }
     }
 }
-
 impl Channel {
     /// Names cannot contain control characters, so no prefix is ambiguous.
     pub(crate) fn inbox_prefix(&self) -> String {
         format!("{}\n", self.storage_key())
     }
-    fn inbox_key(&self, part: u64) -> String {
+    pub(crate) fn inbox_key(&self, part: u64) -> String {
         format!("{}{part:020}", self.inbox_prefix())
     }
 }
@@ -251,7 +275,58 @@ fn check_created_protocol(row: &Row) -> Result<()> {
     Ok(())
 }
 
+/// Enough to notice two operations at one position by mistake.
+fn digest(id: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What the checks of a page learn from one envelope to the next.
+pub(crate) struct Admission {
+    /// The highest position so far.
+    pub high: u64,
+    /// The hash of the operation at each position.
+    positions: BTreeMap<u64, u64>,
+    /// The documents of another protocol. Their signatures have another form
+    /// too, so one report about the document says more than one for each row.
+    foreign: BTreeSet<DocumentKey>,
+    checked: usize,
+    signatures: usize,
+    unrequested: usize,
+}
+impl Admission {
+    pub fn new(state: &Channel) -> Self {
+        let letters = state.dead_letters.iter();
+        Self {
+            high: state.progress.processed,
+            positions: BTreeMap::new(),
+            foreign: letters
+                .filter(|letter| letter.error_type == UNSUPPORTED)
+                .map(|letter| DocumentKey::new(&letter.document_id, &letter.branch))
+                .collect(),
+            checked: 0,
+            signatures: 0,
+            unrequested: 0,
+        }
+    }
+    /// Count the refusals in the channel. Returns their number.
+    pub fn end(&self, state: &mut Channel) -> usize {
+        let total = &mut state.progress.signature_refusals;
+        *total = total.saturating_add(self.signatures as u64);
+        self.signatures + self.unrequested
+    }
+}
+
 impl SyncManager {
+    pub(crate) fn check_count(&self, operations: usize, envelopes: usize) -> Result<()> {
+        let limit = self.max_push;
+        ensure!(
+            operations.max(envelopes) <= limit,
+            Fault::BAD_USER_INPUT.because(format!("the push has {operations} operations in {envelopes} envelopes, and the limit is {limit} (server.limits.maxPushOperations)"))
+        );
+        Ok(())
+    }
     /// Check a page before anything of it is stored. An error refuses the whole
     /// page. A server answers it with that error, so the sender knows. What
     /// fails later concerns one document.
@@ -260,124 +335,117 @@ impl SyncManager {
         state: &mut Channel,
         envelopes: &[Envelope],
     ) -> Result<(u64, Vec<Envelope>, usize)> {
-        let mut high = state.progress.processed;
         let total: usize = envelopes.iter().map(|e| e.rows().len()).sum();
-        ensure!(
-            total.max(envelopes.len()) <= self.max_push,
-            Fault::BAD_USER_INPUT.because(format!("the push has {total} operations in {} envelopes, and the limit is {} (server.limits.maxPushOperations)",
-            envelopes.len(),
-            self.max_push)));
+        self.check_count(total, envelopes.len())?;
         ordered(envelopes)?;
         let rows = envelopes.iter().flat_map(Envelope::rows);
         self.reactor.check_page(rows).await?;
-        let (mut signatures, mut unrequested, mut checked) = (0, 0, 0);
+        let mut admission = Admission::new(state);
         let mut admitted = Vec::with_capacity(envelopes.len());
-        let mut positions = BTreeMap::new();
-        // The documents of another protocol. Their signatures have another form
-        // too, so one report about the document says more than one for each row.
-        let mut foreign: BTreeSet<_> = state
-            .dead_letters
-            .iter()
-            .filter(|letter| letter.error_type == UNSUPPORTED)
-            .map(|letter| DocumentKey::new(&letter.document_id, &letter.branch))
-            .collect();
         for envelope in envelopes {
+            admitted.push(self.admit(state, &mut admission, envelope).await?);
+        }
+        Ok((admission.high, admitted, admission.end(state)))
+    }
+    /// Check one envelope of a page, or a part of its rows. The result has the
+    /// rows without the refused ones.
+    pub(crate) async fn admit(
+        &self,
+        state: &mut Channel,
+        seen: &mut Admission,
+        envelope: &Envelope,
+    ) -> Result<Envelope> {
+        ensure!(
+            envelope.channel_meta.id == state.transport_id(),
+            "channel mismatch"
+        );
+        if envelope.kind == EnvelopeType::Ack {
+            ensure!(envelope.rows().is_empty(), "ACK cannot contain operations");
+            return Ok(envelope.clone());
+        }
+        ensure!(!envelope.rows().is_empty(), "empty operation envelope");
+        let mut valid = Vec::with_capacity(envelope.rows().len());
+        for row in envelope.rows() {
+            seen.checked += 1;
+            if seen.checked.is_multiple_of(32) {
+                pause().await;
+            }
+            row.check_target()?;
+            let key = row.context.key();
             ensure!(
-                envelope.channel_meta.id == state.transport_id(),
-                "channel mismatch"
+                row.context.branch == state.filter.branch,
+                "branch outside channel filter"
             );
-            if envelope.kind == EnvelopeType::Ack {
-                ensure!(envelope.rows().is_empty(), "ACK cannot contain operations");
-                admitted.push(envelope.clone());
+            ensure!(row.context.ordinal > 0, "invalid operation ordinal");
+            let operation = digest(&row.operation.id);
+            if let Some(prior) = seen.positions.insert(row.context.ordinal, operation) {
+                ensure!(prior == operation, "conflicting ordinal in page");
+            }
+            let action = &row.operation.action;
+            if action.kind == ph_reactor::PURGE_ACTION {
+                let supported = self.manifest.supports("document-purge", 1);
+                ensure!(
+                    supported || state.role == Role::Request,
+                    Fault::PEER_PROTOCOL_UNSUPPORTED
+                );
+                ensure!(
+                    state.role != Role::Serve || self.access.read(&state.owner, &key.document_id),
+                    crate::responder::hidden()
+                );
+                seen.high = seen.high.max(row.context.ordinal);
+                if !supported
+                    || key.branch != "main"
+                    || action.input["documentType"] != row.context.document_type
+                    || ph_reactor::validate_marker(&key.document_id, &row.operation).is_err()
+                    || !action
+                        .signer_key()
+                        .is_some_and(|s| self.purge_authorities.contains(s))
+                {
+                    self.refuse_marker(state, &key.document_id, &row.operation.id);
+                    seen.signatures += 1;
+                    continue;
+                }
+                valid.push(row.clone());
                 continue;
             }
-            ensure!(!envelope.rows().is_empty(), "empty operation envelope");
-            let mut valid = Vec::with_capacity(envelope.rows().len());
-            for row in envelope.rows() {
-                checked += 1;
-                if checked % 32 == 0 {
-                    pause().await;
-                }
-                row.check_target()?;
-                let key = row.context.key();
-                ensure!(
-                    row.context.branch == state.filter.branch,
-                    "branch outside channel filter"
-                );
-                ensure!(row.context.ordinal > 0, "invalid operation ordinal");
-                if let Some(prior) = positions.insert(row.context.ordinal, &row.operation.id) {
-                    ensure!(prior == &row.operation.id, "conflicting ordinal in page");
-                }
-                let action = &row.operation.action;
-                if action.kind == ph_reactor::PURGE_ACTION {
-                    let supported = self.manifest.supports("document-purge", 1);
-                    ensure!(
-                        supported || state.role == Role::Request,
-                        Fault::PEER_PROTOCOL_UNSUPPORTED
-                    );
-                    ensure!(
-                        state.role != Role::Serve
-                            || self.access.read(&state.owner, &key.document_id),
-                        crate::responder::hidden()
-                    );
-                    high = high.max(row.context.ordinal);
-                    if !supported
-                        || key.branch != "main"
-                        || action.input["documentType"] != row.context.document_type
-                        || ph_reactor::validate_marker(&key.document_id, &row.operation).is_err()
-                        || !action
-                            .signer_key()
-                            .is_some_and(|s| self.purge_authorities.contains(s))
-                    {
-                        self.refuse_marker(state, &key.document_id, &row.operation.id);
-                        signatures += 1;
-                        continue;
-                    }
-                    valid.push(row.clone());
-                    continue;
-                }
-                if !state.filter.matches(&key, &row.context.scope) {
-                    ensure!(state.role == Role::Request, OUTSIDE_FILTER);
-                    high = high.max(row.context.ordinal);
-                    state.report_unrequested(row);
-                    unrequested += 1;
-                    continue;
-                }
-                self.check_access(state, row)
-                    .context(Fault::FORBIDDEN.because(
-                        "Forbidden: insufficient permissions to write to this document",
-                    ))?;
-                high = high.max(row.context.ordinal);
-                if check_created_protocol(row).is_err() {
-                    foreign.insert(key.clone());
-                }
-                if foreign.contains(&key) {
-                    // `apply` checks the signatures again.
-                    valid.push(row.clone());
-                    continue;
-                }
-                if let Err(error) = self.reactor.verify_received(row) {
-                    state.report_signature(row, &error);
-                    signatures += 1;
-                    continue;
-                }
-                state.forget_signature(&row.operation.id);
-                valid.push(row.clone());
+            if !state.filter.matches(&key, &row.context.scope) {
+                ensure!(state.role == Role::Request, OUTSIDE_FILTER);
+                seen.high = seen.high.max(row.context.ordinal);
+                state.report_unrequested(row);
+                seen.unrequested += 1;
+                continue;
             }
-            // Preserve dependency keys even if every row in a batch was refused.
-            admitted.push(Envelope {
-                kind: if valid.is_empty() {
-                    EnvelopeType::Ack
-                } else {
-                    EnvelopeType::Operations
-                },
-                operations: Some(valid),
-                ..envelope.clone()
-            });
+            self.check_access(state, row).context(
+                Fault::FORBIDDEN
+                    .because("Forbidden: insufficient permissions to write to this document"),
+            )?;
+            seen.high = seen.high.max(row.context.ordinal);
+            if check_created_protocol(row).is_err() {
+                seen.foreign.insert(key.clone());
+            }
+            if seen.foreign.contains(&key) {
+                // `apply` checks the signatures again.
+                valid.push(row.clone());
+                continue;
+            }
+            if let Err(error) = self.reactor.verify_received(row) {
+                state.report_signature(row, &error);
+                seen.signatures += 1;
+                continue;
+            }
+            state.forget_signature(&row.operation.id);
+            valid.push(row.clone());
         }
-        let total = &mut state.progress.signature_refusals;
-        *total = total.saturating_add(signatures as u64);
-        Ok((high, admitted, signatures + unrequested))
+        // Preserve dependency keys even if every row in a batch was refused.
+        Ok(Envelope {
+            kind: if valid.is_empty() {
+                EnvelopeType::Ack
+            } else {
+                EnvelopeType::Operations
+            },
+            operations: Some(valid),
+            ..envelope.clone()
+        })
     }
     fn check_access(&self, state: &Channel, row: &Row) -> Result<()> {
         let key = row.context.key();
@@ -409,7 +477,8 @@ impl SyncManager {
         state: &mut Channel,
         envelopes: &[Envelope],
     ) -> Result<ProgressReceipt> {
-        self.resume_inbox(state).await?;
+        self.settle(state, false).await?;
+        self.settled(state)?;
         let (parts, refused) = self.stage(state, envelopes).await?;
         let mut receipt = ProgressReceipt {
             rejected: refused,
@@ -431,7 +500,10 @@ impl SyncManager {
         let (high, admitted, refused) = self.admit_page(state, envelopes).await?;
         let groups = group_page(&admitted)?;
         drop(admitted);
-        let parts = steps(state.transport_id(), groups, high)?;
+        let steps = steps(groups, high, PAGE)?.into_iter();
+        let parts: Vec<_> = steps
+            .map(|step| Part::new(state.transport_id(), step))
+            .collect();
         self.clear(INBOX, &state.inbox_prefix()).await?;
         let mut batch = Commit::default();
         for (n, part) in parts.iter().enumerate() {
@@ -459,7 +531,7 @@ impl SyncManager {
         }
         Ok(())
     }
-    pub(crate) async fn resume_inbox(&self, state: &mut Channel) -> Result<bool> {
+    pub(crate) async fn resume_inbox(&self, state: &mut Channel, fresh: bool) -> Result<bool> {
         // An earlier version stored a page as a whole.
         let key = state.storage_key();
         let pending = self.reactor.store().get(INBOX, &key).await?;
@@ -469,27 +541,42 @@ impl SyncManager {
                 envelopes,
                 processed: state.progress.seen,
             });
-            self.resume_page(state, page, key).await?;
+            self.resume_page(state, page, key, false).await?;
             resumed = true;
         }
-        while state.parts > 0 {
-            let prefix = state.inbox_prefix();
-            let store = self.reactor.store();
-            let Some(entry) = store.scan(INBOX, &prefix, None, 1).await?.pop() else {
-                state.parts = 0;
-                break;
-            };
-            let page = unpack(entry.value);
-            self.resume_page(state, page, entry.key).await?;
+        while self.resume_step(state, fresh).await?.is_some() {
             resumed = true;
         }
         Ok(resumed)
+    }
+    /// Apply the first stored step. Returns its number of rows, or `None` if
+    /// there is none.
+    pub(crate) async fn resume_step(
+        &self,
+        state: &mut Channel,
+        fresh: bool,
+    ) -> Result<Option<usize>> {
+        if state.parts == 0 {
+            return Ok(None);
+        }
+        let prefix = state.inbox_prefix();
+        let store = self.reactor.store();
+        let Some(entry) = store.scan(INBOX, &prefix, None, 1).await?.pop() else {
+            state.parts = 0;
+            return Ok(None);
+        };
+        let page: serde_json::Result<Part> = unpack(entry.value);
+        let envelopes = page.iter().flat_map(|part| &part.envelopes);
+        let rows = envelopes.map(|envelope| envelope.rows().len()).sum();
+        self.resume_page(state, page, entry.key, fresh).await?;
+        Ok(Some(rows))
     }
     async fn resume_page(
         &self,
         state: &mut Channel,
         page: serde_json::Result<Part>,
         key: String,
+        fresh: bool,
     ) -> Result<()> {
         let page = page
             .map_err(anyhow::Error::from)
@@ -503,7 +590,7 @@ impl SyncManager {
             }
         };
         state.dead_letters.retain(|d| d.job_id != UNREADABLE);
-        self.finish_page(state, part, key, false, &mut Default::default())
+        self.finish_page(state, part, key, fresh, &mut Default::default())
             .await
     }
     /// A stored page that cannot be read stays in the inbox and stops its
@@ -811,24 +898,17 @@ mod tests {
         let odd: Vec<_> = (1..3000).step_by(2).map(row).collect();
         let even: Vec<_> = (2..=3000).step_by(2).map(row).collect();
         let order: Vec<_> = odd.iter().chain(&even).cloned().collect();
-        let steps = steps("p1", vec![odd, even], 3000)?;
-        assert_eq!(steps.len(), 3000usize.div_ceil(PAGE_ROWS));
-        let rows = |step: &Part| {
-            step.envelopes
-                .iter()
-                .flat_map(Envelope::rows)
-                .cloned()
-                .collect()
-        };
-        let parts: Vec<Vec<Row>> = steps.iter().map(rows).collect();
-        assert!(parts.iter().all(|part| part.len() <= PAGE_ROWS));
+        let steps = steps(vec![odd, even], 3000, PAGE)?;
+        assert_eq!(steps.len(), 3000usize.div_ceil(PAGE.0));
+        let parts: Vec<Vec<Row>> = steps.iter().map(|(rows, _)| rows.concat()).collect();
+        assert!(parts.iter().all(|part| part.len() <= PAGE.0));
         assert_eq!(parts.concat(), order);
         for (n, step) in steps.iter().enumerate() {
             let mut later = parts[n + 1..].iter().flatten();
-            assert!(later.all(|row| row.context.ordinal > step.processed));
+            assert!(later.all(|row| row.context.ordinal > step.1));
         }
-        assert_eq!(steps[0].processed, 1);
-        assert_eq!(steps.last().map(|step| step.processed), Some(3000));
+        assert_eq!(steps[0].1, 1);
+        assert_eq!(steps.last().map(|step| step.1), Some(3000));
         Ok(())
     }
 }

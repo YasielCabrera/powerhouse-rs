@@ -1,0 +1,367 @@
+//! A push that is too large for the memory. Its caller hands it over page by
+//! page, and gives its rows again when they are stored. In between, a few bytes
+//! for each row are enough. The checks, their order and the stored steps are
+//! the ones of a push that arrives as a whole.
+use crate::{
+    Channel, Envelope, INBOX, Role, Row, SyncManager,
+    inbox::{Admission, Part, Step, Weighed, ordered, steps},
+    quarantine::temporary,
+    received::pack,
+};
+use anyhow::{Result, ensure};
+use async_trait::async_trait;
+use ph_reactor::Subject;
+use ph_store::Commit;
+use ph_wire::{DocumentKey, Fault};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+use tokio::sync::{Notify, OwnedMutexGuard};
+
+/// A row of a push: the number of its envelope, and its number in there.
+pub type Place = (u32, u32);
+
+/// Gives the rows of a push again.
+#[async_trait]
+pub trait Rows: Send + Sync {
+    async fn read(&self, places: &[Place]) -> Result<Vec<Row>>;
+}
+
+/// The channels with records of a push that is not stored completely.
+const STAGING: &str = "sync.staging";
+/// The step of a server with little memory. One write of it fits in a record
+/// of any store.
+const STEP: (usize, usize) = (256, 1024 * 1024);
+
+#[derive(Clone, Copy)]
+struct Note {
+    document: u32,
+    size: u32,
+    ordinal: u64,
+    place: Place,
+}
+impl Weighed for Note {
+    fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
+    fn size(&self) -> Result<usize> {
+        Ok(self.size as usize)
+    }
+}
+
+/// The channels with received steps that wait for [`SyncManager::apply_step`].
+#[derive(Clone, Default)]
+pub(crate) struct Waiting {
+    channels: Arc<Mutex<VecDeque<Turn>>>,
+    news: Arc<Notify>,
+}
+/// A channel that waits.
+struct Turn {
+    role: Role,
+    id: String,
+    /// This program checked the steps when they arrived. A later program
+    /// checks them again.
+    fresh: bool,
+}
+impl Waiting {
+    fn channels(&self) -> MutexGuard<'_, VecDeque<Turn>> {
+        self.channels.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Returns whether it was not there yet.
+    fn add(&self, turn: Turn) -> bool {
+        let mut channels = self.channels();
+        let new = !channels
+            .iter()
+            .any(|other| other.role == turn.role && other.id == turn.id);
+        if new {
+            channels.push_back(turn);
+        }
+        new
+    }
+}
+
+/// The checks of a push whose pages are still arriving. Nobody else uses its
+/// channel until this is dropped, and then nothing of the push is left.
+pub struct Intake {
+    manager: SyncManager,
+    channel: Channel,
+    admission: Admission,
+    /// The envelopes without their rows.
+    envelopes: Vec<Envelope>,
+    documents: BTreeMap<DocumentKey, u32>,
+    notes: Vec<Note>,
+    /// The refusal of the first row that has one.
+    refusal: Option<anyhow::Error>,
+    _guard: OwnedMutexGuard<()>,
+}
+impl SyncManager {
+    /// Leave the steps of received operations to calls of
+    /// [`SyncManager::apply_step`], for a server that must not work long at
+    /// once. Then a large push has its answer when all of it is stored.
+    pub fn with_steps(mut self) -> Self {
+        self.waiting = Some(Waiting::default());
+        self
+    }
+    /// Go on with what is stored for a channel, unless `apply_step` does it.
+    /// Returns whether something was applied. `fresh` steps passed the checks
+    /// just now.
+    pub(crate) async fn settle(&self, state: &mut Channel, fresh: bool) -> Result<bool> {
+        if let Some(waiting) = &self.waiting
+            && state.parts > 1
+        {
+            let (role, id) = (state.role, state.id.clone());
+            if waiting.add(Turn { role, id, fresh }) {
+                waiting.news.notify_one();
+            }
+            return Ok(false);
+        }
+        self.resume_inbox(state, fresh).await
+    }
+    /// The next page can only be stored after the one before it.
+    pub(crate) fn settled(&self, state: &Channel) -> Result<()> {
+        ensure!(
+            self.waiting.is_none() || state.parts == 0,
+            Fault::SERVER_BUSY.because(
+                "The server still works at the last operations of this channel. Try again later."
+            )
+        );
+        Ok(())
+    }
+    /// Ends when `apply_step` has something new to do.
+    pub async fn step_waits(&self) {
+        match &self.waiting {
+            Some(waiting) => waiting.news.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+    /// Apply one step of a channel that waits. Returns its number of rows, or
+    /// `None` if nothing waits. After a temporary error it waits again.
+    pub async fn apply_step(&self) -> Result<Option<usize>> {
+        let Some(waiting) = &self.waiting else {
+            return Ok(None);
+        };
+        let Some(turn) = waiting.channels().pop_front() else {
+            return Ok(None);
+        };
+        let _guard = self.lock(&turn.role.key(&turn.id)).await;
+        match self.take_step(&turn).await {
+            Ok((rows, more)) => {
+                if more {
+                    waiting.add(turn);
+                }
+                Ok(Some(rows))
+            }
+            Err(error) if temporary(&error) => {
+                waiting.add(turn);
+                Err(error)
+            }
+            Err(error) => {
+                tracing::error!(
+                    id = turn.id,
+                    role = ?turn.role,
+                    "the channel waits, because its stored operations cannot be applied: {}",
+                    ph_wire::reason(&error)
+                );
+                Ok(Some(0))
+            }
+        }
+    }
+    /// Returns the number of rows, and whether the channel has more steps.
+    async fn take_step(&self, turn: &Turn) -> Result<(usize, bool)> {
+        let (_, Some(mut state)) = self.maybe(turn.role, &turn.id).await? else {
+            return Ok((0, false));
+        };
+        let rows = self.resume_step(&mut state, turn.fresh).await?;
+        Ok((rows.unwrap_or_default(), state.parts > 0))
+    }
+
+    /// Begin to receive a large push of this number of operations and
+    /// envelopes. `id` is the channel of its first envelope.
+    pub async fn begin_push(
+        &self,
+        subject: &Subject,
+        id: &str,
+        operations: usize,
+        envelopes: usize,
+    ) -> Result<Intake> {
+        let guard = self.lock(&Role::Serve.key(id)).await;
+        let mut channel = self.served(id, subject).await?;
+        self.settle(&mut channel, false).await?;
+        self.settled(&channel)?;
+        self.check_count(operations, envelopes)?;
+        Ok(Intake {
+            manager: self.clone(),
+            admission: Admission::new(&channel),
+            channel,
+            envelopes: Vec::with_capacity(envelopes),
+            documents: BTreeMap::new(),
+            notes: Vec::with_capacity(operations),
+            refusal: None,
+            _guard: guard,
+        })
+    }
+}
+impl Intake {
+    /// Check the next rows. `first` is the place of the first one. An envelope
+    /// can go on in the next call. An error waits for the end, because another
+    /// one can come before it.
+    pub async fn page(&mut self, first: Place, envelopes: Vec<Envelope>) {
+        let (number, mut row) = first;
+        for (number, mut envelope) in (number..).zip(envelopes) {
+            if self.refusal.is_none()
+                && let Err(error) = self.rows((number, row), &envelope).await
+            {
+                self.refusal = Some(error);
+            }
+            row = 0;
+            if number as usize == self.envelopes.len() {
+                // Only its key and what it depends on give the order.
+                envelope.operations = None;
+                envelope.cursor = None;
+                envelope.channel_meta.id = String::new();
+                self.envelopes.push(envelope);
+            }
+        }
+    }
+    async fn rows(&mut self, (number, first): Place, envelope: &Envelope) -> Result<()> {
+        let (manager, state) = (&self.manager, &mut self.channel);
+        let admitted = manager.admit(state, &mut self.admission, envelope).await?;
+        let mut kept = admitted.rows().iter().peekable();
+        for (row, given) in (first..).zip(envelope.rows()) {
+            // The result does not have the refused rows.
+            let ordinal = given.context.ordinal;
+            let same = |kept: &&Row| {
+                kept.context.ordinal == ordinal && kept.operation.id == given.operation.id
+            };
+            if kept.next_if(same).is_none() {
+                continue;
+            }
+            let next = u32::try_from(self.documents.len())?;
+            let key = given.context.key();
+            self.notes.push(Note {
+                document: *self.documents.entry(key).or_insert(next),
+                size: u32::try_from(given.size()?)?,
+                ordinal,
+                place: (number, row),
+            });
+        }
+        Ok(())
+    }
+    /// Store all of it, or refuse all of it. The answer of the push.
+    pub async fn end(mut self, rows: &dyn Rows) -> Result<bool> {
+        let order = ordered(&self.envelopes)?;
+        if let Some(refusal) = self.refusal {
+            return Err(refusal);
+        }
+        self.admission.end(&mut self.channel);
+        let groups = groups(&self.notes, &order);
+        drop((self.notes, self.envelopes, self.documents));
+        let steps = steps(groups, self.admission.high, STEP)?;
+        let (manager, mut state) = (self.manager, self.channel);
+        let high = self.admission.high;
+        manager.stage_steps(&mut state, steps, high, rows).await?;
+        match manager.settle(&mut state, true).await {
+            Err(error) if temporary(&error) => tracing::warn!(
+                channel = state.name,
+                "received operations wait for the next poll: {}",
+                ph_wire::reason(&error)
+            ),
+            result => drop(result?),
+        }
+        Ok(true)
+    }
+}
+impl SyncManager {
+    async fn stage_steps(
+        &self,
+        state: &mut Channel,
+        steps: Vec<Step<Note>>,
+        high: u64,
+        rows: &dyn Rows,
+    ) -> Result<()> {
+        // A program that ends before the last commit leaves records that no
+        // channel names. This mark tells the next program.
+        let mut batch = Commit::default();
+        batch.put(STAGING, state.storage_key(), json!(state.id));
+        self.reactor.store().commit(batch).await?;
+        self.clear(INBOX, &state.inbox_prefix()).await?;
+        let last = steps.len().saturating_sub(1);
+        let mut staged = 0;
+        for (n, (documents, processed)) in steps.into_iter().enumerate() {
+            let places: Vec<_> = documents.iter().flatten().map(|note| note.place).collect();
+            let mut given = rows.read(&places).await?.into_iter();
+            let mut step = Vec::with_capacity(documents.len());
+            for notes in documents {
+                let rows: Vec<_> = given.by_ref().take(notes.len()).collect();
+                let same = rows.len() == notes.len()
+                    && rows
+                        .iter()
+                        .zip(&notes)
+                        .all(|(row, note)| row.ordinal() == note.ordinal);
+                ensure!(same, "the rows of a push changed while it arrived");
+                step.push(rows);
+            }
+            let part = Part::new(state.transport_id(), (step, processed));
+            staged += part.envelopes.len();
+            let mut batch = Commit::default();
+            batch.put(INBOX, state.inbox_key(n as u64), pack(&part)?);
+            if n < last {
+                self.reactor.store().commit(batch).await?;
+                continue;
+            }
+            batch.delete(STAGING, state.storage_key());
+            state.parts = n as u64 + 1;
+            state.staged = staged;
+            state.progress.seen = state.progress.seen.max(high);
+            self.save(state, batch).await?;
+        }
+        Ok(())
+    }
+    /// Remove the steps of pushes whose last commit never came. A smaller push
+    /// that came after such a one has complete steps, and they stay.
+    pub(crate) async fn forget_staging(&self) -> Result<()> {
+        let store = self.reactor.store();
+        loop {
+            let marks = store.scan(STAGING, "", None, 64).await?;
+            if marks.is_empty() {
+                return Ok(());
+            }
+            for mark in marks {
+                let _guard = self.lock(&mark.key).await;
+                let found = store.get(STAGING, &mark.key).await?.value;
+                if let Some(id) = found.as_ref().and_then(|id| id.as_str()) {
+                    let (_, channel) = self.maybe(Role::Serve, id).await?;
+                    if channel.is_none_or(|channel| channel.parts == 0) {
+                        self.clear(INBOX, &format!("{}\n", mark.key)).await?;
+                    }
+                    let mut batch = Commit::default();
+                    batch.delete(STAGING, mark.key);
+                    store.commit(batch).await?;
+                }
+            }
+        }
+    }
+}
+
+/// The rows of each document, in the order of a push that arrives as a whole.
+fn groups(notes: &[Note], order: &[usize]) -> Vec<Vec<Note>> {
+    let mut groups = Vec::<Vec<Note>>::new();
+    let mut index = BTreeMap::new();
+    for &envelope in order {
+        let start = notes.partition_point(|note| (note.place.0 as usize) < envelope);
+        let rows = notes[start..].iter();
+        for note in rows.take_while(|note| note.place.0 as usize == envelope) {
+            let group = *index.entry(note.document).or_insert_with(|| {
+                groups.push(vec![]);
+                groups.len() - 1
+            });
+            groups[group].push(*note);
+        }
+    }
+    for rows in &mut groups {
+        rows.sort_by_key(|note| note.ordinal);
+    }
+    groups
+}

@@ -159,6 +159,7 @@ pub(crate) fn temporary(error: &anyhow::Error) -> bool {
     ph_reactor::is_outage(error)
         || [
             Fault::REACTOR_BUSY,
+            Fault::SERVER_BUSY,
             Fault::JOB_TIMEOUT,
             Fault::CONSISTENCY_TIMEOUT,
             // The credentials of any signer, not of this document.
