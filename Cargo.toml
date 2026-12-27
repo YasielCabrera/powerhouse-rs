@@ -145,5 +145,11 @@ strip = "debuginfo"
 [profile.worker.package.rquickjs-sys]
 opt-level = 2
 
+# For the tests in workerd. The program is larger and ready much sooner.
+[profile.worker-tests]
+inherits = "release"
+lto = "off"
+strip = "debuginfo"
+
 [features]
 embedded = ["dep:rquickjs"]
