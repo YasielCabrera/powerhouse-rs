@@ -18,6 +18,18 @@ use std::{ops::Range, sync::Arc};
 use tokio::io::AsyncWriteExt;
 
 pub(crate) const FOLDER: &str = "staging";
+/// The name of a file that is found by its content.
+fn by_content(hash: &str) -> String {
+    format!("content/{}/{hash}", &hash[..2])
+}
+/// The same in the layout of the TypeScript server for its bucket.
+fn nested(hash: &str) -> String {
+    format!("{}/{}/{hash}", &hash[..2], &hash[2..4])
+}
+/// The names that a file can have which a person copied from another server.
+pub(crate) fn copied(hash: &str) -> [String; 2] {
+    [by_content(hash), nested(hash)]
+}
 #[cfg(feature = "native")]
 const FILE_BLOCK: usize = 1024 * 1024;
 /// How often a slow upload marks its file as used.
@@ -29,8 +41,17 @@ pub(crate) struct Objects {
     /// The folder of `store`, if the objects are files.
     #[cfg(feature = "native")]
     pub folder: Option<Folder>,
+    pub names: Names,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum Names {
+    Content,
     /// The layout of the TypeScript server for its bucket.
-    pub nested: bool,
+    #[cfg(feature = "s3")]
+    Nested,
+    /// The copy of a bucket whose names are in the store.
+    #[cfg(feature = "native")]
+    Stored,
 }
 impl Objects {
     pub fn new(store: Arc<dyn ObjectStore>) -> Self {
@@ -38,7 +59,7 @@ impl Objects {
             store,
             #[cfg(feature = "native")]
             folder: None,
-            nested: false,
+            names: Names::Content,
         }
     }
     /// Ignores a file that is not there.
@@ -95,9 +116,12 @@ impl Blobs for Objects {
         }
     }
     fn place(&self, hash: &str) -> Option<String> {
-        Some(match self.nested {
-            true => format!("{}/{}/{hash}", &hash[..2], &hash[2..4]),
-            false => format!("content/{}/{hash}", &hash[..2]),
+        Some(match self.names {
+            Names::Content => by_content(hash),
+            #[cfg(feature = "s3")]
+            Names::Nested => nested(hash),
+            #[cfg(feature = "native")]
+            Names::Stored => return None,
         })
     }
     async fn remove_unfinished(&self, age: Duration) -> Result<Removed> {

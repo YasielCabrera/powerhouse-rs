@@ -628,6 +628,9 @@ impl Service {
             if header.is_none_or(|header| header["status"] != "available") {
                 return Ok(false);
             }
+            if !self.is_stored(hash).await? {
+                return Ok(false);
+            }
             if note.value.is_none_or(|note| note["removing"] == true) {
                 return Ok(true);
             }

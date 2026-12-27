@@ -18,6 +18,7 @@ mod packages;
 #[cfg(feature = "routes")]
 pub use packages::{PackageAttachments, Streams};
 mod places;
+pub use places::NAMES;
 mod progress;
 pub use progress::Progress;
 mod references;
@@ -382,7 +383,10 @@ impl Service {
                 && item["status"] == "available"
             {
                 selected = serde_json::from_value(item)?;
-                spare = self.own_names;
+                spare = self.own_names && self.is_stored(&hash).await?;
+                if !spare {
+                    self.settle_place(&mut commit, &hash, name).await?;
+                }
             } else {
                 self.count(&mut commit, &pending.owner, &header).await?;
                 self.settle_place(&mut commit, &hash, name).await?;

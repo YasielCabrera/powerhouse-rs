@@ -5,7 +5,7 @@ use super::{ACCESS, S3Config, SECRET, required};
 use crate::duty::{Page, earlier};
 use crate::{
     Error, HEADER, Header, Pending, RESERVATION, Reservation, Service, Status, archive,
-    objects::Objects,
+    objects::{Names, Objects},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -170,7 +170,7 @@ impl Service {
         let prefix = config.prefix.clone();
         let objects = PrefixStore::new(store.clone(), prefix.as_str());
         let mut objects = Objects::new(Arc::new(objects));
-        objects.nested = true;
+        objects.names = Names::Nested;
         let mut s = Self::over(reactor, Arc::new(objects));
         s.direct = Some(Direct { store, prefix });
         Ok(s)

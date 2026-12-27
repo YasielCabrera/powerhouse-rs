@@ -3,7 +3,7 @@ use crate::{
     HEADER, Header, Service,
     archive::{IntegrityError, key, stream},
     blobs::{Blobs, Removed},
-    objects::{FOLDER, Objects, rest},
+    objects::{FOLDER, Names, Objects, rest},
 };
 use anyhow::{Result, ensure};
 use object_store::local::LocalFileSystem;
@@ -50,6 +50,17 @@ impl Service {
         let mut objects = Objects::new(Arc::new(LocalFileSystem::new_with_prefix(directory)?));
         objects.folder = Some(Folder(directory.join(FOLDER)));
         Ok(Self::over(reactor, Arc::new(objects)))
+    }
+    /// The files beside a backup, from a server of any kind. They have the name
+    /// of their content, or the one that the store of the reactor knows.
+    pub fn copied(reactor: Reactor, directory: &Path) -> Result<Self> {
+        let mut objects = Objects::new(Arc::new(LocalFileSystem::new_with_prefix(directory)?));
+        objects.names = Names::Stored;
+        Ok(Self::over(reactor, Arc::new(objects)))
+    }
+    /// The path of this file in the folder, or `None` if nobody knows it.
+    pub async fn path_of(&self, header: &Header) -> Result<Option<String>> {
+        self.find_place(&header.hash).await
     }
     /// Take a file with its metadata from the store of another server. Returns
     /// false when this store has the attachment already.

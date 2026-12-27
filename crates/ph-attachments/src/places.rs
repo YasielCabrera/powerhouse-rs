@@ -2,9 +2,12 @@
 //! own. The store knows the current file for each content, and every file that
 //! has left and that somebody still has to delete.
 //!
+//! A store from another server does not know its files here. They have the name
+//! of their content then, as in the folder of a native server.
+//!
 //! A database that goes back to an earlier time knows its earlier names. The
 //! bytes of a removed file therefore stay for `kept_days`.
-use crate::{Error, HEADER, Service, Status, duty::Page, unused::names};
+use crate::{Error, HEADER, Service, Status, duty::Page, objects::copied, unused::names};
 use anyhow::{Context, Result};
 use ph_rt::duty::{Budget, Duty, Next};
 use ph_store::Commit;
@@ -30,6 +33,10 @@ const DAY: i64 = 24 * 60 * 60 * 1000;
 /// the clocks of the storage and of the store.
 const YOUNG: i64 = DAY;
 
+/// The names of a storage with names of its own. A store that moves to another
+/// storage does not need them.
+pub const NAMES: [&str; 4] = [PLACES, LEAVING, COMPARED, crate::orders::ORDERS];
+
 fn by_hash(hash: &str) -> String {
     format!("hash/{hash}")
 }
@@ -52,8 +59,27 @@ impl Service {
         if let Some(name) = self.blobs.place(hash) {
             return Ok(Some(name));
         }
-        let record = self.reactor.store().get(PLACES, &by_hash(hash)).await?;
-        Ok(record.value.map(serde_json::from_value).transpose()?)
+        let store = self.reactor.store();
+        if let Some(name) = store.get(PLACES, &by_hash(hash)).await?.value {
+            return Ok(Some(serde_json::from_value(name)?));
+        }
+        for name in copied(hash) {
+            // Such a file is unknown until it leaves.
+            if !self.is_known(&name).await? && self.blobs.exists(&name).await? {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    }
+    /// False if the store came from another server without this file.
+    pub(crate) async fn is_stored(&self, hash: &str) -> Result<bool> {
+        if !self.own_names {
+            return Ok(true);
+        }
+        match self.find_place(hash).await? {
+            Some(name) => self.blobs.exists(&name).await,
+            None => Ok(false),
+        }
     }
     /// Whether these bytes are or were a file.
     pub(crate) async fn is_known(&self, name: &str) -> Result<bool> {
@@ -95,6 +121,9 @@ impl Service {
         let now = self.reactor.store().now_ms().await? as i64;
         let days = if at_once { 0 } else { self.kept_days };
         let until = now + i64::from(days) * DAY;
+        if copied(hash).iter().any(|copy| copy == name) {
+            batch.put(PLACES, by_name(name), json!(hash));
+        }
         batch.delete(PLACES, by_hash(hash)).put(
             LEAVING,
             format!("{hash}/{name}"),
@@ -226,6 +255,14 @@ impl Strays {
         let names: Vec<_> = names.iter().map(String::as_str).collect();
         let arriving = store.lookup(crate::orders::ORDERS, &names).await?;
         known.extend(arriving.into_iter().map(|row| row.key));
+        let hashes = names.iter().filter_map(|name| {
+            let hash = name.rsplit('/').next()?;
+            let is_hash = hash.len() == 64 && hash.is_ascii();
+            (is_hash && copied(hash).iter().any(|copy| copy == name)).then_some(hash)
+        });
+        let hashes: Vec<_> = hashes.collect();
+        let headers = store.lookup(HEADER, &hashes).await?;
+        known.extend(headers.iter().flat_map(|row| copied(&row.key)));
         Ok(known)
     }
 }

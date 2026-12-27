@@ -422,3 +422,77 @@ async fn files_that_the_store_does_not_know_go_after_their_time() -> Result<()> 
     assert_eq!(server.text(&hash).await.as_deref(), Some("note"));
     Ok(())
 }
+
+/// The store came from another server, and a person copied its files.
+#[tokio::test]
+async fn a_file_can_have_the_name_of_its_content() -> Result<()> {
+    let server = open()?;
+    server.service.follow_erasures();
+    let texts = ["first", "second", "third"];
+    let mut hashes = vec![];
+    for text in texts {
+        let hash = server.put(text).await?;
+        let mut batch = ph_store::Commit::default();
+        for row in server.store.scan(NAMES[0], "", None, 99).await? {
+            if let Some(name) = row.key.strip_prefix("name/") {
+                server.files.delete(name).await?;
+            }
+            batch.delete(NAMES[0], row.key);
+        }
+        server.store.commit(batch).await?;
+        // The second form is the one of a bucket of a native server.
+        let name = match text {
+            "third" => format!("{}/{}/{hash}", &hash[..2], &hash[2..4]),
+            _ => format!("content/{}/{hash}", &hash[..2]),
+        };
+        server.write(&name, text).await?;
+        hashes.push(hash);
+    }
+    // They are no strays, also after their time.
+    server.store.pass_days(u64::from(DAYS) + 2);
+    server.pass("powerhouse/attachments/strays").await?;
+    server.store.pass_days(u64::from(DAYS) + 2);
+    server.pass("powerhouse/attachments/strays").await?;
+    for (hash, text) in hashes.iter().zip(texts) {
+        assert_eq!(server.text(hash).await.as_deref(), Some(text));
+    }
+    // It leaves like every other file, and the same content can come again.
+    server.service.evict(&hashes[0]).await?;
+    assert!(server.text(&hashes[0]).await.is_none());
+    server.put("first").await?;
+    assert_eq!(server.text(&hashes[0]).await.as_deref(), Some("first"));
+    // An erasure deletes it like every other file.
+    let key = server.document("Erased", &hashes[1]).await?;
+    server.erase(&key).await?;
+    server.pass("powerhouse/attachments").await?;
+    server.pass("powerhouse/attachments/unused").await?;
+    assert!(server.text(&hashes[1]).await.is_none());
+    let name = format!("content/{}/{}", &hashes[1][..2], hashes[1]);
+    assert!(!server.files.exists(&name).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_upload_brings_back_a_file_that_nobody_copied() -> Result<()> {
+    let server = open()?;
+    for first in [true, false] {
+        let hash = server.put("note").await?;
+        for (name, _) in server.files.list(None).await?.files {
+            server.files.delete(&name).await?;
+        }
+        assert!(server.text(&hash).await.is_none());
+        // A client can announce the digest or not.
+        match first {
+            true => _ = server.put("note").await?,
+            false => {
+                let options = Options::new("note.txt", "text/plain");
+                let reserved = server.service.reserve(&user(), options).await?;
+                let id = reserved.reservation_id;
+                server.service.put(&user(), &id, "note".into()).await?;
+            }
+        }
+        assert_eq!(server.text(&hash).await.as_deref(), Some("note"));
+        server.service.evict(&hash).await?;
+    }
+    Ok(())
+}
