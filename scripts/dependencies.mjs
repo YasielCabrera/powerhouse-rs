@@ -25,7 +25,12 @@ const DENY = "0.22.3";
 const LOCKS = [
   "package-lock.json",
   "interop/versions/previous/package-lock.json",
+  "examples/cloud/package-lock.json",
 ];
+// The server of the template. The registry does not have it yet.
+const SERVER = JSON.parse(
+  readFileSync("crates/ph-worker/npm/package.json", "utf8"),
+);
 // Packages with a license that the project does not accept in general, or
 // without a `license` field. Each one is the license and the reason.
 const ACTIVEPIECES = [
@@ -37,7 +42,29 @@ const APOLLO = [
   "Elastic-2.0",
   "Part of the TypeScript Switchboard, which commands and tests load from node_modules. No program or image of this project contains it.",
 ];
+// `wrangler` brings a library for images, which local tests of Images use. It is
+// a tool of the person who deploys, and no part of the server.
+const images = (license, ...systems) =>
+  systems.map((system) => [
+    `@img/sharp-${system}`,
+    [license, "A part of wrangler. Nothing of this project contains it."],
+  ]);
+const LGPL = "LGPL-3.0-or-later";
 const EXCEPTIONS = {
+  ...Object.fromEntries([
+    ...images(
+      LGPL,
+      ...["darwin-arm64", "darwin-x64", "linux-arm", "linux-arm64"]
+        .concat("linux-ppc64", "linux-riscv64", "linux-s390x", "linux-x64")
+        .concat("linuxmusl-arm64", "linuxmusl-x64")
+        .map((system) => `libvips-${system}`),
+    ),
+    ...images(`Apache-2.0 AND ${LGPL} AND MIT`, "wasm32"),
+    ...images(
+      `Apache-2.0 AND ${LGPL}`,
+      ...["win32-arm64", "win32-ia32", "win32-x64"],
+    ),
+  ]),
   "@activepieces/piece-http": ACTIVEPIECES,
   "@activepieces/piece-rss": ACTIVEPIECES,
   "@activepieces/piece-store": ACTIVEPIECES,
@@ -206,9 +233,11 @@ if (mode !== "advisories") {
       if (!path) continue;
       const name = entry.name ?? path.split("node_modules/").at(-1);
       const id = `${name} ${entry.version}`;
+      const unpublished = SERVER.private && name === SERVER.name;
       if (
-        !entry.resolved?.startsWith("https://registry.npmjs.org/") ||
-        !entry.integrity
+        !unpublished &&
+        (!entry.resolved?.startsWith("https://registry.npmjs.org/") ||
+          !entry.integrity)
       )
         problems.push(`${id} is not from registry.npmjs.org with a checksum`);
       if (typeof entry.license === "string" && accepts(entry.license)) continue;

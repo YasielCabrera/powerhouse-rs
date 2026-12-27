@@ -190,7 +190,8 @@ if (!values["no-build"]) {
       "--bins",
     );
   // The Worker exchanges files with a native server.
-  else if (cell) cargo("Native server", "build", "-p", "ph-switchboard");
+  else if (cell)
+    cargo("Native programs", "build", "-p", "ph-switchboard", "-p", "ph-cli");
   // Link the test binaries now. A later cargo test must not replace an
   // executable that another lane is starting.
   if (rust)
@@ -620,6 +621,7 @@ if (cell) {
     ["Alarm of the Worker", "alarm"],
     ["Large store of the Worker", "large"],
     ["Crash loop in the Worker", "loop"],
+    ["Deployment of the Worker", "cloud"],
   ]) {
     lane = "worker " + file;
     js(name, `crates/ph-worker/tests/${file}.mjs`, ...args);

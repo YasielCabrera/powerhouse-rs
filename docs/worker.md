@@ -387,5 +387,6 @@ The second row grows with the document, because the server hashes the whole stat
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.
 - [packages.mjs](../crates/ph-worker/tests/packages.mjs) runs the code of 12 packages at once, and packages that cannot start. It checks what a package can reach, with and without `extensionNetwork`, a call that never ends, jobs and processors after a restart, and subscriptions that keep the object awake.
 - [uploads.mjs](../crates/ph-worker/tests/uploads.mjs) uploads, installs and removes a package. It ends the server in the middle of the upload and before the installation, and sends wrong archives.
+- [cloud.mjs](../crates/ph-worker/tests/cloud.mjs) packs the Worker, and runs `ph-rs cloud init`, `dev` and `deploy --dry-run` and the template with the real `wrangler`. This one needs the npm registry.
 
 The [tests of ph-extensions](../crates/ph-extensions/tests) run the same packages in processes of Node and in isolates of `workerd`. They need no build of the Worker.
