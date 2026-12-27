@@ -42,12 +42,16 @@ const programs = built.stdout
   .sort((a, b) => b.size - a.size);
 if (!programs.length) throw Error("Cargo built no test program");
 
+/** As in `.cargo/config.toml`, which counts for programs that Cargo starts. */
+const STACK = String(8 << 20);
+
 const failed = [];
 async function run({ executable, manifest_path, target }) {
   const cwd = dirname(manifest_path);
   const child = spawn(executable, own, {
     cwd,
     env: {
+      RUST_MIN_STACK: STACK,
       ...process.env,
       [search]: libraries.filter(Boolean).join(delimiter),
       CARGO: "cargo",

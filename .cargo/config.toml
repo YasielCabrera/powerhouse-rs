@@ -2,3 +2,8 @@
 # it 8 MiB. Debug builds of the servers and the command parser need more than 1.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+# Each other thread gets 2 MiB, and in a debug build a request with several
+# parts comes close to that. This is for programs that Cargo starts.
+[env]
+RUST_MIN_STACK = "8388608"

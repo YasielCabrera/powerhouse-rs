@@ -465,7 +465,7 @@ The same operation works on `/graphql/notes`. The two counts start at zero in an
 
 For your own graph, implement `ph_api::Subgraph` and return its route name, schema and resolver. Register it with `ph_switchboard::Builder::graph`. Resolve through `RequestContext` so the active caller determines what can be read or changed. A server-side index alone cannot authorize a result. Restart after changing compiled native code. Dynamically mounted packages use the staged schema replacement path.
 
-On Windows the main thread has 1 MiB of stack, which is too small for a debug build of a server. A generated project raises it in `.cargo/config.toml`. Copy [that file](../.cargo/config.toml) into an existing project that starts Switchboard.
+On Windows the main thread has 1 MiB of stack, which is too small for a debug build of a server. The other threads have 2 MiB on each system, which a debug build can also exceed. A generated project raises both in `.cargo/config.toml`, the second only for programs that `cargo` starts. Copy [that file](../.cargo/config.toml) into an existing project that starts Switchboard.
 
 ## Build a complete desktop app
 
