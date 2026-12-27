@@ -62,6 +62,9 @@ jobs:
           - name: desktop
             profiles: desktop
             display: true
+          # Its numbers are in the summary of the run.
+          - name: worker
+            profiles: worker
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -110,6 +113,9 @@ jobs:
         shell: bash
         # Some stack traces contain whole bundles. Uncut, they hold up the log.
         run: npm run verify -- $PROFILES --keep-going 2>&1 | cut -c 1-2000
+      - name: Kill the Worker 200 times
+        if: ${{ !cancelled() && matrix.name == 'worker' }}
+        run: node crates/ph-worker/tests/crash.mjs 200
       - name: Image of a generated project
         if: matrix.name == 'projects'
         run: node scripts/project-image.mjs "$GITHUB_SHA"

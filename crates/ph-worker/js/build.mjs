@@ -18,14 +18,12 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { bindings, program } from "../../ph-connect-worker/js/bindgen.mjs";
+import { compare, report } from "./numbers.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const source = (name) => fileURLToPath(new URL(name, import.meta.url));
 export const folder = (examples) =>
   join(root, examples ? "target/worker-examples" : "target/worker");
-/** For all files with gzip. The platform allows more, but a larger Worker
- * takes longer to deploy and to start. */
-const LIMIT = 8_000_000;
 /** For a program that hangs, in milliseconds. */
 const TIME = 30 * 60_000;
 /** Cargo takes the C compiler and its flags from these variables. */
@@ -184,9 +182,10 @@ async function main() {
     compressed += small;
     console.log(`${name}: ${file.length} bytes, ${small} with gzip`);
   }
-  if (!examples && compressed > LIMIT)
-    throw Error(
-      `The Worker has ${compressed} bytes with gzip. The limit is ${LIMIT}.`,
-    );
+  if (examples) return;
+  report(`size of the Worker: ${compressed} bytes with gzip`);
+  // The platform allows more, but a larger Worker takes longer to deploy and
+  // to start.
+  compare("compressedBytes", compressed);
 }
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) await main();

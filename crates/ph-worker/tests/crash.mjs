@@ -3,6 +3,7 @@
 //   node crates/ph-worker/tests/crash.mjs [kills]
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
+import { report } from "../js/numbers.mjs";
 import { check, EDIT, finish, LATER, OPEN, rename } from "./harness.mjs";
 
 const KILLS = Number(process.argv[2] ?? 20);
@@ -39,7 +40,7 @@ await check(`${KILLS} kills under load`, OPEN, async (host) => {
         limit.throwIfAborted();
         await delay(20);
       }
-      await delay(kill * 37);
+      await delay((kill % 20) * 37);
     })();
     await Promise.race([enough, writing]);
     killed = true;
@@ -61,6 +62,6 @@ await check(`${KILLS} kills under load`, OPEN, async (host) => {
   // It still works.
   await host.edit(id, "After the kills");
   assert.equal((await host.read(id)).name, "After the kills");
-  return `${accepted.size} accepted edits, 0 lost, 0 repeated`;
+  report(`${KILLS} kills: ${accepted.size} accepted edits, 0 lost, 0 repeated`);
 });
 finish();
