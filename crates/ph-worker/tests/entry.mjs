@@ -8,6 +8,7 @@ import worker, {
   Tables as Entry,
   forward,
 } from "../js/worker.mjs";
+import { forward as before } from "./front-0.mjs";
 
 export { Gateway } from "../js/worker.mjs";
 
@@ -238,6 +239,21 @@ export class Switchboard extends Base {
       file: (path) => files[path] && bytes(files[path]),
     }));
   }
+  /** The platform of the tests has no recovery. This one only tells. */
+  recovery() {
+    const kind = this.env.TEST_RECOVERY;
+    if (!kind) return super.recovery();
+    return {
+      async find(time) {
+        if (kind === "gone") throw Error("no such moment");
+        return `bookmark of ${time}`;
+      },
+      async set(bookmark) {
+        console.log("next start:", bookmark);
+        return "undo";
+      },
+    };
+  }
   /** Called before the program starts. */
   storage(storage) {
     console.log("start");
@@ -387,6 +403,8 @@ export class Switchboard extends Base {
 }
 export default {
   fetch(request, env, ctx) {
+    if (request.headers.has("x-test-front"))
+      return before(request, env, "switchboard", ctx);
     const name = request.headers.get("x-test-object");
     if (name) return forward(request, env, name, ctx);
     return worker.fetch(request, env, ctx);

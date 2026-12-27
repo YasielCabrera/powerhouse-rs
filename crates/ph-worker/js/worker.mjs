@@ -25,6 +25,33 @@ export { Tables } from "./tables.mjs";
 const NOT_STARTED = "the server did not start:";
 
 /**
+ * The version of the calls between the Worker in front and the object: the
+ * headers and orders in this file, and the methods. During a deployment, each
+ * of the two can be older for some minutes. So both take this version and the
+ * one before, and a change of a call increases the number. Without a number it
+ * is 0. A method cannot carry it, so one such as `connection`, which `Tables`
+ * calls, keeps its arguments and its result.
+ */
+const CALLS = "ph-calls";
+const VERSION = 1;
+/** Whether the other side has a version that this one can work with. */
+const known = (headers) => {
+  const version = Number(headers.get(CALLS) ?? 0);
+  return version === VERSION || version === VERSION - 1;
+};
+const unavailable = (code, message, wait, more) =>
+  Response.json(
+    { errors: [{ message, extensions: { code, ...more } }] },
+    { status: 503, headers: { "retry-after": wait } },
+  );
+const updates = () =>
+  unavailable(
+    "SERVER_UPDATES",
+    "A new version of the server is not everywhere yet. Ask again.",
+    "5",
+  );
+
+/**
  * Why the last program of an object ended itself, and the work that ran then.
  * One that only gave its memory back is no crash, and has `renewed` here. The
  * next one starts in the same isolate and then reads it. A kill, a move and a
@@ -64,6 +91,8 @@ export class Switchboard extends DurableObject {
   exports;
   /** Takes the place of the server while an archive fills the store. */
   restore;
+  /** Answers in place of the server while the store goes back. */
+  #returns;
   /** The work that runs now, for the next start after a crash. */
   #current;
   /** Runs the models in JavaScript. */
@@ -95,6 +124,10 @@ export class Switchboard extends DurableObject {
   /** Starts the program on the store of this object. */
   async #open() {
     const { ctx, env } = this;
+    if (env.PH_RETURN_TO) {
+      this.#returns = await this.#return(Number(env.PH_RETURN_TO));
+      return;
+    }
     const name = ctx.id.toString();
     // Waiting requests then fail at once, and the next one starts a new object.
     const abort = (reason) => {
@@ -170,6 +203,40 @@ export class Switchboard extends DurableObject {
     }
   }
 
+  /**
+   * `ph-rs cloud rollback` deploys this with a moment, in milliseconds since
+   * 1970. The platform takes the store back to it before the next start of the
+   * object, which is the one of the earlier version. This one starts nothing
+   * and writes nothing, because it would change the form of the store again.
+   */
+  async #return(to) {
+    const recovery = this.recovery();
+    let [code, message] = [
+      "SERVER_RETURNS",
+      "The operator takes the server back to an earlier version. Ask again later.",
+    ];
+    try {
+      const undo = await recovery.set(await recovery.find(to));
+      log.warn(
+        `The store goes back to ${new Date(to).toISOString()} with the next start. The bookmark of the present store is ${undo}`,
+      );
+    } catch (error) {
+      code = "SERVER_CANNOT_RETURN";
+      message = `The platform does not have the store of this moment: ${error?.message ?? error}`;
+      log.error(message);
+    }
+    return () => unavailable(code, message, "60", { to });
+  }
+  /** The point-in-time recovery of the platform. A local one has none, so a
+   * test puts its own in place of it. */
+  recovery() {
+    const { storage } = this.ctx;
+    return {
+      find: (time) => storage.getBookmarkForTime(time),
+      set: (bookmark) => storage.onNextSessionRestoreBookmark(bookmark),
+    };
+  }
+
   /** Whether the object still waits for its archive. The first call after the
    * end of the archive starts the server. */
   async #restores() {
@@ -216,7 +283,7 @@ export class Switchboard extends DurableObject {
   /** The Worker in front asks this for the configuration of the Connect site.
    * Without an answer, a request tells the client why. */
   async configuration() {
-    if (await this.#restores()) return;
+    if (this.#returns || (await this.#restores())) return;
     const text = this.server.configuration();
     this.#work();
     return text && JSON.parse(text);
@@ -263,7 +330,7 @@ export class Switchboard extends DurableObject {
    * The next call starts it. */
   async #renew() {
     // An object that restores an archive needs little memory for each part.
-    if (this.restore) return;
+    if (this.restore || this.#returns) return;
     if (!this.#stale && this.#memory() <= this.#most) return;
     // The end of that rest comes here again.
     this.server.hurry();
@@ -308,12 +375,14 @@ export class Switchboard extends DurableObject {
 
   /** The platform calls this, also when no request comes. */
   async alarm(info) {
-    if (await this.#restores()) return;
+    if (this.#returns || (await this.#restores())) return;
     await this.#during(() => this.server.alarm(info?.scheduledTime));
     this.#rest();
   }
 
   async fetch(request) {
+    if (this.#returns) return this.#returns();
+    if (!known(request.headers)) return updates();
     if (await this.#restores()) {
       // The server can take its place before the end of this call.
       const { restore } = this;
@@ -324,11 +393,13 @@ export class Switchboard extends DurableObject {
     }
     const answer = await this.#during(() => this.server.fetch(request));
     this.#work();
+    const { headers } = answer;
+    if (headers.has(STREAM) || headers.has(FILE)) headers.set(CALLS, VERSION);
     return this.#sending(answer, request.method);
   }
 
   async webSocketMessage(socket, message) {
-    if (await this.#restores()) return socket.close(1012);
+    if (this.#returns || (await this.#restores())) return socket.close(1012);
     // The object sleeps only after the end of this.
     const [name] = this.ctx.getTags(socket);
     await this.#during(() => this.server.message(name, message));
@@ -383,7 +454,8 @@ export class Gateway extends WorkerEntrypoint {
 }
 
 /** A caller can send these headers too, so nobody may believe them. */
-const PROXY = /^(forwarded|x-forwarded-.*|x-real-ip|ph-stream|ph-file)$/;
+const PROXY =
+  /^(forwarded|x-forwarded-.*|x-real-ip|ph-stream|ph-file|ph-calls)$/;
 
 /** The object gives the ticket of an event stream in this header. */
 const STREAM = "ph-stream";
@@ -399,7 +471,7 @@ const FULL = 1024 * 1024;
  */
 async function events(object, ticket) {
   const { webSocket: socket, headers } = await object.fetch("https://object/", {
-    headers: { upgrade: "websocket", [STREAM]: ticket },
+    headers: { upgrade: "websocket", [STREAM]: ticket, [CALLS]: VERSION },
   });
   if (!socket) throw Error("the object does not know the event stream");
   const { readable, writable } = new TransformStream();
@@ -488,6 +560,7 @@ async function file(objects, id, request, headers, files) {
   });
   const order = JSON.parse(answer.headers.get(FILE));
   if (!order) return answer;
+  if (!known(answer.headers)) return told(updates());
   if (upload) {
     const { name } = order;
     let done;
@@ -525,6 +598,7 @@ async function file(objects, id, request, headers, files) {
   }
   const own = new Headers(answer.headers);
   own.delete(FILE);
+  own.delete(CALLS);
   return told(new Response(found.body, { headers: own }));
 }
 
@@ -538,6 +612,7 @@ export async function forward(request, env, name, ctx) {
   // The platform writes the address of the client, also over one of a caller.
   const address = headers.get("cf-connecting-ip");
   if (address) headers.set("x-forwarded-for", address);
+  headers.set(CALLS, VERSION);
   headers.set("x-forwarded-host", url.host);
   headers.set("x-forwarded-proto", url.protocol.slice(0, -1));
   const objects = env.SWITCHBOARD;
@@ -560,8 +635,10 @@ export async function forward(request, env, name, ctx) {
     const answer = await object.fetch(new Request(request, { headers }));
     const ticket = answer.headers.get(STREAM);
     if (!ticket) return answer;
+    if (!known(answer.headers)) return updates();
     const own = new Headers(answer.headers);
     own.delete(STREAM);
+    own.delete(CALLS);
     return new Response(await events(object, ticket), { headers: own });
   } catch (error) {
     // The reason is for the operator, and the object wrote it into the log.
@@ -590,10 +667,7 @@ export async function forward(request, env, name, ctx) {
             "The server ended before it answered. Ask again, and read the document first if this was an edit.",
             "1",
           ];
-    return Response.json(
-      { errors: [{ message, extensions: { code } }] },
-      { status: 503, headers: { "retry-after": wait } },
-    );
+    return unavailable(code, message, wait);
   }
 }
 
