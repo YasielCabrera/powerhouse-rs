@@ -1,5 +1,6 @@
 use anyhow::Result;
-use ph_extensions::{CancellationToken, Task};
+use ph_api::Lagging;
+use ph_extensions::{CancellationToken, Runner, Task};
 use ph_rt::duty::{Budget, Duty, Next};
 use ph_runtime::PeerSession;
 use std::time::Duration;
@@ -62,6 +63,43 @@ impl Duty for Channels {
         }
         Ok(Next::Change(None))
     }
+}
+
+/// A processor with fewer entries left is not worth a word. It needs less than
+/// a second for them, and on a busy server there are always some.
+const FEW: u64 = 1000;
+
+/// The processors that have much to catch up, or that fail.
+pub(crate) async fn lagging(reactor: ph_sdk::Reactor, runners: Vec<Runner>) -> Vec<Lagging> {
+    let Ok(head) = reactor.store().head().await else {
+        return vec![];
+    };
+    let mut found = vec![];
+    for runner in runners {
+        let processor = runner.name().to_owned();
+        let Ok(records) = runner.records().await else {
+            // For example, its checkpoint is from another revision of it.
+            let entries = head;
+            let failing = true;
+            found.push(Lagging {
+                processor,
+                entries,
+                failing,
+            });
+            continue;
+        };
+        let lowest = records.iter().map(|r| r.ordinal).min();
+        let entries = head.saturating_sub(lowest.unwrap_or_default());
+        let failing = records.iter().any(|r| r.error.is_some());
+        if entries > FEW || entries > 0 && failing {
+            found.push(Lagging {
+                processor,
+                entries,
+                failing,
+            });
+        }
+    }
+    found
 }
 
 pub(crate) struct Follower {

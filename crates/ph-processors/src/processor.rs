@@ -661,6 +661,12 @@ impl Runner {
         }
         Ok(count)
     }
+    /// Fail if this processor cannot run at all: its checkpoint is from another
+    /// revision of it, or it cannot prepare itself. This delivers nothing.
+    pub async fn check(&self) -> Result<()> {
+        self.load().await?;
+        self.prepare().await
+    }
     pub async fn catch_up(&self) -> Result<Checkpoint> {
         let head = self.reactor.store().head().await?;
         loop {

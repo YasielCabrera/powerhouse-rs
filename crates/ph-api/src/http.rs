@@ -207,6 +207,19 @@ async fn ready(State(api): State<Api>) -> Response {
     if api.host.reactor.is_careful() {
         body += "\ncareful: the server ended during its work, so it runs one job at a time";
     }
+    // Documents do not wait for a processor. This can take hours after the
+    // installation of one, and a restart would not help.
+    let behind = api.host.behind.list().await;
+    if behind.is_none() {
+        body += "\nthe store does not tell how far the processors are";
+    }
+    for lagging in behind.unwrap_or_default() {
+        let (name, entries) = (lagging.processor, lagging.entries);
+        body += &format!("\nprocessor {name} is {entries} entries of the log behind");
+        if lagging.failing {
+            body += " and fails, see the log";
+        }
+    }
     // The other packages work, and a restart may not help either.
     for omission in api.host.omitted.list() {
         // Everybody can read this. The reason can hold paths and addresses.
