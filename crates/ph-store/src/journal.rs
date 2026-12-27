@@ -318,6 +318,9 @@ impl Store for JournalStore {
     async fn settle(&self) -> Result<()> {
         self.shared.settle().await
     }
+    fn moved_to(&self) -> Option<Arc<str>> {
+        self.shared.durable.moved_to()
+    }
     async fn healthy(&self) -> bool {
         self.shared.progress().is_ok_and(|p| p.lost.is_none())
     }

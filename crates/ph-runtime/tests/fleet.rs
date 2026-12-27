@@ -9,7 +9,7 @@ use ph_reactor::{Event, JobStatus};
 use ph_rt::duty::{self, Budget, CancellationToken, Duty, Next};
 use ph_runtime::{AppKey, Builder, Config, DutyState, IdentityStore, Instances, Role, Runtime};
 use ph_sdk::{Action, Admission};
-use ph_store::{Commit, Store};
+use ph_store::{Commit, Moved, Store, StoreError};
 use ph_store_pg::{PgStore, PoolLimits, Source};
 use pooler::Pooler;
 use serde_json::{Value, json};
@@ -133,6 +133,58 @@ async fn three_instances_start_at_once_and_write_the_same_documents() -> Result<
     let one = one.store(store(&url).await?).open().await?;
     assert_eq!(one.client.read().require(&key).await?, documents[0]);
     one.close().await?;
+    Ok(())
+}
+
+/// One instance closes the store for a move, and the other one never heard of
+/// it. The same for the way back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_moved_store_takes_changes_from_no_instance() -> Result<()> {
+    let (pg, dir) = (Cluster::start(), tempfile::tempdir()?);
+    let url = pg.url();
+    let nodes = try_join_all((0..2).map(|_| open(dir.path(), &url))).await?;
+    let sprint = nodes[0].client.create_named(ph_examples::SPRINT, "Release");
+    let key = sprint.await?.key();
+    let goal = |goal: &str| vec![Action::new("SET_GOAL", json!({"goal": goal}))];
+    let mut close = Commit::default();
+    close.close(&Moved {
+        to: "https://new.example".into(),
+        id: "move".into(),
+        at: 1,
+    });
+    nodes[0].store().commit(close).await?;
+    let refused = nodes[1].reactor().submit(&key, goal("Late")).await;
+    let refused = refused.err().expect("an edit of a moved store");
+    assert!(matches!(
+        refused.downcast_ref::<StoreError>(),
+        Some(StoreError::Moved(to)) if to == "https://new.example"
+    ));
+    for node in &nodes {
+        let known = node.store().moved_to();
+        assert_eq!(known.as_deref(), Some("https://new.example"));
+        assert_eq!(
+            node.client.read().require(&key).await?.header.name,
+            "Release"
+        );
+    }
+    // A later start only reads too.
+    let late = open(dir.path(), &url).await?;
+    assert!(late.store().moved_to().is_some());
+
+    let mut open = Commit::default();
+    nodes[0].store().commit(open.reopen().clone()).await?;
+    for node in [&nodes[1], &late] {
+        until("the store is open", async || {
+            Ok(node.store().moved_to().is_none())
+        })
+        .await;
+        let job = node.reactor().submit(&key, goal("Open")).await?;
+        job.document().await?;
+    }
+    for node in nodes.into_iter().chain([late]) {
+        timeout(LIMIT, node.close()).await??;
+    }
     Ok(())
 }
 

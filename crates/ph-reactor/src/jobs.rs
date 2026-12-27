@@ -327,6 +327,13 @@ impl WriteHandle {
             {
                 return Ok(info);
             }
+            if let Some(to) = self.reactor.store().moved_to() {
+                // The archive of the move has the job.
+                bail!(Fault::JOB_TIMEOUT.because(format!(
+                    "job {} is not finished. The store of this server moved to {to}, and the server there finishes it",
+                    self.id
+                )));
+            }
             ensure!(
                 start.elapsed() < self.reactor.config().read_timeout,
                 Fault::JOB_TIMEOUT.because(

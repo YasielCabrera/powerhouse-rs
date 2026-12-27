@@ -297,7 +297,8 @@ impl Work {
         if let Err(error) = self.save().await {
             tracing::warn!("the times of the background work are not stored: {error:#}");
         }
-        let due = self.turns.iter().filter_map(Turn::due).min();
+        let holds = |turn: &&Turn| !self.reactor.growth().holds(&*turn.duty);
+        let due = self.turns.iter().filter(holds).filter_map(Turn::due).min();
         let again = millis(Next::after(AGAIN).at().unwrap_or(UNIX_EPOCH));
         match due.map(millis) {
             // A job goes on, for example with its next attempt.
@@ -329,7 +330,9 @@ impl Work {
                     true => 1_usize.saturating_sub(running.len()),
                     false => usize::MAX,
                 };
-                let due = self.turns.iter_mut().filter(|turn| turn.is_due(began));
+                let holds = |turn: &Turn| reactor.growth().holds(&*turn.duty);
+                let due = self.turns.iter_mut();
+                let due = due.filter(|turn| turn.is_due(began) && !holds(turn));
                 running.extend(due.take(most).map(|turn| turn.begin(&stop, reactor)));
             }
             // In careful mode, the pass itself waits for this work.

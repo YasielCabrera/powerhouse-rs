@@ -252,6 +252,37 @@ async fn an_earlier_version_is_converted_in_one_transaction() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_earlier_version_of_a_moved_store_stays_closed() -> Result<()> {
+    let (host, store) = open().await;
+    let mut batch = Commit::default();
+    batch.close(&ph_store::Moved {
+        to: "https://new.example".into(),
+        id: "move".into(),
+        at: 1,
+    });
+    store.commit(batch).await?;
+    assert_eq!(store.moved_to().as_deref(), Some("https://new.example"));
+    // A program without this mark finds a version that is later than its own.
+    assert_eq!(host.count("ph_store_clock WHERE version>1000000"), 1);
+    host.change(
+        "UPDATE ph_store_clock SET version=1000001; DROP TABLE ph_store_parts;
+         DROP INDEX ph_store_operation; DROP TABLE ph_store_segments",
+    );
+    let store = EmbeddedStore::open(host.clone())?;
+    assert_eq!(store.moved_to().as_deref(), Some("https://new.example"));
+    let mut write = Commit::default();
+    write.put("jobs", "a", json!(1));
+    assert!(matches!(
+        store.commit(write.clone()).await,
+        Err(StoreError::Moved(_))
+    ));
+    let mut open = Commit::default();
+    store.commit(open.reopen().clone()).await?;
+    assert_eq!(store.moved_to(), None);
+    store.commit(write).await.map(drop)
+}
+
+#[tokio::test]
 async fn a_log_without_its_end_is_refused() -> Result<()> {
     let (host, store) = open().await;
     let mut batch = Commit::default();

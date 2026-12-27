@@ -17,6 +17,7 @@ pub mod maintenance;
 mod memory;
 pub use memory::Memory;
 mod metrics;
+pub mod moving;
 mod package_http;
 mod packages;
 mod pieces;

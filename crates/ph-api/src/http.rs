@@ -387,6 +387,13 @@ pub fn failure(status: StatusCode, code: &str, message: &str) -> Response {
     )
         .into_response()
 }
+/// The answer to a change on a server whose store moved to this address.
+pub fn moved(to: &str) -> Response {
+    let refusal = crate::Refusal::moved(to);
+    let error = json!({"message": refusal.to_string(), "extensions": refusal.extensions()});
+    let status = StatusCode::MISDIRECTED_REQUEST;
+    (status, Json(json!({"errors": [error]}))).into_response()
+}
 /// An HTTP failure in the shape of a JSON-RPC error without a request id, as
 /// the TypeScript MCP endpoint sends it. `code` says more than the number.
 pub fn rpc_failure(status: StatusCode, code: &str, message: &str) -> Response {
@@ -528,6 +535,11 @@ fn sending(mut response: Response, answer: crate::Answer) -> Response {
     response.extensions_mut().insert(answer);
     response
 }
+/// The operations of a peer. One of TypeScript gives an operation up after a
+/// status such as 421, and keeps it for later after 503. The new server will
+/// have the address of this one, so the peer has to wait for it.
+const SYNC: [&str; 3] = ["touchChannel", "pushSyncEnvelopes", "pollSyncEnvelopes"];
+
 fn answered(response: async_graphql::Response) -> Response {
     let has = |name: &str| {
         response.errors.iter().any(|error| {
@@ -537,7 +549,14 @@ fn answered(response: async_graphql::Response) -> Response {
     };
     let busy = has(Fault::SERVER_BUSY.name());
     let refused = busy || has(crate::STORE_UNAVAILABLE) || has(Fault::TRUST_UNAVAILABLE.name());
-    let status = if refused {
+    let moved = has(crate::STORE_MOVED);
+    let sync = response.errors.iter().any(|error| {
+        let field = error.path.first();
+        matches!(field, Some(async_graphql::PathSegment::Field(name)) if SYNC.contains(&&**name))
+    });
+    let status = if moved && !sync {
+        StatusCode::MISDIRECTED_REQUEST
+    } else if refused || moved {
         StatusCode::SERVICE_UNAVAILABLE
     } else if crate::weight::invalid(&response) {
         StatusCode::BAD_REQUEST

@@ -722,6 +722,10 @@ pub const STORE_UNAVAILABLE: &str = "STORE_UNAVAILABLE";
 /// Why a write is refused while the server has no lease on its store.
 pub const NOT_WRITABLE: &str = "The server cannot check permissions or write now, because it lost the connection to its store. Try again later.";
 
+/// The store of the server moved to another one. HTTP answers have the status
+/// 421, and `movedTo` has the address.
+pub const STORE_MOVED: &str = "STORE_MOVED";
+
 /// An error with the text, the code and the other fields that a client receives.
 #[derive(Clone, Debug)]
 pub struct Refusal {
@@ -739,6 +743,20 @@ impl Refusal {
             unexpected: false,
         }
     }
+    /// A change on a server whose store moved to this address.
+    pub fn moved(to: &str) -> Self {
+        let mut refusal = Self::new(
+            STORE_MOVED,
+            format!(
+                "This server takes no changes any more, because its store moved to {to}. Send the request there. This server only answers what reads."
+            ),
+        );
+        refusal.extensions.insert("movedTo".into(), json!(to));
+        refusal
+    }
+    pub fn extensions(&self) -> &serde_json::Map<String, Value> {
+        &self.extensions
+    }
     /// The same failure with a text that says more.
     pub(crate) fn wrapped(self, message: String) -> Self {
         let unexpected = self.unexpected;
@@ -751,6 +769,13 @@ impl Refusal {
     pub fn of(error: &anyhow::Error) -> Self {
         if let Some(refusal) = error.downcast_ref::<Self>() {
             return refusal.clone();
+        }
+        let mut chain = error.chain();
+        if let Some(to) = chain.find_map(|cause| match cause.downcast_ref()? {
+            StoreError::Moved(to) => Some(to),
+            _ => None,
+        }) {
+            return Self::moved(to);
         }
         if let Some(reason) = store_unavailable(error) {
             tracing::warn!("a request failed, because the store is not available: {error:#}");
@@ -920,7 +945,11 @@ pub fn store_unavailable(error: &anyhow::Error) -> Option<&'static str> {
 /// Whether the same request can succeed soon. The answer has the status 503,
 /// which every sync client tries again.
 pub(crate) fn is_temporary(error: &anyhow::Error) -> bool {
+    let moved = |cause: &(dyn std::error::Error + 'static)| {
+        matches!(cause.downcast_ref(), Some(StoreError::Moved(_)))
+    };
     store_unavailable(error).is_some()
+        || error.chain().any(moved)
         || Fault::TRUST_UNAVAILABLE.caused(error)
         || Fault::SERVER_BUSY.caused(error)
 }
@@ -1155,6 +1184,12 @@ fn field(
                 let result = async {
                     let (session, request) =
                         context(&ctx, &parent, &name, &catalog.inputs, &declared)?;
+                    // Before it does anything outside of the store.
+                    if parent == "Mutation"
+                        && let Some(to) = session.host.reactor.store().moved_to()
+                    {
+                        return Err(graphql_error(Refusal::moved(&to).into()));
+                    }
                     let answer = answer.filter(|_| parent == "Mutation");
                     if let Some(answer) = answer {
                         answer.changes();

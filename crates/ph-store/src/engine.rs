@@ -334,6 +334,20 @@ fn prefix_end(prefix: &str) -> Option<String> {
     None
 }
 
+/// What a closed store adds to the version of its tables, see [`crate::Moved`].
+/// So a program that knows no such mark refuses the store.
+const CLOSED: i64 = 1_000_000;
+/// The version of the tables, and whether the store is closed.
+pub(crate) fn layout(version: i64) -> (i64, bool) {
+    match version >= CLOSED {
+        true => (version - CLOSED, true),
+        false => (version, false),
+    }
+}
+fn stored(layout: i64, closed: bool) -> i64 {
+    layout + if closed { CLOSED } else { 0 }
+}
+
 /// Create the tables, or bring those of an earlier version up to date. A later
 /// version is refused. The caller holds a transaction that excludes others.
 pub(crate) async fn migrate<S: Session>(s: &mut S) -> Result<()> {
@@ -343,7 +357,7 @@ pub(crate) async fn migrate<S: Session>(s: &mut S) -> Result<()> {
          ON CONFLICT(singleton) DO NOTHING",
     )
     .await?;
-    let version = head_row(s, true).await?.int(1)?;
+    let (version, closed) = layout(head_row(s, true).await?.int(1)?);
     let steps = S::MIGRATIONS;
     if version < 0 {
         return Err(StoreError::Unfinished);
@@ -355,7 +369,7 @@ pub(crate) async fn migrate<S: Session>(s: &mut S) -> Result<()> {
         s.script(step.script).await?;
         s.rows(Statement::fixed(
             "UPDATE ph_store_clock SET version=$1 WHERE singleton=1",
-            [(index as i64 + 1).into()],
+            [stored(index as i64 + 1, closed).into()],
         ))
         .await?;
     }
@@ -416,22 +430,29 @@ async fn head_row<S: Session>(s: &mut S, lock: bool) -> Result<S::Row> {
 fn importing<S: Session>() -> i64 {
     -(S::MIGRATIONS.len() as i64)
 }
-async fn checked<S: Session>(s: &mut S, lock: bool) -> Result<u64> {
+/// The place of a writer.
+#[derive(Clone, Copy)]
+pub(crate) struct Head {
+    pub ordinal: u64,
+    closed: bool,
+}
+async fn checked<S: Session>(s: &mut S, lock: bool) -> Result<Head> {
     let mut row = head_row(s, lock).await?;
-    let version = row.int(1)?;
+    let (version, closed) = layout(row.int(1)?);
     if version < 0 {
         return Err(StoreError::Unfinished);
     }
     if version != S::MIGRATIONS.len() as i64 {
         return Err(StoreError::Schema(version));
     }
-    row.counter(0)
+    let ordinal = row.counter(0)?;
+    Ok(Head { ordinal, closed })
 }
 pub(crate) async fn head<S: Session>(s: &mut S) -> Result<u64> {
-    checked(s, false).await
+    Ok(checked(s, false).await?.ordinal)
 }
 /// The head for a writer, whose transaction keeps it until its end.
-pub(crate) async fn locked_head<S: Session>(s: &mut S) -> Result<u64> {
+pub(crate) async fn locked_head<S: Session>(s: &mut S) -> Result<Head> {
     checked(s, true).await
 }
 
@@ -758,15 +779,23 @@ pub(crate) async fn decide<'a, S: Session>(
     s: &mut S,
     batch: &'a Commit,
     mut inputs: validation::Inputs<'a>,
-    head: u64,
+    head: Head,
 ) -> Result<Receipt> {
+    if let Err(refused) = batch.admitted(head.closed) {
+        if !matches!(refused, StoreError::Moved(_)) {
+            return Err(refused);
+        }
+        let (namespace, key) = crate::moved::RECORD;
+        let mark = crate::Moved::of(get(s, namespace, key).await?.value)?;
+        return Err(StoreError::Moved(mark.map_or_else(String::new, |m| m.to)));
+    }
     read_inputs(s, &mut inputs).await?;
     let now = if batch.requires_time() {
         s.now_ms().await?
     } else {
         0
     };
-    batch.decide(inputs, head, now)
+    batch.decide(inputs, head.ordinal, now)
 }
 
 /// Read only the requested revisions and stream heads, in bounded SQL
@@ -836,8 +865,11 @@ pub(crate) async fn write<S: Session>(
     s: &mut S,
     batch: Commit,
     receipt: &Receipt,
-    head: u64,
+    head: Head,
 ) -> Result<()> {
+    if let Some(closed) = batch.closes() {
+        version(s, stored(S::MIGRATIONS.len() as i64, closed)).await?;
+    }
     // One final value per key keeps repeated in-batch writes legal on Postgres.
     let records = batch
         .changes
@@ -859,7 +891,7 @@ pub(crate) async fn write<S: Session>(
         .zip(&receipt.ordinals)
         .map(|(a, n)| a.at(*n))
         .collect::<Vec<_>>();
-    let new_head = (head != receipt.head).then_some(receipt.head);
+    let new_head = (head.ordinal != receipt.head).then_some(receipt.head);
     write_rows(s, &records, &events, &batch.purges, new_head).await?;
     for id in &batch.purges {
         purge_page(s, id).await?;
@@ -1039,7 +1071,9 @@ impl Reading {
     /// that has the store as it was at one moment needs no notes.
     #[cfg(feature = "embedded")]
     pub fn note(&mut self, records: &[(String, String)], purges: &[String]) {
-        let read = records.iter().filter(|name| **name <= self.record);
+        let read = records
+            .iter()
+            .filter(|name| **name <= self.record && !crate::moved::is_mark(&name.0));
         self.changed.extend(read.cloned());
         self.purged.extend(purges.iter().cloned());
     }
@@ -1169,7 +1203,7 @@ async fn records<S: Session>(
         sizes
             .push(size(S::DIALECT))
             .push(
-                " FROM ph_store_kv WHERE namespace<>'store.purges'
+                " FROM ph_store_kv WHERE namespace NOT IN ('store.purges','runtime.moved')
                  AND (namespace,entry_key) > (",
             )
             .bind(at.record.0.as_str())
@@ -1185,7 +1219,7 @@ async fn records<S: Session>(
             let last = (row.name(0)?, row.name(1)?);
             let page = Statement::fixed(
                 "SELECT namespace,entry_key,revision,payload FROM ph_store_kv
-                 WHERE namespace<>'store.purges'
+                 WHERE namespace NOT IN ('store.purges','runtime.moved')
                  AND (namespace,entry_key) > ($1,$2) AND (namespace,entry_key) <= ($3,$4)
                  ORDER BY namespace,entry_key",
                 [
@@ -1282,10 +1316,10 @@ async fn changes<S: Session>(
 }
 
 /// Whether an import can fill this store. The caller took the head.
-pub(crate) async fn empty<S: Session>(s: &mut S, head: u64) -> Result<()> {
+pub(crate) async fn empty<S: Session>(s: &mut S, head: Head) -> Result<()> {
     let records = Statement::new("SELECT namespace FROM ph_store_kv LIMIT 1");
     let purges = Statement::new("SELECT document_id FROM ph_store_purges LIMIT 1");
-    if head != 0 || s.first(records).await?.is_some() || s.first(purges).await?.is_some() {
+    if head.ordinal != 0 || s.first(records).await?.is_some() || s.first(purges).await?.is_some() {
         return Err(StoreError::Conflict(
             "restore requires an empty store".into(),
         ));
@@ -1424,7 +1458,7 @@ pub(crate) async fn give_up<S: Session>(s: &mut S, namespaces: &[&str]) -> Resul
     });
     others.push(") LIMIT 1");
     let purges = Statement::new("SELECT document_id FROM ph_store_purges LIMIT 1");
-    if head != 0 || s.first(others).await?.is_some() || s.first(purges).await?.is_some() {
+    if head.ordinal != 0 || s.first(others).await?.is_some() || s.first(purges).await?.is_some() {
         let text = "the store has data of its own";
         return Err(StoreError::Conflict(text.into()));
     }
@@ -1454,7 +1488,6 @@ pub(crate) async fn renew<S: Session>(s: &mut S) -> Result<()> {
     migrate(s).await?;
     version(s, importing::<S>()).await
 }
-#[cfg(feature = "embedded")]
 async fn version<S: Session>(s: &mut S, version: i64) -> Result<()> {
     s.rows(Statement::fixed(
         "UPDATE ph_store_clock SET version=$1 WHERE singleton=1",

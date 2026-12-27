@@ -571,6 +571,9 @@ impl Duty for Sockets {
     fn name(&self) -> &str {
         NAME
     }
+    fn only_reads(&self) -> bool {
+        true
+    }
     async fn pass(&self, _: &Budget) -> Result<Next> {
         let now = self.see();
         let before = locked(&self.seen).replace(now);

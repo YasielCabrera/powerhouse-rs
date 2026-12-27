@@ -10,7 +10,7 @@ use std::{
 
 const MIB: usize = 1024 * 1024;
 
-fn memory() -> Config {
+pub fn memory() -> Config {
     let mut config = Config::default();
     config.node.examples = true;
     config.node.memory = true;

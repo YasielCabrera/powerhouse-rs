@@ -6546,6 +6546,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
  "sha2 0.10.9",
  "subtle",
  "syn 2.0.119",

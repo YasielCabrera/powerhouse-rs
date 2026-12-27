@@ -369,7 +369,8 @@ impl Builder {
             (1..=256).contains(&self.config.executors),
             "expected 1..256 executor workers"
         );
-        Ok(Reactor(
+        let store = self.store.clone();
+        let reactor = Reactor(
             Arc::new(Inner {
                 ahead: self.store.ahead(),
                 unsettled: Default::default(),
@@ -414,7 +415,10 @@ impl Builder {
                 check: None,
             }),
             State::Durable,
-        ))
+        );
+        let closed = move || store.moved_to().is_some();
+        reactor.growth().closed_when(closed);
+        Ok(reactor)
     }
 }
 

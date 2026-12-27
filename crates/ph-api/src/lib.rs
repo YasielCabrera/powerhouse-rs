@@ -58,7 +58,7 @@ pub use behind::{Behind, Lagging, Looking};
 pub use drives::{DriveGraph, is_drive};
 pub use engine::{
     Api, ApiBuilder, Consequence, Events, FieldRequest, GraphChange, NOT_WRITABLE, Refusal,
-    STORE_UNAVAILABLE, Subgraph, WeakApi, store_unavailable,
+    STORE_MOVED, STORE_UNAVAILABLE, Subgraph, WeakApi, store_unavailable,
 };
 pub use headers::Headers;
 pub use http::large::{Bodies, Large, Moves, StoredBody};
@@ -67,7 +67,8 @@ pub use http::sending;
 #[cfg(feature = "native")]
 pub use http::server::{Server, Waiting, serve, serve_metrics, serve_router, serve_with};
 pub use http::{
-    Peer, authorization, failure, health, router, rpc_failure, socket, too_slow, within_limit,
+    Peer, authorization, failure, health, moved, router, rpc_failure, socket, too_slow,
+    within_limit,
 };
 pub use limits::{Limits, Platform, SubscriptionPlace};
 pub use models::ModelGraph;

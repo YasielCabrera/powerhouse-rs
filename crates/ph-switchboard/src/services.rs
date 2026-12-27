@@ -6,7 +6,7 @@ use crate::{
     config::AccessMode,
     exports::{self, Export, Started},
     failures::Failures,
-    fleet, inspection, maintenance, metrics, package_http, packages,
+    fleet, inspection, maintenance, metrics, moving, package_http, packages,
     pieces::Pieces,
     place::{Code, Parts, Place, Site},
     plugins::{Hook, Pipeline, Plugin},
@@ -860,6 +860,13 @@ impl Installation {
             router = router.merge(hooks);
         }
         let identity = runtime.key.did();
+        router = router.merge(moving::router(
+            host.clone(),
+            config,
+            runtime,
+            place.other_key.is_some(),
+            place.platform.as_ref().and_then(|own| own.files.clone()),
+        ));
         router = router.merge(archive::router(
             host.clone(),
             identity,
@@ -1019,6 +1026,7 @@ impl Installation {
             // GraphQL and MCP also read with POST. They refuse each write.
             let mixed = path.starts_with("/graphql") || path == "/mcp";
             let writes = !mixed && !req.method().is_safe();
+            let moves = path == crate::moving::PATH;
             let answers = !mixed && path != "/ready";
             let store = store.clone();
             let room = room.clone();
@@ -1032,6 +1040,12 @@ impl Installation {
                 }
                 if writes && !store.writable() {
                     return refuse();
+                }
+                if writes
+                    && !moves
+                    && let Some(to) = store.moved_to()
+                {
+                    return api::moved(&to);
                 }
                 let started = ph_rt::time::Instant::now();
                 let progress = Progress::default();

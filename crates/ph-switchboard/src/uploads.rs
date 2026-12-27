@@ -91,6 +91,7 @@ pub(crate) fn refused(error: &anyhow::Error) -> Response {
         "BAD_USER_INPUT" => StatusCode::BAD_REQUEST,
         "UNAUTHENTICATED" => StatusCode::UNAUTHORIZED,
         "FORBIDDEN" => StatusCode::FORBIDDEN,
+        ph_api::STORE_MOVED => StatusCode::MISDIRECTED_REQUEST,
         ph_api::STORE_UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };

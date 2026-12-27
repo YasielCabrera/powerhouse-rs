@@ -51,6 +51,7 @@ matchit = "0.8.4"
 base64.workspace = true
 percent-encoding = "2"
 sha2.workspace = true
+serde_json_canonicalizer.workspace = true
 subtle = "2"
 getrandom = { version = "0.2", features = ["js"] }
 chrono.workspace = true

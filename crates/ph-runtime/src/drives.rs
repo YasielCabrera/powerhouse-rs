@@ -149,6 +149,10 @@ impl Config {
                 Err(error) if Fault::STORE_FULL.caused(&error) => {
                     tracing::warn!(slug = %drive.slug, "the declared drive does not exist yet: {error}");
                 }
+                // It only reads now.
+                Err(error) if client.reactor().store().moved_to().is_some() => {
+                    tracing::warn!(slug = %drive.slug, "the declared drive does not exist here: {error:#}");
+                }
                 done => done?,
             }
         }
