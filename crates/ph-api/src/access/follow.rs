@@ -45,15 +45,15 @@ struct Follower {
     known: std::sync::Mutex<Option<u64>>,
 }
 impl Host {
-    pub(super) fn follow_others(&self) {
-        if self.reactor.store().shared().is_some() {
-            self.reactor.guard_with(Arc::new(Follower {
-                reactor: self.reactor.downgrade(),
-                permissions: self.permissions.clone(),
-                lock: self.policy_lock.clone(),
-                known: Default::default(),
-            }));
-        }
+    /// Hear from the reactor about the work of other processes, and of those
+    /// that ended.
+    pub(super) fn guard(&self) {
+        self.reactor.guard_with(Arc::new(Follower {
+            reactor: self.reactor.downgrade(),
+            permissions: self.permissions.clone(),
+            lock: self.policy_lock.clone(),
+            known: Default::default(),
+        }));
     }
 }
 impl Follower {
@@ -141,6 +141,14 @@ impl Guardian for Follower {
         }
         Ok(())
     }
+    fn hide(&self, document: &str) -> Result<()> {
+        let mut hidden = self.permissions.hidden()?;
+        // The request that makes it here shows it.
+        if !hidden.here.contains(document) {
+            hidden.left.insert(document.into());
+        }
+        Ok(())
+    }
     async fn adopt(&self, document: &str) -> Result<()> {
         let Some(host) = self.host() else {
             return Ok(());
@@ -149,6 +157,8 @@ impl Guardian for Follower {
         if self.permissions.hidden()?.here.contains(document) {
             return Ok(());
         }
-        host.apply_creation(document).await
+        host.apply_creation(document).await?;
+        self.permissions.hidden()?.left.remove(document);
+        Ok(())
     }
 }

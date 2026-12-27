@@ -3,7 +3,7 @@
 //! become read only, or the difference is reported.
 use anyhow::{Context, Result, ensure};
 use ph_model::{Model, Registry};
-use ph_reactor::{ModelUnavailable, Reactor, ReadOnlyModel};
+use ph_reactor::{ModelUnavailable, Reactor, ReadOnlyCount, ReadOnlyModel};
 use ph_store::{Commit, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,6 +33,16 @@ pub struct ModelPolicy {
     pub strict: bool,
     /// Models that ran until now. Removing one that history uses is refused.
     pub previous: ModelSet,
+    /// Read not more than about this many records of the store. The report is
+    /// then perhaps not complete, and [`ModelCheck`] does the rest. It has no
+    /// effect for a check that can refuse something.
+    pub limit: Option<u32>,
+}
+impl ModelPolicy {
+    fn limit(&self) -> Option<u32> {
+        let refuses = self.strict || !self.previous.is_empty();
+        self.limit.filter(|_| !refuses)
+    }
 }
 
 /// An installed version whose definition is not the one that ran before.
@@ -58,6 +68,8 @@ pub struct ModelReport {
     pub read_only: Vec<ReadOnlyModel>,
     /// Accepted writes that wait for a missing model.
     pub held: usize,
+    /// The check reached its limit, so more models can be missing.
+    pub partial: bool,
 }
 
 /// The models that the log used up to one position, so that a start reads
@@ -69,8 +81,14 @@ struct Used {
 }
 impl Used {
     /// Continue from the stored position, or read the whole log if a model
-    /// seems to be missing: an erasure can have removed its last document.
-    async fn load(store: &dyn Store, installed: &ModelSet, batch: &mut Commit) -> Result<Self> {
+    /// seems to be missing: an erasure can have removed its last document. False
+    /// if there is more to read than the limit allows.
+    async fn load(
+        store: &dyn Store,
+        installed: &ModelSet,
+        batch: &mut Commit,
+        limit: Option<u32>,
+    ) -> Result<(Self, bool)> {
         let record = store.get(USED, CURRENT).await?;
         let stored: Self = match record.value {
             Some(value) => serde_json::from_value(value)?,
@@ -80,30 +98,38 @@ impl Used {
         if store.head().await? < used.through {
             used = Self::default();
         }
-        used.read(store).await?;
-        if stored.through > 0 && !used.missing(installed).is_empty() {
-            used = Self::default();
-            used.read(store).await?;
+        let mut done = used.read(store, limit).await?;
+        if done && stored.through > 0 && !used.missing(installed).is_empty() {
+            let mut all = Self::default();
+            // The record has each model that history uses, and perhaps more.
+            if all.read(store, limit).await? {
+                used = all;
+            } else {
+                done = false;
+            }
         }
         if used != stored {
             batch
                 .guard(USED, CURRENT, record.revision)
                 .put(USED, CURRENT, json!(used));
         }
-        Ok(used)
+        Ok((used, done))
     }
-    async fn read(&mut self, store: &dyn Store) -> Result<()> {
+    /// Read to the end of the log, or one page of this size. False if there can
+    /// be more.
+    async fn read(&mut self, store: &dyn Store, limit: Option<u32>) -> Result<bool> {
+        let page = limit.unwrap_or(1024);
         loop {
-            let items = store.feed(self.through, 1024).await?;
-            let done = items.len() < 1024;
+            let items = store.feed(self.through, page).await?;
+            let done = items.len() < page as usize;
             for item in items {
                 self.through = item.ordinal;
                 if item.stream.scope == crate::DOCUMENT {
                     self.record(&item.payload)?;
                 }
             }
-            if done {
-                return Ok(());
+            if done || limit.is_some() {
+                return Ok(done);
             }
         }
     }
@@ -154,6 +180,29 @@ fn names(models: &ModelSet) -> ModelUnavailable {
     ModelUnavailable(names.join(", "))
 }
 
+/// The key of the record about a model, the digest of the model and the record.
+fn pin(model: &Model) -> Result<(String, String, Value)> {
+    let key = json!([model.id(), model.version()]).to_string();
+    let digest = hex::encode(Sha256::digest(serde_json_canonicalizer::to_vec(&json!([
+        model.definition()["model"],
+        model.specification()
+    ]))?));
+    let pin = json!({"digest": digest, "contract": model.replay_contract()});
+    Ok((key, digest, pin))
+}
+/// Whether an installed model differs from the one that ran before.
+async fn is_edited(store: &dyn Store, catalog: &Registry) -> Result<bool> {
+    let pins = catalog
+        .iter()
+        .map(|model| pin(model).map(|(key, _, pin)| (key, pin)));
+    let pins = pins.collect::<Result<BTreeMap<_, _>>>()?;
+    let keys: Vec<_> = pins.keys().map(String::as_str).collect();
+    let rows = store.lookup(PINS, &keys).await?;
+    Ok(rows
+        .iter()
+        .any(|row| pins.get(&row.key) != Some(&row.value)))
+}
+
 /// Stage the comparison with stored history. A package change commits it
 /// together with its own records, so that no crash separates them.
 pub async fn compare_models(
@@ -163,7 +212,16 @@ pub async fn compare_models(
 ) -> Result<(Commit, ModelReport)> {
     let mut batch = Commit::default();
     let installed = model_set(catalog);
-    let used = Used::load(store, &installed, &mut batch).await?;
+    let mut limit = policy.limit();
+    let (used, done) = loop {
+        let (used, done) = Used::load(store, &installed, &mut batch, limit).await?;
+        // Only the whole log tells whether somebody used an edited model.
+        if done || !is_edited(store, catalog).await? {
+            break (used, done);
+        }
+        batch = Commit::default();
+        limit = None;
+    };
     let missing = used.missing(&installed);
     let removed: ModelSet = missing.intersection(&policy.previous).cloned().collect();
     ensure!(removed.is_empty(), names(&removed));
@@ -171,12 +229,7 @@ pub async fn compare_models(
     let mut changed = vec![];
     for model in catalog.iter() {
         let (id, version) = (model.id(), model.version());
-        let key = json!([id, version]).to_string();
-        let digest = hex::encode(Sha256::digest(serde_json_canonicalizer::to_vec(&json!([
-            model.definition()["model"],
-            model.specification()
-        ]))?));
-        let pin = json!({"digest": digest, "contract": model.replay_contract()});
+        let (key, digest, pin) = pin(model)?;
         let record = store.get(PINS, &key).await?;
         if record.value.as_ref() == Some(&pin) {
             continue;
@@ -212,6 +265,7 @@ pub async fn compare_models(
     let report = ModelReport {
         missing,
         changed,
+        partial: !done,
         ..Default::default()
     };
     Ok((batch, report))
@@ -236,8 +290,64 @@ pub async fn check_models(reactor: &Reactor, policy: &ModelPolicy) -> Result<Mod
         }
     };
     if !report.missing.is_empty() {
-        report.read_only = reactor.count_read_only().await?;
+        let found = match policy.limit() {
+            None => Some(reactor.count_read_only().await?),
+            Some(limit) => {
+                let mut count = ReadOnlyCount::default();
+                reactor.count_read_only_page(&mut count, limit).await?
+            }
+        };
+        report.partial |= found.is_none();
+        report.read_only = found.unwrap_or_default();
     }
-    report.held = reactor.hold_unrunnable().await?;
+    report.held = match policy.limit() {
+        None => reactor.hold_unrunnable().await?,
+        Some(_) => reactor.hold_at_start().await?,
+    };
     Ok(report)
+}
+
+/// The rest of a check with [`ModelPolicy::limit`], in pages.
+#[derive(Default)]
+pub struct ModelCheck {
+    read: bool,
+    count: ReadOnlyCount,
+}
+impl ModelCheck {
+    /// Read about this many records. After the last page there is a report. It
+    /// has no edited models, because the start found those.
+    pub async fn page(&mut self, reactor: &Reactor, limit: u32) -> Result<Option<ModelReport>> {
+        let store = reactor.store();
+        let record = store.get(USED, CURRENT).await?;
+        let value = record.value.map(serde_json::from_value).transpose()?;
+        let mut used: Used = value.unwrap_or_default();
+        if !self.read {
+            let before = used.clone();
+            self.read = used.read(store.as_ref(), Some(limit)).await?;
+            if used != before {
+                let mut batch = Commit::default();
+                batch
+                    .guard(USED, CURRENT, record.revision)
+                    .put(USED, CURRENT, json!(used));
+                store.commit(batch).await?;
+            }
+            if !self.read {
+                return Ok(None);
+            }
+        }
+        let missing = used.missing(&model_set(&reactor.registry()));
+        let mut read_only = vec![];
+        if !missing.is_empty() {
+            let count = reactor.count_read_only_page(&mut self.count, limit);
+            match count.await? {
+                Some(found) => read_only = found,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(ModelReport {
+            missing,
+            read_only,
+            ..Default::default()
+        }))
+    }
 }

@@ -29,6 +29,7 @@ impl Reactor {
         let first = seen
             .last
             .is_none_or(|last| last.elapsed() > TakeOver::PAUSE);
+        self.settle_held().await?;
         let mut waiting = BTreeMap::new();
         let mut left = vec![];
         let queues = self.entries(QUEUE).await?.into_iter().filter_map(|entry| {
