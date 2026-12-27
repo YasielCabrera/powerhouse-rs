@@ -63,6 +63,12 @@
     requestedAt: String!
     deadline: String!
     status: String!
+    """
+    After this time, the recovery of the platform has no copy of the documents.
+    It is null until all of them are purged, and on a host without such a
+    recovery.
+    """
+    recoverableUntil: String
     items: [PrivacyErasureItem!]!
   }
 

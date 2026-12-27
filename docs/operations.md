@@ -1398,6 +1398,18 @@ query { disclose(identifier: "0x…") { documents { documentId role } boundSyncR
 - `permissions` uses the table and column names of TypeScript. A person who granted a permission is found under `grantedBy`. A row never names the other person of a grant.
 - `notCovered` lists the places that the report does not search. Check them yourself before you answer a request of that person.
 
+### Erase documents
+
+`requestErasure` at `/graphql/privacy` removes deleted documents with their history, and needs an administrator and the `privacy` settings. Delete a document first, or the answer is an error. `erasurePlan` shows what a request would remove, for a drive also the documents that only this drive has.
+
+```graphql
+mutation { requestErasure(ids: ["<id>"]) { requestId status } }
+```
+
+- **Nobody can read the document or its history after the first step of the purge.** The server then deletes the operations in transactions of 500, so that a long history does not hold up other work. If the server ends in the middle, it goes on with the operations that are left.
+- **Nobody can download the files of the document any more**, if no other document uses them. A Worker deletes their bytes at once. A native server keeps the bytes until [`attachments.unusedDays`](#remove-unused-attachments) removes them, so set this option if an erasure must include the files.
+- **Backups are your task.** The server cannot remove a document from a backup of the database, a snapshot of the disk or a recovery of the platform. For a [Worker](worker.md#analytics-privacy-and-the-ai-gateway), the platform can take the database back to any moment of the last 30 days. The field `recoverableUntil` has the time after which no such copy is left. It is `null` until all documents of the request are purged, and always on a native server.
+
 ### An erasure that does not finish
 
 Each document of an erasure request moves on its own. When a step fails, the reason is in `lastError` of that document and in the log, and the other documents and requests continue.

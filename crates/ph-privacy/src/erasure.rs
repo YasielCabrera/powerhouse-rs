@@ -58,6 +58,9 @@ pub struct ErasureRequest {
     pub requested_at: String,
     pub deadline: String,
     pub status: RequestStatus,
+    /// See [`Privacy::with_recovery`]. It is computed for the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recoverable_until: Option<String>,
     pub items: Vec<ErasureItem>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,6 +72,9 @@ pub struct ErasureItem {
     pub marker_ordinal: Option<u64>,
     pub last_error: Option<String>,
     pub updated_at: String,
+    /// When the last operation of the document was deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purged_at: Option<String>,
     /// Steps that failed since the last one that succeeded.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attempts: u32,
@@ -223,6 +229,7 @@ impl Privacy {
                 marker_ordinal: None,
                 last_error: None,
                 updated_at: at.clone(),
+                purged_at: None,
                 attempts: 0,
                 retry_at: None,
             });
@@ -234,6 +241,7 @@ impl Privacy {
             requested_at: at,
             deadline,
             status: RequestStatus::Open,
+            recoverable_until: None,
             items,
         };
         batch
@@ -245,15 +253,28 @@ impl Privacy {
     }
     pub async fn status(&self, id: &str) -> Result<ErasureRequest> {
         validate_name(id)?;
-        Ok(serde_json::from_value(
-            self.host
-                .reactor
-                .store()
-                .get(REQUESTS, id)
-                .await?
-                .value
-                .context(Fault::ERASURE_REQUEST_NOT_FOUND)?,
-        )?)
+        let stored = self.host.reactor.store().get(REQUESTS, id).await?;
+        let stored = stored.value.context(Fault::ERASURE_REQUEST_NOT_FOUND)?;
+        let mut request: ErasureRequest = serde_json::from_value(stored)?;
+        request.recoverable_until = self.recoverable_until(&request)?;
+        Ok(request)
+    }
+    /// The end of the last copy that the platform keeps for a recovery. None
+    /// before the last document of the request is purged.
+    fn recoverable_until(&self, request: &ErasureRequest) -> Result<Option<String>> {
+        let Some(kept) = self.recovery else {
+            return Ok(None);
+        };
+        let mut last = 0;
+        for item in &request.items {
+            let done = matches!(item.status, ItemStatus::Purged | ItemStatus::Erased);
+            // An earlier version did not store the time of the purge.
+            let at = item.purged_at.as_ref().or(done.then_some(&item.updated_at));
+            let Some(at) = at else { return Ok(None) };
+            last = last.max(parse_millis(at)?);
+        }
+        let end = last.saturating_add(i64::try_from(kept.as_millis())?);
+        millis_iso(end).map(Some)
     }
     pub async fn audit(&self, id: &str) -> Result<Vec<Value>> {
         Uuid::parse_str(id)?;
@@ -409,6 +430,9 @@ impl Privacy {
                         item.last_error = step.waits.map(str::to_owned);
                         item.marker_ordinal = step.marker.or(item.marker_ordinal);
                         item.updated_at.clone_from(&at);
+                        if step.status == ItemStatus::Purged {
+                            item.purged_at = Some(at.clone());
+                        }
                         turn.moved += 1;
                         step.events
                     }

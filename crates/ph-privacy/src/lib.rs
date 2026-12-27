@@ -54,6 +54,7 @@ pub struct Privacy {
     wake: Arc<Notify>,
     options: Options,
     lease_ms: u64,
+    recovery: Option<Duration>,
 }
 
 async fn scan(reactor: &Reactor, ns: &str, prefix: &str) -> Result<Vec<Entry>> {
@@ -95,7 +96,15 @@ impl Privacy {
             lock: Arc::default(),
             wake: Arc::default(),
             lease_ms: 60_000,
+            recovery: None,
         })
+    }
+    /// The platform can take the database back to any moment of this period,
+    /// and nobody can remove one document from that. The answer about an
+    /// erasure then names the time after which no copy is left there.
+    pub fn with_recovery(mut self, period: Option<Duration>) -> Self {
+        self.recovery = period;
+        self
     }
     /// How long another host waits after this one stops without a release.
     /// The lease is renewed three times in that period.

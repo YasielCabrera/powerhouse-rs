@@ -69,6 +69,10 @@ pub struct Parts<'a> {
     /// server then also applies a large push in small steps in its background
     /// work, after its answer.
     pub large: Option<ph_api::Large>,
+    /// How long the platform can take the database back to an earlier moment.
+    /// Nobody can remove an erased document from that, so the answer about the
+    /// erasure tells when it ends.
+    pub recovery: Option<Duration>,
     pub(crate) setup: Vec<Setup>,
 }
 impl<'a> Parts<'a> {
@@ -83,6 +87,7 @@ impl<'a> Parts<'a> {
             wake: None,
             step_limit: None,
             large: None,
+            recovery: None,
             setup: vec![],
         }
     }
@@ -114,6 +119,7 @@ pub(crate) struct Place {
     pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub step_limit: Option<Duration>,
     pub large: Option<ph_api::Large>,
+    pub recovery: Option<Duration>,
     /// Whether the server connects the drives on other servers. A desktop app
     /// has its own way.
     pub connects: bool,
@@ -139,6 +145,7 @@ impl Place {
             wake: None,
             step_limit: None,
             large: None,
+            recovery: None,
             connects: true,
             files: true,
         }
