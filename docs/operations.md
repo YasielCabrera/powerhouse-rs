@@ -1582,6 +1582,71 @@ mutation { syncDisconnectRemoteDrive(driveId: "<drive ID>") }
 - After you delete the drive on this server, the link gets `CONFLICT` too. The connection would send the deletion to the other server.
 - A drive in `peers` or in `node.drives` follows the settings, and the request fails with `BAD_USER_INPUT`. Remove it there and start the server again. A drive without a connection gives `NOT_FOUND`.
 
+### Move a server to a Worker or back
+
+`ph-rs cloud move` brings the store of a server to a new server: from a computer into a [Cloudflare Worker](worker.md), or back. The documents keep their history, signatures and permissions. Workflow runs that wait go on in the new server, and peers go on where they were. **The two servers never both accept edits.** To move between two computers, use [`ph-rs backup` and `ph-rs restore`](#backup-and-recovery-drill).
+
+**Before you start:**
+
+1. Make the new server with the same models and settings. For a Worker, [deploy it](worker.md#deploy-it) with a `PH_SWITCHBOARD_NAME` that has no data yet. Leave `node.drives` out until the end, because a server that made a drive is not empty.
+2. Give it the two keys of the old server, `PH_RENOWN_PRIVATE_KEY` and `PH_WORKFLOWS_SECRETS_MASTER_KEY`. The command never moves a key. It only checks that both servers have the same ones.
+3. Get a token of an account that administers both servers.
+
+```sh
+export TOKEN=$(ph-rs access-token --expiry 8h)
+ph-rs cloud move --from https://old.example.org --to https://new.example.workers.dev \
+  --from-token-env TOKEN --to-token-env TOKEN --address https://docs.example.org --check
+```
+
+`--check` only compares the servers. It names what stops the move, what is different, and what does not move. Correct that, and run the command again without `--check`.
+
+- `--from` and `--to` are addresses. One of the two can be the data folder of a native server that does not run. Name its settings with `--switchboard-config`, if it has a file.
+- `--address` is the address that people will use for the new server. The old server names it in its refusals. The default is `--to`.
+- `--work` is the folder for the archive and the steps of the move, `powerhouse-move` by default. **Keep it private.** It has the [whole store](worker.md#back-up-and-move-a-store).
+- `--yes` answers every question. If the new server has another key or other settings, it also needs `--accept-differences`.
+
+**What the command does:**
+
+| Step | The old server | The new server |
+| --- | --- | --- |
+| Compare the versions, models, settings, keys and the free space | Works | Works |
+| Reserve the new server | Works | Waits for the archive, and does nothing else from now on |
+| Show where to copy the files of the [attachments](worker.md#the-attachments-of-a-moved-store) | Works | Waits |
+| Close the old store | Only reads | Waits |
+| Copy the store, and compare the number of the documents, the last operation and a digest of all documents | Only reads | Waits |
+| Compare the same in the new server | Only reads | Works |
+
+**You can stop the command at any time and run it again** with the same `--work`. It asks both servers where they are, and goes on there. At the end it prints what is left for you:
+
+1. Let the domain lead to the new server.
+2. Stop the old server, and keep its data until you are sure.
+3. Copy the attachments that came during the move, and add `node.drives`.
+
+#### While the old server is closed
+
+A closed server answers queries, downloads and `/ready` as before, also after a restart, and each server with the same store does so. It refuses everything that changes the store, with status 421, the code `STORE_MOVED`, and the new address in `movedTo`. Its workflows, schedules and other background work stand still. An edit that it accepted before, but did not finish, is done by the new server.
+
+Plan for a short pause. On one computer, 100,000 operations with 143 MB of JSON were closed for 15 seconds, until the new server was ready. Over a network, add the time to send the compressed archive twice, from the old server to you and from you to the new one.
+
+**A peer that syncs waits until the domain leads to the new server.** The three calls of a sync channel get status 503 instead of 421, because a TypeScript peer gives an edit up after a status below 500. With 503, TypeScript and Rust peers keep their edits and try again. No peer follows the new address by itself, because it would send its credentials to an address that another server names. If the address of the server changes, connect each peer again with the new one.
+
+#### Give a move up
+
+```sh
+ph-rs cloud move --from https://old.example.org --to https://new.example.workers.dev \
+  --from-token-env TOKEN --to-token-env TOKEN --give-up
+```
+
+The old server then accepts edits again, and does the work that waited. The command refuses this if the new server has the store already, or if it does not answer. In that case, first make sure that nobody can use the new server again, and then add `--target-is-gone`. A reserved server never becomes a normal empty one. Use it for the next try, or take another `PH_SWITCHBOARD_NAME`.
+
+#### What does not move
+
+- **The tables of packages.** Their processors start again from the first operation in the new server.
+- **The files of attachments and of uploaded packages.** The command says how many there are, and [where to copy them](worker.md#the-attachments-of-a-moved-store).
+- **The keys and the settings.**
+
+A store of a TypeScript server first goes [into a folder](#import-the-store) with `ph-rs import-server`, and from there into a Worker with `--from <folder>`.
+
 ### Replace the server behind an address
 
 Clients keep their channel when a server restarts with other features, gets an older copy of its data, or is replaced by another server with the same drive. They need no new registration by hand, and they send again what the server has not confirmed. A restart without a change is no news for them. After `ph-rs restore`, or a change of the version, the models, the replay rules or the limit for a request, they negotiate once and offer again what the server refused. A store that went back in another way, for example with a snapshot of the disk, still has the manifest that its peers know. Move it with `ph-rs backup` and `ph-rs restore` before it runs again. Several servers with one store announce only a change of the protocols, because two versions run at once during an upgrade. **A client does not send again what the earlier server had confirmed.** After you restore an older copy, connect a Rust peer that has the later edits under a **new** channel ID. It then sends its whole history. A reset of its old channel is not enough, because a channel never returns the edits that it received from that server.

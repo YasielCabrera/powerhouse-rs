@@ -22,10 +22,10 @@ use std::{
 };
 
 /// The archive in the folder of a backup.
-const ARCHIVE: &str = "store.jsonl.gz";
+pub const ARCHIVE: &str = "store.jsonl.gz";
 /// The database file of a Worker, if a person puts the files beside it.
 const DATABASE: &str = "store.sqlite3";
-const FILES: &str = "attachments";
+pub const FILES: &str = "attachments";
 pub const PRIVATE: &str = "The backup has the documents, permissions, sessions and encrypted secrets of the server, so keep it private. It does not have the application key, the secrets key and the tables of packages. Save them apart.";
 pub const HEADERS: &str = "attachments.metadata";
 

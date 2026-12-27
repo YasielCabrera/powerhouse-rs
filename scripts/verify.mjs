@@ -652,6 +652,7 @@ if (cell) {
     ["Purge in the Worker", "purge"],
     ["Old operations of the Worker", "segments"],
     ["Archives of the Worker", "archive"],
+    ["Move of a server to a Worker and back", "move"],
     ["Maintenance of the Worker", "maintenance"],
     ["Static files of the Worker", "site"],
     ["Keys of the Worker", "keys"],

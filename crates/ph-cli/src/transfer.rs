@@ -11,7 +11,8 @@ use ph_store::{
     archive::{Cutter, End, Header, Reader},
     transfer::Line,
 };
-use reqwest::{Client, RequestBuilder, Response, StatusCode, header};
+use ph_switchboard::moving::{HEADS, Heads};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -31,29 +32,35 @@ const LONG: Duration = Duration::from_secs(24 * 60 * 60);
 /// A server that starts again after each request does not get further.
 const TRIES: u32 = 8;
 
-struct Remote {
+pub struct Remote {
     client: Client,
-    server: Server,
+    pub server: Server,
     /// Never print it. An open server on this computer needs none.
     authorization: Option<header::HeaderValue>,
 }
 
 /// What an archive has, after a check of all its lines.
-struct Checked {
-    header: Header,
-    end: End,
-    attachments: usize,
+pub struct Checked {
+    pub header: Header,
+    pub end: End,
+    pub attachments: usize,
     /// Those that somebody uploaded to a Worker.
-    packages: usize,
+    pub packages: usize,
+    /// To compare it with a store.
+    pub heads: Heads,
 }
-async fn check(path: &Path) -> Result<Checked> {
+pub async fn check(path: &Path) -> Result<Checked> {
     let mut archive = Reader::new(File::open(path)?)?;
     // A later line can replace an earlier one.
     let (mut files, mut packages) = (BTreeSet::new(), BTreeSet::new());
+    let mut heads = Heads::default();
     loop {
         let page = archive.next().await?;
         for line in &page.lines {
             if let Line::Record(record) = line {
+                if let Some(head) = record.value.as_ref().filter(|_| record.namespace == HEADS) {
+                    heads.add(&record.key, &serde_json::from_str(head.get())?)?;
+                }
                 let (kind, there) = match &*record.namespace {
                     HEADERS => (&mut files, backup::attachment(record)?.is_some()),
                     PACKAGES => (&mut packages, record.value.is_some()),
@@ -71,6 +78,7 @@ async fn check(path: &Path) -> Result<Checked> {
                 end: archive.end().clone(),
                 attachments: files.len(),
                 packages: packages.len(),
+                heads,
             });
         }
     }
@@ -88,27 +96,7 @@ fn tell_packages(checked: &Checked) {
 /// Write the store of the server into a new file.
 pub async fn save(server: Server, path: &Path) -> Result<Value> {
     ensure!(!path.try_exists()?, "backup destination already exists");
-    let remote = Remote::new(server)?;
-    let request = remote.client.get(remote.server.endpoint(ROUTE));
-    let mut answer = remote.send(request).await?;
-    if !answer.status().is_success() {
-        bail!(remote.refusal(answer).await.text);
-    }
-    let files = answer.headers().get("ph-attachments");
-    let files = files.and_then(|place| Some(place.to_str().ok()?.to_owned()));
-    let temp = private::temporary_in(backup::parent(path))?;
-    let mut out = BufWriter::new(temp.as_file());
-    // An archive without its end says so itself.
-    while let Ok(Some(block)) = answer.chunk().await {
-        out.write_all(&block)?;
-    }
-    out.flush()?;
-    drop(out);
-    let checked = check(temp.path()).await.context(
-        "the server ended the archive early. The connection broke, or somebody erased a document meanwhile. Run the command again. The log of the server has more",
-    )?;
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(path)?;
+    let (checked, files) = Remote::new(server)?.save(path).await?;
     eprintln!("{}", backup::PRIVATE);
     if checked.attachments > 0 {
         let place = files.as_deref().map_or_else(
@@ -183,21 +171,21 @@ async fn convert(source: &Source, out: &File) -> Result<()> {
     Ok(())
 }
 
-struct Refused {
-    status: StatusCode,
-    code: String,
-    text: String,
+pub struct Refused {
+    pub status: StatusCode,
+    pub code: String,
+    pub text: String,
     head: Option<u64>,
 }
 /// Where the server is in the archive.
-struct At {
+pub struct At {
     position: u64,
     digest: String,
-    head: Option<u64>,
-    files: Option<String>,
+    pub head: Option<u64>,
+    pub files: Option<String>,
 }
 impl Remote {
-    fn new(server: Server) -> Result<Self> {
+    pub fn new(server: Server) -> Result<Self> {
         let mut authorization = server
             .authorization()
             .map(header::HeaderValue::from_str)
@@ -211,6 +199,52 @@ impl Remote {
             server,
             authorization,
         })
+    }
+    /// Write its store into a new file. Returns also where its attachments are.
+    pub async fn save(&self, path: &Path) -> Result<(Checked, Option<String>)> {
+        let request = self.client.get(self.server.endpoint(ROUTE));
+        let mut answer = self.send(request).await?;
+        if !answer.status().is_success() {
+            bail!(self.refusal(answer).await.text);
+        }
+        let files = answer.headers().get("ph-attachments");
+        let files = files.and_then(|place| Some(place.to_str().ok()?.to_owned()));
+        let temp = private::temporary_in(backup::parent(path))?;
+        let mut out = BufWriter::new(temp.as_file());
+        // An archive without its end says so itself.
+        while let Ok(Some(block)) = answer.chunk().await {
+            out.write_all(&block)?;
+        }
+        out.flush()?;
+        drop(out);
+        let checked = check(temp.path()).await.context(
+            "the server ended the archive early. The connection broke, or somebody erased a document meanwhile. Run the command again. The log of the server has more",
+        )?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(path)?;
+        Ok((checked, files))
+    }
+    /// Ask a route of the operator that answers with JSON.
+    pub async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<Result<Value, Refused>> {
+        let request = self.client.request(method, self.server.endpoint(path));
+        let mut request = request.query(query);
+        if let Some(body) = body {
+            request = request.body(body.to_string());
+        }
+        let answer = self.send(request).await?;
+        if !answer.status().is_success() {
+            return Ok(Err(self.refusal(answer).await));
+        }
+        Ok(Ok(answer
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)?))
     }
     async fn send(&self, request: RequestBuilder) -> Result<Response> {
         let request = match &self.authorization {
@@ -228,7 +262,7 @@ impl Remote {
         let reason = error["message"].as_str().unwrap_or_default();
         let text = match status {
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
-                "this server has no archive over the network. Check the address and the version of the server"
+                "this server has no archive over the network, or it cannot move. Check the address and the version of the server"
             }
             StatusCode::UNAUTHORIZED => {
                 "the server refused the token. It can have ended. With a new one, this command goes on where it was"
@@ -273,9 +307,23 @@ impl Remote {
             files: answer["attachments"].as_str().map(str::to_owned),
         }))
     }
+    /// Make a new server wait for an archive, and ask where the files of its
+    /// attachments go. From then on it does nothing else.
+    pub async fn reserve(&self) -> Result<At> {
+        for tries in 0.. {
+            match self.put(0, "", vec![]).await? {
+                Ok(at) => return Ok(at),
+                Err(refused) if tries < TRIES && refused.status.is_server_error() => {
+                    tokio::time::sleep(Duration::from_millis(250 << tries.min(5))).await;
+                }
+                Err(refused) => bail!(refused.text),
+            }
+        }
+        unreachable!("each try ends")
+    }
     /// Send the parts that the server does not have. It can end at any time, and
     /// an answer can get lost, so after each failure this asks for the position.
-    async fn fill(&self, archive: &Path, head: u64) -> Result<Option<String>> {
+    pub async fn fill(&self, archive: &Path, head: u64) -> Result<Option<String>> {
         let (mut tries, mut last, mut ended, mut reached) = (0, None, false, false);
         loop {
             let failure = match self.put(0, "", vec![]).await {
@@ -341,7 +389,7 @@ impl Remote {
         bail!("the server did not open the store after the last line")
     }
     /// The store is complete, and now the server starts on it.
-    async fn wait(&self) -> Result<()> {
+    pub async fn wait(&self) -> Result<()> {
         let url = self.server.endpoint("/ready");
         let mut last = String::new();
         for _ in 0..TRIES {
