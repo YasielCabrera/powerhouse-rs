@@ -9,7 +9,7 @@ license.workspace = true
 [features]
 default = ["native"]
 # The files, databases and packages of a runtime that this crate opens.
-native = ["ph-runtime/default"]
+native = ["ph-runtime/examples", "ph-runtime/native", "ph-runtime/quickjs"]
 
 [dependencies]
 anyhow.workspace = true

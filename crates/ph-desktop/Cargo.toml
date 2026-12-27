@@ -18,7 +18,7 @@ zeroize="1"
 tempfile.workspace=true
 ph-identity={path="../ph-identity",features=["renown-http"]}
 anyhow.workspace = true
-ph-runtime = { path = "../ph-runtime" }
+ph-runtime = { path = "../ph-runtime", default-features = false, features = ["examples", "native", "quickjs"] }
 ph-host = { path="../ph-host",optional=true }
 ph-switchboard = {path="../ph-switchboard",default-features=false,features=["native"],optional=true}
 ph-sdk = { path = "../ph-sdk" }
@@ -78,6 +78,8 @@ objc2-foundation={version="0.3",default-features=false,features=["NSAppleEventDe
 block2={version="0.6",optional=true}
 [features]
 default = ["webview"]
+# An app with its store in PostgreSQL needs it.
+postgres = ["ph-runtime/postgres"]
 embedded=["dep:ph-switchboard"]
 webview = ["dep:wry","dep:gtk","dep:winit","dep:objc2-web-kit","dep:objc2-app-kit","dep:block2","dep:ph-host","dep:getrandom"]
 [dev-dependencies]
