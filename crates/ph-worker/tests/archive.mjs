@@ -138,6 +138,7 @@ const OWN = [
   "host.secrets.v1.check",
   "runtime.checked",
   "runtime.duties",
+  "runtime.segments",
   "runtime.used-models",
   "sync.manifest",
 ];

@@ -2,7 +2,7 @@
 use crate::{
     alarm::{Armed, Timer},
     bodies, exchange,
-    files::{Bucket, Files, Uploads},
+    files::{Bucket, Files, Segments, Uploads},
     log, models, packages,
     rest::{Rest, Vitals, limit_notice},
     restore,
@@ -112,6 +112,9 @@ extern "C" {
     /// The files of uploaded packages, in the same bucket.
     #[wasm_bindgen(method, getter)]
     fn uploads(this: &Host) -> Option<Files>;
+    /// The old operations of this object, in the same bucket.
+    #[wasm_bindgen(method, getter)]
+    fn segments(this: &Host) -> Option<Files>;
     /// The sockets that are open at the start, as pairs of a name and a socket.
     #[wasm_bindgen(method, getter)]
     pub fn sockets(this: &Host) -> Array;
@@ -549,10 +552,18 @@ async fn open(
         read,
     } = deployment(settings, bindings)?;
     let timer = Timer::new(&storage, host.alarm());
-    let store = Arc::new(EmbeddedStore::open(Armed {
+    let mut store = EmbeddedStore::open(Armed {
         database: ObjectDatabase::new(storage),
         timer: timer.clone(),
-    })?);
+    })?;
+    match host.segments() {
+        Some(files) => store = store.with_files(Arc::new(Segments::new(files))),
+        None if store.has_segments() => tracing::error!(
+            "old operations of this server are in an R2 bucket, and the deployment has none with the binding PH_ATTACHMENTS: a request that needs them fails until it has"
+        ),
+        None => {}
+    }
+    let store = Arc::new(store);
     let vitals = Arc::new(Vitals::open(store.clone(), timer.clone(), host.renewed())?);
     let numbers = vitals.clone();
     let reports = Reports::open(&config, move || numbers.numbers())?;

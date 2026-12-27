@@ -194,6 +194,24 @@ A TypeScript peer sends what it wrote offline in pushes of up to 10,000 operatio
 - **An error that the program cannot survive ends the object.** The waiting requests get the status 503 with the code `SERVER_RESTARTED`, and the next request starts a new object. An edit that got this answer may be stored. Read the document before you send it again.
 - **Background work needs no request.** It runs after each request and when the [alarm](#the-alarm) of the object comes. It deletes old job receipts, asks peers for changes, continues workflows, brings processors up to date and does [what a start leaves for later](operations.md#what-a-start-does). One round ends after 30 seconds at the latest, and the next alarm does the rest. A peer that does not answer can keep the object awake for this time, but it holds up no other work.
 
+### Old operations
+
+The platform permits 10 GB for the database of an object. **A Worker with the bucket `PH_ATTACHMENTS` moves old operations out of the database**, so a server can have a longer history. Nobody has to start this, and it has no setting. Every request, peer and backup still gets the whole history.
+
+- **An operation moves after about 7 days**, counted from the day when this server got it. It stays longer if a peer or a processor has not read it yet, but at most 30 days.
+- **The current state of a document never needs the bucket.** Everything after the last [keyframe](operations.md#clean-up-keyframes) before the new operations stays in the database, and so does the last operation of each scope. So reads and edits are as fast as before, also an edit from somebody who was offline for some days. A document with fewer than 100 old operations stays as it is.
+- The server reads a file when somebody asks for old history: a query for old operations, a new peer, an edit that is older than the ones in the file, an operation that somebody sends again, or a processor that begins again. This takes some milliseconds more.
+- **If the bucket does not answer, such a request fails** with status 503 or an error that the client can try again. It never returns a history with a gap. The server checks the digest of everything that it reads, also before it deletes the operations from the database.
+- The files are in the folder `segments/<id of the object>/`. Each one has up to 1,000 operations of one document, compressed with gzip. The server reads only the part of a file that it needs. Its name does not show the document. No route gives these files to anybody.
+- **Never delete or change these files, and set no lifecycle rule for the folder.** The database does not have their operations any more.
+- An [erasure](#analytics-privacy-and-the-ai-gateway) deletes the files of the document before it is complete.
+- **Do not remove the bucket from the deployment.** The server then still starts, with an error in its log. Current documents work. Requests for old history fail until the bucket is back, and the erasure of a document with files does not end.
+- If you take the database back to an earlier moment, the operations return into it, or their files are still there. The folder can then have some files that the server does not know. They do no harm, and the erasure of their document deletes them too. But a document that was erased after that moment comes back without its files, and a request for its old history fails. Erase it again. If you then go forward to the later moment, the server can have deleted files meanwhile that this moment needs, and nothing brings them back. So make a backup with `ph-rs backup --url` first.
+
+In our test, 100,000 operations needed 117 MB in the database. After 90,000 of them had moved, it had 13 MB, and the files had 44 MB. The space is free at once: the platform counts only the pages that the database uses.
+
+A Worker without a bucket keeps everything in its database.
+
 ### Attachments
 
 The bytes of a file are in an R2 bucket, and everything else about it is in the database of the object. The routes, the rights and the [settings](operations.md#attachment-limits) are the ones of a native server. `attachments.directory`, `attachments.bucket` and `attachments.s3` are refused, because the binding `PH_ATTACHMENTS` names the bucket.
@@ -206,7 +224,7 @@ The bytes of a file are in an R2 bucket, and everything else about it is in the 
 - The attachment client of TypeScript downloads with signed links. As on a native server, these need the secret `PH_ATTACHMENT_URL_SIGNING_SECRET`.
 - **The bytes of a removed file stay for 35 days**, because you can take the database of an object back to any moment of the last 30 days. Then its files are still there. Once a day the server compares the bucket with its database and deletes files that are older than 35 days and that it does not know.
 - **The erasure of a document deletes its files at once**, if no other document uses them. If you take the database back to a moment [before the erasure](#analytics-privacy-and-the-ai-gateway), the document returns without these files. Erase it again.
-- Each object has its own folders in the bucket, `files/<id of the object>/` and `packages/<id of the object>/`, so several can share one. Write into these folders only to [move a store](#the-attachments-of-a-moved-store), and set no lifecycle rule for them.
+- Each object has its own folders in the bucket, `files/<id of the object>/`, `packages/<id of the object>/` and [`segments/<id of the object>/`](#old-operations), so several can share one. Write into the first two only to [move a store](#the-attachments-of-a-moved-store), and never into the last one. Set no lifecycle rule for them.
 
 ### Analytics, privacy and the AI gateway
 
@@ -493,6 +511,8 @@ ph-rs backup ./store.jsonl.gz --url https://documents.example.org --token-env TO
 - The server goes on meanwhile. An edit is complete in the archive or not in it. Only one archive is read at a time, and it ends early if the client reads nothing for a minute.
 - If somebody erases a document meanwhile, the archive can end early, and the command tells you to run it again. An archive never has a document whose erasure was done before its end.
 - The platform permits 5 minutes of computing for one request. On a laptop, 40,000 operations with 49 MB took 2 seconds. For a store of several gigabytes, use `cf durable-objects export` instead, which writes the database as one file. `restore` reads that file too.
+- **The archive has the operations that [moved into the bucket](#old-operations)**, in their place in the history. The file of `cf durable-objects export` does not have them. So `restore` refuses such a file if any operation has moved, and says so.
+- The platform permits 10,000 calls of the bucket for one request. A backup of more than about 300,000 operations from the bucket can need more, and then it ends early. Set a higher number in `wrangler.jsonc`, for example `"limits": { "subrequests": 1000000 }`. This needs a paid plan of the platform.
 
 ### Restore into a Worker
 
@@ -507,6 +527,8 @@ ph-rs restore ./store.jsonl.gz --url https://new.example.org --token-env TOKEN
 The command first checks the whole archive on your computer. Then it sends it in parts, because the platform refuses a request above 100 MB. The command ends when the server answers `/ready`.
 
 **Until the archive is complete, the server does nothing else.** It runs no job, talks to no peer, and answers everything except `/health` with status 503 and `RESTORE_NOT_COMPLETE`. If the command stops, run it again. It goes on where it was, or begins again if you give it another archive. This waiting does not end by itself: to use an empty server instead, choose another `PH_SWITCHBOARD_NAME`.
+
+**The whole history goes into the database first**, and old operations move into the bucket only later. So a store that needs more than 10 GB without the bucket cannot go into a Worker. It can go into a native server.
 
 The command does not replay the history, as a restore into a native server does. To check an archive like this first, restore it into an empty data directory with `ph-rs restore --data-dir`.
 
@@ -607,6 +629,7 @@ The other tests look inside the object:
 - [telemetry.mjs](../crates/ph-worker/tests/telemetry.mjs) reads each line of the log, compares the counters after a sleep and an end, and sends metrics, traces and one report about a panic to a server on the same computer. The object still sleeps.
 - [purge.mjs](../crates/ph-worker/tests/purge.mjs) erases a document with 20,000 operations, and kills the process three times in the middle of a page. Nobody sees the document in between.
 - [maintenance.mjs](../crates/ph-worker/tests/maintenance.mjs) checks and rebuilds 400 documents, or as many as you name. It kills the process three times during the rebuild and edits documents meanwhile.
+- [segments.mjs](../crates/ph-worker/tests/segments.mjs) moves [old operations](#old-operations) into the bucket and kills the process during a move and during an erasure. A new peer and a backup must get every operation with the same hash.
 - [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, the settings of a native server, a start without a key or an administrator, the page that this gives, streams, and peers that never answer.
 - [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server.
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.

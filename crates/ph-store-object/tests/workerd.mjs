@@ -138,4 +138,23 @@ await check("The rows of one signed edit", async (ask) => {
   assert(found.written <= limit.written, JSON.stringify(rows));
   return `${found.written} written, ${found.read} read`;
 });
+// Free pages do not count for the size and the limit of an object, so a move
+// makes room at once. The numbers of docs/worker.md are from this check with
+// `--operations 100000`. A backup reads the documents in the order of the log,
+// where their operations are mixed.
+await check("A database shrinks after a move", async (ask) => {
+  const given = (name, usual) => {
+    const at = process.argv.indexOf(name);
+    return at < 0 ? usual : Number(process.argv[at + 1]);
+  };
+  const operations = given("--operations", 10_000);
+  const documents = given("--documents", 10);
+  const found = JSON.parse(await ask(`shrink/${operations}/${documents}`));
+  assert(found.moved > operations * 0.89, JSON.stringify(found));
+  assert(found.after < found.before * 0.2, JSON.stringify(found));
+  const began = performance.now();
+  assert.equal(JSON.parse(await ask("backup")), operations);
+  found.backup = Math.round(performance.now() - began) + " ms";
+  return JSON.stringify(found);
+});
 if (failures.length) throw Error(`Failed: ${failures.join(", ")}`);

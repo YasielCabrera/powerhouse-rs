@@ -28,6 +28,7 @@ mod renown;
 mod reports;
 #[cfg(feature = "native")]
 mod requests;
+mod segments;
 #[cfg(feature = "native")]
 mod server;
 mod services;

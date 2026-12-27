@@ -6,14 +6,19 @@ mod common;
 
 use ph_reactor::{Action, Creation, DocumentKey, Reactor, Registry};
 use ph_runtime::{AppKey, Config, Parts, Runtime};
-use ph_store::{Commit, Store};
+use ph_store::{
+    Append, Commit, Store, Stream,
+    segments::{Files, Segments},
+};
 use ph_store_object::{DurableObjectStorage, ObjectStore, Rows};
 use serde_json::json;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
     fmt::Display,
+    ops::Range,
     rc::Rc,
-    sync::{Arc, Once},
+    sync::{Arc, Mutex, Once},
 };
 use wasm_bindgen::prelude::*;
 
@@ -27,10 +32,69 @@ fn failed(e: impl Display) -> JsError {
 }
 type Result<T> = std::result::Result<T, JsError>;
 
+/// An operation as large as a signed edit, whose signature nobody can compress.
+fn signed(n: u32, documents: u32) -> Append {
+    let mut seed = u64::from(n) + 1;
+    let mut random = |count: usize| {
+        let next = std::iter::repeat_with(|| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            format!("{:08x}", seed >> 32)
+        });
+        next.take(count).collect::<String>()
+    };
+    Append {
+        stream: Stream::new(format!("document-{}", n % documents), "main", "global"),
+        index: u64::from(n / documents),
+        operation_id: random(5),
+        payload: json!({
+            "action": {
+                "id": random(4), "type": "SET_GOAL", "scope": "global",
+                "timestampUtcMs": "2026-12-01T10:00:00.000Z",
+                "input": {"goal": format!("The goal number {n} of this document")},
+                "context": {"signer": {
+                    "user": {"address": "0x0000000000000000000000000000000000000000", "chainId": 1},
+                    "app": {"name": "Connect", "key": "did:key:zDnaeexampleexampleexampleexampleexample"},
+                    "signatures": [["1796119200", "did:key:zDnaeexample", random(8), random(8), random(32)]],
+                }},
+            },
+            "index": n / documents, "skip": 0, "hash": random(5),
+            "timestampUtcMs": "2026-12-01T10:00:00.000Z",
+        }),
+        source_peer: None,
+    }
+}
+/// A bucket in memory.
+#[derive(Default)]
+struct Folder(Mutex<BTreeMap<String, Vec<u8>>>);
+#[async_trait::async_trait]
+impl Files for Folder {
+    async fn write(&self, name: &str, bytes: Vec<u8>) -> ph_store::Result<()> {
+        self.0.lock().unwrap().insert(name.into(), bytes);
+        Ok(())
+    }
+    async fn read(&self, name: &str, part: Range<u64>) -> ph_store::Result<Option<Vec<u8>>> {
+        let files = self.0.lock().unwrap();
+        let part = part.start as usize..part.end as usize;
+        Ok(files.get(name).map(|file| file[part].to_vec()))
+    }
+    async fn remove(&self, name: &str) -> ph_store::Result<()> {
+        self.0.lock().unwrap().remove(name);
+        Ok(())
+    }
+    async fn list(&self, prefix: &str) -> ph_store::Result<Vec<String>> {
+        let files = self.0.lock().unwrap();
+        let names = files.keys().filter(|name| name.starts_with(prefix));
+        Ok(names.cloned().collect())
+    }
+}
+
 #[wasm_bindgen]
 pub struct Checks {
+    storage: JsValue,
     store: Arc<ObjectStore>,
     commits: Rc<Cell<u32>>,
+    /// The store with segments.
+    moved: RefCell<Option<Arc<ObjectStore>>>,
 }
 impl Checks {
     fn rows(&self) -> Rows {
@@ -64,8 +128,10 @@ impl Checks {
         static HOOK: Once = Once::new();
         HOOK.call_once(|| std::panic::set_hook(Box::new(|info| error(&info.to_string()))));
         Ok(Checks {
+            storage: storage.clone(),
             store: Arc::new(ph_store_object::open(storage).map_err(failed)?),
             commits: Rc::default(),
+            moved: RefCell::default(),
         })
     }
     pub async fn contract(&self) -> Result<()> {
@@ -166,6 +232,64 @@ impl Checks {
         let parts = Parts::in_store(self.store.clone(), key, None, Registry::new(), settings);
         let error = parts.await.err();
         Ok(error.map(|e| format!("{e:#}")).unwrap_or_default())
+    }
+    /// Write so many operations, move nine of ten into segments, and tell how
+    /// large the database was before and after, as JSON.
+    pub async fn shrink(&self, operations: u32, documents: u32) -> Result<String> {
+        const EACH: u32 = 500;
+        let store = self.store.clone();
+        for from in (0..operations).step_by(EACH as usize) {
+            let fill = |batch: &mut Commit| {
+                for n in from..from + EACH {
+                    batch.append(signed(n, documents));
+                }
+            };
+            self.commit(fill).await?;
+        }
+        let full = store.sql().size();
+        let files = Arc::new(Folder::default());
+        let store = ph_store_object::open(self.storage.clone().unchecked_into());
+        let store = store.map_err(failed)?.with_files(files.clone());
+        let (before, mut moved) = (store.sql().rows(), 0);
+        let through = u64::from(operations / 10 * 9);
+        for document in 0..documents {
+            let id = format!("document-{document}");
+            loop {
+                match store.move_out(&id, "main", through, 1).await {
+                    Ok(0) => break,
+                    Ok(count) => moved += count,
+                    Err(error) => return Err(failed(error)),
+                }
+            }
+        }
+        let rows = store.sql().rows();
+        let sizes = files.0.lock().map_err(failed)?;
+        let sizes: Vec<_> = sizes.values().map(Vec::len).collect();
+        let found = json!({
+            "moved": moved,
+            "before": full,
+            "after": store.sql().size(),
+            "files": sizes.len(),
+            "bytes": sizes.iter().sum::<usize>(),
+            "read": rows.read - before.read,
+            "written": rows.written - before.written,
+        });
+        self.moved.replace(Some(Arc::new(store)));
+        Ok(found.to_string())
+    }
+    /// Read the whole log after [`Checks::shrink`], and count its operations.
+    pub async fn backup(&self) -> Result<u32> {
+        let store = self.moved.borrow().clone();
+        let store = store.ok_or_else(|| failed("nothing moved"))?;
+        let mut export = store.begin_export().await.map_err(failed)?;
+        let mut count = 0;
+        loop {
+            let page = export.next().await.map_err(failed)?;
+            count += page.lines.len() as u32;
+            if page.head.is_some() {
+                return Ok(count);
+            }
+        }
     }
     /// The rows that one signed edit of a document reads and writes, as JSON.
     pub async fn edit(&self, edits: u32) -> Result<String> {

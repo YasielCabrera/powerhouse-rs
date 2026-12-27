@@ -104,6 +104,8 @@ export class Switchboard extends DurableObject {
         files: env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name),
         uploads:
           env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name, "packages"),
+        segments:
+          env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name, "segments"),
         renewed: false,
         ...crashes.get(name),
       };

@@ -91,13 +91,13 @@ export class Files {
     this.#bucket = bucket;
     this.#prefix = `${folder}/${id}/`;
   }
-  /** Stores a whole file under its digest, which R2 checks. */
-  async put(sha256, bytes) {
-    await this.#bucket.put(this.#prefix + sha256, bytes, { sha256 });
+  /** Stores a whole file under its digest, or another name. R2 checks it. */
+  async put(sha256, bytes, name = sha256) {
+    await this.#bucket.put(this.#prefix + name, bytes, { sha256 });
   }
-  /** The bytes of a file, or null. */
-  async read(name) {
-    const found = await this.#bucket.get(this.#prefix + name);
+  /** The bytes of a file, or `length` of them, or null. */
+  async read(name, offset, length) {
+    const found = await this.open(name, offset, length);
     return found && new Uint8Array(await found.arrayBuffer());
   }
   /** R2 refuses a file with another digest than `sha256`. */
@@ -114,6 +114,18 @@ export class Files {
   }
   async remove(name) {
     await this.#bucket.delete(this.#prefix + name);
+  }
+  /** Up to 1,000 names that begin like this. */
+  async names(beginning) {
+    const prefix = this.#prefix + beginning;
+    // R2 can give fewer than there are, or even none.
+    for (let cursor; ;) {
+      const page = await this.#bucket.list({ prefix, cursor });
+      const names = page.objects.map(({ key }) => key);
+      if (names.length || !page.truncated)
+        return names.map((name) => name.slice(this.#prefix.length));
+      cursor = page.cursor;
+    }
   }
   /** A page of pairs with the name and the time of each file. */
   async list(cursor) {
