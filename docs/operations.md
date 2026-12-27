@@ -525,9 +525,11 @@ A `ph-rs` command accepts only the runtime options that it uses, before or after
 | --- | --- |
 | `switchboard` | All options except `--branch` |
 | `run`, `dev` | As `switchboard`, without `--config` and `--switchboard-config`. The host file has these settings |
-| `doctor`, `document import`, `backup`, `channels`, `rebuild`, `compact`, `processors` | The settings file, `--data-dir`, `--postgres-env`, `--hypercore`, `--memory`, and `--package`, `--examples` and `--no-examples` for the models |
+| `backup` | The options of `doctor`, or `--url` and `--token-env` for a server that runs |
+| `doctor`, `document import`, `channels`, `rebuild`, `compact`, `processors` | The settings file, `--data-dir`, `--postgres-env`, `--hypercore`, `--memory`, and `--package`, `--examples` and `--no-examples` for the models |
 | The other `document` commands, `drive`, `sync` | The same options and `--branch` |
-| `restore`, `hypercore import`, `import-server` | The options of `doctor` without `--memory` |
+| `restore` | The options of `doctor` without `--memory`, or `--url` and `--token-env` for a [new Worker](worker.md#restore-into-a-worker) |
+| `hypercore import`, `import-server` | The options of `doctor` without `--memory` |
 | `hypercore check` | The settings file, the model options, `--data-dir` and `--memory` |
 | `models`, `model inspect`, `bindings`, `cases` | The settings file and the model options |
 | `keyframes` | The settings file, `--data-dir`, `--url` and `--token-env` |
@@ -2421,8 +2423,26 @@ Both commands read and write the store in parts, so their memory does not grow w
 | A folder that an earlier version of `ph-rs` wrote, with `manifest.json` and `store.json`. This needs memory for the whole store | In the folder |
 | Only the file `store.jsonl.gz` | Not in it |
 | The SQLite file of a [Worker](worker.md), from `cf durable-objects export`, or `reactor.sqlite3` of a stopped server | Not in it |
+| A folder with `store.jsonl.gz` or, for the SQLite file, `store.sqlite3` | In the folder `attachments` beside it, also with [the names of a Worker](worker.md#the-attachments-of-a-moved-store) |
 
 If the input has no attachments, `restore` looks for each file in the place that the new settings name. `missingAttachments` in its answer counts the ones that are not there. The store works without them, and only their downloads fail. Copy them from the earlier folder or bucket to the same names, `content/`, the first two characters of the digest, `/` and the digest.
+
+### Back up a server that runs
+
+With `--url`, `ph-rs backup` reads the store of a running server and writes one file. The server needs no stop, and the archive is the state of one moment. The account of the token must be one of `authorization.admins`.
+
+```sh
+export TOKEN=$(ph-rs access-token --expiry 1h)
+ph-rs backup ./store.jsonl.gz --url https://documents.example.org --token-env TOKEN
+```
+
+The file has no attachments, and the command says how many there are and where. For a native server, copy its attachment folder, which is `attachments` in the data directory unless the settings name another, as `attachments` beside the file. Then `restore` reads the folder that has both, as it reads a snapshot. The log of the server names the account of everybody who took an archive.
+
+- Only one archive is read at a time. Another request gets status 503 and `SERVER_BUSY`.
+- With PostgreSQL, the archive keeps one transaction and one connection open until its end. The server ends it if the client reads nothing for a minute.
+- `ph-rs restore --url` fills only a new [Worker](worker.md#back-up-and-move-a-store). For a native server, stop it and restore on its computer.
+
+Behind the command is the route `/operator/archive`. `GET` gives the archive. `PUT` takes parts of one, with the query parameters `position`, the number of lines before the part, and `digest`, the digest of these lines. The answer has the same two values for the next part, and `head` after the last one. A request without a body only asks for them. **To a new Worker, the first such request already means that an archive comes**, and it then waits for one.
 
 ### Change a group
 

@@ -24,11 +24,15 @@ mod packages;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod rest;
 #[cfg(target_arch = "wasm32")]
+mod restore;
+#[cfg(target_arch = "wasm32")]
 mod server;
 #[cfg(target_arch = "wasm32")]
 mod sockets;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod work;
 
+#[cfg(target_arch = "wasm32")]
+pub use restore::Restore;
 #[cfg(target_arch = "wasm32")]
 pub use server::Server;

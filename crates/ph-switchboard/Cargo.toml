@@ -34,7 +34,7 @@ ph-sync-graphql = { path = "../ph-sync-graphql" }
 ph-extensions = { path = "../ph-extensions", default-features = false }
 ph-host = { path = "../ph-host", default-features = false }
 ph-api = { path = "../ph-api", default-features = false }
-ph-store = { path = "../ph-store" }
+ph-store = { path = "../ph-store", features = ["archive"] }
 ph-attachments = { path = "../ph-attachments", default-features = false, features = ["routes"] }
 ph-packages = { path = "../ph-packages" }
 ph-identity = { path = "../ph-identity" }

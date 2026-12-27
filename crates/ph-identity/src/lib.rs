@@ -51,7 +51,7 @@ pub use delegation::{Delegation, delegation_binding, verify_delegated_action, ve
 pub use http::RenownClient;
 pub use key::AppKey;
 pub use proof::{verify_credential, verify_issued_credential};
-pub use records::{Records, store_account, stored_account};
+pub use records::{Records, foreign_account, store_account, stored_account};
 #[cfg(not(target_arch = "wasm32"))]
 pub use records::{copy_identity, has_identity, take_over};
 pub use renown::{

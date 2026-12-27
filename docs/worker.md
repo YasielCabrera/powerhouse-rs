@@ -206,7 +206,7 @@ The bytes of a file are in an R2 bucket, and everything else about it is in the 
 - The attachment client of TypeScript downloads with signed links. As on a native server, these need the secret `PH_ATTACHMENT_URL_SIGNING_SECRET`.
 - **The bytes of a removed file stay for 35 days**, because you can take the database of an object back to any moment of the last 30 days. Then its files are still there. Once a day the server compares the bucket with its database and deletes files that are older than 35 days and that it does not know.
 - **The erasure of a document deletes its files at once**, if no other document uses them. If you take the database back to a moment [before the erasure](#analytics-privacy-and-the-ai-gateway), the document returns without these files. Erase it again.
-- Each object has its own folders in the bucket, `files/<id of the object>/` and `packages/<id of the object>/`, so several can share one. Do not write into these folders, and set no lifecycle rule for them.
+- Each object has its own folders in the bucket, `files/<id of the object>/` and `packages/<id of the object>/`, so several can share one. Write into these folders only to [move a store](#the-attachments-of-a-moved-store), and set no lifecycle rule for them.
 
 ### Analytics, privacy and the AI gateway
 
@@ -463,13 +463,59 @@ A package that cannot start does not stop the server or other packages. **`/read
 - A processor or a job starts when its work is due, in the time of [the alarm](#the-alarm). A job keeps its next time in the database, so a restart does not run it again.
 - [A subscription of a package](#subscriptions-while-the-object-sleeps) cannot begin again. It ends with an error if its isolate or the object ends, and the client has to subscribe again.
 
+## Back up and move a store
+
+`ph-rs backup` and `ph-rs restore` copy the whole store of a server that runs, over the network. The same archive goes into a Worker and into a [native server](operations.md#backup-and-recovery-drill), and the documents keep their history, signatures and permissions. Only an account in `ADMINS` or `authorization.admins` can do this. `ph-rs access-token` prints a token of your account.
+
+```sh
+export TOKEN=$(ph-rs access-token --expiry 1h)
+ph-rs backup ./store.jsonl.gz --url https://documents.example.org --token-env TOKEN
+```
+
+**Treat the file like a password.** It has the documents, the permissions, the sessions and the accepted credentials of the server, and its secrets in encrypted form. Only your user can read it. The two keys, `PH_RENOWN_PRIVATE_KEY` and `PH_WORKFLOWS_SECRETS_MASTER_KEY`, are not in it. Save them apart. Without the second one, nobody can decrypt the secrets.
+
+- The server goes on meanwhile. An edit is complete in the archive or not in it. Only one archive is read at a time, and it ends early if the client reads nothing for a minute.
+- If somebody erases a document meanwhile, the archive can end early, and the command tells you to run it again. An archive never has a document whose erasure was done before its end.
+- The platform permits 5 minutes of computing for one request. On a laptop, 40,000 operations with 49 MB took 2 seconds. For a store of several gigabytes, use `cf durable-objects export` instead, which writes the database as one file. `restore` reads that file too.
+
+### Restore into a Worker
+
+1. Deploy the Worker with the same models, and with a new [`PH_SWITCHBOARD_NAME`](#settings-and-secrets) if the old one has data. Nobody may use it yet, and you install [packages](#install-a-package) only after the restore. **The server never replaces a store with data.**
+2. Set `PH_WORKFLOWS_SECRETS_MASTER_KEY` to the key of the old server. To keep its identity, set `PH_RENOWN_PRIVATE_KEY` too, and stop the old server for good. Two servers must never write with one key. With another key, the account of the old server is left out, because it signs in only the old key.
+3. Run the command. The input can be anything that [`restore`](operations.md#backup-and-recovery-drill) reads, also the folder of a native backup.
+
+```sh
+ph-rs restore ./store.jsonl.gz --url https://new.example.org --token-env TOKEN
+```
+
+The command first checks the whole archive on your computer. Then it sends it in parts, because the platform refuses a request above 100 MB. The command ends when the server answers `/ready`.
+
+**Until the archive is complete, the server does nothing else.** It runs no job, talks to no peer, and answers everything except `/health` with status 503 and `RESTORE_NOT_COMPLETE`. If the command stops, run it again. It goes on where it was, or begins again if you give it another archive. This waiting does not end by itself: to use an empty server instead, choose another `PH_SWITCHBOARD_NAME`.
+
+The command does not replay the history, as a restore into a native server does. To check an archive like this first, restore it into an empty data directory with `ph-rs restore --data-dir`.
+
+### The attachments of a moved store
+
+The files of the attachments are not in the archive. Both commands say how many there are, and print the folder of the server in the bucket, `files/<id of the object>/`. Copy them with a tool for R2, such as `rclone`:
+
+| From | To | Copy |
+| --- | --- | --- |
+| A Worker | A native server | Everything in `files/<id>/` into a folder `attachments` beside `store.jsonl.gz`. Then run `ph-rs restore` with the folder that has both. It checks each file and gives it the name of its content. The file of `cf durable-objects export` works too, as `store.sqlite3` in that folder |
+| A native server | A Worker | The contents of the folder `attachments` of the backup, which are in `content/`, into `files/<id>/` |
+| A native server with S3 | A Worker or a native server | The same, from the bucket: everything below its prefix. The names there have the form `ab/cd/abcdef...` |
+| A Worker | Another Worker | Everything in `files/<old id>/` into `files/<new id>/` |
+
+The server works without them, and only their downloads fail until you have copied them, or until somebody uploads the same file again.
+
+**The files of [installed packages](#install-a-package) are not in the archive either.** They are in `packages/<id>/` in the bucket. For another Worker, copy them into its folder `packages/<id>/`, or install the packages again after the restore. Until its files are there, a package does not start, and its documents can only be read. The server looks for them again by itself, with pauses that grow. A native server takes packages from its own [settings](packages.md).
+
 ## What does not work yet
 
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The Connect site.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
 - Code of packages that needs Node or [tables](packages.md#store-tables), plugins, and models that cannot run in QuickJS.
-- Commands of `ph-rs` that open a data directory, and with them `ph-rs backup`. A native server can take over the store of a Worker, because [`ph-rs restore`](operations.md#backup-and-recovery-drill) reads the exported database.
+- Commands of `ph-rs` that open a data directory, such as `doctor`, `rebuild` and `compact`. [Move the store to your computer](#back-up-and-move-a-store) for them.
 
 ## Size and speed
 
@@ -501,6 +547,7 @@ These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd`
 | Growth of the database | About 3 KB for each edit |
 | A push of 47 MB with 50,000 signed edits of a TypeScript peer | The answer comes after 51 s, and all edits are there after 191 s. The program has 32 MB of memory. For each edit the database writes 4 rows and reads 8 |
 | Highest memory of the program for one edit | A text of 3.9 MB: 78 MB. 150,000 small numbers: 71 MB. 14,000 small objects: 75 MB. 2,000 actions: 57 MB |
+| A [restore](#back-up-and-move-a-store) and a backup of 40,000 operations, 49 MB | 3 s and 2 s on a Linux laptop. The program has 13 MB of memory after each |
 | Highest memory for ten edits of 3.9 MB at once | 75 to 82 MB. One or two get their answer, and the others 503 |
 
 Measure them again with `node crates/ph-worker/tests/edit.mjs 1000`, `node crates/ph-worker/tests/large.mjs`, `node crates/ph-worker/tests/memory.mjs` and `node crates/ph-worker/tests/push.mjs 50000 960`. The nightly workflow has the size, the times and the rows in the summary of each run.
@@ -536,6 +583,7 @@ The other tests look inside the object:
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
 - [workflows.mjs](../crates/ph-worker/tests/workflows.mjs) runs a schedule without a request, a run with a delay over five kills, the page of an approval after a sleep, and requests that wait for their run. Some of these tests run with a faster clock.
 - [pieces.mjs](../crates/ph-worker/tests/pieces.mjs) runs a trigger that polls over a sleep and kills, and ends the object during calls with an effect outside. [Another script](../interop/pieces.mjs) runs [published pieces](packages.md#pieces-in-a-worker). It needs the network, so CI does not run it.
+- [archive.mjs](../crates/ph-worker/tests/archive.mjs) moves a store from a native server into an object and back, and compares every line. Kills, lost answers and wrong archives come in between.
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
 - [push.mjs](../crates/ph-worker/tests/push.mjs) sends a large push from a TypeScript peer, ends the object in the middle of it and after its answer, and sends ten large pushes at once. Give it the number of edits and the size of each one for more than its 3 MB.
 - [memory.mjs](../crates/ph-worker/tests/memory.mjs) sends the largest edits that are allowed, larger ones, and many at once. The program must stay below 90 MB. It also checks that a full object starts again, but not under an open WebSocket or an answer that a client reads slowly.

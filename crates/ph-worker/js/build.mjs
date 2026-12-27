@@ -46,7 +46,7 @@ export function instance(program, abort) {
   const module = { exports: {} };
   ${body}
   const exports = module.exports.initSync({ module: program });
-  return { Server: module.exports.Server, exports };
+  return { ...module.exports, exports };
 }
 `,
   );

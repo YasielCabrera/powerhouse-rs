@@ -2,7 +2,7 @@
 #[cfg(feature = "native")]
 use crate::requests::{Calls, Requests};
 use crate::{
-    Attachments, Config, Scope, background,
+    Attachments, Config, Scope, archive, background,
     config::AccessMode,
     exports::{self, Export, Started},
     failures::Failures,
@@ -88,6 +88,7 @@ impl Services<'_> {
             recovery,
             reports,
             notice,
+            platform,
             setup,
         } = parts;
         ensure!(
@@ -124,6 +125,7 @@ impl Services<'_> {
             recovery,
             reports: reports.clone(),
             notice,
+            platform,
             connects: true,
             #[cfg(feature = "native")]
             files: false,
@@ -821,6 +823,12 @@ impl Installation {
         if let Some(hooks) = workflow_routes {
             router = router.merge(hooks);
         }
+        let identity = runtime.key.did();
+        router = router.merge(archive::router(
+            host.clone(),
+            identity,
+            place.platform.clone(),
+        ));
         if let Some(uploads) = runtime.manager.uploads() {
             router = router.merge(uploads::router(host.clone(), uploads.clone()));
         }

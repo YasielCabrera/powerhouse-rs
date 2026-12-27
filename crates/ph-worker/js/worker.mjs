@@ -38,6 +38,10 @@ export class Switchboard extends DurableObject {
   /** The program and its raw functions, for a class that extends this one. */
   server;
   exports;
+  /** Takes the place of the server while an archive fills the store. */
+  restore;
+  /** The work that runs now, for the next start after a crash. */
+  #current;
   /** Runs the models in JavaScript. */
   engines = new Engines(quickjs);
   /** After a start that failed, in milliseconds. */
@@ -51,69 +55,89 @@ export class Switchboard extends DurableObject {
 
   constructor(ctx, env) {
     super(ctx, env);
+    // The platform answers the ping of a client, so the object can sleep on.
+    ctx.setWebSocketAutoResponse(
+      new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'),
+    );
+    ctx.blockConcurrencyWhile(() => this.#open());
+  }
+
+  /** Starts the program on the store of this object. */
+  async #open() {
+    const { ctx, env } = this;
     const name = ctx.id.toString();
-    let work;
     // Waiting requests then fail at once, and the next one starts a new object.
     const abort = (reason) => {
       log.error(`The server ended: ${reason}`);
       // The errors that follow the first one are only its result.
       if (!crashes.has(name))
-        crashes.set(name, { crash: String(reason), work });
+        crashes.set(name, { crash: String(reason), work: this.#current });
       ctx.abort(reason);
     };
-    // The platform answers the ping of a client, so the object can sleep on.
-    ctx.setWebSocketAutoResponse(
-      new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'),
-    );
-    ctx.blockConcurrencyWhile(async () => {
-      const alarm = await ctx.storage.getAlarm();
+    const alarm = await ctx.storage.getAlarm();
+    try {
+      // Objects of one class can share an isolate, and a task of one must
+      // never use the storage of another. So each has its own instance.
+      const { Server, Restore, exports } = instance(module, abort);
+      this.exports = exports;
+      const settings = JSON.stringify(env.PH_CONFIG ?? {});
+      const host = {
+        sockets: ctx
+          .getWebSockets()
+          .filter((socket) => socket.readyState === WebSocket.OPEN)
+          .map((socket) => [ctx.getTags(socket)[0], socket]),
+        accept(name) {
+          const pair = new WebSocketPair();
+          ctx.acceptWebSocket(pair[1], [name]);
+          return [pair[0], pair[1]];
+        },
+        abort,
+        restart: () => ctx.abort("the server starts again for an archive"),
+        name,
+        // The program must not wait for a call that comes back into it.
+        wake: () => this.#work(),
+        quickjs: this.engines,
+        isolates: env.LOADER && new Isolates(env.LOADER, this.#network(name)),
+        packages: await this.packages(),
+        runs: (now) => (this.#current = now),
+        alarm: alarm ?? undefined,
+        files: env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name),
+        uploads:
+          env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name, "packages"),
+        renewed: false,
+        ...crashes.get(name),
+      };
+      crashes.delete(name);
+      const storage = this.storage(ctx.storage);
+      const start = (kind) => kind.open(storage, settings, env, host);
+      this.restore = undefined;
       try {
-        // Objects of one class can share an isolate, and a task of one must
-        // never use the storage of another. So each has its own instance.
-        const { Server, exports } = instance(module, abort);
-        this.exports = exports;
-        const settings = JSON.stringify(env.PH_CONFIG ?? {});
-        const host = {
-          sockets: ctx
-            .getWebSockets()
-            .filter((socket) => socket.readyState === WebSocket.OPEN)
-            .map((socket) => [ctx.getTags(socket)[0], socket]),
-          accept(name) {
-            const pair = new WebSocketPair();
-            ctx.acceptWebSocket(pair[1], [name]);
-            return [pair[0], pair[1]];
-          },
-          abort,
-          name,
-          // The program must not wait for a call that comes back into it.
-          wake: () => this.#work(),
-          quickjs: this.engines,
-          isolates: env.LOADER && new Isolates(env.LOADER, this.#network(name)),
-          packages: await this.packages(),
-          runs: (now) => (work = now),
-          alarm: alarm ?? undefined,
-          files: env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name),
-          uploads:
-            env.PH_ATTACHMENTS &&
-            new Files(env.PH_ATTACHMENTS, name, "packages"),
-          renewed: false,
-          ...crashes.get(name),
-        };
-        crashes.delete(name);
-        const storage = this.storage(ctx.storage);
-        this.server = await Server.open(storage, settings, env, host);
+        this.server = await start(Server);
         this.#most = Math.max(FULL_MEMORY, this.#memory() + GROWTH);
       } catch (error) {
-        log.error(`The server did not start: ${error?.message ?? error}`);
-        // The platform gives up an alarm after some errors. The work must go on
-        // when somebody has corrected the settings.
-        if (alarm !== null) {
-          await ctx.storage.setAlarm(Date.now() + this.pause);
-          await ctx.storage.sync();
-        }
-        throw Error([NOT_STARTED, ...(error?.missing ?? [])].join(" "));
+        if (!error?.unfinished) throw error;
+        this.restore = await start(Restore);
       }
-    });
+    } catch (error) {
+      log.error(`The server did not start: ${error?.message ?? error}`);
+      // The platform gives up an alarm after some errors. The work must go on
+      // when somebody has corrected the settings.
+      if (alarm !== null) {
+        await ctx.storage.setAlarm(Date.now() + this.pause);
+        await ctx.storage.sync();
+      }
+      throw Error([NOT_STARTED, ...(error?.missing ?? [])].join(" "));
+    }
+  }
+
+  /** Whether the object still waits for its archive. The first call after the
+   * end of the archive starts the server. */
+  async #restores() {
+    if (this.restore?.ended())
+      await this.ctx.blockConcurrencyWhile(async () => {
+        if (this.restore) await this.#open();
+      });
+    return this.restore !== undefined;
   }
 
   /**
@@ -174,6 +198,8 @@ export class Switchboard extends DurableObject {
 
   /** Ends the object if it holds too much memory. The next call starts it. */
   async #renew() {
+    // An object that restores an archive needs little memory for each part.
+    if (this.restore) return;
     if (this.#memory() <= this.#most || !this.#idle()) return;
     // The next program must find everything, also the alarm. And the last bytes
     // of an answer can still be on their way. A call that comes meanwhile does
@@ -210,17 +236,27 @@ export class Switchboard extends DurableObject {
 
   /** The platform calls this, also when no request comes. */
   async alarm(info) {
+    if (await this.#restores()) return;
     await this.#during(() => this.server.alarm(info?.scheduledTime));
     this.#rest();
   }
 
   async fetch(request) {
+    if (await this.#restores()) {
+      // The server can take its place before the end of this call.
+      const { restore } = this;
+      const answer = await restore.fetch(request);
+      // The server has work to do, also if nobody asks it.
+      if (restore.ended()) await this.ctx.storage.setAlarm(Date.now() + 1000);
+      return answer;
+    }
     const answer = await this.#during(() => this.server.fetch(request));
     this.#work();
     return this.#sending(answer, request.method);
   }
 
   async webSocketMessage(socket, message) {
+    if (await this.#restores()) return socket.close(1012);
     // The object sleeps only after the end of this.
     const [name] = this.ctx.getTags(socket);
     await this.#during(() => this.server.message(name, message));
@@ -240,7 +276,7 @@ export class Switchboard extends DurableObject {
   }
 
   webSocketError(socket) {
-    this.server.closed(this.ctx.getTags(socket)[0]);
+    this.server?.closed(this.ctx.getTags(socket)[0]);
     this.ctx.waitUntil(this.#renew());
   }
 }

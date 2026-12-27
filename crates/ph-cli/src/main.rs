@@ -35,6 +35,7 @@ mod scaffold;
 mod sdk;
 mod server_import;
 mod shared;
+mod transfer;
 mod typescript_store;
 mod upload;
 mod watch;
@@ -267,11 +268,13 @@ enum Command {
     #[command(args = uses(shared::REMOTE))]
     Mcp,
     /// Save the store at one moment and its attachments in a new folder. Keys stay separate.
-    #[command(args = uses(shared::RUNTIME))]
+    /// With --url, save the store of a running server in a new file.
+    #[command(args = uses(shared::SAVED))]
     Backup { path: PathBuf },
     /// Restore a backup, an archive or the database file of a Durable Object into an empty
-    /// store, after checking integrity and required models.
-    #[command(args = uses(shared::PERSISTENT))]
+    /// store, after checking integrity and required models. With --url, fill a new server in a
+    /// Durable Object. Run the command again to go on after a stop.
+    #[command(args = uses(shared::RESTORED))]
     Restore { path: PathBuf },
     /// Sync a collection in both directions and report the durable positions.
     #[command(args = uses(shared::DOCUMENTS))]
@@ -751,6 +754,11 @@ async fn execute(options: Options) -> Result<()> {
     if let Some(server) = online::Server::selected(&options.shared)? {
         if let Command::Identity(command) = &options.command {
             return print(&command.online(&server, &options.config()?.node).await?);
+        }
+        match &options.command {
+            Command::Backup { path } => return print(&transfer::save(server, path).await?),
+            Command::Restore { path } => return print(&transfer::restore(server, path).await?),
+            _ => {}
         }
         let run = online::run(&server, options.command, &options.shared.branch);
         return print(&run.await?);

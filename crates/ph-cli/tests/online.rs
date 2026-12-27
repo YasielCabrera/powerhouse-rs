@@ -749,3 +749,59 @@ fn an_account_in_a_variable_stops_a_change_before_it_begins() {
     assert_eq!(fs::read(folder.join("data/app-key.der")).unwrap(), key);
     assert!(!folder.join("data/wallet.json").exists());
 }
+
+#[test]
+fn a_backup_of_a_running_server_restores_into_another_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let server = Server::start(folder, private(folder));
+    let token = Server::token(folder);
+    let there = ["--url", &server.url, "--token-env", TOKEN];
+    let run = |args: &[&str]| {
+        let mut command = command(folder, args);
+        command.env(TOKEN, &token);
+        command
+    };
+    let create = ["document", "create", "lab/sprint", "Kept"];
+    json(&mut run(&[&create[..], &there].concat()));
+
+    let saved = json(&mut run(
+        &[&["backup", "store.jsonl.gz"][..], &there].concat()
+    ));
+    assert!(saved["operations"].as_u64().unwrap() > 0, "{saved}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = fs::metadata(folder.join("store.jsonl.gz")).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    }
+    let refused = |args: &[&str], reason: &str| {
+        let text = error(&run(args).output().unwrap());
+        assert!(text.contains(reason), "{text}");
+        assert!(!text.contains(&token[7..]), "{text}");
+    };
+    // It overwrites nothing, neither a file nor the store of a server.
+    refused(
+        &[&["backup", "store.jsonl.gz"][..], &there].concat(),
+        "exists",
+    );
+    refused(
+        &[&["restore", "store.jsonl.gz"][..], &there].concat(),
+        "Stop it",
+    );
+    refused(&["backup", "other", "--url", &server.url], "--token-env");
+    let nobody = ["restore", "store.jsonl.gz", "--url", "http://127.0.0.1:1"];
+    refused(&nobody, "no answer from http://127.0.0.1:1");
+    assert!(!folder.join("other").exists());
+
+    let restore = [
+        "restore",
+        "store.jsonl.gz",
+        "--data-dir",
+        "new",
+        "--examples",
+    ];
+    assert_eq!(json(&mut run(&restore))["head"], saved["head"]);
+    let list = ["document", "list", "--data-dir", "new"];
+    assert_eq!(json(&mut run(&list))[0]["name"], "Kept");
+}
