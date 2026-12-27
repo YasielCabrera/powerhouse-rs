@@ -3,7 +3,7 @@ use crate::{Config, services::Setup};
 use anyhow::{Context, Result};
 use ph_attachments::Service;
 use ph_connect::Bundle;
-use ph_extensions::{Background, PackageHost};
+use ph_extensions::{Background, Output, PackageHost};
 use ph_runtime::Runtime;
 use ph_secrets::{MASTER_ENV, MasterKey, Value, Vault};
 use ph_workflow::oauth::ClientSource;
@@ -80,6 +80,8 @@ pub struct Parts<'a> {
     pub notice: Option<ph_api::Notice>,
     /// For a host without a command line and without folders.
     pub platform: Option<crate::archive::Platform>,
+    /// Where the console of package code goes.
+    pub output: Output,
     pub(crate) setup: Vec<Setup>,
 }
 impl<'a> Parts<'a> {
@@ -98,6 +100,7 @@ impl<'a> Parts<'a> {
             reports: None,
             notice: None,
             platform: None,
+            output: Output::default(),
             setup: vec![],
         }
     }

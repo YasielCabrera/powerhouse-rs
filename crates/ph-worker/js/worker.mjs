@@ -199,8 +199,10 @@ export class Switchboard extends DurableObject {
   /** Ends the object if it holds too much memory. The next call starts it. */
   async #renew() {
     // An object that restores an archive needs little memory for each part.
-    if (this.restore) return;
-    if (this.#memory() <= this.#most || !this.#idle()) return;
+    if (this.restore || this.#memory() <= this.#most) return;
+    // The end of that rest comes here again.
+    this.server.hurry();
+    if (!this.#idle()) return;
     // The next program must find everything, also the alarm. And the last bytes
     // of an answer can still be on their way. A call that comes meanwhile does
     // all of this again at its end.

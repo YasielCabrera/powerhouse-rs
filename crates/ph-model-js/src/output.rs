@@ -34,7 +34,9 @@ pub enum Output {
     Log,
     /// The error stream of this process, without limits. For tests and tools.
     Print,
-    /// For code that has the credentials of somebody else.
+    /// Nothing of the console, but the log tells why the code ended.
+    Reasons,
+    /// Not even that. For code that has the credentials of somebody else.
     Discard,
 }
 
@@ -113,7 +115,7 @@ pub struct Forwarder {
 impl NodeOptions {
     pub fn stderr(&self) -> Stdio {
         match self.output {
-            Output::Discard => Stdio::null(),
+            Output::Reasons | Output::Discard => Stdio::null(),
             Output::Log | Output::Print => Stdio::piped(),
         }
     }

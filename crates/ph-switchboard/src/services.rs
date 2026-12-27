@@ -89,6 +89,7 @@ impl Services<'_> {
             reports,
             notice,
             platform,
+            output,
             setup,
         } = parts;
         ensure!(
@@ -134,6 +135,7 @@ impl Services<'_> {
             setup,
             javascript: NodeOptions {
                 timeout: config.server.answer_time(),
+                output,
                 ..Default::default()
             },
             metrics: reports.as_ref().and_then(Reports::counts),

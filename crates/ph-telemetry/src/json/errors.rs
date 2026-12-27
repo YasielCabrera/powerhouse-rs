@@ -8,6 +8,7 @@ use crate::{
 use anyhow::Result;
 use ph_http::{Body, Client, HeaderName, Options, Request, header};
 use ph_reactor::{Observation, Observer};
+use ph_rt::time::Instant;
 use serde_json::{Value as Json, json};
 use std::{
     sync::{
@@ -21,6 +22,8 @@ use uuid::Uuid;
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// So many events can wait for a service that does not answer.
 const WAITING: usize = 100;
+/// It gets no request for so long then.
+const PAUSE: Duration = Duration::from_secs(60);
 const AGENT: &str = concat!("powerhouse-rs/", env!("CARGO_PKG_VERSION"));
 
 pub struct Reporter {
@@ -31,6 +34,8 @@ pub struct Reporter {
     window: Mutex<Window>,
     waiting: Mutex<Vec<(Uuid, Json)>>,
     news: AtomicBool,
+    /// The end of the pause after an error.
+    pub(super) pause: Mutex<Option<Instant>>,
     trouble: Trouble,
 }
 impl std::fmt::Debug for Reporter {
@@ -51,6 +56,7 @@ impl Reporter {
             window: Mutex::new(Window::new()),
             waiting: Mutex::default(),
             news: AtomicBool::new(false),
+            pause: Mutex::default(),
             trouble: Trouble::new("the error report"),
         })
     }
@@ -105,15 +111,21 @@ impl Reporter {
     pub fn has_news(&self) -> bool {
         self.news.load(Ordering::Relaxed)
     }
-    /// Send the events. If the service does not answer, they wait for the next
-    /// call.
+    /// Send the events. If the service does not answer, they wait for the first
+    /// call after a pause.
     pub async fn send(&self) {
         self.news.store(false, Ordering::Relaxed);
+        if lock(&self.pause).is_some_and(|end| Instant::now() < end) {
+            return;
+        }
         let mut waiting = std::mem::take(&mut *lock(&self.waiting)).into_iter();
         while let Some((id, event)) = waiting.next() {
             if self.post(id, &event).await == Outcome::Later {
+                *lock(&self.pause) = Some(Instant::now() + PAUSE);
                 let rest = [(id, event)].into_iter().chain(waiting);
-                lock(&self.waiting).splice(..0, rest);
+                let mut waiting = lock(&self.waiting);
+                waiting.splice(..0, rest);
+                waiting.truncate(WAITING);
                 return;
             }
         }

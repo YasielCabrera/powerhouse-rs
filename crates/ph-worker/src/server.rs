@@ -21,6 +21,7 @@ use js_sys::{Array, Function, Reflect};
 use ph_api::Large;
 use ph_api::socket::{ByHost, Connection, Events};
 use ph_attachments::{Order, Report, Service};
+use ph_extensions::Output;
 use ph_rt::{
     duty::{Budget, Changes, Duty, Next},
     time::Instant,
@@ -32,7 +33,7 @@ use ph_store_object::{DurableObjectStorage, ObjectDatabase};
 use ph_switchboard::{
     Config, Embedded, Missing, Parts, Reports, Route, Services, Variables, archive::Platform,
 };
-use ph_wire::redact;
+use ph_wire::{redact, redact_entry};
 use send_wrapper::SendWrapper;
 use std::{
     cell::{Cell, RefCell},
@@ -212,10 +213,15 @@ impl Server {
             }
             Err(status) => status.into_response(),
         };
-        if !in_front {
-            tell(&method, &answer, began);
-        }
+        let route = answer.extensions().get::<Route>().cloned();
+        // It has the status that the client gets.
+        let tell = |status| {
+            if !in_front {
+                tell(&method, route.as_ref(), status, began);
+            }
+        };
         if !lasts(&answer) {
+            tell(answer.status());
             return exchange::outgoing(answer).await;
         }
         // The same rule as for the connections of the native server.
@@ -225,9 +231,11 @@ impl Server {
                 "TOO_MANY_STREAMS",
                 "The server has no place for another event stream or WebSocket.",
             );
+            tell(refused.status());
             return exchange::outgoing(refused).await;
         };
         if let Some(connection) = answer.extensions_mut().remove::<Connection>() {
+            tell(answer.status());
             let client = self.sockets.connect(connection, place);
             return exchange::upgraded(answer, &client);
         }
@@ -256,6 +264,7 @@ impl Server {
                 })
             }
         };
+        tell(answer.status());
         exchange::outgoing(answer).await
     }
 
@@ -280,6 +289,10 @@ impl Server {
             join_all(bodies).await;
             self.rounds().await;
         }
+    }
+    /// Write the counters now, and do not wait for a quiet moment.
+    pub fn hurry(&self) {
+        self.rest.hurry();
     }
     /// Whether nothing runs or waits that the end of the program would cut off,
     /// apart from the calls of the platform and its sockets.
@@ -387,10 +400,9 @@ impl Server {
 }
 /// One line for each request. The path can be the secret of a webhook, so the
 /// line has only the pattern of the route.
-pub(crate) fn tell(method: &str, answer: &Response, began: Instant) {
-    let route = answer.extensions().get::<Route>();
+pub(crate) fn tell(method: &str, route: Option<&Route>, status: StatusCode, began: Instant) {
     let route = route.map_or("(no route)", Route::pattern);
-    let status = answer.status().as_u16();
+    let status = status.as_u16();
     let ms = began.elapsed().as_millis() as u64;
     tracing::info!(target: "ph_worker::request", method, route, status, ms, "{method} {route} {status}");
 }
@@ -408,9 +420,21 @@ pub(crate) fn watched(host: Host) -> Arc<SendWrapper<Host>> {
     log::start();
     host
 }
+/// The error for the log. The name of a setting is no secret, and the operator
+/// needs it.
+fn public(error: &anyhow::Error) -> String {
+    const UNKNOWN: &str = "unknown field ";
+    let text = format!("{error:#}");
+    let name = text.split(UNKNOWN).nth(1).and_then(|t| t.split('`').nth(1));
+    let clean = redact_entry(&text);
+    match name {
+        Some(name) => clean.replacen(&format!("{UNKNOWN}…"), &format!("{UNKNOWN}`{name}`"), 1),
+        None => clean,
+    }
+}
 /// Why the object did not start.
 pub(crate) fn thrown(e: anyhow::Error) -> JsValue {
-    let error = js_sys::Error::new(&format!("{e:#}"));
+    let error = js_sys::Error::new(&public(&e));
     // These fail only for an object that is frozen.
     if let Some(Missing(names)) = e.downcast_ref() {
         let names = names.iter().map(|&name| JsValue::from(name));
@@ -499,10 +523,11 @@ pub(crate) fn deployment(settings: &str, bindings: SendWrapper<JsValue>) -> Resu
     }
     let config = settings.config;
     let account = read(ACCOUNT).filter(|text| !text.is_empty());
-    let account = account.map(|text| serde_json::from_str(&text));
+    // The error would quote the value.
     let account = account
-        .transpose()
-        .with_context(|| format!("{ACCOUNT} is not valid"))?;
+        .map(|text| serde_json::from_str(&text).ok())
+        .map(|account| account.with_context(|| format!("{ACCOUNT} is not a credential in JSON")))
+        .transpose()?;
     Ok(Deployment {
         key,
         account,
@@ -534,13 +559,19 @@ async fn open(
     reports.restore(vitals.totals());
     let last = match host.crash() {
         Some(reason) => {
+            // The next panic can come before the first rest of this program.
+            vitals.begin();
             reports.panicked(&reason);
+            reports.send_events().await;
             Ending::Crash {
                 reason,
                 work: host.work(),
             }
         }
-        None if was_cut(store.as_ref()).await? => Ending::Cut,
+        None if was_cut(store.as_ref()).await? => {
+            vitals.begin();
+            Ending::Cut
+        }
         None => Ending::Quiet,
     };
     let node = config.node.clone();
@@ -578,6 +609,7 @@ async fn open(
     });
     parts.step_limit = Some(STEP);
     parts.recovery = Some(RECOVERY);
+    parts.output = OUTPUT;
     parts.reports = Some(reports.clone());
     let full = store.clone();
     parts.notice = Some(Arc::new(move || {
@@ -630,6 +662,12 @@ async fn open(
         runtime,
     })
 }
+/// What a package prints can have a secret, and everybody with access to the
+/// platform reads the log. The tests need it.
+const OUTPUT: Output = match cfg!(feature = "examples") {
+    true => Output::Log,
+    false => Output::Reasons,
+};
 /// How many documents keep their parents and permissions in memory, in each of
 /// three caches. A document with one owner needs less than one kilobyte.
 const ACCESS: usize = 4096;

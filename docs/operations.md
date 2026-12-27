@@ -1145,6 +1145,7 @@ The log has what package code writes to its console, line by line:
 - A line has at most 8 KiB. Colors and control characters are removed, and values from `extensionEnvironment` are replaced with their names.
 - A process can write 500 lines at once and then 100 lines per second. The log reports once that a part is missing. The package never waits for the log.
 - Output of workflow pieces is not in the log, because a piece has the credentials of a connection.
+- [In a Worker](worker.md#code-of-packages), the log has no output of packages at all.
 
 ### Limit the network of a package
 

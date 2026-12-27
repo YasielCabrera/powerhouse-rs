@@ -279,7 +279,8 @@ An object has one alarm. The platform wakes the object at its time, also after t
 
 **`/metrics` works as on [a native server](operations.md#scrape-the-metrics)**, for an administrator or with the token of `PH_METRICS_TOKEN`. An object starts after each sleep, so it keeps its counters in the database. It writes them at the first work after a start, once a minute while it works, and one second after the last work. An object that works every few seconds waits five seconds instead, so that not each request costs a row. A write is one row.
 
-- **An object that is killed loses the counts of the last minute at most.** The documents are safe.
+- **An object that is killed loses the counts since its last write.** That is a minute at most, or the time of the present work if this is longer, for example a slow step of a workflow. The documents are safe.
+- After a panic or a kill, the server writes its start at once. So `powerhouse_starts_total` also grows if each start ends early.
 - Each question wakes the object. If a scraper asks more often than every 10 seconds, the object never sleeps.
 - `server.metricsAddress` is refused, because a Worker has only one address.
 
@@ -302,7 +303,9 @@ These values exist only here:
 - **Metrics have delta temporality**: each export has only what happened since the last one. A collector for Prometheus needs the processor `deltatocumulative`.
 - The numbers of the table above are gauges there, with the same names but without `_total`.
 - A collector that does not answer costs a warning in the log. The data waits in the memory for the next export, and gets lost if the object sleeps before.
-- The report about a panic leaves with the next start. It has the place in the source and never the text. A start that fails is only in the log.
+- The report about a panic leaves with the next start, before the server takes requests. It has the place in the source and never the text. A start that fails is only in the log.
+- A service for error reports that does not answer gets a pause of a minute. At most 100 reports wait for it in the memory.
+- `reactor.catchup.consumer_lag` is absent, and no report tells that the isolate of a package ended. The log does.
 - Store the DSN with `npx wrangler secret put SENTRY_DSN`.
 
 The memory telemetry of the inspector is refused, because a program cannot see the memory of its isolate. The dashboard of the platform shows it.
@@ -425,6 +428,7 @@ Subgraphs, HTTP routes, webhooks, processors, jobs and [workflow pieces](#pieces
 - **Each exported part has an isolate of its own.** So a subgraph and a processor of one package do not share their variables, as they do in [one process of Node](operations.md#processes-of-a-package). Keep shared data in documents.
 - The platform can end an isolate at any time. The next call starts it again, with new variables. The calls and subscriptions that were open get an error.
 - `extensionEnvironment` gives variables to the code, in `process.env`.
+- **What the code writes with `console` is not in the log**, because it can be a secret or a part of a document. The log tells why the code failed. To see the output, run the package on a [native server](operations.md#read-the-output-of-packages).
 
 These need Node or a database, and the server leaves them out with the reason:
 

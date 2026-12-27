@@ -541,14 +541,11 @@ impl Isolate {
         );
         self.wire.routes.give(own, packet, text.len())
     }
-    /// Whether the text that the code wrote may go into the log. Such text of a
-    /// piece can have the credentials of a connection.
-    fn shows_output(&self) -> bool {
-        self.options.output != Output::Discard
-    }
     fn lost(&self, reason: &str) {
         let platform = |text| reason.contains(text);
-        let reason = match self.shows_output() || PLATFORM.into_iter().any(platform) {
+        // An error of a piece can have the credentials of a connection.
+        let shown = self.options.output != Output::Discard;
+        let reason = match shown || PLATFORM.into_iter().any(platform) {
             true => reason,
             false => "its code or the platform ended it",
         };
@@ -635,7 +632,7 @@ impl IsolateEvents {
     /// Text that the code wrote with `console`.
     pub fn log(&self, level: &str, text: &str) {
         let Ok(isolate) = self.isolate() else { return };
-        if !isolate.shows_output() {
+        if matches!(isolate.options.output, Output::Reasons | Output::Discard) {
             return;
         }
         let (package, extension) = (isolate.entry.owner(), isolate.entry.export());

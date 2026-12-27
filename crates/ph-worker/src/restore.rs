@@ -95,7 +95,7 @@ impl Restore {
             },
             Err(status) => status.into_response(),
         };
-        tell(&method, &answer, began);
+        tell(&method, answer.extensions().get(), answer.status(), began);
         exchange::outgoing(answer).await
     }
     /// Whether the store is complete. A [`crate::Server`] can then open it.
