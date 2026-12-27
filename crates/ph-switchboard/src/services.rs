@@ -732,7 +732,8 @@ impl Installation {
         let optional = graphs
             .iter()
             .map(|g| Arc::new(g.clone()) as Arc<dyn Subgraph>);
-        let (api, refused) = builder.build_with(&optional.collect::<Vec<_>>())?;
+        let optional = optional.collect::<Vec<_>>();
+        let (api, refused) = builder.build_stored(&optional).await?;
         let mut refused = refused.into_iter().collect::<BTreeMap<_, _>>();
         let mut fits = vec![];
         let mut added = vec![];
