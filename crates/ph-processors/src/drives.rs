@@ -57,6 +57,9 @@ struct Opened {
 /// In the state of the checkpoint: the code that made the processors, if its
 /// host runs on demand.
 const OPENED_BY: &str = "openedBy";
+/// In the same state: a new number for each time that an operator cleared the
+/// factory.
+pub(crate) const RUN: &str = "run";
 
 /// The processors that this process made, by drive. None is a drive whose
 /// factory threw or whose processors are closed. Only a retry opens it again.
@@ -70,6 +73,15 @@ pub(crate) struct Sessions {
     unread: bool,
     /// What the last pass knew, so that an event reads no other drive.
     kept: Option<Kept>,
+    /// The positions outside of this store that the last answer confirmed.
+    confirmed: BTreeSet<String>,
+}
+/// The guest keeps these two apart, because a purge has no place in the order
+/// of the operations.
+#[derive(Clone, Copy)]
+enum Track {
+    Operations,
+    Purges,
 }
 /// Everything here is stored too. It is read again when another writer moved
 /// the checkpoint, and after a pass that failed.
@@ -576,6 +588,7 @@ impl<'a> Pass<'a> {
                         cursor: (start != at).then_some(start),
                         owed: owed.clone(),
                         before,
+                        born: at,
                         ..Default::default()
                     },
                 );
@@ -824,7 +837,7 @@ impl<'a> Pass<'a> {
                     replay: true,
                 });
             }
-            let (count, failed) = self.send(key, bound, &items).await?;
+            let (count, failed) = self.send(key, bound, &items, false).await?;
             sent += count;
             after = match &failed {
                 Some((0, _)) => after,
@@ -872,7 +885,7 @@ impl<'a> Pass<'a> {
         let Some(late) = Box::pin(self.complete(key, bound, items, from)).await? else {
             return Ok(None);
         };
-        let (sent, failed) = self.send(key, bound, items).await?;
+        let (sent, failed) = self.send(key, bound, items, true).await?;
         if let Some((first, message)) = failed {
             self.park(key, &bound.slot, message, items[first].feed - 1);
             return Ok(None);
@@ -881,11 +894,13 @@ impl<'a> Pass<'a> {
     }
     /// Hand over the items that the record selects, in batches. Returns their
     /// number. If the handler threw, also the first item of that batch and why.
+    /// `ordered` is false for old operations that come after newer ones.
     async fn send(
         &mut self,
         key: &str,
         bound: &Descriptor,
         items: &[Item],
+        ordered: bool,
     ) -> Result<(usize, Option<(usize, String)>)> {
         let floor = self.record(key, &bound.slot).floor;
         let mut wanted = items
@@ -920,7 +935,11 @@ impl<'a> Pass<'a> {
                 wanted.next();
             }
             let count = rows.len();
-            let request = self.delivery(key, &bound.slot, rows)?;
+            let last = rows.last().map(|row| row["context"]["ordinal"].clone());
+            let mut request = self.delivery(key, &bound.slot, rows)?;
+            if let Some(last) = last.and_then(|n| n.as_u64()).filter(|_| ordered) {
+                self.place(&mut request, key, &bound.slot, Track::Operations, last);
+            }
             if let Some(message) = self.hand_over(key, &bound.slot, request, count).await? {
                 return Ok((sent, Some((first, message))));
             }
@@ -963,6 +982,7 @@ impl<'a> Pass<'a> {
                     };
                     let mut request = self.delivery(key, slot, rows)?;
                     request["purged"] = json!(id);
+                    self.place(&mut request, key, slot, Track::Purges, ordinal);
                     if let Some(message) = self.hand_over(key, slot, request, 1).await? {
                         let cursor = self.drives[key].records[slot].ordinal(self.cp.ordinal);
                         self.park(key, slot, message, cursor);
@@ -1004,7 +1024,8 @@ impl<'a> Pass<'a> {
                 if !self.settle_record(&key, &slot).await? {
                     continue;
                 }
-                let request = self.delivery(&key, &slot, vec![payload(&row, false)?])?;
+                let mut request = self.delivery(&key, &slot, vec![payload(&row, false)?])?;
+                self.place(&mut request, &key, &slot, Track::Operations, ordinal);
                 match self.hand_over(&key, &slot, request, 1).await? {
                     Some(message) => {
                         self.park(&key, &slot, message, ordinal - 1);
@@ -1076,12 +1097,28 @@ impl<'a> Pass<'a> {
             "drive":self.header(key),"slot":slot,"rows":rows}),
         )
     }
+    /// Name the position that the rows of a delivery reach.
+    fn place(&self, request: &mut Value, key: &str, slot: &str, track: Track, last: u64) {
+        if !self.host.positions() {
+            return;
+        }
+        let drive = &self.drives[key];
+        let Record { born, run, .. } = &drive.records[slot];
+        let cleared = self.cp.state[RUN].as_u64().unwrap_or_default();
+        let id = drive.processor_id(self.runner.name(), slot);
+        let name = match track {
+            Track::Operations => id,
+            Track::Purges => format!("{id} purges"),
+        };
+        request["position"] =
+            json!({"key":name,"run":format!("{cleared}.{born}.{run}"),"last":last});
+    }
     /// Run a handler and record its time. Returns what it threw.
     async fn hand_over(
         &mut self,
         key: &str,
         slot: &str,
-        request: Value,
+        mut request: Value,
         count: usize,
     ) -> Result<Option<String>> {
         let types = request["rows"]
@@ -1100,8 +1137,18 @@ impl<'a> Pass<'a> {
         let mut own = Measurement::new(replay, 0.);
         own.from = ordinal(rows.and_then(|r| r.first())).saturating_sub(1);
         own.to = ordinal(rows.and_then(|r| r.last()));
+        let place = request["position"]["key"].as_str().map(str::to_owned);
+        if let Some(place) = &place
+            && !self.sessions().confirmed.remove(place)
+        {
+            request["position"]["check"] = json!(true);
+            request["position"]["head"] = json!(self.runner.reactor.store().head().await?);
+        }
         let start = Instant::now();
         let (_, error) = self.call(request, count).await?;
+        if let Some(place) = place.filter(|_| error.is_none()) {
+            self.sessions().confirmed.insert(place);
+        }
         own.processed(&types, start, error.is_none());
         self.measurement.processed(&types, start, error.is_none());
         let id = self.drives[key].processor_id(self.runner.name(), slot);

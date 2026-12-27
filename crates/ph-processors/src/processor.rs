@@ -1,8 +1,8 @@
 use crate::{
     CancellationToken, FactoryHost, Priority, Value,
-    drives::{Pass, Sessions, known},
+    drives::{Pass, RUN, Sessions, known},
     json,
-    records::{Drive, prefix, put_drive},
+    records::{Drive, new_run, prefix, put_drive},
     timing::{Measurement, Timing},
 };
 use anyhow::{Context, Result, ensure};
@@ -345,6 +345,7 @@ impl Runner {
                     && let Some(at) = old.state.get("installedAt")
                 {
                     state["installedAt"] = at.clone();
+                    state[RUN] = json!(new_run());
                 }
                 let fresh = Checkpoint {
                     revision: self.processor.revision().into(),

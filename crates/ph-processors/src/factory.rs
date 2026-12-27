@@ -31,6 +31,12 @@ pub trait FactoryHost: Send + Sync {
     fn on_demand(&self) -> Option<String> {
         None
     }
+    /// Whether the guest keeps the position of a processor in the same database
+    /// as its rows. Then each delivery has a `position`. With `check`, an earlier
+    /// delivery may have arrived without an answer, so the guest compares first.
+    fn positions(&self) -> bool {
+        false
+    }
     /// Fails while the guest cannot run at all, which is not the fault of a
     /// handler.
     async fn ready(&self) -> Result<()> {

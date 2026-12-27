@@ -47,6 +47,21 @@ pub(crate) struct Record {
     /// each other one opens its processors at the start.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub clearable: bool,
+    /// The checkpoint when the factory first returned it, and a new number for
+    /// each time that it went back. Tables outside of this store name both with
+    /// a position, so one of an earlier run does not count for a later one.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub born: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub run: u64,
+}
+/// A count would repeat itself after the store went back to an earlier moment.
+pub(crate) fn new_run() -> u64 {
+    uuid::Uuid::new_v4().as_u64_pair().0 | 1
+}
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde gives a reference")]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 impl Record {
     pub fn ordinal(&self, checkpoint: u64) -> u64 {
@@ -55,6 +70,7 @@ impl Record {
     /// Go back to an earlier position, apart from the factory's checkpoint.
     pub fn rewind(&mut self, from: u64, markers: &[PurgeRecord]) {
         self.replay(from, markers);
+        self.run = new_run();
         self.cursor = Some(from);
     }
     /// Earlier purges cannot be read from the feed, so owe them again.
@@ -154,6 +170,9 @@ impl Drive {
         for record in self.records.values_mut() {
             let behind = record.cursor.filter(|at| *at < from);
             record.replay(behind.unwrap_or(from), markers);
+            if behind.is_none() {
+                record.run = new_run();
+            }
             record.cursor = behind;
         }
         if let Some(joined) = &mut self.joined {
