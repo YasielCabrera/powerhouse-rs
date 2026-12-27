@@ -13,7 +13,7 @@ use crate::{
     provision::{self, Provision},
     remotes, renown,
     reports::{self, Reports},
-    uploads, workflows,
+    segments, uploads, workflows,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -851,6 +851,14 @@ impl Installation {
         ));
         if let Some(uploads) = runtime.manager.uploads() {
             router = router.merge(uploads::router(host.clone(), uploads.clone()));
+        }
+        if host.reactor.store().segments().is_some() {
+            let duty = segments::Mover(host.reactor.clone());
+            tasks.push(Arc::new(Duties::new(
+                segments::NAME,
+                changes,
+                vec![Arc::new(duty)],
+            )));
         }
         let attachments = if let Some(routes) = attachment_routes {
             let service = routes.service.clone();

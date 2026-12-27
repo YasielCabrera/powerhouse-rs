@@ -628,6 +628,7 @@ if (cell) {
     ["Memory of the Worker", "memory"],
     ["Crash loop in the Worker", "loop"],
     ["Purge in the Worker", "purge"],
+    ["Old operations of the Worker", "segments"],
     ["Archives of the Worker", "archive"],
     ["Maintenance of the Worker", "maintenance"],
     ["Deployment of the Worker", "cloud"],

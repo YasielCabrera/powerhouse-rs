@@ -7,6 +7,7 @@ use futures::StreamExt;
 use js_sys::{Array, Reflect, Uint8Array};
 use ph_attachments::{Blobs, Listed, Opened, Writer};
 use ph_packages::{PackageFiles, StoredFiles};
+use ph_store::{StoreError, segments};
 use send_wrapper::SendWrapper;
 use std::ops::Range;
 use wasm_bindgen::prelude::*;
@@ -33,6 +34,22 @@ extern "C" {
     async fn list(this: &Files, cursor: Option<&str>) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(method, catch)]
     async fn put(this: &Files, sha256: &str, bytes: Uint8Array) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch, js_name = put)]
+    async fn put_as(
+        this: &Files,
+        sha256: &str,
+        bytes: Uint8Array,
+        name: &str,
+    ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch, js_name = read)]
+    async fn read_part(
+        this: &Files,
+        name: &str,
+        offset: f64,
+        length: f64,
+    ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    async fn names(this: &Files, beginning: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(method, catch)]
     async fn read(this: &Files, name: &str) -> Result<JsValue, JsValue>;
 
@@ -163,5 +180,41 @@ impl PackageFiles for Uploads {
     async fn list(&self, after: Option<String>) -> Result<StoredFiles> {
         let Listed { files, after } = Blobs::list(&self.0, after).await?;
         Ok(StoredFiles { files, after })
+    }
+}
+
+/// The old operations, in a folder that no request reaches.
+pub struct Segments(Bucket);
+impl Segments {
+    pub fn new(files: Files) -> Self {
+        Self(Bucket::new(files))
+    }
+}
+/// The caller tries again later.
+fn temporary(error: anyhow::Error) -> StoreError {
+    StoreError::Backend(format!("{error:#}"))
+}
+#[async_trait::async_trait]
+impl segments::Files for Segments {
+    async fn write(&self, name: &str, bytes: Vec<u8>) -> ph_store::Result<()> {
+        // The digest is the end of the name.
+        let digest = name.rsplit('-').next().unwrap_or_default();
+        let bytes = Uint8Array::from(&bytes[..]);
+        let done = SendWrapper::new(self.0.0.put_as(digest, bytes, name)).await;
+        done.map(drop).map_err(|e| temporary(failed(e)))
+    }
+    async fn read(&self, name: &str, part: Range<u64>) -> ph_store::Result<Option<Vec<u8>>> {
+        let (offset, length) = (part.start as f64, (part.end - part.start) as f64);
+        let found = SendWrapper::new(self.0.0.read_part(name, offset, length)).await;
+        let found = found.map_err(|e| temporary(failed(e)))?;
+        Ok(found.dyn_ref::<Uint8Array>().map(Uint8Array::to_vec))
+    }
+    async fn remove(&self, name: &str) -> ph_store::Result<()> {
+        self.0.delete(name).await.map_err(temporary)
+    }
+    async fn list(&self, prefix: &str) -> ph_store::Result<Vec<String>> {
+        let names = SendWrapper::new(self.0.0.names(prefix)).await;
+        let names = Array::from(&names.map_err(|e| temporary(failed(e)))?);
+        Ok(names.iter().filter_map(|name| name.as_string()).collect())
     }
 }

@@ -97,7 +97,38 @@ const RUN = [
   ['"SUCCEEDED"', "run ended"],
 ];
 
+/** The first call of this kind for a segment does its work and then never ends,
+ * so that a test can kill the process there. */
+function stopping(bucket, kind) {
+  let stopped = false;
+  const call = (name) =>
+    async function (key, ...rest) {
+      if (name === kind && key.startsWith("segments/") && !stopped) {
+        stopped = true;
+        const result = await bucket[name](key, ...rest);
+        await result?.arrayBuffer?.();
+        console.log("bucket stopped");
+        await new Promise(() => {});
+      }
+      return bucket[name](key, ...rest);
+    };
+  const calls = ["put", "get", "delete"].map((name) => [name, call(name)]);
+  const others = ["head", "list", "createMultipartUpload"];
+  return {
+    ...Object.fromEntries(calls),
+    ...Object.fromEntries(
+      others.map((n) => [n, (...args) => bucket[n](...args)]),
+    ),
+  };
+}
+
 export class Switchboard extends Base {
+  constructor(ctx, env) {
+    const { PH_ATTACHMENTS: bucket, TEST_BUCKET: kind } = env;
+    if (bucket && kind)
+      env = { ...env, PH_ATTACHMENTS: stopping(bucket, kind) };
+    super(ctx, env);
+  }
   number = ++started;
   begun = false;
   pause = 2000;

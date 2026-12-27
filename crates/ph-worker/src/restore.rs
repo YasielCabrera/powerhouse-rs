@@ -42,6 +42,7 @@ const START: &[&str] = &[
     "runtime.duties",
     // The packages of the deployment. An uploaded one has other entries too.
     "runtime.packages",
+    "runtime.segments",
     "switchboard.authorization",
     "sync.manifest",
 ];
