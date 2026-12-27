@@ -43,6 +43,10 @@ pub(crate) struct Record {
     /// drive. See `earlier`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<u64>,
+    /// It has a `clear`. Only stored for a host that runs on demand, because
+    /// each other one opens its processors at the start.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clearable: bool,
 }
 impl Record {
     pub fn ordinal(&self, checkpoint: u64) -> u64 {

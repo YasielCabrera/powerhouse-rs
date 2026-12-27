@@ -24,6 +24,13 @@ pub trait FactoryHost: Send + Sync {
     fn batch_bytes(&self) -> usize {
         usize::MAX
     }
+    /// The identity of the code, if the guest costs something while it runs. A
+    /// server that starts again with the same code then makes the processors of
+    /// the drives when there is something for them, and not at once. The guest
+    /// can also end between two calls and forget its processors.
+    fn on_demand(&self) -> Option<String> {
+        None
+    }
     /// Fails while the guest cannot run at all, which is not the fault of a
     /// handler.
     async fn ready(&self) -> Result<()> {
