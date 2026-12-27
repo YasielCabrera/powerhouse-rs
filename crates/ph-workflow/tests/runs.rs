@@ -174,6 +174,59 @@ async fn crashed_external_call_is_never_blindly_repeated() -> Result<()> {
     Ok(())
 }
 
+/// Waits for its place the first time.
+struct Crowd(Arc<tokio::sync::Notify>, Arc<AtomicBool>);
+#[async_trait]
+impl Action for Crowd {
+    async fn prepare(&self) -> Result<Option<ph_extensions::PieceProcess>> {
+        if !self.1.swap(true, Ordering::SeqCst) {
+            self.0.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(None)
+    }
+    async fn execute(&self, c: Call<'_>) -> std::result::Result<Outcome, Failure> {
+        Ok(Outcome::next(json!(c.attempt)))
+    }
+}
+#[tokio::test]
+async fn a_step_that_waited_for_its_place_was_not_sent() -> Result<()> {
+    let store = memory();
+    let (signal, waited) = (Arc::new(tokio::sync::Notify::new()), Arc::default());
+    let create = || {
+        let limits = Limits {
+            lease_ms: 120,
+            ..Default::default()
+        };
+        let crowd = Crowd(signal.clone(), Arc::clone(&waited));
+        Builder::new(store.clone())
+            .limits(limits)
+            .action("example", "1", "external", crowd)?
+            .workflow(flow(
+                vec![step("send", "external", json!({}))],
+                vec![],
+                json!({}),
+            ))?
+            .build()
+    };
+    let first = create()?;
+    let id = first.fire("flow", "1", json!({})).await?.id;
+    let run = id.clone();
+    let working = tokio::spawn(async move { first.drive(&run).await });
+    tokio::time::timeout(Duration::from_secs(30), signal.notified()).await?;
+    working.abort();
+    let _ = working.await;
+    let next = create()?;
+    let run = until("the run", async || {
+        let run = next.drive(&id).await?;
+        Ok(run.status.terminal().then_some(run))
+    });
+    let run = run.await?;
+    assert_eq!(run.status, Status::Succeeded, "{run:?}");
+    assert_eq!(run.steps[0].output, json!(1));
+    Ok(())
+}
+
 #[tokio::test]
 async fn queue_deadlines_and_failure_edges() -> Result<()> {
     let mut v = step("bad", "assert", json!({"value":"{{missing}}"}));
