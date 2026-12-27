@@ -34,7 +34,8 @@ impl SyncManager {
         let key = role.key(id);
         let _lock = self.lock(&key).await;
         let mut ch = self.load(role, id).await?;
-        self.resume_inbox(&mut ch).await?;
+        self.settle(&mut ch, false).await?;
+        self.settled(&ch)?;
         match action {
             Repair::Retry(job) | Repair::ClearDiagnostic(job) => {
                 let letter = ch.dead_letters.iter().find(|d| d.job_id == job);

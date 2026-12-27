@@ -4,6 +4,8 @@
 mod health;
 pub use health::Health;
 mod inbox;
+mod intake;
+pub use intake::{Intake, Place, Rows};
 mod local;
 pub use local::{LocalChannel, LocalMessage};
 mod outbox;
@@ -101,6 +103,8 @@ pub struct SyncManager {
     max_push: usize,
     max_answer: usize,
     max_request: Option<usize>,
+    /// Present if somebody calls `apply_step`.
+    waiting: Option<intake::Waiting>,
 }
 /// A 50 MiB request, the default limit of a server, holds fewer operations.
 pub const MAX_PUSH_OPERATIONS: usize = 100_000;
@@ -136,6 +140,7 @@ impl SyncManager {
             max_push: MAX_PUSH_OPERATIONS,
             max_answer: PAGE_BYTES,
             max_request: None,
+            waiting: None,
         }
     }
     /// The most operations that one received page can hold.
@@ -278,6 +283,9 @@ impl SyncManager {
         limit: u32,
     ) -> Result<Option<usize>> {
         let mut next = after.clone();
+        if next.is_none() {
+            self.forget_staging().await?;
+        }
         let Some(channels) = self.states_page(&mut next, limit).await? else {
             return Ok(None);
         };
@@ -297,7 +305,7 @@ impl SyncManager {
         for (key, role, id) in waiting {
             let _guard = self.lock(key).await;
             let mut state = self.load(role, id).await?;
-            let result = match self.resume_inbox(&mut state).await {
+            let result = match self.settle(&mut state, false).await {
                 Ok(resumed) => self
                     .retry_documents(&mut state)
                     .await

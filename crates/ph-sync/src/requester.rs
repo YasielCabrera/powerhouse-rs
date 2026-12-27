@@ -388,7 +388,7 @@ impl SyncManager {
         let _guard = self.lock(&Role::Request.key(&remote.id)).await;
         let mut ch = self.register_unlocked(remote, transport.source()).await?;
         let started = Instant::now();
-        self.resume_inbox(&mut ch).await?;
+        self.settle(&mut ch, false).await?;
         // Usually the revision of the held manifest. A server with a slow clock
         // announces an older one, which the channel ignores.
         let mut announced = self.handshake(&mut ch, remote, transport, restored).await?;

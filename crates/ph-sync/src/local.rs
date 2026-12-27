@@ -115,7 +115,7 @@ impl LocalChannel {
     pub async fn hello(&self) -> Result<LocalMessage> {
         let _guard = self.manager.lock(&Role::Request.key(&self.id)).await;
         let mut state = self.state().await?;
-        self.manager.resume_inbox(&mut state).await?;
+        self.manager.resume_inbox(&mut state, false).await?;
         Ok(self.greeting(&state, false))
     }
     pub async fn resend(&self) -> Result<LocalMessage> {
