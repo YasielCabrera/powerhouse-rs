@@ -198,6 +198,24 @@ async fn a_new_document_is_hidden_until_the_other_server_knows_its_parent() -> R
     Ok(())
 }
 
+/// As on a server with a store of its own.
+#[tokio::test]
+async fn a_change_of_a_missing_document_is_no_refusal() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let host = host(Member::of(&store), false)?;
+    host.recover().await?;
+    let user = host.request(login(&host, &AppKey::generate())?);
+    let rename = Action::new("SET_NAME", json!({"name":"Plan"}));
+    let key = DocumentKey::main("nothing");
+    let answer = user.submit(&key, vec![rename]).await;
+    let error = answer.err().context("it was accepted")?;
+    assert!(
+        ph_wire::Fault::DOCUMENT_NOT_FOUND.caused(&error),
+        "{error:#}"
+    );
+    Ok(())
+}
+
 /// The heads of many documents come in pages. A document of a later page can be
 /// newer than the page with its parent.
 #[tokio::test]

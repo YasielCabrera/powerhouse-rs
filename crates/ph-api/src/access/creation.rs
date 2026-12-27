@@ -46,12 +46,15 @@ impl RequestContext {
                 );
             }
         } else {
+            // Before the permissions, which can come together with the document.
+            let known = self.host.permissions.knows(&key.document_id);
             ensure!(
-                self.host.permissions.knows(&key.document_id)
-                    && self.can_change(&key.document_id, &action.kind)
+                self.can_change(&key.document_id, &action.kind)
                     && (target == key || self.can_change(&target.document_id, &action.kind)),
                 Fault::FORBIDDEN
             );
+            // Other servers with this store can make it a moment later.
+            ensure!(known, Fault::DOCUMENT_NOT_FOUND);
         }
         if let Some((id, inherits)) = action.link_target()
             && !(creating && id == key.document_id || drafts.contains(id))
