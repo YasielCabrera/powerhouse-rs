@@ -429,7 +429,7 @@ The second row grows with the document, because the server hashes the whole stat
 
 `npm run verify -- worker` builds the Worker and runs its tests in `workerd`. It needs no account.
 
-What a client can see is the same on each host, so one list has the tests for it: [switchboards](../interop/switchboards). They use only HTTP and WebSocket: queries, mutations, errors, permissions, both protocols for subscriptions, sync, files, packages, webhooks, and an end without a warning. One of them compares the text of all GraphQL schemas with those of a native server. Run the list, or the tests with a part of a name:
+What a client can see is the same on each host, so one list has the tests for it: [switchboards](../interop/switchboards). They use only HTTP and WebSocket: queries, mutations, errors, permissions, both protocols for subscriptions, sync, files, packages, webhooks, workflow pieces, a sign-in with OAuth, and an end without a warning. One of them compares the text of all GraphQL schemas with those of a native server. Run the list, or the tests with a part of a name:
 
 ```sh
 node interop/switchboards.mjs --kind worker
@@ -446,7 +446,7 @@ The other tests look inside the object:
 - [crash.mjs](../crates/ph-worker/tests/crash.mjs) kills the process 20 times while edits arrive, and 200 times each night. No accepted edit is lost, and none is there twice.
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
 - [workflows.mjs](../crates/ph-worker/tests/workflows.mjs) runs a schedule without a request, a run with a delay over five kills, the page of an approval after a sleep, and requests that wait for their run. Some of these tests run with a faster clock.
-- [pieces.mjs](../crates/ph-worker/tests/pieces.mjs) runs a trigger that polls over a sleep and kills, ends the object during calls with an effect outside, and signs in to a provider that the test plays. [Another script](../interop/pieces.mjs) runs [published pieces](packages.md#pieces-in-a-worker). It needs the network, so CI does not run it.
+- [pieces.mjs](../crates/ph-worker/tests/pieces.mjs) runs a trigger that polls over a sleep and kills, and ends the object during calls with an effect outside. [Another script](../interop/pieces.mjs) runs [published pieces](packages.md#pieces-in-a-worker). It needs the network, so CI does not run it.
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
 - [push.mjs](../crates/ph-worker/tests/push.mjs) sends a large push from a TypeScript peer, ends the object in the middle of it and after its answer, and sends ten large pushes at once. Give it the number of edits and the size of each one for more than its 3 MB.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
