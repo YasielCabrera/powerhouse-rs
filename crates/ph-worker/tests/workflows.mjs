@@ -82,11 +82,12 @@ const schedule = signedIn(
     await host.restart();
     await until("two more runs", () => count(host, "run ended") >= 2);
     await host.server.stop();
-    const times = runs(host).map(({ status, trigger }) => {
-      assert.equal(status, "SUCCEEDED");
-      return Date.parse(trigger.scheduledFor);
-    });
-    assert(times.length >= 3);
+    const all = runs(host);
+    const times = all.map(({ trigger }) => Date.parse(trigger.scheduledFor));
+    const ended = all.filter(({ status }) => status === "SUCCEEDED");
+    assert(ended.length >= 3);
+    // The server can stop while the next one begins.
+    assert(all.length - ended.length <= 1);
     for (const [n, time] of times.slice(1).entries()) {
       const minutes = (time - times[n]) / 60_000;
       assert(minutes >= 1 && minutes % 1 === 0, `${minutes} minutes`);
@@ -123,10 +124,13 @@ const pause = signedIn(
       await host.server.stop();
       await asked;
     }
-    await host.start();
-    await host.fetch("/ready");
-    await until("the end of the run", () => count(host, "run ended"));
-    await host.server.stop();
+    // The run can end before the last kill.
+    if (runs(host)[0].status !== "SUCCEEDED") {
+      await host.start();
+      await host.fetch("/ready");
+      await until("the end of the run", () => count(host, "run ended"));
+      await host.server.stop();
+    }
     const [run, ...more] = runs(host);
     assert.deepEqual([run.status, more], ["SUCCEEDED", []]);
     const steps = host.rows("workflow.steps").map(({ payload }) => {
@@ -185,11 +189,15 @@ const approval = signedIn(
     const { resumeUrl } = await (await send({ a: 1 })).json();
     const { pathname } = new URL(resumeUrl);
     const { number } = await host.usage();
-    // The platform ends an idle object after ten seconds.
-    await delay(13_000);
-    const page = await host.text(pathname);
-    assert.match(page, /action=approve/);
-    assert((await host.usage()).number > number, "the object did not sleep");
+    // The platform ends an idle object after ten seconds. The computer can be
+    // slow, so the page may come too early.
+    let slept = false;
+    for (let nap = 0; nap < 3 && !slept; nap++) {
+      await delay(13_000);
+      assert.match(await host.text(pathname), /action=approve/);
+      slept = (await host.usage()).number > number;
+    }
+    assert(slept, "the object did not sleep");
     const approve = () =>
       host.json(`${pathname}/confirm?action=approve`, { method: "POST" });
     assert.equal((await approve()).status, "resumed");
