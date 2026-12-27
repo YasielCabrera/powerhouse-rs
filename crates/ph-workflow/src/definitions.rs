@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 pub(crate) const DEFINITIONS: &str = "workflow.definitions";
 /// When a run that cannot continue looks for its workflow again.
 const RETRY_MS: u64 = 60_000;
+/// The same while the code of a piece starts.
+const SOON_MS: u64 = 3_000;
 
 /// Whether a store has runs that somebody still has to finish or cancel.
 pub async fn unfinished_runs(store: &dyn Store) -> Result<bool> {
@@ -43,7 +45,8 @@ impl Engine {
     }
     /// Take a run that cannot continue out of the line. It stays unfinished
     /// until somebody cancels it or installs its workflow again.
-    pub(crate) async fn set_aside(&self, run: &Run, lease: &Lease) -> Result<()> {
+    pub(crate) async fn set_aside(&self, run: &Run, lease: &Lease, soon: bool) -> Result<()> {
+        let pause = if soon { SOON_MS } else { RETRY_MS };
         let id = &run.id;
         let expiry = run.waiting.as_ref().and_then(|wait| wait.expires_at);
         for _ in 0..32 {
@@ -54,7 +57,7 @@ impl Engine {
             if pool.counts() == before {
                 return Ok(());
             }
-            let retry = self.store.now_ms().await?.saturating_add(RETRY_MS);
+            let retry = self.store.now_ms().await?.saturating_add(pause);
             let due = expiry.map_or(retry, |at| at.min(retry));
             // It gives its place back, because this can take long.
             let wait = Wait {

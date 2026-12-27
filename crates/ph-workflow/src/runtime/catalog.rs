@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     CORE,
+    installed::Installed,
     redact::Known,
     versions::{Fit, is_host_bound},
 };
@@ -11,7 +12,7 @@ use std::{cmp::Reverse, collections::BTreeMap, sync::LazyLock};
 
 /// The descriptor of each installed piece by its name and version, in the shape
 /// of TypeScript.
-pub(super) type Pieces = BTreeMap<(String, String), Value>;
+pub(crate) type Pieces = BTreeMap<(String, String), Value>;
 /// `interop/block-forms.mjs` takes it from TypeScript.
 pub(super) static CORE_PIECE: LazyLock<Value> = LazyLock::new(|| {
     let text = include_str!("../../schema/core-blocks.json");
@@ -21,23 +22,23 @@ pub(super) static CORE_PIECE: LazyLock<Value> = LazyLock::new(|| {
 const BLOCKS: usize = 50;
 const LISTS: [(&str, &str); 2] = [("action", "actions"), ("trigger", "triggers")];
 
-pub(super) fn installed(engine: &Engine) -> Pieces {
+pub(crate) fn installed(installed: &Installed) -> Pieces {
     let mut pieces = Pieces::new();
-    for (name, version, block) in engine.piece_blocks() {
-        pieces.insert((name.into(), version.into()), block.piece().clone());
+    for (key, block) in &installed.pieces {
+        pieces.insert(key.clone(), block.piece().clone());
     }
     let title = |piece: &str| piece.rsplit('/').next().unwrap_or(piece).to_owned();
     let empty = |piece: &str| json!({"displayName":title(piece),"actions":[],"triggers":[]});
-    for (key, own) in &engine.described {
+    for (key, own) in &installed.described {
         let known = pieces.entry(key.clone()).or_insert_with(|| empty(&key.0));
         for (field, value) in own.as_object().into_iter().flatten() {
             known[field] = value.clone();
         }
     }
     // The host can register actions in Rust, and add blocks to a piece.
-    let actions = engine.blocks.iter();
+    let actions = installed.blocks.iter();
     let actions = actions.map(|(key, action)| (key, "actions", action.descriptor()));
-    let triggers = engine.piece_triggers.iter();
+    let triggers = installed.triggers.iter();
     let triggers = triggers.map(|(key, trigger)| (key, "triggers", trigger.descriptor.clone()));
     for ((piece, version, name), key, own) in actions.chain(triggers) {
         let known = pieces
@@ -212,33 +213,36 @@ impl Listed<'_> {
         Some((found, out))
     }
 }
+/// By title, and the versions of a piece from the last to the first.
+fn listed(pieces: &Pieces) -> Vec<Listed<'_>> {
+    let pieces = pieces.iter();
+    let mut pieces = pieces
+        .map(|((name, version), piece)| Listed {
+            name,
+            version,
+            piece,
+        })
+        .collect::<Vec<_>>();
+    // One that is no semantic version is older than all others.
+    let age = |version| Reverse((semver::Version::parse(version).ok(), version));
+    pieces.sort_by_cached_key(|piece| (piece.name, age(piece.version)));
+    // All versions of a piece are where the title of the newest one is.
+    let mut titles = BTreeMap::new();
+    for piece in &pieces {
+        let title = || piece.title().to_lowercase();
+        titles.entry(piece.name).or_insert_with(title);
+    }
+    pieces.sort_by(|a, b| (&titles[a.name], a.name).cmp(&(&titles[b.name], b.name)));
+    pieces
+}
 impl RuntimeGraph {
-    /// By title, and the versions of a piece from the last to the first.
-    fn listed(&self) -> Vec<Listed<'_>> {
-        let pieces = self.pieces.iter();
-        let mut pieces = pieces
-            .map(|((name, version), piece)| Listed {
-                name,
-                version,
-                piece,
-            })
-            .collect::<Vec<_>>();
-        // One that is no semantic version is older than all others.
-        let age = |version| Reverse((semver::Version::parse(version).ok(), version));
-        pieces.sort_by_cached_key(|piece| (piece.name, age(piece.version)));
-        // All versions of a piece are where the title of the newest one is.
-        let mut titles = BTreeMap::new();
-        for piece in &pieces {
-            let title = || piece.title().to_lowercase();
-            titles.entry(piece.name).or_insert_with(title);
-        }
-        pieces.sort_by(|a, b| (&titles[a.name], a.name).cmp(&(&titles[b.name], b.name)));
-        pieces
+    fn known(&self) -> Arc<Pieces> {
+        self.engine.installed().catalog()
     }
     /// Only the newest version of each piece, because a new step gets that one.
     /// As in TypeScript, the core blocks are not among them. The editor has its
     /// own list of these.
-    fn search(&self, a: &Value) -> Value {
+    fn search(&self, known: &Pieces, a: &Value) -> Value {
         let query = search::tokens(a["query"].as_str().unwrap_or(""));
         let limit = a["limit"].as_i64().unwrap_or(20).clamp(1, 50) as usize;
         // An empty filter permits everything.
@@ -247,7 +251,7 @@ impl RuntimeGraph {
             wanted.is_empty() || own.iter().any(|v| wanted.contains(v))
         };
         let kind = a["kind"].as_str().unwrap_or_default();
-        let mut pieces = self.listed();
+        let mut pieces = listed(known);
         pieces.dedup_by_key(|piece| piece.name);
         pieces.retain(|piece| piece.name != CORE);
         let allowed = pieces.iter().filter(|p| {
@@ -266,27 +270,28 @@ impl RuntimeGraph {
         json!({"status":"ready","pieces":found,"indexedPieces":pieces.len(),"error":null})
     }
     /// The newest installed version of a piece.
-    pub(super) fn latest(&self, piece: &str) -> Option<&str> {
-        let versions = self.pieces.keys().filter(|(name, _)| name == piece);
+    pub(super) fn latest(&self, piece: &str) -> Option<String> {
+        let known = self.known();
+        let versions = known.keys().filter(|(name, _)| name == piece);
         let versions = versions.map(|(_, version)| version.as_str());
         // Without a valid version it is no candidate, as in TypeScript.
         let versions = versions.filter_map(|v| Some((semver::Version::parse(v).ok()?, v)));
-        versions.max().map(|(_, version)| version)
+        versions.max().map(|(_, version)| version.to_owned())
     }
     /// The installed version that runs a block.
     fn resolution(&self, [piece, version, name, kind]: [&str; 4]) -> Fit {
         if piece != CORE {
             return self.engine.resolve_block(kind, piece, version, name);
         }
-        let core = self.latest(CORE).unwrap_or_default();
+        let core = CORE_PIECE["source"]["version"].as_str().unwrap_or_default();
         let has = LISTS.iter().any(|(own, list)| {
-            let known = self.pieces.get(&(CORE.to_owned(), core.to_owned()));
+            let known = Some(&*CORE_PIECE);
             *own == kind && known.is_some_and(|known| named(&known[*list], name).is_some())
         });
         Fit::installed(piece, (kind, name), version, has.then_some(core), core)
     }
     /// A block and the version of its piece that runs it.
-    fn block(&self, b: &Value) -> Result<Option<(Listed<'_>, &Value)>> {
+    fn block<'a>(&self, known: &'a Pieces, b: &Value) -> Result<Option<(Listed<'a>, &'a Value)>> {
         let (piece, version) = (text(b, "pieceName")?, text(b, "pieceVersion")?);
         let (name, kind) = (text(b, "name")?, text(b, "kind")?);
         let Some((_, key)) = LISTS.iter().find(|(name, _)| *name == kind) else {
@@ -295,14 +300,15 @@ impl RuntimeGraph {
         let Some(version) = self.resolution([piece, version, name, kind]).version else {
             return Ok(None);
         };
-        let mut pieces = self.listed().into_iter();
+        let mut pieces = listed(known).into_iter();
         let found = pieces.find(|p| p.name == piece && p.version == version);
         Ok(found
             .and_then(|piece| Some((named(&piece.piece[*key], name)?, piece)))
             .map(|(entry, piece)| (piece, entry)))
     }
     fn descriptor(&self, b: &Value) -> Result<Value> {
-        let Some((piece, entry)) = self.block(b)? else {
+        let known = self.known();
+        let Some((piece, entry)) = self.block(&known, b)? else {
             return Ok(Value::Null);
         };
         // No form for a block that cannot run.
@@ -324,7 +330,10 @@ impl RuntimeGraph {
             let source = if fields.is_empty() { "none" } else { "static" };
             return Ok(json!({"source":source,"nodes":fields}));
         }
-        let desc = self.block(block)?.map_or(&Value::Null, |(_, entry)| entry);
+        let known = self.known();
+        let desc = self
+            .block(&known, block)?
+            .map_or(&Value::Null, |(_, entry)| entry);
         if !desc["outputTree"].is_null() {
             return Ok(desc["outputTree"].clone());
         }
@@ -413,11 +422,12 @@ impl RuntimeGraph {
             return Ok(None);
         };
         let block = &(piece.clone(), version, name.clone());
+        let installed = self.engine.installed();
         let action = if kind == "trigger" {
-            let trigger = self.engine.piece_triggers.get(block);
-            trigger.map(|t| t as &dyn crate::Action)
+            let trigger = installed.triggers.get(block);
+            trigger.map(|t| t.as_ref() as &dyn crate::Action)
         } else {
-            self.engine.blocks.get(block).map(|a| a.as_ref())
+            installed.blocks.get(block).map(|a| a.as_ref())
         };
         let Some(action) = action else {
             return Ok(None);
@@ -437,7 +447,8 @@ impl RuntimeGraph {
         Ok(match field {
             "blockDescriptor" => self.descriptor(block)?,
             "blockOptions" => {
-                let (_, desc) = self.block(block)?.context("block not available")?;
+                let known = self.known();
+                let (_, desc) = self.block(&known, block)?.context("block not available")?;
                 let edits_document = self.edits_document(a);
                 if !edits_document {
                     self.may_run_options(ctx, desc, a).await?;
@@ -566,12 +577,13 @@ impl RuntimeGraph {
 
 impl RuntimeGraph {
     fn pieces(&self, field: &str, a: &Value) -> Result<Value> {
-        let pieces = self.listed();
+        let known = self.known();
+        let pieces = listed(&known);
         if field == "pieceCatalog" {
             return Ok(pieces.iter().map(Listed::catalog).collect());
         }
         if field == "searchPieces" {
-            return Ok(self.search(a));
+            return Ok(self.search(&known, a));
         }
         let version = a["version"].as_str();
         let found = pieces.iter().find(|p| {

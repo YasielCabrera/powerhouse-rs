@@ -143,10 +143,11 @@ impl Engine {
         let versions = steps.filter_map(|step| self.step_version(step)?.version);
         let versions = versions.chain(trigger.filter_map(|t| self.trigger_version(t)?.version));
         let versions: BTreeSet<_> = versions.collect();
-        let node = self
-            .piece_blocks()
-            .find(|(name, version, _)| *name == piece && versions.contains(*version))
-            .map(|(_, _, block)| block);
+        let installed = self.installed();
+        let mut blocks = installed.pieces.iter();
+        let node = blocks
+            .find(|((name, version), _)| name == piece && versions.contains(version))
+            .map(|(_, block)| block);
         let Some(block) = node else {
             return Ok(json!({"ok":true,"detail":"Credential available"}));
         };

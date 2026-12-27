@@ -67,7 +67,7 @@ impl Entry {
         let status = status.as_ref().and_then(Value::as_str);
         status.unwrap_or("DELETED").to_owned()
     }
-    fn enabled(&self) -> bool {
+    pub fn enabled(&self) -> bool {
         self.status == Some(workflow::Status::Enabled)
     }
     /// The documents of the connections that the published version uses, and
@@ -115,6 +115,8 @@ struct Inner {
     place: Mutex<Place>,
     /// The same as in `place`, for those who only look.
     through: AtomicU64,
+    /// The pieces that changed. The workflows with them need another look.
+    pieces: RwLock<BTreeSet<String>>,
 }
 #[derive(Clone)]
 pub(crate) struct Documents(Arc<Inner>);
@@ -131,6 +133,7 @@ impl Documents {
             denials: Default::default(),
             place: Default::default(),
             through: AtomicU64::new(u64::MAX),
+            pieces: Default::default(),
         }))
     }
     /// Whether workflows with this ID are documents, also if none has it yet.
@@ -146,6 +149,25 @@ impl Documents {
     pub fn through(&self) -> Option<u64> {
         let through = self.0.through.load(Ordering::Acquire);
         (through != u64::MAX).then_some(through)
+    }
+    /// These pieces changed, so other workflows can run now.
+    pub fn recheck(&self, pieces: BTreeSet<String>) {
+        let mut waiting = self.0.pieces.write().unwrap_or_else(poisoned);
+        waiting.extend(pieces);
+    }
+    /// The workflows that have a block of a piece that changed.
+    fn affected(&self) -> Vec<String> {
+        let mut pieces = self.0.pieces.write().unwrap_or_else(poisoned);
+        if pieces.is_empty() {
+            return vec![];
+        }
+        let pieces = std::mem::take(&mut *pieces);
+        let entries = self.entries();
+        let affected = entries.values().filter(|entry| {
+            let flow = entry.flow.as_ref();
+            flow.is_some_and(|flow| crate::installed::uses(&flow.definition, &pieces))
+        });
+        affected.map(|entry| entry.id.clone()).collect()
     }
     pub fn entries(&self) -> Arc<Entries> {
         self.0.entries.read().unwrap_or_else(poisoned).clone()
@@ -597,6 +619,7 @@ impl Engine {
         let mut place = docs.0.place.lock().await;
         let mut changed = BTreeSet::new();
         let mut recheck = false;
+        changed.extend(docs.affected());
         let mut after = match place.through {
             Some(ordinal) => ordinal,
             None => {
@@ -698,7 +721,7 @@ impl Engine {
             }
             return;
         }
-        if before.is_some_and(|before| before.generation == now.generation) {
+        if before.is_some_and(|b| b.generation == now.generation && b.problem == now.problem) {
             return;
         }
         match &now.problem {

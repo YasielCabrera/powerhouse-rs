@@ -9,7 +9,7 @@ mod session;
 mod token;
 use crate::{Result, Secret, Secrets, Value, async_trait, digest, json};
 use anyhow::{Context, ensure};
-pub use apps::{App, Clients, Connection, Relay, Settings};
+pub use apps::{App, ClientSource, Clients, Connection, Relay, Settings};
 use apps::{Publisher, Registration, endpoint, loopback};
 pub use callback::router;
 use oauth2::url::Url;
@@ -46,7 +46,10 @@ impl Manager {
         let strict = !settings.apps.is_empty();
         let kept = settings.keep_clients.then_some(store.as_ref());
         for app in settings.apps {
-            issuers.insert(app.id.clone(), Publisher::load(app, &vault, kept).await?);
+            issuers.insert(
+                app.id.clone(),
+                Publisher::load(app, settings.clients.as_ref(), &vault, kept).await?,
+            );
         }
         let path = format!("{prefix}{CALLBACK}");
         let callback = match public_url {

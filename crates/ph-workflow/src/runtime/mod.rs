@@ -10,6 +10,7 @@ mod search;
 mod tools;
 use crate::{Engine, Result, Run, Status, Value, async_trait, json};
 use anyhow::{Context, bail, ensure};
+pub(crate) use catalog::{Pieces, installed as pieces};
 pub(crate) use editor::Previews;
 use ph_api::{FieldRequest, RequestContext, Right, Subgraph};
 use ph_extensions::CancellationToken;
@@ -37,7 +38,6 @@ pub struct RuntimeGraph {
     engine: Engine,
     vault: Vault,
     options: RuntimeOptions,
-    pieces: Arc<catalog::Pieces>,
     hostname: String,
     started: String,
 }
@@ -56,7 +56,6 @@ fn hostname() -> Option<String> {
 impl RuntimeGraph {
     pub fn new(engine: Engine, vault: Vault, options: RuntimeOptions) -> Self {
         Self {
-            pieces: Arc::new(catalog::installed(&engine)),
             engine,
             vault,
             options,

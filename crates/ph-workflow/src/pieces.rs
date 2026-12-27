@@ -2,8 +2,8 @@
 //! Connections, granted Reactor methods and index routes come from the host.
 //! Neither a step input nor a package can grant itself a client.
 use crate::{
-    Action, Builder, Call, Effect, Failure, Outcome, Result, Retry, RunResponse, Services, Step,
-    Value, async_trait, documents::Documents, json, redact::Known,
+    Action, Builder, Call, Effect, Failure, Limits, Outcome, Result, Retry, RunResponse, Services,
+    Step, Value, async_trait, documents::Documents, installed::PieceName, json, redact::Known,
 };
 use anyhow::{Context, ensure};
 use futures::FutureExt;
@@ -181,8 +181,8 @@ pub(crate) struct Block {
     hooks: Vec<String>,
     pub(crate) access: Access,
     version: String,
-    name: String,
-    kind: &'static str,
+    pub(crate) name: String,
+    pub(crate) kind: &'static str,
     effect: Effect,
     /// A general HTTP request, whose method says whether it only reads.
     request: bool,
@@ -625,21 +625,24 @@ struct Package {
 impl Builder {
     /// What the editor shows about a piece whose blocks are in Rust, such as
     /// `displayName`, `description` and `auth`.
-    pub fn describe(mut self, piece: &str, version: &str, descriptor: Value) -> Result<Self> {
+    pub fn describe(self, piece: &str, version: &str, descriptor: Value) -> Result<Self> {
         ensure!(
             piece != crate::CORE && descriptor.is_object(),
             "invalid or reserved piece"
         );
         let key = (piece.into(), version.into());
-        ensure!(
-            self.0.described.insert(key, descriptor).is_none(),
-            "duplicate piece"
-        );
+        self.0.installed.change(|installed| {
+            ensure!(
+                installed.described.insert(key, descriptor).is_none(),
+                "duplicate piece"
+            );
+            Ok(())
+        })?;
         Ok(self)
     }
     /// Add a trigger in Rust to a piece.
     pub fn trigger(
-        mut self,
+        self,
         piece: &str,
         version: &str,
         name: &str,
@@ -673,17 +676,41 @@ impl Builder {
             request: false,
         };
         let key = (piece.into(), version.into(), name.into());
-        ensure!(
-            piece != crate::CORE && self.0.piece_triggers.insert(key, block).is_none(),
-            "reserved or duplicate piece trigger"
-        );
+        let block = Arc::new(block);
+        self.0.installed.change(|now| now.trigger(key, block))?;
         Ok(self)
     }
+    /// Add a piece that stays until the server stops.
     pub async fn piece(
-        mut self,
+        self,
+        entry: PackageEntry,
+        options: NodeOptions,
+        access: Access,
+    ) -> Result<Self> {
+        let piece = Piece::open(entry, options, access, &self.0.limits).await?;
+        self.0.installed.change(|now| now.add(None, piece))?;
+        Ok(self)
+    }
+}
+/// A piece of a package whose code can run.
+#[derive(Clone)]
+pub struct Piece {
+    pub(crate) name: PieceName,
+    pub(crate) node: Node,
+    pub(crate) access: Access,
+    pub(crate) blocks: Vec<Block>,
+}
+impl Piece {
+    /// The name and the version that a package gives to its piece.
+    pub fn name_of(options: &Value) -> Result<PieceName> {
+        let package: Package = serde_json::from_value(options.clone())?;
+        Ok((package.name, package.version))
+    }
+    pub async fn open(
         entry: PackageEntry,
         mut options: NodeOptions,
         access: Access,
+        limits: &Limits,
     ) -> Result<Self> {
         ensure!(entry.kind() == "piece", "expected a workflow piece");
         let cfg: Package = serde_json::from_value(entry.options().clone())?;
@@ -695,11 +722,11 @@ impl Builder {
         );
         // Output could have the credentials of a connection.
         options.output = Output::Discard;
-        if let Some(mb) = self.0.limits.worker_memory_mb {
+        if let Some(mb) = limits.worker_memory_mb {
             options.heap_mb = mb;
         }
         let mut allowed = cfg.allow_addresses.clone();
-        allowed.extend(self.0.limits.allow_addresses.iter().cloned());
+        allowed.extend(limits.allow_addresses.iter().cloned());
         let entry = entry.option("allowAddresses", json!(allowed));
         let node = Node::open(entry, options).await?;
         let mut piece = node.description()["descriptor"].clone();
@@ -707,6 +734,7 @@ impl Builder {
             refuse_renewal(trigger);
         }
         let piece = Arc::new(piece);
+        let mut blocks: Vec<Block> = vec![];
         for (kind, list) in [("action", "actions"), ("trigger", "triggers")] {
             for item in piece[list]
                 .as_array()
@@ -735,48 +763,35 @@ impl Builder {
                     request: stated.is_none() && REQUEST == (cfg.name.as_str(), name),
                 };
                 ensure!(block.allows(effect), "invalid write effect");
-                self.0
-                    .pieces
-                    .entry((cfg.name.clone(), cfg.version.clone()))
-                    .or_insert_with(|| block.clone());
-                if kind == "action" {
-                    self = self.action(&cfg.name, &cfg.version, name, block)?;
-                } else {
-                    let key = (cfg.name.clone(), cfg.version.clone(), name.into());
-                    ensure!(
-                        self.0.piece_triggers.insert(key, block).is_none(),
-                        "duplicate piece trigger"
-                    );
-                }
+                blocks.push(block);
             }
         }
         for name in cfg.effects.keys() {
             ensure!(
-                self.0
-                    .blocks
-                    .contains_key(&(cfg.name.clone(), cfg.version.clone(), name.clone())),
+                blocks
+                    .iter()
+                    .any(|block| block.kind == "action" && block.name == *name),
                 "unknown action effect"
             );
         }
-        self.0.workers.push(node);
-        Ok(self)
+        Ok(Self {
+            name: (cfg.name, cfg.version),
+            node,
+            access,
+            blocks,
+        })
     }
 }
 impl crate::Engine {
-    /// One block of each installed piece and version.
-    pub(crate) fn piece_blocks(&self) -> impl Iterator<Item = (&str, &str, &Block)> {
-        self.pieces
-            .iter()
-            .map(|((name, version), block)| (name.as_str(), version.as_str(), block))
-    }
     /// A block of the newest installed version of a piece. A connection names
     /// no version.
-    pub(crate) fn newest(&self, piece: &str) -> Option<&Block> {
-        let versions = self.piece_blocks().filter(|(name, _, _)| *name == piece);
-        let newest = versions.max_by_key(|(_, version, _)| semver::Version::parse(version).ok());
-        newest.map(|(_, _, block)| block)
-    }
-    pub fn piece_workers(&self) -> impl Iterator<Item = Node> + '_ {
-        self.workers.iter().cloned()
+    pub(crate) fn newest(&self, piece: &str) -> Option<Arc<Block>> {
+        let installed = self.installed();
+        let versions = installed
+            .pieces
+            .iter()
+            .filter(|((name, _), _)| name == piece);
+        let newest = versions.max_by_key(|((_, version), _)| semver::Version::parse(version).ok());
+        newest.map(|(_, block)| block.clone())
     }
 }

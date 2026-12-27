@@ -6772,6 +6772,7 @@ dependencies = [
  "ph-extensions",
  "ph-http",
  "ph-identity",
+ "ph-packages",
  "ph-rt",
  "ph-sdk",
  "ph-secrets",

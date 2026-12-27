@@ -316,6 +316,7 @@ impl RuntimeGraph {
         let mut pieces = std::mem::take(pieces.as_array_mut().context("no catalog")?);
         pieces.retain(|piece| {
             self.latest(word(piece, "name"))
+                .as_deref()
                 .is_none_or(|v| piece["version"] == v)
         });
         Ok(pieces)
