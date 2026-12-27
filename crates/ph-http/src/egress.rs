@@ -24,6 +24,14 @@ const INTERNAL_V4: &[(Ipv4Addr, u8)] = &[
     (Ipv4Addr::new(203, 0, 113, 0), 24),
     (Ipv4Addr::new(224, 0, 0, 0), 3),
 ];
+/// The networks of a home, of an office or of a host.
+const PRIVATE_V4: &[(Ipv4Addr, u8)] = &[
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+];
+const PRIVATE_V6: (Ipv6Addr, u8) = (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7);
 const UNICAST_V6: (Ipv6Addr, u8) = (Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 3);
 /// Special ranges, and those that contain an IPv4 address.
 const INTERNAL_V6: &[(Ipv6Addr, u8)] = &[
@@ -52,9 +60,31 @@ fn is_public(ip: IpAddr) -> bool {
         }
     }
 }
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => PRIVATE_V4.iter().any(|range| within_v4(ip, *range)),
+        IpAddr::V6(ip) => within_v6(ip, PRIVATE_V6),
+    }
+}
+/// The address in a URL. A name has one only after the lookup.
+fn literal(url: &Url) -> Option<IpAddr> {
+    match url.host()? {
+        Host::Ipv4(ip) => Some(ip.into()),
+        Host::Ipv6(ip) => Some(IpAddr::V6(ip).to_canonical()),
+        Host::Domain(_) => None,
+    }
+}
+/// Whether the name is `end` or below it.
+fn is_below(name: &str, end: &str) -> bool {
+    let rest = name.strip_suffix(end);
+    rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+fn plain(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
 
 /// The addresses that a request may reach.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Egress {
     allowed: Arc<Vec<(IpAddr, u8)>>,
     /// Also the addresses that are not named.
@@ -64,6 +94,8 @@ pub struct Egress {
 enum Others {
     None,
     Public,
+    /// The public ones and those of private networks.
+    Network,
     /// `proxy` tells whether the proxy of the environment may look up the name.
     All {
         proxy: bool,
@@ -117,6 +149,25 @@ impl Egress {
             others: Others::All { proxy: true },
         }
     }
+    /// For a URL that the server at `base` named in an answer from `peer`, see
+    /// [`Response::peer`](crate::Response::peer). A server in a
+    /// private network can name addresses in private networks, and one on this
+    /// computer all of them. Any other server can only name public ones.
+    pub fn named_by(base: &Url, peer: Option<IpAddr>) -> Self {
+        let ip = literal(base).or(peer.map(|peer| peer.to_canonical()));
+        let name = plain(base.host_str().unwrap_or_default());
+        let others = match ip {
+            _ if is_below(&name, "localhost") => Others::All { proxy: true },
+            Some(ip) if ip.is_loopback() => Others::All { proxy: true },
+            Some(ip) if is_private(ip) => Others::Network,
+            None if cfg!(target_arch = "wasm32") && Self::public(base).is_err() => Others::Network,
+            _ => Others::Public,
+        };
+        Self {
+            allowed: Default::default(),
+            others,
+        }
+    }
     /// Refuse a URL that is not on a public host, for code that sends the
     /// request by itself. The scheme can be `http` too, and the one of a
     /// WebSocket. See [`Egress::check_unseen`] for what this cannot see.
@@ -147,17 +198,18 @@ impl Egress {
             || match self.others {
                 Others::None => false,
                 Others::Public => is_public(ip),
+                Others::Network => is_public(ip) || is_private(ip),
                 Others::All { .. } => true,
             }
     }
     /// Refuse a literal address that is not permitted. A name has an address
     /// only after the lookup.
     pub(crate) fn check_literal(&self, url: &Url) -> Result<(), Error> {
-        let ip = match url.host() {
-            Some(Host::Ipv4(ip)) => IpAddr::V4(ip),
-            Some(Host::Ipv6(ip)) => IpAddr::V6(ip),
-            Some(Host::Domain(_)) => return Ok(()),
-            None => return Err(Error::Request("the address has no host".into())),
+        if url.host().is_none() {
+            return Err(Error::Request("the address has no host".into()));
+        }
+        let Some(ip) = literal(url) else {
+            return Ok(());
         };
         match self.permits(ip) {
             true => Ok(()),
@@ -172,15 +224,12 @@ impl Egress {
         let Some(Host::Domain(name)) = url.host() else {
             return Ok(());
         };
-        let own = name.trim_end_matches('.').to_ascii_lowercase();
-        let internal = !own.contains('.')
-            || INTERNAL_NAMES.iter().any(|end| {
-                let rest = own.strip_suffix(end);
-                rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-            });
+        let own = plain(name);
+        let internal = !own.contains('.') || INTERNAL_NAMES.iter().any(|end| is_below(&own, end));
         match self.others {
             Others::All { .. } => Ok(()),
             Others::Public if !internal => Ok(()),
+            Others::Network if !is_below(&own, "localhost") => Ok(()),
             _ => Err(Error::Refused(name.to_owned())),
         }
     }
@@ -227,5 +276,57 @@ mod tests {
         assert!(check("http://10.1.2.3/", false));
         assert!(!check("http://api.example.com/", true));
         assert!(!check("http://1.1.1.1/", true));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_server_names_addresses_of_its_own_kind_of_network() {
+        for (base, expected) in [
+            ("http://127.0.0.1:4001/", Others::All { proxy: true }),
+            ("https://[::1]/", Others::All { proxy: true }),
+            ("http://localhost:4001/", Others::All { proxy: true }),
+            ("https://10.1.2.3/", Others::Network),
+            ("https://100.64.0.1/", Others::Network),
+            ("https://[fd00::1]/", Others::Network),
+            ("https://[::ffff:192.168.1.1]/", Others::Network),
+            ("https://1.1.1.1/", Others::Public),
+            ("https://203.0.113.5/", Others::Public),
+            // Nobody knows the address of this name.
+            ("https://docs.example.org/", Others::Public),
+        ] {
+            let base = Url::parse(base).unwrap();
+            let rule = Egress::named_by(&base, None);
+            assert!(rule.others == expected, "{base}");
+        }
+        let base = Url::parse("https://docs.example.org/").unwrap();
+        for (peer, expected) in [
+            ("127.0.0.1", Others::All { proxy: true }),
+            ("::ffff:10.1.2.3", Others::Network),
+            ("1.1.1.1", Others::Public),
+        ] {
+            let rule = Egress::named_by(&base, Some(peer.parse().unwrap()));
+            assert!(rule.others == expected, "{peer}");
+        }
+        let network = Egress {
+            allowed: Default::default(),
+            others: Others::Network,
+        };
+        let permits = |ip: &str| network.permits(ip.parse().unwrap());
+        for ip in ["10.0.0.1", "192.168.1.1", "fd00::1", "1.1.1.1"] {
+            assert!(permits(ip), "{ip}");
+        }
+        for ip in [
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "169.254.169.254",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "224.0.0.1",
+        ] {
+            assert!(!permits(ip), "{ip}");
+        }
+        let unseen = |url: &str| network.check_unseen(&Url::parse(url).unwrap()).is_ok();
+        assert!(unseen("https://files.lan/") && !unseen("https://app.localhost/"));
     }
 }

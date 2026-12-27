@@ -1,4 +1,5 @@
 use crate::*;
+use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::SocketAddr;
 
@@ -37,12 +38,15 @@ pub fn use_ring() {
 pub(crate) struct Native {
     client: reqwest::Client,
     egress: Egress,
+    /// The proxies that `client` uses.
+    proxies: Option<Matcher>,
 }
 impl Native {
     pub fn new(options: Options) -> Result<Self, Error> {
         use_ring();
         let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-        if options.direct || !options.egress.allows_proxy() {
+        let proxies = (!options.direct && options.egress.allows_proxy()).then(Matcher::from_system);
+        if proxies.is_none() {
             client = client.no_proxy();
         }
         if let Some(limit) = options.timeout {
@@ -58,6 +62,7 @@ impl Native {
         Ok(Self {
             client: client.map_err(|error| Error::Request(error.into()))?,
             egress: options.egress,
+            proxies,
         })
     }
 }
@@ -88,6 +93,10 @@ impl Client for Native {
         // A literal address never reaches the resolver.
         self.egress.check_literal(&request.url)?;
         let server = server(&request.url);
+        let proxied = self.proxies.as_ref().is_some_and(|proxies| {
+            let url = request.url.as_str().parse();
+            url.map_or(true, |url| proxies.intercept(&url).is_some())
+        });
         let mut call = self.client.request(request.method, request.url);
         call = call.headers(request.headers);
         if let Some(limit) = request.timeout {
@@ -105,10 +114,40 @@ impl Client for Native {
             status: answer.status(),
             headers: answer.headers().clone(),
             length: answer.content_length(),
+            peer: answer.remote_addr().filter(|_| !proxied).map(|a| a.ip()),
             blocks: answer
                 .bytes_stream()
                 .map(move |block| block.map_err(|error| failed(&server, error)))
                 .boxed(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn an_answer_that_a_proxy_can_have_brought_has_no_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let place = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 1024]).await;
+                let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        let mut client = Native::new(Options {
+            direct: true,
+            ..Options::within(Duration::from_secs(60))
+        })
+        .unwrap();
+        let get = || Request::get(Url::parse(&format!("http://{place}/")).unwrap());
+        let answer = client.send(get()).await.unwrap();
+        assert_eq!(answer.peer(), Some(place.ip()));
+        client.proxies = Some(Matcher::builder().http(format!("http://{place}")).build());
+        assert_eq!(client.send(get()).await.unwrap().peer(), None);
     }
 }

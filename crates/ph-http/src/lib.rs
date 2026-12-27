@@ -18,7 +18,7 @@ pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::use_ring;
 use serde::{Serialize, de::DeserializeOwned};
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{net::IpAddr, pin::Pin, sync::Arc, time::Duration};
 pub use url::Url;
 
 pub type Cause = Box<dyn std::error::Error + Send + Sync>;
@@ -148,12 +148,18 @@ pub struct Response {
     pub status: StatusCode,
     pub headers: HeaderMap,
     length: Option<u64>,
+    peer: Option<IpAddr>,
     blocks: Blocks<Error>,
 }
 impl Response {
     /// The length that the server announced.
     pub fn content_length(&self) -> Option<u64> {
         self.length
+    }
+    /// The address of the server that gave the answer. A proxy hides it, and
+    /// so does `fetch`.
+    pub fn peer(&self) -> Option<IpAddr> {
+        self.peer
     }
     /// The next block, or none at the end.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {

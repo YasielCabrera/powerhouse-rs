@@ -1,4 +1,4 @@
-use crate::{Error, Header, Options, Progress, Service, Status, reference, validate_hash};
+use crate::{Error, Header, Opened, Options, Progress, Service, Status, reference, validate_hash};
 use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
 use ph_http::{
@@ -7,7 +7,8 @@ use ph_http::{
 use ph_sdk::Subject;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// The answers without a file are small.
@@ -35,12 +36,16 @@ struct Metadata {
     created_at_utc: String,
 }
 
+/// A client and its rule.
+type Bucket = (Egress, Arc<dyn Client>);
 type Credentials = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 /// Auth tokens are generated for each Switchboard request. Redirects are
 /// refused so a different origin never receives the caller's credentials.
 #[derive(Clone)]
 pub struct Remote {
     client: Arc<dyn Client>,
+    /// The client for the addresses that this server names.
+    bucket: Arc<Mutex<Option<Bucket>>>,
     base: Url,
     stall: Duration,
     credentials: Option<Credentials>,
@@ -79,16 +84,9 @@ impl Remote {
                 && base.fragment().is_none(),
             "invalid remote"
         );
-        // `stall` limits the rest.
-        let client = ph_http::open(ph_http::Options {
-            timeout: None,
-            connect_timeout: Some(Duration::from_secs(10)),
-            idle_timeout: None,
-            egress: Egress::operator(),
-            direct: false,
-        })?;
         Ok(Self {
-            client,
+            client: open(Egress::operator())?,
+            bucket: Default::default(),
             base,
             stall: Duration::from_secs(60),
             credentials: None,
@@ -119,6 +117,20 @@ impl Remote {
             Some(token) => request.header(header::AUTHORIZATION, &token()?)?,
             None => request,
         })
+    }
+    /// The client for the address in an answer about a direct transfer, which
+    /// came from `peer`.
+    fn bucket(&self, peer: Option<IpAddr>) -> Result<Arc<dyn Client>> {
+        let egress = Egress::named_by(&self.base, peer);
+        let mut known = self.bucket.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((same, client)) = &*known
+            && *same == egress
+        {
+            return Ok(client.clone());
+        }
+        let client = open(egress.clone())?;
+        *known = Some((egress, client.clone()));
+        Ok(client)
     }
     /// The address in the answer about a direct transfer. It never gets the
     /// credentials of the caller.
@@ -152,14 +164,22 @@ impl Remote {
         if answer.status != StatusCode::OK {
             return Ok(None);
         }
+        let peer = answer.peer();
         let target: Value = self.within(answer.json(MAX_ANSWER)).await?;
-        let url = self.bucket_url(&target, Method::GET)?;
-        if url.origin() == self.base.origin() {
+        let own = |url: &str| Url::parse(url).is_ok_and(|url| url.origin() == self.base.origin());
+        if target["url"].as_str().is_some_and(own) {
             return Ok(None);
         }
-        let file = self.within(self.client.send(Request::get(url))).await?;
-        let complete = file.content_length().is_none_or(|n| n == size);
-        Ok((file.status == StatusCode::OK && complete).then_some(file))
+        let url = self.bucket_url(&target, Method::GET)?;
+        let file = self
+            .within(self.bucket(peer)?.send(Request::get(url)))
+            .await?;
+        ensure!(file.status == StatusCode::OK, refused(file.status));
+        ensure!(
+            file.content_length().is_none_or(|n| n == size),
+            "the bucket has a file of another size"
+        );
+        Ok(Some(file))
     }
     pub async fn pull(
         &self,
@@ -241,7 +261,10 @@ impl Remote {
                 other => other.map(|_| ()),
             };
             if let Err(error) = direct {
-                tracing::debug!("the file comes through the server: {error:#}");
+                tracing::info!(
+                    remote = self.origin(),
+                    "the file comes through the server: {error:#}"
+                );
             }
         }
         let stored = self.store(service, subject, opts, created, r).await?;
@@ -287,7 +310,7 @@ impl Remote {
         hash: &str,
         document_id: Option<&str>,
     ) -> Result<String> {
-        let (h, data) = service.get(hash).await?;
+        let (h, mut data) = service.get(hash).await?;
         let mut options = Options::new(&h.file_name, &h.mime_type).hash_first(hash, h.size_bytes);
         options.extension = h.extension;
         options.document_id = document_id.map(str::to_owned);
@@ -303,6 +326,7 @@ impl Remote {
             matches!(status, StatusCode::CREATED | StatusCode::CONFLICT),
             "reservation failed (HTTP {status})"
         );
+        let peer = response.peer();
         let response: Value = self.within(response.json(MAX_ANSWER)).await?;
         let expected = reference(hash)?;
         ensure!(
@@ -332,63 +356,133 @@ impl Remote {
             .push(id);
         let reservation = url.clone();
         let target = &response["uploadTarget"];
-        let direct = target["kind"] == "presigned-put";
-        let mut req = if direct {
-            let mut req = Request::new(Method::PUT, self.bucket_url(target, Method::PUT)?);
-            for (k, v) in target["headers"]
-                .as_object()
-                .context("missing upload headers")?
-            {
-                ensure!(
-                    !matches!(
-                        k.to_ascii_lowercase().as_str(),
-                        "authorization"
-                            | "cookie"
-                            | "host"
-                            | "proxy-authorization"
-                            | "transfer-encoding"
-                            | "content-length"
-                    ),
-                    Error::Invalid
-                );
-                let name = HeaderName::from_bytes(k.as_bytes())?;
-                req = req.header(name, v.as_str().ok_or(Error::Invalid)?)?;
-            }
-            req
+        let mut reason = None;
+        if target["kind"] == "presigned-put" {
+            let sent = match self.direct_upload(target) {
+                Ok(request) => {
+                    let bucket = self.bucket(peer)?;
+                    self.send_file(&bucket, request, data, h.size_bytes).await
+                }
+                // It never left.
+                Err(error) => Err(ph_http::Error::Request(error.into()).into()),
+            };
+            let error = match sent {
+                Ok(res) if res.status.is_success() => return Ok(expected),
+                Ok(res) => refused(res.status),
+                // The bucket can have the file although its answer was lost.
+                Err(error) if has_left(&error) => return Err(error),
+                Err(error) => error,
+            };
+            tracing::info!(
+                remote = self.origin(),
+                "the file goes through the server: {error:#}"
+            );
+            reason = Some(error);
+            data = service.get(hash).await?.1;
         } else {
             ensure!(
                 target.is_null() || target["kind"] == "switchboard",
                 Error::Invalid
             );
-            self.authorize(
-                Request::new(Method::PUT, url)
-                    .header(header::CONTENT_TYPE, "application/octet-stream")?,
-            )?
-        };
-        let progress = Progress::default();
-        let blocks = data.into_stream().map_err(Into::into);
-        req.body = Body::Stream(Box::pin(progress.follow(blocks)), h.size_bytes);
-        let sending = self.client.send(req);
-        let res = match progress.watch(self.stall, sending).await {
-            Some(Ok(res)) => Ok(res),
-            Some(Err(error)) => Err(error.into()),
-            None => Err(anyhow::anyhow!(STALLED)),
-        };
-        let refused = res.as_ref().is_ok_and(|res| !res.status.is_success());
-        // A bucket can have the file although its answer was lost.
-        if refused || (res.is_err() && !direct) {
-            let cancel = self.authorize(Request::new(Method::DELETE, reservation))?;
-            let _ = self.within(self.client.send(cancel)).await;
         }
-        let res = res?;
-        ensure!(!refused, "attachment transfer failed (HTTP {})", res.status);
-        if !direct {
-            let result: Value = self.within(res.json(MAX_ANSWER)).await?;
+        let request = Request::new(Method::PUT, url)
+            .header(header::CONTENT_TYPE, "application/octet-stream")?;
+        let request = self.authorize(request)?;
+        let sent = self.send_file(&self.client, request, data, h.size_bytes);
+        let sent = sent.await.and_then(|res| {
+            let status = res.status;
             ensure!(
-                result["hash"] == hash && result["ref"] == expected,
-                "invalid uploaded hash"
+                status.is_success(),
+                "attachment transfer failed (HTTP {status})"
             );
-        }
+            Ok(res)
+        });
+        let res = match sent {
+            Ok(res) => res,
+            Err(error) => {
+                self.cancel(reservation).await?;
+                return Err(match reason {
+                    Some(reason) => error.context(format!("{reason:#}, and through the server")),
+                    None => error,
+                });
+            }
+        };
+        let result: Value = self.within(res.json(MAX_ANSWER)).await?;
+        ensure!(
+            result["hash"] == hash && result["ref"] == expected,
+            "invalid uploaded hash"
+        );
         Ok(expected)
     }
+    /// The request for the bucket, still without the file.
+    fn direct_upload(&self, target: &Value) -> Result<Request> {
+        let mut request = Request::new(Method::PUT, self.bucket_url(target, Method::PUT)?);
+        let headers = target["headers"].as_object();
+        for (name, value) in headers.context("missing upload headers")? {
+            ensure!(
+                !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "authorization"
+                        | "cookie"
+                        | "host"
+                        | "proxy-authorization"
+                        | "transfer-encoding"
+                        | "content-length"
+                ),
+                Error::Invalid
+            );
+            let name = HeaderName::from_bytes(name.as_bytes())?;
+            request = request.header(name, value.as_str().ok_or(Error::Invalid)?)?;
+        }
+        Ok(request)
+    }
+    async fn send_file(
+        &self,
+        client: &Arc<dyn Client>,
+        mut request: Request,
+        data: Opened,
+        size: u64,
+    ) -> Result<Response> {
+        let progress = Progress::default();
+        let blocks = data.into_stream().map_err(Into::into);
+        request.body = Body::Stream(Box::pin(progress.follow(blocks)), size);
+        let sent = progress.watch(self.stall, client.send(request)).await;
+        Ok(sent.context(STALLED)??)
+    }
+    async fn cancel(&self, reservation: Url) -> Result<()> {
+        let cancel = self.authorize(Request::new(Method::DELETE, reservation))?;
+        let _ = self.within(self.client.send(cancel)).await;
+        Ok(())
+    }
 }
+fn open(egress: Egress) -> Result<Arc<dyn Client>, ph_http::Error> {
+    ph_http::open(ph_http::Options {
+        // The limit of a stall counts for the rest.
+        timeout: None,
+        connect_timeout: Some(Duration::from_secs(10)),
+        idle_timeout: None,
+        egress,
+        direct: false,
+    })
+}
+fn refused(status: StatusCode) -> anyhow::Error {
+    match status.is_redirection() {
+        true => anyhow::anyhow!("the bucket sent a redirect, which is not followed"),
+        false => anyhow::anyhow!("the bucket answered HTTP {status}"),
+    }
+}
+/// Whether the bucket can have got the file. `fetch` does not tell, and then
+/// the server gets the file too.
+fn has_left(error: &anyhow::Error) -> bool {
+    use ph_http::Error::{Network, Redirect, Refused, Request, Unreachable};
+    let error = error.downcast_ref();
+    let unclear = cfg!(target_arch = "wasm32") && matches!(error, Some(Network(..)));
+    !unclear
+        && !matches!(
+            error,
+            Some(Refused(_) | Request(_) | Unreachable(..) | Redirect(_))
+        )
+}
+
+#[cfg(all(test, feature = "routes"))]
+mod tests;

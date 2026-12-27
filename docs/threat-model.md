@@ -151,6 +151,7 @@ A server sends requests to addresses that a document, a peer or a setting names:
 | --- | --- |
 | Send the server, with its token, to another address | No redirect is followed |
 | Keep a request open, or fill the memory with an answer | A limit for the time, and a limit for the size of each answer that the server keeps in memory. A file and an answer of the model gateway go on in blocks, and have a limit for the time without a block |
+| Name a bucket for a file at a private address | A peer accepts it only from a server in a private network or on the same computer, see [the rules](operations.md#direct-s3-uploads). Otherwise the file goes through the server |
 | Use the token address of a connection to reach a private address | The server connects only to an address that it checked, so a name cannot change between the check and the connection. `workflowLimits.allowAddresses` opens addresses. An address that the operator set is not limited |
 
 **Code that runs in WebAssembly, in a browser or on Cloudflare Workers, does not see the address behind a name.** There the check refuses private addresses in the URL, names without a dot, and the names of private networks such as `localhost`, `*.local` and `*.internal`. It cannot refuse a public name with a private address. The native server refuses this name.

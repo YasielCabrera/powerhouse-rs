@@ -5887,6 +5887,7 @@ dependencies = [
  "bytes",
  "futures",
  "http 1.6.0",
+ "hyper-util",
  "js-sys",
  "ph-rt",
  "reqwest",

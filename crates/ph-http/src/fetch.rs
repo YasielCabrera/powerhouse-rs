@@ -217,6 +217,7 @@ async fn ask(
         status: status.map_err(|error| Error::Request(error.into()))?,
         length: length.and_then(|length| length.to_str().ok()?.parse().ok()),
         headers,
+        peer: None,
         blocks: futures::stream::empty().boxed(),
     };
     Ok((head, answer.body()))
