@@ -3,7 +3,9 @@ use crate::outage;
 use anyhow::{Result, ensure};
 use outage::Outage;
 use ph_identity::{TokenRules, Wallet, store_account};
-use ph_runtime::{AppKey, Builder, Claims, Config, Credentials, IdentityStore, Runtime, now};
+use ph_runtime::{
+    AppKey, Builder, Claims, Config, Credentials, IdentityStore, Instances, Runtime, now,
+};
 use ph_store::MemoryStore;
 use std::{
     path::Path,
@@ -117,7 +119,10 @@ async fn a_trial_changes_neither_the_folder_nor_the_account() -> Result<()> {
 
     let config = config(folder.path());
     let copy = Arc::new(MemoryStore::default());
-    let trial = Builder::new(config.clone()).store(copy).trial();
+    // Only the store of the settings can have several servers, and not a copy.
+    let mut several = config.clone();
+    several.instances = Instances::Many;
+    let trial = Builder::new(several).store(copy).trial();
     let trial = trial.open().await?;
     assert!(trial.credentials.grants()?.is_empty());
     trial.close().await?;

@@ -5568,6 +5568,7 @@ dependencies = [
  "ph-sdk",
  "ph-store",
  "ph-store-hypercore",
+ "ph-store-sqlite",
  "ph-switchboard",
  "ph-sync",
  "ph-sync-graphql",

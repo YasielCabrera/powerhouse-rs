@@ -266,10 +266,11 @@ enum Command {
     /// Connect an MCP client over stdio to the running server of --url.
     #[command(args = uses(shared::REMOTE))]
     Mcp,
-    /// Save a consistent store backup and the local attachment cache. Keys stay separate.
+    /// Save the store at one moment and its attachments in a new folder. Keys stay separate.
     #[command(args = uses(shared::RUNTIME))]
     Backup { path: PathBuf },
-    /// Restore a backup into an empty store after checking integrity and required models.
+    /// Restore a backup, an archive or the database file of a Durable Object into an empty
+    /// store, after checking integrity and required models.
     #[command(args = uses(shared::PERSISTENT))]
     Restore { path: PathBuf },
     /// Sync a collection in both directions and report the durable positions.
@@ -755,7 +756,7 @@ async fn execute(options: Options) -> Result<()> {
         return print(&run.await?);
     }
     let mut settings = options.config()?;
-    let config = settings.node.clone();
+    let mut config = settings.node.clone();
     match &options.command {
         Command::Bindings(args) => return args.generate(config),
         Command::Cases { paths, stdio } => {
@@ -850,6 +851,12 @@ async fn execute(options: Options) -> Result<()> {
         );
     }
     let online = online::check(&options.command, &options.shared.branch).is_ok();
+    if let (Command::Backup { .. }, Some(count)) =
+        (&options.command, &mut config.postgres_connections)
+    {
+        // The export keeps one connection, and the lease needs another one.
+        *count = (*count).max(2);
+    }
     let runtime = Runtime::open(config).await.map_err(|error| {
         if !error.is::<ph_runtime::StoreInUse>() {
             return error;

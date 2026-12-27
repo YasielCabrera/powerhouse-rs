@@ -39,7 +39,8 @@ ph-codegen = { path = "../ph-codegen" }
 ph-model = { path = "../ph-model" }
 ph-model-wasm = { path = "../ph-model-wasm" }
 ph-model-js = { path = "../ph-model-js" }
-ph-store = { path = "../ph-store" }
+ph-store = { path = "../ph-store", features = ["archive"] }
+ph-store-sqlite = { path = "../ph-store-sqlite" }
 ph-store-hypercore = { path = "../ph-store-hypercore" }
 ph-wire = { path = "../ph-wire" }
 ph-switchboard = { path = "../ph-switchboard" }

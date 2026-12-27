@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { gunzipSync } from "node:zlib";
 import { requestStop } from "@powerhousedao/host-core";
 import { Kysely, PostgresDialect } from "kysely";
 import pg from "pg";
@@ -48,6 +49,14 @@ const run = async (program, args) => {
   return JSON.parse(stdout);
 };
 const ph = (...args) => run("target/debug/ph-rs", args);
+/** The records in the archive of a backup. */
+const recordsOf = (backup) =>
+  gunzipSync(readFileSync(join(backup, "store.jsonl.gz")))
+    .toString()
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line).record)
+    .filter(Boolean);
 const server = [
   ...["--switchboard-config", settings, "--data-dir", data],
   ...["--package", join(board, "powerhouse.json")],
@@ -269,7 +278,7 @@ try {
   mkdirSync(join(root, "backups"));
   const backup = join(root, "backups", "copy");
   assert.equal((await ph(...server, "backup", backup)).attachments, 1);
-  const { records } = JSON.parse(readFileSync(join(backup, "store.json")));
+  const records = recordsOf(backup);
   const grants = Object.fromEntries(
     records
       .filter((row) => row.namespace === "switchboard.permissions")
@@ -342,11 +351,8 @@ try {
       which,
     );
   }
-  const { records: rest } = JSON.parse(
-    readFileSync(join(backup, "store.json")),
-  );
   assert(
-    rest.some(
+    recordsOf(backup).some(
       (row) => row.namespace === "reactor.purged" && row.key === ids.erased,
     ),
   );
