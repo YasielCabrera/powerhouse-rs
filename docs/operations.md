@@ -1222,7 +1222,46 @@ An invalid value stops startup.
 
 ### Run code that needs Node beside a Worker
 
-A native server starts Node itself and needs nothing of this. A server [in a Worker](worker.md#code-that-needs-node) cannot, so it gives such code to the program `ph-extension-host`. It needs Node 24 in its `PATH`, and one server:
+A native server starts Node itself and needs nothing of this. A server [in a Worker](worker.md#code-that-needs-node) cannot, so it gives such code to the program `ph-extension-host`.
+
+**On Cloudflare**, the program runs in a container. No image is published, so build it from a checkout of this repository with the version of your server. Then add it to the project:
+
+```sh
+docker build --platform linux/amd64 -f docker/companion.Dockerfile -t powerhouse-companion .
+```
+
+`ph-rs cloud dev` and `ph-rs cloud deploy` then build `companion/Dockerfile` of the project with the Docker of your computer, and `deploy` also sends the image to your account. **Your account pays for the container while it runs.**
+
+The parts in the project:
+
+1. In `wrangler.jsonc`, add these parts. The entry in `migrations` must be a new one at the end, with a tag of its own:
+
+   ```jsonc
+   "durable_objects": {
+     "bindings": [
+       { "name": "SWITCHBOARD", "class_name": "Switchboard" },
+       { "name": "COMPANION", "class_name": "Companion" }
+     ]
+   },
+   "migrations": [
+     { "tag": "v1", "new_sqlite_classes": ["Switchboard"] },
+     { "tag": "v2", "new_sqlite_classes": ["Companion"] }
+   ],
+   "containers": [{
+     "class_name": "Companion",
+     "image": "./companion/Dockerfile",
+     "instance_type": "basic",
+     "max_instances": 1
+   }]
+   ```
+
+2. Add `"extensions": { "companion": true }` to `PH_CONFIG`.
+3. Export the class in `src/worker.js`: `export { Companion, default, Gateway, Switchboard } from "@powerhousedao/ph-worker";`
+4. Write `companion/Dockerfile` with the line `FROM powerhouse-companion`.
+
+For a new version of the server, also build the image again.
+
+**On your own computer**, the program needs Node 24 in its `PATH`, and one server:
 
 ```sh
 cargo build --release --locked -p ph-extensions --bin ph-extension-host

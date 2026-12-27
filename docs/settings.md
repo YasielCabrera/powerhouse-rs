@@ -302,8 +302,8 @@ A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` f
 | `PH_SWITCHBOARD_PUBLIC_URL`, `ADMINS` | As the variables above. They win over `PH_CONFIG` |
 | `PH_ATTACHMENTS` | The R2 bucket for the attachments and [the packages](worker.md#install-a-package) |
 | `LOADER` | Loads [the code of packages](worker.md#code-of-packages). Without it, a package has only its models |
-| `COMPANION` | Leads to [the companion](worker.md#code-that-needs-node), for code that needs Node |
-| `PH_COMPANION_TOKEN` | Secret. The token of this start of the companion |
+| `COMPANION` | Leads to [the companion](worker.md#code-that-needs-node), for code that needs Node. The namespace of the class `Companion`, or a service |
+| `PH_COMPANION_TOKEN` | Secret, only if `COMPANION` is a service. The token of this start of the companion |
 | `PH_SWITCHBOARD_NAME` | The name of the object. The default is `switchboard` |
 
 ## Settings file

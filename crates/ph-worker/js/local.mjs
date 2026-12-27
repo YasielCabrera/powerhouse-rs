@@ -27,7 +27,9 @@ export function key() {
  * and `secrets` has their values by name. The files are in the folder `files`,
  * or the Worker has no bucket. `examples` takes the build with the example
  * models, and `internet` is what a request to another server reaches.
- * `companion` has the address and the token of a running ph-extension-host.
+ * `companion` has the address and the token of a running ph-extension-host. Or
+ * it has the `image` of one, and the class Companion then runs it with the
+ * Docker of this computer. `engine` has the settings of workerd for that.
  */
 export async function start({
   data,
@@ -44,7 +46,9 @@ export async function start({
 }) {
   mkdirSync(data, { recursive: true });
   const text = JSON.stringify;
-  if (companion) secrets = { ...secrets, PH_COMPANION_TOKEN: companion.token };
+  const { address, token, image, engine } = companion ?? {};
+  const own = companion && !address;
+  if (address) secrets = { ...secrets, PH_COMPANION_TOKEN: token };
   const names = Object.keys(secrets).map(
     (name) => `(name = ${text(name)}, fromEnvironment = ${text(name)})`,
   );
@@ -56,9 +60,9 @@ export async function start({
       `(name = "disk", disk = (path = ${text(resolve(data))}, writable = true))`,
       ...(stored ? [stored.service] : []),
       `(name = "internet", ${internet})`,
-      ...(companion
+      ...(address
         ? [
-            `(name = "companion", external = (address = ${text(companion.address)}, http = ()))`,
+            `(name = "companion", external = (address = ${text(address)}, http = ()))`,
           ]
         : []),
     ],
@@ -67,13 +71,18 @@ export async function start({
     (name = "ph_worker.wasm", wasm = embed "ph_worker.wasm"),
     (name = "quickjs.wasm", wasm = embed "quickjs.wasm"),
   ],
-  durableObjectNamespaces = [(className = "Switchboard", uniqueKey = "powerhouse-switchboard", enableSql = true)],
+  durableObjectNamespaces = [
+    (className = "Switchboard", uniqueKey = "powerhouse-switchboard", enableSql = true),
+    ${own ? `(className = "Companion", uniqueKey = "powerhouse-companion", enableSql = true${image ? `, container = (imageName = ${text(image)})` : ""}),` : ""}
+  ],
   durableObjectStorage = (localDisk = "disk"),
+  ${image ? `containerEngine = (localDocker = (${engine})),` : ""}
   bindings = [
     (name = "SWITCHBOARD", durableObjectNamespace = "Switchboard"),
     ${stored ? `(name = "PH_ATTACHMENTS", r2Bucket = "files"),` : ""}
     (name = "LOADER", workerLoader = (id = "packages")),
-    ${companion ? `(name = "COMPANION", service = "companion"),` : ""}
+    ${address ? `(name = "COMPANION", service = "companion"),` : ""}
+    ${own ? `(name = "COMPANION", durableObjectNamespace = "Companion"),` : ""}
     (name = "PH_CONFIG", json = ${text(text(settings))}),
     ${names.concat(bindings).join(",\n    ")}
   ],`,

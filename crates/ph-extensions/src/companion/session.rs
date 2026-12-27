@@ -148,13 +148,23 @@ pub(super) async fn run(
 /// End the process and everything that it has started.
 async fn end(child: &mut Child, group: Option<u32>) -> Result<()> {
     #[cfg(unix)]
-    if let Some(group) = group.and_then(|group| rustix::process::Pid::from_raw(group as i32)) {
+    let group = group.and_then(|group| rustix::process::Pid::from_raw(group as i32));
+    #[cfg(unix)]
+    if let Some(group) = group {
         // Nothing is left of most of them.
         let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     }
     #[cfg(not(unix))]
     let _ = group;
     child.kill().await?;
+    // The first process of a container gets what the ended one has started, and
+    // has to take their status. Another one has none of them.
+    #[cfg(unix)]
+    if let Some(group) = group {
+        while let Ok(Some(_)) =
+            rustix::process::waitpgid(group, rustix::process::WaitOptions::NOHANG)
+        {}
+    }
     Ok(())
 }
 
