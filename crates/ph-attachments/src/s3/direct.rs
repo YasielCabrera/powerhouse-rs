@@ -330,6 +330,42 @@ mod tests {
         Ok(())
     }
 
+    /// A peer that cannot use the bucket sends the file to the server.
+    #[tokio::test]
+    async fn a_server_with_a_bucket_also_takes_the_file_itself() -> Result<()> {
+        let reactor = ph_sdk::Reactor::memory(ph_sdk::Registry::new())?;
+        let host = ph_api::Host::open(reactor.clone());
+        let mut service = Service::memory(reactor);
+        // Nobody can send anything to this address.
+        service.direct = Some(direct("https://127.0.0.1:1")?);
+        let key = ph_identity::AppKey::generate();
+        let claims = ph_identity::Claims {
+            address: "0x0000000000000000000000000000000000000001".into(),
+            app_key: key.did().into(),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            expires_at: None,
+        };
+        host.credentials.grant(&claims, None)?;
+        let now = parse_millis(&timestamp())? / 1000;
+        let token = key.bearer(&claims.address, "eip155", 1, now, 60, None)?;
+        let routes = crate::router(crate::Routes::new(host, service.clone()));
+        let server = ph_api::serve_router(routes, "127.0.0.1:0".parse()?).await?;
+        let remote = crate::Remote::new(&format!("http://{}", server.address))?
+            .authorization(move || Ok(token.clone()));
+
+        let own = Service::memory(ph_sdk::Reactor::memory(ph_sdk::Registry::new())?);
+        let user = ph_sdk::Subject::default();
+        let hash = crate::hash(b"abc");
+        let options = Options::new("a.txt", "text/plain").hash_first(&hash, 3);
+        let id = own.reserve(&user, options).await?.reservation_id;
+        own.put(&user, &id, bytes::Bytes::from_static(b"abc"))
+            .await?;
+        assert_eq!(remote.push(&own, &hash).await?, crate::reference(&hash)?);
+        assert_eq!(service.stat(&hash).await?.status, Status::Available);
+        Ok(())
+    }
+
     /// For the headers that both can sign, the result is that of the library.
     #[tokio::test]
     async fn signatures_agree_with_the_object_store() -> Result<()> {

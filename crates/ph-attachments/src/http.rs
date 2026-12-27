@@ -282,9 +282,6 @@ async fn upload(
         return reported(&c, &id, &headers, report).await;
     }
     let user = c.contributor(&headers).await?;
-    if c.service.uses_direct_uploads() {
-        return Err(Error::Invalid.into());
-    }
     let result = c
         .service
         .upload(&user, &id, body.into_data_stream().map_err(Into::into))
