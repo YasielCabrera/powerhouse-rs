@@ -258,3 +258,59 @@ fn a_deployment_can_stop_anywhere_and_creates_everything_once() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn code_for_node_gets_a_container_only_if_somebody_asks() -> Result<()> {
+    let mut cloud = Cloud::new()?;
+    let mut init = vec!["init", "--server", "server.tgz", "--admin", ADMIN];
+    init.extend(["--url", "https://docs.example.org"]);
+    let mut own = init.clone();
+    own.extend(["--companion", "powerhouse-companion:test"]);
+    let mut bad = init.clone();
+    bad.extend(["--companion", "two words"]);
+    cloud.refused(&bad, "not the name of an image")?;
+    cloud.done(&own, "")?;
+    fs::create_dir_all(cloud.path(PACKAGE).parent().context("folder")?)?;
+    fs::write(cloud.path(PACKAGE), r#"{"version":"0.1.0"}"#)?;
+    let image = cloud.read("companion/Dockerfile")?;
+    ensure!(
+        image.ends_with("\nFROM powerhouse-companion:test\n"),
+        "{image}"
+    );
+    ensure!(cloud.read("src/worker.js")?.contains("Companion"), "entry");
+    let plan = cloud.done(&["deploy", "--dry-run"], "")?;
+    assert_eq!(plan["container"], true);
+    let config = cloud.read("wrangler.jsonc")?;
+    cloud.calls()?;
+
+    // A file that lacks a part says which one, before the first call.
+    for (part, other, reason) in [
+        ("\"COMPANION\"", "\"OTHER\"", "durable_objects"),
+        ("[\"Companion\"]", "[\"Other\"]", "migrations"),
+        ("\"class_name\": \"Companion\",", "", "containers"),
+    ] {
+        ensure!(config.contains(part), "{part}");
+        fs::write(cloud.path("wrangler.jsonc"), config.replace(part, other))?;
+        cloud.refused(&["deploy", "--yes"], reason)?;
+    }
+    assert_eq!(cloud.calls()?, [""; 0]);
+
+    // A project that has the container keeps it, also without the option.
+    fs::write(cloud.path("wrangler.jsonc"), &config)?;
+    fs::remove_file(cloud.path("src/worker.js"))?;
+    cloud.done(&init, "")?;
+    ensure!(cloud.read("src/worker.js")?.contains("Companion"), "entry");
+
+    // The files without a container keep nothing of it, and a later wish for
+    // one names the lines, because the file belongs to the person.
+    fs::remove_dir_all(cloud.path(""))?;
+    cloud.done(&init, "")?;
+    for name in ["wrangler.jsonc", "src/worker.js"] {
+        let text = cloud.read(name)?.to_lowercase();
+        ensure!(!text.contains("companion"), "{name}: {text}");
+    }
+    ensure!(!cloud.path("companion").exists(), "a folder for nothing");
+    cloud.refused(&own, "migrations")?;
+    ensure!(!cloud.path("companion").exists(), "half of a change");
+    Ok(())
+}

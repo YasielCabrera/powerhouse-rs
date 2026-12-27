@@ -27,6 +27,8 @@ const CONFIG: &str = "wrangler.jsonc";
 const LOCAL_SECRETS: &str = ".dev.vars";
 const SECRETS: &str = ".prod.vars";
 const KEY: &str = "PH_RENOWN_PRIVATE_KEY";
+/// The entry of the Worker.
+const ENTRY: &str = "src/worker.js";
 const ADDRESS: &str = "PH_SWITCHBOARD_PUBLIC_URL";
 
 #[derive(clap::Subcommand)]
@@ -133,6 +135,10 @@ struct Worker {
     migrations: Vec<Migration>,
     #[serde(default)]
     r2_buckets: Vec<Bucket>,
+    #[serde(default)]
+    containers: Vec<Container>,
+    #[serde(default)]
+    services: Vec<Service>,
     route: Option<Value>,
     routes: Option<Vec<Value>>,
 }
@@ -145,6 +151,14 @@ struct Objects {
 struct Object {
     name: String,
     class_name: String,
+}
+#[derive(Deserialize)]
+struct Container {
+    class_name: Option<String>,
+}
+#[derive(Deserialize)]
+struct Service {
+    binding: String,
 }
 #[derive(Deserialize)]
 struct Migration {
@@ -167,6 +181,40 @@ impl Worker {
         let mut all = self.r2_buckets.iter();
         let own = all.find(|bucket| bucket.binding == "PH_ATTACHMENTS")?;
         own.bucket_name.is_some().then_some(own)
+    }
+    fn has_object(&self, name: &str, class: &str) -> bool {
+        let mut all = self.durable_objects.bindings.iter();
+        all.any(|object| object.name == name && object.class_name == class)
+    }
+    fn creates(&self, class: &str) -> bool {
+        let mut all = self.migrations.iter().flat_map(|m| &m.new_sqlite_classes);
+        all.any(|own| own == class)
+    }
+    /// Whether another program than a container runs the code for Node.
+    fn has_program(&self) -> bool {
+        self.services.iter().any(|own| own.binding == "COMPANION")
+    }
+    /// What the file needs for a container of the companion.
+    fn lacks_companion(&self) -> Vec<&'static str> {
+        let mut containers = self.containers.iter();
+        let own = |c: &Container| c.class_name.as_deref() == Some("Companion");
+        [
+            (
+                self.has_object("COMPANION", "Companion"),
+                r#"{ "name": "COMPANION", "class_name": "Companion" } in "durable_objects""#,
+            ),
+            (
+                self.creates("Companion"),
+                r#"a new last entry { "tag": "v2", "new_sqlite_classes": ["Companion"] } in "migrations""#,
+            ),
+            (
+                containers.any(own),
+                r#""containers": [{ "class_name": "Companion", "image": "./companion/Dockerfile", "instance_type": "basic", "max_instances": 1 }]"#,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(there, part)| (!there).then_some(part))
+        .collect()
     }
     /// The domains in the routes of the file.
     fn domains(&self) -> impl Iterator<Item = &str> {
@@ -209,6 +257,12 @@ impl Project {
         for warning in settings.warnings {
             eprintln!("warning: {warning}");
         }
+        let lacks = self.worker.lacks_companion();
+        ensure!(
+            !settings.config.extensions.companion || self.worker.has_program() || lacks.is_empty(),
+            "extensions.companion is true, but {CONFIG} has no container for it. Add there: {}. {ENTRY} also has to export the class Companion",
+            lacks.join("; ")
+        );
         Ok(settings.config)
     }
     /// The tool of the platform. The first call installs the packages of the

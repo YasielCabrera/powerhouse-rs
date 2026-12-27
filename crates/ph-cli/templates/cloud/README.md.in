@@ -8,7 +8,7 @@ A [Powerhouse Switchboard](https://github.com/YasielCabrera/powerhouse-rs) in on
 | `src/worker.js` | The entry of the Worker. The npm package has the server |
 | `public/` | Files that Cloudflare serves without the server |
 | `.dev.vars` | The secrets for your own computer. Never commit it |
-
+@README@
 ## Run it on your computer
 
 ```sh

@@ -74,7 +74,11 @@ struct Plan<'a> {
     secrets: BTreeSet<String>,
     /// Their values, and where each comes from.
     values: BTreeMap<String, (String, &'static str)>,
+    /// Whether code of packages runs in a container.
+    container: bool,
 }
+const CONTAINER: &str =
+    "builds the image for code that needs Node with the Docker of this computer, and stores it";
 impl<'a> Plan<'a> {
     fn read(project: &'a Project) -> Result<Self> {
         let settings = project.settings(|_| None)?;
@@ -88,14 +92,12 @@ impl<'a> Plan<'a> {
         );
         let public = settings.server.public_url.as_deref().unwrap_or_default();
         let url = address(public, &worker.name)?;
-        let mut objects = worker.durable_objects.bindings.iter();
         ensure!(
-            objects.any(|o| o.name == "SWITCHBOARD" && o.class_name == "Switchboard"),
+            worker.has_object("SWITCHBOARD", "Switchboard"),
             "{CONFIG} needs the Durable Object SWITCHBOARD with the class Switchboard"
         );
-        let mut steps = worker.migrations.iter();
         ensure!(
-            steps.any(|step| step.new_sqlite_classes.iter().any(|c| c == "Switchboard")),
+            worker.creates("Switchboard"),
             "{CONFIG} needs a migration with \"new_sqlite_classes\": [\"Switchboard\"]"
         );
         ensure!(
@@ -142,6 +144,7 @@ impl<'a> Plan<'a> {
             administrators: access.admins.clone(),
             secrets: names,
             values,
+            container: settings.extensions.companion && !worker.has_program(),
         })
     }
     fn upload(&self) -> Vec<&str> {
@@ -170,6 +173,9 @@ impl<'a> Plan<'a> {
                 "store the secret {name}, if it is not there{source}"
             ));
         }
+        if self.container {
+            steps.push(format!("{CONTAINER}, with wrangler"));
+        }
         steps.push(format!("run wrangler {}", self.upload().join(" ")));
         steps.push(format!("wait for {}ready", self.url));
         json!({
@@ -178,6 +184,7 @@ impl<'a> Plan<'a> {
             "domain": self.domain,
             "administrators": self.administrators,
             "bucket": bucket,
+            "container": self.container,
             "secrets": self.secrets,
             "server": Package::VERSION,
             "plan": "Workers Paid",
@@ -273,6 +280,9 @@ impl Deploy {
         eprintln!("This deployment");
         for line in news {
             eprintln!("- {line}");
+        }
+        if plan.container {
+            eprintln!("- {CONTAINER}. Your account pays while one runs");
         }
         eprintln!("- uploads the server {} to {}", Package::VERSION, plan.url);
         // Without a terminal, wrangler asks nothing and replaces what is there.

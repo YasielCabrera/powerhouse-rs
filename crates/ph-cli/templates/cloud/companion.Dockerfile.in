@@ -1,0 +1,4 @@
+# The image for code of packages that needs Node. It comes from
+# docker/companion.Dockerfile in the repository of the server, which has to be
+# of the same version as the server.
+FROM @IMAGE@

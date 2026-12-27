@@ -147,6 +147,25 @@ try {
     assert(!existsSync(join(notes, ".prod.vars")));
   });
 
+  // The dry run builds the image, so wrangler accepts all lines for it. An
+  // image that this computer lacks comes from the internet.
+  if (process.platform === "linux")
+    await step("A container for Node, and deploy --dry-run", async () => {
+      const node = join(work, "node");
+      await run(
+        work,
+        command,
+        ...["cloud", "init", node, "--server", file],
+        ...["--url", "https://node.example.org"],
+        ...["--admin", `0x${"1".repeat(40)}`],
+        ...["--companion", "node:24-trixie-slim"],
+      );
+      const plan = JSON.parse(
+        await run(work, command, "cloud", "deploy", node, "--dry-run"),
+      );
+      assert.equal(plan.container, true);
+    });
+
   await step("The template, and its page without a key", async () => {
     // Nobody published the package yet. `init` adds the two files that name
     // it again, with the packed one, and a test of ph-cli compares the others.

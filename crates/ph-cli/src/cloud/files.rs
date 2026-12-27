@@ -22,6 +22,41 @@ const FILES: &[(&str, &str)] = &[
     template!(".dev.vars.example", "dev.vars.example"),
     template!("README.md", "README.md"),
 ];
+const DOCKERFILE: (&str, &str) = template!("companion/Dockerfile", "companion.Dockerfile");
+/// What the files have more for the container, at these places.
+const COMPANION: [(&str, &str); 6] = [
+    (
+        "@SETTING@",
+        "\n      // Code of packages that needs Node runs in the container.\n      \"extensions\": { \"companion\": true },",
+    ),
+    (
+        "@OBJECT@",
+        ", { \"name\": \"COMPANION\", \"class_name\": \"Companion\" }",
+    ),
+    (
+        "@MIGRATION@",
+        ", { \"tag\": \"v2\", \"new_sqlite_classes\": [\"Companion\"] }",
+    ),
+    (
+        "@CONTAINER@",
+        r#"
+  // Your account pays for the container while it runs. It starts for a call, and
+  // sleeps some minutes after the last one.
+  "containers": [
+    {
+      "class_name": "Companion",
+      "image": "./companion/Dockerfile",
+      "instance_type": "basic",
+      "max_instances": 1
+    }
+  ],"#,
+    ),
+    ("@CLASS@", "Companion, "),
+    (
+        "@README@",
+        "| `companion/Dockerfile` | The image for code of packages that needs Node. A new version of the server needs a new one |\n",
+    ),
+];
 /// The names of files with secrets, which Git must never take.
 const IGNORED: &str = include_str!("../../templates/cloud/gitignore.in");
 
@@ -45,6 +80,11 @@ pub struct Init {
     /// `npm run pack:worker` makes one in a checkout of this repository.
     #[arg(long, value_name = "FILE")]
     server: Option<PathBuf>,
+    /// Also run code of packages that needs Node, in a container of this image.
+    /// `docker build` with docker/companion.Dockerfile makes one in a checkout
+    /// of this repository.
+    #[arg(long, value_name = "IMAGE")]
+    companion: Option<String>,
 }
 
 /// What the templates leave open.
@@ -54,6 +94,10 @@ struct Answers {
     admins: String,
     /// The version of the package, or `file:` with a file of the project.
     source: String,
+    /// The project has a container for the companion.
+    container: bool,
+    /// The image for it.
+    companion: Option<String>,
 }
 impl Init {
     pub fn run(&self) -> Result<Value> {
@@ -84,15 +128,32 @@ impl Init {
             "the package {} is not published yet. In a checkout of this repository, run `npm run build:worker` and `npm run pack:worker`, and name the file with --server",
             package.name
         );
+        if let Some(image) = &self.companion {
+            ensure!(
+                !image.is_empty() && image.chars().all(|c| c.is_ascii_graphic()),
+                "\"{image}\" is not the name of an image"
+            );
+        }
         let answers = if new {
             self.ask(&folder, source)?
         } else {
             let worker = Project::open(&folder)?.worker;
+            // The person can have changed the file.
+            let lacks = worker.lacks_companion();
+            if self.companion.is_some() {
+                ensure!(
+                    lacks.is_empty(),
+                    "`init` does not change {CONFIG}. To use a container for Node, first add there: {}. Also set \"extensions\": {{ \"companion\": true }} in PH_CONFIG, and export the class Companion in {ENTRY}",
+                    lacks.join("; ")
+                );
+            }
             Answers {
                 name: worker.name,
                 address: String::new(),
                 admins: String::new(),
                 source,
+                container: lacks.is_empty(),
+                companion: self.companion.clone(),
             }
         };
         let (mut created, mut kept) = (vec![], vec![]);
@@ -181,21 +242,30 @@ impl Init {
             address: address.trim_end_matches('/').to_owned(),
             admins,
             source,
+            container: self.companion.is_some(),
+            companion: self.companion.clone(),
         })
     }
 }
 
 /// The path and the text of each file without a secret.
 fn render(package: &Package, answers: &Answers) -> Result<Vec<(&'static str, String)>> {
+    let image = answers.companion.as_deref();
     let fill = |text: &str| {
+        let mut text = text.to_owned();
+        for (place, part) in COMPANION {
+            text = text.replace(place, if answers.container { part } else { "" });
+        }
         text.replace("@PACKAGE@", &package.name)
             .replace("@SOURCE@", &answers.source)
             .replace("@NAME@", &answers.name)
             .replace("@ADDRESS@", &answers.address)
             .replace("@ADMINS@", &answers.admins)
+            .replace("@IMAGE@", image.unwrap_or_default())
     };
     let mut files: Vec<_> = FILES
         .iter()
+        .chain(image.map(|_| &DOCKERFILE))
         .map(|(path, text)| (*path, fill(text)))
         .collect();
     let mut lock: Value = serde_json::from_str(LOCK)?;
@@ -274,6 +344,8 @@ mod tests {
             address: String::new(),
             admins: String::new(),
             source: Package::VERSION.into(),
+            container: false,
+            companion: None,
         };
         let mut files = render(&Package::read()?, &answers)?;
         files.push((".gitignore", IGNORED.into()));

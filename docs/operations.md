@@ -1224,15 +1224,16 @@ An invalid value stops startup.
 
 A native server starts Node itself and needs nothing of this. A server [in a Worker](worker.md#code-that-needs-node) cannot, so it gives such code to the program `ph-extension-host`.
 
-**On Cloudflare**, the program runs in a container. No image is published, so build it from a checkout of this repository with the version of your server. Then add it to the project:
+**On Cloudflare**, the program runs in a container. No image is published, so build it from a checkout of this repository with the version of your server. Then make the project with it:
 
 ```sh
 docker build --platform linux/amd64 -f docker/companion.Dockerfile -t powerhouse-companion .
+ph-rs cloud init my-server --companion powerhouse-companion
 ```
 
-`ph-rs cloud dev` and `ph-rs cloud deploy` then build `companion/Dockerfile` of the project with the Docker of your computer, and `deploy` also sends the image to your account. **Your account pays for the container while it runs.**
+`ph-rs cloud dev` and `ph-rs cloud deploy` then build `companion/Dockerfile` of the project with the Docker of your computer, and `deploy` also sends the image to your account. **Your account pays for the container while it runs.** The plan of `deploy` names it before you agree.
 
-The parts in the project:
+For a project that you have already:
 
 1. In `wrangler.jsonc`, add these parts. The entry in `migrations` must be a new one at the end, with a tag of its own:
 
@@ -1259,7 +1260,7 @@ The parts in the project:
 3. Export the class in `src/worker.js`: `export { Companion, default, Gateway, Switchboard } from "@powerhousedao/ph-worker";`
 4. Write `companion/Dockerfile` with the line `FROM powerhouse-companion`.
 
-For a new version of the server, also build the image again.
+For a new version of the server, also build the image again. `ph-rs cloud deploy` stops if a part is missing, and names it.
 
 **On your own computer**, the program needs Node 24 in its `PATH`, and one server:
 
