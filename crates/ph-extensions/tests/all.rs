@@ -12,3 +12,5 @@ mod processors;
 mod sharing;
 mod supervisor;
 mod support;
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
