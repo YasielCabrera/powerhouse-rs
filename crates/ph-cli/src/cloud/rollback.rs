@@ -124,7 +124,7 @@ async fn ready(url: &Url, limit: Duration) -> Result<Option<bool>> {
     if limit.is_zero() {
         return Ok(None);
     }
-    wait(&url.join("ready")?, limit).await?;
+    wait(&url.join("ready")?, limit, "npx wrangler tail").await?;
     Ok(Some(true))
 }
 

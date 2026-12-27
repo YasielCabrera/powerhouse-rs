@@ -1,0 +1,3 @@
+# Only these files go to the builder, so no secret does.
+*
+!server

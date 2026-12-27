@@ -1,0 +1,63 @@
+# The copy that does the background work. It always runs, and your account pays
+# for it at all times. Nobody reaches it from outside.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: "@NAME@-background"
+  annotations:
+    run.googleapis.com/ingress: internal
+    run.googleapis.com/minScale: "1"
+spec:
+  template:
+    metadata:
+      labels:
+        # `ph-rs cloud deploy` sends the time here, so that each deployment
+        # starts new copies, also if only the settings changed.
+        deployed: "0"
+      annotations:
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/cpu-throttling: "false"
+    spec:
+      # It may read the secrets of this server, and nothing else.
+      serviceAccountName: "@NAME@@@PROJECT@.iam.gserviceaccount.com"
+      containerConcurrency: 200
+      # An open subscription counts as a request.
+      timeoutSeconds: 3600
+      containers:
+        - image: "@IMAGE@"
+          args: ["--role", "background"]
+          ports:
+            - containerPort: 4001
+          env:
+            - name: PH_SWITCHBOARD_CONFIG
+              value: /settings/switchboard.json
+            # The platform keeps nothing on the disk.
+            - name: PH_USER_DATA_DIR
+              value: /tmp/powerhouse
+@SECRETS@
+          resources:
+            limits:
+              cpu: "1"
+              memory: 2Gi
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 4001
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 4001
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: settings
+              mountPath: /settings
+      volumes:
+        - name: settings
+          secret:
+            secretName: "@NAME@-settings"
+            items:
+              - key: latest
+                path: switchboard.json

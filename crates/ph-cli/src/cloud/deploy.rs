@@ -18,6 +18,9 @@ pub struct Deploy {
     /// The folder of the deployment.
     #[arg(default_value = ".")]
     folder: PathBuf,
+    /// Where the server runs. The project knows it, so this only makes sure.
+    #[arg(long, value_enum)]
+    platform: Option<containers::Platform>,
     /// Check everything and print the plan. This needs no account, and changes
     /// nothing.
     #[arg(long)]
@@ -51,7 +54,7 @@ pub fn address(text: &str, name: &str) -> Result<Url> {
             && url.path() == "/"
             && url.query().is_none()
             && url.username().is_empty(),
-        "{text} is not the public address of a Worker. It needs a form such as https://docs.example.org"
+        "{text} is not the public address of a server. It needs a form such as https://docs.example.org"
     );
     if let Some(own) = host.strip_suffix(PLATFORM) {
         let team = own.strip_prefix(name).and_then(|own| own.strip_prefix('.'));
@@ -213,6 +216,9 @@ impl<'a> Plan<'a> {
 
 impl Deploy {
     pub async fn run(&self) -> Result<Value> {
+        if let Some(project) = containers::Project::find(&self.folder, self.platform)? {
+            return project.deploy(self.dry_run, self.yes, self.wait).await;
+        }
         let project = Project::open(&self.folder)?;
         let mut plan = Plan::read(&project)?;
         if let Some((key, _)) = plan.values.get(KEY) {
@@ -318,7 +324,8 @@ impl Deploy {
         })?;
         let ready = self.wait > 0;
         if ready {
-            wait(&plan.url.join("ready")?, Duration::from_secs(self.wait)).await?;
+            let limit = Duration::from_secs(self.wait);
+            wait(&plan.url.join("ready")?, limit, "npx wrangler tail").await?;
         }
         let url = plan.url.as_str().trim_end_matches('/');
         Ok(json!({
@@ -394,7 +401,7 @@ pub fn reason(text: &str) -> String {
 }
 
 /// Ask until the server is ready. A new domain has no certificate at first.
-pub async fn wait(url: &Url, limit: Duration) -> Result<()> {
+pub async fn wait(url: &Url, limit: Duration, log: &str) -> Result<()> {
     eprintln!("Waiting for {url}");
     let client = client()?;
     let end = Instant::now() + limit;
@@ -411,7 +418,7 @@ pub async fn wait(url: &Url, limit: Duration) -> Result<()> {
         };
         ensure!(
             Instant::now() < end,
-            "the server is deployed, but {url} is not ready: {last}. `npx wrangler tail` shows its log. You can run this command again"
+            "the server is deployed, but {url} is not ready: {last}. `{log}` shows its log. You can run this command again"
         );
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_secs(5));
@@ -576,9 +583,12 @@ mod tests {
         wait(
             &Url::parse(&format!("{base}/ready"))?,
             Duration::from_secs(60),
+            "log",
         )
         .await?;
-        let error = wait(&Url::parse(&base)?, Duration::ZERO).await.unwrap_err();
+        let error = wait(&Url::parse(&base)?, Duration::ZERO, "log")
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("HTTP 404"), "{error}");
         Ok(())
     }

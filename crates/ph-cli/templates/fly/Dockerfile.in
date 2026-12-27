@@ -1,0 +1,6 @@
+# The image of the Switchboard, with the settings of this project. A new
+# version of the server is another tag here.
+FROM @IMAGE@
+COPY server/switchboard.json /etc/powerhouse/switchboard.json
+# A new volume belongs to root. The machine has nothing else than this server.
+USER 0:0

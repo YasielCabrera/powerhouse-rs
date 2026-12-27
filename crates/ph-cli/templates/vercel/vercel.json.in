@@ -1,0 +1,31 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["@REGION@"],
+  "services": {
+    "switchboard": {
+      "root": "server/",
+      "runtime": "container",
+      "entrypoint": "Dockerfile",
+      "command": ["--role", "requests"],
+      "functions": { "Dockerfile": { "maxDuration": 800 } }
+    }
+  },
+  "daemons": {
+    "background": {
+      "root": "server/",
+      "entrypoint": "Dockerfile",
+      "command": ["ph-switchboard", "--role", "background"],
+      "instances": { "@REGION@": 1 },
+      "resources": { "requests": { "memory": "2Gi" } },
+      "livenessProbe": {
+        "httpGet": { "port": 4001, "path": "/health" },
+        "initialDelaySeconds": 60,
+        "timeoutSeconds": 5
+      },
+      "terminationGracePeriodSeconds": 60
+    }
+  },
+  "rewrites": [
+    { "source": "/(.*)", "destination": { "service": "switchboard" } }
+  ]
+}

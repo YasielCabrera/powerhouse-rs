@@ -1,6 +1,8 @@
 //! `ph-rs cloud`: a Switchboard in a Cloudflare Durable Object. The project has
 //! only settings. The server comes from an npm package, and `wrangler`, the
-//! tool of the platform, runs and deploys it.
+//! tool of the platform, runs and deploys it. `containers` has the platforms
+//! that run the container image.
+mod containers;
 mod deploy;
 mod files;
 mod history;
@@ -42,14 +44,14 @@ const ADDRESS: &str = "PH_SWITCHBOARD_PUBLIC_URL";
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Write the files of a deployment into a folder: the configuration of the
-    /// Worker with the settings of the server, and the secrets for `dev`.
+    /// platform, the settings of the server, and the secrets.
     ///
     /// A second run writes only what is missing.
-    Init(files::Init),
+    Init(Box<files::Init>),
     /// Run the server on this computer, without an account. Only this computer
     /// reaches it. Its data is in the folder `.wrangler` of the project.
     Dev(Dev),
-    /// Check the settings, and deploy the server to your Cloudflare account.
+    /// Check the settings, and deploy the server to your account.
     ///
     /// The command shows what it will do and asks before it creates something
     /// or stores a secret. You can interrupt it and run it again. It never
@@ -294,6 +296,10 @@ struct Project {
 impl Project {
     fn open(folder: &Path) -> Result<Self> {
         let path = folder.join(CONFIG);
+        ensure!(
+            path.exists() || !folder.join(containers::PROJECT).exists(),
+            "this command is only for a project on Cloudflare. For another platform there are `ph-rs cloud init` and `ph-rs cloud deploy`"
+        );
         let text = fs::read_to_string(&path).with_context(|| {
             format!(
                 "could not read {}. `ph-rs cloud init` makes the files of a deployment",
@@ -425,25 +431,29 @@ impl Wrangler {
     }
     /// Ask for something, and give what it prints on both of its outputs.
     async fn ask(&self, args: &[&str]) -> Result<Result<String, String>> {
-        let mut command = self.command(args);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let output = command.output().await.context(MISSING)?;
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        if output.status.success() {
-            return Ok(Ok(text));
-        }
-        text += &String::from_utf8_lossy(&output.stderr);
-        text.retain(|c| c == '\n' || npm::visible(c));
-        Ok(Err(text))
+        answer(self.command(args)).await.context(MISSING)
     }
     async fn run(&self, args: &[&str]) -> Result<()> {
         let status = self.command(args).status().await.context(MISSING)?;
         ensure!(status.success(), "`wrangler {}` failed", args.join(" "));
         Ok(())
     }
+}
+/// What this command prints. After a failure, it is on both of its outputs.
+async fn answer(mut command: Process) -> std::io::Result<Result<String, String>> {
+    let output = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.status.success() {
+        return Ok(Ok(text));
+    }
+    text += &String::from_utf8_lossy(&output.stderr);
+    text.retain(|c| c == '\n' || npm::visible(c));
+    Ok(Err(text))
 }
 const MISSING: &str = "wrangler did not start. Run `npm ci` in the project";
 
