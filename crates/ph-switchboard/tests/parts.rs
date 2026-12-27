@@ -32,7 +32,6 @@ use std::{
 use tower::ServiceExt;
 
 const ADMIN: &str = "0x00000000000000000000000000000000000000aa";
-const VAULT: &str = "PH_WORKFLOWS_SECRETS_MASTER_KEY";
 
 fn config() -> Config {
     let mut config = Config::default();
@@ -111,39 +110,6 @@ async fn work(services: &Embedded) -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[tokio::test]
-async fn it_has_the_schemas_of_the_native_server() -> Result<()> {
-    let mut config = config();
-    config.workflow_runtime = Some(true);
-    config.server.inspection_admin = true;
-    let native = Switchboard::start(config.clone()).await?;
-
-    let runtime = runtime(&config).await?;
-    let mut parts = Parts::new(config, &runtime);
-    parts.variables = variables(&[(VAULT, "7".repeat(64))]);
-    parts.attachments = Some(Service::memory(runtime.reactor().clone()));
-    let services = Services::build(parts).await?;
-
-    let routes = native.app.api.routes();
-    assert_eq!(services.api.routes(), routes);
-    ensure!(routes.iter().any(|route| route == "workflow-runtime"));
-    ensure!(routes.iter().any(|route| route == "sprint"), "{routes:?}");
-    for route in &routes {
-        let schemas = (services.api.source(route)?, native.app.api.source(route)?);
-        assert_eq!(schemas.0, schemas.1, "{route}");
-    }
-    // The routes beside GraphQL need no listener either.
-    for path in ["/health", "/ready", "/metrics", "/graphql/sprint", "/mcp"] {
-        let theirs = reqwest::Client::new().get(format!("{}{path}", native.url()));
-        let theirs = theirs.send().await?.status();
-        let (ours, text) = get(&services, path).await?;
-        assert_eq!(ours.as_u16(), theirs.as_u16(), "{path}: {text}");
-    }
-    services.close().await?;
-    runtime.close().await?;
-    native.stop().await
 }
 
 #[tokio::test]

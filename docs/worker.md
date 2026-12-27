@@ -347,7 +347,7 @@ A package that cannot start does not stop the server or other packages. **`/read
 
 ## Size and speed
 
-`npm run build:worker` writes `worker.js`, `ph_worker.wasm` and `quickjs.wasm` into `target/worker`. It prints the versions of its tools and the sizes, and it fails above 8 MB with gzip. It does not use `wasm-opt`.
+`npm run build:worker` writes `worker.js`, `ph_worker.wasm` and `quickjs.wasm` into `target/worker`. It prints the versions of its tools and the sizes. It fails above 8 MB with gzip. It does not use `wasm-opt`.
 
 | Part | Size | With gzip |
 | --- | --- | --- |
@@ -385,7 +385,19 @@ The second row grows with the document, because the server hashes the whole stat
 
 ## Test it
 
-`npm run verify -- worker` builds the Worker and runs its tests in `workerd`:
+`npm run verify -- worker` builds the Worker and runs its tests in `workerd`. It needs no account.
+
+What a client can see is the same on each host, so one list has the tests for it: [switchboards](../interop/switchboards). They use only HTTP and WebSocket: queries, mutations, errors, permissions, both protocols for subscriptions, sync, files, packages, webhooks, and an end without a warning. One of them compares the text of all GraphQL schemas with those of a native server. Run the list, or the tests with a part of a name:
+
+```sh
+node interop/switchboards.mjs --kind worker
+node interop/switchboards.mjs --kind native sockets
+PH_TOKEN=<token of an administrator> node interop/switchboards.mjs --kind url --url https://<your server>
+```
+
+The last command writes documents into the server, and leaves out the tests that need a server of their own or a second account. A test can run for only one host if it names the difference: a setting without a meaning in a Worker, a row of [Differences from TypeScript](differences.md), or a point of [What does not work yet](#what-does-not-work-yet). Without that the run fails.
+
+The other tests look inside the object:
 
 - [edit.mjs](../crates/ph-worker/tests/edit.mjs) creates, edits and reads a document, also after a restart.
 - [models.mjs](../crates/ph-worker/tests/models.mjs) runs the [model cases](../contracts/models) with models in Rust, WebAssembly and JavaScript and compares their hashes. It also has reducers that never end or fill the memory.
@@ -394,8 +406,8 @@ The second row grows with the document, because the server hashes the whole stat
 - [workflows.mjs](../crates/ph-worker/tests/workflows.mjs) runs a schedule without a request, a run with a delay over five kills, the page of an approval after a sleep, and requests that wait for their run. Some of these tests run with a faster clock.
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
-- [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, another `Host`, the settings of a native server, a start without a key or an administrator, the page that this gives, streams, limits, sign-in, a drive that two Workers keep in sync, and peers that never answer.
-- [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server. It also uses the attachment client of TypeScript, and a TypeScript Reactor that follows a drive with files.
+- [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, the settings of a native server, a start without a key or an administrator, the page that this gives, streams, and peers that never answer.
+- [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server.
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.
 - [packages.mjs](../crates/ph-worker/tests/packages.mjs) runs the code of 12 packages at once, and packages that cannot start. It checks what a package can reach, with and without `extensionNetwork`, a call that never ends, jobs and processors after a restart, and subscriptions that keep the object awake.
 - [uploads.mjs](../crates/ph-worker/tests/uploads.mjs) uploads, installs and removes a package. It ends the server in the middle of the upload and before the installation, and sends wrong archives.

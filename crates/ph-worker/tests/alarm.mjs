@@ -7,7 +7,6 @@ import { createServer, request } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   check,
-  drive,
   finish,
   LATER,
   OPEN,
@@ -235,7 +234,7 @@ async function behind(target, before, run) {
   }
 }
 const push = check("A push with a slow body", OPEN, async (office) => {
-  const parent = await drive(office);
+  const parent = await office.drive();
   const id = await office.create({ parent });
   let alarms;
   await behind(

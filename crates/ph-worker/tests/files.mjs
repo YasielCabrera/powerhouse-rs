@@ -3,22 +3,12 @@
 // server.
 //   node crates/ph-worker/tests/files.mjs
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
-import { check, drive, finish, OPEN, renown, until } from "./harness.mjs";
+import { check, finish, Native, OPEN, renown, until } from "./harness.mjs";
 
-const root = fileURLToPath(new URL("../../../", import.meta.url));
 const MB = 1024 * 1024;
-const SIGNING = {
-  PH_ATTACHMENT_URL_SIGNING_SECRET: "example-attachment-key-for-test-only",
-};
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 
 /** A file of this size that needs only one block of memory. */
@@ -133,64 +123,13 @@ async function read(answer) {
 
 /** A native server with these settings and secrets. */
 async function native(settings, secrets, run) {
-  const folder = mkdtempSync(join(tmpdir(), "ph-native-"));
-  const file = join(folder, "settings.json");
-  const { node, server, ...rest } = settings;
-  writeFileSync(
-    file,
-    JSON.stringify({
-      node: { ...node, dataDir: "data" },
-      server: { ...server, port: 0 },
-      ...rest,
-    }),
-  );
-  const child = spawn(
-    join(root, "target/debug/ph-switchboard"),
-    ["--config", file],
-    {
-      cwd: folder,
-      env: { ...process.env, ...secrets },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-  let log = "";
-  child.stderr.on("data", (data) => (log += data));
-  const exit = once(child, "exit");
+  const server = new Native(settings, secrets);
   try {
-    const [line] = await Promise.race([
-      once(createInterface({ input: child.stdout }), "line", {
-        signal: AbortSignal.timeout(60_000),
-      }),
-      exit.then(() => {
-        throw Error("the native server ended");
-      }),
-    ]);
-    await run(JSON.parse(line));
-  } catch (error) {
-    throw Error(`The native server wrote: ${log.slice(-3000)}`, {
-      cause: error,
-    });
+    await server.start();
+    await run(server);
   } finally {
-    child.kill("SIGKILL");
-    await exit;
-    rmSync(folder, { recursive: true, force: true, maxRetries: 10 });
+    await server.close();
   }
-}
-
-/** A script of the TypeScript packages, for this running server. */
-async function script(name, running) {
-  const child = spawn(
-    process.execPath,
-    [`interop/${name}`, JSON.stringify(running)],
-    { cwd: root, stdio: ["ignore", "pipe", "pipe"] },
-  );
-  let log = "";
-  for (const stream of [child.stdout, child.stderr])
-    stream.on("data", (data) => (log += data));
-  const late = setTimeout(() => child.kill("SIGKILL"), 120_000);
-  const [code] = await once(child, "exit");
-  clearTimeout(late);
-  assert.equal(code, 0, log);
 }
 
 const large = new Large(90);
@@ -254,42 +193,30 @@ await renown(async (url, _address, token, { first, second }) => {
     return steps.join(", ");
   });
 
-  await check("Wrong uploads", signedIn, async (host) => {
+  await check("What stays in the bucket", signedIn, async (host) => {
     const client = new Client(host.server, token);
     const data = randomBytes(100_000);
-    const wrong = Buffer.from(data).fill(0, 0, 10);
     const { bucket } = host.server;
     const id = await client.reserve(data.length, sha256(data));
-    const refused = async (blocks, length, status, error) => {
+    const wrong = Buffer.from(data).fill(0, 0, 10);
+    const short = data.subarray(1);
+    // The object hears of the length only if the request has it.
+    for (const [blocks, length] of [
+      [[wrong], wrong.length],
+      [[short], short.length],
+      [[short]],
+      [[data, data]],
+    ]) {
       const answer = await client.upload(id, blocks, length);
-      assert.equal(answer.status, status, answer.text);
-      assert.equal(JSON.parse(answer.text).error, error);
+      assert.equal(answer.status, 422, answer.text);
       assert.deepEqual(bucket.names(), []);
-      return JSON.parse(answer.text);
-    };
-    const { actual } = await refused(
-      [wrong],
-      wrong.length,
-      422,
-      "hash_mismatch",
-    );
-    assert.equal(actual, sha256(wrong));
-    await refused([data, data], undefined, 422, "size_mismatch");
-    await refused([data.subarray(1)], undefined, 422, "size_mismatch");
-    await refused([data.subarray(1)], data.length - 1, 422, "size_mismatch");
+    }
     // Without a digest, R2 gets the file in parts.
-    const open = await client.reserve();
     const parts = new Large(11);
-    const stored = await client.upload(open, parts.blocks());
+    const stored = await client.upload(await client.reserve(), parts.blocks());
     assert.equal(stored.status, 200, stored.text);
     assert.equal(JSON.parse(stored.text).hash, parts.hash);
-    // The right bytes are still welcome, as on a native server.
-    const last = await client.upload(id, [data], data.length);
-    assert.equal(last.status, 200, last.text);
-    assert.equal(bucket.names().length, 2);
-    const again = await client.upload(id, [data], data.length);
-    assert.equal(again.status, 404);
-    assert.equal(bucket.names().length, 2);
+    assert.equal(bucket.names().length, 1);
   });
 
   await check("The object ends during an upload", signedIn, async (host) => {
@@ -466,7 +393,7 @@ await renown(async (url, _address, token, { first, second }) => {
     signedIn,
     async (host) => {
       host.headers = { authorization: token };
-      const parent = await drive(host);
+      const parent = await host.drive();
       const settings = follow(host.server, parent);
       await native(settings, second.secrets, (home) =>
         exchange(host.server, home, parent),
@@ -493,41 +420,6 @@ await renown(async (url, _address, token, { first, second }) => {
     );
   });
 
-  await check(
-    "The TypeScript client and Reactor",
-    signedIn,
-    async (host) => {
-      // The links have to lead to this server.
-      host.port = Number(new URL(host.server.url).port);
-      host.settings.server.publicUrl = host.server.url;
-      await host.restart();
-      const client = new Client(host.server, token);
-      const document = await client.query(
-        `mutation { Files { createDocument(name: "Attachments") { id } } }`,
-      );
-      const ready = {
-        url: host.server.url,
-        token: token.slice("Bearer ".length),
-      };
-      const { id } = document.Files.createDocument;
-      await script("attachments.ts", { ...ready, id });
-      // A TypeScript Reactor follows a drive with files, and adds one.
-      host.headers = { authorization: token };
-      const parent = await drive(host);
-      const hash = await client.store(randomBytes(3 * MB));
-      const inside = await client.document(hash, parent);
-      await script("drive-files.ts", {
-        ...ready,
-        address: first.address,
-        key: first.secrets.PH_RENOWN_PRIVATE_KEY,
-        drive: parent,
-        document: inside,
-        hash,
-      });
-      assert.equal(host.server.bucket.names().length, 3);
-    },
-    { ...SIGNING, ...first.secrets },
-  );
   await swept;
 });
 finish();

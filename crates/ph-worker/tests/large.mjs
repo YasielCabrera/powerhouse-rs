@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { globSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { check, drive, finish, renown } from "./harness.mjs";
+import { check, finish, renown } from "./harness.mjs";
 
 const coded = (id) => Buffer.from(id).toString("base64url");
 
@@ -71,7 +71,7 @@ await renown(async (url, _, authorization, { second }) => {
   };
   await check("20,000 protected documents", settings, async (host) => {
     host.headers = { authorization };
-    const parent = await drive(host);
+    const parent = await host.drive();
     const id = await host.create({ parent });
     /** The first query of an object, and what it needed. */
     const first = async () => {

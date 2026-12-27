@@ -1,0 +1,415 @@
+// One Switchboard for a test, on each host that this repository has: the native
+// program, the Worker in workerd, or a server that runs already. A test sees
+// only its address, a token and how to end it, so it runs against all of them.
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { buildAndSignCredential } from "@renown/sdk";
+import { MemoryKeyStorage, RenownCryptoBuilder } from "@renown/sdk/node";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+
+export const OPEN = {
+  node: { examples: true },
+  server: { allowPublicOpen: true },
+  authorization: { policy: "OPEN" },
+};
+export const CREATE = `mutation ($parent: String) {
+  Sprint { createDocument(name: "Release", parentIdentifier: $parent) { id } }
+}`;
+export const EDIT = `mutation ($id: String!, $actions: [JSONObject!]!) {
+  mutateDocument(documentIdentifier: $id, actions: $actions) { id }
+}`;
+export const LATER = `mutation ($id: String!, $actions: [JSONObject!]!) {
+  mutateDocumentAsync(documentIdentifier: $id, actions: $actions)
+}`;
+const READ = `query ($id: String!) {
+  document(identifier: $id) { document { state } }
+}`;
+/** The address of each server for its clients. The tests use another one. */
+export const PUBLIC = "https://switchboard.test";
+export const rename = (name) => [
+  { type: "RENAME_SPRINT", scope: "global", input: { name } },
+];
+
+/** Looks again and again, until this is true. */
+export async function until(what, condition, seconds = 40) {
+  const end = performance.now() + seconds * 1000;
+  while (!(await condition())) {
+    if (performance.now() > end)
+      throw Error(`Not after ${seconds} seconds: ${what}`);
+    await delay(20);
+  }
+}
+
+/**
+ * What the tests ask of a server. A host adds `launch`, which starts it on the
+ * disk of this target and gives `url`, `log`, `kill` and `stop`. It may start
+ * several processes, if one address leads to all of them.
+ */
+export class Target {
+  /** For each request, for example a token. */
+  headers = {};
+  constructor(settings, secrets = {}) {
+    this.disk = mkdtempSync(join(tmpdir(), "ph-target-"));
+    this.settings = {
+      ...settings,
+      server: { publicUrl: PUBLIC, ...settings.server },
+    };
+    this.secrets = secrets;
+  }
+  get url() {
+    return this.server.url;
+  }
+  async start() {
+    this.server = await this.launch();
+  }
+  /** Starts again so that the links in its answers lead to this server. */
+  async publish() {
+    this.port = Number(new URL(this.url).port);
+    this.settings.server.publicUrl = this.url;
+    await this.restart();
+  }
+  /** Ends the server without a word. */
+  kill() {
+    return this.server.kill();
+  }
+  /** Ends the server as its operator does. */
+  stop() {
+    return this.server.stop();
+  }
+  /** Kills the server and starts it again on the same disk. */
+  async restart() {
+    await this.kill();
+    await this.start();
+  }
+  async close() {
+    await this.server?.kill();
+    this.people?.close();
+    rmSync(this.disk, { recursive: true, force: true, maxRetries: 10 });
+  }
+  /** Installs a package from archive.mjs as an administrator. */
+  async install(pack) {
+    await this.offer(pack);
+    const query = `mutation ($name: String!) { Packages {
+      installPackage(name: $name) { package { name version } }
+    } }`;
+    return (await this.query(query, { name: pack.name })).Packages
+      .installPackage.package;
+  }
+  /** A header without a value is not sent, also if the target has one. */
+  fetch(path, { headers, ...init } = {}) {
+    const all = Object.entries({ ...this.headers, ...headers });
+    return fetch(this.url + path, {
+      signal: AbortSignal.timeout(60_000),
+      headers: all.filter(([, value]) => value !== undefined),
+      ...init,
+    });
+  }
+  async text(path) {
+    return (await this.fetch(path)).text();
+  }
+  async json(path, init) {
+    const answer = await this.fetch(path, init);
+    const text = await answer.text();
+    if (answer.status !== 200) throw Error(`${path}: ${answer.status} ${text}`);
+    return JSON.parse(text);
+  }
+  /** The status and the body of an answer, also of one with errors. */
+  async ask(query, variables = {}, { path = "/graphql", ...init } = {}) {
+    const answer = await this.fetch(path, {
+      method: "POST",
+      ...init,
+      headers: { "content-type": "application/json", ...init.headers },
+      body: JSON.stringify({ query, variables }),
+    });
+    return { status: answer.status, ...(await answer.json()) };
+  }
+  async query(query, variables = {}, init) {
+    const { status, data, errors } = await this.ask(query, variables, init);
+    if (status !== 200 || errors)
+      throw Error(`${status} ${JSON.stringify(errors)}`);
+    return data;
+  }
+  async create({ parent, ...init } = {}) {
+    const created = await this.query(CREATE, { parent }, init);
+    return created.Sprint.createDocument.id;
+  }
+  /** The ID of a new drive. */
+  async drive() {
+    const query = `mutation {
+      createEmptyDocument(documentType: "powerhouse/reactor-drive") { id }
+    }`;
+    return (await this.query(query)).createEmptyDocument.id;
+  }
+  edit(id, name, init) {
+    return this.query(EDIT, { id, actions: rename(name) }, init);
+  }
+  /** The state of the Sprint. */
+  async read(id, init) {
+    const { document } = await this.query(READ, { id }, init);
+    return document.document.state.global;
+  }
+  /** The names that this document had, without the edits that were undone. */
+  async names(id, init) {
+    const query = `query ($id: String!, $after: String) {
+      documentOperations(filter: { documentId: $id, scopes: ["global"] },
+        paging: { limit: 100, cursor: $after }) {
+        items { index skip action { input } } cursor hasNextPage
+      }
+    }`;
+    const all = new Map();
+    for (let after = null, more = true; more;) {
+      const page = (await this.query(query, { id, after }, init))
+        .documentOperations;
+      for (const item of page.items) all.set(item.index, item);
+      [after, more] = [page.cursor, page.hasNextPage];
+    }
+    const names = [];
+    for (let index = Math.max(...all.keys()); index >= 0;) {
+      const operation = all.get(index);
+      if (!operation) throw Error(`Operation ${index} is missing`);
+      names.unshift(operation.action.input.name);
+      index -= operation.skip + 1;
+    }
+    return names;
+  }
+}
+
+/** The program `ph-switchboard` with a folder of its own. */
+export class Native extends Target {
+  /** The packages that its operator approved. */
+  catalog = [];
+  /** The routes of its GraphQL schemas, which only its output tells. */
+  graphs;
+  async launch() {
+    const file = join(this.disk, "settings.json");
+    const { node, server, ...rest } = this.settings;
+    // A start after a kill waits for the end of the lease.
+    const own = { dataDir: "data", leaseMs: 3000, catalog: this.catalog };
+    const settings = {
+      node: { ...node, ...own },
+      server: { ...server, port: this.port ?? 0 },
+      ...rest,
+    };
+    writeFileSync(file, JSON.stringify(settings));
+    const child = spawn(
+      join(root, "target/debug/ph-switchboard"),
+      ["--config", file],
+      {
+        cwd: this.disk,
+        env: { ...process.env, ...this.secrets },
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+    let log = "";
+    child.stderr.on("data", (data) => (log += data));
+    const end = () => child.kill("SIGKILL");
+    process.once("exit", end);
+    const exit = once(child, "close").finally(() => process.off("exit", end));
+    const late = setTimeout(end, 60_000);
+    const line = await Promise.race([
+      once(createInterface({ input: child.stdout }), "line"),
+      exit.then(() => {
+        throw Error(`the native server ended: ${log.slice(-3000)}`);
+      }),
+    ]).finally(() => clearTimeout(late));
+    const { url, status } = JSON.parse(line[0]);
+    this.graphs = status.subgraphs;
+    const leave = (signal) => async () => {
+      child.kill(signal);
+      await exit;
+    };
+    return { url, log: () => log, kill: leave("SIGKILL"), stop: leave() };
+  }
+  async offer({ digest, files }) {
+    const folder = join(this.disk, "packages", digest);
+    for (const [path, bytes] of files) {
+      mkdirSync(dirname(join(folder, path)), { recursive: true });
+      writeFileSync(join(folder, path), bytes);
+    }
+    this.catalog.push({ manifest: join(folder, "powerhouse.json") });
+    // Only a start reads the list.
+    await this.restart();
+  }
+}
+
+/** The Worker of `build.mjs --examples`, in a process of workerd. */
+export class Worker extends Target {
+  /** The entry of the Worker in the folder of the build. */
+  entry = "worker.js";
+  /** Without it, the Worker has no bucket. */
+  files = true;
+  bindings = [];
+  /** Several servers can run at once. */
+  file = basename(this.disk) + ".capnp";
+  async launch() {
+    const { key, start } = await import("../crates/ph-worker/js/local.mjs");
+    // The key is the identity of the server, so it stays.
+    this.secrets = { PH_RENOWN_PRIVATE_KEY: key(), ...this.secrets };
+    const server = await start({
+      data: join(this.disk, "objects"),
+      files: this.files && join(this.disk, "files"),
+      settings: this.settings,
+      secrets: this.secrets,
+      worker: this.entry,
+      examples: true,
+      bindings: this.bindings,
+      ...(this.internet && { internet: this.internet }),
+      file: this.file,
+      port: this.port,
+    });
+    // The platform ends an object without a word.
+    return { ...server, kill: server.stop };
+  }
+  async close() {
+    await super.close();
+    const { folder } = await import("../crates/ph-worker/js/build.mjs");
+    for (const end of ["", ".packages.json"])
+      rmSync(join(folder(true), this.file + end), { force: true });
+  }
+  async offer({ digest, bytes }) {
+    const path = `/operator/packages/${digest}`;
+    const answer = await this.fetch(path, { method: "PUT", body: bytes });
+    if (answer.status !== 200) throw Error(await answer.text());
+  }
+}
+
+/** A server that somebody else started. */
+class Running extends Target {
+  constructor(url) {
+    super({});
+    this.server = { url, log: () => "", kill() {}, stop() {} };
+  }
+  async launch() {
+    throw Error("a server that runs already cannot start again");
+  }
+}
+
+/** An account with a credential. Its token names the credential. */
+async function account() {
+  const wallet = privateKeyToAccount(generatePrivateKey());
+  const storage = new MemoryKeyStorage();
+  const keys = await new RenownCryptoBuilder()
+    .withKeyPairStorage(storage)
+    .build();
+  const credential = await buildAndSignCredential({
+    signTypedData: (args) => wallet.signTypedData(args),
+    address: wallet.address,
+    chainId: 1,
+    app: "Member",
+    appId: keys.did,
+  });
+  const { address } = wallet;
+  const token = async (expiresIn = 300) =>
+    `Bearer ${await keys.getBearerToken(address, { expiresIn })}`;
+  /** The secrets of a server that acts for this account. */
+  const secrets = {
+    PH_RENOWN_PRIVATE_KEY: JSON.stringify(await storage.loadKeyPair()),
+    PH_ACCOUNT_CREDENTIAL: JSON.stringify(credential),
+  };
+  return { address, credential, token, secrets };
+}
+/** A service that confirms the credentials of two accounts. It forgets the
+ * first one when `revoked` is true. */
+async function accounts() {
+  const [first, second] = await Promise.all([account(), account()]);
+  const server = createServer((request, answer) => {
+    const asked = new URL(request.url, "http://x").searchParams.get("address");
+    const is = ({ address }) => address.toLowerCase() === asked?.toLowerCase();
+    const found = is(second) ? second : first;
+    const gone = found === first && service.revoked;
+    answer.writeHead(gone ? 404 : 200, { "content-type": "application/json" });
+    const { credential } = found;
+    answer.end(JSON.stringify(gone ? {} : { credential }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const service = {
+    url: `http://127.0.0.1:${server.address().port}`,
+    revoked: false,
+    first,
+    second,
+    close() {
+      server.closeAllConnections();
+      server.close();
+    },
+  };
+  return service;
+}
+/** Runs this with such a service. */
+export async function renown(run) {
+  const service = await accounts();
+  const { url, first } = service;
+  try {
+    await run(url, first.address, await first.token(), service);
+  } finally {
+    service.close();
+  }
+}
+
+const HOSTS = { native: Native, worker: Worker };
+/**
+ * Starts a server and signs in as its administrator. `token` of the target is
+ * the one of this account, and each request has it if it names no other.
+ * `people.second` is an account without rights.
+ *
+ * - `kind`: `native`, `worker`, or `url` for a server that runs at `url`
+ *   already and accepts `token`.
+ * - `settings`: the settings of a native server. The sign-in is added.
+ * - `packages`: packages of archive.mjs, which the administrator installs.
+ */
+export async function start({
+  kind,
+  settings,
+  secrets,
+  packages = [],
+  url,
+  token,
+}) {
+  let target;
+  if (kind === "url") {
+    target = new Running(url);
+    token &&= `Bearer ${token}`;
+  } else {
+    if (!HOSTS[kind])
+      throw Error(`A server is native, worker or url, and not ${kind}`);
+    const people = await accounts();
+    const { node, authorization, ...rest } = settings;
+    const signedIn = {
+      ...rest,
+      node: {
+        ...node,
+        renown: { source: "rest", url: people.url, ...node.renown },
+      },
+      // Without a choice, a native server for one computer is open.
+      authorization: {
+        policy: "DOCUMENT_PERMISSIONS",
+        admins: [people.first.address],
+        ...authorization,
+      },
+    };
+    target = new HOSTS[kind](signedIn, secrets);
+    target.people = people;
+    token = await people.first.token(3600);
+  }
+  target.kind = kind;
+  target.token = token;
+  if (token) target.headers = { authorization: token };
+  try {
+    if (target.people) await target.start();
+    for (const pack of packages) await target.install(pack);
+    return target;
+  } catch (error) {
+    await target.close();
+    throw error;
+  }
+}

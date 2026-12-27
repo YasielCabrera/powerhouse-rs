@@ -506,40 +506,25 @@ together("A slow client while nothing happens", OPEN, async (host) => {
   lost.socket.destroy();
 });
 
-together("Refusals and limits", OPEN, async (host) => {
+together("Limits", OPEN, async (host) => {
   const before = await host.usage();
-  const refused = async (path, headers = {}) => {
-    const socket = connect(new URL(host.server.url).port, "127.0.0.1");
-    const all = { Host: "x", ...upgrade(), ...headers };
-    const lines = Object.entries(all).map(([key, value]) => `${key}: ${value}`);
-    socket.write([`GET ${path} HTTP/1.1`, ...lines, "", ""].join("\r\n"));
-    const [head] = await once(socket, "data");
-    socket.destroy();
-    return Number(String(head).split(" ")[1]);
-  };
-  const path = "/graphql/subscriptions";
-  assert.equal(await refused("/graphql/missing/subscriptions"), 404);
-  assert.equal(await refused(path, { "Sec-WebSocket-Protocol": "x" }), 400);
-  assert.equal(await refused(path, { Origin: "https://evil.example" }), 403);
-  assert.equal(await refused(path, { Authorization: "Bearer x" }), 401);
-  // A caller cannot use the header of the Worker in front.
-  assert.equal(await refused("/health", { "ph-stream": "x" }), 200);
-  const stream = (body, headers) =>
-    host.fetch("/graphql/stream", {
-      method: "POST",
-      headers: {
-        accept: "text/event-stream",
-        "content-type": "application/json",
-        ...headers,
-      },
-      body,
-    });
-  const query = JSON.stringify({ query: WATCH });
-  assert.equal((await stream(query, { accept: "text/html" })).status, 406);
-  assert.equal((await stream(query, { authorization: "x" })).status, 401);
-  assert.equal((await stream("{")).status, 400);
   const huge = { query: WATCH, variables: { x: "x".repeat(600_000) } };
-  assert.equal((await stream(JSON.stringify(huge))).status, 413);
+  const answer = await host.fetch("/graphql/stream", {
+    method: "POST",
+    headers: {
+      accept: "text/event-stream",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(huge),
+  });
+  assert.equal(answer.status, 413);
+  // A caller cannot use the header of the Worker in front.
+  const headers = Object.entries({ Host: "x", ...upgrade(), "ph-stream": "x" });
+  const lines = headers.map(([key, value]) => `${key}: ${value}`);
+  const forged = new Lazy(host, ["GET /health HTTP/1.1", ...lines]);
+  const head = await forged.read((text) => text.includes("\r\n\r\n"));
+  assert.match(head, /^HTTP\/1.1 200 /);
+  forged.socket.destroy();
 
   const client = await new Client(host).start();
   client.run("large", WATCH, { x: "x".repeat(1_100_000) });
@@ -551,28 +536,6 @@ together("Refusals and limits", OPEN, async (host) => {
   await until("the next answer", () => client.answers("q").length);
   client.socket.send("x".repeat(5 * 2 ** 20));
   assert.equal(await client.closed, "1009 the message is too large");
-
-  const twice = await new Client(host).start();
-  twice.say({ type: "connection_init" });
-  assert.match(await twice.closed, /^4429 /);
-  const early = new Client(host);
-  await early.opened;
-  early.run("a", WATCH);
-  assert.match(await early.closed, /^1011 /);
-  const broken = new Client(host);
-  await broken.opened;
-  broken.socket.send("{");
-  assert.match(await broken.closed, /^1002 /);
-  // A client that sends everything at once gets everything in order.
-  const eager = new Client(host, { protocol: LEGACY });
-  await eager.opened;
-  eager.say({ type: "connection_init" });
-  eager.run("q", "{ __typename }");
-  await until("its answers", () => eager.heard.length >= 3);
-  const kinds = eager.heard.map((message) => message.type);
-  assert.deepEqual(kinds, ["connection_ack", "data", "complete"]);
-  eager.say({ type: "connection_terminate" });
-  assert.match(await eager.closed, /^1000 /);
   const after = await host.usage();
   assert.equal(after.number, before.number, "the object ended");
   assert.equal(after.sockets, 0);
