@@ -721,6 +721,8 @@ impl Host {
             host: self.clone(),
             origin: None,
             headers: Default::default(),
+            drive: None,
+            operation: Default::default(),
             handover: None,
             caller: None,
             indexes: None,
@@ -1077,6 +1079,8 @@ impl Host {
 pub struct RequestContext {
     pub(crate) origin: Option<String>,
     pub(crate) headers: crate::Headers,
+    pub(crate) drive: Option<crate::http::Drive>,
+    pub(crate) operation: crate::Operation,
     pub(crate) handover: Option<Arc<crate::http::large::Handover>>,
     /// Who opened a network stream, for the limits of one caller.
     pub(crate) caller: Option<String>,
@@ -1108,6 +1112,14 @@ impl RequestContext {
     /// opened the WebSocket. Empty for a call inside the application.
     pub fn headers(&self) -> &crate::Headers {
         &self.headers
+    }
+    /// The drive of this server that the request names in its `drive-id`.
+    pub fn drive(&self) -> Option<&str> {
+        self.drive.as_ref().map(|drive| drive.0.as_str())
+    }
+    /// The operation of the client that this belongs to.
+    pub fn operation(&self) -> &crate::Operation {
+        &self.operation
     }
     /// Grant this call read-only access to explicitly named index subgraphs.
     pub fn with_indexes(

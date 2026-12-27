@@ -8,6 +8,14 @@ use async_graphql_parser::types::{BaseType, InputValueDefinition, Type};
 use async_graphql_value::Value as Literal;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The name of a type without its lists.
+pub(crate) fn named(ty: &Type) -> &str {
+    match &ty.base {
+        BaseType::Named(name) => name,
+        BaseType::List(item) => named(item),
+    }
+}
+
 /// The fields of each input object in a schema.
 #[derive(Default)]
 pub(crate) struct Inputs(BTreeMap<String, Vec<InputValueDefinition>>);
@@ -36,7 +44,8 @@ impl Inputs {
             .collect()
     }
 
-    fn object(
+    /// The given fields with the defaults of the others.
+    pub fn object(
         &self,
         declared: &[InputValueDefinition],
         mut given: IndexMap<Name, Value>,
@@ -90,6 +99,40 @@ impl Inputs {
                 Ok(Value::String(number.to_string()))
             }
             (_, value) => Ok(value),
+        }
+    }
+
+    /// The types of these arguments and of the input objects below them, if the
+    /// code of a subgraph changes values of one of their enums or scalars.
+    pub fn conversions(
+        &self,
+        declared: &[InputValueDefinition],
+        converts: &dyn Fn(&str) -> bool,
+    ) -> serde_json::Value {
+        let mut types = serde_json::Map::new();
+        let mut found = false;
+        let mut open = vec![];
+        let mut describe = |fields: &[InputValueDefinition], open: &mut Vec<String>| {
+            let fields = fields.iter().map(|field| {
+                let ty = &field.ty.node;
+                let name = named(ty);
+                found |= converts(name);
+                open.push(name.into());
+                (field.name.node.to_string(), ty.to_string().into())
+            });
+            serde_json::Value::Object(fields.collect())
+        };
+        let arguments = describe(declared, &mut open);
+        while let Some(name) = open.pop() {
+            if let Some(fields) = self.0.get(&name)
+                && !types.contains_key(&name)
+            {
+                types.insert(name, describe(fields, &mut open));
+            }
+        }
+        match found {
+            true => serde_json::json!({"arguments": arguments, "types": types}),
+            false => serde_json::Value::Null,
         }
     }
 

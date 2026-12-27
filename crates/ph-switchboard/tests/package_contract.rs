@@ -69,7 +69,6 @@ async fn an_unsupported_member_is_named() -> Result<()> {
             "authorizationService",
         ),
         ("graph", "ctx.db", "ctx.db"),
-        ("graph", "ctx.driveId", "ctx.driveId"),
         ("plugin", "ctx.renown", "ctx.renown"),
         ("plugin", "ctx.workflows", "ctx.workflows"),
         (

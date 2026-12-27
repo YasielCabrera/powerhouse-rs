@@ -30,12 +30,12 @@ const printer = async (entry) =>
     ? (await library("graphql")).print
     : createRequire(entry)("graphql").print;
 process.on("unhandledRejection", (error) => {
-  if (!inBackground.has(Object(error))) {
+  if (!inBackground.has(Object(error)) && !(error instanceof RequestEnded)) {
     // Node forgets whose promise it was with the next error.
     nameFailed();
     throw error;
   }
-  console.error("A listener failed:", error);
+  console.error("Work that no request waits for failed:", error);
 });
 function transmit(packet, line) {
   if (parentPort)

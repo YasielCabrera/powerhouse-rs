@@ -73,7 +73,7 @@ pub use http::{
     Peer, authorization, failure, health, moved, router, rpc_failure, socket, too_slow,
     within_limit,
 };
-pub use info::OperationKind;
+pub use info::{Ended, Operation, OperationKind};
 pub use limits::{Limits, Platform, SubscriptionPlace};
 pub use models::ModelGraph;
 pub use omitted::{Omission, Omitted};

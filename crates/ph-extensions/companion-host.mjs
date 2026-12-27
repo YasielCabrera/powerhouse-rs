@@ -3,7 +3,7 @@
 // beside it. The Rust side is src/isolate.rs, and src/companion.rs describes
 // the messages.
 
-const PROTOCOL = "ph-extension-host.2";
+const PROTOCOL = "ph-extension-host.3";
 /** A process without a call ends after this time, and the connection with the
  * last one. Then nothing keeps the container awake. */
 const PAUSE = 10_000;

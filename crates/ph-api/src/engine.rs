@@ -2,7 +2,11 @@ use crate::http::{
     large::Handover,
     room::{Answer, Held, NoAnswer, Ticket},
 };
-use crate::{Host, Identity, OperationKind, ReactorGraph, RequestContext, arguments::Inputs};
+use crate::{
+    Host, Identity, OperationKind, ReactorGraph, RequestContext,
+    arguments::Inputs,
+    info::{self, Types},
+};
 use anyhow::{Context, Result, ensure};
 use async_graphql::{
     Error, ErrorExtensions, Request, Response,
@@ -42,6 +46,8 @@ pub struct FieldRequest {
     pub arguments: Value,
     pub parent: Value,
     pub selection: Value,
+    /// More about the field and its types, see [`Subgraph::needs_info`].
+    pub info: Value,
 }
 pub type Events = Pin<Box<dyn Stream<Item = Result<Value>> + Send + 'static>>;
 
@@ -68,6 +74,15 @@ pub trait Subgraph: Send + Sync + 'static {
         value["__typename"].as_str().map(str::to_owned)
     }
     fn custom_field(&self, _parent_type: &str, _field: &str) -> bool {
+        false
+    }
+    /// Whether its resolvers read [`FieldRequest::info`].
+    fn needs_info(&self) -> bool {
+        false
+    }
+    /// Whether its code changes the values of this enum or scalar, for its
+    /// resolvers and for the client.
+    fn converts(&self, _leaf: &str) -> bool {
         false
     }
     /// Whether a subscription has a state that only its running code knows. It
@@ -657,35 +672,62 @@ fn selection(field: async_graphql::SelectionField<'_>) -> Value {
     Value::Array(result)
 }
 
+/// A field with a resolver.
+struct Resolved {
+    parent: String,
+    name: String,
+    ty: Type,
+    arguments: Vec<InputValueDefinition>,
+}
+impl Resolved {
+    fn new(parent: String, def: &FieldDefinition) -> Self {
+        Self {
+            parent,
+            name: def.name.node.to_string(),
+            ty: def.ty.node.clone(),
+            arguments: def.arguments.iter().map(|arg| arg.node.clone()).collect(),
+        }
+    }
+}
 fn context(
     ctx: &ResolverContext<'_>,
-    parent: &str,
-    field: &str,
-    inputs: &Inputs,
-    declared: &[InputValueDefinition],
+    field: &Resolved,
+    catalog: &Catalog,
+    owner: &Owner,
 ) -> async_graphql::Result<(RequestContext, FieldRequest)> {
     let mut context = ctx.data::<RequestContext>()?.clone();
     if let Some(headers) = ctx.data_opt::<crate::Headers>() {
         context.headers = headers.clone();
     }
+    context.drive = ctx.data_opt::<crate::http::Drive>().cloned();
     context.handover = ctx.data_opt::<Arc<Handover>>().cloned();
     // A large push begins with this check, and then runs in many pieces.
     if context.handover.is_none() {
         context.valid().map_err(graphql_error)?;
     }
+    let (selection, info) = match catalog.types.as_ref().filter(|_| owner.graph.needs_info()) {
+        Some(types) => {
+            let (selection, types) = types.selection(&field.ty, ctx.field(), &catalog.inputs);
+            let info = info::describe(ctx, &context.operation, &field.ty, types, &owner.inputs);
+            (selection, info)
+        }
+        None => (selection(ctx.field()), Value::Null),
+    };
+    let arguments = catalog.inputs.resolve(ctx, &field.arguments)?;
     Ok((
         context,
         FieldRequest {
             operation: OperationKind::of(ctx),
-            parent_type: parent.into(),
-            field: field.into(),
-            arguments: Value::Object(inputs.resolve(ctx, declared)?),
+            parent_type: field.parent.clone(),
+            field: field.name.clone(),
+            arguments: Value::Object(arguments),
             parent: ctx
                 .parent_value
                 .downcast_ref::<Item>()
                 .map(|item| item.value().clone())
                 .unwrap_or_default(),
-            selection: selection(ctx.field()),
+            selection,
+            info,
         },
     ))
 }
@@ -1083,6 +1125,8 @@ struct Catalog {
     enums: BTreeSet<String>,
     abstracts: BTreeMap<String, Vec<Arc<dyn Subgraph>>>,
     inputs: Inputs,
+    /// Only for subgraphs that need them.
+    types: Option<Types>,
 }
 impl Catalog {
     fn field(
@@ -1145,12 +1189,29 @@ fn is_alone(ctx: &ResolverContext<'_>) -> bool {
     let items = &operation.selection_set.node.items;
     matches!(&items[..], [item] if matches!(item.node, Selection::Field(_)))
 }
-fn declared(field: &FieldDefinition) -> Arc<[InputValueDefinition]> {
-    field.arguments.iter().map(|arg| arg.node.clone()).collect()
-}
 
-/// A subgraph that defines a field, and whether it has a resolver for it.
-type Owner = (Arc<dyn Subgraph>, bool);
+/// A subgraph that defines a field.
+struct Owner {
+    graph: Arc<dyn Subgraph>,
+    /// Whether it has a resolver for the field.
+    custom: bool,
+    /// See [`Inputs::conversions`].
+    inputs: Value,
+}
+impl Owner {
+    fn new(graph: Arc<dyn Subgraph>, custom: bool, field: &Resolved, catalog: &Catalog) -> Self {
+        let converts = |leaf: &str| graph.converts(leaf);
+        let inputs = match graph.needs_info() {
+            true => catalog.inputs.conversions(&field.arguments, &converts),
+            false => Value::Null,
+        };
+        Self {
+            graph,
+            custom,
+            inputs,
+        }
+    }
+}
 
 fn field(
     parent: String,
@@ -1161,33 +1222,35 @@ fn field(
     let name = def.name.node.to_string();
     let ty = type_ref(&def.ty.node);
     let root = matches!(parent.as_str(), "Query" | "Mutation");
+    let resolved = Arc::new(Resolved::new(parent, def));
     let owners: Arc<[Owner]> = owners
         .into_iter()
         .map(|graph| {
-            let custom = root || graph.custom_field(&parent, &name);
-            (graph, custom)
+            let custom = root || graph.custom_field(&resolved.parent, &name);
+            Owner::new(graph, custom, &resolved, &catalog)
         })
         .collect();
-    let declared = declared(def);
     let step: Arc<str> = name.as_str().into();
-    let mut field = Field::new(name.clone(), ty.clone(), move |ctx| {
+    let mut field = Field::new(name, ty.clone(), move |ctx| {
         let step = step.clone();
         let owners = owners.clone();
-        let declared = declared.clone();
-        let parent = parent.clone();
-        let name = name.clone();
+        let resolved = resolved.clone();
         let ty = ty.clone();
         let catalog = catalog.clone();
         FieldFuture::new(async move {
             let item = ctx.parent_value.downcast_ref::<Item>();
-            let own =
-                item.and_then(|item| owners.iter().find(|(g, _)| same(g, &item.source.graph)));
-            let (graph, custom) = own.unwrap_or(&owners[0]);
+            let own = item.and_then(|item| {
+                owners
+                    .iter()
+                    .find(|own| same(&own.graph, &item.source.graph))
+            });
+            let owner = own.unwrap_or(&owners[0]);
+            let graph = &owner.graph;
             let answer = ctx.data_opt::<Answer>();
-            let item = if *custom {
+            let item = if owner.custom {
                 let result = async {
-                    let (session, request) =
-                        context(&ctx, &parent, &name, &catalog.inputs, &declared)?;
+                    let Resolved { parent, name, .. } = &*resolved;
+                    let (session, request) = context(&ctx, &resolved, &catalog, owner)?;
                     let mutation = request.operation == OperationKind::Mutation;
                     // Before it does anything outside of the store.
                     if parent == "Mutation"
@@ -1209,8 +1272,8 @@ fn field(
                     }
                     let place = Place {
                         graph: graph.as_ref(),
-                        parent: &parent,
-                        field: &name,
+                        parent,
+                        field: name,
                     };
                     let value = result.map_err(|error| place.failed(&session.host, error))?;
                     // The change is done, and only its answer needs memory.
@@ -1243,7 +1306,12 @@ fn field(
                 }
             } else {
                 let item = ctx.parent_value.try_downcast_ref::<Item>()?;
-                item.at(Step::Field(step))
+                // Code outside of this program runs a method once for each alias.
+                let own = ctx.field().alias().map(|alias| format!("{alias}:{step}"));
+                match own.filter(|own| item.value().get(own).is_some()) {
+                    Some(own) => item.at(Step::Field(own.into())),
+                    None => item.at(Step::Field(step)),
+                }
             };
             if item.value().is_null() {
                 Ok(None)
@@ -1299,18 +1367,19 @@ fn subscription(
 ) -> gql::SubscriptionField {
     let name = def.name.node.to_string();
     let ty = type_ref(&def.ty.node);
-    let declared = declared(def);
+    let resolved = Resolved::new("Subscription".into(), def);
+    let owner = Owner::new(graph.clone(), true, &resolved, &catalog);
+    let field_of = Arc::new((resolved, owner));
     let mut field = gql::SubscriptionField::new(name.clone(), ty.clone(), move |ctx| {
         let graph = graph.clone();
-        let declared = declared.clone();
+        let field_of = field_of.clone();
         let name = name.clone();
         let ty = ty.clone();
         let catalog = catalog.clone();
         let lifetime = lifetime.clone();
         SubscriptionFieldFuture::new(async move {
             let listening = ctx.data_opt::<Listening>().map(Listening::begin);
-            let (session, request) =
-                context(&ctx, "Subscription", &name, &catalog.inputs, &declared)?;
+            let (session, request) = context(&ctx, &field_of.0, &catalog, &field_of.1)?;
             let failed = {
                 let (graph, field, host) = (graph.clone(), name.clone(), session.host.clone());
                 move |error| {
@@ -1508,7 +1577,11 @@ fn compile(
     let mut definitions: BTreeMap<String, Vec<Definition>> = BTreeMap::new();
     let mut catalog = Catalog::default();
     let service = discovery.as_ref().map(|d| d.service());
-    for graph in graphs.into_iter().chain(service) {
+    let graphs: Subgraphs = graphs.into_iter().chain(service).collect();
+    if graphs.iter().any(|graph| graph.needs_info()) {
+        catalog.types = Some(Types::default());
+    }
+    for graph in graphs {
         let parsed = crate::text::parse_schema(graph.sdl())
             .with_context(|| format!("invalid schema of {}", label(graph.as_ref())))?;
         for item in parsed.definitions {
@@ -1517,6 +1590,9 @@ fn compile(
             };
             let def = ty.node;
             let name = def.name.node.to_string();
+            if let Some(types) = &mut catalog.types {
+                types.insert(&def);
+            }
             match &def.kind {
                 TypeKind::Object(_) => {
                     catalog.objects.insert(name.clone());

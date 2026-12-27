@@ -13,6 +13,7 @@ mod listeners;
 mod models;
 mod packages;
 mod processors;
+mod resolvers;
 mod sharing;
 mod supervisor;
 mod support;

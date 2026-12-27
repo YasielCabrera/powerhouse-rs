@@ -400,9 +400,9 @@ A job runs again `intervalMs` after its last run, one minute by default. The fir
 | `path` | The `path` option of the package, or an empty string |
 | `graphqlManager`, `syncManager`, `syncServingGate`, `inspection`, `credentials` | Not supported |
 | **Context of a resolver** | |
-| `user`, `clients` | The caller, and the clients with its rights. `clients.write` needs a mutation |
+| `user`, `clients` | The caller, and the clients with its rights. `clients.write` needs a mutation. [All fields of the operation](#write-a-resolver) count, also those below a field of `Mutation` |
 | `headers` | [The headers of the request](#read-the-headers-of-a-request), without the credentials of the caller |
-| `driveId` | Not supported yet |
+| `driveId` | The `Drive-Id` header of the request, if this server has the drive. Otherwise `undefined`, and always for a WebSocket, as in TypeScript |
 | `db`, `document` | Not supported. `document` is `undefined` and gives no error, as in TypeScript, where no request sets it |
 | **Context of a host plugin** | |
 | `contributions`, `serverPort`, `logger` | As in TypeScript. See [logs](#environment-logs-and-limits) |
@@ -481,6 +481,18 @@ These parts differ without an error, because JavaScript gives no way to refuse t
 | Errors | The message and the `extensions` of the error that a resolver throws, on every transport. [See below](#throw-an-error-from-a-resolver) |
 | Failures at startup | A subgraph that fails is [left out by name](operations.md#packages-that-fail-at-startup), and the others run. A model, processor, job or plugin that fails stops the server |
 
+#### Write a resolver
+
+A resolver gets `parent`, the arguments, `ctx` and `info`, as in TypeScript. [The tests](../crates/ph-extensions/tests/resolvers.rs) show each of these rules.
+
+- **All fields of one operation share `ctx`.** So a DataLoader or a cache that one resolver puts there is also there in the next one. Another request gets a new `ctx`. All events of a subscription have the same one. In a Worker, the platform can end the isolate between two fields, and the next field then gets a new `ctx`.
+- **A result does not need to be JSON.** A field can be a promise, a getter or a method, and a list can be a `Set` or anything else that iterates. A method gets the arguments, `ctx` and `info`. An error of such a value belongs to the field whose resolver returned the object. In TypeScript, only the smaller field is an error.
+- **`parent` is JSON.** It has the fields that the object itself had, and the values of promises, but no methods and no getters of a class. Return what a resolver of a field below needs as a plain field.
+- **Enums and scalars** of the package, such as `{ Size: { SMALL: 1 } }` or a `GraphQLScalarType`, change the values of arguments and results. The server calls `parseValue` also for a value in the text of the query, and never `parseLiteral`.
+- **`info`** has `fieldName`, `fieldNodes`, `path`, `returnType`, `parentType`, `variableValues`, `fragments` and `operation` with its kind and its name. The nodes have the parts of fragments and the values of variables already, so `fragments` is empty. A type is an object with a name, and `String(info.returnType)` gives a text such as `[Pet!]!`. The use of `info.schema`, of other members of `info.operation`, and of `variableValues` with more than 16 KiB of JSON is an error.
+- **Use `await` for each call of a service.** If a resolver returns before a call ends, the client still gets the result, after that call has ended. The log has a warning. Work that begins later can use no service.
+- **A field with a resolver costs a message to the package for each object of a list**, with a copy of the object. For long lists, return the value with the object instead.
+
 #### Write a subscription
 
 The subscriptions and queries of all callers share the process and the memory of a subgraph:
@@ -488,6 +500,7 @@ The subscriptions and queries of all callers share the process and the memory of
 - **Rights.** Use `ctx.clients` and `ctx` of the subscription. They keep the rights of its caller, also in a callback of `ctx.clients.read.subscribe` and in `next()` of a page. A callback does not need to wait for the calls that it starts with them. Services that belong to the subgraph, such as `this.reactorClient`, use the rights of the request that is running. That can be another caller inside a callback that the code of all callers shares.
 - **Slow clients.** The server asks for the next event when the client has taken the one before. Until then a document listener receives nothing, and the server keeps its changes. A client that is too far behind gets an error and its subscription ends.
 - **Lost clients.** The server asks a silent WebSocket for an answer every 12 seconds, as TypeScript does, and closes it if none arrives. The cleanup of the generator then runs. A generator that waits for something else than its next event must listen to `ctx.signal`, because JavaScript runs its cleanup only after that.
+- **Events.** An event such as `{ tick: 3 }` has the value of its field. If the value is `null`, the client gets `null`. The server sends an event without the field as it is, where TypeScript sends `null`.
 - **Failures.** An error ends one subscription. Code that blocks the process or ends it also ends the other subscriptions of the subgraph. Their clients get an error, and the next request starts the process again.
 
 #### Throw an error from a resolver

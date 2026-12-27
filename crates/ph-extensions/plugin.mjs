@@ -230,5 +230,5 @@ async function describeGraph(g, entry) {
   const fields = Object.entries(g.resolvers).flatMap(([t, fields]) =>
     Object.keys(fields).map((k) => t + "." + k),
   );
-  return { name: g.name, sdl, fields };
+  return { name: g.name, sdl, fields, leaves: leavesOf(g.resolvers) };
 }
