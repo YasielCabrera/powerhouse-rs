@@ -122,8 +122,12 @@ export class Switchboard extends Base {
     const soon = Number(this.env.TEST_ALARM ?? Infinity);
     const clock = this.env.TEST_CLOCK ?? "0 0 1";
     [since, shown, factor] = clock.split(" ").map(Number);
+    const { TEST_SIZE } = this.env;
     return {
       sql: {
+        get databaseSize() {
+          return Number(TEST_SIZE ?? sql.databaseSize);
+        },
         exec: (text, ...params) => {
           // The start that runs a kept subscription again ends the program.
           if (this.env.TEST_RESUME && text.startsWith("SELECT part"))
@@ -176,11 +180,11 @@ export class Switchboard extends Base {
         DUTIES[name](this.ctx.storage.sql, this),
       );
   }
-  async alarm() {
+  async alarm(info) {
     console.log("alarm began");
     this.begin();
     if (this.env.TEST_PURGE) await this.gate;
-    await super.alarm();
+    await super.alarm(info);
     console.log("alarm ended");
   }
   async fetch(request) {

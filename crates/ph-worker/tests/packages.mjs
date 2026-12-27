@@ -36,9 +36,9 @@ async function route(host, path, init) {
 }
 /** The lines of the log that contain this. */
 const lines = (host, part) =>
-  host.server
-    .log()
-    .split("\n")
+  host
+    .entries()
+    .map(({ message }) => message)
     .filter((line) => line.includes(part));
 
 /** A graph and its routes. `calls` shows whether the code started again. */
@@ -247,8 +247,8 @@ check(
       for (const url of seen) assert.match(url, /example\.(com|org|net)/);
       // The log tells the host, but a query can have a secret.
       const log = host.server.log();
-      assert.match(log, /@team\/free sent GET to api\.example\.com: 200/);
-      assert.match(log, /@team\/none sent GET to api\.example\.com, refused/);
+      assert(host.count("@team/free sent GET to api.example.com: 200"));
+      assert(host.count(/^@team\/none sent GET to api\.example\.com, refused/));
       assert(!/key=secret|options of the platform/.test(log), log);
     }),
 );

@@ -4,6 +4,7 @@ use crate::{
     bodies, exchange,
     files::{Bucket, Files, Uploads},
     log, models, packages,
+    rest::{Rest, Vitals, limit_notice},
     sockets::Sockets,
     work::{Work, was_cut},
 };
@@ -14,17 +15,21 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures::{StreamExt, future::join_all};
+use futures::{FutureExt, StreamExt, future::join_all};
 use js_sys::{Array, Function, Reflect};
 use ph_api::Large;
 use ph_api::socket::{ByHost, Connection, Events};
 use ph_attachments::{Order, Report, Service};
-use ph_rt::duty::{Budget, Changes, Duty, Next};
+use ph_rt::{
+    duty::{Budget, Changes, Duty, Next},
+    time::Instant,
+};
 use ph_runtime::{AppKey, Runtime};
 use ph_sdk::reactor::{Ending, Restarts};
 use ph_store::embedded::EmbeddedStore;
 use ph_store_object::{DurableObjectStorage, ObjectDatabase};
-use ph_switchboard::{Config, Embedded, Missing, Parts, Services, Variables};
+use ph_switchboard::{Config, Embedded, Missing, Parts, Reports, Route, Services, Variables};
+use ph_wire::redact;
 use send_wrapper::SendWrapper;
 use std::{
     cell::{Cell, RefCell},
@@ -91,6 +96,9 @@ extern "C" {
     /// The work that ran at that moment.
     #[wasm_bindgen(method, getter)]
     fn work(this: &Host) -> Option<String>;
+    /// Whether the last program ended itself only to give its memory back.
+    #[wasm_bindgen(method, getter)]
+    fn renewed(this: &Host) -> bool;
     /// The files of the object, if the deployment has a bucket.
     #[wasm_bindgen(method, getter)]
     fn files(this: &Host) -> Option<Files>;
@@ -123,6 +131,7 @@ pub struct Server {
     /// The duties of this crate and of the tests.
     extra: Extra,
     news: Changes,
+    rest: Rest,
 }
 type Extra = Arc<Mutex<Vec<Arc<dyn Duty>>>>;
 
@@ -144,7 +153,9 @@ impl Server {
     ) -> Result<Server, JsValue> {
         let host = Arc::new(SendWrapper::new(host));
         let watcher = host.clone();
-        std::panic::set_hook(Box::new(move |info| watcher.abort(&info.to_string())));
+        std::panic::set_hook(Box::new(move |info| {
+            watcher.abort(&redact(&info.to_string()))
+        }));
         log::start();
         // This future is too large for the stack of the caller.
         let bindings = SendWrapper::new(bindings);
@@ -177,12 +188,16 @@ impl Server {
                 None => exchange::outgoing(StatusCode::NOT_FOUND.into_response()).await,
             };
         }
+        let (method, began) = (request.method(), Instant::now());
+        // The Worker in front logs the request if it moves the bytes of a file.
+        let mut in_front = false;
         let mut answer = match exchange::incoming(&request) {
             Ok(mut request) => {
                 request.extensions_mut().insert(ByHost);
                 if let Some(report) = request.headers_mut().remove(FILE) {
                     let report = serde_json::from_slice::<Report>(report.as_bytes());
                     let report = report.map_err(|e| JsError::new(&e.to_string()))?;
+                    in_front = !matches!(report, Report::Ask { .. });
                     request.extensions_mut().insert(report);
                 }
                 let mut answer = match self.router.clone().oneshot(request).await {
@@ -194,6 +209,7 @@ impl Server {
                 let headers = answer.headers_mut();
                 headers.remove(STREAM);
                 headers.remove(FILE);
+                in_front |= order.is_some();
                 if let Some(order) = order {
                     let order = serde_json::to_string(&order).unwrap_or_default();
                     let order = HeaderValue::from_str(&order);
@@ -203,6 +219,9 @@ impl Server {
             }
             Err(status) => status.into_response(),
         };
+        if !in_front {
+            tell(&method, &answer, began);
+        }
         if !lasts(&answer) {
             return exchange::outgoing(answer).await;
         }
@@ -274,7 +293,14 @@ impl Server {
     pub fn idle(&self) -> bool {
         let rests = self.work.borrow().as_ref().is_some_and(Work::rests);
         let busy = self.runtime.reactor().is_busy();
-        rests && !busy && self.bodies.borrow().is_empty() && !self.sockets.waits()
+        let used = !self.bodies.borrow().is_empty() || self.sockets.waits();
+        rests && !busy && !used && !self.rest.waits()
+    }
+    /// Keep the counters, and send the metrics, traces and error reports. Call
+    /// this after each `work`, and do not wait for it. It ends soon after the
+    /// last piece of work, and the object can sleep.
+    pub async fn rest(&self) {
+        self.rest.begin().await;
     }
     async fn rounds(&self) {
         self.more.set(true);
@@ -289,9 +315,10 @@ impl Server {
         self.work.replace(Some(work));
     }
 
-    /// Do the same when the alarm of the object comes.
-    pub async fn alarm(&self) -> Result<(), JsError> {
-        self.timer.came();
+    /// Do the same when the alarm of the object comes. `planned` is its time, if
+    /// the platform tells it.
+    pub async fn alarm(&self, planned: Option<f64>) -> Result<(), JsError> {
+        self.timer.came(planned);
         let work = self.work.take();
         if let Some(mut work) = work {
             // Without this note the work would still run.
@@ -364,6 +391,15 @@ impl Server {
         extra.push(Arc::new(Given { name, pass }));
         self.news.tell();
     }
+}
+/// One line for each request. The path can be the secret of a webhook, so the
+/// line has only the pattern of the route.
+fn tell(method: &str, answer: &Response, began: Instant) {
+    let route = answer.extensions().get::<Route>();
+    let route = route.map_or("(no route)", Route::pattern);
+    let status = answer.status().as_u16();
+    let ms = began.elapsed().as_millis() as u64;
+    tracing::info!(target: "ph_worker::request", method, route, status, ms, "{method} {route} {status}");
 }
 /// Whether the answer goes on for as long as the client likes.
 fn lasts(answer: &Response) -> bool {
@@ -448,11 +484,18 @@ async fn open(
         database: ObjectDatabase::new(storage),
         timer: timer.clone(),
     })?);
+    let vitals = Arc::new(Vitals::open(store.clone(), timer.clone(), host.renewed())?);
+    let numbers = vitals.clone();
+    let reports = Reports::open(&config, move || numbers.numbers())?;
+    reports.restore(vitals.totals());
     let last = match host.crash() {
-        Some(reason) => Ending::Crash {
-            reason,
-            work: host.work(),
-        },
+        Some(reason) => {
+            reports.panicked(&reason);
+            Ending::Crash {
+                reason,
+                work: host.work(),
+            }
+        }
         None if was_cut(store.as_ref()).await? => Ending::Cut,
         None => Ending::Quiet,
     };
@@ -464,6 +507,7 @@ async fn open(
     let mut parts =
         ph_runtime::Parts::with_models(store.clone(), key, account, models, node).await?;
     parts.reactor.access_cache = Some(ACCESS);
+    parts.reactor.observer = Some(reports.observer());
     let slept = last == Ending::Quiet;
     parts.restarts = Some(Arc::new(Object {
         host: host.clone(),
@@ -471,6 +515,7 @@ async fn open(
         timer: timer.clone(),
     }));
     let runtime = Runtime::assemble(parts).await?;
+    let _ = vitals.reactor.set(runtime.reactor().clone());
     let files = host.files();
     if files.is_none() && config.attachments.enabled {
         tracing::warn!(
@@ -489,6 +534,11 @@ async fn open(
     });
     parts.step_limit = Some(STEP);
     parts.recovery = Some(RECOVERY);
+    parts.reports = Some(reports.clone());
+    let full = store.clone();
+    parts.notice = Some(Arc::new(move || {
+        std::future::ready(limit_notice(&full)).boxed()
+    }));
     let waits = host.clone();
     parts.wake = Some(Arc::new(move || waits.wake()));
     parts.large = Some(Large::new(Arc::new(bodies::Table::open(store.clone())?)));
@@ -528,6 +578,7 @@ async fn open(
         extra,
         more: Cell::new(false),
         bodies: RefCell::default(),
+        rest: Rest::new(reports, vitals),
         runtime,
     })
 }

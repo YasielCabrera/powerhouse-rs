@@ -4,6 +4,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { Isolates } from "../../ph-extensions/isolate-host.mjs";
 import { Busy, Files, receive } from "./files.mjs";
 import { instance } from "./instance.js";
+import * as log from "./log.mjs";
 import { missingPage } from "./page.mjs";
 import module from "./ph_worker.wasm";
 import quickjs from "./quickjs.wasm";
@@ -14,10 +15,12 @@ import { Engines } from "./quickjs.mjs";
 const NOT_STARTED = "the server did not start:";
 
 /**
- * Why the last program of an object ended itself, and the work that ran then. The next one starts in the
- * same isolate and then reads it. A kill, a move and a new version begin an
- * isolate without it, so they never count as a crash. The database could not
- * keep it, because the platform undoes the writes of a turn that ends so.
+ * Why the last program of an object ended itself, and the work that ran then.
+ * One that only gave its memory back is no crash, and has `renewed` here. The
+ * next one starts in the same isolate and then reads it. A kill, a move and a
+ * new version begin an isolate without it, so they never count as a crash. The
+ * database could not keep it, because the platform undoes the writes of a turn
+ * that ends so.
  */
 const crashes = new Map();
 
@@ -52,7 +55,7 @@ export class Switchboard extends DurableObject {
     let work;
     // Waiting requests then fail at once, and the next one starts a new object.
     const abort = (reason) => {
-      console.error(`The server ended: ${reason}`);
+      log.error(`The server ended: ${reason}`);
       // The errors that follow the first one are only its result.
       if (!crashes.has(name))
         crashes.set(name, { crash: String(reason), work });
@@ -93,6 +96,7 @@ export class Switchboard extends DurableObject {
           uploads:
             env.PH_ATTACHMENTS &&
             new Files(env.PH_ATTACHMENTS, name, "packages"),
+          renewed: false,
           ...crashes.get(name),
         };
         crashes.delete(name);
@@ -100,7 +104,7 @@ export class Switchboard extends DurableObject {
         this.server = await Server.open(storage, settings, env, host);
         this.#most = Math.max(FULL_MEMORY, this.#memory() + GROWTH);
       } catch (error) {
-        console.error(`The server did not start: ${error?.message ?? error}`);
+        log.error(`The server did not start: ${error?.message ?? error}`);
         // The platform gives up an alarm after some errors. The work must go on
         // when somebody has corrected the settings.
         if (alarm !== null) {
@@ -159,7 +163,13 @@ export class Switchboard extends DurableObject {
   /** The work that a request leaves goes on after its answer. */
   #work() {
     const work = this.#during(() => this.server.work());
-    this.ctx.waitUntil(work.then(() => this.#renew()));
+    this.ctx.waitUntil(work.then(() => this.#rest()));
+  }
+
+  /** What comes before a sleep. */
+  #rest() {
+    const rest = this.server.rest();
+    this.ctx.waitUntil(rest.then(() => this.#renew()));
   }
 
   /** Ends the object if it holds too much memory. The next call starts it. */
@@ -173,7 +183,8 @@ export class Switchboard extends DurableObject {
     await new Promise((go) => setTimeout(go, 1000));
     if (calls !== this.#calls || !this.#idle()) return;
     const size = Math.round(this.#memory() / 2 ** 20);
-    console.log(`The server starts again, because it holds ${size} MB`);
+    log.info(`The server starts again, because it holds ${size} MB`);
+    crashes.set(this.ctx.id.toString(), { renewed: true });
     this.ctx.abort("the server starts again to give memory back");
   }
 
@@ -198,9 +209,9 @@ export class Switchboard extends DurableObject {
   }
 
   /** The platform calls this, also when no request comes. */
-  async alarm() {
-    await this.#during(() => this.server.alarm());
-    this.ctx.waitUntil(this.#renew());
+  async alarm(info) {
+    await this.#during(() => this.server.alarm(info?.scheduledTime));
+    this.#rest();
   }
 
   async fetch(request) {
@@ -247,14 +258,14 @@ export class Gateway extends WorkerEntrypoint {
     // A path or a query can have a secret.
     const line = `${name} sent ${request.method} to ${new URL(request.url).host}`;
     if (refused) {
-      console.warn(`${line}, refused: ${refused}`);
+      log.warn(`${line}, refused: ${refused}`);
       throw Error(`Egress denied: ${refused}`);
     }
     // The package may not choose how the platform sends the request.
     const answer = await fetch(
       new Request(request, { redirect: "manual", cf: {} }),
     );
-    console.log(`${line}: ${answer.status}`);
+    log.info(`${line}: ${answer.status}`);
     return answer;
   }
   /** A socket shows only an address, and no request. */
@@ -326,14 +337,22 @@ async function events(object, ticket) {
 const FILE = "ph-file";
 /** The routes whose bytes go between the client and the bucket. */
 const FILES = {
-  PUT: /\/attachments\/reservations\/[^/]+$/,
-  GET: /\/attachments\/[^/]+$/,
+  PUT: {
+    path: /\/attachments\/reservations\/[^/]+$/,
+    route: "/attachments/reservations/{id}",
+  },
+  GET: { path: /\/attachments\/[^/]+$/, route: "/attachments/{hash}" },
 };
 
 /** Asks the object about a file, and moves the bytes as it says. */
 async function file(objects, id, request, headers, files) {
   const { url, method } = request;
   const upload = method === "PUT";
+  const began = Date.now();
+  const told = (answer) => {
+    log.request(method, FILES[method].route, answer.status, began);
+    return answer;
+  };
   const length = Number(headers.get("content-length") ?? NaN);
   if (upload)
     for (const name of ["content-length", "transfer-encoding", "expect"])
@@ -370,36 +389,41 @@ async function file(objects, id, request, headers, files) {
         if (status === 404) throw Error("the reservation ended");
       });
     } catch (error) {
-      console.error(`An upload ended early: ${error?.message ?? error}`);
+      log.error(`An upload ended early: ${error?.message ?? error}`);
       await tell({ kind: "failed", name });
       const [status, message] =
         error instanceof Busy
           ? [503, "Too many uploads without a size. Announce it, or wait"]
           : [408, "The upload ended early"];
-      return Response.json(
-        { error: message },
-        { status, headers: { "cache-control": "no-store" } },
+      return told(
+        Response.json(
+          { error: message },
+          { status, headers: { "cache-control": "no-store" } },
+        ),
       );
     }
-    return tell({ kind: "done", name, ...done });
+    return told(await tell({ kind: "done", name, ...done }));
   }
   const found = await files.open(order.name);
   if (found?.size !== order.size) {
-    console.error(`The bucket does not have the file ${order.name}`);
+    log.error(`The bucket does not have the file ${order.name}`);
     await found?.body.cancel();
-    return Response.json(
-      { error: "Internal error" },
-      { status: 500, headers: { "cache-control": "no-store" } },
+    return told(
+      Response.json(
+        { error: "Internal error" },
+        { status: 500, headers: { "cache-control": "no-store" } },
+      ),
     );
   }
   const own = new Headers(answer.headers);
   own.delete(FILE);
-  return new Response(found.body, { headers: own });
+  return told(new Response(found.body, { headers: own }));
 }
 
 /** Gives the request to the object with this name. */
 export async function forward(request, env, name, ctx) {
   const url = new URL(request.url);
+  const began = Date.now();
   const headers = new Headers(request.headers);
   for (const name of [...headers.keys()])
     if (PROXY.test(name)) headers.delete(name);
@@ -413,7 +437,7 @@ export async function forward(request, env, name, ctx) {
     const id = objects.idFromName(name);
     const object = objects.get(id);
     const bucket = env.PH_ATTACHMENTS;
-    if (bucket && FILES[request.method]?.test(url.pathname)) {
+    if (bucket && FILES[request.method]?.path.test(url.pathname)) {
       const files = new Files(bucket, id.toString());
       const answer = file(objects, id, request, headers, files);
       // The object also has to know it if the client left.
@@ -430,7 +454,8 @@ export async function forward(request, env, name, ctx) {
   } catch (error) {
     // The reason is for the operator, and the object wrote it into the log.
     const text = String(error?.message ?? error);
-    console.error(`No answer from the object: ${text}`);
+    log.error(`No answer from the object: ${text}`);
+    log.request(request.method, "(no answer)", 503, began);
     const stopped = text.startsWith(NOT_STARTED);
     const names = stopped ? text.slice(NOT_STARTED.length) : "";
     const missing = names.split(" ").filter(Boolean);

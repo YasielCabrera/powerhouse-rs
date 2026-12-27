@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { archive } from "../../../interop/archive.mjs";
 import { Worker } from "../../../interop/target.mjs";
+import { entries } from "../../../interop/workerd.mjs";
 import { bundle, folder } from "../js/build.mjs";
 
 export {
@@ -69,9 +70,18 @@ export class Host extends Worker {
       }
     });
   }
-  /** How often the log has this line. */
-  count(line) {
-    return this.server.log().split(`${line}\n`).length - 1;
+  /** What the server and entry.mjs wrote into the log. */
+  entries() {
+    return entries(this.server.log());
+  }
+  /** How many entries of the log have this message. A pattern can also match a
+   * part of it, or of another field. */
+  count(message) {
+    const fits = (entry) =>
+      message instanceof RegExp
+        ? Object.values(entry).some((value) => message.test(value))
+        : entry.message === message;
+    return this.entries().filter(fits).length;
   }
   /** The entries of this namespace on the disk. The server must not run. */
   rows(namespace) {

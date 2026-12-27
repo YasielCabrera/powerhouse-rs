@@ -21,6 +21,8 @@ mod log;
 mod models;
 #[cfg(target_arch = "wasm32")]
 mod packages;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod rest;
 #[cfg(target_arch = "wasm32")]
 mod server;
 #[cfg(target_arch = "wasm32")]

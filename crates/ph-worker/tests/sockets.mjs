@@ -584,11 +584,11 @@ together("A quiet socket for a minute", OPEN, async (host) => {
   await until("the pongs", () => {
     return client.heard.filter(({ type }) => type === "pong").length === 6;
   });
-  const starts = host.server.log().split("start\n").length;
+  const starts = host.count("start");
   await host.edit(id, "After a minute");
   await until("the event", () => client.names("a").length);
   // One start for all of this: the edit made it.
-  assert.equal(host.server.log().split("start\n").length, starts + 1);
+  assert.equal(host.count("start"), starts + 1);
   assert.equal((await host.usage()).number, before.number + 1);
 });
 
