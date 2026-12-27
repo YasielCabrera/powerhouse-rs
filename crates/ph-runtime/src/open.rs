@@ -86,16 +86,18 @@ impl Drop for Watch {
     }
 }
 impl Background {
-    /// A program with a short life leaves the old receipts alone.
+    /// A program with a short life leaves the old receipts alone. A trial does
+    /// too, because its store goes away and a page of them can need much memory.
     const FIRST: Duration = Duration::from_secs(60);
 
-    fn start(runtime: &Runtime) -> Self {
+    fn start(runtime: &Runtime, trial: bool) -> Self {
         let stop = CancellationToken::new();
         let changes = runtime.reactor().growth().clone();
         let all = runtime.background().into_iter();
         // Those that wait for a call are in `Runtime::duties`.
         let own = all
-            .filter(|duty| runtime.config.role != Role::Requests || duty.place() == Place::Process);
+            .filter(|duty| runtime.config.role != Role::Requests || duty.place() == Place::Process)
+            .filter(|duty| !trial || duty.name() != crate::background::RECEIPTS);
         let runs = own.map(|duty| {
             let (stop, changes) = (stop.clone(), changes.clone());
             async move {
@@ -156,8 +158,11 @@ impl Builder {
     }
     /// Open a copy of a store only to check it. An identity in the store stays
     /// out of the trial, and the files of the data folder stay where they are.
+    /// No other server uses the copy.
     pub fn trial(mut self) -> Self {
         self.trial = true;
+        self.config.instances = Instances::One;
+        self.config.role = Role::All;
         self
     }
     /// Wait this long for another process that has the store. `started` runs
@@ -249,6 +254,7 @@ impl Builder {
             }
             false => (cfg.lease_ms, Sharing::One),
         };
+        let trial = self.trial;
         let owner = owner::Owner::acquire(backend, name, lease_ms, records, self.wait, sharing);
         let owner = owner.await?;
         let started = async {
@@ -315,7 +321,7 @@ impl Builder {
         let fleet = many.then(|| Watch::start(&runtime, &owner));
         runtime.native = Some(Box::new(Native {
             fleet,
-            background: Background::start(&runtime),
+            background: Background::start(&runtime, trial),
             recipe,
             owner,
         }));

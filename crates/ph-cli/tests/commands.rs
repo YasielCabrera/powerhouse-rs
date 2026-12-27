@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     io::Write,
@@ -134,6 +134,60 @@ fn ph(dir: &Path, args: &[&str]) -> Value {
     );
     serde_json::from_slice(&out.stdout).unwrap()
 }
+/// The program before the archive wrote this folder.
+#[test]
+fn a_backup_of_an_earlier_version_restores() {
+    let root = tempfile::tempdir().unwrap();
+    let path = "tests/fixtures/backup-1";
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    let data = root.path().join("data");
+    let report = ph(&data, &["restore", folder.to_str().unwrap()]);
+    assert_eq!(
+        (&report["head"], &report["attachments"]),
+        (&json!(11), &json!(1))
+    );
+    let documents = ph(&data, &["document", "list"]);
+    let documents = documents.as_array().unwrap();
+    assert_eq!(documents.len(), 2);
+    let plan = documents
+        .iter()
+        .find(|document| document["name"] == "Roadmap")
+        .unwrap();
+    let plan = ph(&data, &["document", "get", plan["id"].as_str().unwrap()]);
+    assert_eq!(plan["state"]["global"]["goal"], "Ship");
+
+    // The same store as an archive.
+    let backup = root.path().join("backup");
+    let backup = backup.to_str().unwrap();
+    assert_eq!(ph(&data, &["backup", backup])["attachments"], 1);
+    let again = root.path().join("again");
+    assert_eq!(ph(&again, &["restore", backup])["head"], 11);
+    assert_eq!(ph(&again, &["document", "list"]), json!(documents));
+
+    // The archive alone has no attachments.
+    let archive = Path::new(backup).join("store.jsonl.gz");
+    let archive = archive.to_str().unwrap();
+    let alone = root.path().join("alone");
+    let out = invoke(&alone, &["restore", archive]);
+    let warning = String::from_utf8_lossy(&out.stderr);
+    assert!(warning.contains("1 attachments"), "{warning}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (&report["attachments"], &report["missingAttachments"]),
+        (&json!(0), &json!(1))
+    );
+    // It finds the ones that somebody copied to the new place.
+    let copied = root.path().join("copied");
+    let folder = copied.join("attachments");
+    fs::create_dir_all(&copied).unwrap();
+    fs::rename(Path::new(backup).join("attachments"), &folder).unwrap();
+    let report = ph(&copied, &["restore", archive]);
+    assert_eq!(
+        (&report["attachments"], &report["missingAttachments"]),
+        (&json!(1), &json!(0))
+    );
+}
+
 #[test]
 fn restart_apply_restore_and_verify() {
     let root = tempfile::tempdir().unwrap();
@@ -190,11 +244,34 @@ fn restart_apply_restore_and_verify() {
     assert!(!backup.join("app-key.der").exists());
     assert!(!invoke(&db, &["restore", path]).status.success());
     assert!(!invoke(&db, &["backup", path]).status.success());
-    let source = fs::read(backup.join("store.json")).unwrap();
-    fs::write(backup.join("store.json"), b"{}").unwrap();
-    assert!(!invoke(&dest, &["restore", path]).status.success());
-    fs::write(backup.join("store.json"), source).unwrap();
+    let archive = backup.join("store.jsonl.gz");
+    let source = fs::read(&archive).unwrap();
+    let mut changed = source.clone();
+    changed[source.len() / 2] ^= 1;
+    for wrong in [&b"{}"[..], &source[..source.len() / 2], &changed] {
+        fs::write(&archive, wrong).unwrap();
+        assert!(!invoke(&dest, &["restore", path]).status.success());
+    }
+    fs::write(&archive, source).unwrap();
+    // The refused ones left an empty store.
     let report = ph(&dest, &["restore", path]);
+    for (name, file) in [
+        ("file", &archive),
+        ("database", &db.join("reactor.sqlite3")),
+    ] {
+        let dest = root.path().join(name);
+        let report = ph(&dest, &["restore", file.to_str().unwrap()]);
+        assert_eq!(report["head"], info["head"]);
+        // A database file does not name the key of its server.
+        let same = json!((name == "file").then_some(false));
+        assert_eq!(report["sameIdentity"], same);
+        assert_eq!(ph(&dest, &["document", "get", id])["state"], doc["state"]);
+        // The trial leaves nothing.
+        let mut left = fs::read_dir(&dest)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name());
+        assert!(left.all(|name| !name.to_string_lossy().starts_with(".tmp")));
+    }
     assert_eq!(report["sameIdentity"], false);
     assert_eq!(fs::read(dest.join(".gitignore")).unwrap(), b"*\n");
     assert_eq!(ph(&dest, &["doctor"])["head"], info["head"]);
@@ -316,15 +393,12 @@ fn signed_access_and_group_management_survive_independent_processes() {
     let grant = &rules["policy"]["grants"][0];
     assert_eq!(
         grant["capability"],
-        serde_json::json!({"can":"execute","scope":"global","operation":["SET_GOAL"]})
+        json!({"can":"execute","scope":"global","operation":["SET_GOAL"]})
     );
     assert_eq!(grant["principal"]["group"], group);
     ph(db, &["document", "access", id, "revoke", "review"]);
     ph(db, &["document", "access", group, "remove-member", "0xab"]);
-    assert_eq!(
-        ph(db, &["document", "access", group, "members"]),
-        serde_json::json!([])
-    );
+    assert_eq!(ph(db, &["document", "access", group, "members"]), json!([]));
     ph(db, &["document", "access", id, "revoke", "owner"]);
     assert!(!invoke(db, &["document", "get", id]).status.success());
     ph(db, &["document", "access", id, "restore-owner"]);
@@ -404,7 +478,7 @@ fn processors_are_listed_and_named_before_a_change() {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("server");
     let list = ph(&db, &["processors", "list"]);
-    assert_eq!(list["processors"], serde_json::json!([]));
+    assert_eq!(list["processors"], json!([]));
     for args in [
         &["processors", "retry", "goals"][..],
         &["processors", "replay", "goals", "--from", "0"],
@@ -447,7 +521,7 @@ async fn doctor_names_every_damaged_document() -> anyhow::Result<()> {
         "verifiedDocuments",
     ];
     assert_eq!(fields, expected);
-    assert_eq!(report["pendingMigrations"], serde_json::json!([]));
+    assert_eq!(report["pendingMigrations"], json!([]));
     assert_eq!(report["verifiedDocuments"], 3);
 
     let store = ph_runtime::Config::at(&source).database().await?;
@@ -504,7 +578,7 @@ fn doctor_reports_pending_migrations_and_runs_none() {
     ph(root.path(), &["document", "list"]);
     let report = ph(root.path(), &["doctor"]);
     assert_eq!(report["schemaVersion"], pending.len());
-    assert_eq!(report["pendingMigrations"], serde_json::json!([]));
+    assert_eq!(report["pendingMigrations"], json!([]));
 }
 
 #[tokio::test]
@@ -557,7 +631,7 @@ fn a_new_signing_key_keeps_the_history_of_the_old_one() {
         &["document", "create", "lab/sprint", "Secret", "--protected"],
     );
     let protected = protected["header"]["id"].as_str().unwrap();
-    let grant = serde_json::json!({
+    let grant = json!({
         "id":"self", "description":"This server", "effect":"allow",
         "principal":{"address":result["account"]["address"]},
         "capability":{"can":"execute","scope":"*"}
@@ -656,16 +730,13 @@ fn a_protected_document_survives_the_key_that_created_it() {
     let status = ph(db, &["identity", "status"]);
     assert_eq!(status["account"]["appKey"], key);
 
-    let grant = serde_json::json!({
+    let grant = json!({
         "id":"recovery", "description":"New owner", "effect":"allow",
         "principal":{"address":address}, "capability":{"can":"execute","scope":"*"}
     });
     ph(db, &["document", "access", id, "set", &grant.to_string()]);
     let result = ph(db, &["identity", "rotate"]);
-    assert_eq!(
-        result["rotated"]["abandonedDocuments"],
-        serde_json::json!([])
-    );
+    assert_eq!(result["rotated"]["abandonedDocuments"], json!([]));
     assert_ne!(result["account"]["address"], address);
     assert!(!invoke(db, &["document", "get", id]).status.success());
     assert_eq!(wallet("login")["account"]["address"], address);

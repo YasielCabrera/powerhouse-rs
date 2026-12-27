@@ -2387,11 +2387,18 @@ ph-rs --switchboard-config team.json doctor
 ph-rs --switchboard-config team.json backup ./snapshot
 ```
 
-The snapshot holds `manifest.json`, the logical store in `store.json` and all available attachment objects. The command streams and verifies bytes even for configured S3 or external file directories. A missing or corrupt object fails the operation. Treat the entire snapshot as sensitive. On Linux and macOS only your user can read a new snapshot folder. `restore` warns about one that every user can read. Checksums detect accidental corruption. Authenticate and protect the archive independently.
+The snapshot holds the store in `store.jsonl.gz` and all available attachment objects. The command streams and verifies bytes even for configured S3 or external file directories. A missing or corrupt object fails the operation. On Linux and macOS only your user can read a new snapshot folder. `restore` warns about one that every user can read. Checksums detect accidental corruption. Authenticate and protect the archive independently.
+
+**Treat the snapshot like a password.** It has the documents, the permissions, the sessions and the accepted credentials of the server, and its secrets in encrypted form. It does not have these, so save them apart:
+
+- the application key
+- the secrets key, without which nobody can decrypt the secrets
+- [the tables of packages](#back-up-the-tables-of-packages)
+- the settings and the other files of the data folder
 
 1. Prepare a new server configuration named `recovery.json`. Set a **different, empty** data directory and attachment destination. Keep the model settings, including `node.examples` if the store has example documents. When using PostgreSQL, also point to a separate empty database and check for URL overrides in the environment. Leave peer connections and external effects off.
 2. To recover the original application identity, restore its private `app-key.der` using the deployment's key recovery procedure **before the first start**. Restore applicable `member.json`, `credentials.json`, keystore, historical proofs, approved packages, external databases and secret keys separately. With [the identity in the store](#keep-the-identity-in-the-store), the snapshot already has the account and the accepted credentials. With another signing key, `restore` leaves the account out, because its credential belongs to the first key. Never start two independent writers using a cloned application identity. A rehearsal can use a new key.
-3. Run the recovery commands below. The CLI verifies snapshot integrity, all file digests and a replay on a temporary store before importing the database. It refuses an occupied store. During a retry it revalidates any existing attachment before using it. `sameIdentity: false` means a different signing DID. Re-enroll a replacement identity before reconnecting.
+3. Run the recovery commands below. The CLI verifies snapshot integrity, all file digests and a replay on a temporary store before importing the database. The temporary store is in the data directory. It needs twice the space of the restored one for a while. A snapshot that is cut or changed is refused, and the store stays empty. The CLI refuses an occupied store. During a retry it revalidates any existing attachment before using it. `sameIdentity: false` means a different signing DID, and `null` that the input does not name one. Re-enroll a replacement identity before reconnecting.
 4. Compare authorized reads, drive memberships, held work, file bytes and the reported head. Reconcile outboxes and pending processors before enabling external effects. Old backups may contain data since purged. Apply current erasure records before restoring access.
 
 ```sh
@@ -2400,7 +2407,17 @@ ph-rs --switchboard-config recovery.json doctor
 ph-switchboard --config recovery.json --check
 ```
 
-Logical snapshots currently serialize the complete store in memory. Budget for the snapshot and the temporary replay. Attachments are streamed independently. Keep database-native recovery procedures for large installations and rehearse them with the same identity and object inventory.
+Both commands read and write the store in parts, so their memory does not grow with the history. With 500,000 signed operations in 500 documents, a database of 884 MB, the backup needed 66 MB of memory and the restore 86 MB. The archive had 148 MB. The check before a restore keeps the current state of all documents in memory, so many large documents need more. [One command](qualification.md#measure-a-backup) repeats the measurement on Linux. Hypercore is an exception, because it always holds the whole store in memory. Keep database-native recovery procedures for large installations and rehearse them with the same identity and object inventory.
+
+`restore` also reads these, besides the folder of `backup`:
+
+| Input | Attachments |
+| --- | --- |
+| A folder that an earlier version of `ph-rs` wrote, with `manifest.json` and `store.json`. This needs memory for the whole store | In the folder |
+| Only the file `store.jsonl.gz` | Not in it |
+| The SQLite file of a [Worker](worker.md), from `cf durable-objects export`, or `reactor.sqlite3` of a stopped server | Not in it |
+
+If the input has no attachments, `restore` looks for each file in the place that the new settings name. `missingAttachments` in its answer counts the ones that are not there. The store works without them, and only their downloads fail. Copy them from the earlier folder or bucket to the same names, `content/`, the first two characters of the digest, `/` and the digest.
 
 ### Change a group
 

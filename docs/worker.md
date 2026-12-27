@@ -400,7 +400,7 @@ A package that cannot start does not stop the server or other packages. **`/read
 - The Connect site, metrics at an address of their own, traces and error reports.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
 - Code of packages that needs Node or [tables](packages.md#store-tables), plugins, and models that cannot run in QuickJS.
-- Commands of `ph-rs` that open a data directory, and with them the backup.
+- Commands of `ph-rs` that open a data directory, and with them `ph-rs backup`. A native server can take over the store of a Worker, because [`ph-rs restore`](operations.md#backup-and-recovery-drill) reads the exported database.
 
 ## Size and speed
 
