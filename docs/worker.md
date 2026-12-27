@@ -81,7 +81,7 @@ These are the limits of requests. [Uploads](#install-a-package), [models](#limit
 - **Requests and answers are streams**, also server-sent events. The platform tells only at the next write that a client left. The Worker in front writes at least every 15 seconds, so a closed event stream can keep its place for that long.
 - **Each object has its own instance of the program.** The platform can put several objects into one isolate, but the storage of one must never serve another.
 - **An error that the program cannot survive ends the object.** The waiting requests get the status 503 with the code `SERVER_RESTARTED`, and the next request starts a new object. An edit that got this answer may be stored. Read the document before you send it again.
-- **Background work needs no request.** It runs after each request and when the [alarm](#the-alarm) of the object comes. It deletes old job receipts, asks peers for changes, continues workflows and brings processors up to date. One round ends after 30 seconds at the latest, and the next alarm does the rest. A peer that does not answer can keep the object awake for this time, but it holds up no other work.
+- **Background work needs no request.** It runs after each request and when the [alarm](#the-alarm) of the object comes. It deletes old job receipts, asks peers for changes, continues workflows, brings processors up to date and does [what a start leaves for later](operations.md#what-a-start-does). One round ends after 30 seconds at the latest, and the next alarm does the rest. A peer that does not answer can keep the object awake for this time, but it holds up no other work.
 
 ### Attachments
 
@@ -262,7 +262,7 @@ A package that cannot start does not stop the server or other packages. **`/read
 
 | Part | Size | With gzip |
 | --- | --- | --- |
-| The program | 19.6 MB | 7.1 MB |
+| The program | 19.7 MB | 7.2 MB |
 | The engine of JavaScript | 1.4 MB | 0.5 MB |
 | `worker.js` | 0.04 MB | 0.01 MB |
 
@@ -272,10 +272,10 @@ These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd`
 
 | What | Result |
 | --- | --- |
-| First request after a start | 165 ms, with an empty database and also after 1,000 edits |
+| First request after a start | 150 ms at the very first start and after an update. Then 115 ms, and 130 ms with 20,000 protected documents |
 | Signed edit | 2.5 ms for half of them, 3.5 ms for 95% |
 | Query of one document | 0.6 ms and 0.8 ms |
-| Memory of the program | 16.4 MB after a start, 17.4 MB after 1,000 edits |
+| Memory of the program | 17 MB after the very first start, 17.5 MB after 1,000 edits. After a later start 9 MB, and 15.4 MB with 20,000 protected documents |
 | Rows of the database for one edit, with the work after it | 24 written and 51 read, and 2 changes of the alarm |
 | Rows of the database for one open subscription | None, or 1 when it opens and 1 when it ends if it is larger than 16 KB |
 | Upload and download of 90 MB | The memory of the program grows by 0.1 MB |
@@ -283,7 +283,7 @@ These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd`
 | Sleep after the last event | Between 9 and 10 seconds later |
 | Growth of the database | About 3 KB for each edit |
 
-Measure them again with `node crates/ph-worker/tests/edit.mjs 1000`.
+Measure them again with `node crates/ph-worker/tests/edit.mjs 1000` and `node crates/ph-worker/tests/large.mjs`.
 
 Models of packages need more time. These numbers are from a Linux laptop, with `node crates/ph-worker/tests/models.mjs`:
 
@@ -302,6 +302,7 @@ The second row grows with the document, because the server hashes the whole stat
 - [models.mjs](../crates/ph-worker/tests/models.mjs) runs the [model cases](../contracts/models) with models in Rust, WebAssembly and JavaScript and compares their hashes. It also has reducers that never end or fill the memory.
 - [crash.mjs](../crates/ph-worker/tests/crash.mjs) kills the process 20 times while edits arrive. No accepted edit is lost, and none is there twice.
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
+- [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
 - [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, another `Host`, the settings of a native server, a start without a key or an administrator, streams, limits, sign-in, a drive that two Workers keep in sync, and peers that never answer.
 - [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server. It also uses the attachment client of TypeScript, and a TypeScript Reactor that follows a drive with files.

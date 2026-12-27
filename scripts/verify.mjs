@@ -617,6 +617,7 @@ if (cell) {
     ["Files of the Worker", "files"],
     ["Crash of the Worker", "crash"],
     ["Alarm of the Worker", "alarm"],
+    ["Large store of the Worker", "large"],
     ["Crash loop in the Worker", "loop"],
   ]) {
     lane = "worker " + file;
