@@ -207,7 +207,7 @@ An object has one alarm. The platform wakes the object at its time, also after t
 - **A synchronous webhook gets its answer from the same object.** Its run begins at once, and the end of the run wakes the request. The object stays awake for that time.
 - **The test of a webhook in the editor waits in the memory of the object**, as long as its request is open. If the object ends meanwhile, start the test again.
 - **One attempt of a step takes at most 10 minutes**, also if the step or [`workflowLimits`](operations.md#workflow-limits-and-addresses) permits more. The error of a longer step tells both numbers. A native server permits a day. The object stays awake for the whole step, and the platform counts this time. Divide longer work into steps, or let the other server call back and wait for it.
-- The keys of webhooks and all other values of the vault are encrypted in the database. This needs the secret `PH_WORKFLOWS_SECRETS_MASTER_KEY`, because an object has no disk for a `secrets.key`. A server that runs workflows does not start without it.
+- The keys of webhooks and all other values of the vault are encrypted in the database. This needs the secret `PH_WORKFLOWS_SECRETS_MASTER_KEY`, because an object has no disk for a `secrets.key`. A server that runs workflows does not start without it, and `ph-rs cloud deploy` tells when it is missing. Make one with `openssl rand -hex 32`, and keep a copy: without this key nobody can read the vault again.
 
 ### Work that ends the server
 
