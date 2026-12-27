@@ -3,18 +3,27 @@
 use crate::common;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use futures::future::BoxFuture;
-use ph_api::{Host, Identity, Right};
+use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
+use ph_api::{Api, Host, Identity, Right, serve};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::{Action, Admission, Creation, DOCUMENT, DocumentKey, JobStatus, Plan};
+use ph_sdk::{Action, Admission, Client, Creation, DOCUMENT, DocumentKey, JobStatus, Plan};
 use ph_store::{
     Commit, Entry, Event, Keys, MemoryStore, Receipt, Record, Snapshot, Store, Stream, Visitor,
 };
 use serde_json::json;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{connect_async, tungstenite};
+use tungstenite::{Message, client::IntoClientRequest};
 
 const OWNER: &str = "0x000000000000000000000000000000000000aaaa";
 const HEADS: &str = "reactor.head";
@@ -28,14 +37,32 @@ struct Member {
     inner: Arc<MemoryStore>,
     /// What happens after the next read of this namespace or key.
     after: Mutex<Option<(&'static str, Work)>>,
+    /// The only connection, if the test counts them. A read has it until its
+    /// end.
+    connection: Option<Arc<Semaphore>>,
+    /// How many checks of a credential wait for the connection.
+    checks: Arc<AtomicUsize>,
 }
 impl Member {
     fn of(inner: &Arc<MemoryStore>) -> Arc<Self> {
-        let (inner, after) = (inner.clone(), Mutex::default());
-        Arc::new(Self { inner, after })
+        Arc::new(Self {
+            inner: inner.clone(),
+            after: Mutex::default(),
+            connection: None,
+            checks: Arc::default(),
+        })
     }
     fn after_read(&self, name: &'static str, work: Work) {
         *self.after.lock().unwrap() = Some((name, work));
+    }
+    async fn connection(&self, key: &str) -> Option<SemaphorePermit<'_>> {
+        let one = self.connection.as_ref()?;
+        // Each check first looks for news in the store.
+        let checks = usize::from(key == ph_reactor::PARENTS);
+        self.checks.fetch_add(checks, Ordering::SeqCst);
+        let permit = one.acquire().await.unwrap();
+        self.checks.fetch_sub(checks, Ordering::SeqCst);
+        Some(permit)
     }
     async fn passed(&self, names: &[&str]) {
         let work = {
@@ -56,6 +83,7 @@ impl Store for Member {
         Some(1)
     }
     async fn get(&self, namespace: &str, key: &str) -> ph_store::Result<Record> {
+        let _connection = self.connection(key).await;
         let row = self.inner.get(namespace, key).await;
         self.passed(&[namespace, key]).await;
         row
@@ -67,6 +95,7 @@ impl Store for Member {
         after: Option<&str>,
         limit: u32,
     ) -> ph_store::Result<Vec<Entry>> {
+        let _connection = self.connection("").await;
         let rows = self.inner.scan(namespace, prefix, after, limit).await;
         self.passed(&[namespace]).await;
         rows
@@ -357,5 +386,83 @@ async fn two_versions_with_one_store_announce_the_same_manifest() -> Result<()> 
     let new = start(ph_sdk::Registry::new()).await?;
     ensure!(old == new, "the upgrade is news");
     ensure!(start(ph_examples::registry()?).await? == old);
+    Ok(())
+}
+
+/// A subscriber in the middle of a read has the last connection, and the check
+/// of its credential needs one. Nobody else is there to give one back.
+#[tokio::test]
+async fn a_check_of_a_subscriber_does_not_stop_its_reads() -> Result<()> {
+    let mut store = Member::of(&Arc::new(MemoryStore::default()));
+    Arc::get_mut(&mut store).context("shared")?.connection = Some(Arc::new(Semaphore::new(1)));
+    let host = host(store.clone(), false)?;
+    host.recover().await?;
+    let app = AppKey::generate();
+    login(&host, &app)?;
+    let reactor = host.reactor.clone();
+    let client = Client::new(reactor.clone());
+    let sprint = client.create_named("lab/sprint", "Plan").await?;
+    // The news begin here.
+    reactor.report_news(Some(store.head().await?)).await?;
+    let server = serve(Api::new(host)?, "127.0.0.1:0".parse()?).await?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let token = app.bearer(OWNER, "eip155", 1, now, 600, None)?;
+    let query = "subscription{documentChanges{type}}";
+
+    let url = format!("{}/graphql", server.address);
+    let socket = async {
+        let mut request = format!("ws://{url}/subscriptions").into_client_request()?;
+        let protocol = "graphql-transport-ws".parse()?;
+        let headers = request.headers_mut();
+        headers.insert("sec-websocket-protocol", protocol);
+        let (mut socket, _) = connect_async(request).await?;
+        let init = json!({"type":"connection_init","payload":{"authorization":token}});
+        socket.send(Message::text(init.to_string())).await?;
+        socket.next().await.context("no answer")??;
+        let subscribe = json!({"id":"1","type":"subscribe","payload":{"query":query}});
+        socket.send(Message::text(subscribe.to_string())).await?;
+        let messages = socket.map(|message| anyhow::Ok(message?.to_string()));
+        anyhow::Ok(messages.boxed())
+    };
+    let stream = async {
+        let request = reqwest::Client::new().post(format!("http://{url}/stream"));
+        let request = request.header("authorization", &token);
+        let request = request.header("accept", "text/event-stream");
+        let events = request.json(&json!({"query":query})).send().await?;
+        let events = events.error_for_status()?.bytes_stream();
+        let parts = events.map(|part| anyhow::Ok(String::from_utf8(part?.to_vec())?));
+        anyhow::Ok(parts.boxed())
+    };
+    let subscribers = [("socket", socket.boxed()), ("stream", stream.boxed())];
+    for (name, subscriber) in subscribers {
+        let mut heard = subscriber.await?;
+        let mut heard = async || -> Result<()> {
+            while !heard.next().await.context("ended")??.contains("UPDATED") {}
+            Ok(())
+        };
+        let mut listens = false;
+        for n in 0..200 {
+            client.rename(&sprint.key(), &format!("Before {n}")).await?;
+            reactor.report_news(None).await?;
+            listens = timeout(Duration::from_millis(100), heard()).await.is_ok();
+            if listens {
+                break;
+            }
+        }
+        ensure!(listens, "the {name} never listened");
+        client.rename(&sprint.key(), "After").await?;
+        let checks = store.checks.clone();
+        let check = async move {
+            while checks.load(Ordering::SeqCst) == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            Ok(())
+        };
+        store.after_read("reactor.view", Box::pin(check));
+        reactor.report_news(None).await?;
+        let event = timeout(Duration::from_secs(20), heard()).await;
+        event.with_context(|| format!("the {name} stands still"))??;
+    }
+    server.stop().await?;
     Ok(())
 }

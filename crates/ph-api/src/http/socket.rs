@@ -5,7 +5,7 @@ pub use super::session::{Close, INIT_TIME, Operation, Output, Protocol, Session}
 pub use super::stream::Events;
 use super::{Client, denial, resolve, stream, unauthenticated};
 use crate::{Api, Host, Identity, Request};
-use anyhow::Context;
+use anyhow::Context as _;
 #[cfg(feature = "native")]
 use axum::extract::WebSocketUpgrade;
 use axum::{
@@ -18,10 +18,11 @@ use ph_identity::Claims;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     future::poll_fn,
+    pin::pin,
     sync::Arc,
-    task::Poll,
+    task::{Context, Poll},
 };
 
 const REQUIRED: &str = "authentication-required";
@@ -164,29 +165,59 @@ pub struct Saved {
 
 /// The operations of a connection that run, by their keys in the [`Session`].
 #[derive(Default)]
-pub struct Running(HashMap<u64, BoxStream<'static, crate::Response>>);
+pub struct Running {
+    operations: HashMap<u64, BoxStream<'static, crate::Response>>,
+    /// The answers that came during other work, at most one of each operation.
+    ready: VecDeque<(u64, Option<crate::Response>)>,
+}
 impl Running {
     pub fn begin(&mut self, key: u64, answers: BoxStream<'static, crate::Response>) {
-        self.0.insert(key, answers);
+        self.operations.insert(key, answers);
     }
     pub fn end(&mut self, key: u64) {
-        self.0.remove(&key);
+        self.operations.remove(&key);
+        self.ready.retain(|(ready, _)| *ready != key);
     }
     /// The next answer of any operation. None at the end of the operation.
     pub async fn next(&mut self) -> (u64, Option<crate::Response>) {
-        let (key, answer) = poll_fn(|cx| {
-            for (key, answers) in &mut self.0 {
-                if let Poll::Ready(answer) = answers.poll_next_unpin(cx) {
-                    return Poll::Ready((*key, answer));
-                }
-            }
-            Poll::Pending
-        })
-        .await;
+        let (key, answer) = match self.ready.pop_front() {
+            Some(ready) => ready,
+            None => poll_fn(|cx| self.poll(cx, None)).await,
+        };
         if answer.is_none() {
             self.end(key);
         }
         (key, answer)
+    }
+    /// Do other `work` while the operations go on. One that stands still in the
+    /// middle of a read keeps a connection to the store, and the work can wait
+    /// for that. An operation with an answer that nobody took has none. This is
+    /// also true for `answered`, whose answer is what the work is about.
+    pub async fn during<T>(&mut self, answered: Option<u64>, work: impl Future<Output = T>) -> T {
+        let mut work = pin!(work);
+        poll_fn(|cx| {
+            if let Poll::Ready(done) = work.as_mut().poll(cx) {
+                return Poll::Ready(done);
+            }
+            while let Poll::Ready(ready) = self.poll(cx, answered) {
+                self.ready.push_back(ready);
+            }
+            Poll::Pending
+        })
+        .await
+    }
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        answered: Option<u64>,
+    ) -> Poll<(u64, Option<crate::Response>)> {
+        for (key, answers) in &mut self.operations {
+            let waits = Some(*key) == answered || self.ready.iter().any(|(ready, _)| ready == key);
+            if !waits && let Poll::Ready(answer) = answers.poll_next_unpin(cx) {
+                return Poll::Ready((*key, answer));
+            }
+        }
+        Poll::Pending
     }
 }
 

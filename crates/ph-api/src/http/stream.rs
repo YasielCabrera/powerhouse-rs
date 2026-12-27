@@ -230,8 +230,10 @@ fn run(
                     // The client has this one, because it asks for the next.
                     if let Some(answer)=&answer{answer.clear();}
                 }
-                _=check.due(),if signed=>{
-                    if let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
+                // The events go on meanwhile. In the middle of a read they have
+                // a connection to the store, and the check can wait for that.
+                admitted=async{check.due().await;ctx.host.admit(&ctx.identity).await},if signed=>{
+                    if let Err(error)=admitted{yield ended(&error);break;}
                 }
             }
         }
