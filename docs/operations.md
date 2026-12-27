@@ -1863,6 +1863,20 @@ A deployment using the TypeScript S3 settings sets `PH_ATTACHMENT_STORAGE=s3` an
 
 The service issues a short-lived upload destination for a staging object. The signature covers the digest, the type and the size that the client announced, so the bucket refuses any other file. The service still checks the digest and size before publishing the content-addressed object. A signed download is available only through an authorized reference. Configure retention for abandoned staging data, and include the same storage settings during backup and recovery. The [S3 exercise](../scripts/verify-s3.py) uses isolated local buckets and a TypeScript SDK. Repeat it against the selected provider before relying on its policy, checksum and expiry behavior.
 
+**A Rust peer checks the address of the bucket like other addresses.** Which ones it accepts depends on the address at which it reaches your server:
+
+| Your server has | The bucket can have |
+| --- | --- |
+| A public address | A public address |
+| An address in a private network, such as `10.0.0.0/8` or `fc00::/7` | A public address, or one in a private network |
+| An address of the same computer | Any address, also with plain HTTP on this computer |
+
+- The check counts for the address that the name has at each connection. A peer in WebAssembly [sees only the name](threat-model.md#an-address-that-a-server-calls). A redirect of the bucket is not followed.
+- **If the server has a public and a private address**, the one of the connection counts. So give the bucket a public address too, or let the peer use a name that has only the private address.
+- **If the peer reaches the server through a proxy**, it sees no address of a name, and the server counts as public. The requests to a bucket do not use the proxy, unless the server is on the same computer.
+- **If the bucket refuses the file or cannot be reached, the file goes through the server.** The log of the peer has a line with the reason, `the file comes through the server` or `the file goes through the server`. If an upload ends without an answer, the bucket can have the file, so the peer first asks the server at the [next attempt](#failed-file-transfers).
+- **A TypeScript server with S3 takes no upload itself.** If the peer cannot use its bucket, the transfer fails at each attempt, and `reason` in the list of failed transfers names the cause.
+
 ### Analytics
 
 A server has the `analytics` query and the `analyticsStore` of packages, as in TypeScript. `analytics` in the `--config` file or `PH_ANALYTICS_ENABLED` changes this:
