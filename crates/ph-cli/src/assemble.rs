@@ -2,7 +2,7 @@
 //! Compilation is staged next to the destination, with the same npm lookup
 //! ancestry. Standalone builds use the local npm cache with scripts disabled.
 use anyhow::{Context, Result, ensure};
-use ph_model_js::NodeOptions;
+use ph_model_js::{Bundled, NodeOptions};
 use ph_packages::{
     Artifact, Binding, Bundle, ExtensionEntry, MissingPart, ModelPin, PackageManifest, Runs,
 };
@@ -35,7 +35,7 @@ const IMPORT: &str = concat!(
     include_str!("../../ph-extensions/federation.mjs")
 );
 
-pub const OTHER_MODELS: &str = "the models have other definitions in QuickJS than in Node. A definition must not depend on the engine, the time or random numbers";
+pub const OTHER_MODELS: &str = "the models have other definitions in their bundle than in the source. A definition must not depend on the engine, the time or random numbers";
 
 #[derive(clap::Args, Default)]
 pub struct Options {
@@ -360,21 +360,52 @@ impl Options {
             dir.join("entrypoints.json"),
         )?)?)
     }
-    /// Bundle models for QuickJS. They must be the ones that Node found.
-    fn embed(&self, item: &Built, file: &Path, provides: &[ModelPin]) -> Result<()> {
-        ensure!(
-            item.args.is_empty(),
-            "a model from a function with arguments cannot run without Node. Export the finished model"
-        );
+    /// Bundle models into one file: for QuickJS, or for Node if they need it.
+    /// They must be the ones that Node found.
+    /// The result is also the name of the file.
+    fn embed(&self, item: Built, dir: &Path, provides: Vec<ModelPin>) -> Result<(String, Binding)> {
         let folder = item.source.parent().context("no folder")?;
         let module = item.source.to_str().context("the path is not Unicode")?;
         let sdk = crate::sdk::root(self.sdk.as_deref())?;
-        let code = ph_model_js::bundle(folder, &sdk, module, &item.export)?;
-        let models = ph_model_js::load_bundle(&code)?;
+        let path = item.path.replace("server-", "models-");
+        let bundled = ph_model_js::bundle_or_node(folder, &sdk, module, &item.export)?;
+        let (path, binding, code, models) = match bundled {
+            Bundled::QuickJs(code) => {
+                ensure!(
+                    item.args.is_empty(),
+                    "a model from a function with arguments cannot run in QuickJS. Export the finished model"
+                );
+                let models = ph_model_js::load_bundle(&code)?;
+                let path = path.replace(".mjs", ".js");
+                let binding = Binding::QuickJs {
+                    path: path.clone(),
+                    provides: provides.clone(),
+                };
+                (path, binding, code, models)
+            }
+            Bundled::Node { code, reason } => {
+                eprintln!("warning: {reason}. The package gets a file for Node");
+                fs::write(dir.join(&path), &code)?;
+                let host = NodeOptions {
+                    project_root: dir.into(),
+                    approved_sources: Some(vec![dir.join(&path)]),
+                    ..Default::default()
+                };
+                let models = host.load_with(&format!("./{path}"), &item.export, &item.args)?;
+                let binding = Binding::Node {
+                    path: path.clone(),
+                    export: item.export,
+                    args: item.args,
+                    provides: provides.clone(),
+                };
+                (path, binding, code, models)
+            }
+        };
         let found = models.iter().map(ModelPin::new);
         let found = found.collect::<ph_model::Result<Vec<_>>>()?;
         ensure!(found == provides, OTHER_MODELS);
-        Ok(fs::write(file, code)?)
+        fs::write(dir.join(&path), code)?;
+        Ok((path, binding))
     }
     pub async fn build(&self) -> Result<Value> {
         ensure!(!self.output.try_exists()?, "output already exists");
@@ -435,14 +466,10 @@ impl Options {
                 .map(ModelPin::new)
                 .collect::<ph_model::Result<Vec<_>>>()?;
             if self.portable {
-                let path = item
-                    .path
-                    .replace("server-", "models-")
-                    .replace(".mjs", ".js");
-                self.embed(&item, &dir.join(&path), &provides)?;
+                let (path, binding) = self.embed(item, &dir, provides)?;
                 manifest.artifacts.push(Artifact::capture(&dir, &path)?);
-                files.insert(path.clone());
-                manifest.models.push(Binding::QuickJs { path, provides });
+                files.insert(path);
+                manifest.models.push(binding);
                 continue;
             }
             manifest.models.push(Binding::Node {

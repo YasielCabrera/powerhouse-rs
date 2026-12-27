@@ -182,5 +182,30 @@ fn a_package_becomes_an_archive_that_needs_no_folder() -> Result<()> {
         reason.starts_with("the processor processorFactory"),
         "{reason}"
     );
+
+    // The same for the models.
+    let start = "import { spawn } from 'node:child_process';\nglobalThis.spawn = spawn;\n";
+    let own = format!("{start}{model}");
+    fs::write(other.join("document-models/index.ts"), own)?;
+    let report = run(other)?;
+    let reason = report["needsNode"][0].as_str().context("a reason")?;
+    ensure!(reason.starts_with("the models in models-"), "{reason}");
+    let archive = fs::read(other.join("own.tar"))?;
+    let files = unpack(report["digest"].as_str().context("digest")?, &archive)?;
+    // Nothing but Node is outside of the file.
+    let moved = tempfile::tempdir()?;
+    for (path, text) in &files {
+        fs::create_dir_all(moved.path().join(path).parent().context("folder")?)?;
+        fs::write(moved.path().join(path), text)?;
+    }
+    let digest = report["digest"].as_str().context("digest")?;
+    let Some(Part::Manifest(own)) = Reader::new(digest)?.read(&mut &archive[..])? else {
+        anyhow::bail!("the first part");
+    };
+    let mut registry = ph_model::Registry::new();
+    let manifest = moved.path().join("powerhouse.json");
+    fs::write(&manifest, own.canonical()?)?;
+    ph_packages::PackageLoader::default().install(&mut registry, &manifest)?;
+    ensure!(registry.latest("lab/sprint").is_some());
     Ok(())
 }

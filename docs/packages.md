@@ -50,7 +50,7 @@ ph-rs install @team/boards@1.2.0 --url https://docs.example.org --server-token-e
 - It shows the package and asks first, as above. Your project does not change.
 - An update is the same command with the new version. The old one runs until the new one is ready.
 - After an error or a lost connection, run the command again.
-- A package with a part that needs Node is refused with the reason. To install the other parts, name them in a [recipe](#mount-a-package-with-several-roles) with `--recipe`. This one has the models and one subgraph: `{"models":[{"export":""}],"extensions":[{"kind":"subgraph","export":"Boards"}]}`. With `--url`, a recipe must name all parts.
+- A package with a part that needs Node is refused with the reason, unless the server has [a companion](worker.md#code-that-needs-node). To install the other parts, name them in a [recipe](#mount-a-package-with-several-roles) with `--recipe`. This one has the models and one subgraph: `{"models":[{"export":""}],"extensions":[{"kind":"subgraph","export":"Boards"}]}`. With `--url`, a recipe must name all parts.
 - To uninstall it, call `uninstallPackage` on the server. `ph-rs uninstall` is for the packages of a project.
 
 A server with folders takes no packages over the network, because package code has the rights of the server there. Run the command on its computer, without `--url`.
@@ -208,8 +208,8 @@ ph-rs package bundle . --output boards.tar
 
 The first argument is the folder of a package, an installed npm package or a source file. [`ph-rs install --url`](#install-a-package-in-a-server-without-folders) does the same for a published package, and also sends it.
 
-- The models become [one file for QuickJS](#run-a-typescript-model-without-node). The subgraphs, processors and jobs become bundles, with the [libraries that they share with the server](worker.md#code-of-packages). The parts that a server cannot use, such as editors, are left out.
-- The command loads the models in Node and in QuickJS, compares their definitions, and runs the suites in the folder `cases` in QuickJS, and each `--case FILE`. If anything differs, it writes no file. It does not start the other code in an isolate.
+- The models become [one file for QuickJS](#run-a-typescript-model-without-node). If they cannot run there, for example because they import `node:fs`, they become one file for Node, and the command says why. A Worker runs this file only with [a companion](worker.md#models-that-need-node). The subgraphs, processors and jobs become bundles, with the [libraries that they share with the server](worker.md#code-of-packages). The parts that a server cannot use, such as editors, are left out.
+- The command loads the models in Node and in QuickJS, compares their definitions, and runs the suites in the folder `cases` in QuickJS, and each `--case FILE`. If anything differs, it writes no file. The cases of models for Node run in Node. It does not start the other code in an isolate.
 - It prints the `digest` for the address of the upload. The same files, dependencies and SDK give the same digest, in each folder. The code in the archive is minified, and has no paths of your computer.
 - `needsNode` in the answer lists the parts that a server without Node refuses, with the reason. To leave a part out, name the others in a [recipe](#mount-a-package-with-several-roles) with `--recipe`.
 - `missing` lists the parts that did not load, [as for an import](#when-a-part-of-the-package-does-not-load).
@@ -673,7 +673,7 @@ A model in QuickJS has what a reducer needs, and nothing of the server:
 | Hours and days of a `Date` in the local time zone | A Worker has UTC, and another server its own time zone, as in Node. Use `getUTCHours` and the like |
 | `localeCompare`, `toLocaleString` | Know no languages, so they sort and write differently than Node. Compare with `<` instead |
 | `Intl`, `URL`, `fetch`, timers, `process` and an exported `async` function | Missing. A model must be synchronous |
-| Another module of Node | The command refuses the package, and names the file and the module |
+| Another module of Node | The command with `--models` refuses the package, and names the file and the module. Without it, the models become [a file for Node](#the-archive-of-a-package) |
 | Another function of `node:crypto` or `Buffer` | The command refuses it if the import names it, also as `import * as crypto`. With `import crypto from "node:crypto"` it cannot see this. Then the job fails and stores nothing |
 
 Such a model can still run in the [Node host](../crates/ph-model-js/README.md) of a server.
