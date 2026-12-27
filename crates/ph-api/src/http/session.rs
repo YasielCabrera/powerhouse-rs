@@ -28,6 +28,9 @@ use std::{
 /// How long a client may take to sign in, with the check of its credentials.
 pub const INIT_TIME: Duration = Duration::from_secs(10);
 
+/// The answer to a ping.
+pub(super) const PONG: &str = r#"{"type":"pong"}"#;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Protocol {
     /// `graphql-transport-ws`, of the package `graphql-ws`.
@@ -219,7 +222,7 @@ impl Session {
                 None => vec![],
             },
             ClientMessage::ConnectionTerminate => vec![Output::Close(None)],
-            ClientMessage::Ping { .. } => vec![text(&Reply::Pong)],
+            ClientMessage::Ping { .. } => vec![Output::Text(PONG.into())],
             ClientMessage::Pong { .. } => vec![],
         }
     }
@@ -313,7 +316,6 @@ enum Reply<'a> {
     Data { id: &'a str, payload: Response },
     Next { id: &'a str, payload: Response },
     Complete { id: &'a str },
-    Pong,
 }
 fn text(reply: &Reply) -> Output {
     // An answer that cannot be written as JSON is a fault of this server.

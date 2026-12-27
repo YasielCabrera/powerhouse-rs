@@ -53,6 +53,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `BASE_PATH` | `server.prefix` | The path of all routes |
 | `PH_SWITCHBOARD_PUBLIC_URL`, `PUBLIC_URL`, `RENDER_EXTERNAL_URL`, `HEROKU_APP_DEFAULT_DOMAIN_NAME` | `server.publicUrl` | The address that clients use. The first name wins. A domain without a scheme gets `https://` |
 | `PH_SYNC_URL` | `server.syncUrl` | The [second address](operations.md#run-on-a-platform-with-small-requests) for sync, on another server with the same store. A domain without a scheme gets `https://` |
+| `PH_CONNECTION_SECONDS` | `server.limits.connectionSeconds` | The longest time of one [WebSocket or event stream](operations.md#request-limits). Then the client opens it again. Without it there is no such time |
 | `PH_PLATFORM` | `server.limits.platform` | `vercel` keeps requests and answers within the [limits of that platform](operations.md#run-on-a-platform-with-small-requests) |
 | `PH_SWITCHBOARD_ORIGINS` | `server.origins` | The web pages that can use the server |
 | `PH_SWITCHBOARD_ALLOWED_HOSTS` | `server.allowedHosts` | More host names for requests |
@@ -449,6 +450,7 @@ The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-b
 | `server.limits.maxMessageBytes` | number | `52428800` | Works | The largest WebSocket message. |
 | `server.limits.maxConnections` | number | `1024` | Works | Open connections, including WebSocket and event streams. |
 | `server.limits.headerSeconds` | number | `60` | No meaning: the platform has the connections | How long a connection may wait for a complete request header. |
+| `server.limits.connectionSeconds` | number |  | No meaning: the platform has the connections | How long one WebSocket or event stream of a subscription stays open. Then the server ends it, and the client opens it again. Set it below the longest time that the platform gives to a request. Without it there is no such end. |
 | `server.limits.maxSubscriptions` | number | `256` | Works | Running operations on one WebSocket, and open subscriptions of package subgraphs for one caller. |
 | `server.limits.maxPackageSubscriptions` | number | `1024` | Works | Open subscriptions of package subgraphs, for all clients together. |
 | `server.limits.maxRunningQueries` | number | `64` | Works | Running queries and mutations of one caller. Others wait in line. |

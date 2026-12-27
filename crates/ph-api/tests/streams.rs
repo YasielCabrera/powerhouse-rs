@@ -133,3 +133,21 @@ async fn a_subscription_that_falls_behind_ends_with_a_code() -> Result<()> {
     assert!(events.next().await.is_none());
     Ok(())
 }
+
+/// A client takes the end without the event `complete` for a lost connection,
+/// and asks again.
+#[tokio::test]
+async fn a_stream_ends_after_its_time_without_completing() -> Result<()> {
+    let mut host = Host::open(common::memory(ph_examples::registry()?)?);
+    host.limits = Arc::new(ph_api::Limits {
+        connection_seconds: Some(1),
+        ..Default::default()
+    });
+    let api = ApiBuilder::new(host).graph(Feed("red", 1))?.build()?;
+    let server = ph_api::serve(api, "127.0.0.1:0".parse()?).await?;
+    let url = format!("http://{}/graphql/stream", server.address);
+    let red = feed(&url, "red", 1).await?;
+    let rest = timeout(Duration::from_secs(20), red.text()).await??;
+    ensure!(!rest.contains("complete"), "{rest}");
+    server.stop().await
+}

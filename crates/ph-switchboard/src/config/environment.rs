@@ -525,6 +525,9 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
     if let Some(name) = read("PH_PLATFORM") {
         config.server.limits.platform = Some(name.parse().context("PH_PLATFORM is not valid")?);
     }
+    if let Some(seconds) = positive(read, "PH_CONNECTION_SECONDS")? {
+        config.server.limits.connection_seconds = Some(seconds);
+    }
     for (name, list) in [
         ("PH_SWITCHBOARD_ORIGINS", &mut config.server.origins),
         (

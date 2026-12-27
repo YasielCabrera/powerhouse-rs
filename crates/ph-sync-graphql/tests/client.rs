@@ -6,12 +6,13 @@ use ph_api::{ApiBuilder, Host};
 use ph_identity::{AppKey, Claims};
 use ph_sdk::{Action, Client, Reactor, Registry, system_models};
 use ph_sync::{Remote, SyncManager};
-use ph_sync_graphql::{DriveLinkError, Graphql, Refused};
+use ph_sync_graphql::{DriveLinkError, Followed, Graphql, Refused};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -308,6 +309,75 @@ async fn a_subscriber_learns_that_its_token_ended() -> Result<()> {
         (refused.status, refused.code.as_deref()),
         (401, Some("UNAUTHENTICATED"))
     );
+    // So there is no other attempt.
+    let mut followed = peer.follow(CHANGES, json!({}), "documentChanges");
+    let error = followed.next().await.expect("no error").unwrap_err();
+    assert!(error.downcast_ref::<Refused>().is_some(), "{error}");
+    assert!(followed.next().await.is_none());
+    server.stop().await
+}
+
+/// The server ends each connection after a second, while somebody makes
+/// documents all the time.
+#[tokio::test]
+async fn a_follower_misses_nothing_when_its_connections_end() -> Result<()> {
+    const NAMES: &str = "subscription{documentChanges{type documents{name}}}";
+    let mut host = Host::open(Reactor::memory(models()?)?);
+    host.limits = Arc::new(ph_api::Limits {
+        connection_seconds: Some(1),
+        ..Default::default()
+    });
+    let origin = Client::new(host.reactor.clone());
+    let server = ph_api::serve(ApiBuilder::new(host).build()?, "127.0.0.1:0".parse()?).await?;
+    let peer = Graphql::new(&format!("http://{}/graphql/r", server.address))?;
+    let made = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let (made, stop) = (made.clone(), stop.clone());
+        async move {
+            while !stop.load(Ordering::SeqCst) {
+                let name = made.load(Ordering::SeqCst).to_string();
+                origin.create_named(ph_examples::SPRINT, &name).await?;
+                made.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            anyhow::Ok(())
+        }
+    });
+
+    let mut followed = peer.follow(NAMES, json!({}), "documentChanges");
+    let mut known = HashSet::new();
+    let mut connections = 0;
+    let follow = async {
+        // The last connection has no other one after it that could read what it
+        // missed.
+        while connections < 4 || known.len() < made.load(Ordering::SeqCst) {
+            match followed.next().await.expect("the stream ended")? {
+                Followed::Listens => {
+                    connections += 1;
+                    stop.store(connections >= 4, Ordering::SeqCst);
+                    // The read of the current state.
+                    known.extend(0..made.load(Ordering::SeqCst));
+                }
+                Followed::Change(change) => {
+                    // The events are in order.
+                    let name = change["documents"][0]["name"].as_str();
+                    let name: usize = name.expect("no name").parse()?;
+                    assert!((0..name).all(|n| known.contains(&n)), "{name}");
+                    known.insert(name);
+                }
+            }
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(60), follow).await??;
+    writer.await??;
+
+    let mut changes = peer.subscribe(NAMES, json!({}), "documentChanges").await?;
+    let end = changes.next().await.expect("an end without a reason");
+    let error = end.unwrap_err();
+    let refused = error.downcast_ref::<Refused>().expect("no code");
+    assert_eq!(refused.code.as_deref(), Some("connection-limit"));
     server.stop().await
 }
 

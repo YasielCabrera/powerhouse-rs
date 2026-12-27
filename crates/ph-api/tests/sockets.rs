@@ -2,14 +2,19 @@
 use crate::common;
 use anyhow::{Context, Result, ensure};
 use futures::{SinkExt, StreamExt};
-use ph_api::{Api, Host, json, serve};
+use ph_api::{
+    Api, ApiBuilder, Events, FieldRequest, Host, RequestContext, Subgraph, Value, async_trait,
+    json, serve,
+};
 use std::{
     net::SocketAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    sync::Semaphore,
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -150,5 +155,129 @@ async fn a_second_small_message_follows_at_once() -> Result<()> {
     }
     waits.sort();
     ensure!(waits[20] < Duration::from_millis(20), "{waits:?}");
+    server.stop().await
+}
+
+/// A query and a subscription that wait until the test opens the gate.
+struct Slow(Arc<Semaphore>);
+#[async_trait]
+impl Subgraph for Slow {
+    fn name(&self) -> &str {
+        "slow"
+    }
+    fn sdl(&self) -> &str {
+        "type Query{slow:Int!} type Subscription{slowFeed:Int!}"
+    }
+    async fn resolve(&self, _: &RequestContext, _: FieldRequest) -> Result<Value> {
+        self.0.acquire().await?.forget();
+        Ok(json!(1))
+    }
+    async fn subscribe(&self, _: RequestContext, _: FieldRequest) -> Result<Events> {
+        self.0.acquire().await?.forget();
+        Ok(Box::pin(futures::stream::pending()))
+    }
+}
+async fn slow(limits: ph_api::Limits) -> Result<(ph_api::Server, Arc<Semaphore>)> {
+    let gate = Arc::new(Semaphore::new(0));
+    let mut host = Host::open(common::memory(ph_examples::registry()?)?);
+    host.limits = Arc::new(limits);
+    let api = ApiBuilder::new(host).graph(Slow(gate.clone()))?.build()?;
+    Ok((serve(api, "127.0.0.1:0".parse()?).await?, gate))
+}
+/// The next text message, or the end.
+async fn hear(socket: &mut Socket) -> Result<String> {
+    loop {
+        let message = timeout(Duration::from_secs(20), socket.next()).await?;
+        match message.context("closed")?? {
+            Message::Text(text) => return Ok(text.to_string()),
+            Message::Close(Some(frame)) => {
+                return Ok(format!("{} {}", u16::from(frame.code), frame.reason));
+            }
+            _ => {}
+        }
+    }
+}
+async fn say(socket: &mut Socket, messages: &[&str]) -> Result<()> {
+    for text in messages {
+        socket.send(Message::text(*text)).await?;
+    }
+    Ok(())
+}
+const QUERY: &str = r#"{"id":"q","type":"subscribe","payload":{"query":"{slow}"}}"#;
+const FEED: &str = r#"{"id":"f","type":"subscribe","payload":{"query":"subscription{slowFeed}"}}"#;
+const PING: &str = r#"{"type":"ping"}"#;
+const PONG: &str = r#"{"type":"pong"}"#;
+
+/// The client would send an operation without an answer again.
+#[tokio::test]
+async fn a_connection_ends_after_its_time_and_after_its_queries() -> Result<()> {
+    let (server, gate) = slow(ph_api::Limits {
+        connection_seconds: Some(1),
+        ..Default::default()
+    })
+    .await?;
+    let end = "1013 connection-limit";
+    let (mut busy, _) = open(server.address, &["graphql-transport-ws"]).await?;
+    say(&mut busy, &[INIT, QUERY]).await?;
+    ensure!(hear(&mut busy).await?.contains("connection_ack"));
+    // This one is younger, so the time of the other one is over too.
+    let (mut idle, _) = open(server.address, &["graphql-transport-ws"]).await?;
+    say(&mut idle, &[INIT, FEED]).await?;
+    ensure!(hear(&mut idle).await?.contains("connection_ack"));
+    assert_eq!(hear(&mut idle).await?, end);
+    gate.add_permits(1);
+    ensure!(hear(&mut busy).await?.contains(r#""slow":1"#));
+    ensure!(hear(&mut busy).await?.contains("complete"));
+    assert_eq!(hear(&mut busy).await?, end);
+    server.stop().await
+}
+
+/// The server reads nothing more then, also no answer to its pings.
+#[tokio::test]
+async fn a_query_can_run_for_a_while_after_the_end() -> Result<()> {
+    let (server, gate) = slow(ph_api::Limits {
+        connection_seconds: Some(5),
+        ..Default::default()
+    })
+    .await?;
+    let (mut socket, _) = open(server.address, &["graphql-transport-ws"]).await?;
+    say(&mut socket, &[INIT, QUERY, PING]).await?;
+    ensure!(hear(&mut socket).await?.contains("connection_ack"));
+    assert_eq!(hear(&mut socket).await?, PONG);
+    tokio::time::pause();
+    // The end, and then two pings of the server.
+    for seconds in [6, 7, 12] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+    gate.add_permits(1);
+    tokio::time::resume();
+    ensure!(hear(&mut socket).await?.contains(r#""slow":1"#));
+    ensure!(hear(&mut socket).await?.contains("complete"));
+    assert_eq!(hear(&mut socket).await?, "1013 connection-limit");
+    server.stop().await
+}
+
+#[tokio::test]
+async fn a_pong_tells_that_the_subscriptions_listen() -> Result<()> {
+    let (server, gate) = slow(Default::default()).await?;
+    let (mut socket, _) = open(server.address, &["graphql-transport-ws"]).await?;
+    say(&mut socket, &[INIT, PING]).await?;
+    ensure!(hear(&mut socket).await?.contains("connection_ack"));
+    assert_eq!(hear(&mut socket).await?, PONG);
+    let plain = r#"{"id":"p","type":"subscribe","payload":{"query":"{__typename}"}}"#;
+    say(&mut socket, &[FEED, PING, plain]).await?;
+    // The server read the ping before this query.
+    ensure!(hear(&mut socket).await?.contains("next"));
+    ensure!(hear(&mut socket).await?.contains("complete"));
+    gate.add_permits(1);
+    assert_eq!(hear(&mut socket).await?, PONG);
+    // One that the client stops does not hold it either.
+    let stop = r#"{"id":"f","type":"complete"}"#;
+    say(&mut socket, &[FEED, PING, stop]).await?;
+    ensure!(hear(&mut socket).await?.contains("complete"));
+    assert_eq!(hear(&mut socket).await?, PONG);
     server.stop().await
 }
