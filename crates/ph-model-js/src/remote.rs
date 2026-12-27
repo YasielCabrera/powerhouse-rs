@@ -96,7 +96,7 @@ impl Distant {
     /// A call without a state. Until its answer is there, it is `guess`.
     fn ask<T>(&self, call: Value, guess: T, read: impl FnOnce(Value) -> Result<T>) -> Result<T> {
         self.play(|chain| {
-            let (digest, _) = digest(&call);
+            let (digest, _) = chain.seed.digest(&call);
             if let Some(reply) = chain.next(digest, &[])? {
                 return read(reply.value()?);
             }
@@ -161,6 +161,7 @@ struct Open {
 }
 struct Chain {
     remote: Arc<dyn Remote>,
+    seed: Seed,
     done: Vec<Step>,
     next: usize,
     open: Option<Open>,
@@ -173,6 +174,7 @@ impl Chain {
     fn new(remote: Arc<dyn Remote>) -> Self {
         Self {
             remote,
+            seed: Seed::new(),
             done: vec![],
             next: 0,
             open: None,
@@ -194,7 +196,7 @@ impl Chain {
         if let Some(step) = self.placeholder(value) {
             return (Place::After(step), false);
         }
-        let (digest, odd) = digest(value);
+        let (digest, odd) = self.seed.digest(value);
         (Place::Value(digest), odd)
     }
     /// The answer to this call, if it is the next one.
@@ -381,9 +383,10 @@ impl Calls for Distant {
             // The states, in the order of their names in the step.
             let (from, odd) = chain.place(state);
             let mut places = vec![from];
-            let mut hasher = DefaultHasher::new();
+            let seed = chain.seed;
+            let mut hasher = seed.hasher();
             (index, "reduce").hash(&mut hasher);
-            let own_action = self::digest(action).0;
+            let own_action = seed.digest(action).0;
             own_action.hash(&mut hasher);
             let fields = context.as_object();
             for (name, value) in fields.into_iter().flatten() {
@@ -425,7 +428,7 @@ impl Calls for Distant {
                         change
                             .apply(&mut next)
                             .ok_or_else(|| invalid("its change belongs to another state"))?;
-                        Some(self::digest(&next).0)
+                        Some(seed.digest(&next).0)
                     }
                 };
                 chain.came_to(after);
@@ -518,7 +521,7 @@ impl Calls for Distant {
     }
     fn upgrade(&self, index: usize, document: &Value, action: &Value) -> Result<Value> {
         self.play(|chain| {
-            let mut hasher = DefaultHasher::new();
+            let mut hasher = chain.seed.hasher();
             (index, "upgrade").hash(&mut hasher);
             feed(action, &mut hasher, &mut false);
             feed(document, &mut hasher, &mut false);
@@ -557,13 +560,27 @@ impl Open {
     }
 }
 
-/// A number for a value, and whether JavaScript would write one of its numbers
-/// in another way. The caller compares its own values, so nobody can look for
-/// two values with the same number to any use.
-fn digest(value: &Value) -> (u64, bool) {
-    let (mut hasher, mut odd) = (DefaultHasher::new(), false);
-    feed(value, &mut hasher, &mut odd);
-    (hasher.finish(), odd)
+/// The numbers of the values are different in each chain. So nobody can look
+/// for two actions with the same number, and get the answer of one for the
+/// other.
+#[derive(Clone, Copy)]
+struct Seed(u128);
+impl Seed {
+    fn new() -> Self {
+        Self(uuid::Uuid::new_v4().as_u128())
+    }
+    fn hasher(self) -> DefaultHasher {
+        let mut hasher = DefaultHasher::new();
+        self.0.hash(&mut hasher);
+        hasher
+    }
+    /// A number for a value, and whether JavaScript would write one of its
+    /// numbers in another way.
+    fn digest(self, value: &Value) -> (u64, bool) {
+        let (mut hasher, mut odd) = (self.hasher(), false);
+        feed(value, &mut hasher, &mut odd);
+        (hasher.finish(), odd)
+    }
 }
 fn feed(value: &Value, hasher: &mut DefaultHasher, odd: &mut bool) {
     match value {
@@ -751,7 +768,7 @@ mod tests {
 
     #[test]
     fn numbers_that_javascript_writes_in_another_way_are_known() {
-        let odd = |text: &str| digest(&serde_json::from_str(text).unwrap()).1;
+        let odd = |text: &str| Seed(0).digest(&serde_json::from_str(text).unwrap()).1;
         for number in [
             "1.0",
             "-0.0",
