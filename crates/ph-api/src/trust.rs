@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
     extract::Request,
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header, uri::Authority},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header, uri::Authority},
     middleware::{Next, from_fn},
     response::Response,
 };
@@ -33,6 +33,8 @@ pub struct Trust {
     /// Whether the operator listed host names, apart from the origins.
     listed_hosts: bool,
     forwarded_headers: bool,
+    /// The header in which the proxy writes the address of the client.
+    client_address: Option<HeaderName>,
     /// The path whose clients read JSON-RPC errors.
     rpc_path: Option<String>,
 }
@@ -90,6 +92,14 @@ impl Trust {
         self
     }
 
+    /// The header in which the proxy writes the address of the client, if it is
+    /// not the last one in `X-Forwarded-For`.
+    pub fn client_address_header(mut self, name: &str) -> Result<Self> {
+        let name = name.parse();
+        self.client_address = Some(name.context("this is not the name of a header")?);
+        Ok(self)
+    }
+
     /// Answer a refused request to this path with a JSON-RPC error. Leave out
     /// the prefix under which the protected router is nested.
     pub fn rpc_path(mut self, path: impl Into<String>) -> Self {
@@ -102,6 +112,20 @@ impl Trust {
     }
     pub fn trusts_forwarded_headers(&self) -> bool {
         self.forwarded_headers
+    }
+    /// The address of the client, as the trusted proxy says. Without a header
+    /// of its own, the proxy appends the last address of `X-Forwarded-For`.
+    pub(crate) fn client_address(&self, headers: &HeaderMap) -> Option<String> {
+        if !self.forwarded_headers {
+            return None;
+        }
+        let own = self.client_address.as_ref();
+        let own = own.and_then(|name| headers.get(name)?.to_str().ok());
+        let last = || {
+            let all = headers.get_all("x-forwarded-for");
+            all.iter().next_back()?.to_str().ok()?.rsplit(',').next()
+        };
+        Some(own.or_else(last)?.trim().to_owned())
     }
     /// Whether pages of another origin can use this server.
     pub fn is_shared(&self) -> bool {

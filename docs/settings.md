@@ -428,6 +428,7 @@ The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-b
 | `server.publicUrl` | text |  | Works | The origin that clients use, such as `https://docs.example.org`. |
 | `server.syncUrl` | text |  | Works | The address of another server with the same store, for sync, such as `https://sync.example.org`. Drive links send TypeScript clients there. A platform with a small limit for requests needs it. |
 | `server.trustForwardedHeaders` | `true` or `false` | `false` | No meaning: the Worker in front always writes these headers itself | Take the client address, host and protocol from the headers of a proxy. |
+| `server.clientAddressHeader` | text |  | No meaning: the Worker in front always writes the address itself | The header in which that proxy writes the address of the client, such as `Fly-Client-IP`. Without it, this is the last address in `X-Forwarded-For`. |
 | `server.origins` | list of text |  | Works | Origins of the web pages that can use this server, or `*` for all. |
 | `server.allowedHosts` | list of text |  | Works | More host names that requests can use, or `*` for all. |
 | `server.modelGraphs` | `true` or `false` | `true` | Works | Serve a GraphQL schema for each document model. |

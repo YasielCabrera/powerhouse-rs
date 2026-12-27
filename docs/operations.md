@@ -1357,6 +1357,7 @@ These settings decide who can reach a server and which address it gives to clien
 | `server.allowedHosts` | `PH_SWITCHBOARD_ALLOWED_HOSTS` | More host names that requests can use, such as `docs.example.org`. A port has no effect. `*` allows every name |
 | `server.publicUrl` | `PH_SWITCHBOARD_PUBLIC_URL`, `PUBLIC_URL` | The one address that clients use. It wins over every request header |
 | `server.trustForwardedHeaders` | None | Reads `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Prefix` and `X-Forwarded-For`. Only set it behind a proxy that overwrites these headers |
+| `server.clientAddressHeader` | None | The header in which that proxy writes the address of the client, such as `Fly-Client-IP`. Without it, this is the last address in `X-Forwarded-For`. On Fly.io, the last one is the address of your app |
 
 **Pages of another origin are refused by default.** TypeScript allows all of them. When Connect or another web app runs on its own origin, list that origin. A server without `origins` logs one line about this at startup. Pages that the server itself serves, such as a mounted Connect site and GraphiQL, need no setting. The server never allows cookies from another origin, so `*` gives a page no more rights than any other caller. Do not use `*` on an `OPEN` server on your own computer: every web page that you visit could then read and change its documents.
 
