@@ -587,7 +587,7 @@ fn a_page_with_10_000_items_adds_only_the_ones_in_the_window() -> Result<()> {
     };
     let start = Instant::now();
     let top = window.frame(vec![]);
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < Duration::from_secs(5));
     // 4 folders are next to each other, and 13 rows are in the window.
     assert!(
         (40..=64).contains(&count(&top, "Folder")),

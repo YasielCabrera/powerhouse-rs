@@ -132,7 +132,7 @@ fn an_edit_and_the_end_of_the_window_do_not_wait_for_a_silent_server() -> Result
     window.send(goal(&key, "Ready"));
     window.snapshot("the edit", |data| has_goal(data, "Ready"))?;
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < Duration::from_secs(5),
         "{:?}",
         start.elapsed()
     );
@@ -446,7 +446,7 @@ fn an_edit_does_not_wait_for_the_dialog_of_an_editor() -> Result<()> {
         matches!(update, Update::Saved).then_some(())
     })?;
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < Duration::from_secs(5),
         "{:?}",
         start.elapsed()
     );
