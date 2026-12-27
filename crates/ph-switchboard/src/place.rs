@@ -6,7 +6,7 @@ use ph_connect::Bundle;
 use ph_extensions::{Background, PackageHost};
 use ph_runtime::Runtime;
 use ph_secrets::{MASTER_ENV, MasterKey, Value, Vault};
-use std::{env::VarError, ffi::OsString, sync::Arc};
+use std::{env::VarError, ffi::OsString, sync::Arc, time::Duration};
 
 /// The variables of the host, which have the secrets of the server.
 #[derive(Clone)]
@@ -58,6 +58,12 @@ pub struct Parts<'a> {
     pub site: Option<Bundle>,
     /// Runs the code of packages. Without it, a package has only its models.
     pub packages: Option<Arc<dyn PackageHost>>,
+    /// Called when a request begins to wait for the background work, such as a
+    /// synchronous webhook for its run. The host then does the work beside the
+    /// request. This must not wait.
+    pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The longest time for one attempt of a workflow step on this host.
+    pub step_limit: Option<Duration>,
     pub(crate) setup: Vec<Setup>,
 }
 impl<'a> Parts<'a> {
@@ -69,6 +75,8 @@ impl<'a> Parts<'a> {
             attachments: None,
             site: None,
             packages: None,
+            wake: None,
+            step_limit: None,
             setup: vec![],
         }
     }
@@ -97,6 +105,8 @@ pub(crate) struct Place {
     pub site: Option<Bundle>,
     pub code: Code,
     pub background: Background,
+    pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub step_limit: Option<Duration>,
     /// Whether the server connects the drives on other servers. A desktop app
     /// has its own way.
     pub connects: bool,
@@ -119,6 +129,8 @@ impl Place {
                 ph_runtime::Role::Requests => Background::Host(Default::default()),
                 _ => Background::Program,
             },
+            wake: None,
+            step_limit: None,
             connects: true,
             files: true,
         }

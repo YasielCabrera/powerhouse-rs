@@ -80,6 +80,8 @@ impl Services<'_> {
             mut attachments,
             site,
             packages,
+            wake,
+            step_limit,
             setup,
         } = parts;
         ensure!(
@@ -110,6 +112,8 @@ impl Services<'_> {
             site,
             code: packages.map_or(Code::Nobody, Code::Host),
             background: Background::Host(Passes::default()),
+            wake,
+            step_limit,
             connects: true,
             #[cfg(feature = "native")]
             files: false,
@@ -481,6 +485,12 @@ impl Installation {
                     config.workflow_secrets.clone(),
                 ))
                 .limits(limits);
+            if let Some(wake) = place.wake.clone() {
+                setup = setup.on_wait(wake);
+            }
+            if let Some(limit) = place.step_limit {
+                setup = setup.step_limit(limit);
+            }
             if let Some(origin) = host.trust.public() {
                 setup = setup.public_url(&format!("{origin}{}", config.server.prefix))?;
             }

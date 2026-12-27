@@ -719,6 +719,7 @@ impl Engine {
             );
         }
         let receipt = self.store.commit(b).await?;
+        self.states.tell(&run.id);
         let (before, known) = ((job.revision, job.progressed), job.waits);
         job.stored(&changes, &receipt);
         let waits = &job.entry.run.waitpoints[known..];
@@ -840,6 +841,7 @@ impl Engine {
                 .put(LINKS, &row.key, row.link.clone().consumed()?);
             match self.store.commit(b).await {
                 Ok(receipt) => {
+                    self.states.tell(&next.entry.run.id);
                     next.stored(&changes, &receipt);
                     *job = next;
                     return Ok(());
@@ -893,6 +895,7 @@ impl Engine {
             }
             match self.store.commit(b).await {
                 Ok(receipt) => {
+                    self.states.tell(&run.id);
                     if run.status.terminal() || run.status == Status::Waiting {
                         // A place can be free now, and a wait has a time.
                         self.wake.notify_one();

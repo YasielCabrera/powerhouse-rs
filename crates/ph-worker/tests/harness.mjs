@@ -134,13 +134,13 @@ export class Host {
   waiting() {
     return this.rows("reactor.queue");
   }
-  /** The keys of this namespace on the disk. The server must not run. */
+  /** The entries of this namespace on the disk. The server must not run. */
   rows(namespace) {
     const files = globSync("**/*.sqlite", { cwd: this.disk });
     return files.flatMap((file) => {
       const database = new DatabaseSync(join(this.disk, file));
       try {
-        const query = `SELECT entry_key FROM ph_store_kv
+        const query = `SELECT entry_key, payload FROM ph_store_kv
           WHERE namespace = ? AND payload IS NOT NULL`;
         const own = `SELECT 1 FROM sqlite_schema WHERE name = 'ph_store_kv'`;
         if (!database.prepare(own).get()) return [];

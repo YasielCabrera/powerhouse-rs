@@ -67,6 +67,8 @@ export class Switchboard extends DurableObject {
           },
           abort,
           name,
+          // The program must not wait for a call that comes back into it.
+          wake: () => ctx.waitUntil(this.server.work()),
           quickjs: this.engines,
           isolates: env.LOADER && new Isolates(env.LOADER, this.#network(name)),
           packages: await this.packages(),

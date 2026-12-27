@@ -216,3 +216,54 @@ async fn a_run_in_the_line_ends_at_its_deadline() -> Result<()> {
     }
     Ok(())
 }
+
+/// A host that sleeps runs the scheduler only when somebody calls it.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_waits_calls_the_host_and_hears_of_the_end() -> Result<()> {
+    let (wake, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let engine = Builder::new(Arc::new(MemoryStore::default()))
+        .on_wait(Arc::new(move || wake.send(()).unwrap()))
+        .workflow(flow("one", Value::Null, vec![step("a", "stop")])?)?
+        .build()?;
+    let duty = duty(&engine, "workflows");
+    let run = engine.fire("one", "1", json!({})).await?;
+    let began = tokio::time::Instant::now();
+    let host = async {
+        calls.recv().await.context("a call")?;
+        duty.pass(&Budget::new(1, 1)).await
+    };
+    let (run, pass) = tokio::join!(engine.wait(&run.id, std::future::pending()), host);
+    pass?;
+    assert_eq!(run?.status, Status::Succeeded);
+    // The time stands still until everybody waits for a timer.
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    assert!(calls.try_recv().is_err(), "one call is enough");
+    // Nobody has to run anything for this one.
+    let run = engine.list(None, 1).await?.remove(0);
+    engine.wait(&run.id, std::future::pending()).await?;
+    assert!(calls.try_recv().is_err());
+    duty.close().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_ends_a_long_step_with_a_reason() -> Result<()> {
+    for (asks, reason) in [
+        (1200, "permits no more than 600"),
+        (300, "timed out after 300000ms"),
+    ] {
+        let step = json!({"id":"a","key":"a","actionName":"wait","pieceName":"never",
+            "pieceVersion":"1","timeoutSeconds":asks});
+        let engine = Builder::new(Arc::new(MemoryStore::default()))
+            .step_limit(Duration::from_secs(600))
+            .action("never", "1", "wait", Never)?
+            .workflow(flow("one", Value::Null, vec![step])?)?
+            .build()?;
+        let began = tokio::time::Instant::now();
+        let run = engine.run("one", "1", json!({})).await?;
+        assert_eq!(run.status, Status::Failed);
+        assert_eq!(began.elapsed().as_secs(), asks.min(600));
+        let error = run.steps[0].error.clone().context("error")?;
+        assert!(error.ends_with(reason), "{error}");
+    }
+    Ok(())
+}
