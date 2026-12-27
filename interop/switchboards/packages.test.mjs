@@ -70,12 +70,9 @@ export const tests = [
       const server = await start({ node: { examples: true } });
       const pack = version(1);
       await server.offer(pack);
-      const listed = async () =>
-        (
-          await server.query(
-            "{ Packages { installedPackages { name version } } }",
-          )
-        ).Packages.installedPackages;
+      const listed = async (one = server) =>
+        (await one.query("{ Packages { installedPackages { name version } } }"))
+          .Packages.installedPackages;
       assert.deepEqual(await listed(), []);
       const NOTE = "query ($id: String!) { note(id: $id) }";
       const parent = await server.drive();
@@ -92,7 +89,10 @@ export const tests = [
       const { data, errors } = await change(install);
       assert.equal(errors, undefined, JSON.stringify(errors));
       assert.deepEqual(data.Packages.installPackage.package, own);
-      assert.deepEqual(await listed(), [own]);
+      await server.everywhere(async (one) => {
+        assert.deepEqual(await listed(one), [own]);
+        assert.equal(typeof (await one.query(NOTE, { id })).note, "string");
+      });
 
       await server.edit(id, "One");
       const retitle = `mutation ($id: String!) { retitle(id: $id, to: "Two") }`;
@@ -146,14 +146,19 @@ export const tests = [
       assert.deepEqual(ticks, [1, 2, 3]);
 
       await server.restart();
-      await until("the start of the package", async () => {
-        return (await server.text("/ready")) === "OK";
-      });
+      await server.everywhere((one) =>
+        until("the start of the package", async () => {
+          return (await one.text("/ready")) === "OK";
+        }),
+      );
       assert.equal((await server.query(NOTE, { id })).note, "Two");
       await change(`uninstallPackage(name: "@team/notes")`);
-      assert.deepEqual(await listed(), []);
-      assert.equal((await server.ask(NOTE, { id })).status, 400);
-      assert.equal((await route("hello/a")).status, 404);
+      await server.everywhere(async (one) => {
+        assert.deepEqual(await listed(one), []);
+        assert.equal((await one.ask(NOTE, { id })).status, 400);
+        const gone = await one.fetch("/api/@team/notes/hello/a");
+        assert.equal(gone.status, 404);
+      });
       assert.equal((await server.read(id)).name, "Two");
     },
   ],

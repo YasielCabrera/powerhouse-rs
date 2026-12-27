@@ -24,7 +24,7 @@ export const SECRETS = {
   PH_ATTACHMENT_URL_SIGNING_SECRET: "example-attachment-key-for-test-only",
   PH_PRIVACY_DEPLOYMENT_SECRET: "example-privacy-key-for-the-tests-only",
 };
-export const SETTINGS = {
+const SETTINGS = {
   node: { examples: true },
   // A Worker takes the name from the public address.
   server: { modelGraphs: true, allowedHosts: [new URL(PUBLIC).hostname] },
@@ -37,3 +37,9 @@ export const SETTINGS = {
     flow("tool", "manual", {}, step("check", "assert", { value: true })),
   ],
 };
+/** The settings for this kind of server. */
+export function settings(kind) {
+  // Several servers with one store refuse it.
+  const { privacy, ...fleet } = SETTINGS;
+  return kind === "fleet" ? fleet : SETTINGS;
+}

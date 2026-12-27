@@ -65,8 +65,15 @@ class Client {
 async function listening(server, id, heard) {
   await until("the subscriptions", async () => {
     await server.edit(id, "Does it listen?");
-    return heard.every((names) => names().length);
+    return heard.every((names) => names(id).length);
   });
+  // Events are in order, so after one of another document no earlier one is on
+  // its way. It could already have the state of the next edit.
+  const other = await server.create();
+  await server.edit(other, "The last one");
+  await until("the events before", () =>
+    heard.every((names) => names(other).includes("The last one")),
+  );
 }
 const names = (id, events) =>
   events
@@ -108,20 +115,20 @@ export const tests = [
             complete() {},
           },
         );
-        return () => names(id, events);
+        return (id) => names(id, events);
       });
-      heard.push(() => names(id, legacy.answers("a")));
+      heard.push((id) => names(id, legacy.answers("a")));
       await listening(server, id, heard);
       const all = ["One", "Two", "Three"];
       // An event has the state at its delivery, so a later edit can be in it.
       for (const name of all) {
         await server.edit(id, name);
         await until("the event of " + name, () =>
-          heard.every((list) => list().includes(name)),
+          heard.every((list) => list(id).includes(name)),
         );
       }
       const own = (list) => list.filter((name) => all.includes(name));
-      for (const list of heard) assert.deepEqual(own(list()), all);
+      for (const list of heard) assert.deepEqual(own(list(id)), all);
 
       // After its end, a subscription is silent and the connection goes on.
       legacy.say({ id: "a", type: "stop" });
@@ -129,7 +136,7 @@ export const tests = [
       await until("the answer", () => legacy.answers("q").length);
       const before = legacy.answers("a").length;
       await server.edit(id, "Four");
-      await until("the event", () => heard[0]().includes("Four"));
+      await until("the event", () => heard[0](id).includes("Four"));
       legacy.run("last", "{ __typename }");
       await until("the last answer", () => legacy.answers("last").length);
       assert.equal(legacy.answers("a").length, before);
@@ -286,7 +293,8 @@ export const tests = [
       const { second } = server.people;
       const client = await new Client(server).start();
       client.run("a", WATCH);
-      await listening(server, id, [() => names(id, client.answers("a"))]);
+      const heard = (id) => names(id, client.answers("a"));
+      await listening(server, id, [heard]);
       await server.query(
         `mutation { grantDocumentPermission(documentIdOrSlug: "${id}", userAddress: "${second.address}", permission: WRITE) { permission } }`,
       );

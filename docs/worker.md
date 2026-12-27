@@ -839,10 +839,11 @@ What a client can see is the same on each host, so one list has the tests for it
 ```sh
 node interop/switchboards.mjs --kind worker
 node interop/switchboards.mjs --kind native sockets
+node interop/switchboards.mjs --kind fleet
 PH_TOKEN=<token of an administrator> node interop/switchboards.mjs --kind url --url https://<your server>
 ```
 
-The last command writes documents into the server, and leaves out the tests that need a server of their own or a second account. A test can run for only one host if it names the difference: a setting without a meaning in a Worker, a row of [Differences from TypeScript](differences.md), or a point of [What does not work yet](#what-does-not-work-yet). Without that the run fails.
+The last command writes documents into the server, and leaves out the tests that need a server of their own or a second account. The kind `fleet` is for [several servers with one store](qualification.md#several-servers). A test can run for only one host, or leave one out, if it names the difference: a setting without a meaning in a Worker, a row of [Differences from TypeScript](differences.md), a point of [What does not work yet](#what-does-not-work-yet), or what [several servers refuse](operations.md#several-servers-with-one-store). Without that the run fails.
 
 Two more scripts with [TypeScript peers](interop.md#typescript-peers-and-the-hosts-of-a-server) and the one with the Connect UI in a browser run a native server and a Worker beside each other. They are in the profiles `interop` and `browser`, which run each night.
 

@@ -20,15 +20,24 @@ const points = read("docs/worker.md")
   .split("\n## ")[0]
   .split("\n")
   .filter((line) => line.startsWith("- "));
+/** What several servers with one store refuse. */
+const refusals = read("docs/operations.md")
+  .split("### Several servers with one store")[1]
+  .split("\n### ")[0]
+  .split("\n")
+  .filter((line) => line.startsWith("The start is also refused"));
 
 /** Throws if no document has this difference. It is the name of a setting, or
- * a part of a row or a point. */
+ * a part of a row, a point or a refusal. */
 export function allowed(because) {
   if (!because) throw Error("A test for one host needs a reason in `because`");
   if (marks.includes(because)) return;
   if (because.length > 15)
-    if ([...rows, ...points].some((text) => text.includes(because))) return;
+    if (
+      [...rows, ...points, ...refusals].some((text) => text.includes(because))
+    )
+      return;
   throw Error(
-    `"${because}" is no setting of config/worker.rs, no row of docs/differences.md and no point of "What does not work yet" in docs/worker.md`,
+    `"${because}" is no setting of config/worker.rs, no row of docs/differences.md, no point of "What does not work yet" in docs/worker.md and no refusal of "Several servers with one store" in docs/operations.md`,
   );
 }

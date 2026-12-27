@@ -483,6 +483,8 @@ if (pg && !ignored) {
     "server_import::",
   );
 }
+if (pg)
+  play("Behavior of several servers", "switchboards.mjs", "--kind", "fleet");
 lane = "peers";
 if (profiles.has("interop")) {
   js("Live peer contracts", "contracts/live.mjs");

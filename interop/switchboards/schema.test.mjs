@@ -1,22 +1,22 @@
 // The schemas, which are the same text as those of a native server.
 import assert from "node:assert/strict";
-import { SETTINGS } from "./settings.mjs";
-
-/** Also the graphs that an operator turns on. */
-const ALL = {
-  ...SETTINGS,
-  server: { ...SETTINGS.server, inspectionAdmin: true },
-};
+import { settings } from "./settings.mjs";
 
 export const tests = [
   [
     "Each graph has the schema of a native server",
     { own: true },
-    async ({ start }) => {
+    async ({ kind, start }) => {
+      // Also the graphs that an operator turns on.
+      const usual = settings(kind);
+      const all = {
+        ...usual,
+        server: { ...usual.server, inspectionAdmin: true },
+      };
       // Two new servers, because a package changes the graphs of the shared one.
       const [server, native] = await Promise.all([
-        start(ALL),
-        start(ALL, { kind: "native" }),
+        start(all),
+        start(all, { kind: "native" }),
       ]);
       const schema = (from, route) =>
         from.fetch(`/graphql/${route}/schema.graphql`).then(async (answer) => {

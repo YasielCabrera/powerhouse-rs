@@ -87,7 +87,7 @@ export const tests = [
     { own: true },
     async ({ kind, server, start }) => {
       // A Worker always has a public address, so it needs no setting for this.
-      const mcp = kind === "native" && { mcp: { allowWrites: false } };
+      const mcp = kind !== "worker" && { mcp: { allowWrites: false } };
       const office = await start({ ...OPEN, ...mcp });
       await connected(http(office), async (client, call) => {
         assert.ok(!(await names(client)).includes("createDocument"));
