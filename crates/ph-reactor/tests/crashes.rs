@@ -167,6 +167,19 @@ async fn edit(run: &Run, key: &DocumentKey, goal: &str) -> Result<()> {
     assert_ne!(job(run, &id).await?.status, JobStatus::Failed);
     Ok(())
 }
+/// A job has its result shortly before the reactor notes that it left. A host
+/// calls `settled` after each round of its work.
+async fn settle(run: &Run) -> Result<()> {
+    let settled = async {
+        run.reactor.settled().await?;
+        while run.reactor.is_careful() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            run.reactor.settled().await?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(20), settled).await?
+}
 /// Two documents, and a job of the first one that ends the program with `goal`.
 fn begin(server: &Server, goal: &str) -> Result<(DocumentKey, DocumentKey, String)> {
     let ids = Mutex::new(None);
@@ -205,9 +218,7 @@ fn a_job_that_always_ends_the_program_fails_at_the_fifth_start() -> Result<()> {
             // Both documents take writes again.
             edit(run, &good, "still fine").await?;
             edit(run, &bad, "fine again").await?;
-            run.reactor.settled().await?;
-            assert!(!run.reactor.is_careful());
-            Ok(())
+            settle(run).await
         })?;
         if answer.is_some() {
             break starts;
