@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const PINS: &str = "runtime.definitions";
 const USED: &str = "runtime.used-models";
 const CURRENT: &str = "current";
+/// The operations or documents that a limited check has in memory at once. It
+/// runs while an app opens its window, so this comes on top of all the rest.
+const BESIDE: u32 = 128;
 
 /// A document type and a version. Version 0 stands for any version, for a
 /// document that was created and never initialized.
@@ -115,11 +118,12 @@ impl Used {
         }
         Ok((used, done))
     }
-    /// Read to the end of the log, or one page of this size. False if there can
-    /// be more.
+    /// Read to the end of the log, or about this many operations. False if there
+    /// can be more.
     async fn read(&mut self, store: &dyn Store, limit: Option<u32>) -> Result<bool> {
-        let page = limit.unwrap_or(1024);
+        let mut left = limit;
         loop {
+            let page = left.map_or(1024, |left| left.min(BESIDE));
             let items = store.feed(self.through, page).await?;
             let done = items.len() < page as usize;
             for item in items {
@@ -128,7 +132,8 @@ impl Used {
                     self.record(&item.payload)?;
                 }
             }
-            if done || limit.is_some() {
+            left = left.map(|left| left - page);
+            if done || left == Some(0) {
                 return Ok(done);
             }
         }
@@ -338,7 +343,7 @@ impl ModelCheck {
         let missing = used.missing(&model_set(&reactor.registry()));
         let mut read_only = vec![];
         if !missing.is_empty() {
-            let count = reactor.count_read_only_page(&mut self.count, limit);
+            let count = reactor.count_read_only_page(&mut self.count, limit.min(BESIDE));
             match count.await? {
                 Some(found) => read_only = found,
                 None => return Ok(None),
