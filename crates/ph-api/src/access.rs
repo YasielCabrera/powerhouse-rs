@@ -332,6 +332,8 @@ pub struct Host {
     pub sync_url: Option<String>,
     pub trust: crate::Trust,
     pub limits: Arc<crate::Limits>,
+    /// Where bodies go that are too large for the memory of a small host.
+    pub large: Option<crate::Large>,
     /// Ends a query or mutation on a WebSocket or an event stream. The HTTP
     /// server applies the same time to ordinary requests itself.
     pub request_timeout: Option<std::time::Duration>,
@@ -398,6 +400,7 @@ impl Host {
             sync_url: None,
             trust: Default::default(),
             limits: Default::default(),
+            large: None,
             request_timeout: None,
             recheck: Default::default(),
             callers: Default::default(),
@@ -665,6 +668,7 @@ impl Host {
             host: self.clone(),
             origin: None,
             headers: Default::default(),
+            handover: None,
             caller: None,
             indexes: None,
             models: self.reactor.registry(),
@@ -1013,6 +1017,7 @@ impl Host {
 pub struct RequestContext {
     pub(crate) origin: Option<String>,
     pub(crate) headers: crate::Headers,
+    pub(crate) handover: Option<Arc<crate::http::large::Handover>>,
     /// Who opened a network stream, for the limits of one caller.
     pub(crate) caller: Option<String>,
     indexes: Option<(crate::WeakApi, std::collections::BTreeSet<String>)>,

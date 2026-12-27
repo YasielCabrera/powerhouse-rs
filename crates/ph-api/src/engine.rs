@@ -1,3 +1,4 @@
+use crate::http::large::Handover;
 use crate::{Host, Identity, ReactorGraph, RequestContext, arguments::Inputs};
 use anyhow::{Context, Result, ensure};
 use async_graphql::{
@@ -662,7 +663,11 @@ fn context(
     if let Some(headers) = ctx.data_opt::<crate::Headers>() {
         context.headers = headers.clone();
     }
-    context.valid().map_err(graphql_error)?;
+    context.handover = ctx.data_opt::<Arc<Handover>>().cloned();
+    // A large push begins with this check, and then runs in many pieces.
+    if context.handover.is_none() {
+        context.valid().map_err(graphql_error)?;
+    }
     Ok((
         context,
         FieldRequest {
@@ -682,7 +687,7 @@ fn context(
 /// The codes that only the server itself gives. Clients and peers decide with
 /// them, so package code cannot use them: a sync client continues after some,
 /// and others say that a request never ran.
-const SERVER_CODES: [&str; 22] = [
+const SERVER_CODES: [&str; 23] = [
     "AUTH_EVALUATION_UNSUPPORTED",
     "ActionDeniedError",
     "ChannelOwnerMismatchError",
@@ -695,6 +700,7 @@ const SERVER_CODES: [&str; 22] = [
     "RATE_LIMITED",
     "REFUSAL_NOT_RECORDED",
     "REQUEST_TIMEOUT",
+    "SERVER_BUSY",
     "SERVER_SHUTDOWN",
     "SIGNED_ACTION_REQUIRED",
     STORE_UNAVAILABLE,
@@ -911,7 +917,9 @@ pub fn store_unavailable(error: &anyhow::Error) -> Option<&'static str> {
 /// Whether the same request can succeed soon. The answer has the status 503,
 /// which every sync client tries again.
 pub(crate) fn is_temporary(error: &anyhow::Error) -> bool {
-    store_unavailable(error).is_some() || Fault::TRUST_UNAVAILABLE.caused(error)
+    store_unavailable(error).is_some()
+        || Fault::TRUST_UNAVAILABLE.caused(error)
+        || Fault::SERVER_BUSY.caused(error)
 }
 /// The text of an error, if this workspace wrote it. A library or a database
 /// can name paths, addresses and tables.
