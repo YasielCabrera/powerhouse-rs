@@ -276,7 +276,7 @@ impl RequestContext {
                                 Err(error) if is_outage(&error) => {}
                                 Err(error) => {
                                     tracing::error!(document = %handle.key.document_id, "the document stays hidden: {error:#}");
-                                    host.leave_creation(&handle.key.document_id).await;
+                                    host.leave_creation(&handle).await;
                                     return;
                                 }
                                 Ok(()) => return,
@@ -284,7 +284,7 @@ impl RequestContext {
                         }
                     });
                 } else if done.is_err() {
-                    host.leave_creation(&handle.key.document_id).await;
+                    host.leave_creation(&handle).await;
                 }
                 match done {
                     Ok(()) => Ok(handle),
@@ -311,25 +311,32 @@ impl Host {
     }
     /// No request waits for this creation any more, for example after a timeout.
     /// Whoever ends its job stores the owner.
-    async fn leave_creation(&self, id: &str) {
+    async fn leave_creation(&self, handle: &ph_sdk::WriteHandle) {
+        let id = &handle.key.document_id;
         // Several servers find it in the store.
         let alone = self.reactor.store().shared().is_none();
         if let Ok(mut hidden) = self.permissions.hidden() {
             hidden.here.remove(id);
             if alone {
-                hidden.left.insert(id.into());
+                hidden.left.insert(id.clone());
             }
         }
         if !alone {
             return self.reactor.release(id);
         }
-        // The job can have ended a moment ago.
-        match self.apply_creation(id).await {
-            Ok(()) => self.show_left(id).unwrap_or_default(),
-            Err(error) => {
-                tracing::error!(document = %id, "the document stays hidden, because its owner could not be recorded: {error:#}");
-            }
+        if let Err(error) = self.adopt_ended(handle).await {
+            tracing::error!(document = %id, "the document stays hidden, because its owner could not be recorded: {error:#}");
         }
+    }
+    /// A job stores the owner at its end, unless a request still waits for it.
+    /// So do that for one that ended before the request gave up. A document
+    /// whose job goes on has to stay hidden until then.
+    async fn adopt_ended(&self, handle: &ph_sdk::WriteHandle) -> Result<()> {
+        if !handle.info().await?.status.finished() {
+            return Ok(());
+        }
+        self.apply_creation(&handle.key.document_id).await?;
+        self.show_left(&handle.key.document_id)
     }
     /// The document that no request finished has its owner.
     pub(super) fn show_left(&self, id: &str) -> Result<()> {

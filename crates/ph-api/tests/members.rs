@@ -38,7 +38,9 @@ struct Member {
     inner: Arc<MemoryStore>,
     /// What happens after the next read of this namespace or key.
     after: Mutex<Option<(&'static str, Work)>>,
-    /// What happens before the store gets the owner of a new document.
+    /// What happens before the store gets a new document.
+    before_document: Mutex<Option<Work>>,
+    /// What happens before the store gets its owner.
     before_owner: Mutex<Option<Work>>,
     /// No other server has the same store.
     alone: bool,
@@ -53,6 +55,7 @@ impl Member {
         Arc::new(Self {
             inner: inner.clone(),
             after: Mutex::default(),
+            before_document: Mutex::default(),
             before_owner: Mutex::default(),
             alone: false,
             connection: None,
@@ -133,8 +136,12 @@ impl Store for Member {
     }
     async fn commit(&self, batch: Commit) -> ph_store::Result<Receipt> {
         let mut changes = batch.changes.iter();
-        if changes.any(|(space, _, value)| space == ph_reactor::CREATED && value.is_none()) {
-            let work = self.before_owner.lock().unwrap().take();
+        if let Some((.., value)) = changes.find(|(space, ..)| space == ph_reactor::CREATED) {
+            let work = match value {
+                Some(_) => &self.before_document,
+                None => &self.before_owner,
+            };
+            let work = work.lock().unwrap().take();
             if let Some(work) = work {
                 work.await.unwrap();
             }
@@ -169,14 +176,17 @@ fn login(host: &Host, app: &AppKey) -> Result<Identity> {
     host.credentials.grant(&claims, None)?;
     host.authenticate(Some(&app.bearer(OWNER, "eip155", 1, now, 120, None)?))
 }
-/// A job that creates a sprint below the parent, and the ID of the sprint.
-fn child_of(app: &AppKey, parent: &str) -> Result<(String, Plan)> {
+fn signer(app: &AppKey) -> ph_signing::Identity {
     let user = ph_signing::User {
         address: OWNER.into(),
         network_id: "eip155".into(),
         chain_id: 1,
     };
-    let signer = ph_signing::Identity::from_key(app.signing_key(), "test", user);
+    ph_signing::Identity::from_key(app.signing_key(), "test", user)
+}
+/// A job that creates a sprint below the parent, and the ID of the sprint.
+fn child_of(app: &AppKey, parent: &str) -> Result<(String, Plan)> {
+    let signer = signer(app);
     let draft = Creation::default().prepare(&ph_examples::sprint()?, &signer)?;
     let id = draft.key.document_id;
     let link = json!({"sourceId":parent,"targetId":id,"relationshipType":"child"});
@@ -359,6 +369,82 @@ async fn a_subscriber_hears_of_a_new_document_after_it_has_an_owner() -> Result<
             all.collect()
         );
     }
+    Ok(())
+}
+
+/// The request gives up while the job runs, and the job stores the owner in a
+/// second commit after the document.
+#[tokio::test]
+async fn a_document_without_its_request_is_hidden_until_it_has_an_owner() -> Result<()> {
+    let mut member = Member::of(&Arc::default());
+    Arc::get_mut(&mut member).context("shared")?.alone = true;
+    let config = ph_reactor::Config {
+        read_timeout: Duration::from_millis(300),
+        ..common::config()
+    };
+    let reactor = common::builder(ph_examples::registry()?).store(member.clone());
+    // Everybody reads a document without an owner.
+    let auth = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], false);
+    let host = Host::new(
+        reactor.config(config).build()?,
+        auth,
+        Credentials::default(),
+    );
+    let app = AppKey::generate();
+    let owner = login(&host, &app)?;
+    let draft = Creation::default().prepare(&ph_examples::sprint()?, &signer(&app))?;
+    let key = draft.key.clone();
+    let given_up = Arc::new(Semaphore::new(0));
+    let wait = given_up.clone();
+    *member.before_document.lock().unwrap() = Some(
+        async move {
+            wait.acquire().await?.forget();
+            Ok(())
+        }
+        .boxed(),
+    );
+    let seen = Arc::new(Mutex::new(None));
+    let (look, stranger, id) = (seen.clone(), host.request(Identity::default()), key.clone());
+    *member.before_owner.lock().unwrap() = Some(
+        async move {
+            let found = stranger.require(&id).await.is_ok();
+            *look.lock().unwrap() = Some(found);
+            Ok(())
+        }
+        .boxed(),
+    );
+    let plan = Plan {
+        key: "new".into(),
+        document_id_or_slug: key.document_id.clone(),
+        scope: DOCUMENT.into(),
+        branch: None,
+        actions: draft.actions,
+        depends_on: vec![],
+    };
+    // The queue runs the job, and the request only waits for it.
+    host.reactor.pause_queue();
+    let (late, ran) = tokio::join!(
+        async {
+            let late = create(&host, owner.clone(), plan).await;
+            given_up.add_permits(1);
+            late
+        },
+        async {
+            sleep(Duration::from_millis(100)).await;
+            host.reactor.resume_queue().await
+        }
+    );
+    ran?;
+    let late = late.err().context("it did not wait")?;
+    ensure!(format!("{late:#}").contains("is not finished"), "{late:#}");
+    let owner = host.request(owner);
+    timeout(Duration::from_secs(20), async {
+        while owner.require(&key).await.is_err() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert_eq!(*seen.lock().unwrap(), Some(false));
     Ok(())
 }
 
