@@ -52,6 +52,10 @@ impl FactoryHost for Native<'_> {
             match self.worker.ended().await {
                 // The runner sends the batch again, with all of its time.
                 Some(Ended::ByAnother) | None => return Err(error),
+                // A new process has no processors, so it would clear nothing.
+                Some(Ended::ByItself) if payload["method"] == "clearProcessor" => {
+                    return Err(error);
+                }
                 // The process may have died for another reason. A handler
                 // that stops it again is at fault.
                 Some(Ended::ByItself) if attempt == 0 => {

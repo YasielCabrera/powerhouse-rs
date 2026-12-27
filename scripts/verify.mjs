@@ -466,6 +466,7 @@ if (pg && !ignored) {
     "relational::",
     "package_access::",
     "package_database::",
+    "package_updates::",
     "startup_postgres::",
     "identity_store::",
     "fleet::",

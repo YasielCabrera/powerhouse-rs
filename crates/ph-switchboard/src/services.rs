@@ -705,7 +705,8 @@ impl Installation {
                         nodes.push(processor.node());
                         let mut runner = Runner::new(reactor.clone(), *processor)?;
                         runner.timeout = timeout;
-                        runners.push(runner);
+                        let build = packages::Build::of(&package, &runtime.manager, false)?;
+                        runners.push(runner.installed_by(Arc::new(build)));
                     }
                     Export::Job(task) => tasks.push(Arc::new(task)),
                     // The engine has them already.

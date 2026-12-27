@@ -297,6 +297,13 @@ impl Commit {
         self.fences.push(lease.clone());
         self
     }
+    /// Change these records too. They come after the ones of this batch.
+    pub fn with_records(&mut self, other: Self) -> &mut Self {
+        self.guards.extend(other.guards);
+        self.changes.extend(other.changes);
+        self.fences.extend(other.fences);
+        self
+    }
     /// Fail if anybody renewed or took this lease since it was read. It can
     /// have ended.
     pub fn unchanged(&mut self, lease: &Lease) -> &mut Self {

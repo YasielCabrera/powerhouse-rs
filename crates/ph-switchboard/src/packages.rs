@@ -12,7 +12,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
 use ph_api::{FieldRequest, RequestContext, WeakApi, async_trait};
 use ph_extensions::{
-    self as extensions, Background, Node, NodeGraph, Runner, Supervisor, Task, isolate::TriesLater,
+    self as extensions, Background, Commit, Handover, Installation, Node, NodeGraph, Runner,
+    Supervisor, Task, isolate::TriesLater,
 };
 use ph_packages::{NotYet, VerifiedPackage};
 use ph_runtime::{self as runtime, Runtime};
@@ -30,6 +31,40 @@ use std::{
     },
     time::Duration,
 };
+
+/// The files of a package, for the runners of its processors.
+pub(crate) struct Build {
+    manager: PackageManager,
+    package: String,
+    digest: String,
+    /// The store names the files that every server has to run. Without it, the
+    /// server that gets the work uses the files that it has.
+    named: bool,
+}
+impl Build {
+    pub fn of(package: &VerifiedPackage, manager: &PackageManager, shared: bool) -> Result<Self> {
+        Ok(Self {
+            manager: manager.clone(),
+            package: package.name.clone(),
+            digest: package.digest()?,
+            named: shared
+                && (manager.get(&package.name).is_none() || manager.replaceable(&package.name)),
+        })
+    }
+}
+#[ph_rt::async_trait]
+impl Installation for Build {
+    fn build(&self) -> &str {
+        &self.digest
+    }
+    async fn is_current(&self, batch: &mut Commit) -> Result<bool> {
+        if !self.named {
+            return Ok(true);
+        }
+        let (package, digest) = (&self.package, &self.digest);
+        self.manager.is_current(package, digest, batch).await
+    }
+}
 
 struct Running {
     http: Arc<package_http::Catalog>,
@@ -218,6 +253,7 @@ impl Packages {
         failures: &Failures,
     ) -> Result<Running> {
         let host = &self.0.host;
+        let shared = self.0.reactor.store().shared().is_some();
         let mut running = Running::new(self.0.provision.background.clone());
         for export in started {
             match export {
@@ -228,7 +264,8 @@ impl Packages {
                     let mut runner = Runner::new(self.0.reactor.clone(), *processor)?
                         .controlled_by(self.0.priority.clone());
                     runner.timeout = timeout;
-                    runner.checkpoint().await?;
+                    let build = Build::of(&package, self.manager(), shared)?;
+                    let runner = runner.installed_by(Arc::new(build));
                     running.add(Arc::new(runner.clone()))?;
                     running.runners.push(runner);
                 }
@@ -713,8 +750,16 @@ impl Packages {
         let schema = self.routes(&change, next.as_ref())?;
         let mut stopped = None;
         let mut gone = Running::new(self.0.provision.background.clone());
+        // The server that made the change has moved the processors too.
+        let mut handover = match &next {
+            Some(next) if !change.is_stored() => {
+                let old = self.active().get(&name).map(|old| old.runners.clone());
+                Handover::begin(&old.unwrap_or_default(), &next.runners, self.0.timeout).await?
+            }
+            _ => Handover::default(),
+        };
         let info = change
-            .commit(&self.0.reactor, authorize, || {
+            .commit_with(&self.0.reactor, handover.changes(), authorize, || {
                 let mut active = self.active();
                 schema.publish();
                 stopped = active.remove(&name);
@@ -727,7 +772,9 @@ impl Packages {
                     active.insert(name.clone(), running);
                 }
             })
-            .await?;
+            .await;
+        handover.end(info.is_ok()).await;
+        let info = info?;
         self.0.host.omitted.forget(&name);
         if let Some(pieces) = &self.0.provision.pieces {
             pieces.report();

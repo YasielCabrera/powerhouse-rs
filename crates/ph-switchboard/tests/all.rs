@@ -38,6 +38,7 @@ mod package_plugin;
 mod package_processes;
 mod package_subscriptions;
 mod package_types;
+mod package_updates;
 mod parts;
 mod peer_failures;
 mod platform;

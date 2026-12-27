@@ -10,6 +10,8 @@ mod every;
 pub use drives::RecordStatus;
 mod factory;
 pub use factory::{DriveFactory, FactoryHost, HandlerFailed};
+mod handover;
+pub use handover::{Handover, Installation, Succession};
 mod inspection;
 pub use inspection::inspect_processors;
 mod priority;

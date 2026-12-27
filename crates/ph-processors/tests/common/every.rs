@@ -1,8 +1,8 @@
 //! A factory with one processor for each drive, which writes down what it gets.
 #![allow(dead_code, reason = "each test file uses its own part")]
 use ph_processors::{
-    Commit, Delivery, DriveFactory, FactoryHost, Processor, Result, Runner, Value, async_trait,
-    json,
+    Commit, Delivery, DriveFactory, FactoryHost, Processor, Result, Runner, Succession, Value,
+    async_trait, json,
 };
 use ph_sdk::{Action, Client, DOCUMENT, DocumentKey, Reactor, Relationship};
 use ph_store::Store;
@@ -27,6 +27,16 @@ impl Processor for Every {
     fn name(&self) -> &str {
         self.name
     }
+    fn revision(&self) -> &str {
+        self.record["revision"].as_str().unwrap_or("1")
+    }
+    fn succession(&self) -> Succession {
+        match self.record["succession"].as_str() {
+            Some("continue") => Succession::Continue,
+            Some("rebuild") => Succession::Rebuild,
+            _ => Succession::Refuse,
+        }
+    }
     fn initial(&self) -> Value {
         self.driver.initial()
     }
@@ -35,6 +45,15 @@ impl Processor for Every {
     }
     fn factory(&self) -> Result<Option<Box<dyn FactoryHost + '_>>> {
         Ok(Some(Box::new(Guest(self))))
+    }
+    async fn clear(&self, _: &mut Commit) -> Result<()> {
+        if self.succession() == Succession::Refuse {
+            return Ok(());
+        }
+        let line = json!({"method":"clear","rows":[]});
+        self.log.lock().unwrap().push(line);
+        anyhow::ensure!(self.record["clear"] != "fails", "the tables are locked");
+        Ok(())
     }
 }
 struct Guest<'a>(&'a Every);
@@ -58,6 +77,9 @@ impl FactoryHost for Guest<'_> {
                 let drive = &payload["drive"]["id"];
                 let line = json!({"method":"openDrive","drive":drive,"rows":[]});
                 self.0.log.lock().unwrap().push(line);
+            }
+            if self.0.record["failsFor"] == payload["drive"]["id"] {
+                return Ok(json!({"error":"the factory threw"}));
             }
             return Ok(json!({"records":[self.0.record]}));
         }
@@ -87,7 +109,9 @@ pub fn runner(name: &'static str, reactor: &Reactor, log: &Log) -> Result<Runner
 /// `record` has the options of the processor, such as its filter. With
 /// `stopAt`, the host is gone after so many calls. With `onDemand`, the
 /// identity of its code, it should start only for work, and the log also tells
-/// when the factory ran. With `positions`, it keeps them with its rows.
+/// when the factory ran. The factory throws for the drive in `failsFor`. With `positions`, it keeps them with its rows.
+/// `revision` and `succession` are those of the processor, and the log then
+/// also tells about a `clear`.
 pub fn runner_with(
     name: &'static str,
     reactor: &Reactor,
