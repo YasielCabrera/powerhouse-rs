@@ -137,6 +137,19 @@ await check("The store goes back", OPEN, async (host) => {
   assert.match(message, /no such moment/);
   await host.server.stop();
 
+  // Another server has the store, so this one must not open its old state.
+  const mark = (text) => host.databases((database) => database.exec(text));
+  mark(
+    `INSERT INTO ph_store_kv VALUES ('runtime.moved', 'store', 1, '{"to":"https://new.example"}')`,
+  );
+  host.secrets.TEST_RECOVERY = "yes";
+  await host.start();
+  const moved = await (await host.fetch("/ready")).json();
+  assert.equal(moved.errors[0].extensions.code, "SERVER_CANNOT_RETURN");
+  assert.match(moved.errors[0].message, /moved to https:\/\/new\.example/);
+  await host.server.stop();
+  mark("DELETE FROM ph_store_kv WHERE namespace='runtime.moved'");
+
   // The version that comes next has no such variable.
   delete host.secrets.PH_RETURN_TO;
   await host.start();

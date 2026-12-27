@@ -307,6 +307,7 @@ A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` f
 | `COMPANION` | Leads to [the companion](worker.md#code-that-needs-node), for code that needs Node. The namespace of the class `Companion`, or a service |
 | `PH_COMPANION_TOKEN` | Secret, only if `COMPANION` is a service. The token of this start of the companion |
 | `PH_SWITCHBOARD_NAME` | The name of the object. The default is `switchboard` |
+| `PH_RETURN_TO` | [`ph-rs cloud rollback`](worker.md#update-it-and-go-back) sets it for a moment. Never set it by hand: the store goes back to this time, and newer edits are lost |
 
 ## Settings file
 

@@ -84,6 +84,17 @@ function companion(env, name) {
   return own && token ? new Processes(dialer(own, token)) : undefined;
 }
 
+/** Where the store of an object moved to, without the program. */
+function movedTo({ sql }) {
+  const all = (text) => sql.exec(text).toArray();
+  const table = "SELECT 1 FROM sqlite_master WHERE name='ph_store_kv'";
+  if (!all(table).length) return;
+  const [row] = all(
+    "SELECT payload FROM ph_store_kv WHERE namespace='runtime.moved' AND entry_key='store'",
+  );
+  return row?.payload && JSON.parse(row.payload).to;
+}
+
 /** One Switchboard. Its store is the SQLite database of the object. */
 export class Switchboard extends DurableObject {
   /** The program and its raw functions, for a class that extends this one. */
@@ -215,6 +226,13 @@ export class Switchboard extends DurableObject {
       "SERVER_RETURNS",
       "The operator takes the server back to an earlier version. Ask again later.",
     ];
+    const moved = movedTo(this.ctx.storage);
+    if (moved) {
+      // The new server has the store since then, and both would take changes.
+      const message = `The store moved to ${moved}. Move it back with \`ph-rs cloud move\` first.`;
+      log.error(message);
+      return () => unavailable("SERVER_CANNOT_RETURN", message, "60", { to });
+    }
     try {
       const undo = await recovery.set(await recovery.find(to));
       log.warn(

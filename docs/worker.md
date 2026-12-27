@@ -78,8 +78,40 @@ Sign in with `npx wrangler login` in the project, or set `CLOUDFLARE_API_TOKEN`.
 - For other secrets, for example the one of `server.metricsTokenEnv`, write a line `NAME='…'` into `.prod.vars` or set the variable. The file wins, and the plan names the source. The command says which one is missing. It gives secrets to `wrangler` through a pipe, and never as an argument.
 - **A domain needs no other step.** The command gives the domain of the address to `wrangler`, which makes the DNS record and the certificate. The domain must be in the same account. If it already leads to something else, `wrangler` asks. Without a terminal it does not ask and replaces the record, and so `ph-rs` names this in the plan and needs `--yes`. If `wrangler.jsonc` has `routes` of its own, the command uses these.
 - **The name must be free in your account**, because a deployment replaces the code of a Worker with the same name. If one is there without a signing key, the plan says so before you agree. Environments of `wrangler` have no effect, because each would be another, empty server.
-- **An update** is a newer package in `package.json`, `npm install`, and another `ph-rs cloud deploy`. If the version differs from the one of `ph-rs`, the command warns, because it checks the settings with its own code.
+- **[An update](#update-it-and-go-back)** is a newer package in `package.json`, `npm install`, and another `ph-rs cloud deploy`. If the version differs from the one of `ph-rs`, the command warns, because it checks the settings with its own code.
 - The next step is often [a package](#install-a-package).
+
+### Update it and go back
+
+A new version of the server can change the form of its store. `ph-rs cloud deploy` tells this before it asks you, and `--dry-run` has it as `storedForm`:
+
+| Change | What happens |
+| --- | --- |
+| Quick | It touches a fixed number of rows. The server does it when it starts |
+| Slow | The server works, and converts the records beside its requests. It goes on after a restart. [`ph-rs maintenance status`](operations.md#maintain-a-running-server) shows how far it is |
+
+The command also says whether the version before can still read the store afterwards. It notes each deployment in `deployments.json` in the project, with a moment before it began, by the clock of the platform. **Put this file into Git.** It has no secret, and nobody can go back without it. If an upload ends without an answer, the next `deploy` or `rollback` asks the platform what runs.
+
+The changes are the ones of the server package in the project, whose version can differ from the one of `ph-rs`. The package has them as `store` in its `package.json`.
+
+```sh
+ph-rs cloud rollback notes --dry-run    # says what would happen
+ph-rs cloud rollback notes
+```
+
+`rollback` deploys the version before the present one again, with the settings that it had. `--to VERSION` takes an earlier one from `deployments.json`. What happens to the store depends on the change:
+
+- **The version before can read the store.** Then the store stays as it is, and nobody loses an edit.
+- **It cannot read the store.** Then the whole store goes back to the moment before the upload, with the [point-in-time recovery](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api) of the platform. **Everything that people changed since then is lost.** The command names the moment and asks. `--yes` does not agree to that, only `--lose-newer-edits` does. The platform keeps 30 days. The server is closed until the earlier version is ready.
+
+For the second case, the command first deploys the present version with the variable `PH_RETURN_TO`. The object then starts no server. It tells the platform the moment, and answers every request with status 503 and the code `SERVER_RETURNS`. Only then the command deploys the earlier version. If it stops in between, run it again. As soon as the earlier version runs, a second run does not take the store back again. A server whose store [moved away](operations.md#move-a-server-to-a-worker-or-back) does not go back: another server has the store now, and both would take changes. Then run `ph-rs cloud deploy`, which opens it as it was. The log has the bookmark of the store before the return, for a person who has to undo it.
+
+- **The tables of packages do not go back.** They are then ahead of the store. [Clear and replay](#tables-of-packages) each processor with tables.
+- **The files in the bucket do not go back.** An attachment from after the moment stays there, and no document names it. What the server removed since then is still there too, because it keeps such files for 35 days.
+- **An earlier version never opens a store that it cannot read.** It changes nothing, and its log names the version that you need.
+- During a deployment, the Worker in front and the object can have different versions for some minutes. Each works with its own version and the one before. With a larger distance, requests get status 503 and the code `SERVER_UPDATES`. So do not leave out several versions, or expect a short pause.
+
+**What was not tried:** the recovery exists only on the platform, and not in `workerd` on a computer. The tests check the order of all calls against a false platform. The same is true for the answer of `wrangler deployments status`.
 
 ### If something is missing
 
@@ -830,6 +862,7 @@ The other tests look inside the object:
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
 - [telemetry.mjs](../crates/ph-worker/tests/telemetry.mjs) reads each line of the log, compares the counters after a sleep and an end, and sends metrics, traces and one report about a panic to a server on the same computer. The object still sleeps.
 - [purge.mjs](../crates/ph-worker/tests/purge.mjs) erases a document with 20,000 operations, and kills the process three times in the middle of a page. Nobody sees the document in between.
+- [versions.mjs](../crates/ph-worker/tests/versions.mjs) puts the Worker in front of the version before in front of the new object, with edits, an event stream and a file. It also starts the object with an order to take its store back.
 - [maintenance.mjs](../crates/ph-worker/tests/maintenance.mjs) checks and rebuilds 400 documents, or as many as you name. It kills the process three times during the rebuild and edits documents meanwhile.
 - [segments.mjs](../crates/ph-worker/tests/segments.mjs) moves [old operations](#old-operations) into the bucket and kills the process during a move and during an erasure. A new peer and a backup must get every operation with the same hash.
 - [keys.mjs](../crates/ph-worker/tests/keys.mjs) changes the signing key and the key of the vault while the server runs, with a kill in between.
