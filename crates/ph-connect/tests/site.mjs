@@ -1,5 +1,6 @@
 // A complete deployment with no JS proxy. Stop the serving process, reload
 // from Connect's Workbox cache, then verify an edit against the durable peer.
+// With --worker, the server is a Worker, whose platform serves the files.
 import assert from "node:assert/strict";
 import {
   featureFlagFingerprint,
@@ -17,6 +18,8 @@ import { stopServer } from "./stop.mjs";
 import { author } from "./local.mjs";
 import { compose } from "./compose.mjs";
 import { attachments } from "./files.mjs";
+import { OPEN, Worker } from "../../../interop/target.mjs";
+import { graphql } from "../../../interop/worker-peer.mjs";
 import { randomBytes } from "node:crypto";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
@@ -73,7 +76,29 @@ const profile = (root, args) =>
     : ["--data-dir", root];
 const ph = (...args) => cli(store, ...args);
 let server, context, page, origin, inventory, authority;
+const hosted = process.argv.includes("--worker")
+  ? new Worker(OPEN, {
+      // The client downloads with signed links.
+      PH_ATTACHMENT_URL_SIGNING_SECRET: randomBytes(32).toString("hex"),
+    })
+  : null;
+/** Starts the Worker on its store, with the settings of a native server. */
+async function deploy() {
+  const { node } = JSON.parse(readFileSync(authority));
+  hosted.settings.node = { ...OPEN.node, ...node };
+  if (inventory)
+    hosted.settings.server.connect = {
+      bundle: archive,
+      sha256: inventory.sha256,
+      settings: JSON.parse(env.PH_CONNECT_CONFIG_JSON),
+    };
+  await hosted.start();
+  if (!origin) await hosted.publish();
+  origin = hosted.url;
+  server = hosted;
+}
 async function start(path = authority) {
+  if (hosted) return deploy();
   const args = [
     "--host",
     "127.0.0.1",
@@ -106,7 +131,8 @@ async function start(path = authority) {
 async function stop() {
   if (!server) return;
   try {
-    await stopServer(server);
+    if (hosted) await hosted.stop();
+    else await stopServer(server);
   } finally {
     server = null;
   }
@@ -159,6 +185,14 @@ async function until(check, label) {
   }
   throw Error(label);
 }
+const commands = {
+  create: (type, name, drive) =>
+    drive
+      ? ph("document", "create", type, name, "--drive", drive).header.id
+      : ph("drive", "create", name).header.id,
+  apply: (id, type, input) =>
+    ph("document", "apply", id, type, JSON.stringify(input)),
+};
 async function syncJourney() {
   const wallet = privateKeyToAccount(generatePrivateKey());
   authority = join(temp, "directory.json");
@@ -168,36 +202,24 @@ async function syncJourney() {
       node: { renownDirectory: { chainId: 1, accounts: [wallet.address] } },
     }),
   );
-  const drive = ph("drive", "create", "Trip planning").header.id;
-  const files = ph(
-    "document",
-    "create",
-    "lab/files",
-    "Sample files",
-    "--drive",
-    drive,
-  ).header.id;
-  const id = ph(
-    "document",
-    "create",
-    "lab/sprint",
-    "Field notes",
-    "--drive",
-    drive,
-  ).header.id;
-  const apply = (op, input) =>
-    ph("document", "apply", id, op, JSON.stringify(input));
-  apply("SET_GOAL", { goal: "Make the most of an afternoon in Kyoto." });
+  // The command writes into the store of a native server while it does not run.
+  if (hosted) await start();
+  const { create, apply: edit } = hosted ? graphql(hosted) : commands;
+  const drive = await create("powerhouse/reactor-drive", "Trip planning");
+  const files = await create("lab/files", "Sample files", drive);
+  const id = await create("lab/sprint", "Field notes", drive);
+  const apply = (type, input) => edit(id, type, input);
+  await apply("SET_GOAL", { goal: "Make the most of an afternoon in Kyoto." });
   for (const [i, title] of [
     "Pick up rail passes",
     "Walk the Philosopher’s Path",
     "Book a table for dinner",
     "Meet at Kyoto Station",
   ].entries()) {
-    apply("ADD_TASK", { id: "item-" + i, title });
+    await apply("ADD_TASK", { id: "item-" + i, title });
   }
-  apply("COMPLETE_TASK", { id: "item-0" });
-  await start();
+  await apply("COMPLETE_TASK", { id: "item-0" });
+  if (!hosted) await start();
   await stop();
   const config = JSON.parse(
     readFileSync("examples/field-notes/powerhouse.config.json"),
@@ -386,12 +408,14 @@ async function syncJourney() {
   console.log(
     "PASS stopped server, reloaded the app from its service worker, edited a file and quit",
   );
-  apply("SET_GOAL", { goal: "The group leaves at 5 pm" });
+  const news = { goal: "The group leaves at 5 pm" };
+  if (!hosted) await apply("SET_GOAL", news);
   await open();
   await page.goto(route, { waitUntil: "domcontentloaded" });
   await find("Return the rental bikes").waitFor();
   assert.equal(await find("The group leaves at 5 pm").count(), 0);
   await start();
+  if (hosted) await apply("SET_GOAL", news);
   await find("The group leaves at 5 pm").waitFor();
   await until(
     async () => (await state()).tasks.length === 5,
@@ -714,5 +738,6 @@ try {
 } finally {
   await context?.close();
   await stop();
+  await hosted?.close();
   rmSync(temp, { recursive: true, force: true });
 }

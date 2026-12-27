@@ -15,31 +15,8 @@ const STATE = `query ($id: String!) {
 const NAP = 18_000;
 const REACTOR = { path: "/graphql/r" };
 
-/** `settings` are added to the ones of a server with example models. */
-export async function worker({ node, authorization, ...settings } = {}) {
-  const server = await start({
-    kind: "worker",
-    settings: {
-      ...settings,
-      node: { examples: true, ...node },
-      // An erasure needs an administrator. Everybody can use a document that
-      // has no rules of its own.
-      authorization: {
-        policy: "DOCUMENT_PERMISSIONS",
-        protectedByDefault: false,
-        ...authorization,
-      },
-      privacy: { intervalMs: 100 },
-    },
-    secrets: {
-      PH_PRIVACY_DEPLOYMENT_SECRET: "example-privacy-key-for-the-tests-only",
-    },
-  });
-  if ((await server.text("/health")) !== "OK") {
-    const log = server.server.log();
-    await server.close();
-    throw Error(`the Worker did not start: ${log}`);
-  }
+/** How a test makes and changes documents of a server without its files. */
+export function graphql(server) {
   const create = async (type, name, parent) => {
     const { createEmptyDocument } = await server.query(
       `mutation ($type: String!, $parent: String) {
@@ -70,6 +47,35 @@ export async function worker({ node, authorization, ...settings } = {}) {
     );
     return execute.state.global;
   };
+  return { create, apply };
+}
+
+/** `settings` are added to the ones of a server with example models. */
+export async function worker({ node, authorization, ...settings } = {}) {
+  const server = await start({
+    kind: "worker",
+    settings: {
+      ...settings,
+      node: { examples: true, ...node },
+      // An erasure needs an administrator. Everybody can use a document that
+      // has no rules of its own.
+      authorization: {
+        policy: "DOCUMENT_PERMISSIONS",
+        protectedByDefault: false,
+        ...authorization,
+      },
+      privacy: { intervalMs: 100 },
+    },
+    secrets: {
+      PH_PRIVACY_DEPLOYMENT_SECRET: "example-privacy-key-for-the-tests-only",
+    },
+  });
+  if ((await server.text("/health")) !== "OK") {
+    const log = server.server.log();
+    await server.close();
+    throw Error(`the Worker did not start: ${log}`);
+  }
+  const { create, apply } = graphql(server);
   const effective = async (id) =>
     Object.values(
       Object.groupBy(await server.operations(id), (row) => row.action.scope),
