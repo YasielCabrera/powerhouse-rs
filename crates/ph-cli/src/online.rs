@@ -54,6 +54,10 @@ impl Server {
         url.set_path(&format!("{}{path}", self.base.path().trim_end_matches('/')));
         url
     }
+    /// Its address, for the operator.
+    pub fn name(&self) -> &str {
+        self.base.as_str()
+    }
     pub fn mcp(&self) -> Url {
         self.endpoint("/mcp")
     }
@@ -262,6 +266,7 @@ pub fn check(command: &Command, branch: &str) -> Result<()> {
         | Command::Rebuild
         | Command::Compact
         | Command::Processors(_)
+        | Command::Workflow(_)
         | Command::Drive(_)
         | Command::Document(Task::Get { .. })
         | Command::Document(Task::Undo { .. })

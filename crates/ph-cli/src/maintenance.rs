@@ -64,11 +64,16 @@ pub async fn online(server: &Server, command: &Command) -> Result<Option<Value>>
         Command::Doctor => "check",
         Command::Compact => "compact",
         Command::Rebuild => "rebuild",
+        Command::Workflow(_) => "vault-rotation",
         Command::Processors(command) => return command.online(server).await.map(Some),
         _ => return Ok(None),
     };
     let run = follow(&server.admin()?, kind).await?;
-    report(command, maintenance::finished(&run)?).map(Some)
+    let found = maintenance::finished(&run)?;
+    if let Command::Workflow(_) = command {
+        return Ok(Some(json!({"rotated":found,"store":server.name()})));
+    }
+    report(command, found).map(Some)
 }
 
 fn report(command: &Command, found: Value) -> Result<Value> {

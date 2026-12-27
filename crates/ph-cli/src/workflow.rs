@@ -1,4 +1,4 @@
-//! Maintenance of the workflow data of a stopped server.
+//! Maintenance of the workflow data of a server.
 use anyhow::Result;
 use clap::Subcommand;
 use ph_runtime::Config;
@@ -13,7 +13,8 @@ pub enum Command {
 }
 #[derive(Subcommand)]
 pub enum Secrets {
-    /// Replace the master key of a stopped server and encrypt every value again.
+    /// Replace the master key and encrypt every value again. A running server
+    /// needs the new key in PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY.
     Rotate,
 }
 impl Command {

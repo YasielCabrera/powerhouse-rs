@@ -5,7 +5,7 @@
   """
   type MaintenanceRun {
     id: String!
-    "check, compact or rebuild."
+    "check, compact, rebuild or vault-rotation."
     kind: String!
     "running, done, cancelled or failed."
     state: String!
@@ -26,7 +26,7 @@
   extend type Mutation {
     """
     Starts work on the whole store and answers at once; poll maintenance. The
-    kinds are check, compact and rebuild. If the same kind runs already, this
+    kinds are check, compact, rebuild and vault-rotation. If the same kind runs already, this
     answers with that run. It is refused while another kind runs.
     """
     startMaintenance(kind: String!): MaintenanceRun!

@@ -168,8 +168,8 @@ enum Command {
     /// Manage the app DID, local wallet and signed Renown credentials.
     #[command(subcommand, args = shared::identity())]
     Identity(identity::Command),
-    /// Maintain the workflow data of a stopped server.
-    #[command(subcommand, args = uses(shared::STORE))]
+    /// Maintain the workflow data of a server.
+    #[command(subcommand, args = uses(shared::ONLINE_STORE))]
     Workflow(workflow::Command),
     /// Compile the models of this project and write them as an npm package.
     Build(guest::Build),

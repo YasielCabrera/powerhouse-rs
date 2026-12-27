@@ -7,7 +7,7 @@ use ph_connect::Bundle;
 use ph_connect::{Catalog, Published};
 use ph_extensions::{Background, Output, PackageHost};
 use ph_runtime::Runtime;
-use ph_secrets::{MASTER_ENV, MasterKey, Value, Vault};
+use ph_secrets::{MASTER_ENV, MasterKey, NEW_MASTER_ENV, Value, Vault};
 use ph_workflow::oauth::ClientSource;
 use std::{collections::BTreeMap, env::VarError, ffi::OsString, sync::Arc, time::Duration};
 
@@ -264,6 +264,8 @@ impl Place {
             let node = &runtime.config;
             return Vault::load(store, node.local_keys(), node.memory).await;
         }
-        Vault::open(store, self.master_key()?).await
+        let next = self.variables.text(NEW_MASTER_ENV).map(Value::new);
+        let next = next.map(|key| MasterKey::from_hex(key.expose()).context(NEW_MASTER_ENV));
+        Vault::open_with(store, self.master_key()?, next.transpose()?).await
     }
 }

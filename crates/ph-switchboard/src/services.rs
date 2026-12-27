@@ -794,6 +794,9 @@ impl Installation {
             Box::new(maintenance::Rebuild {
                 reactor: reactor.clone(),
             }),
+            Box::new(maintenance::VaultRotation {
+                vault: vault.clone(),
+            }),
         ];
         let upkeep = maintenance::Service::new(reactor.clone(), kinds);
         // Another server with this store can have a graph that starts it.
