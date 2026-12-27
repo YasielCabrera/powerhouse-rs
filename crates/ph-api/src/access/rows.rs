@@ -11,25 +11,36 @@ use ph_identity::{Authorization, DocumentPermissions};
 use ph_reactor::{LastUsed, Reactor};
 use ph_store::{AtOnce, Store};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard},
 };
 
+/// The permissions of one document. `None` for a document without any.
+type Row = Option<DocumentPermissions>;
+
+struct State {
+    kept: LastUsed<Row>,
+    /// What the rows were that a commit changes now. They count until all of
+    /// its changes count, so no decision sees only a part of them.
+    changing: BTreeMap<String, Row>,
+}
 pub(super) struct Rows {
     store: Arc<dyn Store>,
-    /// `None` is a document without permissions.
-    kept: Mutex<LastUsed<Option<DocumentPermissions>>>,
+    state: Mutex<State>,
 }
 impl Rows {
     pub fn new(reactor: &Reactor) -> Option<Self> {
         let limit = reactor.access_cache()?;
         Some(Self {
             store: reactor.store().clone(),
-            kept: Mutex::new(LastUsed::new(limit)),
+            state: Mutex::new(State {
+                kept: LastUsed::new(limit),
+                changing: BTreeMap::new(),
+            }),
         })
     }
-    fn kept(&self) -> Result<MutexGuard<'_, LastUsed<Option<DocumentPermissions>>>> {
-        self.kept.lock().map_err(unavailable)
+    fn state(&self) -> Result<MutexGuard<'_, State>> {
+        self.state.lock().map_err(unavailable)
     }
     fn now(&self) -> Result<&dyn AtOnce> {
         let store = self.store.at_once();
@@ -40,12 +51,17 @@ impl Rows {
     pub fn with(&self, rules: &Authorization, ids: &BTreeSet<&str>) -> Result<Authorization> {
         let mut found = rules.rules();
         // Nobody changes a row between the read and the insertion, because a
-        // change comes here after its commit.
-        let mut kept = self.kept()?;
+        // change comes here before and after its commit.
+        let mut state = self.state()?;
+        let State { kept, changing } = &mut *state;
         let mut missing = vec![];
         for id in ids {
             if let Some(row) = rules.permissions(id) {
                 found.set_permissions(id, Some(row.clone()));
+                continue;
+            }
+            if let Some(row) = changing.get(*id) {
+                found.set_permissions(id, row.clone());
                 continue;
             }
             match kept.get(id) {
@@ -63,22 +79,32 @@ impl Rows {
                     next = rows.next();
                 }
                 let row = row.map(|row| serde_json::from_value(row.value)).transpose();
-                let row: Option<DocumentPermissions> = row.with_context(|| invalid(id))?;
+                let row: Row = row.with_context(|| invalid(id))?;
                 kept.insert(id, row.clone(), size(row.as_ref()));
                 found.set_permissions(id, row);
             }
         }
         Ok(found)
     }
-    /// A change of this row is in the store.
-    pub fn set(&self, id: &str, row: Option<DocumentPermissions>) -> Result<()> {
+    /// A commit is about to change the rows that were like this. Call `set` or
+    /// `clear` after it.
+    pub fn begin(&self, rows: BTreeMap<String, Row>) -> Result<()> {
+        self.state()?.changing = rows;
+        Ok(())
+    }
+    /// The change of this row alone is in the store.
+    pub fn set(&self, id: &str, row: Row) -> Result<()> {
         let size = size(row.as_ref());
-        self.kept()?.insert(id, row, size);
+        let mut state = self.state()?;
+        state.changing.clear();
+        state.kept.insert(id, row, size);
         Ok(())
     }
     /// Any row can be different in the store.
     pub fn clear(&self) -> Result<()> {
-        self.kept()?.clear();
+        let mut state = self.state()?;
+        state.changing.clear();
+        state.kept.clear();
         Ok(())
     }
     /// Give `each` the stored permissions of all documents, one page at a time.
