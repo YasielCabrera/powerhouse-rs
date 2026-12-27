@@ -270,6 +270,11 @@ impl Service {
         created: Option<String>,
     ) -> Result<Upload> {
         let (mut rev, mut pending) = self.pending(user, id).await?;
+        if pending.direct {
+            // This server sees the bytes now, so they count only once.
+            pending.direct = false;
+            rev = self.prolong(&mut pending, rev).await?;
+        }
         let mut left = self.time_left(&pending.reservation).await?;
         let mut room = self.room(user).await?;
         let size = pending.reservation.options.size_bytes;
