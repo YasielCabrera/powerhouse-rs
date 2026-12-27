@@ -125,10 +125,11 @@ async function copyDocument(store, { id, type }, call) {
     const rows = [...scopes.values()].flatMap(effective);
     if (rows.some((row) => !after.has(row.opId)))
       throw Error("The new store refused a part of its history.");
-    // A document that was edited in both versions has a merged state.
+    // A document that was edited in both versions has a merged state. An
+    // earlier version left some hashes empty.
     if (
       after.size === rows.length &&
-      rows.some((row) => after.get(row.opId) !== row.hash)
+      rows.some((row) => ![row.hash, ""].includes(after.get(row.opId)))
     )
       return false;
   }

@@ -222,7 +222,7 @@ impl Document {
             rows.len() > part.hashes.len()
                 || rows
                     .iter()
-                    .all(|op| part.hashes.get(&op.id) == Some(&op.hash)),
+                    .all(|op| op.lacks_hash() || part.hashes.get(&op.id) == Some(&op.hash)),
             "it differs from the original after the replay"
         );
         result.operations += part.hashes.len();

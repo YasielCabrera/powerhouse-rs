@@ -188,6 +188,10 @@ fn a_refused_upgrade_changes_no_later_decision() -> Result<()> {
     let p = lab.derive()?;
     assert_eq!(denied(&p), ["UPGRADE_DOCUMENT", "after"]);
     assert_eq!(entries(&p), "v1 1:one 1:before #0");
+    // Only the refused row of this scope has the hash of the state that stands.
+    let rows = p.rows.iter().filter(|row| row.action.scope == DOCUMENT);
+    let hashes: Vec<_> = rows.map(|row| row.hash.as_str()).collect();
+    assert_eq!(hashes, ["", "", "xY7c9LTQetDEgrquYl+LpCjZufE="]);
     // Nor does it keep the document from a checkpoint.
     assert!(lab.checkpoint(&p)?.is_some());
     Ok(())
