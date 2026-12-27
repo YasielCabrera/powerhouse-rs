@@ -120,7 +120,7 @@ impl Upgrade {
         if !api.host.trust.allows_page(&headers) {
             return denial(StatusCode::FORBIDDEN, "FORBIDDEN");
         }
-        if api.schema(route).is_err() {
+        if !api.has_route(route) {
             return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
         };
         let header = match resolve(&api, &headers).await {

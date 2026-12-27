@@ -328,7 +328,9 @@ async fn graph_explorer(
     State(api): State<Api>,
     Path(route): Path<String>,
 ) -> Result<Response, StatusCode> {
-    api.schema(&route).map_err(|_| StatusCode::NOT_FOUND)?;
+    api.has_route(&route)
+        .then_some(())
+        .ok_or(StatusCode::NOT_FOUND)?;
     Ok(render(&api.host.prefix, &format!("/{route}")))
 }
 async fn sdl(State(api): State<Api>, Path(route): Path<String>, headers: HeaderMap) -> Response {

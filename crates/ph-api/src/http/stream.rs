@@ -359,7 +359,7 @@ async fn stream(
         Ok(i) => i,
         Err(response) => return response,
     };
-    if api.schema(route).is_err() {
+    if !api.has_route(route) {
         return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
     };
     let connection = Connection {
