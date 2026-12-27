@@ -99,9 +99,45 @@ impl ErrorReports {
         #[cfg(feature = "native")]
         let valid = self.dsn.parse::<sentry::types::Dsn>().is_ok();
         #[cfg(not(feature = "native"))]
-        let valid = url::Url::parse(&self.dsn)
-            .is_ok_and(|url| url.has_host() && !url.username().is_empty());
+        let valid = Dsn::parse(&self.dsn).is_some();
         ensure!(valid, "SENTRY_DSN is not a valid address");
         Ok(())
+    }
+    #[cfg(feature = "json")]
+    pub(crate) fn address(&self) -> Result<Dsn> {
+        use anyhow::Context;
+        Dsn::parse(&self.dsn).context("SENTRY_DSN is not a valid address")
+    }
+}
+
+/// The parts of a DSN, `https://<key>@<server>/<project>`.
+#[cfg(any(feature = "json", not(feature = "native")))]
+pub(crate) struct Dsn {
+    #[cfg_attr(not(feature = "json"), expect(dead_code))]
+    pub key: String,
+    #[cfg_attr(not(feature = "json"), expect(dead_code))]
+    pub envelopes: url::Url,
+}
+#[cfg(any(feature = "json", not(feature = "native")))]
+impl Dsn {
+    fn parse(text: &str) -> Option<Self> {
+        let mut url = url::Url::parse(text).ok()?;
+        let key = url.username().to_owned();
+        let path = url.path().trim_end_matches('/').to_owned();
+        let (folder, project) = path.rsplit_once('/')?;
+        let valid = matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && !key.is_empty()
+            && !project.is_empty();
+        if !valid {
+            return None;
+        }
+        url.set_path(&format!("{folder}/api/{project}/envelope/"));
+        url.set_query(None);
+        url.set_fragment(None);
+        url.set_username("").ok()?;
+        url.set_password(None).ok()?;
+        let envelopes = url;
+        Some(Self { key, envelopes })
     }
 }

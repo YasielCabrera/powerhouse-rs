@@ -861,8 +861,8 @@ fn a_worker_refuses_what_would_break_a_promise() {
             "authorization.offlineCredentials",
         ),
         (
-            json!({"telemetry": {}, "errorReports": {"dsn": "x"}}),
-            "errorReports",
+            json!({"server": {"metricsAddress": "127.0.0.1:9464"}}),
+            "server.metricsAddress",
         ),
     ] {
         let error = worker(settings).err().map(|e| e.to_string());
@@ -941,6 +941,31 @@ fn text_bindings_of_a_worker_win_over_its_settings() -> Result<()> {
     );
     let open = json!({"authorization": {"policy": "OPEN"}});
     assert_eq!(missing(open), Some(vec!["PH_SWITCHBOARD_PUBLIC_URL"]));
+    Ok(())
+}
+
+#[test]
+fn a_worker_reads_the_address_of_its_reports_from_bindings() -> Result<()> {
+    let settings = json!({
+        "server": {"publicUrl": "https://docs.example.org"},
+        "telemetry": {"endpoint": "https://collector.example.org", "intervalMs": 5000},
+    });
+    let read = |name: &str| match name {
+        "SENTRY_DSN" => Some(" https://key@errors.example.org/1\n".to_owned()),
+        "SENTRY_ENV" => Some(String::new()),
+        "OTEL_SERVICE_NAME" => Some("team".into()),
+        _ => None,
+    };
+    let config = Config::for_worker(&settings.to_string(), read)?.config;
+    let telemetry = config.telemetry.context("telemetry")?;
+    assert_eq!(telemetry.endpoint, "https://collector.example.org");
+    assert_eq!(
+        (telemetry.interval_ms, &*telemetry.service_name),
+        (5000, "team")
+    );
+    let reports = config.error_reports.context("reports")?;
+    assert_eq!(reports.dsn, "https://key@errors.example.org/1");
+    assert_eq!(reports.environment, None);
     Ok(())
 }
 

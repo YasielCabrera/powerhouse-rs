@@ -85,6 +85,7 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
         .with_context(|| format!("failed to create {result}"))?;
     let telemetry = sb.app.telemetry.as_ref().context("telemetry")?;
     telemetry
+        .record()
         .sample(sb.app.runtime.reactor(), &sb.app.processors, None)
         .await?;
     telemetry.flush().await?;
@@ -597,7 +598,10 @@ async fn a_dashboard_for_typescript_finds_the_same_metrics_and_labels() -> Resul
     let telemetry = sb.app.telemetry.as_ref().context("telemetry")?;
     let reactor = sb.app.runtime.reactor();
     let sample = async || -> Result<_> {
-        telemetry.sample(reactor, &sb.app.processors, None).await?;
+        telemetry
+            .record()
+            .sample(reactor, &sb.app.processors, None)
+            .await?;
         telemetry.flush().await?;
         exported(&log)
     };

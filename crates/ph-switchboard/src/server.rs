@@ -317,18 +317,14 @@ impl Builder {
             let workflows = composition.workflow_engine.clone();
             let sampler = t.sampler(runtime.reactor().clone(), runners, workflows);
             composition.own_tasks.push(Arc::new(sampler));
-            let exporter = t.clone();
+            let exporter = t.record().clone();
             composition.router =
                 composition
                     .router
                     .layer(middleware::from_fn(move |req: Request, next: Next| {
                         let exporter = exporter.clone();
                         async move {
-                            let method = req.method().clone();
-                            let mut headers = axum::http::HeaderMap::new();
-                            if let Some(parent) = req.headers().get("traceparent") {
-                                headers.insert("traceparent", parent.clone());
-                            }
+                            let (method, headers) = crate::reports::origin(&req);
                             exporter.request(&method, &headers, next.run(req)).await
                         }
                     }));

@@ -11,7 +11,9 @@ use crate::{
     place::{Code, Parts, Place},
     plugins::{Hook, Pipeline, Plugin},
     provision::{self, Provision},
-    remotes, renown, uploads, workflows,
+    remotes, renown,
+    reports::{self, Reports},
+    uploads, workflows,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -84,10 +86,12 @@ impl Services<'_> {
             step_limit,
             large,
             recovery,
+            reports,
+            notice,
             setup,
         } = parts;
         ensure!(
-            config.telemetry.is_none() && config.error_reports.is_none(),
+            reports.is_some() || (config.telemetry.is_none() && config.error_reports.is_none()),
             "this host cannot send metrics, traces and error reports. Remove telemetry and errorReports from its settings"
         );
         ensure!(
@@ -118,6 +122,8 @@ impl Services<'_> {
             step_limit,
             large,
             recovery,
+            reports: reports.clone(),
+            notice,
             connects: true,
             #[cfg(feature = "native")]
             files: false,
@@ -128,9 +134,15 @@ impl Services<'_> {
                 timeout: config.server.answer_time(),
                 ..Default::default()
             },
+            metrics: reports.as_ref().and_then(Reports::counts),
             ..Default::default()
         };
-        Box::pin(installation.embed(config, runtime, &[], place)).await
+        let mut services = Box::pin(installation.embed(config, runtime, &[], place)).await?;
+        if let Some(reports) = reports {
+            let engine = services.workflow_engine.clone();
+            services.router = reports.follow(services.router, runtime.reactor(), engine);
+        }
+        Ok(services)
     }
 }
 #[derive(Default)]
@@ -311,6 +323,7 @@ impl Installation {
             )?));
         }
         host.trust = config.trust()?;
+        host.notice = place.notice.take();
         host.prefix = config.server.prefix.clone();
         host.sync_url = config.server.sync_url.clone();
         host.tokens = ph_identity::TokenRules {
@@ -924,6 +937,7 @@ impl Installation {
                 workflows: workflow_engine.clone(),
                 token: metrics::Token::read(&config.server, &place.variables)?,
                 counts: self.metrics,
+                numbers: place.reports.as_ref().map(Reports::numbers),
                 console: answers,
             };
             let (complete, scrape) = metrics::mount(router, sources);
@@ -1014,6 +1028,9 @@ impl Installation {
             router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
                 requests.clone().answer(req, next)
             }));
+        }
+        if place.reports.is_some() {
+            router = router.layer(middleware::from_fn(reports::name_route));
         }
         router = host.trust.protect(router);
         if !config.server.prefix.is_empty() {

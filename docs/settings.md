@@ -531,28 +531,28 @@ The gateway to a language model. It is off without this object. See [additional 
 
 ### `telemetry`
 
-Send metrics and traces to an OpenTelemetry collector. It is off without this object. See [metrics, traces and error reports](operations.md#metrics-traces-and-error-reports). In a Worker: Refused: a Worker sends none yet. Read its log on the platform.
+Send metrics and traces to an OpenTelemetry collector. It is off without this object. See [metrics, traces and error reports](operations.md#metrics-traces-and-error-reports).
 
 | Setting | Value | Default | In a Worker | Purpose |
 | --- | --- | --- | --- | --- |
-| `telemetry.endpoint` | text | `"http://127.0.0.1:4318"` | Refused: a Worker sends none yet. Read its log on the platform | Collector base URL. Per-signal OTLP paths are appended here. |
-| `telemetry.tracesEndpoint` | text |  | Refused: a Worker sends none yet. Read its log on the platform | The full URL for traces, if they go to another collector. |
-| `telemetry.metrics` | `true` or `false` | `true` | Refused: a Worker sends none yet. Read its log on the platform | False sends traces only. |
-| `telemetry.serviceName` | text | `"powerhouse-rs"` | Refused: a Worker sends none yet. Read its log on the platform | The name of this server in the exported data. |
-| `telemetry.intervalMs` | number | `15000` | Refused: a Worker sends none yet. Read its log on the platform | The time between two exports of metrics. |
-| `telemetry.timeoutMs` | number | `3000` | Refused: a Worker sends none yet. Read its log on the platform | The time for one export. |
-| `telemetry.sampleRatio` | number | `1.0` | Refused: a Worker sends none yet. Read its log on the platform | The part of the traces to send, from 0 to 1. |
-| `telemetry.attributes` | text by name |  | Refused: a Worker sends none yet. Read its log on the platform | Describe this server in all exported data, such as `tenant.id`. |
+| `telemetry.endpoint` | text | `"http://127.0.0.1:4318"` | Works | Collector base URL. Per-signal OTLP paths are appended here. |
+| `telemetry.tracesEndpoint` | text |  | Works | The full URL for traces, if they go to another collector. |
+| `telemetry.metrics` | `true` or `false` | `true` | Works | False sends traces only. |
+| `telemetry.serviceName` | text | `"powerhouse-rs"` | Works | The name of this server in the exported data. |
+| `telemetry.intervalMs` | number | `15000` | Works | The time between two exports of metrics. |
+| `telemetry.timeoutMs` | number | `3000` | Works | The time for one export. |
+| `telemetry.sampleRatio` | number | `1.0` | Works | The part of the traces to send, from 0 to 1. |
+| `telemetry.attributes` | text by name |  | Works | Describe this server in all exported data, such as `tenant.id`. |
 
 ### `errorReports`
 
-Report failures to a service that understands the Sentry protocol. See [metrics, traces and error reports](operations.md#metrics-traces-and-error-reports). In a Worker: Refused: a Worker sends none yet. Read its log on the platform.
+Report failures to a service that understands the Sentry protocol. See [metrics, traces and error reports](operations.md#metrics-traces-and-error-reports).
 
 | Setting | Value | Default | In a Worker | Purpose |
 | --- | --- | --- | --- | --- |
-| `errorReports.dsn` | text |  | Refused: a Worker sends none yet. Read its log on the platform | Where to send events. It has a key, so do not log it. |
-| `errorReports.environment` | text |  | Refused: a Worker sends none yet. Read its log on the platform | The environment in each report, such as `production`. |
-| `errorReports.release` | text |  | Refused: a Worker sends none yet. Read its log on the platform | The release in each report. |
+| `errorReports.dsn` | text |  | Works | Where to send events. It has a key, so do not log it. |
+| `errorReports.environment` | text |  | Works | The environment in each report, such as `production`. |
+| `errorReports.release` | text |  | Works | The release in each report. |
 
 ### `hostPlugins`
 

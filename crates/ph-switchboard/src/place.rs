@@ -73,6 +73,11 @@ pub struct Parts<'a> {
     /// Nobody can remove an erased document from that, so the answer about the
     /// erasure tells when it ends.
     pub recovery: Option<Duration>,
+    /// Sends the metrics, traces and error reports of the settings. The host
+    /// also gives its observer to the runtime.
+    pub reports: Option<crate::Reports>,
+    /// One more line for `/ready`, which answers 200 with it.
+    pub notice: Option<ph_api::Notice>,
     pub(crate) setup: Vec<Setup>,
 }
 impl<'a> Parts<'a> {
@@ -88,6 +93,8 @@ impl<'a> Parts<'a> {
             step_limit: None,
             large: None,
             recovery: None,
+            reports: None,
+            notice: None,
             setup: vec![],
         }
     }
@@ -120,6 +127,8 @@ pub(crate) struct Place {
     pub step_limit: Option<Duration>,
     pub large: Option<ph_api::Large>,
     pub recovery: Option<Duration>,
+    pub reports: Option<crate::Reports>,
+    pub notice: Option<ph_api::Notice>,
     /// Whether the server connects the drives on other servers. A desktop app
     /// has its own way.
     pub connects: bool,
@@ -146,6 +155,8 @@ impl Place {
             step_limit: None,
             large: None,
             recovery: None,
+            reports: None,
+            notice: None,
             connects: true,
             files: true,
         }

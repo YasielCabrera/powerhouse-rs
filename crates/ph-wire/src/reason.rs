@@ -1,6 +1,7 @@
 //! Error texts for a log or a status, which more people read than the data.
 
 const LONGEST: usize = 500;
+const LONGEST_ENTRY: usize = 8_000;
 /// Serde quotes the value that it refused after these words.
 const VALUES: &[&str] = &[
     "string",
@@ -30,10 +31,17 @@ pub fn reason(error: &anyhow::Error) -> String {
 /// Remove what an operator does not need for the diagnosis: users, queries and
 /// fragments of URLs, tokens, refused JSON values and the text of a reducer.
 pub fn redact(text: &str) -> String {
+    clean(text, LONGEST, false)
+}
+/// The same for an entry of a log. It can be longer and have several lines.
+pub fn redact_entry(text: &str) -> String {
+    clean(text, LONGEST_ENTRY, true)
+}
+fn clean(text: &str, longest: usize, lines: bool) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(next) = rest.chars().next() {
-        if out.len() >= LONGEST {
+        if out.len() >= longest {
             out.push('…');
             break;
         }
@@ -42,7 +50,8 @@ pub fn redact(text: &str) -> String {
             rest = after;
             continue;
         }
-        out.push(if next.is_control() { ' ' } else { next });
+        let kept = !next.is_control() || lines && next == '\n';
+        out.push(if kept { next } else { ' ' });
         rest = &rest[next.len_utf8()..];
     }
     out
@@ -153,7 +162,7 @@ fn public(address: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    use super::{redact, redact_entry};
 
     #[test]
     fn a_reason_keeps_the_cause_and_loses_the_secrets() {
@@ -204,5 +213,10 @@ mod tests {
         }
         let long = redact(&"é ".repeat(1000));
         assert!(long.len() < 520 && long.ends_with('…'));
+        let entry = redact_entry(&format!(
+            "two\nlines\t{}Bearer abc.def-1",
+            "é ".repeat(1000)
+        ));
+        assert!(entry.starts_with("two\nlines é") && entry.ends_with("é Bearer …"));
     }
 }

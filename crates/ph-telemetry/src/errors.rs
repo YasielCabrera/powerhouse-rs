@@ -2,7 +2,10 @@
 //! server has its own client. An event says where something failed, never
 //! why: the text of an error can hold a token or a part of a document. The
 //! log has that text beside the ID of the event.
-use crate::ErrorReports;
+use crate::{
+    ErrorReports,
+    report::{Report, Window, source},
+};
 use anyhow::{Context, Result};
 use ph_reactor::{Failure, Observation, Observer};
 use sentry::{
@@ -11,49 +14,14 @@ use sentry::{
     transports::DefaultTransportFactory,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
     io::Write,
     panic::PanicHookInfo,
     sync::{Arc, Mutex, Once, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-/// A failure that repeats must not fill the quota of the service, or keep
-/// another failure from being reported.
-const PER_MINUTE: u32 = 60;
-const SAME_PER_MINUTE: u32 = 10;
 const FLUSH: Duration = Duration::from_secs(3);
 
-struct Window {
-    since: Instant,
-    sent: u32,
-    /// By the names in the event.
-    same: HashMap<BTreeMap<String, String>, u32>,
-}
-impl Window {
-    fn new() -> Self {
-        Self {
-            since: Instant::now(),
-            sent: 0,
-            same: HashMap::new(),
-        }
-    }
-    fn admit(&mut self, names: &BTreeMap<String, String>) -> bool {
-        if self.since.elapsed() >= Duration::from_secs(60) {
-            *self = Self::new();
-        }
-        if self.sent == PER_MINUTE {
-            return false;
-        }
-        let same = self.same.entry(names.clone()).or_default();
-        if *same == SAME_PER_MINUTE {
-            return false;
-        }
-        *same += 1;
-        self.sent += 1;
-        true
-    }
-}
 #[derive(Clone)]
 pub struct Reporter(Arc<Inner>);
 struct Inner {
@@ -101,7 +69,10 @@ impl Reporter {
     }
     /// The server could not start.
     pub fn start_failed(&self) {
-        if let Some(id) = self.0.send("The server did not start", "start", &[]) {
+        if let Some(id) = self
+            .0
+            .send(Report::new("The server did not start", "start", &[]))
+        {
             tracing::error!("error report {} describes this start", id.simple());
         }
     }
@@ -119,22 +90,18 @@ impl Reporter {
     }
 }
 impl Inner {
-    fn send(&self, message: &str, kind: &'static str, tags: &[(&str, &str)]) -> Option<Uuid> {
-        let mut names = BTreeMap::from([("kind".to_owned(), kind.to_owned())]);
-        names.extend(tags.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+    fn send(&self, report: Report) -> Option<Uuid> {
         let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.client.is_enabled() || !window.admit(&names) {
+        if !self.client.is_enabled() || !window.admit(&report.names) {
             return None;
         }
         drop(window);
-        // Events with the same names are one issue.
-        let group: Vec<_> = names.values().cloned().map(Into::into).collect();
         let id = self.hub.capture_event(Event {
             level: Level::Error,
-            message: Some(message.to_owned()),
+            message: Some(report.message.clone()),
             logger: Some("powerhouse".into()),
-            fingerprint: group.into(),
-            tags: names,
+            fingerprint: report.group().map(Into::into).collect(),
+            tags: report.names,
             ..Default::default()
         });
         Some(id)
@@ -145,29 +112,7 @@ impl Observer for Reporter {
         let Observation::Failure(failure) = event else {
             return;
         };
-        let id = match failure {
-            Failure::Resolver {
-                graph,
-                package,
-                parent,
-                field,
-            } => {
-                let mut tags = vec![("subgraph", graph), ("type", parent), ("field", field)];
-                tags.extend(package.map(|name| ("package", name)));
-                let message = format!("The resolver of {parent}.{field} failed");
-                self.0.send(&message, "resolver", &tags)
-            }
-            Failure::Route { package } => {
-                let message = format!("An HTTP route of {package} failed");
-                self.0.send(&message, "route", &[("package", package)])
-            }
-            Failure::Worker { package, part } => {
-                let message = format!("A worker of {package} ended unexpectedly");
-                let tags = [("package", package), ("part", part)];
-                self.0.send(&message, "worker", &tags)
-            }
-            _ => None,
-        };
+        let id = Report::of(&failure).and_then(|report| self.0.send(report));
         if let Some(id) = id {
             tracing::warn!("error report {} describes: {failure:?}", id.simple());
         }
@@ -188,8 +133,7 @@ fn watch_panics() {
             // `try_lock`, because the panic can come from inside a report.
             if let Ok(live) = LIVE.try_lock() {
                 for reporter in live.iter().filter_map(Weak::upgrade) {
-                    let tags = [("place", place.as_str())];
-                    if let Some(id) = reporter.send("The server panicked", "panic", &tags) {
+                    if let Some(id) = reporter.send(Report::panic(&place)) {
                         // Not the log: it can be the code that panicked.
                         let line = format!("error report {} describes this panic", id.simple());
                         let _ = writeln!(std::io::stderr(), "{line}");
@@ -199,48 +143,11 @@ fn watch_panics() {
         }));
     });
 }
-/// A source path without the folders of the machine that built the server.
-fn source(path: &str) -> String {
-    let path = path.replace('\\', "/");
-    for folder in ["/registry/src/", "/checkouts/", "/crates/"] {
-        if let Some((_, rest)) = path.split_once(folder) {
-            return rest.to_owned();
-        }
-    }
-    if path.starts_with('/') || path.contains(':') {
-        return path.rsplit('/').next().unwrap_or_default().to_owned();
-    }
-    path
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_source_path_has_no_folder_of_a_person() {
-        for (path, expected) in [
-            ("crates/ph-api/src/http.rs", "crates/ph-api/src/http.rs"),
-            ("/home/a/work/crates/ph-api/src/lib.rs", "ph-api/src/lib.rs"),
-            (
-                "/home/a/.cargo/registry/src/index-1/tokio-1/src/lib.rs",
-                "index-1/tokio-1/src/lib.rs",
-            ),
-            (r"C:\Users\a\work\main.rs", "main.rs"),
-            ("/home/a/main.rs", "main.rs"),
-        ] {
-            assert_eq!(source(path), expected);
-        }
-    }
-    #[test]
-    fn a_failure_that_repeats_leaves_room_for_others() {
-        let mut window = Window::new();
-        let mut admit = |name: String| window.admit(&BTreeMap::from([("field".into(), name)]));
-        let first = (0..100).filter(|_| admit("first".into())).count();
-        assert_eq!(first, SAME_PER_MINUTE as usize);
-        let others = (0..100).filter(|n| admit(n.to_string())).count();
-        assert_eq!(first + others, PER_MINUTE as usize);
-    }
     #[test]
     fn a_wrong_address_does_not_show_its_key() {
         let options = ErrorReports {
