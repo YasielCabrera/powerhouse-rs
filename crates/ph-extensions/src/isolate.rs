@@ -25,8 +25,9 @@ use ph_store::{Commit, Store};
 use places::{Places, Stay, Usage};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -81,12 +82,25 @@ impl std::fmt::Display for StartsLater {
 }
 impl std::error::Error for StartsLater {}
 
+/// The export did not start a moment ago, and gets its next try later.
+#[derive(Debug)]
+pub struct TriesLater(pub String);
+impl std::fmt::Display for TriesLater {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}. The server tries it again later", self.0)
+    }
+}
+impl std::error::Error for TriesLater {}
+
 /// A [`PackageHost`] on [`Isolates`]. All exports of a server share it.
 pub struct IsolateHost {
     isolates: Arc<dyn Isolates>,
     places: Arc<Places>,
     store: Arc<dyn Store>,
     ready: AtomicBool,
+    /// How often this host has started each piece. A step can still run in an
+    /// isolate of an earlier start, so the next start must not take that one.
+    pieces: std::sync::Mutex<HashMap<String, u64>>,
 }
 impl IsolateHost {
     /// `store` keeps the description of each export.
@@ -96,6 +110,7 @@ impl IsolateHost {
             store,
             places: Places::new(),
             ready: AtomicBool::new(false),
+            pieces: Default::default(),
         })
     }
     /// Isolates can run from now on. Before that, an export starts only with
@@ -103,6 +118,16 @@ impl IsolateHost {
     /// [`StartsLater`].
     pub fn begin(&self) {
         self.ready.store(true, Ordering::Release);
+    }
+    /// The first generation of the isolates of an export.
+    fn generation(&self, kind: &str, code: &IsolateCode) -> u64 {
+        if kind != "piece" {
+            return 0;
+        }
+        let mut pieces = self.pieces.lock().unwrap_or_else(PoisonError::into_inner);
+        let starts = pieces.entry(code.identity().to_owned()).or_default();
+        *starts += 1;
+        (*starts - 1) << 32
     }
 }
 #[async_trait]
@@ -141,8 +166,8 @@ impl PackageHost for IsolateHost {
         }
         let mut running = Running {
             slot: 0,
+            generation: Arc::new(AtomicU64::new(self.generation(own.kind(), &code))),
             code: Arc::new(code),
-            generation: Default::default(),
             isolates: self.isolates.clone(),
             store: store.clone(),
             usage: Arc::new(Usage::new(self.places.clone())),
@@ -161,7 +186,7 @@ impl PackageHost for IsolateHost {
             // Without this, a package that cannot start would wait for its next
             // try after each sleep of the server, and hold up its other parts.
             Known::Failed { error, until, .. } if millis(SystemTime::now()) < until => {
-                bail!("{error}. The server tries it again later");
+                return Err(TriesLater(error).into());
             }
             Known::Failed { .. } | Known::Nothing => {}
         }
@@ -264,7 +289,7 @@ impl Running {
         Self {
             slot,
             code: self.code.clone(),
-            generation: Default::default(),
+            generation: Arc::new(AtomicU64::new(self.generation.load(Ordering::Relaxed))),
             isolates: self.isolates.clone(),
             store: self.store.clone(),
             usage: Arc::new(self.usage.beside()),

@@ -1,9 +1,12 @@
 //! The isolates of a workflow piece. Each works on one call at a time, as a
 //! process of Node does. A call that does not end takes its isolate with it,
 //! and that must not cost another workflow its call.
-use super::{Connection, Running, places::Stay};
+use super::{
+    Connection, Running,
+    places::{HOOKS, STEPS, Stay, TURN},
+};
 use crate::{
-    CallScope, Code, HttpReply, PieceProcess, Result, Value,
+    CallScope, Code, Crowded, HttpReply, PieceProcess, Result, Value,
     host::ByteStream,
     link::{Export, Scope},
 };
@@ -32,7 +35,7 @@ struct State {
     ends: Option<Instant>,
 }
 struct Pool {
-    /// As many as pieces can work at once. One starts with its first call.
+    /// As many as calls can work at once. One starts with its first call.
     slots: Vec<Arc<Running>>,
     state: Mutex<State>,
 }
@@ -46,7 +49,7 @@ pub(super) struct Piece(Arc<Pool>);
 impl Piece {
     /// `first` can run already.
     pub fn new(first: Running) -> Self {
-        let others = (1..super::places::PIECES).map(|slot| first.beside(slot));
+        let others = (1..STEPS + HOOKS).map(|slot| first.beside(slot));
         let mut slots: Vec<_> = others.map(Arc::new).collect();
         slots.insert(0, Arc::new(first));
         let state = State {
@@ -64,14 +67,16 @@ impl Piece {
     fn closing(&self) -> &CancellationToken {
         &self.first().closing
     }
-    async fn take(&self) -> Result<Reserved> {
+    /// `step` tells if a workflow waits, and has time.
+    async fn take(&self, step: bool) -> Result<Reserved> {
+        ensure!(!self.closing().is_cancelled(), "extension has retired");
         tokio::select! {
-            reserved = Box::pin(self.wait()) => reserved,
+            reserved = Box::pin(self.wait(step)) => reserved,
             () = self.closing().cancelled() => bail!("extension has retired"),
         }
     }
-    async fn wait(&self) -> Result<Reserved> {
-        let turn = self.first().usage.piece().await?;
+    async fn wait(&self, step: bool) -> Result<Reserved> {
+        let turn = self.first().usage.piece(step).await?;
         let ends = self.0.state().ends;
         if let Some(ends) = ends {
             ph_rt::time::sleep(ends.saturating_duration_since(Instant::now())).await;
@@ -132,10 +137,9 @@ impl Code for Piece {
             Some(process) => process,
             // Somebody waits for it, for example the editor.
             None => {
-                let reserved = ph_rt::time::timeout(super::places::TURN, self.reserve()).await;
-                reserved.ok().context(ph_api::Consequence(
-                    "other workflow pieces work already, and none ended in time".into(),
-                ))??
+                let reserved = ph_rt::time::timeout(TURN, self.take(false)).await;
+                let reason = ph_api::Consequence(Crowded.to_string());
+                PieceProcess::new(reserved.ok().context(reason).context(Crowded)??)
             }
         };
         let reserved = process.get::<Reserved>();
@@ -164,8 +168,7 @@ impl Code for Piece {
         bail!("a workflow piece has no subscriptions")
     }
     async fn reserve(&self) -> Result<PieceProcess> {
-        ensure!(!self.closing().is_cancelled(), "extension has retired");
-        Ok(PieceProcess::new(self.take().await?))
+        Ok(PieceProcess::new(self.take(true).await?))
     }
     async fn close(&self) -> Result<()> {
         self.closing().cancel();

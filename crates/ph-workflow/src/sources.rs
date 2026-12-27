@@ -1005,7 +1005,8 @@ impl Engine {
             ..Hook::new("run")
         };
         let work = self.call_hook(flow, t, hook, None);
-        let limit = self.limits.step_timeout + Duration::from_secs(5);
+        // The piece has its own limit, and can wait for a place before that.
+        let limit = self.limits.step_timeout + Duration::from_secs(35);
         let done = self.holding(lease, limit, work).await?;
         Ok(match done {
             None => Err(Failure::new("TimeoutError", "the trigger took too long")),
@@ -1296,7 +1297,9 @@ impl Engine {
                     self.fire_batch(flow, source, lease).await?;
                 }
                 Err(failure) => {
-                    delivery.attempts += 1;
+                    if failure.name != crate::pieces::CROWDED {
+                        delivery.attempts += 1;
+                    }
                     let give_up = delivery.attempts >= DELIVERY_ATTEMPTS || permanent(&failure);
                     tracing::warn!(workflow = flow, error = %failure, give_up, "a webhook delivery failed");
                     source.error = Some(failure.message);

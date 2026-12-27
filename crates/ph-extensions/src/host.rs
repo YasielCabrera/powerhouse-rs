@@ -107,6 +107,16 @@ impl PieceProcess {
     }
 }
 
+/// Other calls of pieces took all places for too long, so this one never began.
+#[derive(Debug)]
+pub struct Crowded;
+impl std::fmt::Display for Crowded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("other workflow pieces work already, and none ended in time")
+    }
+}
+impl std::error::Error for Crowded {}
+
 /// Services a workflow gives one piece call. The worker holds no handle to
 /// them, and none outlives the call.
 #[async_trait::async_trait]
