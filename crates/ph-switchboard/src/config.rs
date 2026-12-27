@@ -87,11 +87,13 @@ pub struct Config {
     /// `api.example.com` or `*.example.com`. An empty list permits none. A
     /// package without a list reaches each host that the server can, and in a
     /// Worker each public one. A native server refuses the usual requests of
-    /// Node, but the code can go around this. In a Worker it cannot.
+    /// Node, but the code can go around this. An isolate of a Worker cannot.
     pub extension_network: std::collections::BTreeMap<String, Vec<String>>,
     /// Stop the start when a package subgraph fails. Without it the server
     /// leaves such a subgraph out.
     pub strict_extensions: bool,
+    /// Where the code of packages runs in a Worker.
+    pub extensions: crate::Extensions,
     /// Limits of each process of package code.
     pub extension_limits: crate::ExtensionLimits,
     /// Workflow definitions that this server runs.
@@ -141,6 +143,7 @@ impl Default for Config {
             extension_environment: Default::default(),
             extension_network: Default::default(),
             strict_extensions: false,
+            extensions: Default::default(),
             extension_limits: Default::default(),
             workflows: vec![],
             workflow_runtime: None,

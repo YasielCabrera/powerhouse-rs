@@ -191,7 +191,14 @@ if (!values["no-build"]) {
     );
   // The Worker exchanges files with a native server.
   else if (cell)
-    cargo("Native programs", "build", "-p", "ph-switchboard", "-p", "ph-cli");
+    cargo(
+      "Native programs",
+      "build",
+      ...["ph-switchboard", "ph-cli", "ph-extensions"].flatMap((name) => [
+        "-p",
+        name,
+      ]),
+    );
   // Link the test binaries now. A later cargo test must not replace an
   // executable that another lane is starting.
   if (rust)
@@ -620,6 +627,7 @@ if (cell) {
     ["Subscriptions of the Worker", "sockets"],
     ["Host of the Worker", "host"],
     ["Packages of the Worker", "packages"],
+    ["Companion of the Worker", "companion", "--no-build"],
     ["Uploads of packages", "uploads", ...built],
     ["Files of the Worker", "files"],
     ["Crash of the Worker", "crash"],

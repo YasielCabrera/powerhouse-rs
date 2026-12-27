@@ -6,6 +6,10 @@
 //!
 //! A platform implements [`Isolates`]. `isolate-host.mjs` does that for a
 //! Worker, and `isolate-session.mjs` is the program inside the isolate.
+//!
+//! Code that needs Node itself cannot run there. It runs in a companion, which
+//! is another implementation of the same trait: `companion-host.mjs` starts a
+//! process of Node for each session, through the program of `companion.rs`.
 mod code;
 mod pieces;
 mod places;
@@ -65,6 +69,8 @@ const START: Duration = Duration::from_secs(20);
 /// failure doubles it.
 const PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// The next try if the companion could not be reached.
+const AWAY_PAUSE: Duration = Duration::from_secs(30);
 /// Reasons of the platform, which have nothing of the code.
 const PLATFORM: [&str; 3] = ["exceeded CPU", "exceeded memory", "did not stop a call"];
 /// The most characters of one message that needs no answer.
@@ -92,9 +98,34 @@ impl std::fmt::Display for TriesLater {
 }
 impl std::error::Error for TriesLater {}
 
+/// What runs the code that needs Node.
+#[derive(Clone)]
+pub enum Companion {
+    /// The operator did not ask for one.
+    Off,
+    /// The operator asked for one, and the deployment does not have it.
+    Missing,
+    On(Arc<dyn Isolates>),
+}
+impl Companion {
+    /// What a person can do about code that needs Node.
+    fn refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::Off => {
+                Some("Set extensions.companion to true, and it runs in a companion with Node")
+            }
+            Self::Missing => Some(
+                "The setting extensions.companion is true, but the deployment has no companion. See the companion in docs/worker.md",
+            ),
+            Self::On(_) => None,
+        }
+    }
+}
+
 /// A [`PackageHost`] on [`Isolates`]. All exports of a server share it.
 pub struct IsolateHost {
     isolates: Arc<dyn Isolates>,
+    companion: Companion,
     places: Arc<Places>,
     store: Arc<dyn Store>,
     ready: AtomicBool,
@@ -104,9 +135,14 @@ pub struct IsolateHost {
 }
 impl IsolateHost {
     /// `store` keeps the description of each export.
-    pub fn new(isolates: Arc<dyn Isolates>, store: Arc<dyn Store>) -> Arc<Self> {
+    pub fn new(
+        isolates: Arc<dyn Isolates>,
+        companion: Companion,
+        store: Arc<dyn Store>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             isolates,
+            companion,
             store,
             places: Places::new(),
             ready: AtomicBool::new(false),
@@ -141,7 +177,11 @@ impl PackageHost for IsolateHost {
         let mut options = options.clone();
         options.max_frame_bytes = options.max_frame_bytes.min(MESSAGE);
         options.startup_timeout = options.startup_timeout.min(START);
-        let code = IsolateCode::new(entry, &options, server)?;
+        let code = IsolateCode::new(entry, &options, server, self.companion.refusal())?;
+        let companion = match &self.companion {
+            Companion::On(companion) if code.companion() => Some(companion),
+            _ => None,
+        };
         let store = &self.store;
         let known = Known::read(store, &code).await?;
         let failures = match known {
@@ -154,21 +194,21 @@ impl PackageHost for IsolateHost {
                 _ => Arc::new(Local(Arc::new(running))),
             }
         };
-        let mut own = PackageEntry {
+        let mut own = entry.clone();
+        if companion.is_none() {
             // The platform has it, and not the code.
-            network: None,
-            ..entry.clone()
-        };
-        if own.kind() == "piece" {
-            // The platform also refuses the private addresses. There are no
-            // sockets that a guard inside of the isolate could look at.
-            own = own.option("guardNetwork", json!(false));
+            own.network = None;
+            if own.kind() == "piece" {
+                // The platform also refuses the private addresses. There are no
+                // sockets that a guard inside of the isolate could look at.
+                own = own.option("guardNetwork", json!(false));
+            }
         }
         let mut running = Running {
             slot: 0,
             generation: Arc::new(AtomicU64::new(self.generation(own.kind(), &code))),
             code: Arc::new(code),
-            isolates: self.isolates.clone(),
+            isolates: companion.unwrap_or(&self.isolates).clone(),
             store: store.clone(),
             usage: Arc::new(Usage::new(self.places.clone())),
             entry: own,
@@ -176,6 +216,7 @@ impl PackageHost for IsolateHost {
             server: server.cloned(),
             description: Value::Null,
             live: Default::default(),
+            away: Default::default(),
             closing: Default::default(),
         };
         match known {
@@ -198,11 +239,17 @@ impl PackageHost for IsolateHost {
         let (connection, description) = match Box::pin(running.connect()).await {
             Ok(opened) => opened,
             Err(error) => {
-                let pause = PAUSE.saturating_mul(1 << failures.min(16));
+                // Nothing is known about the code then, and an operator can
+                // repair the connection at any time.
+                let away = running.away.load(Ordering::Relaxed);
+                let pause = match away {
+                    true => AWAY_PAUSE,
+                    false => PAUSE.saturating_mul(1 << failures.min(16)),
+                };
                 let failed = Known::Failed {
                     error: format!("{error:#}"),
                     until: millis(SystemTime::now() + pause.min(LONGEST_PAUSE)),
-                    failures: failures.saturating_add(1),
+                    failures: failures.saturating_add(u32::from(!away)),
                 };
                 failed.write(store, &running.code).await?;
                 return Err(error);
@@ -281,6 +328,8 @@ struct Running {
     server: Option<ph_api::Host>,
     description: Value,
     live: Mutex<Option<Arc<Connection>>>,
+    /// The last session ended because the companion could not be reached.
+    away: Arc<AtomicBool>,
     closing: CancellationToken,
 }
 impl Running {
@@ -298,6 +347,7 @@ impl Running {
             server: self.server.clone(),
             description: Value::Null,
             live: Default::default(),
+            away: Default::default(),
             closing: self.closing.clone(),
         }
     }
@@ -423,14 +473,23 @@ impl Code for Local {
     ) -> Result<Events> {
         link::subscribe(self, request, ctx, place).await
     }
+    fn on_demand(&self) -> Option<String> {
+        let code = &self.0.code;
+        code.companion().then(|| code.identity().to_owned())
+    }
     async fn ready(&self) -> Result<()> {
         self.connection(false).await?;
         Ok(())
     }
     async fn ended(&self) -> Option<crate::Ended> {
         let live = self.0.live.lock().await;
-        let ended = live.as_ref().is_some_and(|live| !live.alive());
-        (ended && !self.0.closing.is_cancelled()).then_some(crate::Ended::ByItself)
+        // Without a reason, its process only rests until the next call.
+        let ended = live.as_ref().is_some_and(|live| live.failed());
+        let reason = match self.0.away.load(Ordering::Relaxed) {
+            true => crate::Ended::ByAnother,
+            false => crate::Ended::ByItself,
+        };
+        (ended && !self.0.closing.is_cancelled()).then_some(reason)
     }
     async fn close(&self) -> Result<()> {
         self.0.closing.cancel();
@@ -457,6 +516,8 @@ struct Isolate {
     usage: Arc<Usage>,
     /// Shared by all sessions of the export.
     generation: Arc<AtomicU64>,
+    away: Arc<AtomicBool>,
+    code: Arc<IsolateCode>,
 }
 impl Drop for Isolate {
     fn drop(&mut self) {
@@ -478,7 +539,10 @@ impl Isolate {
             secrets: Secrets::new(&running.options.environment),
             usage: running.usage.clone(),
             generation: running.generation.clone(),
+            away: running.away.clone(),
+            code: code.clone(),
         });
+        isolate.away.store(false, Ordering::Relaxed);
         let events = IsolateEvents(Arc::downgrade(&isolate));
         let port = running.isolates.open(code, events)?;
         ph_rt::spawn(async move {
@@ -495,12 +559,17 @@ impl Isolate {
     /// Open the export in this isolate, or in the one that replaced it.
     async fn open(&self) -> Result<Value> {
         let connection = self.connection.get().and_then(Weak::upgrade);
+        let path = &self.entry.specifier;
+        let (specifier, approved) = match self.code.companion() {
+            true => (&format!("./{path}"), self.code.paths()),
+            false => (path, Value::Null),
+        };
         link::open(
             &*connection.context("the export has closed")?,
             &self.entry,
             self.server.as_ref(),
-            &self.entry.specifier,
-            Value::Null,
+            specifier,
+            approved,
             json!({"missing":"A server without Node has no database for the tables of packages."}),
         )
         .await
@@ -541,10 +610,33 @@ impl Isolate {
         );
         self.wire.routes.give(own, packet, text.len())
     }
+    /// A line of a process. It belongs to the request that it names, because
+    /// the process has all of them.
+    fn message(&self, text: &str) -> Result<()> {
+        ensure!(
+            text.len() < self.wire.limit,
+            "extension exceeded response limit"
+        );
+        let packet: Value = serde_json::from_str(text).context("invalid extension response")?;
+        match number(&packet)? {
+            0 => self.note(&packet, text.len()),
+            id => self.wire.routes.give(id, packet, text.len()),
+        }
+    }
+    fn note(&self, packet: &Value, length: usize) -> Result<()> {
+        ensure!(length <= NOTE, "the message is too large");
+        // The others are about a process.
+        if packet["method"] == "watch" {
+            ensure!(self.watched.paths() < PATHS, "too many listeners");
+            self.watched.update(packet)?;
+        }
+        Ok(())
+    }
     fn lost(&self, reason: &str) {
         let platform = |text| reason.contains(text);
-        // An error of a piece can have the credentials of a connection.
-        let shown = self.options.output != Output::Discard;
+        // An error of a piece can have the credentials of a connection. The
+        // companion sends no text of the code.
+        let shown = self.code.companion() || self.options.output != Output::Discard;
         let reason = match shown || PLATFORM.into_iter().any(platform) {
             true => reason,
             false => "its code or the platform ended it",
@@ -552,8 +644,9 @@ impl Isolate {
         let reason: String = self.secrets.redact(reason).chars().take(2048).collect();
         if self.wire.reason.set(reason.clone()).is_ok() && !self.wire.stop.is_cancelled() {
             let (package, extension) = (self.entry.owner(), self.entry.export());
+            let noun = self.noun();
             tracing::error!(target: LOG_TARGET, package, extension,
-                "the isolate of the package ended: {reason}");
+                "the {noun} of the package ended: {reason}");
         }
         self.wire.stop.cancel();
     }
@@ -575,7 +668,10 @@ impl Place for Isolate {
         &self.wire
     }
     fn noun(&self) -> &'static str {
-        "isolate"
+        match self.code.companion() {
+            true => "process",
+            false => "isolate",
+        }
     }
     fn retire(&self, _: u64) {
         // It can work for longer, so the next session gets another one.
@@ -619,15 +715,8 @@ impl IsolateEvents {
     }
     /// A message without an answer.
     pub fn note(&self, text: &str) -> Result<()> {
-        ensure!(text.len() <= NOTE, "the message is too large");
         let packet: Value = serde_json::from_str(text).context("invalid message")?;
-        // The others are about a process.
-        if packet["method"] == "watch" {
-            let isolate = self.isolate()?;
-            ensure!(isolate.watched.paths() < PATHS, "too many listeners");
-            isolate.watched.update(&packet)?;
-        }
-        Ok(())
+        self.isolate()?.note(&packet, text.len())
     }
     /// Text that the code wrote with `console`.
     pub fn log(&self, level: &str, text: &str) {
@@ -652,6 +741,31 @@ impl IsolateEvents {
         if let Ok(isolate) = self.isolate() {
             isolate.lost(reason);
         }
+    }
+    /// The connection to the companion ended or did not open, which is not the
+    /// fault of the code.
+    pub fn away(&self, reason: &str) {
+        if let Ok(isolate) = self.isolate() {
+            isolate.away.store(true, Ordering::Relaxed);
+            isolate.lost(reason);
+        }
+    }
+    /// A line of the process in the companion: an answer, a call of the code or
+    /// a message without an answer.
+    pub fn message(&self, text: &str) {
+        if let Ok(isolate) = self.isolate()
+            && let Err(error) = isolate.message(text)
+        {
+            isolate.lost(&error.to_string());
+        }
+    }
+    /// End the process in the companion if no call needs it. The next call
+    /// starts another one. Returns whether it ends.
+    pub fn rest(&self) -> bool {
+        let Ok(isolate) = self.isolate() else {
+            return true;
+        };
+        isolate.usage.unused(|| isolate.wire.stop.cancel())
     }
     /// The platform began a new isolate, which did not open the export yet.
     pub async fn reopen(&self) -> Result<()> {

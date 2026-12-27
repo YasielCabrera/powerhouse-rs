@@ -221,7 +221,7 @@ A manifest with `nodeTree` is refused, because the server does not look for impo
 { "bundles": { "mail.js": { "runs": "node", "node": ["child_process"] } } }
 ```
 
-`runs` is `isolate` for code that can also run in a Worker, and `node` for code that cannot. `node` lists the modules of Node that the file imports. A server without Node refuses a package if the file of one of its `extensions` has `"runs": "node"`.
+`runs` is `isolate` for code that can also run in a Worker, and `node` for code that cannot. `node` lists the modules of Node that the file imports. A server without Node refuses a package if the file of one of its `extensions` has `"runs": "node"`, unless it has [a companion](worker.md#code-that-needs-node).
 
 ## Generate Rust bindings
 
@@ -583,7 +583,7 @@ Some actions have fields that depend on other fields, such as the body of an HTT
 
 #### Pieces in a Worker
 
-[A server in a Worker](worker.md#pieces-of-workflows) runs a piece in an isolate and not in Node. `ph-rs package bundle` makes one file of the piece and its libraries, and its output says in `needsNode` if the file uses a part of Node that an isolate does not have. These were the ten most used pieces of npm that talk to a service, by their downloads in the 30 days before 26 December 2026. A [script](../interop/pieces.mjs) bundles each one, installs it into a Worker, and calls one action that reads from a stand-in for its service:
+[A server in a Worker](worker.md#pieces-of-workflows) runs a piece in an isolate and not in Node. `ph-rs package bundle` makes one file of the piece and its libraries, and its output says in `needsNode` if the file uses a part of Node that an isolate does not have. Such a piece runs only with [a companion](worker.md#code-that-needs-node). These were the ten most used pieces of npm that talk to a service, by their downloads in the 30 days before 26 December 2026. A [script](../interop/pieces.mjs) bundles each one, installs it into a Worker, and calls one action that reads from a stand-in for its service:
 
 | Piece | Downloads in a month | Archive | Action | Runs in | Result |
 | --- | --- | --- | --- | --- | --- |

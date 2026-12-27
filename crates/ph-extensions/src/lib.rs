@@ -9,6 +9,8 @@ pub use supervisor::{Background, Monitor, Passes, Supervisor, TaskStatus};
 mod access;
 mod calls;
 mod clients;
+#[cfg(feature = "companion")]
+pub mod companion;
 #[cfg(feature = "native")]
 mod database;
 mod entry;

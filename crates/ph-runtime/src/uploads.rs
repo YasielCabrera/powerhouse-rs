@@ -58,12 +58,19 @@ pub struct Uploads {
     /// One change of the files at a time, because two packages can share some.
     /// Another server with the same store does not know this turn.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// Whether a companion runs the code that needs Node.
+    companion: bool,
 }
 impl Uploads {
-    pub(crate) fn new(store: Arc<dyn Store>, files: Arc<dyn PackageFiles>) -> Self {
+    pub(crate) fn new(
+        store: Arc<dyn Store>,
+        files: Arc<dyn PackageFiles>,
+        companion: bool,
+    ) -> Self {
         Self {
             store,
             files,
+            companion,
             turn: Arc::default(),
         }
     }
@@ -127,7 +134,7 @@ impl Uploads {
             while let Some(part) = reader.read(&mut block).map_err(refused)? {
                 let (sha256, bytes) = match part {
                     Part::Manifest(manifest) => {
-                        accept(&manifest)?;
+                        accept(&manifest, self.companion)?;
                         (manifest.digest()?, manifest.canonical()?)
                     }
                     Part::File {
@@ -276,20 +283,25 @@ fn refused(error: ModelError) -> Fault {
     Fault::BAD_USER_INPUT.because(text)
 }
 /// Say as early as possible that this server can never run the package.
-fn accept(manifest: &PackageManifest) -> Result<()> {
+fn accept(manifest: &PackageManifest, companion: bool) -> Result<()> {
     ensure!(
         is_name(&manifest.name),
         Fault::BAD_USER_INPUT.because("the package needs a name as in npm")
     );
-    let node = manifest.needs_node();
-    ensure!(
-        node.is_empty(),
-        Fault::BAD_USER_INPUT.because(format!(
-            "PackageNeedsNodeError: this server does not have Node, and {}",
-            node.join(", ")
-        ))
+    let node = manifest.needs_node(companion);
+    if node.is_empty() {
+        return Ok(());
+    }
+    let mut text = format!(
+        "PackageNeedsNodeError: this server does not have Node, and {}",
+        node.join(", ")
     );
-    Ok(())
+    // The other parts would stay refused.
+    if !companion && manifest.needs_node(true).is_empty() {
+        text +=
+            ". Set extensions.companion to true, and a companion container runs what needs Node";
+    }
+    Err(Fault::BAD_USER_INPUT.because(text).into())
 }
 pub(crate) fn version_in(package_json: &[u8]) -> Option<String> {
     let data: serde_json::Value = serde_json::from_slice(package_json).ok()?;
@@ -427,7 +439,7 @@ mod tests {
     async fn rights_that_end_during_an_upload_do_not_count() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let files = Arc::new(Folder::new(folder.path()));
-        let uploads = Uploads::new(Arc::new(MemoryStore::default()), files);
+        let uploads = Uploads::new(Arc::new(MemoryStore::default()), files, false);
         let asked = AtomicBool::new(false);
         let once = move || {
             ensure!(!asked.swap(true, SeqCst), Fault::FORBIDDEN);
@@ -440,12 +452,42 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_refusal_names_the_setting_only_if_it_helps() -> Result<()> {
+        let mut manifest = PackageManifest::new("notes");
+        let entry = |kind: &str| ExtensionEntry {
+            kind: kind.into(),
+            export: "Entry".into(),
+            path: "entry.js".into(),
+            options: json!({}),
+        };
+        manifest.extensions.push(entry("job"));
+        let bundle = json!({"runs":"node","node":["child_process"]});
+        let bundle = serde_json::from_value(bundle)?;
+        manifest.bundles.insert("entry.js".into(), bundle);
+        accept(&manifest, true)?;
+        let refused = |manifest: &PackageManifest, companion| {
+            let error = accept(manifest, companion).unwrap_err();
+            error.to_string()
+        };
+        let text = refused(&manifest, false);
+        assert!(text.contains("PackageNeedsNodeError"), "{text}");
+        assert!(text.contains("Set extensions.companion to true"), "{text}");
+        manifest.extensions.push(entry("plugin"));
+        for companion in [false, true] {
+            let text = refused(&manifest, companion);
+            assert!(text.contains("the plugin Entry"), "{text}");
+            assert!(!text.contains("extensions.companion"), "{text}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn an_old_version_stays_for_a_week() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
         let files = Arc::new(Folder::new(folder.path()));
-        let uploads = Uploads::new(store.clone(), files.clone());
+        let uploads = Uploads::new(store.clone(), files.clone(), false);
         let clean = async || uploads.unused().pass(&Budget::new(10, 100)).await;
         // Make everything older, because nobody can wait for so long.
         let age = async |days: u64| -> Result<()> {

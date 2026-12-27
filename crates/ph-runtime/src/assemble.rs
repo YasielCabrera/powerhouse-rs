@@ -64,6 +64,8 @@ pub struct Models {
     /// could not be read stays installed, and [`PackageManager::repair`] tries
     /// it again.
     pub files: Option<Arc<dyn PackageFiles>>,
+    /// Whether that host has a companion for code that needs Node.
+    pub companion: bool,
     /// Runs the code of packages. The settings add their limits.
     pub loader: PackageLoader,
 }
@@ -156,11 +158,13 @@ impl Config {
             packages,
             aside,
             files,
+            companion,
             loader: _,
         } = models;
         let load = move || registry::load(&settings, registry, packages, aside, &loader);
         let mut catalog = ph_rt::spawn_blocking(load).await??;
         catalog.files = files;
+        catalog.companion = companion;
         Ok(catalog)
     }
     /// Who confirms the signers: the remote service, and the credentials for

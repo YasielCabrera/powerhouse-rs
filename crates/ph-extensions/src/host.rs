@@ -53,6 +53,11 @@ pub trait Code: Send + Sync + 'static {
     async fn reserve(&self) -> Result<PieceProcess> {
         Ok(PieceProcess::default())
     }
+    /// The identity of the code, if it should run only while there is work for
+    /// it, because something else has to start for it.
+    fn on_demand(&self) -> Option<String> {
+        None
+    }
     /// Start the code again if it ended.
     async fn ready(&self) -> Result<()> {
         Ok(())
@@ -72,7 +77,8 @@ pub trait Code: Send + Sync + 'static {
 pub enum Ended {
     /// Its own work can have been the reason.
     ByItself,
-    /// Another export ended the place that both ran in.
+    /// Another export ended the place that both ran in, or the connection to
+    /// that place ended.
     ByAnother,
 }
 
@@ -292,6 +298,9 @@ impl Node {
     ) -> Result<Events> {
         request["method"] = json!("subscribe");
         self.0.code.subscribe(request, ctx, place).await
+    }
+    pub(crate) fn on_demand(&self) -> Option<String> {
+        self.0.code.on_demand()
     }
     /// Start the code if it does not run.
     pub(crate) async fn start(&self) -> Result<()> {

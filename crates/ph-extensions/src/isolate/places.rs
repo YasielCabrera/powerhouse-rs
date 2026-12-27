@@ -105,6 +105,15 @@ impl Usage {
     pub fn beside(&self) -> Self {
         Self::new(self.places.clone())
     }
+    /// Do this if no call has the place, and before another one gets it.
+    pub fn unused(&self, work: impl FnOnce()) -> bool {
+        let held = self.calls.held();
+        let unused = held.calls == 0;
+        if unused {
+            work();
+        }
+        unused
+    }
     /// Wait for the turn of a piece, however long that takes.
     pub async fn piece(&self, step: bool) -> Result<OwnedSemaphorePermit> {
         let turns = match step {

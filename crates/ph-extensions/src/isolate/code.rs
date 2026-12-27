@@ -1,11 +1,11 @@
 //! What an isolate runs: the program of this crate, and the files of a package.
 use crate::{
-    Hosts, NodeOptions, PackageEntry, Result, Value,
+    Hosts, NodeOptions, Output, PackageEntry, Result, Value,
     guest::{IMPORTS, PART},
     json,
 };
 use anyhow::{Context, bail, ensure};
-use ph_packages::{Binding, VerifiedPackage};
+use ph_packages::{Binding, Runs, VerifiedPackage};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -83,12 +83,22 @@ pub struct IsolateCode {
     compute: Duration,
     name: String,
     session: String,
+    /// For the start of a process.
+    kind: String,
+    heap_mb: u32,
+    limit: usize,
+    log: bool,
+    /// It runs in the companion.
+    companion: bool,
 }
 impl IsolateCode {
+    /// `refusal` is what a person can do about code that needs Node. Without
+    /// one, this server has a companion for it.
     pub(super) fn new(
         entry: &PackageEntry,
         options: &NodeOptions,
         server: Option<&ph_api::Host>,
+        refusal: Option<&str>,
     ) -> Result<Self> {
         let kind = entry.kind();
         let refuse = |feature: &str| -> Result<Self> {
@@ -117,12 +127,26 @@ impl IsolateCode {
             "{path} of {} is not a JavaScript module. Bundle the package first",
             entry.owner()
         );
-        if let Some(feature) = needs_node(|path| package.bytes(path).ok(), path) {
-            return refuse(&format!("node:{feature}"));
+        let needs = needs_node(|path| package.bytes(path).ok(), path);
+        let marked = package.manifest().bundles.get(path);
+        let needs = match needs {
+            Some(feature) => Some(format!("node:{feature}")),
+            // The bundler can know of more.
+            None => marked
+                .is_some_and(|b| b.runs == Runs::Node)
+                .then(|| "Node".into()),
+        };
+        if let (Some(feature), Some(advice)) = (&needs, refusal) {
+            bail!(
+                "{kind} {} of {} needs {feature}, which an isolate does not have. {advice}",
+                entry.export(),
+                entry.owner()
+            );
         }
+        let companion = needs.is_some();
         let environment = environment(options)?;
         let mut hash = Sha256::new();
-        let setup = json!({
+        let mut setup = json!({
             "package": package.digest()?,
             "kind": kind,
             "path": path,
@@ -133,6 +157,9 @@ impl IsolateCode {
             "origin": server.and_then(|server| server.trust.public()),
             "host": server.map(crate::host::describe_host).transpose()?,
         });
+        if companion {
+            setup["companion"] = json!(true);
+        }
         for part in [&setup.to_string(), IMPORTS, SESSION, PART] {
             hash.update(part.len().to_le_bytes());
             hash.update(part);
@@ -148,7 +175,15 @@ impl IsolateCode {
             package,
             identity,
             environment: environment.to_string(),
+            kind: kind.into(),
+            heap_mb: options.heap_mb,
+            limit: options.max_frame_bytes,
+            log: matches!(options.output, Output::Log | Output::Print),
+            companion,
         })
+    }
+    pub(super) fn companion(&self) -> bool {
+        self.companion
     }
     /// The same code for a new session. An isolate of an earlier generation
     /// does not get its requests. An export can have one in several places at
@@ -203,6 +238,41 @@ impl IsolateCode {
     /// The most time of the processor for one request.
     pub fn compute(&self) -> Duration {
         self.compute
+    }
+    /// The digest of the package.
+    pub fn digest(&self) -> Result<String> {
+        Ok(self.package.digest()?)
+    }
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+    /// The memory of a process, in megabytes.
+    pub fn heap_mb(&self) -> u32 {
+        self.heap_mb
+    }
+    /// The most bytes of one message.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+    /// Whether the server writes the console of the code into its log.
+    pub fn log(&self) -> bool {
+        self.log
+    }
+    /// The paths of the files, for a process in the folder of the package.
+    pub(super) fn paths(&self) -> Value {
+        let files = self.package.files();
+        json!(files.map(|(path, _)| path).collect::<Vec<_>>())
+    }
+    /// The file of the package with this digest. The manifest has the digest
+    /// of the package.
+    pub fn file(&self, digest: &str) -> Result<std::borrow::Cow<'_, [u8]>> {
+        let manifest = self.package.manifest();
+        let mut artifacts = manifest.artifacts.iter();
+        if let Some(artifact) = artifacts.find(|artifact| artifact.sha256 == digest) {
+            return Ok(self.package.bytes(&artifact.path)?.into());
+        }
+        ensure!(self.digest()? == digest, "the package has no such file");
+        Ok(manifest.canonical()?.into())
     }
     /// `main.js` is the first one.
     pub fn modules(&self) -> Vec<Module<'_>> {

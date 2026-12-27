@@ -46,6 +46,7 @@ default = ["native"]
 native = ["dep:hostname", "ph-api/native", "ph-extensions/native", "tokio/fs"]
 
 [dev-dependencies]
+ph-extensions = { path = "../ph-extensions", default-features = false, features = ["companion"] }
 ph-packages = { path = "../ph-packages" }
 axum = { workspace = true, features = ["http1", "tokio"] }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }

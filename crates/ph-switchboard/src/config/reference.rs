@@ -30,7 +30,7 @@ const OPAQUE: [(&str, &str); 4] = [
 const BOOLEAN: &str = "`true` or `false`";
 
 /// Where to read more about a part of the settings.
-const GUIDES: [(&str, &str); 21] = [
+const GUIDES: [(&str, &str); 22] = [
     (
         "node",
         "[storage, network and packages](operations.md#storage-network-and-packages), [several servers with one store](operations.md#several-servers-with-one-store), [job and model limits](operations.md#job-and-model-limits), [keyframes](operations.md#clean-up-keyframes) and [credential checks](operations.md#move-the-credential-checks-of-a-typescript-server)",
@@ -80,6 +80,10 @@ const GUIDES: [(&str, &str); 21] = [
     (
         "extensionNetwork",
         "[the network of a package](operations.md#limit-the-network-of-a-package)",
+    ),
+    (
+        "extensions",
+        "[code that needs Node](operations.md#run-code-that-needs-node-beside-a-worker)",
     ),
     (
         "extensionLimits",

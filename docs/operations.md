@@ -1195,7 +1195,7 @@ A package can reach every host that the server can. Name the hosts that it needs
 - The database that the server gives to the package always stays permitted.
 - The list counts for all exports of the package except its models, which have no network with QuickJS or WebAssembly. A model that runs in Node has no limit.
 - **On a native server this stops mistakes and not an attacker.** The server refuses the connections that code makes with `fetch`, `node:http`, `node:net` and UDP. Code can still get around it, for example with another process or with the lookup of names. Use the firewall of the system against code that you do not trust.
-- In a [Worker](worker.md), code cannot get around it.
+- In an isolate of a [Worker](worker.md), code cannot get around it. In [a companion](worker.md#code-that-needs-node) it can.
 
 ### Limit the code of packages
 
@@ -1219,6 +1219,31 @@ An invalid value stops startup.
 - A process has at least 2 minutes to load its package.
 - The server compares all files of a package, with its `node_modules`, with the approved digests before its code runs. A start of the server does this once for each package, and once more for a package with a host plugin. When a process starts again later, the server checks the files again. Requests continue during a check.
 - Up to four packages load at the same time. The exports of one package start one after the other, in the order of the package. The order of `node.packages` still decides [a conflict](#packages-that-fail-at-startup).
+
+### Run code that needs Node beside a Worker
+
+A native server starts Node itself and needs nothing of this. A server [in a Worker](worker.md#code-that-needs-node) cannot, so it gives such code to the program `ph-extension-host`. It needs Node 24 in its `PATH`, and one server:
+
+```sh
+cargo build --release --locked -p ph-extensions --bin ph-extension-host
+export PH_COMPANION_TOKEN=$(openssl rand -hex 32)
+PH_EXTENSION_HOST_TOKEN=$PH_COMPANION_TOKEN target/release/ph-extension-host &
+node crates/ph-worker/js/local.mjs --config settings.json --companion 127.0.0.1:8788
+```
+
+`settings.json` needs `"extensions": { "companion": true }`. The program has no arguments and no settings file, only these variables:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PH_EXTENSION_HOST_TOKEN` | Required | At least 32 characters. **Make a new one for each start.** The server has the same one as `PH_COMPANION_TOKEN` |
+| `PH_EXTENSION_HOST_LISTEN` | `127.0.0.1:8788` | The address for the server. With port 0 the system chooses one, and the first line of the output has it |
+| `PH_EXTENSION_HOST_NODE` | `node` | The program of Node |
+
+- **Never open its port to the internet.** Who has the token can run any code on this computer. The connection is not encrypted, so it must stay on one computer or inside of one platform.
+- The server does not send the token. It proves with each connection that it has it, and a proof works once. The code of a package cannot read the token on Linux.
+- One server has one connection. A new one ends the earlier one with its processes and the programs that they started, so nothing of a server that crashed works on. Only a program that a package starts as `detached` can stay, and on Windows each one.
+- The program keeps the files of packages in a temporary folder until it ends. It needs no volume and no backup.
+- End it with `SIGTERM` or Ctrl+C. The open calls fail, and the next one finds the new start.
 
 ### Processes of a package
 

@@ -391,7 +391,7 @@ impl PackageManager {
         store: Arc<dyn Store>,
     ) -> Result<(Catalog, Self)> {
         let uploads = catalog.files.take();
-        let uploads = uploads.map(|files| Uploads::new(store.clone(), files));
+        let uploads = uploads.map(|files| Uploads::new(store.clone(), files, catalog.companion));
         let record = store.get(STATE, KEY).await?;
         let prior: Records = record
             .value

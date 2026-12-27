@@ -81,7 +81,8 @@ impl Uploads {
     /// The server keeps the old version until the new one runs.
     pub async fn install(&self, release: Release, archive: Archive) -> Result<Value> {
         let mut report = archive.report()?;
-        let needs_node = archive.package.manifest().needs_node();
+        // The server knows whether it has a companion for the other parts.
+        let needs_node = archive.package.manifest().needs_node(true);
         ensure!(
             needs_node.is_empty(),
             "{} cannot run in this server, which does not have Node: {}",

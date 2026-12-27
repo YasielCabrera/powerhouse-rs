@@ -281,6 +281,16 @@ A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` f
 | `DISPLAY` | The X11 display |
 | `PH_NO_TELEMETRY`, `DO_NOT_TRACK` | A value other than `0` turns error reports off |
 
+## Variables of the companion
+
+`ph-extension-host` [runs code that needs Node beside a Worker](operations.md#run-code-that-needs-node-beside-a-worker).
+
+| Variable | Purpose |
+| --- | --- |
+| `PH_EXTENSION_HOST_TOKEN` | Required. At least 32 characters, new for each start |
+| `PH_EXTENSION_HOST_LISTEN` | The address for the server. The default is `127.0.0.1:8788` |
+| `PH_EXTENSION_HOST_NODE` | The program of Node. The default is `node` |
+
 ## Bindings of the Worker
 
 [A Switchboard in a Durable Object](worker.md) has no environment. It reads these bindings of its deployment, and each secret under the name of its variable above.
@@ -292,6 +302,8 @@ A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` f
 | `PH_SWITCHBOARD_PUBLIC_URL`, `ADMINS` | As the variables above. They win over `PH_CONFIG` |
 | `PH_ATTACHMENTS` | The R2 bucket for the attachments and [the packages](worker.md#install-a-package) |
 | `LOADER` | Loads [the code of packages](worker.md#code-of-packages). Without it, a package has only its models |
+| `COMPANION` | Leads to [the companion](worker.md#code-that-needs-node), for code that needs Node |
+| `PH_COMPANION_TOKEN` | Secret. The token of this start of the companion |
 | `PH_SWITCHBOARD_NAME` | The name of the object. The default is `switchboard` |
 
 ## Settings file
@@ -577,11 +589,19 @@ The variables of this server that the code of a package can read, by package nam
 
 ### `extensionNetwork`
 
-The hosts that the code of a package may reach, by package name, such as `api.example.com` or `*.example.com`. An empty list permits none. A package without a list reaches each host that the server can, and in a Worker each public one. A native server refuses the usual requests of Node, but the code can go around this. In a Worker it cannot. Value: list of text by name. See [the network of a package](operations.md#limit-the-network-of-a-package).
+The hosts that the code of a package may reach, by package name, such as `api.example.com` or `*.example.com`. An empty list permits none. A package without a list reaches each host that the server can, and in a Worker each public one. A native server refuses the usual requests of Node, but the code can go around this. An isolate of a Worker cannot. Value: list of text by name. See [the network of a package](operations.md#limit-the-network-of-a-package).
 
 ### `strictExtensions`
 
 Stop the start when a package subgraph fails. Without it the server leaves such a subgraph out. Value: `true` or `false`. Default: `false`.
+
+### `extensions`
+
+Where the code of packages runs in a Worker. See [code that needs Node](operations.md#run-code-that-needs-node-beside-a-worker).
+
+| Setting | Value | Default | In a Worker | Purpose |
+| --- | --- | --- | --- | --- |
+| `extensions.companion` | `true` or `false` | `false` | Works | Run the code that needs Node itself in a companion, which is another program with Node beside the Worker. Without it, a Worker refuses such code. Only a server in a Worker reads this. |
 
 ### `extensionLimits`
 
@@ -591,7 +611,7 @@ Limits of each process of package code. See [limits of package code](operations.
 | --- | --- | --- | --- | --- |
 | `extensionLimits.callSeconds` | number |  | Works | One call of a resolver, a route, a hook or a piece, or one run of a job. |
 | `extensionLimits.processorSeconds` | number |  | Works | One operation in a processor. |
-| `extensionLimits.workerMemoryMb` | number |  | No meaning: the platform gives 128 MB to each part of a package | The JavaScript heap for each export of a package in MiB. |
+| `extensionLimits.workerMemoryMb` | number |  | No meaning: the platform gives 128 MB to each part of a package. This counts only for a companion, see `extensions.companion` | The JavaScript heap for each export of a package in MiB. |
 | `extensionLimits.maxMessageBytes` | number |  | Works | One message between the server and the process, in each direction. |
 | `extensionLimits.idleSeconds` | number |  | No meaning: the platform ends an idle part of a package | How long a process without work stays. 300 by default, and `0` keeps each process. The next call starts it again. |
 
@@ -673,7 +693,7 @@ Limits of workflow runs. See [workflow limits](operations.md#workflow-limits-and
 | `workflowLimits.webhookReconcileMs` | number | `900000` | Works | Webhook triggers also poll, to find deliveries their sender dropped. |
 | `workflowLimits.retentionDays` | number | `30` | Works | Days to keep a finished run. `null` keeps every run. |
 | `workflowLimits.allowAddresses` | list of text |  | No meaning: a Worker refuses each private address | Private addresses every piece may connect to, as IPs or CIDR ranges. |
-| `workflowLimits.workerMemoryMb` | number |  | No meaning: the platform gives 128 MB to each part of a package | JavaScript heap of each piece worker. |
+| `workflowLimits.workerMemoryMb` | number |  | No meaning: the platform gives 128 MB to each part of a package. This counts only for a companion, see `extensions.companion` | JavaScript heap of each piece worker. |
 
 ### `peers`
 

@@ -842,6 +842,30 @@ fn a_worker_tells_which_settings_have_no_effect() -> Result<()> {
     Ok(())
 }
 
+/// The memory of a process counts where the server has processes.
+#[test]
+fn a_companion_gives_the_limits_of_processes_a_meaning() -> Result<()> {
+    let limits = json!({
+        "extensionLimits": {"workerMemoryMb": 300},
+        "workflowLimits": {"workerMemoryMb": 400},
+    });
+    let without = worker(limits.clone())?;
+    assert!(!without.config.extensions.companion);
+    let [first, second] = &without.warnings[..] else {
+        panic!("{:?}", without.warnings);
+    };
+    assert!(first.starts_with("extensionLimits.workerMemoryMb has no effect"));
+    assert!(first.contains("extensions.companion") && second.contains("extensions.companion"));
+
+    let mut settings = limits;
+    settings["extensions"] = json!({"companion": true});
+    let with = worker(settings)?;
+    assert!(with.config.extensions.companion);
+    assert_eq!(with.warnings, Vec::<String>::new());
+    assert_eq!(with.config.extension_limits.worker_memory_mb, Some(300));
+    Ok(())
+}
+
 #[test]
 fn a_worker_refuses_what_would_break_a_promise() {
     for (settings, name) in [

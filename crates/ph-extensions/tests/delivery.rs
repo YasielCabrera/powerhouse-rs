@@ -562,7 +562,7 @@ async fn a_refused_member_names_what_to_use_instead(place: Place) -> Result<()> 
             "database",
             match place {
                 Place::Node => "relationalDb is not supported by this host. Give",
-                Place::Isolate => "has no database for the tables of packages",
+                Place::Isolate | Place::Companion => "has no database for the tables of packages",
             },
         ),
     ];

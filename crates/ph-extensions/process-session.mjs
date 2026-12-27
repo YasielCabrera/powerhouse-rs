@@ -18,9 +18,17 @@ function prepareSources(entry, approvedSources) {
   runtime ??= { path: installSourceLoader(entry, approvedSources) };
   return runtime.path;
 }
-const library = (name) => import(name);
+/** A bundled package has its libraries as files, and no folder node_modules. */
+const bundled = (name) => {
+  const file = join(process.cwd(), "library", name + ".js");
+  return existsSync(file) ? pathToFileURL(file).href : undefined;
+};
+const library = (name) => import(bundled(name) ?? name);
 /** Prints a schema with the library of the package. */
-const printer = async (entry) => createRequire(entry)("graphql").print;
+const printer = async (entry) =>
+  bundled("graphql")
+    ? (await library("graphql")).print
+    : createRequire(entry)("graphql").print;
 process.on("unhandledRejection", (error) => {
   if (!inBackground.has(Object(error))) {
     // Node forgets whose promise it was with the next error.

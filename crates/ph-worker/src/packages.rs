@@ -1,10 +1,13 @@
 //! Runs the code of packages in isolates that the platform loads (Dynamic
-//! Workers). `isolate-host.mjs` of ph-extensions is the other side.
+//! Workers), or in processes of a companion. `isolate-host.mjs` and
+//! `companion-host.mjs` of ph-extensions are the other sides.
 use anyhow::{Result, anyhow};
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
 use ph_extensions::{
     Hosts,
-    isolate::{IsolateCode, IsolateEvents, IsolateHost, IsolatePort, Isolates, ModuleKind},
+    isolate::{
+        Companion, IsolateCode, IsolateEvents, IsolateHost, IsolatePort, Isolates, ModuleKind,
+    },
 };
 use ph_http::{Egress, Url};
 use ph_store::Store;
@@ -14,7 +17,8 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
 extern "C" {
-    /// The class `Isolates` of `isolate-host.mjs`.
+    /// The class `Isolates` of `isolate-host.mjs`, or `Companion` of
+    /// `companion-host.mjs`.
     #[wasm_bindgen(js_name = Isolates)]
     pub type Loader;
     #[wasm_bindgen(method, catch)]
@@ -33,12 +37,27 @@ extern "C" {
 }
 
 /// `object` is the name of the object. An isolate of another one never answers.
-pub fn host(loader: Loader, object: String, store: Arc<dyn Store>) -> Arc<IsolateHost> {
-    let platform = Platform {
+pub fn host(
+    loader: Loader,
+    companion: Companion,
+    object: String,
+    store: Arc<dyn Store>,
+) -> Arc<IsolateHost> {
+    IsolateHost::new(platform(loader, &object), companion, store)
+}
+/// `wanted` is the setting, and `loader` is what the deployment has.
+pub fn companion(wanted: bool, loader: Option<Loader>, object: &str) -> Companion {
+    match (wanted, loader) {
+        (false, _) => Companion::Off,
+        (true, None) => Companion::Missing,
+        (true, Some(loader)) => Companion::On(platform(loader, object)),
+    }
+}
+fn platform(loader: Loader, object: &str) -> Arc<Platform> {
+    Arc::new(Platform {
         loader: SendWrapper::new(loader),
         object: object.into(),
-    };
-    IsolateHost::new(Arc::new(platform), store)
+    })
 }
 struct Platform {
     loader: SendWrapper<Loader>,
@@ -50,7 +69,7 @@ impl Isolates for Platform {
         let opened = self
             .loader
             .open(PackageCode { object, code }, PackageSink(events));
-        let isolate = opened.map_err(|error| anyhow!("no isolate: {error:?}"))?;
+        let isolate = opened.map_err(|error| anyhow!("the code cannot start: {error:?}"))?;
         Ok(Arc::new(Port(SendWrapper::new(isolate))))
     }
 }
@@ -106,6 +125,34 @@ impl PackageCode {
     pub fn compute(&self) -> f64 {
         self.code.compute().as_millis() as f64
     }
+    /// The digest of the package.
+    #[wasm_bindgen(getter)]
+    pub fn digest(&self) -> Result<String, JsError> {
+        self.code.digest().map_err(shown)
+    }
+    #[wasm_bindgen(getter)]
+    pub fn kind(&self) -> String {
+        self.code.kind().into()
+    }
+    #[wasm_bindgen(getter, js_name = heapMb)]
+    pub fn heap_mb(&self) -> u32 {
+        self.code.heap_mb()
+    }
+    /// The most bytes of one message.
+    #[wasm_bindgen(getter)]
+    pub fn limit(&self) -> f64 {
+        self.code.limit() as f64
+    }
+    /// Whether the log takes the console.
+    #[wasm_bindgen(getter)]
+    pub fn log(&self) -> bool {
+        self.code.log()
+    }
+    /// The file of the package with this digest, or its manifest.
+    pub fn file(&self, digest: &str) -> Result<Vec<u8>, JsError> {
+        let file = self.code.file(digest).map_err(shown)?;
+        Ok(file.into_owned())
+    }
     /// Pairs of a name and a module.
     pub fn modules(&self) -> Result<Array, JsValue> {
         let modules = self.code.modules().into_iter().map(|module| {
@@ -135,6 +182,15 @@ impl PackageSink {
     pub fn call(&self, id: f64, text: &str) -> Result<f64, JsError> {
         let call = self.0.call(id as u64, text).map_err(shown)?;
         Ok(call as f64)
+    }
+    pub fn message(&self, text: &str) {
+        self.0.message(text);
+    }
+    pub fn away(&self, reason: &str) {
+        self.0.away(reason);
+    }
+    pub fn rest(&self) -> bool {
+        self.0.rest()
     }
     pub fn note(&self, text: &str) -> Result<(), JsError> {
         self.0.note(text).map_err(shown)

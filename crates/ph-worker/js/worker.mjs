@@ -1,6 +1,7 @@
 // The Worker in front, which has no state, and the class of the object, which
 // is one Switchboard. build.mjs puts both into one file.
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { Companion, dialer } from "../../ph-extensions/companion-host.mjs";
 import { Isolates } from "../../ph-extensions/isolate-host.mjs";
 import { Busy, Files, receive } from "./files.mjs";
 import { instance } from "./instance.js";
@@ -98,6 +99,11 @@ export class Switchboard extends DurableObject {
         wake: () => this.#work(),
         quickjs: this.engines,
         isolates: env.LOADER && new Isolates(env.LOADER, this.#network(name)),
+        // It connects when a call needs it, and only if the settings ask for it.
+        companion:
+          env.COMPANION && env.PH_COMPANION_TOKEN
+            ? new Companion(dialer(env.COMPANION, env.PH_COMPANION_TOKEN))
+            : undefined,
         packages: await this.packages(),
         runs: (now) => (this.#current = now),
         alarm: alarm ?? undefined,

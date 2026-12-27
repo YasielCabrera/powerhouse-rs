@@ -217,7 +217,7 @@ fn an_archive_has_limits() {
 #[test]
 fn the_manifest_names_each_part_that_needs_node() {
     let (mut manifest, _) = small(&[("notes.js", b""), ("mail.js", b"")]);
-    assert!(manifest.needs_node().is_empty());
+    assert!(manifest.needs_node(false).is_empty());
     let entry = |kind: &str| ExtensionEntry {
         kind: kind.into(),
         path: "mail.js".into(),
@@ -237,11 +237,16 @@ fn the_manifest_names_each_part_that_needs_node() {
     ];
     manifest.bundles = marks.into();
     assert_eq!(
-        manifest.needs_node(),
+        manifest.needs_node(false),
         [
             "the job Mail needs Node (child_process)",
             "the piece Mail needs Node (child_process)",
             "the plugin Mail needs a process of Node, like each plugin",
         ]
+    );
+    // A companion runs the marked code, but no plugins.
+    assert_eq!(
+        manifest.needs_node(true),
+        ["the plugin Mail needs a process of Node, like each plugin"]
     );
 }

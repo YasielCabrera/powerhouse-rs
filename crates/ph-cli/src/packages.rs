@@ -421,9 +421,16 @@ impl Archive {
     }
     pub fn report(&self) -> Result<Value> {
         let package = &self.package;
-        let needs_node = package.manifest().needs_node();
+        let needs_node = package.manifest().needs_node(false);
+        let always = package.manifest().needs_node(true);
         for reason in &needs_node {
-            eprintln!("warning: a server without Node refuses this archive, because {reason}");
+            let unless = match always.contains(reason) {
+                true => "",
+                false => " without extensions.companion",
+            };
+            eprintln!(
+                "warning: a server without Node refuses this archive{unless}, because {reason}"
+            );
         }
         Ok(json!({
             "name": package.name,

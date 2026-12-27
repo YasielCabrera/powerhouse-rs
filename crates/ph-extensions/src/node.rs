@@ -12,6 +12,8 @@ use ph_packages::VerifiedPackage;
 use pool::Reserved;
 pub use process::SharedProcess;
 pub(crate) use process::forward;
+#[cfg(feature = "companion")]
+pub(crate) use process::{Describe, command, launch};
 use process::{Lease, Live, Process};
 use std::{collections::BTreeSet, process::Stdio, sync::Arc, time::Duration};
 use tokio::{

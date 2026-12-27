@@ -9,6 +9,7 @@ use ph_model_js::{Forwarder, LAST_OUTPUT, LOG_TARGET, Names};
 use ph_sdk::CancellationToken;
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{
         Mutex as StdMutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
@@ -193,38 +194,10 @@ impl Process {
             check(package).await?;
             cwd = package.directory();
         }
-        ensure!(
-            (1024..=256 * 1024 * 1024).contains(&options.max_frame_bytes) && options.heap_mb >= 16,
-            "invalid resource limit"
-        );
-        let source = source::source(&entry.kind)?;
         let parts = shared.map_or(1, |shared| shared.parts);
-        let mut child = Command::from(ph_model_js::node_command(options.node.as_ref()))
-            .current_dir(dunce::simplified(cwd))
-            .env_clear()
-            .envs(ph_model_js::inherited_environment())
-            .envs(&options.environment)
-            .args([
-                "--input-type=module",
-                "--experimental-import-meta-resolve",
-                "--disable-warning=ExperimentalWarning",
-            ])
-            .arg(format!(
-                "--max-old-space-size={}",
-                options.heap_mb.saturating_mul(parts)
-            ))
-            .arg("--eval")
-            .arg(ph_model_js::NODE_BOOTSTRAP)
-            .arg(source.len().to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(options.stderr())
-            .kill_on_drop(true)
-            .spawn()
-            .context("could not start Node extension worker")?;
-        let mut stdin = child.stdin.take().context("extension input")?;
-        stdin.write_all(source.as_bytes()).await?;
-        let stdout = child.stdout.take().context("extension output")?;
+        let heap = options.heap_mb.saturating_mul(parts);
+        let mut command = command(options, cwd, heap)?;
+        let (child, stdin, stdout) = launch(&mut command, &entry.kind).await?;
         Ok(Self::spawn(entry, options, shared, child, stdin, stdout))
     }
     fn spawn(
@@ -347,6 +320,47 @@ impl Process {
         });
         process
     }
+}
+/// A process of Node in a folder. `heap` is in megabytes.
+pub(crate) fn command(options: &NodeOptions, cwd: &Path, heap: u32) -> Result<Command> {
+    ensure!(
+        (1024..=256 * 1024 * 1024).contains(&options.max_frame_bytes) && options.heap_mb >= 16,
+        "invalid resource limit"
+    );
+    let mut command = Command::from(ph_model_js::node_command(options.node.as_ref()));
+    command
+        .current_dir(dunce::simplified(cwd))
+        .env_clear()
+        .envs(ph_model_js::inherited_environment())
+        .envs(&options.environment)
+        .args([
+            "--input-type=module",
+            "--experimental-import-meta-resolve",
+            "--disable-warning=ExperimentalWarning",
+        ])
+        .arg(format!("--max-old-space-size={heap}"))
+        .arg("--eval")
+        .arg(ph_model_js::NODE_BOOTSTRAP)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(options.stderr())
+        .kill_on_drop(true);
+    Ok(command)
+}
+/// Start a [`command`] with the program for this kind of export.
+pub(crate) async fn launch(
+    command: &mut Command,
+    kind: &str,
+) -> Result<(Child, ChildStdin, ChildStdout)> {
+    let source = source::source(kind)?;
+    let mut child = command
+        .arg(source.len().to_string())
+        .spawn()
+        .context("could not start Node extension worker")?;
+    let mut stdin = child.stdin.take().context("extension input")?;
+    stdin.write_all(source.as_bytes()).await?;
+    let stdout = child.stdout.take().context("extension output")?;
+    Ok((child, stdin, stdout))
 }
 impl Lease {
     /// Keep the process for another call, if it takes more of them.
@@ -585,14 +599,14 @@ pub(crate) async fn forward(mut stderr: ChildStderr, mut log: Forwarder) {
 
 /// The exit code of `transport.mjs`, and of Node itself on some systems.
 const OUT_OF_MEMORY: i32 = 134;
-struct Describe {
-    heap: u32,
-    parts: u32,
+pub(crate) struct Describe {
+    pub heap: u32,
+    pub parts: u32,
 }
 impl Describe {
     /// `memory` is whether Node wrote that its memory is full. It then ends with
     /// a signal, which it also uses for an internal error.
-    fn end(&self, status: std::process::ExitStatus, memory: bool) -> String {
+    pub fn end(&self, status: std::process::ExitStatus, memory: bool) -> String {
         match status.code() {
             Some(OUT_OF_MEMORY) => {}
             Some(code) => return format!("exit code {code}"),
