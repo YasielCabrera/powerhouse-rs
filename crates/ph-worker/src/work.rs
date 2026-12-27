@@ -44,7 +44,8 @@ const KEY: &str = "state";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Times {
-    /// An alarm began a round, which did not end yet.
+    /// An alarm began a round which did not end yet, or work of a duty goes on
+    /// after its pass.
     working: bool,
     duties: BTreeMap<String, Time>,
 }
@@ -117,12 +118,16 @@ impl Turn {
     /// What becomes due after `began` waits for the alarm. Otherwise a duty with
     /// a short pause would keep the object awake.
     fn is_due(&self, began: SystemTime) -> bool {
+        self.is_free() && self.has_work(began)
+    }
+    fn is_free(&self) -> bool {
+        !self.running && self.passes < PASSES
+    }
+    fn has_work(&self, began: SystemTime) -> bool {
         let due = self.next.at().is_some_and(|at| at <= began);
         // Nothing wakes a duty that ended the program.
         let woken = || self.crashes == 0 && self.duty.woken().now_or_never().is_some();
-        !self.running
-            && self.passes < PASSES
-            && (due || matches!(self.next, Next::Change(_)) && self.grew || woken())
+        due || matches!(self.next, Next::Change(_)) && self.grew || woken()
     }
     /// Begin a pass. It gives back the duty, and when it is due again.
     fn begin(
@@ -133,16 +138,16 @@ impl Turn {
         (self.running, self.grew) = (true, false);
         self.passes += 1;
         let (duty, reactor) = (self.duty.clone(), reactor.clone());
-        let budget = Budget::new(ITEMS, ROWS).stopped_by(stop.clone());
+        let stop = stop.clone();
         async move {
-            let pass = reactor.watch_duty(duty.name(), duty.pass(&budget));
-            let next = pass.await.flatten();
+            let work = passes(duty.as_ref(), reactor.is_careful(), &stop);
+            let next = reactor.watch_duty(duty.name(), work).await.flatten();
             if let Err(error) = &next
-                && !budget.stop().is_cancelled()
+                && !stop.is_cancelled()
             {
                 tracing::warn!(duty = duty.name(), "background work failed: {error:#}");
             }
-            let cut = next.is_err() && budget.stop().is_cancelled();
+            let cut = next.is_err() && stop.is_cancelled();
             (duty, next.ok(), cut)
         }
     }
@@ -178,6 +183,29 @@ impl Turn {
             return Next::Now.at();
         }
         self.next.at()
+    }
+}
+/// Run a pass. In careful mode this also waits for the work that goes on after
+/// it, and runs the passes that follow. If that work ends the program, the next
+/// start then knows the duty.
+async fn passes(duty: &dyn Duty, careful: bool, stop: &CancellationToken) -> Result<Next> {
+    loop {
+        let budget = Budget::new(ITEMS, ROWS).stopped_by(stop.clone());
+        let next = duty.pass(&budget).await?;
+        if !careful {
+            return Ok(next);
+        }
+        let mut rest = duty.settle(stop);
+        match rest.as_mut().now_or_never() {
+            Some(false) => return Ok(next),
+            Some(true) => {}
+            None => {
+                if !rest.await {
+                    // It stopped in the middle.
+                    return Ok(Next::Now);
+                }
+            }
+        }
     }
 }
 /// The duty, when it is due again if it did not fail, and whether it failed
@@ -240,14 +268,22 @@ impl Work {
     /// Run the duties that are due until none is, or until a limit. They run
     /// side by side, so that one which waits for another server holds up no
     /// other. As long as `busy`, a job runs, and duties can become due at its
-    /// end. The answer is the time of the next round in milliseconds since
-    /// 1970, or none if only a commit can bring work.
+    /// end. The same holds for work of a duty that goes on after its pass, but
+    /// the limit does not end it. The answer is the time of the next round in
+    /// milliseconds since 1970, or none if only a commit can bring work.
     pub async fn settle(&mut self, busy: impl Fn() -> bool) -> Option<u64> {
         let done = self.round(&busy).await;
-        if done && let Err(error) = self.reactor.settled().await {
+        // The end of the program would now cut a step of a workflow, for example.
+        let (stop, turns) = (CancellationToken::new(), &self.turns);
+        let more = |turn: &Turn| turn.duty.settle(&stop).now_or_never() != Some(false);
+        let goes_on = turns.iter().any(more);
+        if done
+            && !goes_on
+            && let Err(error) = self.reactor.settled().await
+        {
             tracing::warn!("the notes about earlier crashes stay: {error:#}");
         }
-        self.times.working = false;
+        self.times.working = goes_on;
         if let Err(error) = self.save().await {
             tracing::warn!("the times of the background work are not stored: {error:#}");
         }
@@ -255,7 +291,7 @@ impl Work {
         let again = millis(Next::after(AGAIN).at().unwrap_or(UNIX_EPOCH));
         match due.map(millis) {
             // A job goes on, for example with its next attempt.
-            _ if busy() => Some(again),
+            _ if goes_on || busy() => Some(again),
             // The round used its budget.
             Some(at) if !done || at == 0 => Some(at.max(again)),
             None if !done => Some(again),
@@ -271,10 +307,13 @@ impl Work {
         for turn in &mut self.turns {
             turn.passes = 0;
         }
+        let mut goes_on = false;
         loop {
             self.look();
             let reactor = &self.reactor;
             if !stop.is_cancelled() {
+                // Then the object is awake anyway.
+                let began = if goes_on { SystemTime::now() } else { began };
                 // The notes for the next start must name one duty, and not all.
                 let most = match reactor.is_careful() {
                     true => 1_usize.saturating_sub(running.len()),
@@ -283,7 +322,24 @@ impl Work {
                 let due = self.turns.iter_mut().filter(|turn| turn.is_due(began));
                 running.extend(due.take(most).map(|turn| turn.begin(&stop, reactor)));
             }
-            if running.is_empty() && (stop.is_cancelled() || !busy()) {
+            // In careful mode, the pass itself waits for this work.
+            let waits = !stop.is_cancelled() && (running.is_empty() || !reactor.is_careful());
+            let mut rests = FuturesUnordered::new();
+            let mut ended = false;
+            for turn in self.turns.iter_mut().filter(|turn| waits && turn.is_free()) {
+                let (duty, stop) = (turn.duty.clone(), &stop);
+                let mut rest = async move { (duty.settle(stop).await, duty) }.boxed_local();
+                match rest.as_mut().now_or_never() {
+                    Some((true, _)) => (turn.next, ended) = (Next::Now, true),
+                    Some(_) => {}
+                    None => rests.push(rest),
+                }
+            }
+            if ended {
+                continue;
+            }
+            goes_on = !rests.is_empty();
+            if running.is_empty() && (stop.is_cancelled() || !goes_on && !busy()) {
                 return !stop.is_cancelled();
             }
             // A clone leaves the news to `look`.
@@ -294,6 +350,12 @@ impl Work {
                     // Without a turn, the server does not have this duty any more.
                     if let Some(turn) = turn {
                         turn.end(next, cut);
+                    }
+                }
+                Some((true, duty)) = rests.next() => {
+                    let turn = self.turns.iter_mut().find(|turn| Arc::ptr_eq(&turn.duty, &duty));
+                    if let Some(turn) = turn {
+                        turn.next = Next::Now;
                     }
                 }
                 Ok(()) = growth.changed() => {}
@@ -531,6 +593,59 @@ mod tests {
         assert!(next <= 2 * AGAIN, "{next:?}");
     }
 
+    /// Its pass begins work that goes on for this time.
+    struct Long(Duration, Mutex<Option<tokio::time::Instant>>);
+    impl Long {
+        fn new(time: Duration) -> Arc<Self> {
+            Arc::new(Self(time, Mutex::default()))
+        }
+    }
+    #[ph_rt::async_trait]
+    impl Duty for Long {
+        fn name(&self) -> &str {
+            "long"
+        }
+        async fn pass(&self, _: &Budget) -> Result<Next> {
+            let mut end = self.1.lock().unwrap();
+            match *end {
+                Some(at) if at <= tokio::time::Instant::now() => *end = None,
+                Some(_) => {}
+                None => *end = Some(tokio::time::Instant::now() + self.0),
+            }
+            Ok(Next::Change(None))
+        }
+        async fn settle(&self, stop: &CancellationToken) -> bool {
+            let end = *self.1.lock().unwrap();
+            let Some(end) = end else {
+                return false;
+            };
+            tokio::time::sleep_until(end).await;
+            !stop.is_cancelled()
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_round_stays_for_work_that_goes_on_after_its_pass() {
+        let reactor = reactor();
+        let store = reactor.store().as_ref();
+        let quick = Script::new("quick", &[Some(Next::Change(None))]);
+        for (time, cut) in [(3 * LOOK, false), (2 * TIME, true)] {
+            let (one, two) = (Long::new(time), quick.clone());
+            let all = move || vec![one.clone() as Arc<dyn Duty>, two.clone()];
+            let mut work = Work::open(all, &Changes::default(), reactor.clone())
+                .await
+                .unwrap();
+            let began = tokio::time::Instant::now();
+            let next = work.settle(|| false).await;
+            assert_eq!(began.elapsed(), time.min(TIME));
+            // The next start must know what was cut.
+            assert_eq!(was_cut(store).await.unwrap(), cut);
+            match cut {
+                true => assert!(far(next) <= 2 * AGAIN, "{next:?}"),
+                false => assert_eq!(next, None),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_new_duty_begins_and_the_others_keep_their_place() {
         let news = Changes::default();
@@ -682,5 +797,28 @@ mod tests {
         let next = far(work.settle(|| false).await);
         assert_eq!((bad.passes(), fine.2.load(SeqCst)), (0, 1));
         assert!(next < ASIDE + LOOK && next > ASIDE / 2, "{next:?}");
+
+        // Work after a pass is to blame too, and stays the only one.
+        for _ in 0..2 {
+            let reactor = start().await;
+            *last.lock().unwrap() = Some("nothing".into());
+            let mut crash = std::pin::pin!(reactor.watch_duty("bad", std::future::pending::<()>()));
+            assert!(crash.as_mut().now_or_never().is_none());
+        }
+        let reactor = start().await;
+        assert!(reactor.is_careful());
+        let (long, quick) = (Long::new(HOUR), Script::new("quick", &[Some(Next::Now)]));
+        let (one, two) = (long.clone(), quick.clone());
+        let all = move || vec![one.clone() as Arc<dyn Duty>, two.clone()];
+        let mut work = Work::open(all, &Changes::default(), reactor.clone())
+            .await
+            .unwrap();
+        let mut round = std::pin::pin!(work.settle(|| false));
+        assert!(round.as_mut().now_or_never().is_none());
+        *last.lock().unwrap() = None;
+        let run = reactor.watch_rest("long", async {});
+        run.now_or_never().unwrap();
+        assert_eq!(last.lock().unwrap().as_deref(), Some("duty long"));
+        assert_eq!(quick.passes(), 0);
     }
 }

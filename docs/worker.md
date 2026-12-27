@@ -216,7 +216,7 @@ A panic in the reducer of a model, or work that needs more than the 104 MiB of t
 
 1. Two starts in a row that find unfinished work make the server careful. It then runs one job at a time and stores its name before it begins. `/ready` shows this in its text, and still answers 200.
 2. A job that then ends the server two more times fails with `EXECUTOR_CRASHED`. This is the fifth start at the latest. All other documents take edits again, and so does the document of this job.
-3. Background work that does this waits for an hour, and then twice as long each time, up to a day.
+3. Background work that does this waits for an hour, and then twice as long each time, up to a day. The steps of all workflows count as one such work, so no run goes on in this time.
 
 The server is careful until it has done all work that is due.
 

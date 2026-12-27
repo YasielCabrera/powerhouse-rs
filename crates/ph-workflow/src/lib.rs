@@ -51,7 +51,8 @@ pub use blocks::{
     Action, Call, Effect, Environment, Failure, NodeAction, Outcome, Secret, Secrets, SharedSecrets,
 };
 pub use definitions::unfinished_runs;
-pub use engine::{Builder, Engine, Limits};
+pub use duty::DUTY;
+pub use engine::{Builder, Drive, Engine, Limits};
 pub use history::Steps;
 pub use links::{Answer, CreatedWaitpoint, RunResponse, WaitRequest};
 pub use observe::RunCounts;
