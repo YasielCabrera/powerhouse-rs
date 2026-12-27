@@ -280,6 +280,7 @@ impl Server {
         })
     }
     pub async fn send(&self, query: &str) -> Result<Value> {
+        ph_http::use_ring();
         let client = reqwest::Client::new();
         let request = client.post(&self.url).header("authorization", &self.token);
         let request = request.json(&json!({ "query": query }));

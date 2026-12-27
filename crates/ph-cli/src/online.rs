@@ -30,6 +30,10 @@ impl Server {
         Self::selected(shared)?.context("name the running server with `--url`, such as `ph-rs mcp --url http://localhost:4001`. For a store that no server uses, run `ph-mcp`")
     }
     pub fn new(url: &str, token_env: Option<&str>) -> Result<Self> {
+        Self::with_token(url, token_env, "--token-env")
+    }
+    /// `option` is the one of the command that names the variable.
+    pub fn with_token(url: &str, token_env: Option<&str>, option: &str) -> Result<Self> {
         let peer = Graphql::for_peer(url, true).context("`--url` needs the address of a server")?;
         ensure!(!peer.is_insecure(), PLAIN);
         let mut base = Url::parse(peer.endpoint())?;
@@ -39,7 +43,7 @@ impl Server {
         let path = ends.iter().find_map(|end| path.strip_suffix(end));
         let path = path.unwrap_or(base.path()).trim_end_matches('/').to_owned();
         base.set_path(&path);
-        let authorization = token_env.map(token).transpose()?;
+        let authorization = token_env.map(|name| token(name, option)).transpose()?;
         Ok(Self {
             base,
             authorization,
@@ -64,6 +68,20 @@ impl Server {
             None => peer,
         }
         .into())
+    }
+    /// A client for the other endpoints. It follows no redirect, because the
+    /// token is only for this address.
+    pub fn http(&self) -> Result<reqwest::ClientBuilder> {
+        ph_http::use_ring();
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(300))
+            .redirect(reqwest::redirect::Policy::none());
+        // A proxy from the environment would get the token in plain text.
+        Ok(match ph_sync_graphql::is_loopback(&self.base) {
+            true => client.no_proxy(),
+            false => client,
+        })
     }
     /// Ask the graph that changes the accepted credentials.
     pub async fn identity(&self, call: &str, variables: Value, field: &str) -> Result<Value> {
@@ -107,25 +125,25 @@ impl Server {
 }
 
 /// Never repeat the argument in an error. It can be the token itself.
-fn token(variable: &str) -> Result<String> {
+fn token(variable: &str, option: &str) -> Result<String> {
     let mut letters = variable.bytes();
     ensure!(
         letters
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
             && letters.all(|c| c.is_ascii_alphanumeric() || c == b'_'),
-        "`--token-env` takes the name of an environment variable, not a token"
+        "`{option}` takes the name of an environment variable, not a token"
     );
     let value = std::env::var(variable)
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .context("the environment variable that `--token-env` names has no value")?;
+        .with_context(|| format!("the environment variable that `{option}` names has no value"))?;
     let value = value.trim();
     let scheme = value.get(..7).filter(|s| s.eq_ignore_ascii_case("bearer "));
     let token = scheme.map_or(value, |_| value[7..].trim());
     ensure!(
         !token.is_empty() && token.bytes().all(|c| c.is_ascii_graphic()),
-        "the environment variable that `--token-env` names has no valid token"
+        "the environment variable that `{option}` names has no valid token"
     );
     Ok(format!("Bearer {token}"))
 }

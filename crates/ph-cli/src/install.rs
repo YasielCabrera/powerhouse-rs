@@ -1,9 +1,11 @@
 //! `ph-rs install` and `ph-rs uninstall`: the packages of a project. The file
 //! `powerhouse.config.json` names them for the tools of TypeScript, and the
-//! approved manifests are the ones that a server in Rust loads.
+//! approved manifests are the ones that a server in Rust loads. With `--url`,
+//! the package goes to a server without folders instead.
 use crate::{
     approve::{self, List, Object, Source, Task},
     guest,
+    upload::Uploads,
 };
 use anyhow::{Context, Result, ensure};
 use ph_registry::Request;
@@ -27,10 +29,46 @@ pub struct Install {
     /// The folder of the project.
     #[arg(long, default_value = ".")]
     project: PathBuf,
+    /// Upload the packages to this running server and install them there, such
+    /// as https://docs.example.org. The server must have no folders, like one
+    /// in a Worker. The project does not change.
+    #[arg(long, value_name = "URL")]
+    url: Option<String>,
+    /// Name of an environment variable with the token of an administrator of
+    /// the server in --url. `ph-rs access-token` prints one.
+    #[arg(long = "server-token-env", value_name = "VARIABLE", requires = "url")]
+    admin_token_env: Option<String>,
 }
 impl Install {
     pub async fn run(&self) -> Result<Value> {
         let project = guest::home(&self.project)?;
+        if let Some(url) = &self.url {
+            let server = Uploads::open(url, self.admin_token_env.as_deref()).await?;
+            let task = Task {
+                source: &self.source,
+                project: &project,
+                settings: None,
+                at_start: false,
+                ask: !self.yes,
+                online: Some(url),
+            };
+            let mut installed = vec![];
+            for package in &self.packages {
+                let install = async {
+                    let (release, archive) = Box::pin(task.archive(package)).await?;
+                    server.install(release, archive).await
+                };
+                let result = install.await;
+                installed.push(result.with_context(|| match installed.len() {
+                    0 => package.clone(),
+                    done => format!(
+                        "{package}. Installed before it: {}",
+                        self.packages[..done].join(", ")
+                    ),
+                })?);
+            }
+            return Ok(json!({"installed":installed,"server":url}));
+        }
         let file = ProjectFile::at(&project);
         // A project that this command cannot change must fail before the download.
         file.read()?;
@@ -48,6 +86,7 @@ impl Install {
             settings: None,
             at_start: true,
             ask: !self.yes,
+            online: None,
         };
         let mut installed = vec![];
         for package in &self.packages {

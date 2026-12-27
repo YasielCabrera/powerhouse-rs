@@ -53,6 +53,9 @@ uuid.workspace = true
 resvg = { version = "0.50", default-features = false }
 image = { version = "0.25", default-features = false, features = ["ico","png"] }
 
+[dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
+
 [[bin]]
 name = "ph-rs"
 path = "src/main.rs"

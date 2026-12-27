@@ -37,6 +37,26 @@ Run the commands in a folder with a `powerhouse.config.json`, or name it with `-
 
 `uninstall` removes the approval and the entry, and keeps the files in `ph-packages`. For a package that an administrator installed with `installPackage`, first call `uninstallPackage`. A server does not start without the approval of a package that is installed in it.
 
+### Install a package in a server without folders
+
+[A server in a Worker](worker.md#install-a-package) has no folders. `--url` bundles the package on your computer, uploads it to the running server and installs it there, without a deployment or a restart:
+
+```sh
+export SERVER_TOKEN=...
+ph-rs install @team/boards@1.2.0 --url https://docs.example.org --server-token-env SERVER_TOKEN
+```
+
+- The variable has the token of an administrator of the server. `ph-rs access-token` prints one for your account. The token goes only to the server, and `--token-env` stays the one of the registry. The command checks the rights before it downloads anything.
+- It shows the package and asks first, as above. Your project does not change.
+- An update is the same command with the new version. The old one runs until the new one is ready.
+- After an error or a lost connection, run the command again.
+- A package with a part that needs Node is refused with the reason. To install the other parts, name them in a [recipe](#mount-a-package-with-several-roles) with `--recipe`. This one has the models and one subgraph: `{"models":[{"export":""}],"extensions":[{"kind":"subgraph","export":"Boards"}]}`. With `--url`, a recipe must name all parts.
+- To uninstall it, call `uninstallPackage` on the server. `ph-rs uninstall` is for the packages of a project.
+
+A server with folders takes no packages over the network, because package code has the rights of the server there. Run the command on its computer, without `--url`.
+
+### A published version with other files
+
 **A published version must not change.** If the registry has other files for a version that you approved before, `install` and `package add` refuse it and print both integrities. Ask the publisher. To accept the new files, uninstall the package and delete its folder in `ph-packages`.
 
 ### When a part of the package does not load
@@ -70,7 +90,7 @@ mutation { Packages { reloadPackages { name version digest installed } } }
 mutation { Packages { installPackage(name: "@team/boards") { package { name version } } } }
 ```
 
-- **An update** works in the same way: add the new version, reload and install. The server replaces the package and keeps its documents. If the new version does not start, the old one keeps running.
+- **An update** works in the same way: add the new version, reload and install. The server replaces the package and keeps its documents. If the new version does not start, the old one keeps running. **A package with a processor can only be updated if its options had a `revision` from the first installation**, as in `{"kind":"processor","export":"processorFactory","options":{"revision":"1"}}` of a recipe. Without it, the server answers `processor revision changed`.
 - **`installPackage` for a name that is not approved** fails, and the error names the command. `reloadPackages` alone installs nothing.
 - **`--at-start`** approves the package for each start of the server, without `installPackage`.
 - **A package with a workflow piece or a lifecycle plugin** starts only with the server, because running workflows and requests use them. The command approves it for the next start and says so. `installPackage` and `uninstallPackage` answer that such a package needs a restart. A server refuses to start with a piece that it cannot load, so test an update before you deploy it. The command finds pieces that the package lists in `./pieces`. Name other exports with `--piece EXPORT` and `--plugin EXPORT`.
@@ -186,7 +206,7 @@ The archive is a tar file in the `ustar` format, without compression. **There is
 ph-rs package bundle . --output boards.tar
 ```
 
-The first argument is the folder of a package, an installed npm package or a source file.
+The first argument is the folder of a package, an installed npm package or a source file. [`ph-rs install --url`](#install-a-package-in-a-server-without-folders) does the same for a published package, and also sends it.
 
 - The models become [one file for QuickJS](#run-a-typescript-model-without-node). The subgraphs, processors and jobs become bundles, with the [libraries that they share with the server](worker.md#code-of-packages). The parts that a server cannot use, such as editors, are left out.
 - The command loads the models in Node and in QuickJS, compares their definitions, and runs the suites in the folder `cases` in QuickJS, and each `--case FILE`. If anything differs, it writes no file. It does not start the other code in an isolate.

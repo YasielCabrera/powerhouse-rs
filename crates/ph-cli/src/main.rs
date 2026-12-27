@@ -35,6 +35,7 @@ mod sdk;
 mod server_import;
 mod shared;
 mod typescript_store;
+mod upload;
 mod watch;
 mod worker;
 mod workflow;
@@ -186,6 +187,8 @@ enum Command {
     /// The command shows what a package brings and asks before the code runs.
     /// Then it prepares the exact version with its dependencies, approves it
     /// for each start of the server, and names it in powerhouse.config.json.
+    /// With --url, it bundles the package and installs it in a running server
+    /// without folders, such as a Worker.
     #[command(visible_aliases = ["add", "i"])]
     Install(Box<install::Install>),
     /// Remove packages from the project and from its server.

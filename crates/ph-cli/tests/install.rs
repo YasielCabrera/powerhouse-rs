@@ -3,12 +3,20 @@
 use crate::registry;
 
 use anyhow::{Context, Result, ensure};
+use ph_identity::AuthorizationPolicy;
+use ph_packages::Folder;
+use ph_runtime::{AppKey, Claims, Models, Runtime, now};
+use ph_store::MemoryStore;
+use ph_switchboard::{Config, Embedded, Parts, Services};
 use registry::{Project, Server, registry};
 use serde_json::{Value, json};
 use std::{
     fs,
+    future::IntoFuture,
     io::Write,
+    path::Path,
     process::{Output, Stdio},
+    sync::Arc,
 };
 
 const CONFIG: &str = r#"{
@@ -233,4 +241,171 @@ fn uninstall_changes_nothing_for_a_wrong_name() -> Result<()> {
     let next = result["removed"][0]["next"].as_str().context("next")?;
     ensure!(next.contains("settings file"), "{next}");
     Ok(())
+}
+
+/// A server without folders, as in a Worker.
+struct Hosted {
+    services: Embedded,
+    runtime: Runtime,
+    url: String,
+    token: String,
+}
+impl Hosted {
+    async fn start(files: &Path) -> Result<Self> {
+        let mut config = Config::default();
+        config.node.examples = false;
+        config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+        config.authorization.admins.push(registry::ADMIN.into());
+        let models = Models {
+            aside: Some(vec![]),
+            files: Some(Arc::new(Folder::new(files))),
+            ..Default::default()
+        };
+        let (store, key) = (Arc::new(MemoryStore::default()), AppKey::generate());
+        let node = config.node.clone();
+        let parts = ph_runtime::Parts::with_models(store, key, None, models, node).await?;
+        let runtime = Runtime::assemble(parts).await?;
+        let services = Services::build(Parts::new(config, &runtime)).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(axum::serve(listener, services.router()).into_future());
+        let mut hosted = Self {
+            token: String::new(),
+            services,
+            runtime,
+            url,
+        };
+        hosted.token = hosted.token(registry::ADMIN).await?;
+        Ok(hosted)
+    }
+    async fn token(&self, address: &str) -> Result<String> {
+        let key = AppKey::generate();
+        let account = Claims {
+            address: address.into(),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            app_key: key.did().into(),
+            expires_at: None,
+        };
+        let credentials = &self.services.api.host.credentials;
+        let grant = credentials.change(move |all| all.grant(&account, None));
+        grant.await?;
+        Ok(key.bearer(address, "eip155", 1, now(), 3600, None)?)
+    }
+    /// Run the command beside this server.
+    async fn install(&self, project: &Project<'_>, token: &str, args: &[&str]) -> Result<Output> {
+        let registry = &project.registry.url;
+        let options = [
+            "install",
+            "--yes",
+            "--registry",
+            registry,
+            "--url",
+            &self.url,
+            "--server-token-env",
+            "SERVER_TOKEN",
+        ];
+        let command = project.command(&[&options, args].concat());
+        let mut command = tokio::process::Command::from(command);
+        let output = command.env("SERVER_TOKEN", token).output().await?;
+        for text in [&output.stdout, &output.stderr] {
+            ensure!(!String::from_utf8_lossy(text).contains(token), "the token");
+        }
+        Ok(output)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_goes_to_a_running_server_without_folders() -> Result<()> {
+    let mut registry = registry()?;
+    // The later version has a part that needs Node.
+    let meta = json!({"exports": {"./document-models": "./models.js", "./pieces": "./pieces.js"},
+        "dependencies": {"@team/words": "^1.0.0"}});
+    let model = include_str!("fixtures/notes.js").replace("TITLE", "new");
+    let pieces = "export const pieces = [{name:'mail',entry:'mail.js'}];";
+    let mail = "export default { actions: () => ({}), triggers: () => ({}) };";
+    let files = [
+        ("models.js", model.as_str()),
+        ("pieces.js", pieces),
+        ("mail.js", mail),
+    ];
+    registry.publish("@team/notes", "1.1.0", meta, &files)?;
+    let project = Project::new(&registry)?;
+    project.save("models.json", r#"{"models":[{"export":""}]}"#)?;
+    let files = tempfile::tempdir()?;
+    let hosted = Hosted::start(files.path()).await?;
+    let failed = |output: Output| -> Result<String> {
+        ensure!(!output.status.success(), "it works");
+        Ok(String::from_utf8(output.stderr)?)
+    };
+
+    // The rights come first, before anything is downloaded.
+    let stranger = hosted
+        .token("0x00000000000000000000000000000000000000bb")
+        .await?;
+    let absent = &["@team/absent"];
+    let error = failed(hosted.install(&project, &stranger, absent).await?)?;
+    ensure!(error.contains("one of the administrators"), "{error}");
+    let error = failed(hosted.install(&project, "wrong-token", absent).await?)?;
+    ensure!(error.contains("refused the token"), "{error}");
+    let error = failed(
+        hosted
+            .install(&project, &hosted.token, &["@team/notes"])
+            .await?,
+    )?;
+    ensure!(
+        error.contains("the piece default needs a process of Node"),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(files.path())?.count(), 0);
+
+    // A second try after a lost answer changes nothing, and a later version
+    // replaces the first one. A recipe leaves out the piece.
+    let first: &[&str] = &["@team/notes@1.0.0"];
+    for args in [first, first, &["@team/notes", "--recipe", "models.json"]] {
+        let output = hosted.install(&project, &hosted.token, args).await?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{args:?}: {error}");
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        let digest = report["installed"][0]["digest"]
+            .as_str()
+            .context("digest")?;
+        let version = report["installed"][0]["version"].as_str();
+        let runs = hosted
+            .runtime
+            .manager
+            .get("@team/notes")
+            .context("installed")?;
+        assert_eq!(
+            (runs.digest.as_str(), runs.version.as_deref()),
+            (digest, version)
+        );
+        assert_eq!(runs.registry_url, registry.url);
+    }
+    let model = hosted.runtime.reactor().registry();
+    let model = model.latest("team/notes").context("the model")?;
+    assert_eq!(model.definition()["model"]["description"], "new");
+    // The project of the caller has no part in this.
+    ensure!(!project.path("ph-packages").exists());
+
+    // Another server, such as a native one, has no such route.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(axum::serve(listener, axum::Router::new()).into_future());
+    let args = [
+        "install",
+        "--url",
+        &url,
+        "--server-token-env",
+        "SERVER_TOKEN",
+        "x",
+    ];
+    let output = project.command(&args).env("SERVER_TOKEN", "x").output()?;
+    let error = failed(output)?;
+    ensure!(
+        error.contains("takes no packages over the network"),
+        "{error}"
+    );
+    hosted.services.close().await?;
+    hosted.runtime.close().await
 }

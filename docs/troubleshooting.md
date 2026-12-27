@@ -27,7 +27,7 @@ RUST_LOG=debug ph-switchboard               # more details in the log
 
 | Symptom | Cause | What to do |
 | --- | --- | --- |
-| `PackageNotApprovedError` | A server never downloads packages. An operator approves each one | Run [`ph-rs install NAME`](packages.md#install-a-package-in-a-project), or [`ph-rs package add NAME`](packages.md#add-a-published-package-to-a-server) for a server without a project, on the computer of the server. Then call `reloadPackages`, or start the server again |
+| `PackageNotApprovedError` | A server never downloads packages. An operator approves each one | Run [`ph-rs install NAME`](packages.md#install-a-package-in-a-project), or [`ph-rs package add NAME`](packages.md#add-a-published-package-to-a-server) for a server without a project, on the computer of the server. Then call `reloadPackages`, or start the server again. For a server in a Worker, use [`ph-rs install NAME --url`](packages.md#install-a-package-in-a-server-without-folders) |
 | `active package pin changed` | The files of the package are not the approved ones | If you changed them, approve the package again. If not, find out who did |
 | `… has no approved manifest, so this server runs without it` | A host file names a package that is not approved | Run the command in the message |
 | A subgraph is missing, and the server runs | It failed to load, or it conflicts with another one | Read `omittedSubgraphs` in `/operations`. See [packages that fail at startup](operations.md#packages-that-fail-at-startup) |
