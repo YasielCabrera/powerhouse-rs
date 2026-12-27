@@ -174,6 +174,12 @@ async fn a_failed_request_tells_its_status_and_code() -> Result<()> {
     let error = ask(json_answer("503 Service Unavailable", "later")).await?;
     let refused = error.downcast_ref::<Refused>().unwrap();
     assert_eq!((refused.status, refused.code.as_deref()), (503, None));
+
+    // The platform answers in place of the peer. Its number helps nobody.
+    let answer = json_answer("404 Not Found", "error code: 1042\n");
+    for error in [ask(answer.clone()).await?, discover(answer).await?] {
+        assert!(error.to_string().contains("`global_fetch_strictly_public`"));
+    }
     Ok(())
 }
 

@@ -67,6 +67,10 @@ pub fn is_outage(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Cloudflare answers so in place of a Worker that another Worker asked.
+const ZONE_ERROR: &[u8] = b"error code: 1042";
+const SAME_ZONE: &str = "Cloudflare refused the request with the error 1042. Either no Worker runs at this address, or this server is a Worker in the same zone and its configuration does not have the compatibility flag `global_fetch_strictly_public`";
+
 /// Whether the body of an answer tells more than its status. A server refuses
 /// an invalid request with 400 and a wrong backend with 421.
 fn explained(status: http::StatusCode) -> bool {
@@ -194,6 +198,8 @@ impl Graphql {
         let response = self.client.send(request).await?;
         let status = response.status;
         if !explained(status) {
+            let body = response.read(256).await.unwrap_or_default();
+            ensure!(body.trim_ascii() != ZONE_ERROR, SAME_ZONE);
             return Ok((status, vec![]));
         }
         match response.read(limit).await {
