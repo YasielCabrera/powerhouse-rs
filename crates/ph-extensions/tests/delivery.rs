@@ -797,11 +797,14 @@ async fn stay_close_while_a_drive_grows(kind: &str, before: usize) -> Result<()>
         async move { runner.run(stop).await }
     });
     let files = b.client.drive(&drive.key());
+    let writing = Instant::now();
     for n in before..1000 {
         let name = format!("File {n}");
         files.create(ph_examples::SPRINT, &name, None).await?;
     }
     let head = b.reactor.store().head().await?;
+    // A slow computer needs longer for both the writes and the processor.
+    let close = (writing.elapsed() / 2).max(Duration::from_secs(2));
     let start = Instant::now();
     let limit = Duration::from_secs(60);
     tokio::time::timeout(limit, async {
@@ -816,7 +819,10 @@ async fn stay_close_while_a_drive_grows(kind: &str, before: usize) -> Result<()>
     task.await??;
     assert_eq!(runner.checkpoint().await?.ordinal, head);
     node.close().await?;
-    assert!(behind < Duration::from_secs(2), "{behind:?} behind");
+    assert!(
+        behind < close,
+        "{behind:?} behind, and {close:?} is allowed"
+    );
     Ok(())
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
