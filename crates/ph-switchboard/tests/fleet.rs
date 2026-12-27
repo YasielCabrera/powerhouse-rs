@@ -8,7 +8,7 @@ use ph_runtime::{AppKey, Approved, Role, now};
 use ph_switchboard::{Config, Switchboard, sdk::Action, workflow::CORE};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
@@ -130,9 +130,17 @@ async fn accepted_work(places: [(&str, &str); 3]) -> Result<()> {
     killed?;
     let accepted: Vec<_> = accepted.into_iter().flatten().collect();
     let longest = accepted.iter().map(|job| job.wait).max().unwrap();
+    // The answer comes at the end of a run. A server that is killed before that
+    // answers nothing, but another one ends its run.
+    let query = "query($id:String!){workflowRuntime{runs(workflowId:$id){id}}}";
+    let stored = anywhere(query, json!({"id":flow})).await;
+    let stored = stored["workflowRuntime"]["runs"].as_array().unwrap();
+    let stored = stored.iter().map(|run| run["id"].as_str().unwrap());
+    let stored = stored.collect::<BTreeSet<_>>();
     println!(
-        "{} edits and {} runs, the longest wait for a job was {longest:?}",
+        "{} edits and {} runs, {} with an answer, the longest wait for a job was {longest:?}",
         accepted.len(),
+        stored.len(),
         runs.len()
     );
 
@@ -165,8 +173,9 @@ async fn accepted_work(places: [(&str, &str); 3]) -> Result<()> {
     // This has room for a slow computer.
     assert!(longest < Duration::from_secs(30), "{longest:?}");
 
-    assert!(!runs.is_empty());
-    for run in &runs {
+    assert!(!stored.is_empty());
+    assert!(runs.iter().all(|run| stored.contains(&**run)), "{runs:?}");
+    for run in &stored {
         let last = RwLock::new(Value::Null);
         let ended = until("a run did not end", async || {
             let query = "query($run:String!){workflowRuntime{run(id:$run){status error steps{stepKey status}}}}";
