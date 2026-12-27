@@ -6,7 +6,7 @@ use crate::{
     config::AccessMode,
     exports::{self, Export, Started},
     failures::Failures,
-    fleet, inspection, metrics, package_http, packages,
+    fleet, inspection, maintenance, metrics, package_http, packages,
     pieces::Pieces,
     place::{Code, Parts, Place},
     plugins::{Hook, Pipeline, Plugin},
@@ -772,13 +772,30 @@ impl Installation {
             }
         }
         builder.mount(Arc::new(managed.clone()))?;
+        let kinds: Vec<Box<dyn maintenance::Kind>> = vec![
+            Box::new(maintenance::Check {
+                reactor: reactor.clone(),
+                facts: maintenance::Facts::of(runtime, host.sync.clone()),
+                most: maintenance::Check::ONLINE,
+            }),
+            Box::new(maintenance::Compact {
+                reactor: reactor.clone(),
+                online: true,
+            }),
+            Box::new(maintenance::Rebuild {
+                reactor: reactor.clone(),
+            }),
+        ];
+        let upkeep = maintenance::Service::new(reactor.clone(), kinds);
+        // Another server with this store can have a graph that starts it.
+        own_tasks.push(Arc::new(Duties::one(upkeep.clone(), changes)));
         let inspection = inspection::Inspector::new(
             config,
             workflow_routes.is_some(),
             &host,
             &runners,
             cache.clone(),
-            workers.monitor(),
+            (workers.monitor(), upkeep),
             managed.clone(),
         );
         if config.server.inspection {

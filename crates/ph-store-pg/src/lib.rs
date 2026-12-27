@@ -157,6 +157,7 @@ impl Backend for PgStore {
         Ok(Reclaim::Done {
             before: before as u64,
             after: after as u64,
+            more: false,
             message: "Rewrote the PostgreSQL table shared by keyframes, projections and metadata.",
         })
     }

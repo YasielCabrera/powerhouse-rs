@@ -3,7 +3,9 @@
 //! node or one page is read without the other files, and without any document.
 //! The commit that publishes a document also changes its entries here.
 use crate::{
-    Document, DocumentKey, HEAD, Reactor, VIEW, conflict,
+    Document, DocumentKey, HEAD, Reactor, VIEW,
+    check::{ACCESS_LABEL, PAGES},
+    conflict,
     execution::Head,
     links::{Linked, Published},
     protocol::SETTINGS,
@@ -1113,80 +1115,79 @@ impl Reactor {
         }
     }
 
-    /// Compare the entries with the documents. The result names the documents
-    /// with wrong ones, and `unread` are the ones that nothing is known about.
-    pub(crate) async fn differing_pages(
-        &self,
-        unread: &BTreeSet<String>,
-    ) -> Result<BTreeSet<(DocumentKey, &'static str)>> {
-        let mut unread = unread.clone();
-        let mut found = BTreeSet::new();
-        let named = |name: &str| {
-            DocumentKey::from_storage_key(name)
-                .unwrap_or_else(|_| DocumentKey::new(name, "unknown"))
+    /// Compare the entries of a document with it. The result names the indexes
+    /// that differ.
+    pub(crate) async fn differing_pages(&self, name: &str) -> Result<Vec<&'static str>> {
+        let mut found = vec![];
+        let store = self.store();
+        let head = store.get(HEAD, name).await?.value;
+        if let Some(Ok(head)) = head.map(serde_json::from_value::<Head>)
+            && store.get(ACCESS, name).await?.value != Some(json!(Access::of(&head.document)))
+        {
+            found.push(ACCESS_LABEL);
+        }
+        let view = store.get(VIEW, name).await?.value;
+        let Some(Ok(view)) = view.map(Published::parse) else {
+            return Ok(found);
         };
-        let live = |rows: Vec<ph_store::Entry>| -> BTreeMap<String, Value> {
-            rows.into_iter().map(|row| (row.key, row.value)).collect()
+        let document = &view.document;
+        let missing = match recent(document) {
+            Some((key, summary)) => store.get(RECENT, &key).await?.value != Some(summary),
+            None => false,
         };
-        let mut access = live(self.entries(ACCESS).await?);
-        let mut latest = live(self.entries(RECENT).await?);
-        let mut cards = live(self.entries(CARD).await?);
-        let mut drives = live(self.entries(DRIVE).await?);
-        for row in self.entries(HEAD).await? {
-            let stored = access.remove(&row.key);
-            let Ok(head) = serde_json::from_value::<Head>(row.value) else {
-                continue;
-            };
-            if !unread.contains(&row.key) && stored != Some(json!(Access::of(&head.document))) {
-                found.insert((named(&row.key), "the index of permissions"));
-            }
-        }
-        for row in self.entries(VIEW).await? {
-            cards.remove(&row.key);
-            drives.remove(&row.key);
-            let Ok(view) = Published::parse(row.value) else {
-                unread.insert(row.key);
-                continue;
-            };
-            let recent = recent(&view.document);
-            let missing =
-                recent.is_some_and(|(key, summary)| latest.remove(&key).as_ref() != Some(&summary));
-            if unread.contains(&row.key) {
-                continue;
-            }
-            let mut index = Index::new(self);
-            let mut batch = Commit::default();
-            let document = &view.document;
-            let result = async {
-                let links = self.slots_from(&row.key, view.links, 0).await?;
-                let links = links.context("the links are damaged")?.into_iter();
-                let links: Vec<_> = links.map(|slot| slot.link).collect();
-                index.card(document).await?;
-                index
-                    .place(Some(document), document, view.links, Some(&links), u32::MAX)
-                    .await?;
-                index.finish(&mut batch).await
-            };
-            if self.readable(result.await).await?.is_err() || !batch.changes.is_empty() || missing {
-                found.insert((named(&row.key), "the index of pages"));
-            }
-        }
-        // A card without a document only names the drives that wait for it.
-        cards.retain(|_, card| card.get("child").is_some());
-        for name in access.keys().chain(cards.keys()).chain(drives.keys()) {
-            if !unread.contains(name) {
-                found.insert((named(name), "the index of pages"));
-            }
-        }
-        for key in latest.keys() {
-            let id = recent_id(key).unwrap_or(key);
-            let branch = key.split(':').next().unwrap_or_default();
-            let branch = URL_SAFE_NO_PAD.decode(branch).unwrap_or_default();
-            let key = DocumentKey::new(id, String::from_utf8_lossy(&branch));
-            if !unread.contains(&key.storage_key()) {
-                found.insert((key, "the index of pages"));
-            }
+        let mut index = Index::new(self);
+        let mut batch = Commit::default();
+        let result = async {
+            let links = self.slots_from(name, view.links, 0).await?;
+            let links = links.context("the links are damaged")?.into_iter();
+            let links: Vec<_> = links.map(|slot| slot.link).collect();
+            index.card(document).await?;
+            index
+                .place(Some(document), document, view.links, Some(&links), u32::MAX)
+                .await?;
+            index.finish(&mut batch).await
+        };
+        if self.readable(result.await).await?.is_err() || !batch.changes.is_empty() || missing {
+            found.push(PAGES);
         }
         Ok(found)
+    }
+    /// The document of an entry, if no such document exists.
+    pub(crate) async fn stray_page(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<Option<(DocumentKey, &'static str)>> {
+        // A card without a document only names the drives that wait for it.
+        if namespace == CARD && value.get("child").is_none() {
+            return Ok(None);
+        }
+        let owner = match namespace {
+            RECENT => {
+                let id = recent_id(key).unwrap_or(key);
+                let branch = key.split(':').next().unwrap_or_default();
+                let branch = URL_SAFE_NO_PAD.decode(branch).unwrap_or_default();
+                DocumentKey::new(id, String::from_utf8_lossy(&branch))
+            }
+            _ => DocumentKey::from_storage_key(key)
+                .unwrap_or_else(|_| DocumentKey::new(key, "unknown")),
+        };
+        let name = match namespace {
+            RECENT => owner.storage_key(),
+            _ => key.to_owned(),
+        };
+        let from = if namespace == ACCESS { HEAD } else { VIEW };
+        let document = self.store().get(from, &name).await?.value;
+        let right = match document {
+            None => false,
+            Some(view) if namespace == RECENT => match Published::parse(view) {
+                Ok(view) => recent(&view.document).is_some_and(|(own, _)| own == key),
+                // The check of the document says what is wrong.
+                Err(_) => true,
+            },
+            Some(_) => true,
+        };
+        Ok((!right).then_some((owner, PAGES)))
     }
 }

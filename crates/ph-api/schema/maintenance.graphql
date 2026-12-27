@@ -1,0 +1,38 @@
+
+  """
+  Work on the whole store that an operator started. The server does it in small
+  steps beside its requests, and goes on after a restart.
+  """
+  type MaintenanceRun {
+    id: String!
+    "check, compact or rebuild."
+    kind: String!
+    "running, done, cancelled or failed."
+    state: String!
+    startedAtUtcMs: Float!
+    finishedAtUtcMs: Float
+    "The documents that it has looked at."
+    documents: Float!
+    "What it found or changed until now. The fields depend on the kind."
+    report: JSONObject!
+    error: String
+  }
+
+  extend type Query {
+    "The running or the last work, also from before the start of this server."
+    maintenance: MaintenanceRun
+  }
+
+  extend type Mutation {
+    """
+    Starts work on the whole store and answers at once; poll maintenance. The
+    kinds are check, compact and rebuild. If the same kind runs already, this
+    answers with that run. It is refused while another kind runs.
+    """
+    startMaintenance(kind: String!): MaintenanceRun!
+    """
+    Stops the running work after its current step. What it did stays, because
+    each step leaves a complete store.
+    """
+    cancelMaintenance: MaintenanceRun
+  }

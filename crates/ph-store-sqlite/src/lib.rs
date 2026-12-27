@@ -251,6 +251,7 @@ impl Backend for SqliteStore {
         Ok(Reclaim::Done {
             before: before as u64,
             after: after as u64,
+            more: left > 0,
             message: if left == 0 {
                 "SQLite incremental vacuum completed. Sizes cover the database, excluding its WAL."
             } else {

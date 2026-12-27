@@ -382,3 +382,79 @@ async fn both_kinds_of_drives_are_listed_and_an_unknown_remote_is_not_found() ->
     assert!(facts.document_types.unwrap().contains(kind));
     sb.stop().await
 }
+
+#[tokio::test]
+async fn an_administrator_checks_compacts_and_rebuilds_a_running_server() -> Result<()> {
+    use std::time::Duration;
+    let temp = tempfile::tempdir()?;
+    let mut config = Config::default();
+    config.node.examples = true;
+    config.node.data_dir = temp.path().into();
+    config.server.port = 0;
+    config.server.inspection_admin = true;
+    config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    let admin = "0x0000000000000000000000000000000000005678";
+    config.authorization.admins = vec![admin.into()];
+    let (key, other) = (AppKey::generate(), AppKey::generate());
+    let stranger = "0x0000000000000000000000000000000000008765";
+    for (key, address) in [(&key, admin), (&other, stranger)] {
+        let claims = Claims {
+            address: address.into(),
+            app_key: key.did().into(),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            expires_at: None,
+        };
+        config.node.credentials()?.grant(&claims, None)?;
+    }
+    let server = Switchboard::start(config).await?;
+    let graph = |key: &AppKey, address: &str| -> Result<Graph> {
+        Ok(Graph {
+            url: server.url(),
+            bearer: key.bearer(address, "eip155", 1, now(), 120, None)?,
+        })
+    };
+    let (admin, stranger) = (graph(&key, admin)?, graph(&other, stranger)?);
+    let client = &server.app.runtime.client;
+    for i in 0..12 {
+        client
+            .create_named(ph_examples::SPRINT, &format!("Sprint {i}"))
+            .await?;
+    }
+
+    for (kind, field, expected) in [
+        ("check", "check", json!(12)),
+        ("compact", "receipts", json!(0)),
+        ("rebuild", "rebuilt", json!(12)),
+    ] {
+        let start = format!("mutation {{ startMaintenance(kind: \"{kind}\") {{ id }} }}");
+        for call in [
+            &*start,
+            "mutation { cancelMaintenance { id } }",
+            "{ maintenance { id } }",
+        ] {
+            let answer = stranger.send("/inspection-admin", call, true).await?;
+            assert_eq!(answer["errors"][0]["extensions"]["code"], "FORBIDDEN");
+            let answer = stranger.send("/inspection-admin", call, false).await?;
+            assert!(answer["errors"].is_array(), "{answer}");
+        }
+        let id = admin.query(&start).await?["startMaintenance"]["id"].clone();
+        let mut run = Value::Null;
+        for _ in 0..1000 {
+            let all = "{ maintenance { id kind state documents report error } }";
+            run = admin.query(all).await?["maintenance"].take();
+            if run["state"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!((&run["id"], &run["state"]), (&id, &json!("done")), "{run}");
+        let mut found = &run["report"][field];
+        if kind == "check" {
+            assert_eq!(found["problems"], json!([]));
+            found = &found["documents"];
+        }
+        assert_eq!(*found, expected, "{run}");
+    }
+    server.stop().await
+}

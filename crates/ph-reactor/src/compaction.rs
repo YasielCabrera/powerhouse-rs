@@ -9,12 +9,12 @@ use crate::{
 use anyhow::Result;
 use ph_store::{Commit, StoreError};
 use ph_wire::{parse_millis, timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What `Reactor::compact` changed. All zero means that nothing was left to do.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Compaction {
     /// Documents whose record of an earlier version was made smaller.
@@ -35,8 +35,26 @@ const FORGOTTEN: [&str; 4] = [INPUT, PROJECT, JOB, RECENT];
 /// Set when the keys that an earlier version left there are gone.
 const SWEPT: &str = "swept";
 
+/// Where [`Reactor::compact_page`] goes on.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Compacting {
+    #[default]
+    Begin,
+    /// After the document with this key.
+    Documents(String),
+    Receipts(Pruning),
+    Markers(Sweep),
+    Done,
+}
+impl Compacting {
+    pub fn is_done(&self) -> bool {
+        matches!(self, Self::Done)
+    }
+}
+
 /// Where [`Reactor::sweep_page`] goes on.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Sweep {
     started: bool,
     /// A position in [`FORGOTTEN`].
@@ -51,10 +69,11 @@ impl Sweep {
 }
 
 /// Where [`Reactor::prune_page`] goes on.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Pruning {
     /// The time before which receipts are old, and the batches that had an
-    /// unfinished job at the start.
+    /// unfinished job at the start. A caller that loses this gets a new one.
+    #[serde(skip)]
     round: Option<(i64, BTreeSet<String>)>,
     after: Option<String>,
     done: bool,
@@ -72,37 +91,70 @@ impl Reactor {
     pub async fn compact(&self, stop: impl Fn() -> bool) -> Result<Compaction> {
         self.verify_profile().await?;
         let mut total = Compaction::default();
-        let mut after = None;
-        loop {
-            let page = self.store().scan(HEAD, "", after.as_deref(), 64).await?;
-            if page.is_empty() {
-                break;
-            }
-            after = page.last().map(|row| row.key.clone());
-            for row in page {
-                if stop() {
-                    return Ok(total);
-                }
-                let head: Head = serde_json::from_value(row.value)?;
-                let key = head.document.key();
-                if !head.bindings.is_empty() {
-                    total.documents += usize::from(self.shrink_head(&key).await?);
-                }
-                let frames = self.rewrite_keyframes(&key, &stop).await?;
-                total.keyframes_rewritten += frames.rewritten;
-                total.keyframes_removed += frames.removed;
-            }
-        }
-        total.receipts = self.prune_receipts(&stop).await?;
-        // An earlier version can have run in between, so look in any case.
-        let mut place = Sweep {
-            started: true,
-            ..Sweep::default()
-        };
+        let mut place = Compacting::default();
         while !stop() && !place.is_done() {
-            total.markers += self.sweep_page(&mut place, 256).await?;
+            self.compact_page(&mut place, 256, &mut total, &stop)
+                .await?;
         }
         Ok(total)
+    }
+    /// As [`Reactor::compact`], but look at the next records of this number.
+    /// `place` is where the next call goes on, and `total` counts for all calls.
+    /// Gives how many documents it looked at.
+    pub async fn compact_page(
+        &self,
+        place: &mut Compacting,
+        rows: u32,
+        total: &mut Compaction,
+        stop: impl Fn() -> bool,
+    ) -> Result<usize> {
+        let after = match place {
+            Compacting::Begin => None,
+            Compacting::Documents(after) => Some(after.clone()),
+            Compacting::Receipts(receipts) => {
+                total.receipts += self.prune_page(receipts, rows).await?;
+                if receipts.is_done() {
+                    // An earlier version can have run in between, so look in
+                    // any case.
+                    *place = Compacting::Markers(Sweep {
+                        started: true,
+                        ..Sweep::default()
+                    });
+                }
+                return Ok(0);
+            }
+            Compacting::Markers(markers) => {
+                total.markers += self.sweep_page(markers, rows).await?;
+                if markers.is_done() {
+                    *place = Compacting::Done;
+                }
+                return Ok(0);
+            }
+            Compacting::Done => return Ok(0),
+        };
+        // A document can be large, and a page is in the memory as a whole.
+        let rows = rows.min(64);
+        let page = self.store().scan(HEAD, "", after.as_deref(), rows).await?;
+        if page.is_empty() {
+            *place = Compacting::Receipts(Pruning::default());
+        }
+        let mut seen = 0;
+        for row in page {
+            if stop() {
+                break;
+            }
+            let head: Head = serde_json::from_value(row.value)?;
+            let key = head.document.key();
+            if !head.bindings.is_empty() {
+                total.documents += usize::from(self.shrink_head(&key).await?);
+            }
+            let frames = self.rewrite_keyframes(&key, &stop).await?;
+            total.keyframes_rewritten += frames.rewritten;
+            total.keyframes_removed += frames.removed;
+            *place = Compacting::Documents(row.key);
+            seen += 1;
+        }
+        Ok(seen)
     }
 
     async fn shrink_head(&self, key: &DocumentKey) -> Result<bool> {

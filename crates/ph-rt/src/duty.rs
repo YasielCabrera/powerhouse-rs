@@ -65,6 +65,11 @@ pub trait Duty: Send + Sync + 'static {
     async fn close(&self) -> Result<()> {
         Ok(())
     }
+    /// Whether the duty itself stops work that ends the program again and again.
+    /// A host sets every other duty aside then, for a longer time each time.
+    fn gives_up(&self) -> bool {
+        false
+    }
     /// Where the duty runs when several processes share one store.
     fn place(&self) -> Place {
         Place::Store

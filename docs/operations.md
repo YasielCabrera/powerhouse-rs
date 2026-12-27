@@ -526,7 +526,9 @@ A `ph-rs` command accepts only the runtime options that it uses, before or after
 | `switchboard` | All options except `--branch` |
 | `run`, `dev` | As `switchboard`, without `--config` and `--switchboard-config`. The host file has these settings |
 | `backup` | The options of `doctor`, or `--url` and `--token-env` for a server that runs |
-| `doctor`, `document import`, `channels`, `rebuild`, `compact`, `processors` | The settings file, `--data-dir`, `--postgres-env`, `--hypercore`, `--memory`, and `--package`, `--examples` and `--no-examples` for the models |
+| `document import`, `channels` | The settings file, `--data-dir`, `--postgres-env`, `--hypercore`, `--memory`, and `--package`, `--examples` and `--no-examples` for the models |
+| `doctor`, `compact`, `rebuild`, `processors` | The same options, or `--url` and `--token-env` for a server that runs |
+| `maintenance` | `--url` and `--token-env` |
 | The other `document` commands, `drive`, `sync` | The same options and `--branch` |
 | `restore` | The options of `doctor` without `--memory`, or `--url` and `--token-env` for a [new Worker](worker.md#restore-into-a-worker) |
 | `hypercore import`, `import-server` | The options of `doctor` without `--memory` |
@@ -765,8 +767,10 @@ ph-rs drive list team --url https://docs.example.org --token-env TEAM_TOKEN
 | --- | --- |
 | `document create`, `list`, `get`, `apply`, `undo`, `redo`, `history`, `upgrade`, `rename` and `delete` | Yes |
 | `drive create`, `list`, `mkdir`, `add`, `move`, `rename` and `remove` | Yes |
+| `doctor`, `compact`, `rebuild` and `processors` | Yes, for [an administrator](#maintain-a-running-server) |
+| `maintenance status` and `maintenance cancel` | Always |
 | `mcp` | Always. It [connects an MCP client](#connect-an-mcp-client-over-stdio) |
-| `document duplicate`, `access`, `export` and `import`, `drive copy`, `sync`, and the commands for the store | No. Stop the server first |
+| `document duplicate`, `access`, `export` and `import`, `drive copy`, `sync`, and the other commands for the store | No. Stop the server first |
 | `access-token`, `identity status`, `models` | They never open the store |
 
 - The address can have the prefix of the server, or end in `/graphql`, `/graphql/r` or `/mcp`. It must use HTTPS. Plain HTTP works only on the same computer.
@@ -779,6 +783,35 @@ ph-rs drive list team --url https://docs.example.org --token-env TEAM_TOKEN
 - `create` needs more than one request. If one fails after the first, the error has the ID of the new document.
 
 No command starts a server by itself.
+
+### Maintain a running server
+
+An administrator can check, compact and rebuild the store of a server that runs, also of [one in a Worker](worker.md):
+
+```sh
+ph-rs doctor --url https://docs.example.org --token-env TEAM_TOKEN
+ph-rs compact --url https://docs.example.org --token-env TEAM_TOKEN
+ph-rs rebuild --url https://docs.example.org --token-env TEAM_TOKEN
+```
+
+The server needs `server.inspectionAdmin`, or `INSPECTION_ADMIN_ENABLED`, and `processors` also needs `server.inspection`. Each command prints the same report as on the store of a stopped server.
+
+- **The server does the work in small steps beside its requests.** It stores its place after each step, so it goes on after a restart or a crash. If one step ends the server or meets an error of the database five times in a row, the work stops with an error.
+- **You can stop the command with Ctrl+C, and the server goes on.** The same command joins the work that runs. `ph-rs maintenance status --url …` shows the running or the last work with its report. `ph-rs maintenance cancel --url …` stops it after the current step, and what it did stays.
+- One kind runs at a time. A command for another kind is refused until then. If [several servers share one store](#several-servers-with-one-store), one of them does the steps.
+- **People can read and edit during a rebuild.** Each document gets all its new records in one commit, so nobody sees half of them, and an edit at the same time counts.
+- The check compares each document when nobody writes to it. A report has at most 500 entries of each kind, and the command says how many more there are.
+- `compact` gives space back in steps of half a second, because nobody can write during such a step. PostgreSQL does it in one step.
+- `processors list` shows only the processors that run. On the store of a stopped server it also shows the ones whose package is gone.
+- The database in a Worker has no version of its tables, so its report has no `schemaVersion`.
+
+A program can use the graph `/graphql/inspection-admin` directly. `kind` is `check`, `compact` or `rebuild`:
+
+```graphql
+mutation { startMaintenance(kind: "rebuild") { id state } }
+query { maintenance { kind state documents report error } }
+mutation { cancelMaintenance { state } }
+```
 
 ### Move the documents of a TypeScript server
 
@@ -945,7 +978,7 @@ The operation log keeps every signed operation. The records beside it stay small
 - A receipt names the operations that its job added to the log, and does not store them again. Receipts of an earlier version keep their copies until they expire. If you return to an earlier version, it shows no operations for the receipts of this one. The operations themselves are in the log.
 - Only the server, Connect and a `Runtime` of `Builder::open` delete receipts by themselves. An app that uses a `Reactor` without a `Runtime` calls `prune_receipts` itself. An app that [assembles its `Runtime`](applications.md#start-without-a-disk-or-processes) calls the [background work](applications.md#call-the-background-work) of the runtime. Without these calls, all receipts stay.
 
-**After an upgrade from a version without this section, clean up once.** Such a version stored the address of every signer again in each saved state, and it kept every receipt. The store opens as it is and gives the same results. It becomes smaller when you stop the server and run:
+**After an upgrade from a version without this section, clean up once.** Such a version stored the address of every signer again in each saved state, and it kept every receipt. The store opens as it is and gives the same results. It becomes smaller when you stop the server and run this command, or [run it with `--url`](#maintain-a-running-server):
 
 ```sh
 ph-rs --switchboard-config team.json compact
@@ -2288,7 +2321,7 @@ A processor that throws stops at the failed batch and stays stopped after a rest
 
 The list has one entry for each drive and processor. An idle processor writes nothing to the store. Its times and counts have a part for the last minute and a part since the start of the server, and they end with its drive.
 
-With the server stopped, use its own settings file:
+With the server stopped, use its own settings file. For [a running server](#maintain-a-running-server), use `--url` and `--token-env` in its place:
 
 ```sh
 ph-rs --switchboard-config team.json processors list
@@ -2296,7 +2329,7 @@ ph-rs --switchboard-config team.json processors retry PROCESSOR
 ph-rs --switchboard-config team.json processors replay PROCESSOR --from 0
 ```
 
-`PROCESSOR` is a `processorId` from the list, or a `factoryId` for all processors of that factory. The work starts when the server starts again. `replay` delivers operations that the processor already had, so use it only if the processor writes by document ID or operation ID. Without `--from`, it starts at the first operation.
+`PROCESSOR` is a `processorId` from the list, or a `factoryId` for all processors of that factory. A stopped server begins the work when it starts again, and a running one at once. `replay` delivers operations that the processor already had, so use it only if the processor writes by document ID or operation ID. Without `--from`, it starts at the first operation.
 
 On a running server with a restricted policy and `server.inspectionAdmin`, an administrator can send the same requests to `/graphql/inspection-admin`:
 
@@ -2457,7 +2490,7 @@ A change of a group can also decide again about earlier edits. For example, a pe
 
 ### Check a store
 
-Stop the server and run `ph-rs doctor` with its settings. The command reads every operation, replays every document and compares the result with the stored records. It repairs nothing, and it does not create a store that is missing. A sound store gives a JSON report and exit code 0.
+Stop the server and run `ph-rs doctor` with its settings, or [use `--url`](#maintain-a-running-server) while it runs. The command reads every operation, replays every document and compares the result with the stored records. It repairs nothing, and it does not create a store that is missing. A sound store gives a JSON report and exit code 0.
 
 The report has the version of the tables in `schemaVersion`. A store of an earlier version of `ph-rs` can need migrations. The command does not run them. It prints their names, checks no document and exits with code 1:
 

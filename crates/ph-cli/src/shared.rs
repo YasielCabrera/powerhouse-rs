@@ -73,6 +73,8 @@ pub const REPLACE: &[Names] = &[SETTINGS, MODELS];
 /// A database that outlives the command.
 pub const PERSISTENT: &[Names] = &[SETTINGS, MODELS, STORAGE];
 pub const RUNTIME: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory"]];
+/// The whole store, or a running server that has it.
+pub const MAINTENANCE: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory"], CONNECTION];
 pub const DOCUMENTS: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory", "branch"]];
 /// The whole store, or the one of a running server.
 pub const SAVED: &[Names] = &[SETTINGS, MODELS, STORAGE, &["memory"], CONNECTION];
@@ -264,13 +266,14 @@ mod tests {
             ("csd-pghen---", "hypercore import x"),
             ("csd-pghen--u", "restore x"),
             ("csd-pghen---", "import-server --from x"),
-            ("csdmpghen---", "doctor"),
+            ("csdmpghen--u", "doctor"),
             ("csdmpghen---", "document import x"),
             ("csdmpghen--u", "backup x"),
             ("csdmpghen---", "channels"),
-            ("csdmpghen---", "rebuild"),
-            ("csdmpghen---", "compact"),
-            ("csdmpghen---", "processors list"),
+            ("csdmpghen--u", "rebuild"),
+            ("csdmpghen--u", "compact"),
+            ("csdmpghen--u", "processors list"),
+            ("-----------u", "maintenance status"),
             ("csd---------", "access-token"),
             ("csd---------", "identity token"),
             ("csd---------", "login"),

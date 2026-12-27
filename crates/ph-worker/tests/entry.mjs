@@ -103,7 +103,8 @@ export class Switchboard extends Base {
   pause = 2000;
   /** With `TEST_PURGE`, the background work waits for `/test/purge`. The page
    * of a purge with this number then never ends, so that a test can kill the
-   * process in the middle of its transaction. */
+   * process in the middle of its transaction. With `TEST_PAGE`, a page is
+   * instead what writes a record with this text. */
   pages = 0;
   gate = new Promise((open) => (this.open = open));
   /** The models that a test gives in place of a storage. */
@@ -132,17 +133,17 @@ export class Switchboard extends Base {
           // The start that runs a kept subscription again ends the program.
           if (this.env.TEST_RESUME && text.startsWith("SELECT part"))
             this.trap();
-          if (
-            this.env.TEST_PURGE &&
-            text.startsWith("DELETE FROM ph_store_events") &&
-            ++this.pages === this.env.TEST_PURGE
-          ) {
+          const has = (part) => params.some((p) => String(p).includes(part));
+          const { TEST_PURGE, TEST_PAGE } = this.env;
+          const page = TEST_PAGE
+            ? text.startsWith("INSERT") && has(TEST_PAGE)
+            : text.startsWith("DELETE FROM ph_store_events");
+          if (TEST_PURGE && page && ++this.pages === TEST_PURGE) {
             sql.exec(text, ...params);
-            console.log("purge stopped");
+            console.log("page stopped");
             // For some minutes, in case nobody kills it.
             for (let n = 0; n < 1e11; n++);
           }
-          const has = (part) => params.some((p) => String(p).includes(part));
           if (text.startsWith("INSERT INTO ph_store_events") && has(POISON)) {
             if (!this.env.TEST_BUSY) this.trap();
             throw Error("The disk is busy");

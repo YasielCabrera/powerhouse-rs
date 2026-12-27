@@ -61,6 +61,9 @@ impl Subgraph for Admin {
                 runner.wait_for(id, target, Duration::from_secs(2)).await?;
                 Ok(json!(true))
             }
+            "maintenance" => s.maintenance.current().await,
+            "startMaintenance" => s.maintenance.start(text(args, "kind")?).await,
+            "cancelMaintenance" => s.maintenance.cancel().await,
             other => s.keyframes.resolve(other, args),
         }
     }
