@@ -1,13 +1,13 @@
 //! A backup is a folder with the archive of the store and the current files of
 //! the attachments. App keys and deployment secrets are backed up apart.
 use anyhow::{Context, Result, bail, ensure};
-use ph_attachments::{Header, Service, Status, is_unusable};
+use ph_attachments::{Header, NAMES, Service, Status, is_unusable};
 use ph_identity::{private, store_account, stored_account};
 use ph_runtime::{Builder, Config, Runtime, now};
 use ph_store::{
-    Export, MAX_PAGE, Snapshot, Store,
+    Export, MAX_PAGE, Snapshot, Store, StoredRecord,
     archive::{self, Reader, Writer},
-    transfer::{Line, copy},
+    transfer::{Line, Page, Text, copy},
 };
 use ph_store_sqlite::SqliteStore;
 use ph_switchboard::Attachments;
@@ -22,8 +22,11 @@ use std::{
 
 /// The archive in the folder of a backup.
 const ARCHIVE: &str = "store.jsonl.gz";
+/// The database file of a Worker, if a person puts the files beside it.
+const DATABASE: &str = "store.sqlite3";
 const FILES: &str = "attachments";
-const HEADERS: &str = "attachments.metadata";
+pub const PRIVATE: &str = "The backup has the documents, permissions, sessions and encrypted secrets of the server, so keep it private. It does not have the application key, the secrets key and the tables of packages. Save them apart.";
+pub const HEADERS: &str = "attachments.metadata";
 
 /// Version 1, which has the whole store in one JSON file.
 #[derive(Deserialize)]
@@ -50,18 +53,21 @@ impl Manifest {
 }
 
 /// What a restore can read.
-enum Source {
+pub enum Source {
     Snapshot(PathBuf),
     Archive(PathBuf),
     /// The database file of a Durable Object, or of a stopped native server.
     Database(PathBuf),
 }
 impl Source {
-    fn find(path: &Path) -> Result<Self> {
+    pub fn find(path: &Path) -> Result<Self> {
         if path.is_dir() {
             let archive = path.join(ARCHIVE);
+            let database = path.join(DATABASE);
             return Ok(if archive.exists() {
                 Self::Archive(archive)
+            } else if database.exists() {
+                Self::Database(database)
             } else {
                 Self::Snapshot(path.into())
             });
@@ -82,29 +88,79 @@ impl Source {
         }
     }
     /// Fill an empty store. Returns its head and the key of the earlier server.
-    async fn copy_to(&self, store: &dyn Store) -> Result<(u64, Option<String>)> {
+    /// The files of a server on this computer have the names of their content, so
+    /// it needs the names of a bucket only until it has the files.
+    async fn copy_to(&self, store: &dyn Store, names: bool) -> Result<(u64, Option<String>)> {
+        let copy = async |export: &mut dyn Export| {
+            let mut export = Moved { export, names };
+            copy(&mut export, store).await
+        };
         Ok(match self {
             Self::Snapshot(folder) => {
                 let (manifest, snapshot) = Manifest::read(folder)?;
-                let head = copy(snapshot.into_export()?.as_mut(), store).await?;
+                let head = copy(snapshot.into_export()?.as_mut()).await?;
                 (head, Some(manifest.identity))
             }
             Self::Archive(path) => {
                 let mut archive = Reader::new(File::open(path)?)?;
-                let head = copy(&mut archive, store).await?;
+                let head = copy(&mut archive).await?;
                 (head, archive.header().identity.clone())
             }
             Self::Database(path) => {
                 let database = SqliteStore::exported(path).await?;
-                let head = copy(database.begin_export().await?.as_mut(), store).await?;
+                let head = copy(database.begin_export().await?.as_mut()).await?;
                 database.close().await;
                 (head, None)
             }
         })
     }
+    /// Write it as an archive of this version.
+    pub async fn write_to<W: Write + Send>(&self, out: W) -> Result<W> {
+        let archive = |identity| Writer::new(out, &archive::Header::new(identity));
+        let (out, _) = match self {
+            Self::Snapshot(folder) => {
+                let (manifest, snapshot) = Manifest::read(folder)?;
+                let mut export = snapshot.into_export()?;
+                archive::write(export.as_mut(), archive(Some(manifest.identity))?).await?
+            }
+            Self::Archive(path) => {
+                let mut source = Reader::new(File::open(path)?)?;
+                let out = archive(source.header().identity.clone())?;
+                archive::write(&mut source, out).await?
+            }
+            Self::Database(path) => {
+                let database = SqliteStore::exported(path).await?;
+                let mut export = database.begin_export().await?;
+                let written = archive::write(export.as_mut(), archive(None)?).await?;
+                drop(export);
+                database.close().await;
+                written
+            }
+        };
+        Ok(out)
+    }
 }
 
-fn parent(path: &Path) -> &Path {
+/// What a server on this computer takes from an export.
+struct Moved<'a> {
+    export: &'a mut dyn Export,
+    names: bool,
+}
+#[ph_rt::async_trait]
+impl Export for Moved<'_> {
+    async fn next(&mut self) -> ph_store::Result<Page> {
+        let mut page = self.export.next().await?;
+        if !self.names {
+            page.lines.retain(|line| match line {
+                Line::Record(record) => !NAMES.contains(&&*record.namespace),
+                _ => true,
+            });
+        }
+        Ok(page)
+    }
+}
+
+pub fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
@@ -136,6 +192,15 @@ fn header(key: &str, value: Value) -> Result<Option<Header>> {
     );
     Ok(matches!(header.status, Status::Available).then_some(header))
 }
+/// The attachment of this line of an archive.
+pub fn attachment(record: &StoredRecord<Text>) -> Result<Option<Header>> {
+    match &record.value {
+        Some(value) if record.namespace == HEADERS => {
+            header(&record.key, serde_json::from_str(value.get())?)
+        }
+        _ => Ok(None),
+    }
+}
 /// Do this with each attachment of the store. Returns how many there are.
 async fn each_file(
     store: &dyn Store,
@@ -161,8 +226,10 @@ async fn each_file(
 fn blob(root: &Path, hash: &str) -> PathBuf {
     root.join(FILES).join("content").join(&hash[..2]).join(hash)
 }
-fn check_file(root: &Path, header: &Header) -> Result<()> {
-    let path = blob(root, &header.hash);
+async fn check_file(root: &Path, files: &Service, header: &Header) -> Result<()> {
+    let name = files.path_of(header).await?;
+    let name = name.with_context(|| format!("missing attachment {}", header.hash))?;
+    let path = root.join(FILES).join(name);
     let meta = fs::symlink_metadata(&path)
         .with_context(|| format!("missing attachment {}", header.hash))?;
     ensure!(
@@ -200,10 +267,7 @@ pub async fn save(runtime: &Runtime, settings: &Attachments, path: &Path) -> Res
             let Line::Record(record) = line else {
                 continue;
             };
-            let Some(value) = record.value.filter(|_| record.namespace == HEADERS) else {
-                continue;
-            };
-            let Some(header) = header(&record.key, serde_json::from_str(value.get())?)? else {
+            let Some(header) = attachment(&record)? else {
                 continue;
             };
             if places.is_none() {
@@ -228,9 +292,7 @@ pub async fn save(runtime: &Runtime, settings: &Attachments, path: &Path) -> Res
     drop(archive);
     ensure!(runtime.store().writable(), "lost ownership during backup");
     ph_packages::archive::rename_folder(temp, path)?;
-    eprintln!(
-        "The backup has the documents, permissions, sessions and encrypted secrets of the server, so keep it private. It does not have the application key, the secrets key and the tables of packages. Save them apart."
-    );
+    eprintln!("{PRIVATE}");
     Ok(json!({
         "backup": path,
         "head": end.head,
@@ -260,7 +322,7 @@ pub async fn restore(config: Config, settings: &Attachments, path: &Path) -> Res
     // any production rows. This catches missing or changed model families.
     let scratch = private::TemporaryFolder::new_in(&config.data_dir)?;
     let copied = SqliteStore::open(scratch.path().join("trial.sqlite3")).await?;
-    let (head, identity) = source.copy_to(&copied).await?;
+    let (head, identity) = source.copy_to(&copied, true).await?;
     let trial = Builder::new(config.clone())
         .store(Arc::new(copied.clone()))
         .trial()
@@ -288,9 +350,20 @@ pub async fn restore(config: Config, settings: &Attachments, path: &Path) -> Res
             });
             return Ok((files.await?, missing));
         };
-        let files = each_file(store, async |header| check_file(folder, header)).await?;
-        if files > 0 {
-            let source = Service::filesystem(trial.reactor().clone(), folder.join(FILES))?;
+        let place = folder.join(FILES);
+        let mut source = None;
+        let files = each_file(store, async |header| {
+            if source.is_none() {
+                ensure!(place.is_dir(), "missing attachment {}", header.hash);
+                source = Some(Service::copied(trial.reactor().clone(), &place)?);
+            }
+            match &source {
+                Some(source) => check_file(folder, source, header).await,
+                None => Ok(()),
+            }
+        });
+        let files = files.await?;
+        if let Some(source) = source {
             // Validate the entire input before writing even one object.
             each_file(store, async |header| source.verify_object(header).await).await?;
             let destination = settings.service(&trial)?;
@@ -307,7 +380,7 @@ pub async fn restore(config: Config, settings: &Attachments, path: &Path) -> Res
     let (files, missing) = check?;
     // Content addressed files are idempotent. Commit the store last, so an
     // interruption never publishes a row referencing an incomplete copy.
-    source.copy_to(backend.as_ref()).await?;
+    source.copy_to(backend.as_ref(), false).await?;
     // The account signs in only its own key, so another key could not start.
     if let Some(account) = stored_account(backend.as_ref()).await?
         && account["credentialSubject"]["id"] != key.did()
@@ -335,7 +408,7 @@ pub async fn restore(config: Config, settings: &Attachments, path: &Path) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ph_attachments::{Options, hash};
+    use ph_attachments::{Blobs, Memory, Options, hash};
 
     #[tokio::test]
     async fn a_backup_and_an_external_attachment_folder_are_private() -> Result<()> {
@@ -381,6 +454,43 @@ mod tests {
         let runtime = Runtime::open(config).await?;
         let (_, file) = settings.service(&runtime)?.get(&hash(b"note")).await?;
         assert_eq!(file.bytes().await?.as_ref(), b"note");
+        runtime.close().await
+    }
+
+    /// The bucket of a Worker has names of its own, and its store knows them.
+    #[tokio::test]
+    async fn the_files_of_a_bucket_get_the_names_of_their_content() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = Runtime::open(Config::at(root.path().join("data"))).await?;
+        let bucket = Arc::new(Memory::default());
+        let files = Service::over(runtime.reactor().clone(), bucket.clone());
+        let user = runtime.reactor().subject();
+        let options = Options::new("note.txt", "text/plain");
+        let id = files.reserve(&user, options).await?.reservation_id;
+        files.put(&user, &id, "note".into()).await?;
+        let backup = root.path().join("backup");
+        fs::create_dir_all(backup.join(FILES))?;
+        let out = File::create(backup.join(ARCHIVE))?;
+        let out = Writer::new(out, &archive::Header::new(None))?;
+        archive::write(runtime.store().begin_export().await?.as_mut(), out).await?;
+        runtime.close().await?;
+
+        let config = Config::at(root.path().join("restored"));
+        let settings = Attachments::default();
+        let missing = restore(config.clone(), &settings, &backup).await;
+        assert!(missing.unwrap_err().to_string().contains("missing"));
+        for (name, _) in bucket.list(None).await?.files {
+            let file = bucket.open(&name, None).await?.unwrap();
+            fs::write(backup.join(FILES).join(name), file.bytes().await?)?;
+        }
+        let restored = restore(config.clone(), &settings, &backup).await?;
+        assert_eq!(restored["attachments"], 1);
+        let runtime = Runtime::open(config).await?;
+        let (_, file) = settings.service(&runtime)?.get(&hash(b"note")).await?;
+        assert_eq!(file.bytes().await?.as_ref(), b"note");
+        for name in NAMES {
+            assert!(runtime.store().scan(name, "", None, 1).await?.is_empty());
+        }
         runtime.close().await
     }
 }
