@@ -194,9 +194,20 @@ An object has one alarm. The platform wakes the object at its time, also after t
 - **Each commit makes sure that an alarm comes within 5 seconds**, or within 10 seconds while the work of an alarm runs. This happens in the same step that stores the data. So an accepted edit always gets its result, even if the server ends right after the answer.
 - After the work, the alarm moves to the time when the next work is due, for example the next exchange with a peer. An object without such work has only one alarm in an hour, which deletes old receipts. It sleeps in between.
 - The database keeps the due times, so a start does not run everything again. After an error, work waits 10 seconds, and then twice as long each time, up to an hour. Other work goes on.
-- A workflow with a schedule or a pause goes on at its time. If the server ends in the middle of a step, the run goes on after a minute, when nobody can still work on it.
+- [Workflows](#workflows) with a schedule or a pause go on at their time.
 - If the server does not start, for example because of a wrong secret, a waiting alarm tries again every 10 minutes.
 - An edit that comes alone changes the alarm twice. The platform counts each change as a written row.
+
+### Workflows
+
+[Workflows](operations.md#run-the-first-workflow) run in the object, with their schedules, pauses, retries, webhooks and approvals. They need no request: the [alarm](#the-alarm) wakes the object for the next one.
+
+- **A run survives the end of the object**, because the database has each step. If the object ends in the middle of a step, the run goes on after a minute, when nobody can still work on it.
+- **A run that waits costs nothing.** While it waits for a time, an approval or a callback, the object can sleep. The page of an approval and the link of a callback wake it.
+- **A synchronous webhook gets its answer from the same object.** Its run begins at once, and the end of the run wakes the request. The object stays awake for that time.
+- **The test of a webhook in the editor waits in the memory of the object**, as long as its request is open. If the object ends meanwhile, start the test again.
+- **One attempt of a step takes at most 10 minutes**, also if the step or [`workflowLimits`](operations.md#workflow-limits-and-addresses) permits more. The error of a longer step tells both numbers. A native server permits a day. The object stays awake for the whole step, and the platform counts this time. Divide longer work into steps, or let the other server call back and wait for it.
+- The keys of webhooks and all other values of the vault are encrypted in the database. This needs the secret `PH_WORKFLOWS_SECRETS_MASTER_KEY`, because an object has no disk for a `secrets.key`. A server that runs workflows does not start without it.
 
 ### Work that ends the server
 
@@ -380,6 +391,7 @@ The second row grows with the document, because the server hashes the whole stat
 - [models.mjs](../crates/ph-worker/tests/models.mjs) runs the [model cases](../contracts/models) with models in Rust, WebAssembly and JavaScript and compares their hashes. It also has reducers that never end or fill the memory.
 - [crash.mjs](../crates/ph-worker/tests/crash.mjs) kills the process 20 times while edits arrive. No accepted edit is lost, and none is there twice.
 - [alarm.mjs](../crates/ph-worker/tests/alarm.mjs) sends no request and waits for the alarm: after 10 kills in the middle of its work, for a workflow with a pause and other work that is due later, beside work that always fails, and after requests whose body is slow.
+- [workflows.mjs](../crates/ph-worker/tests/workflows.mjs) runs a schedule without a request, a run with a delay over five kills, the page of an approval after a sleep, and requests that wait for their run. Some of these tests run with a faster clock.
 - [large.mjs](../crates/ph-worker/tests/large.mjs) starts an object with 20,000 protected documents. The first query must be there within a second, with less than 40 MB of memory.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
 - [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, another `Host`, the settings of a native server, a start without a key or an administrator, the page that this gives, streams, limits, sign-in, a drive that two Workers keep in sync, and peers that never answer.

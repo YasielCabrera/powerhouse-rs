@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get},
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
 type Params = BTreeMap<String, String>;
 const REASON_LENGTH: usize = 2000;
@@ -170,29 +170,6 @@ impl Engine {
             self.real_answer(run, leg);
         }
         Ok(run)
-    }
-    /// Follow a run until `done` holds or `limit` ends, and then give its
-    /// current state as an error. The scheduler executes the run, so it goes on
-    /// whatever happens to the caller. The answer does not have the steps.
-    pub(crate) async fn watch(
-        &self,
-        id: &str,
-        limit: impl Future<Output = ()>,
-        done: impl Fn(&Run) -> bool,
-    ) -> Result<std::result::Result<Run, Run>> {
-        tokio::pin!(limit);
-        let mut pause = Duration::from_millis(5);
-        loop {
-            let run = self.state(id).await?;
-            if done(&run) {
-                return Ok(Ok(run));
-            }
-            tokio::select! {
-                _ = &mut limit => return Ok(Err(self.state(id).await?)),
-                _ = ph_rt::time::sleep(pause) => {}
-            }
-            pause = (pause * 2).min(Duration::from_millis(100));
-        }
     }
     /// Wait until a run ends or pauses, or until `limit` ends, and give its
     /// state. Needs the scheduler, which is the [`ph_extensions::Task`] of this

@@ -38,6 +38,14 @@ globalThis.fetch = (request, ...rest) => {
   return fetch(request, ...rest);
 };
 
+/** `TEST_CLOCK` has a moment, the time that the clock of the program shows
+ * then, and how fast it runs. The timers of the program do not change. */
+const real = Date.now;
+let [since, shown, factor] = [0, 0, 1];
+Date.now = () => Math.floor(shown + (real() - since) * factor);
+/** When the platform has this time of the program. */
+const platform = (at) => since + (at - shown) / factor;
+
 /** An edit with this name ends the program each time that it runs. With
  * `TEST_BUSY` it only fails, and then its job stays on the disk. */
 const POISON = "Ends the program";
@@ -107,6 +115,10 @@ export class Switchboard extends Base {
     const { sql } = storage;
     sql.exec("CREATE TABLE IF NOT EXISTS test_steps(at INTEGER)");
     const soon = Number(this.env.TEST_ALARM ?? Infinity);
+    const clock = this.env.TEST_CLOCK ?? "0 0 1";
+    [since, shown, factor] = clock.split(" ").map(Number);
+    /** What the log says when this commit is on the disk. */
+    let lines = [];
     return {
       sql: {
         exec: (text, ...params) => {
@@ -119,17 +131,23 @@ export class Switchboard extends Base {
             throw Error("The disk is busy");
           }
           if (has("workflow.runs"))
-            for (const [status, line] of RUN)
-              if (has(status)) console.log(line);
+            for (const [status, line] of RUN) if (has(status)) lines.push(line);
           return sql.exec(text, ...params);
         },
       },
-      transactionSync: (work) => storage.transactionSync(work),
+      transactionSync: (work) => {
+        lines = [];
+        const answer = storage.transactionSync(work);
+        const told = lines;
+        if (told.length)
+          storage.sync().then(() => told.forEach((line) => console.log(line)));
+        return answer;
+      },
       sync: () => storage.sync(),
       // An alarm may come too early, so a test need not wait.
       setAlarm: (at) => {
         console.log("alarm set");
-        return storage.setAlarm(Math.min(at, Date.now() + soon));
+        return storage.setAlarm(Math.min(platform(at), real() + soon));
       },
       deleteAlarm: () => storage.deleteAlarm(),
     };

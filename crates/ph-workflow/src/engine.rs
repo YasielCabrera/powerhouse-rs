@@ -169,6 +169,9 @@ pub struct Engine {
     pub(crate) limits: Limits,
     pub(crate) wake: Arc<Notify>,
     pub(crate) sources_wake: Arc<Notify>,
+    pub(crate) states: crate::watching::States,
+    /// The longest time for one attempt of a step.
+    pub(crate) step_limit: Duration,
     pub(crate) changes: Changes,
     pub(crate) files: Option<Arc<dyn Files>>,
     pub(crate) public_url: Option<String>,
@@ -201,6 +204,8 @@ impl Builder {
             limits: Limits::default(),
             wake: Arc::new(Notify::new()),
             sources_wake: Arc::new(Notify::new()),
+            states: Default::default(),
+            step_limit: crate::pieces::MAX_TIMEOUT,
             changes: Changes::default(),
             files: None,
             public_url: None,
@@ -228,6 +233,18 @@ impl Builder {
     }
     pub fn limits(mut self, limits: Limits) -> Self {
         self.0.limits = limits;
+        self
+    }
+    /// Call this when a request begins to wait for a run. It is for a host that
+    /// runs the engine only at certain times, and it must not wait itself.
+    pub fn on_wait(mut self, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.0.states.on_wait = Some(wake);
+        self
+    }
+    /// The longest time for one attempt of a step on this host, whatever the
+    /// step asks for.
+    pub fn step_limit(mut self, limit: Duration) -> Self {
+        self.0.step_limit = limit.min(crate::pieces::MAX_TIMEOUT);
         self
     }
     /// Receives the times and results of runs, for metrics.
@@ -1109,13 +1126,14 @@ impl Engine {
             Err(error) => return Ok(Err(Failure::new("WorkerError", error.to_string()))),
         };
         let now = self.store.now_ms().await?;
-        let timeout = step
+        let wanted = step
             .timeout_seconds
             .filter(|v| *v > 0)
             .map(Duration::from_secs)
             .or_else(|| action.default_timeout())
             .unwrap_or(self.limits.step_timeout)
             .min(crate::pieces::MAX_TIMEOUT);
+        let timeout = wanted.min(self.step_limit);
         // Set if the deadline of the run comes before the limit of the step. It
         // never cuts a call whose outcome would then be unknown.
         let cut = run.deadline.filter(|at| {
@@ -1233,9 +1251,17 @@ impl Engine {
             }
         }
         let outcome = done.unwrap_or_else(|| Err(Failure::timeout(timeout)));
-        Ok(outcome.map_err(|failure| Failure {
-            indeterminate: failure.indeterminate && record.effect == Effect::External,
-            ..failure
+        let shortened = cut.is_none() && wanted > timeout;
+        Ok(outcome.map_err(|mut failure| {
+            if shortened && failure.name == TIMEOUT {
+                failure.message += &format!(
+                    ". The step asks for {} seconds, and this server permits no more than {}",
+                    wanted.as_secs(),
+                    timeout.as_secs_f64()
+                );
+            }
+            failure.indeterminate &= record.effect == Effect::External;
+            failure
         }))
     }
     pub async fn tick(&self) -> Result<usize> {
