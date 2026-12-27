@@ -431,7 +431,7 @@ fn documents_of_the_system_ask_for_their_drive() -> Result<()> {
         while window.shell.dialog.is_some() {
             anyhow::ensure!(Instant::now() < end, "{}", words(&mut window));
             for button in ["Import", "Rename and import"] {
-                let _ = window.click(button);
+                window.click_now(button);
             }
         }
         window.until("the copy", |shell| here(shell).contains(&name.into()))?;
@@ -461,7 +461,7 @@ fn a_document_of_the_system_waits_for_the_first_drive() -> Result<()> {
     let end = Instant::now() + Duration::from_secs(20);
     while window.shell.dialog.is_some() {
         anyhow::ensure!(Instant::now() < end, "{}", words(&mut window));
-        window.click("Import")?;
+        window.click_now("Import");
     }
     window.until("the document", |shell| {
         shell.data.visible.iter().any(|item| item.title == "Plan")

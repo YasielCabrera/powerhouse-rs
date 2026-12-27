@@ -154,13 +154,26 @@ impl Window {
     }
     /// Click the control with this name.
     fn click(&mut self, name: &str) -> Result<()> {
-        let widgets = self.frame(vec![]);
-        let found = widgets.iter().rev().find(|w| w.name == name);
-        let at = found.with_context(|| format!("no {name}: {:?}", names(&widgets)))?;
-        self.point(at.center(), Some(true));
-        self.point(at.center(), Some(false));
-        self.frame(vec![]);
+        // What the control belongs to can still be on its way.
+        let end = Instant::now() + Duration::from_secs(20);
+        while !self.click_now(name) {
+            let widgets = self.frame(vec![]);
+            anyhow::ensure!(Instant::now() < end, "no {name}: {:?}", names(&widgets));
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Ok(())
+    }
+    /// The same, but false if the window does not have it now.
+    fn click_now(&mut self, name: &str) -> bool {
+        let widgets = self.frame(vec![]);
+        let Some(found) = widgets.iter().rev().find(|w| w.name == name) else {
+            return false;
+        };
+        let at = found.center();
+        self.point(at, Some(true));
+        self.point(at, Some(false));
+        self.frame(vec![]);
+        true
     }
     /// Use a control as a screen reader does it.
     fn activate(&mut self, target: &Widget) {
