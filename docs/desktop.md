@@ -744,9 +744,9 @@ The app stays small for these reasons. Keep them in mind when you write an edito
 - **The program has no driver for PostgreSQL.** An app of your own that keeps its store there turns on the feature `postgres` of `ph-desktop`.
 - **The program exports no functions.** The linker of macOS otherwise keeps the names of all of them, which are 4 MB here. An app of your own gets this with the same [build script](../crates/ph-desktop/build.rs).
 
-On Ubuntu 24.04 (arm64, one run on a hosted computer, without a graphics card and with a display of one pixel per point) the same command gave 34.5 MB for the program, 54 MB of memory after the start, 110 MB with the large drive and also after the scroll, and 1.6 ms for a frame of the scroll. That was before the sign-in with Renown and the inspector. The command is written for Windows too, but nobody has run it there yet.
+On Ubuntu 24.04 (arm64, one run on a hosted computer, without a graphics card and with a display of one pixel per point) the same command gave 36.9 MB for the program, 55 MB of memory after the start, 118 MB with the large drive and also after the scroll, and 1.6 ms for a frame of the scroll. The command is written for Windows too, but nobody has run it there yet.
 
-The nightly checks fail when the memory, the size or the number of frames is above its limit on Linux arm64. A limit is the measured value in [the file of the limits](../scripts/load/desktop.mjs) and 25 % more for the memory, or 10 % more for the size. Ten frames in the minute without input are permitted, because the system can ask for some. The times are printed and never fail, because hosted computers are slow in different ways. It also has values for macOS arm64. Change a limit only together with the reason for the growth.
+The nightly checks fail when the memory, the size or the number of frames is above its limit on Linux arm64. A limit is the measured value in [the file of the limits](../scripts/load/desktop.mjs) and 10 % more for the memory, or 5 % more for the size. Ten frames in the minute without input are permitted, because the system can ask for some. The times are printed and never fail, because hosted computers are slow in different ways. It also has values for macOS arm64. Change a limit only together with the reason for the growth.
 
 ## Package an application
 

@@ -60,11 +60,11 @@ export function format({ name, show }, { value, low, high }) {
 // display of two pixels per point, middle values of three runs.
 const measured = {
   linux: {
-    size: 34.5,
-    memory: 54.4,
-    largeMemory: 110.4,
-    scrolledMemory: 110.4,
-    historyMemory: 67.4,
+    size: 36.9,
+    memory: 54.8,
+    largeMemory: 118.1,
+    scrolledMemory: 118.1,
+    historyMemory: 67.1,
   },
   darwin: {
     size: 30.1,
@@ -76,16 +76,24 @@ const measured = {
   },
 };
 
-/** Memory may grow by 25 % and the program by 10 %. A few frames without
- * input can come from the system. */
+/** The numbers of the nightly check hardly change between two runs. Those of a
+ * computer with other programs do. */
+const room = {
+  linux: { size: 1.05, memory: 1.1 },
+  darwin: { size: 1.1, memory: 1.25 },
+};
+/** A few frames without input can come from the system. */
 export const limits = Object.fromEntries(
   Object.entries(measured).map(([system, { size, ...memory }]) => [
     system,
     {
-      size: size * MB * 1.1,
+      size: size * MB * room[system].size,
       frames: 10,
       ...Object.fromEntries(
-        Object.entries(memory).map(([key, value]) => [key, value * MB * 1.25]),
+        Object.entries(memory).map(([key, value]) => [
+          key,
+          value * MB * room[system].memory,
+        ]),
       ),
     },
   ]),
