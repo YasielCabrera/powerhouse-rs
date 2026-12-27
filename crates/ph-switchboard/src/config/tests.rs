@@ -961,6 +961,31 @@ fn somebody_must_be_able_to_be_an_administrator_of_a_worker() -> Result<()> {
 }
 
 #[test]
+fn a_worker_that_runs_workflows_needs_the_key_of_its_vault() -> Result<()> {
+    const KEY: &str = "PH_WORKFLOWS_SECRETS_MASTER_KEY";
+    let admin = "0x1111111111111111111111111111111111111111";
+    for (settings, needed) in [
+        (json!({}), false),
+        // The documents stay stored, because nobody administers the server.
+        (json!({"workflowDocuments": true}), false),
+        (
+            json!({"workflowDocuments": true, "authorization": {"admins": [admin]}}),
+            true,
+        ),
+        (
+            json!({"workflowDocuments": true, "workflowRuntime": false, "authorization": {"admins": [admin]}}),
+            false,
+        ),
+        (json!({"ai": {}}), true),
+    ] {
+        let config = worker(settings.clone())?.config;
+        let names = config.needed_variables();
+        assert_eq!(names.contains(&KEY), needed, "{settings}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_platform_needs_uploads_around_the_server() -> Result<()> {
     let bucket = [
         ("PH_PLATFORM", "vercel"),
