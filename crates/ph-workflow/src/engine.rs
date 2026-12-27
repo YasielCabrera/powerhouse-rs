@@ -377,11 +377,10 @@ impl Engine {
         flow.validate()?;
         let trigger = flow.definition.trigger.as_ref();
         let trigger = trigger.context("Workflow has no trigger binding")?;
-        match self.absent_piece(flow) {
-            // Its runs wait, and this looks again when the piece is there.
-            Some(absent) if absent.starts => return Ok(()),
-            Some(absent) => bail!("{}", absent.reason),
-            None => {}
+        // Its runs wait, and this looks again when the piece is there. It must
+        // not lose what happens until then.
+        if self.absent_piece(flow).is_some() {
+            return Ok(());
         }
         ensure!(
             trigger.piece_name == CORE || self.trigger_block(trigger).is_some(),

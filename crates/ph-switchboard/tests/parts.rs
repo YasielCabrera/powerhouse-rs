@@ -10,13 +10,13 @@ use ph_api::{Events, Host, RequestContext, SubscriptionPlace};
 use ph_attachments::Service;
 use ph_extensions::{
     ByteStream, CallScope, Code, HttpReply, NodeOptions, PackageEntry, PackageHost,
-    isolate::StartsLater,
+    isolate::{StartsLater, TriesLater},
 };
 use ph_identity::AuthorizationPolicy;
 use ph_packages::{
     Artifact, ExtensionEntry, Folder, PackageFiles, PackageManifest, StoredFiles, bundle,
 };
-use ph_rt::duty::{Budget, CancellationToken, Next};
+use ph_rt::duty::{Budget, CancellationToken, Duty, Next};
 use ph_runtime::{AppKey, Approved, Aside, Claims, Models, Runtime, VerifiedPackage, now};
 use ph_store::MemoryStore;
 use ph_switchboard::{AccessMode, Config, Embedded, Parts, Services, Switchboard, Variables};
@@ -29,6 +29,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Notify;
 use tower::ServiceExt;
 
 const ADMIN: &str = "0x00000000000000000000000000000000000000aa";
@@ -201,6 +202,12 @@ struct InProcess {
     /// How many starts still come too early or fail.
     early: AtomicUsize,
     failing: AtomicUsize,
+    /// How many starts still find a failure of a moment ago.
+    pausing: AtomicUsize,
+    /// How many starts still wait for `release`.
+    held: AtomicUsize,
+    holds: Notify,
+    release: Notify,
 }
 struct Hosted(Arc<InProcess>);
 struct Export(Arc<InProcess>, Value);
@@ -215,6 +222,13 @@ impl PackageHost for Hosted {
         let left = |count: &AtomicUsize| count.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
         if left(&self.0.early).is_ok() {
             return Err(StartsLater(entry.export().into()).into());
+        }
+        if left(&self.0.pausing).is_ok() {
+            return Err(TriesLater("the platform was busy".into()).into());
+        }
+        if left(&self.0.held).is_ok() {
+            self.0.holds.notify_one();
+            self.0.release.notified().await;
         }
         ensure!(left(&self.0.failing).is_err(), "the platform is busy");
         let description = match entry.kind() {
@@ -375,9 +389,7 @@ async fn code_that_cannot_run_yet_starts_in_a_pass() -> Result<()> {
         ready(&services).await?,
         ["the code of notes has not started yet"]
     );
-    let start = services.duties().into_iter();
-    let mut start = start.filter(|duty| duty.name().starts_with("powerhouse/packages/notes/"));
-    let start = start.next_back().context("the start of the package")?;
+    let start = start_of(&services, "notes")?;
     // The first try fails, and the host decides when the next one comes.
     let error = start.pass(&Budget::new(1, 1)).await.err();
     let error = error.context("the start failed")?.to_string();
@@ -401,6 +413,36 @@ async fn code_that_cannot_run_yet_starts_in_a_pass() -> Result<()> {
     assert_eq!(answer, json!({"notes":"from an isolate"}));
     work(&services).await?;
     assert_eq!(code.ticks.load(SeqCst), 1);
+    services.close().await?;
+    runtime.close().await
+}
+
+/// The duty that starts this package after the server.
+fn start_of(services: &Embedded, package: &str) -> Result<Arc<dyn Duty>> {
+    let name = format!("powerhouse/packages/{package}/");
+    let duties = services.duties().into_iter();
+    let mut start = duties.filter(|duty| duty.name().starts_with(&name));
+    start.next_back().context("the start of the package")
+}
+
+#[tokio::test]
+async fn code_that_failed_a_moment_ago_gets_its_next_try() -> Result<()> {
+    let config = config();
+    let models = Models {
+        packages: vec![stored("notes", &["job"], json!([]))?],
+        ..Default::default()
+    };
+    let runtime = with_packages(&config, models).await?;
+    let code = Arc::new(InProcess::default());
+    code.pausing.store(1, SeqCst);
+    let mut parts = Parts::new(config, &runtime);
+    parts.packages = Some(Arc::new(Hosted(code)));
+    let services = Services::build(parts).await?;
+    let aside = "the code of notes is set aside, see the log";
+    assert_eq!(ready(&services).await?, [aside]);
+    let start = start_of(&services, "notes")?;
+    assert_eq!(start.pass(&Budget::new(1, 1)).await?, Next::Change(None));
+    ensure!(ready(&services).await?.is_empty());
     services.close().await?;
     runtime.close().await
 }
@@ -597,6 +639,13 @@ async fn start_with(
     store: &Arc<MemoryStore>,
     storage: Option<&Arc<Storage>>,
 ) -> Result<(Runtime, Embedded)> {
+    start_code(store, storage, Default::default()).await
+}
+async fn start_code(
+    store: &Arc<MemoryStore>,
+    storage: Option<&Arc<Storage>>,
+    code: Arc<InProcess>,
+) -> Result<(Runtime, Embedded)> {
     let config = config();
     let models = Models {
         aside: Some(vec![]),
@@ -607,7 +656,7 @@ async fn start_with(
     let parts = ph_runtime::Parts::with_models(store.clone(), key, None, models, node).await?;
     let runtime = Runtime::assemble(parts).await?;
     let mut parts = Parts::new(config, &runtime);
-    parts.packages = Some(Arc::new(Hosted(Default::default())));
+    parts.packages = Some(Arc::new(Hosted(code)));
     let services = Services::build(parts).await?;
     Ok((runtime, services))
 }
@@ -633,6 +682,48 @@ async fn upload(
     let blocks = futures::stream::iter(blocks.into_iter().map(Ok::<_, std::io::Error>));
     let (status, text) = send(services, request.body(Body::from_stream(blocks))?).await?;
     Ok((status.as_u16(), text))
+}
+
+#[tokio::test]
+async fn a_start_that_fails_too_late_changes_nothing() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let storage = Arc::new(Storage {
+        folder: Folder::new(folder.path().join("packages")),
+        away: AtomicBool::new(false),
+    });
+    let store = Arc::new(MemoryStore::default());
+    let (runtime, services) = start_with(&store, Some(&storage)).await?;
+    let token = sign_in(&services).await?;
+    let (digest, archive) = packed("notes", &["job"])?;
+    let (status, text) = upload(&services, Some(&token), &digest, &archive).await?;
+    assert_eq!(status, 200, "{text}");
+    let install = r#"mutation{Packages{installPackage(name:"notes"){package{name}}}}"#;
+    graphql(&services, &token, install).await?;
+    services.close().await?;
+    runtime.close().await?;
+
+    let code = Arc::new(InProcess::default());
+    for count in [&code.early, &code.held, &code.failing] {
+        count.store(1, SeqCst);
+    }
+    let (runtime, services) = start_code(&store, Some(&storage), code.clone()).await?;
+    let token = sign_in(&services).await?;
+    let start = start_of(&services, "notes")?;
+    let budget = Budget::new(1, 1);
+    // An administrator removes the package before its code has failed.
+    let removed = async {
+        code.holds.notified().await;
+        let remove = r#"mutation{Packages{uninstallPackage(name:"notes")}}"#;
+        let removed = graphql(&services, &token, remove).await;
+        code.release.notify_one();
+        removed
+    };
+    let (started, removed) = tokio::join!(start.pass(&budget), removed);
+    removed?;
+    assert_eq!(started?, Next::Change(None));
+    ensure!(ready(&services).await?.is_empty());
+    services.close().await?;
+    runtime.close().await
 }
 
 #[tokio::test]

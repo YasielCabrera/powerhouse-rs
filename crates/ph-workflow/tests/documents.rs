@@ -585,6 +585,21 @@ async fn a_document_trigger_starts_with_what_happens_later() -> Result<()> {
     let run = runs[0]["id"].as_str().context("run")?;
     assert_eq!(ended(&s.engine, run).await?.status, Status::Succeeded);
 
+    // What happens while the code of the piece does not run comes later.
+    let absent = Absent {
+        reason: "its code did not start".into(),
+        starts: false,
+    };
+    let names = vec![(REACTOR.to_owned(), "1.0.0".to_owned())];
+    s.engine
+        .suspend_pieces("@test/reactor", Some(names), absent);
+    s.edit(me, &sprint, goal("without the piece")).await?;
+    ensure!(s.feed().await.is_err());
+    s.engine.replace_pieces("@test/reactor", vec![])?;
+    s.feed().await?;
+    let both = s.call(me, list).await?["runs"].take();
+    assert_eq!(both.as_array().map(Vec::len), Some(2), "{both}");
+
     // Nothing of an erased workflow stays.
     let gone = vec![key.document_id.clone()];
     s.acts(me)?.delete(gone, false).await?;

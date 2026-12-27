@@ -12,7 +12,9 @@ use crate::{
 use anyhow::{Context, Result, anyhow, ensure};
 use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
 use ph_api::{FieldRequest, RequestContext, WeakApi, async_trait};
-use ph_extensions::{self as extensions, Background, Node, NodeGraph, Runner, Supervisor, Task};
+use ph_extensions::{
+    self as extensions, Background, Node, NodeGraph, Runner, Supervisor, Task, isolate::TriesLater,
+};
 use ph_packages::VerifiedPackage;
 use ph_runtime::{self as runtime, Runtime};
 use ph_sdk as sdk;
@@ -293,7 +295,12 @@ impl Packages {
         for (p, started) in Box::pin(started).await? {
             let mounted = match started {
                 Started::Runs(started) => self.mount(p.clone(), started, failures).await,
-                Started::Fails(error) => Err(error),
+                Started::Fails(error) => {
+                    if error.is::<TriesLater>() {
+                        self.waiting().push(p.clone());
+                    }
+                    Err(error)
+                }
                 Started::Later => {
                     self.0.host.omitted.wait(&p.name);
                     if let Some(pieces) = pieces {
@@ -355,7 +362,8 @@ impl Packages {
             && !self.active().contains_key(&package.name)
     }
     /// Start the code of a package that this server had already when it
-    /// started. Nothing happens if somebody has replaced it since then.
+    /// started, or set the package aside. Nothing happens if somebody has
+    /// replaced it since then.
     pub async fn start_late(&self, package: &Arc<VerifiedPackage>) -> Result<()> {
         self.open()?;
         if !self.waits(package) {
@@ -369,12 +377,23 @@ impl Packages {
             package,
             state.pieces.as_ref(),
         )
-        .await?;
+        .await;
         let _serial = state.changes.lock().await;
         self.open()?;
         if !self.waits(package) {
             return Ok(());
         }
+        let joined = match started {
+            Ok(started) => Box::pin(self.join(package, started)).await,
+            Err(error) => Err(error),
+        };
+        joined.map_err(|error| {
+            self.set_aside(package, error);
+            anyhow::anyhow!("the package {} did not start", package.name)
+        })
+    }
+    async fn join(&self, package: &Arc<VerifiedPackage>, started: Vec<Export>) -> Result<()> {
+        let state = &self.0;
         // This server has the package, so what fails now has a new reason.
         state.host.omitted.forget(&package.name);
         let failures = state.failures.running();
@@ -406,7 +425,7 @@ impl Packages {
         Ok(())
     }
     /// The code of this package did not start.
-    pub fn set_aside(&self, package: &VerifiedPackage, error: anyhow::Error) {
+    fn set_aside(&self, package: &VerifiedPackage, error: anyhow::Error) {
         self.0.host.omitted.forget(&package.name);
         // It cannot fail, because the server runs.
         let _ = self.0.failures.running().set_aside(&package.name, error);
@@ -578,16 +597,18 @@ impl Packages {
     /// fails does not stop the others.
     pub async fn repair(&self) -> Result<()> {
         let mut failed = Ok(());
+        // Their models run, and their code did not start the last time.
+        let again = std::mem::take(&mut *self.waiting());
+        for package in again {
+            failed = failed.and(self.start_again(package).await);
+        }
         for name in self.manager().aside() {
             let packages = self.clone();
             let wanted = name.clone();
             let models = self.exclusive(async move { packages.repair_models(&wanted).await });
             match models.await {
                 Ok(Some(package)) => {
-                    if let Err(error) = Box::pin(self.start_late(&package)).await {
-                        self.set_aside(&package, error);
-                    }
-                    tracing::info!("the package {name} runs again");
+                    failed = failed.and(self.start_again(package).await);
                 }
                 Ok(None) => {}
                 // It can also need the models of another one, which comes later.
@@ -595,6 +616,14 @@ impl Packages {
             }
         }
         failed
+    }
+    async fn start_again(&self, package: Arc<VerifiedPackage>) -> Result<()> {
+        let started = Box::pin(self.start_late(&package)).await;
+        match &started {
+            Ok(()) => tracing::info!("the package {} runs again", package.name),
+            Err(_) => self.waiting().push(package),
+        }
+        started
     }
     async fn repair_models(&self, name: &str) -> Result<Option<Arc<VerifiedPackage>>> {
         self.open()?;
