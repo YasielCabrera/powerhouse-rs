@@ -2,7 +2,7 @@
 //! file, but the platform has no folder, no process and no listener.
 //!
 //! The same table marks the settings in `docs/settings.md`.
-use super::{AccessMode, Config, with_scheme};
+use super::{AccessMode, Config, PRIVACY_SECRET, with_scheme};
 use anyhow::{Context, Result, bail};
 use ph_identity::AuthorizationPolicy;
 use ph_secrets::MASTER_ENV;
@@ -126,7 +126,9 @@ const MARKS: &[(&str, Mark)] = &[
     ),
     (
         "ai.demoKeyFile",
-        OtherForm("a Worker has no files, so it cannot read the key"),
+        OtherForm(
+            "a Worker has no files. Give it the key as a secret, and set `ai.demoKeyEnv` to the name of this secret",
+        ),
     ),
     ("telemetry", OtherForm(NO_EXPORT)),
     ("errorReports", OtherForm(NO_EXPORT)),
@@ -314,7 +316,9 @@ impl Config {
         let access = &self.authorization.access;
         let gate = (access.mode == AccessMode::Licensed).then_some(&access.gate_token_env);
         let packages = self.extension_environment.values().flatten();
-        let named = self.server.metrics_token_env.iter().chain(gate);
+        let gateway = self.ai.as_ref().filter(|_| self.has_gateway());
+        let demo = gateway.and_then(|options| options.demo_key_env.as_ref());
+        let named = self.server.metrics_token_env.iter().chain(gate).chain(demo);
         let named = named.chain(packages).map(String::as_str);
         // Here the settings of a client name a secret and not a file.
         let apps = self.workflow_oauth.iter().flat_map(|oauth| &oauth.apps);
@@ -322,6 +326,7 @@ impl Config {
         named
             .chain(clients.filter_map(|name| name.to_str()))
             .chain(self.needs_vault().then_some(MASTER_ENV))
+            .chain(self.privacy.is_some().then_some(PRIVACY_SECRET))
             .collect()
     }
     /// Whether a server with these settings opens the store of credentials.
@@ -329,10 +334,12 @@ impl Config {
         let access = &self.authorization;
         let open = access.policy == AuthorizationPolicy::Open;
         let managed = !open && !access.admins.is_empty();
+        !self.workflows.is_empty() || (self.wants_workflows() && managed) || self.has_gateway()
+    }
+    fn has_gateway(&self) -> bool {
+        let open = self.authorization.policy == AuthorizationPolicy::Open;
         let gateway = self.ai.as_ref();
-        !self.workflows.is_empty()
-            || (self.wants_workflows() && managed)
-            || gateway.is_some_and(|options| !open || options.allow_without_auth)
+        gateway.is_some_and(|options| !open || options.allow_without_auth)
     }
     /// Whether the settings let nobody become an administrator, not even of a
     /// document. Then only a permission that is in the store already can help.

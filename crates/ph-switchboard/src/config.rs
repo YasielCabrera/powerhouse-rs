@@ -37,6 +37,9 @@ use std::{
     time::Duration,
 };
 
+/// The variable with the key for the names in the records of an erasure.
+pub(crate) const PRIVACY_SECRET: &str = "PH_PRIVACY_DEPLOYMENT_SECRET";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
