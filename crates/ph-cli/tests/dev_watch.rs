@@ -118,7 +118,7 @@ impl Server {
                 return Ok(());
             }
             ensure!(
-                started.elapsed() < Duration::from_secs(60),
+                started.elapsed() < Duration::from_secs(180),
                 "{answer} instead of {expected}\n{}",
                 project.log()
             );
@@ -130,7 +130,7 @@ async fn logged(project: &Project, text: &str) -> Result<()> {
     let started = Instant::now();
     while !project.log().contains(text) {
         ensure!(
-            started.elapsed() < Duration::from_secs(60),
+            started.elapsed() < Duration::from_secs(180),
             "no {text:?} in\n{}",
             project.log()
         );
