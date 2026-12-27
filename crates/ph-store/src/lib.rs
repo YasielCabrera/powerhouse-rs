@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(feature = "archive")]
+pub mod archive;
 pub mod changes;
 #[cfg(feature = "embedded")]
 pub mod embedded;
@@ -14,6 +16,7 @@ mod lease;
 mod memory;
 #[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
 pub mod sql;
+pub mod transfer;
 mod validation;
 
 use async_trait::async_trait;
@@ -27,11 +30,15 @@ use std::{
     task::{Context, Poll, Waker},
 };
 use thiserror::Error;
+pub use transfer::{Export, Import};
 
 pub const MAX_PAGE: u32 = 10_000;
 /// Leave room below serde_json's recursion limit for the snapshot envelope.
 pub const MAX_JSON_DEPTH: u8 = 120;
 pub const SNAPSHOT_VERSION: u32 = 1;
+/// The version of the data in a store. Each migration of the tables is one, also
+/// if it changes only the records. A program reads the data of earlier versions.
+pub const LAYOUT: u32 = 5;
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 #[derive(Clone, Debug, Error)]
@@ -46,6 +53,9 @@ pub enum StoreError {
     LeaseLost(String),
     #[error("incompatible schema version {0}")]
     Schema(i64),
+    /// See [`Import`].
+    #[error("a restore into this store did not end. Restore it again")]
+    Unfinished,
     #[error("storage backend failure: {0}")]
     Backend(String),
 }
@@ -59,7 +69,11 @@ impl StoreError {
     /// the others each time, so nobody should wait for them.
     pub fn is_temporary(&self) -> bool {
         match self {
-            Self::Conflict(_) | Self::LeaseLost(_) | Self::Schema(_) | Self::Backend(_) => true,
+            Self::Conflict(_)
+            | Self::LeaseLost(_)
+            | Self::Schema(_)
+            | Self::Unfinished
+            | Self::Backend(_) => true,
             Self::Invalid(_) | Self::Purged(_) => false,
         }
     }
@@ -125,13 +139,26 @@ pub struct Append {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Event {
+pub struct Event<P = Value> {
     pub ordinal: u64,
     pub stream: Stream,
     pub index: u64,
     pub operation_id: String,
-    pub payload: Value,
+    pub payload: P,
     pub source_peer: Option<String>,
+}
+impl<P> Event<P> {
+    /// The same event with its payload in another form.
+    pub(crate) fn with<Q>(self, payload: Q) -> Event<Q> {
+        Event {
+            ordinal: self.ordinal,
+            stream: self.stream,
+            index: self.index,
+            operation_id: self.operation_id,
+            payload,
+            source_peer: self.source_peer,
+        }
+    }
 }
 
 impl Append {
@@ -276,7 +303,8 @@ pub struct Snapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredRecord {
+#[serde(bound(deserialize = "V: Deserialize<'de>"))]
+pub struct StoredRecord<V = Value> {
     pub namespace: String,
     pub key: String,
     pub revision: u64,
@@ -286,7 +314,18 @@ pub struct StoredRecord {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "validation::present"
     )]
-    pub value: Option<Value>,
+    pub value: Option<V>,
+}
+impl<V> StoredRecord<V> {
+    /// The same record with its value in another form.
+    pub(crate) fn with<W>(self, value: Option<W>) -> StoredRecord<W> {
+        StoredRecord {
+            namespace: self.namespace,
+            key: self.key,
+            revision: self.revision,
+            value,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -520,9 +559,27 @@ pub trait Store: Send + Sync {
     async fn settle(&self) -> Result<()> {
         Ok(())
     }
-    async fn export(&self) -> Result<Snapshot>;
+    /// Read the whole store in parts, for example for a backup. A store that
+    /// has only one connection waits with its commits until the export goes
+    /// away.
+    async fn begin_export(&self) -> Result<Box<dyn Export + '_>> {
+        Err(StoreError::Invalid("this store has no export".into()))
+    }
+    /// Fill this store, which must be empty.
+    async fn begin_import(&self) -> Result<Box<dyn Import + '_>> {
+        Err(StoreError::Invalid("this store has no import".into()))
+    }
+    /// The whole store in memory. Use it only for a small one.
+    async fn export(&self) -> Result<Snapshot> {
+        let mut export = self.begin_export().await?;
+        Snapshot::collect(export.as_mut()).await
+    }
     /// Restore a validated snapshot into an empty database.
-    async fn restore(&self, snapshot: Snapshot) -> Result<()>;
+    async fn restore(&self, snapshot: Snapshot) -> Result<()> {
+        let mut export = snapshot.into_export()?;
+        let import = self.begin_import().await?;
+        transfer::fill(export.as_mut(), import).await.map(drop)
+    }
     async fn now_ms(&self) -> Result<u64>;
 
     /// False while every commit is refused, because a wrapper lost its right to

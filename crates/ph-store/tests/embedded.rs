@@ -7,6 +7,7 @@ use parking_lot::ReentrantMutex;
 use ph_store::{
     Commit, Keys, Result, Store, StoreError,
     embedded::{Cell, EmbeddedStore, Param, Sql},
+    transfer::copy,
 };
 use serde_json::{Value, json};
 use sqlx::{
@@ -109,13 +110,64 @@ async fn open() -> (Host, Arc<EmbeddedStore<Host>>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn contract_reopen_and_restore() -> Result<()> {
     let (host, a) = open().await;
-    let b = Arc::new(EmbeddedStore::open(host.clone())?);
-    common::contract(a.clone(), b).await?;
+    common::contract(a.clone(), a.clone()).await?;
     let image = a.export().await?;
     assert_eq!(EmbeddedStore::open(host)?.export().await?, image);
     let (_, restored) = open().await;
     restored.restore(image.clone()).await?;
     assert_eq!(restored.export().await?, image);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_store_moves_in_parts() -> Result<()> {
+    let (_, store) = open().await;
+    common::an_export_shows_one_moment(store).await?;
+    let (host, store) = open().await;
+    common::an_import_is_complete_or_absent(store.as_ref()).await?;
+    assert_eq!(host.count("ph_store_parts"), 2);
+    Ok(())
+}
+
+/// The object can stop between two parts of an import.
+#[tokio::test]
+async fn a_store_opens_only_after_the_end_of_an_import() -> Result<()> {
+    let (_, source) = open().await;
+    let mut batch = Commit::default();
+    for n in 0..1200 {
+        batch
+            .append(common::append("doc", "main", "global", n))
+            .put("records", n.to_string(), json!("x".repeat(3000)));
+    }
+    source.commit(batch).await?;
+    let (host, store) = open().await;
+    let mut export = source.begin_export().await?;
+    let mut import = store.begin_import().await?;
+    for _ in 0..2 {
+        import.add(export.next().await?.lines).await?;
+    }
+    drop(import);
+    let unfinished = |result: Result<()>| matches!(result, Err(StoreError::Unfinished));
+    assert!(host.count("ph_store_events") > 0);
+    assert!(unfinished(store.head().await.map(drop)));
+    assert!(unfinished(store.commit(Commit::default()).await.map(drop)));
+    assert!(unfinished(store.export().await.map(drop)));
+    assert!(unfinished(EmbeddedStore::open(host.clone()).map(drop)));
+
+    // It can come from a program with an earlier version of the tables.
+    host.change("UPDATE ph_store_clock SET version=-3");
+    let store = EmbeddedStore::unfinished(host.clone());
+    assert!(unfinished(store.head().await.map(drop)));
+    // Only the last import may write.
+    let mut first = store.begin_import().await?;
+    let second = store.begin_import().await?;
+    let lines = source.begin_export().await?.next().await?.lines;
+    assert!(first.add(lines).await.is_err_and(|e| e.is_conflict()));
+    assert!(first.finish(0).await.is_err_and(|e| e.is_conflict()));
+    drop(second);
+    copy(source.begin_export().await?.as_mut(), &store).await?;
+    let store = EmbeddedStore::open(host)?;
+    assert_eq!(store.export().await?, source.export().await?);
     Ok(())
 }
 

@@ -5,11 +5,17 @@
 //! means.
 
 use crate::{
-    Commit, Deleted, Entry, Event, Keys, Receipt, Record, Result, SNAPSHOT_VERSION, Snapshot,
-    StoreError, StoredRecord, Stream, Visitor, validation,
+    Commit, Deleted, Entry, Event, Keys, Receipt, Record, Result, StoreError, StoredRecord, Stream,
+    Visitor,
+    transfer::{Checks, Line, PAGE, Page, ROW, Room, Text},
+    validation,
 };
-use serde_json::Value;
-use std::{borrow::Cow, collections::BTreeMap};
+use serde_json::{Value, value::RawValue};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Display,
+};
 
 /// One step of the storage schema.
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +54,7 @@ pub const SQLITE_MIGRATIONS: &[Migration] = &[
         include_str!("../migrations/sqlite/0005_purges_in_pages.sql"),
     ),
 ];
+const _: () = assert!(SQLITE_MIGRATIONS.len() == crate::LAYOUT as usize);
 
 // Each build has only some of the adapters.
 #[allow(dead_code)]
@@ -245,6 +252,15 @@ pub(crate) trait Row {
         })
         .transpose()
     }
+    /// The text of a JSON value, which must be one.
+    fn raw(&mut self, column: usize) -> Result<Option<Text>> {
+        let text = self.text(column)?;
+        text.map(|text| {
+            RawValue::from_string(text)
+                .map_err(|e| StoreError::Backend(format!("invalid stored JSON: {e}")))
+        })
+        .transpose()
+    }
     fn value(&mut self, column: usize) -> Result<Value> {
         self.json(column)?
             .ok_or_else(|| StoreError::Backend("missing stored JSON".into()))
@@ -321,6 +337,9 @@ pub(crate) async fn migrate<S: Session>(s: &mut S) -> Result<()> {
     .await?;
     let version = head_row(s, true).await?.int(1)?;
     let steps = S::MIGRATIONS;
+    if version < 0 {
+        return Err(StoreError::Unfinished);
+    }
     if !(0..=steps.len() as i64).contains(&version) {
         return Err(StoreError::Schema(version));
     }
@@ -365,9 +384,18 @@ async fn head_row<S: Session>(s: &mut S, lock: bool) -> Result<S::Row> {
         .await?
         .ok_or_else(|| StoreError::Backend("the store has no clock".into()))
 }
+/// The version of a store while an import fills it in several transactions: the
+/// one of its tables, below zero. Every program refuses it.
+#[cfg(feature = "embedded")]
+fn importing<S: Session>() -> i64 {
+    -(S::MIGRATIONS.len() as i64)
+}
 async fn checked<S: Session>(s: &mut S, lock: bool) -> Result<u64> {
     let mut row = head_row(s, lock).await?;
     let version = row.int(1)?;
+    if version < 0 {
+        return Err(StoreError::Unfinished);
+    }
     if version != S::MIGRATIONS.len() as i64 {
         return Err(StoreError::Schema(version));
     }
@@ -381,7 +409,8 @@ pub(crate) async fn locked_head<S: Session>(s: &mut S) -> Result<u64> {
     checked(s, true).await
 }
 
-fn event<R: Row>(mut row: R) -> Result<Event> {
+fn event<R: Row, P>(mut row: R, payload: impl Fn(&mut R) -> Result<P>) -> Result<Event<P>> {
+    let payload = payload(&mut row)?;
     Ok(Event {
         ordinal: row.counter(0)?,
         stream: Stream {
@@ -391,13 +420,14 @@ fn event<R: Row>(mut row: R) -> Result<Event> {
         },
         index: row.counter(4)?,
         operation_id: row.name(5)?,
-        payload: row.value(6)?,
+        payload,
         source_peer: row.text(7)?,
     })
 }
 async fn events<S: Session>(s: &mut S, statement: Statement<'_>) -> Result<Vec<Event>> {
     let rows = s.rows(statement.payload(6)).await?;
-    rows.into_iter().map(event).collect()
+    let read = |row: S::Row| event(row, |row| row.value(6));
+    rows.into_iter().map(read).collect()
 }
 fn entry<R: Row>(mut row: R) -> Result<Entry> {
     Ok(Entry {
@@ -808,8 +838,14 @@ pub(crate) async fn write<S: Session>(
     for id in &batch.purges {
         purge_page(s, id).await?;
     }
+    let forgotten = batch.forgotten.iter();
+    let forgotten = forgotten.map(|(ns, key)| (ns.as_str(), key.as_str()));
+    forget(s, &forgotten.collect::<Vec<_>>()).await
+}
+
+async fn forget<S: Session>(s: &mut S, names: &[(&str, &str)]) -> Result<()> {
     // Two parameters for each, and an index looks up every pair.
-    for chunk in batch.forgotten.chunks(S::DIALECT.rows(2)) {
+    for chunk in names.chunks(S::DIALECT.rows(2)) {
         let mut q = Statement::new("DELETE FROM ph_store_kv WHERE ");
         for (n, (namespace, key)) in chunk.iter().enumerate() {
             q.push(if n > 0 {
@@ -817,9 +853,9 @@ pub(crate) async fn write<S: Session>(
             } else {
                 "(namespace="
             })
-            .bind(namespace.as_str())
+            .bind(*namespace)
             .push(" AND entry_key=")
-            .bind(key.as_str())
+            .bind(*key)
             .push(")");
         }
         s.rows(q).await?;
@@ -827,10 +863,10 @@ pub(crate) async fn write<S: Session>(
     Ok(())
 }
 
-async fn write_rows<S: Session>(
+async fn write_rows<S: Session, V: Display>(
     s: &mut S,
-    records: &[StoredRecord],
-    events: &[Event],
+    records: &[StoredRecord<V>],
+    events: &[Event<V>],
     purges: &[String],
     new_head: Option<u64>,
 ) -> Result<()> {
@@ -842,7 +878,7 @@ async fn write_rows<S: Session>(
                 record.namespace.as_str().into(),
                 record.key.as_str().into(),
                 (record.revision as i64).into(),
-                record.value.as_ref().map(Value::to_string).into(),
+                record.value.as_ref().map(V::to_string).into(),
             ]
         });
         q.push(" ON CONFLICT(namespace,entry_key) DO UPDATE SET revision=excluded.revision,payload=excluded.payload");
@@ -922,40 +958,264 @@ pub(crate) async fn purge_rest<S: Session>(s: &mut S) -> Result<bool> {
     Ok(true)
 }
 
-/// The caller holds a transaction, so that all tables show the same commit.
-pub(crate) async fn export<S: Session>(s: &mut S) -> Result<Snapshot> {
-    let head = head(s).await?;
-    let records = Statement::new(
-        "SELECT namespace,entry_key,revision,payload
-         FROM ph_store_kv WHERE namespace<>'store.purges' ORDER BY namespace,entry_key",
-    );
-    let records = s.rows(records.payload(3)).await?;
-    let records = records
-        .into_iter()
-        .map(|mut row| {
-            Ok(StoredRecord {
-                namespace: row.name(0)?,
-                key: row.name(1)?,
-                revision: row.counter(2)?,
-                value: row.json(3)?,
-            })
-        })
-        .collect::<Result<_>>()?;
-    let events = events(s, Statement::new(events!(" ORDER BY ordinal"))).await?;
-    let purged = Statement::new("SELECT document_id FROM ph_store_purges ORDER BY document_id");
-    let purged = s.rows(purged).await?;
-    let purged = purged.into_iter().map(|mut row| row.name(0));
-    Ok(Snapshot {
-        version: SNAPSHOT_VERSION,
-        head,
-        records,
-        events,
-        purged: purged.collect::<Result<_>>()?,
-    })
+/// Rows whose sizes an export looks up at once. It begins with a few, and then
+/// follows the number that fits, because some stores join a long value for its
+/// size.
+const FEW: i64 = 4;
+const SIZES: i64 = 500;
+/// Changed names that wait during an export, before it copies them.
+const CHANGED: usize = 10_000;
+
+/// How far an export is. A name after its last record or purge comes later in
+/// any case, so only the changes before it matter.
+#[derive(Default)]
+pub(crate) struct Reading {
+    event: u64,
+    record: (String, String),
+    purge: String,
+    changed: BTreeSet<(String, String)>,
+    purged: BTreeSet<String>,
+    /// The pages since it saw the last record for the first time.
+    late: usize,
+    /// How many rows had room the last time.
+    fitting: usize,
+}
+impl Reading {
+    fn sizes(&self) -> i64 {
+        (self.fitting as i64 * 2).clamp(FEW, SIZES)
+    }
+    /// A commit changed these records and purged these documents. An export
+    /// that has the store as it was at one moment needs no notes.
+    #[cfg(feature = "embedded")]
+    pub fn note(&mut self, records: &[(String, String)], purges: &[String]) {
+        let read = records.iter().filter(|name| **name <= self.record);
+        self.changed.extend(read.cloned());
+        self.purged.extend(purges.iter().cloned());
+    }
 }
 
-/// Fill an empty store with a snapshot that passed `prepare_restore`.
-pub(crate) async fn restore<S: Session>(s: &mut S, snapshot: Snapshot, head: u64) -> Result<()> {
+/// The next page of an export. Nobody else may change the store before this
+/// returns. The last page is the one with everything that was left, so all
+/// pages together are the store of this moment.
+pub(crate) async fn export<S: Session>(s: &mut S, at: &mut Reading) -> Result<Page> {
+    let head = head(s).await?;
+    // The store can change faster than somebody reads the pages, so the last
+    // ones become larger until everything fits.
+    let mut room = Room::new(PAGE << at.late.min(4));
+    let mut lines = Vec::new();
+    let early = at.changed.len() + at.purged.len() > CHANGED;
+    let done = (!early || changes(s, at, &mut lines, &mut room).await?)
+        && log(s, at, &mut lines, &mut room).await?
+        && records(s, at, &mut lines, &mut room).await?
+        && purges(s, at, &mut lines, &mut room).await?;
+    if done || at.late > 0 {
+        at.late += 1;
+    }
+    let done = done && changes(s, at, &mut lines, &mut room).await?;
+    let head = done.then_some(head);
+    Ok(Page { lines, head })
+}
+
+/// It never becomes smaller.
+#[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+pub(crate) async fn purges_so_far<S: Session>(s: &mut S) -> Result<i64> {
+    let count = Statement::new("SELECT COUNT(*) FROM ph_store_purges");
+    s.first(count).await?.map_or(Ok(0), |mut row| row.int(0))
+}
+
+/// Of these rows, how many fit. The last column has the size of each.
+fn fitting<R: Row>(rows: &mut [R], column: usize, room: &mut Room) -> Result<usize> {
+    for (n, row) in rows.iter_mut().enumerate() {
+        if !room.take(row.int(column)? as usize + ROW) {
+            return Ok(n);
+        }
+    }
+    Ok(rows.len())
+}
+/// The bytes of a payload, without reading them.
+fn size(dialect: Dialect) -> &'static str {
+    match dialect {
+        // A long value lies in parts of a megabyte, see `embedded`.
+        Dialect::Embedded => {
+            "CASE WHEN substr(payload,1,1)='!' THEN 1000000 * (1
+             + CAST(substr(payload,instr(payload,'-')+1) AS INTEGER)
+             - CAST(substr(payload,2) AS INTEGER))
+             ELSE COALESCE(octet_length(payload),0) END"
+        }
+        _ => "CAST(COALESCE(octet_length(payload),0) AS BIGINT)",
+    }
+}
+
+/// Each of these returns whether it reached the end.
+async fn log<S: Session>(
+    s: &mut S,
+    at: &mut Reading,
+    lines: &mut Vec<Line>,
+    room: &mut Room,
+) -> Result<bool> {
+    while !room.is_full() {
+        let limit = at.sizes();
+        let mut sizes = Statement::new("SELECT ordinal,");
+        sizes
+            .push(size(S::DIALECT))
+            .push(
+                " FROM ph_store_events WHERE document_id NOT IN
+                 (SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges')
+                 AND ordinal > ",
+            )
+            .bind(at.event as i64)
+            .push(" ORDER BY ordinal LIMIT ")
+            .bind(limit);
+        let mut rows = s.rows(sizes).await?;
+        let fitting = fitting(&mut rows, 1, room)?;
+        at.fitting = fitting;
+        if fitting > 0 {
+            let last = rows[fitting - 1].counter(0)?;
+            let page = Statement::fixed(
+                events!(" AND ordinal > $1 AND ordinal <= $2 ORDER BY ordinal"),
+                [(at.event as i64).into(), (last as i64).into()],
+            );
+            for row in s.rows(page.payload(6)).await? {
+                let event = event(row, |row| {
+                    let payload = row.raw(6)?;
+                    payload.ok_or_else(|| StoreError::Backend("missing stored JSON".into()))
+                })?;
+                lines.push(Line::Event(event));
+            }
+            at.event = last;
+        }
+        if fitting == rows.len() && rows.len() < limit as usize {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+async fn records<S: Session>(
+    s: &mut S,
+    at: &mut Reading,
+    lines: &mut Vec<Line>,
+    room: &mut Room,
+) -> Result<bool> {
+    while !room.is_full() {
+        let limit = at.sizes();
+        let mut sizes = Statement::new("SELECT namespace,entry_key,");
+        sizes
+            .push(size(S::DIALECT))
+            .push(
+                " FROM ph_store_kv WHERE namespace<>'store.purges'
+                 AND (namespace,entry_key) > (",
+            )
+            .bind(at.record.0.as_str())
+            .push(",")
+            .bind(at.record.1.as_str())
+            .push(") ORDER BY namespace,entry_key LIMIT ")
+            .bind(limit);
+        let mut rows = s.rows(sizes).await?;
+        let fitting = fitting(&mut rows, 2, room)?;
+        at.fitting = fitting;
+        if fitting > 0 {
+            let row = &mut rows[fitting - 1];
+            let last = (row.name(0)?, row.name(1)?);
+            let page = Statement::fixed(
+                "SELECT namespace,entry_key,revision,payload FROM ph_store_kv
+                 WHERE namespace<>'store.purges'
+                 AND (namespace,entry_key) > ($1,$2) AND (namespace,entry_key) <= ($3,$4)
+                 ORDER BY namespace,entry_key",
+                [
+                    at.record.0.as_str().into(),
+                    at.record.1.as_str().into(),
+                    last.0.as_str().into(),
+                    last.1.as_str().into(),
+                ],
+            );
+            for mut row in s.rows(page.payload(3)).await? {
+                lines.push(Line::Record(StoredRecord {
+                    namespace: row.name(0)?,
+                    key: row.name(1)?,
+                    revision: row.counter(2)?,
+                    value: row.raw(3)?,
+                }));
+            }
+            at.record = last;
+        }
+        if fitting == rows.len() && rows.len() < limit as usize {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+async fn purges<S: Session>(
+    s: &mut S,
+    at: &mut Reading,
+    lines: &mut Vec<Line>,
+    room: &mut Room,
+) -> Result<bool> {
+    while !room.is_full() {
+        let page = Statement::fixed(
+            "SELECT document_id FROM ph_store_purges WHERE document_id > $1
+             ORDER BY document_id LIMIT $2",
+            [at.purge.as_str().into(), SIZES.into()],
+        );
+        let rows = s.rows(page).await?;
+        let done = rows.len() < SIZES as usize;
+        for mut row in rows {
+            // Names are short, so a few too many do no harm.
+            room.take(ROW);
+            at.purge = row.name(0)?;
+            lines.push(Line::Purged(at.purge.clone()));
+        }
+        if done {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// Copy the changed names again.
+async fn changes<S: Session>(
+    s: &mut S,
+    at: &mut Reading,
+    lines: &mut Vec<Line>,
+    room: &mut Room,
+) -> Result<bool> {
+    while let Some(id) = at.purged.pop_first() {
+        // The commit with this purge can have failed.
+        let purged = Statement::fixed(
+            "SELECT 1 FROM ph_store_purges WHERE document_id=$1",
+            [id.as_str().into()],
+        );
+        if s.first(purged).await?.is_some() {
+            room.take(ROW);
+            lines.push(Line::Purged(id));
+        }
+    }
+    while !at.changed.is_empty() {
+        if room.is_full() {
+            return Ok(false);
+        }
+        let Some((namespace, key)) = at.changed.pop_first() else {
+            break;
+        };
+        let statement = Statement::fixed(
+            "SELECT revision,payload FROM ph_store_kv WHERE namespace=$1 AND entry_key=$2",
+            [namespace.as_str().into(), key.as_str().into()],
+        );
+        let line = match s.first(statement.payload(1)).await? {
+            Some(mut row) => Line::Record(StoredRecord {
+                revision: row.counter(0)?,
+                value: row.raw(1)?,
+                namespace,
+                key,
+            }),
+            None => Line::Forgotten { namespace, key },
+        };
+        room.take(line.size());
+        lines.push(line);
+    }
+    Ok(true)
+}
+
+/// Whether an import can fill this store. The caller took the head.
+pub(crate) async fn empty<S: Session>(s: &mut S, head: u64) -> Result<()> {
     let records = Statement::new("SELECT namespace FROM ph_store_kv LIMIT 1");
     let purges = Statement::new("SELECT document_id FROM ph_store_purges LIMIT 1");
     if head != 0 || s.first(records).await?.is_some() || s.first(purges).await?.is_some() {
@@ -963,12 +1223,157 @@ pub(crate) async fn restore<S: Session>(s: &mut S, snapshot: Snapshot, head: u64
             "restore requires an empty store".into(),
         ));
     }
-    write_rows(
-        s,
-        &snapshot.records,
-        &snapshot.events,
-        &snapshot.purged,
-        Some(snapshot.head),
-    )
+    Ok(())
+}
+
+/// Write the lines of an import. The order between the operations and the
+/// purges matters, and the last line of each record counts.
+pub(crate) async fn import<S: Session>(
+    s: &mut S,
+    checks: &mut Checks,
+    lines: Vec<Line>,
+) -> Result<()> {
+    let (mut events, mut purges, mut records) = (Vec::new(), Vec::new(), BTreeMap::new());
+    for mut line in lines {
+        checks.line(&mut line)?;
+        match line {
+            Line::Event(event) => {
+                fence(s, &std::mem::take(&mut purges)).await?;
+                events.push(event);
+            }
+            Line::Purged(id) => {
+                append(s, &std::mem::take(&mut events)).await?;
+                purges.push(id);
+            }
+            Line::Record(record) => {
+                let name = (record.namespace.clone(), record.key.clone());
+                records.insert(name, Some(record));
+            }
+            Line::Forgotten { namespace, key } => {
+                records.insert((namespace, key), None);
+            }
+        }
+    }
+    append(s, &events).await?;
+    let gone = records.iter().filter(|(_, record)| record.is_none());
+    let gone = gone.map(|((namespace, key), _)| (namespace.as_str(), key.as_str()));
+    forget(s, &gone.collect::<Vec<_>>()).await?;
+    let records = records.into_values().flatten().collect::<Vec<_>>();
+    write_rows(s, &records, &[], &[], None).await?;
+    fence(s, &purges).await
+}
+/// Purge documents of an import. Almost none has operations in earlier lines,
+/// so one statement looks for the rows of many. If they are more than a page,
+/// [`purge_rest`] deletes the others before the end.
+async fn fence<S: Session>(s: &mut S, purges: &[String]) -> Result<()> {
+    write_rows::<S, Text>(s, &[], &[], purges, None).await?;
+    for chunk in purges.chunks(S::DIALECT.rows(2)) {
+        let mut q = Statement::new(
+            "DELETE FROM ph_store_events WHERE ordinal IN (
+             SELECT ordinal FROM ph_store_events WHERE document_id IN (",
+        );
+        q.separated(chunk, |q, id| {
+            q.bind(id.as_str());
+        });
+        q.push(") LIMIT ")
+            .bind(PURGE_PAGE)
+            .push(") RETURNING ordinal");
+        if s.rows(q).await?.len() == PURGE_PAGE as usize {
+            let mut q =
+                Statement::new("INSERT INTO ph_store_kv(namespace,entry_key,revision,payload) ");
+            q.values(chunk, |id| {
+                [
+                    "store.purges".into(),
+                    id.as_str().into(),
+                    1i64.into(),
+                    "true".into(),
+                ]
+            });
+            q.push(" ON CONFLICT(namespace,entry_key) DO NOTHING");
+            s.rows(q).await?;
+        }
+    }
+    Ok(())
+}
+/// Write operations of an import, which must continue their streams.
+async fn append<S: Session>(s: &mut S, events: &[Event<Text>]) -> Result<()> {
+    let mut inputs = validation::Inputs::default();
+    for event in events {
+        inputs.streams.insert(&event.stream, 0);
+    }
+    read_inputs(s, &mut inputs).await?;
+    for event in events {
+        if let Some(next) = inputs.streams.get_mut(&event.stream) {
+            if *next != event.index {
+                let text = "non-contiguous stream index";
+                return Err(StoreError::Invalid(text.into()));
+            }
+            *next += 1;
+        }
+    }
+    write_rows(s, &[], events, &[], None).await
+}
+/// Open the store for everybody again, or for the first time. No purge may have
+/// rows left.
+pub(crate) async fn finish<S: Session>(s: &mut S, checks: &Checks, head: u64) -> Result<()> {
+    checks.end(head)?;
+    s.rows(Statement::fixed(
+        "UPDATE ph_store_clock SET head=$1, version=$2 WHERE singleton=1",
+        [
+            validation::counter(head)?.into(),
+            (S::MIGRATIONS.len() as i64).into(),
+        ],
+    ))
     .await
+    .map(drop)
+}
+
+/// Close an empty store for everything but an import, which needs more than one
+/// transaction. An import that did not end left it closed already.
+#[cfg(feature = "embedded")]
+pub(crate) async fn close<S: Session>(s: &mut S) -> Result<()> {
+    if head_row(s, true).await?.int(1)? < 0 {
+        return Ok(());
+    }
+    let head = locked_head(s).await?;
+    empty(s, head).await?;
+    version(s, importing::<S>()).await
+}
+/// Bring the tables of a closed store up to date, after [`clear`]. An import of
+/// an earlier program can have closed it.
+#[cfg(feature = "embedded")]
+pub(crate) async fn renew<S: Session>(s: &mut S) -> Result<()> {
+    let found = head_row(s, true).await?.int(1)?;
+    if found == importing::<S>() {
+        return Ok(());
+    }
+    version(s, -found).await?;
+    migrate(s).await?;
+    version(s, importing::<S>()).await
+}
+#[cfg(feature = "embedded")]
+async fn version<S: Session>(s: &mut S, version: i64) -> Result<()> {
+    s.rows(Statement::fixed(
+        "UPDATE ph_store_clock SET version=$1 WHERE singleton=1",
+        [version.into()],
+    ))
+    .await
+    .map(drop)
+}
+/// Delete some of the rows that such an import left. Returns whether there
+/// were any.
+#[cfg(feature = "embedded")]
+pub(crate) async fn clear<S: Session>(s: &mut S) -> Result<bool> {
+    let mut found = false;
+    for text in [
+        "DELETE FROM ph_store_events WHERE ordinal IN
+         (SELECT ordinal FROM ph_store_events LIMIT 500) RETURNING 1",
+        "DELETE FROM ph_store_kv WHERE (namespace,entry_key) IN
+         (SELECT namespace,entry_key FROM ph_store_kv LIMIT 500) RETURNING 1",
+        "DELETE FROM ph_store_purges WHERE document_id IN
+         (SELECT document_id FROM ph_store_purges LIMIT 500) RETURNING 1",
+    ] {
+        found |= !s.rows(Statement::new(text)).await?.is_empty();
+    }
+    Ok(found)
 }

@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+archive = ["dep:flate2", "dep:sha2"]
 embedded = ["dep:ph-rt"]
 journal=["dep:futures"]
 sql = ["dep:sqlx", "dep:tokio"]
@@ -15,6 +16,8 @@ test-hooks = ["sql"]
 [dependencies]
 futures={workspace=true,optional=true}
 ph-rt = { path = "../ph-rt", optional = true }
+flate2 = { version = "1.1", optional = true }
+sha2 = { workspace = true, optional = true }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
@@ -26,8 +29,9 @@ sqlx = { version = "0.9", default-features = false, optional = true, features = 
 tokio = { version = "1", optional = true, features = ["sync"] }
 
 [dev-dependencies]
+flate2 = "1.1"
 # The tests use every store of this crate, also without a feature on the command line.
-ph-store = { path = ".", features = ["embedded"] }
+ph-store = { path = ".", features = ["archive", "embedded"] }
 futures.workspace = true
 parking_lot = "0.12"
 ph-rt = { path = "../ph-rt" }

@@ -78,6 +78,7 @@ impl PgStore {
     }
 }
 
+const _: () = assert!(PgStore::MIGRATIONS.len() == ph_store::LAYOUT as usize);
 impl Backend for PgStore {
     type Db = Postgres;
     const DIALECT: Dialect = Dialect::Postgres;

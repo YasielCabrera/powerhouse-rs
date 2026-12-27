@@ -73,6 +73,25 @@ async fn the_browser_store_keeps_the_contract() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn the_browser_store_moves_in_parts() -> Result<()> {
+    let store = BrowserStore::open(Arc::<Faults>::default()).await?;
+    common::an_export_shows_one_moment(Arc::new(store)).await?;
+    let journal = Arc::new(Faults::default());
+    let store = BrowserStore::open(journal.clone()).await?;
+    // The journal takes one write, so nobody else can write during an import.
+    let import = store.begin_import().await?;
+    let mut batch = Commit::default();
+    batch.put("app", "focus", json!("a"));
+    let refused = store.commit(batch.clone()).await;
+    assert!(refused.is_err_and(|error| error.is_conflict()));
+    drop(import);
+    common::an_import_is_complete_or_absent(&store).await?;
+    store.commit(batch).await?;
+    let again = BrowserStore::open(journal).await?;
+    assert_eq!(again.export().await?, store.export().await?);
+    Ok(())
+}
+#[tokio::test]
 async fn lost_commit_reply_and_quota_fail_closed() -> Result<()> {
     for fault in [1, 2] {
         let journal = Arc::new(Faults::default());

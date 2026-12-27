@@ -7,8 +7,29 @@ use ph_store::{Commit, Result, Store, StoreError, sql::Backend};
 use ph_store_pg::PgStore;
 use ph_store_sqlite::SqliteStore;
 use serde_json::json;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use support::Cluster;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn the_store_moves_in_parts() -> Result<()> {
+    let cluster = Cluster::start();
+    let store = PgStore::connect(&cluster.url()).await?;
+    common::an_import_is_complete_or_absent(&store).await?;
+    let store = Arc::new(store);
+    common::an_export_shows_one_moment(store.clone()).await?;
+
+    // Somebody takes the pages slower than the database allows a transaction.
+    sqlx::query("ALTER DATABASE postgres SET idle_in_transaction_session_timeout='100ms'")
+        .execute(store.pool())
+        .await?;
+    let slow = PgStore::connect(&cluster.url()).await?;
+    let mut export = slow.begin_export().await?;
+    while export.next().await?.head.is_none() {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
