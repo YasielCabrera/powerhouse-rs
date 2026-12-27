@@ -183,22 +183,18 @@ fn resolve(
 }
 
 impl Engine {
-    fn has_block(&self, kind: &str, key: &(String, String, String)) -> bool {
-        match kind {
-            "trigger" => self.piece_triggers.contains_key(key),
-            _ => self.blocks.contains_key(key),
-        }
-    }
     /// The installed version that runs this block.
     pub(crate) fn resolve_block(&self, kind: &str, piece: &str, wanted: &str, name: &str) -> Fit {
         let own = |(of, version): (&'_ String, &'_ String)| (of == piece).then(|| version.clone());
-        let blocks = self
+        let installed = self.installed();
+        let blocks = installed
             .blocks
             .keys()
             .map(|(piece, version, _)| (piece, version));
-        let triggers = self.piece_triggers.keys();
+        let triggers = installed.triggers.keys();
         let triggers = triggers.map(|(piece, version, _)| (piece, version));
-        let pieces = self.pieces.keys().map(|(piece, version)| (piece, version));
+        let pieces = installed.pieces.keys();
+        let pieces = pieces.map(|(piece, version)| (piece, version));
         let versions: BTreeSet<_> = blocks
             .chain(triggers)
             .chain(pieces)
@@ -206,7 +202,11 @@ impl Engine {
             .collect();
         let versions = versions.iter().map(String::as_str).collect();
         resolve(piece, wanted, (kind, name), &versions, |version| {
-            self.has_block(kind, &(piece.into(), version.into(), name.into()))
+            let key = (piece.into(), version.into(), name.into());
+            match kind {
+                "trigger" => installed.triggers.contains_key(&key),
+                _ => installed.blocks.contains_key(&key),
+            }
         })
     }
     /// How the version of a step fits. None for a step of the core piece, which

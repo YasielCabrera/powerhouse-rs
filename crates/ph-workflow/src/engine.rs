@@ -5,6 +5,7 @@ use crate::{
     blocks::{Core, TIMEOUT},
     digest,
     documents::Documents,
+    installed::Shared,
     journal::{Job, PARKED, PARKED_NAME, Slot},
     observe::Leg,
     redact::Known,
@@ -40,7 +41,6 @@ fn cancelled() -> Option<String> {
     Some("Cancelled".into())
 }
 
-type Blocks = BTreeMap<(String, String, String), Arc<dyn Action>>;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
@@ -158,12 +158,9 @@ pub struct Engine {
     pub(crate) flows: BTreeMap<String, Arc<Workflow>>,
     /// The workflows that are documents, if this server runs them.
     pub(crate) documents: Option<Documents>,
-    pub(crate) blocks: Blocks,
-    pub(crate) piece_triggers: BTreeMap<(String, String, String), crate::pieces::Block>,
-    pub(crate) pieces: BTreeMap<(String, String), crate::pieces::Block>,
-    /// The pieces of the host in Rust, for the editor.
-    pub(crate) described: BTreeMap<(String, String), Value>,
-    pub(crate) workers: Vec<ph_extensions::Node>,
+    pub(crate) installed: Shared,
+    /// Pieces can come and go while the engine runs.
+    pub(crate) changing: bool,
     pub(crate) secrets: Arc<dyn Secrets>,
     pub(crate) oauth: Option<crate::oauth::Manager>,
     pub(crate) limits: Limits,
@@ -202,11 +199,8 @@ impl Builder {
             store,
             flows: BTreeMap::new(),
             documents: None,
-            blocks: BTreeMap::new(),
-            piece_triggers: BTreeMap::new(),
-            pieces: BTreeMap::new(),
-            described: BTreeMap::new(),
-            workers: vec![],
+            installed: Shared::new(),
+            changing: false,
             secrets: Arc::new(Environment::default()),
             oauth: None,
             limits: Limits::default(),
@@ -305,25 +299,23 @@ impl Builder {
         self
     }
     pub fn action(
-        mut self,
+        self,
         piece: &str,
         version: &str,
         action: &str,
         block: impl Action,
     ) -> Result<Self> {
-        ensure!(
-            piece != CORE
-                && self
-                    .0
-                    .blocks
-                    .insert(
-                        (piece.into(), version.into(), action.into()),
-                        Arc::new(block)
-                    )
-                    .is_none(),
-            "reserved or duplicate workflow block"
-        );
+        let key = (piece.into(), version.into(), action.into());
+        let block = Arc::new(block);
+        self.0.installed.change(|now| now.action(key, block))?;
         Ok(self)
+    }
+    /// Pieces come and go while the engine runs, with
+    /// [`Engine::replace_pieces`]. So a workflow whose piece is not there does
+    /// not stop the start.
+    pub fn changing_pieces(mut self) -> Self {
+        self.0.changing = true;
+        self
     }
     pub fn build(mut self) -> Result<Engine> {
         if let Some(manager) = &self.0.oauth {
@@ -332,12 +324,16 @@ impl Builder {
         }
         self.0.limits.validate()?;
         for f in self.0.flows.values() {
+            // The host reports it when its packages are there.
+            if self.0.changing && !self.0.has_blocks(f) {
+                continue;
+            }
             self.0.check(f)?;
             self.0.warn_unconfirmed(f)?;
         }
         if let Some(host) = self.1 {
             let documents = Documents::new(host, self.0.flows.keys().cloned().collect());
-            for (_, _, block) in self.0.piece_blocks() {
+            for block in self.0.installed().pieces.values() {
                 block.access.run_documents(&documents);
             }
             self.0.documents = Some(documents);
@@ -346,8 +342,15 @@ impl Builder {
     }
 }
 impl Engine {
+    fn has_blocks(&self, f: &Workflow) -> bool {
+        let trigger = f.definition.trigger.iter();
+        let mut trigger = trigger.filter(|t| t.piece_name != CORE);
+        let steps = f.definition.steps.iter();
+        let mut steps = steps.filter(|s| s.skip != Some(true) && s.piece_name != CORE);
+        trigger.all(|t| self.trigger_block(t).is_some()) && steps.all(|s| self.block(s).is_ok())
+    }
     /// Whether this server has every block of a workflow.
-    fn check(&self, f: &Workflow) -> Result<()> {
+    pub(crate) fn check(&self, f: &Workflow) -> Result<()> {
         self.check_references(&f.definition)?;
         crate::triggers::validate(&f.definition.trigger)?;
         if let Some(t) = &f.definition.trigger {
@@ -374,6 +377,12 @@ impl Engine {
         flow.validate()?;
         let trigger = flow.definition.trigger.as_ref();
         let trigger = trigger.context("Workflow has no trigger binding")?;
+        match self.absent_piece(flow) {
+            // Its runs wait, and this looks again when the piece is there.
+            Some(absent) if absent.starts => return Ok(()),
+            Some(absent) => bail!("{}", absent.reason),
+            None => {}
+        }
         ensure!(
             trigger.piece_name == CORE || self.trigger_block(trigger).is_some(),
             "this server does not have the trigger {} of {} {}",
@@ -418,7 +427,7 @@ impl Engine {
             let version = self.step_version(s).and_then(|found| found.version);
             let key = |version| (s.piece_name.clone(), version, s.action_name.clone());
             version
-                .and_then(|version| self.blocks.get(&key(version)).cloned())
+                .and_then(|version| self.installed().blocks.get(&key(version)).cloned())
                 .context("unregistered workflow block or version")
         }
     }
@@ -554,9 +563,13 @@ impl Engine {
             if overdue {
                 return self.stop_run(job, lease, DEADLINE, OVERDUE).await;
             }
-            self.set_aside(&job.entry.run, lease).await?;
+            self.set_aside(&job.entry.run, lease, false).await?;
             return Ok(job.entry.run.status);
         };
+        if let Some(absent) = self.absent_piece(&flow).filter(|_| !overdue) {
+            self.set_aside(&job.entry.run, lease, absent.starts).await?;
+            return Ok(job.entry.run.status);
+        }
         if let Some(step) = &job.entry.run.test_step {
             flow = flow.test_definition(step)?;
         }

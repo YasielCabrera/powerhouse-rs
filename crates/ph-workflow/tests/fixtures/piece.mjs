@@ -1,6 +1,12 @@
 // A workflow piece in the shape Activepieces publishes. Each block exercises
 // one part of the context that the host provides.
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFile, readFile } from "node:fs/promises";
+
+const exists = (path) =>
+  readFile(path).then(
+    () => true,
+    () => false,
+  );
 
 const text = (required = false, extra = {}) => ({
   type: "SHORT_TEXT",
@@ -183,7 +189,7 @@ const actions = {
     "haunt",
     { file: text(true) },
     ({ propsValue: { file } }) =>
-      new Promise(() => setInterval(() => appendFileSync(file, "."), 20)),
+      new Promise(() => setInterval(() => void appendFile(file, "."), 20)),
     { defaultTimeoutSeconds: 1 },
   ),
   // The name of the published HTTP piece's action.
@@ -209,7 +215,7 @@ const actions = {
     { file: text(true) },
     async ({ output, propsValue: { file } }) => {
       await output.update({ percent: 40 });
-      while (!existsSync(file))
+      while (!(await exists(file)))
         await new Promise((resolve) => setTimeout(resolve, 20));
       return { percent: 100 };
     },
@@ -278,7 +284,7 @@ const triggers = {
     { file: text(true), folder: text() },
     {
       async onEnable({ store, isRepublish, propsValue }) {
-        while (existsSync(`${propsValue.file}.wait`))
+        while (await exists(`${propsValue.file}.wait`))
           await new Promise((resolve) => setTimeout(resolve, 20));
         const known = (await store.get("lastPoll")) !== null;
         if (!isRepublish || !known) await store.put("lastPoll", Date.now());
@@ -288,7 +294,7 @@ const triggers = {
         const last = await store.get("lastPoll");
         if (last === null)
           throw new Error("lastPoll doesn't exist in the store.");
-        const items = JSON.parse(readFileSync(propsValue.file, "utf8"));
+        const items = JSON.parse(await readFile(propsValue.file, "utf8"));
         const times = items.map(({ at }) => (at === null ? NaN : at));
         await store.put("lastPoll", Math.max(last, ...times));
         const polls = ((await store.get("polls")) ?? 0) + 1;
@@ -312,9 +318,9 @@ const triggers = {
     { log: text() },
     {
       onEnable: async ({ auth, propsValue }) =>
-        appendFileSync(propsValue.log, `on ${auth.props.user}\n`),
+        appendFile(propsValue.log, `on ${auth.props.user}\n`),
       onDisable: async ({ auth, propsValue }) =>
-        appendFileSync(propsValue.log, `off ${auth.props.user}\n`),
+        appendFile(propsValue.log, `off ${auth.props.user}\n`),
       run: async () => [],
     },
   ),

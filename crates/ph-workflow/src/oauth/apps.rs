@@ -28,9 +28,11 @@ pub struct App {
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Clients {
-    /// The JSON file of the client for a sign-in on this computer.
+    /// The JSON file of the client for a sign-in on this computer. In a Worker,
+    /// the name of a secret that has this JSON.
     pub desktop: Option<PathBuf>,
-    /// The JSON file of the client for any other sign-in.
+    /// The JSON file of the client for any other sign-in. In a Worker, the name
+    /// of a secret that has this JSON.
     pub web: Option<PathBuf>,
 }
 
@@ -57,6 +59,17 @@ pub struct Settings {
     /// works without their files. The host sets it.
     #[serde(skip)]
     pub keep_clients: bool,
+    /// Where the files of the clients are, on a host without files.
+    #[serde(skip)]
+    pub clients: Option<ClientSource>,
+}
+/// Gives the JSON of a client for the name that the settings have as its path.
+#[derive(Clone)]
+pub struct ClientSource(pub Arc<dyn Fn(&str) -> Option<String> + Send + Sync>);
+impl std::fmt::Debug for ClientSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClientSource")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -278,9 +291,15 @@ impl Publisher {
         Ok(())
     }
     /// With `kept`, a client whose file is gone comes from this store.
-    pub async fn load(app: App, vault: &Vault, kept: Option<&dyn Store>) -> Result<Self> {
+    pub async fn load(
+        app: App,
+        source: Option<&ClientSource>,
+        vault: &Vault,
+        kept: Option<&dyn Store>,
+    ) -> Result<Self> {
         async fn load_client(
             path: Option<PathBuf>,
+            source: Option<&ClientSource>,
             id: &str,
             kind: &str,
             vault: &Vault,
@@ -288,13 +307,17 @@ impl Publisher {
         ) -> Result<Option<Client>> {
             let Some(path) = path else { return Ok(None) };
             let key = format!("{id}:{kind}");
-            let bytes = match read(&path).await {
+            let bytes = match read(&path, source).await {
                 Err(error) if error.kind() == ErrorKind::NotFound && kept.is_some() => {
                     let kept = kept.expect("checked").get(KEPT, &key).await?.value;
                     let kept = kept.context("there is no OAuth client file, and the store has no client of an earlier start")?;
                     return Ok(Some(serde_json::from_value(kept)?));
                 }
-                read => zeroize::Zeroizing::new(read.context("cannot read OAuth client file")?),
+                read => {
+                    zeroize::Zeroizing::new(read.with_context(|| {
+                        format!("cannot read the OAuth client {}", path.display())
+                    })?)
+                }
             };
             ensure!(bytes.len() <= 1024 * 1024, "OAuth client file too large");
             let v: Value = serde_json::from_slice(&bytes)
@@ -341,8 +364,9 @@ impl Publisher {
             Ok(Some(client))
         }
         Ok(Self {
-            desktop: load_client(app.clients.desktop, &app.id, "desktop", vault, kept).await?,
-            web: load_client(app.clients.web, &app.id, "web", vault, kept).await?,
+            desktop: load_client(app.clients.desktop, source, &app.id, "desktop", vault, kept)
+                .await?,
+            web: load_client(app.clients.web, source, &app.id, "web", vault, kept).await?,
             relay: app.relay,
             token_hosts: app.token_hosts,
         })
@@ -372,8 +396,14 @@ impl Publisher {
     }
 }
 
-/// A host without files has only the clients in its store.
-async fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+/// A host without files has only its own source and the clients in its store.
+async fn read(path: &Path, source: Option<&ClientSource>) -> std::io::Result<Vec<u8>> {
+    if let Some(ClientSource(read)) = source {
+        let text = path.to_str().and_then(|name| read(name));
+        return text
+            .map(String::into_bytes)
+            .ok_or(ErrorKind::NotFound.into());
+    }
     #[cfg(feature = "native")]
     return tokio::fs::read(path).await;
     #[cfg(not(feature = "native"))]
@@ -418,7 +448,7 @@ mod tests {
         let load = async |keep: bool| {
             let app = json!({"id":"mail","clients":{"web":file},"tokenHosts":[]});
             let kept = keep.then_some(store.as_ref());
-            Publisher::load(serde_json::from_value(app)?, &vault, kept).await
+            Publisher::load(serde_json::from_value(app)?, None, &vault, kept).await
         };
         assert!(load(true).await.is_err(), "there is no client yet");
         let client = json!({"web":{"client_id":"one","client_secret":"hidden-value"}});

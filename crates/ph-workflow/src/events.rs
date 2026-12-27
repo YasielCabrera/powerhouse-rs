@@ -5,7 +5,7 @@ use crate::{
     erasure::{Erasure, named},
     journal::EVERY_QUEUE_FULL,
     json,
-    pieces::Access,
+    pieces::Block,
 };
 use anyhow::{Context, ensure};
 use ph_api::RequestContext;
@@ -52,7 +52,6 @@ struct Feed {
     name: String,
     flow: String,
     trigger: Trigger,
-    access: Access,
     engine: Engine,
     installed: u64,
 }
@@ -61,7 +60,7 @@ impl Engine {
         let mut list: Vec<Arc<dyn Processor>> = vec![Arc::new(Erasure(self.clone()))];
         if self.documents.is_some() {
             // A store can have enabled workflows from before the setting.
-            let installed = self.installed(DOCUMENT_FEED).await?;
+            let installed = self.installed_at(DOCUMENT_FEED).await?;
             list.push(Arc::new(DocumentFeed {
                 engine: self.clone(),
                 installed,
@@ -72,13 +71,13 @@ impl Engine {
                 continue;
             };
             let mut feed = self.feed(flow, t)?;
-            feed.installed = self.installed(&feed.name).await?;
+            feed.installed = self.installed_at(&feed.name).await?;
             list.push(Arc::new(feed));
         }
         Ok(list)
     }
     /// Where the log ended when this feed was first installed.
-    async fn installed(&self, name: &str) -> Result<u64> {
+    async fn installed_at(&self, name: &str) -> Result<u64> {
         loop {
             let registered = self.store.get(INSTALL, name).await?;
             if let Some(old) = registered.value {
@@ -97,6 +96,18 @@ impl Engine {
         }
     }
     fn feed(&self, flow: &Workflow, t: &Trigger) -> Result<Feed> {
+        if !self.changing {
+            self.reactor_trigger(t)?;
+        }
+        Ok(Feed {
+            name: format!("workflow:{}", digest(&(&flow.id, t))?),
+            flow: flow.id.clone(),
+            trigger: t.clone(),
+            engine: self.clone(),
+            installed: 0,
+        })
+    }
+    fn reactor_trigger(&self, t: &Trigger) -> Result<Arc<Block>> {
         let block = self
             .trigger_block(t)
             .context("install the Reactor piece before enabling document triggers")?;
@@ -104,14 +115,7 @@ impl Engine {
             block.descriptor["requireReactor"] == "read",
             "invalid Reactor trigger declaration"
         );
-        Ok(Feed {
-            name: format!("workflow:{}", digest(&(&flow.id, t))?),
-            flow: flow.id.clone(),
-            trigger: t.clone(),
-            access: block.access.clone(),
-            engine: self.clone(),
-            installed: 0,
-        })
+        Ok(block)
     }
 }
 /// The document triggers of all workflow documents. These come and go while
@@ -173,6 +177,11 @@ impl Processor for DocumentFeed {
             if event.ordinal <= *enabled {
                 continue;
             }
+            // The event would be lost for this workflow.
+            ensure!(
+                engine.absent_trigger(trigger).is_none(),
+                "the Reactor piece did not start yet"
+            );
             let mut feed = engine.feed(&flow, trigger)?;
             feed.installed = *enabled;
             if !feed.accepts("", &event.stream.scope) {
@@ -208,7 +217,8 @@ const DOCUMENT_DRIVE: &str = ph_sdk::system_models::document_drive::ID;
 impl Feed {
     async fn context(&self) -> Result<RequestContext> {
         let connection = self.trigger.reactor_connection_id.as_deref();
-        Ok(self
+        let block = self.engine.reactor_trigger(&self.trigger)?;
+        Ok(block
             .access
             .authorize(&self.flow, None, false, connection)
             .await?
@@ -434,7 +444,6 @@ mod tests {
     use super::*;
     use crate::Builder;
     use ph_store::{MemoryStore, Store};
-    use std::collections::BTreeMap;
 
     /// The cleanup of the purge can look for runs just before this.
     #[tokio::test]
@@ -448,7 +457,6 @@ mod tests {
             flow: "flow".into(),
             trigger: serde_json::from_value(json!({"id":"start","pieceName":REACTOR,
                 "pieceVersion":"1","triggerName":"document-created"}))?,
-            access: Access::new(BTreeMap::new(), || Ok(String::new())),
             engine: engine.clone(),
             installed: 0,
         };
@@ -476,7 +484,7 @@ mod tests {
                 let (engine, start) = (Builder::new(store.clone()).build(), start.clone());
                 tokio::spawn(async move {
                     start.wait().await;
-                    engine?.installed("feed").await
+                    engine?.installed_at("feed").await
                 })
             });
             for server in futures::future::join_all(servers).await {

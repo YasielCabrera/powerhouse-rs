@@ -21,6 +21,7 @@ use ph_store::{Commit, Lease};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
@@ -215,27 +216,41 @@ fn config(message: impl Into<String>) -> Failure {
 }
 
 impl Engine {
-    pub(crate) fn trigger_block(&self, t: &Trigger) -> Option<&Block> {
+    pub(crate) fn trigger_block(&self, t: &Trigger) -> Option<Arc<Block>> {
         let version = self.runs(t)?;
         let key = (t.piece_name.clone(), version, t.trigger_name.clone());
-        self.piece_triggers.get(&key)
+        self.installed().triggers.get(&key).cloned()
     }
     /// The trigger of a workflow that a piece hook serves.
-    pub(crate) fn piece_trigger(&self, flow: &str) -> Option<(Trigger, &Block)> {
+    pub(crate) fn piece_trigger(&self, flow: &str) -> Option<(Trigger, Arc<Block>)> {
         let flow = self.flow(flow)?;
         let trigger = self.piece_trigger_of(&flow.definition)?.0.clone();
         let block = self.trigger_block(&trigger)?;
         Some((trigger, block))
     }
     pub(crate) fn piece_trigger_of<'a>(
-        &'a self,
+        &self,
         d: &'a Definition,
-    ) -> Option<(&'a Trigger, &'a Block)> {
+    ) -> Option<(&'a Trigger, Arc<Block>)> {
         let t = d.trigger.as_ref()?;
         if t.piece_name == CORE || crate::events::kind(t) {
             return None;
         }
         Some((t, self.trigger_block(t)?))
+    }
+    /// Whether the trigger of a workflow waits for the code of its piece. Its
+    /// position and its deliveries stay as they are.
+    fn is_suspended(&self, flow: &str, row: Option<&Source>) -> bool {
+        let now = self.definition(flow);
+        let now = now.as_ref().filter(|flow| {
+            let on = self.entry(&flow.id).is_none_or(|entry| entry.enabled());
+            let trigger = flow.definition.trigger.iter();
+            let absent = || trigger.clone().any(|t| self.absent_trigger(t).is_some());
+            absent() || (on && self.absent_piece(flow).is_some())
+        });
+        // The former trigger still has to let go of what it registered.
+        now.is_some()
+            || row.is_some_and(|row| self.absent_trigger(&row.trigger).is_some_and(|a| a.starts))
     }
     fn source_version(&self, flow: &str, t: &Trigger, block: &Block) -> Result<String> {
         let base = block.webhook().then_some(self.public_url.as_ref());
@@ -479,6 +494,10 @@ impl Engine {
     /// something else, such as a free place.
     async fn source_next(&self, flow: &str, parked: bool) -> Result<Option<u64>> {
         let row = self.source(flow).await?;
+        if self.is_suspended(flow, row.as_ref()) {
+            // Who brings the piece also wakes the triggers.
+            return Ok(None);
+        }
         let known = self.piece_trigger(flow).is_some();
         let Some(row) = row else {
             // Another server has it now.
@@ -567,12 +586,15 @@ impl Engine {
     }
     async fn source_due(&self, flow: &str) -> Result<bool> {
         let row = self.source(flow).await?;
+        if self.is_suspended(flow, row.as_ref()) {
+            return Ok(false);
+        }
         let Some((t, block)) = self.piece_trigger(flow) else {
             return Ok(row.is_some());
         };
         let Some(row) = row else { return Ok(true) };
         let now = self.store.now_ms().await?;
-        let version = self.source_version(flow, &t, block)?;
+        let version = self.source_version(flow, &t, &block)?;
         if !row.is_from(&version, self.runs(&t).as_deref())
             || row.renew_at.is_some_and(|at| at <= now)
             || !self
@@ -629,6 +651,9 @@ impl Engine {
     /// here when it is already deep in the stack.
     async fn advance(&self, flow: &str, lease: &mut Lease) -> Result<()> {
         let mut row = self.source(flow).await?;
+        if self.is_suspended(flow, row.as_ref()) {
+            return Ok(());
+        }
         let parked = self.parked().await?.contains(flow);
         // Items a former configuration found are still owed their runs.
         if let Some(source) = &mut row
@@ -657,7 +682,7 @@ impl Engine {
             }
             return Ok(());
         };
-        let t = &t;
+        let (t, block) = (&t, block.as_ref());
         let version = self.source_version(flow, t, block)?;
         let now = self.store.now_ms().await?;
         let piece_version = self.runs(t);
@@ -935,7 +960,7 @@ impl Engine {
                 .put(SOURCES, flow, json!(source));
             self.store.commit(batch).await?;
             let version = source.version.clone();
-            *source = Box::pin(self.enable(flow, t, block, version, lease)).await?;
+            *source = Box::pin(self.enable(flow, t, &block, version, lease)).await?;
             if source.status != SourceStatus::Enabled {
                 return Ok(());
             }

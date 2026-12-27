@@ -8,6 +8,9 @@ mod loops;
 mod network;
 mod passes;
 mod pieces;
+#[allow(dead_code)]
+#[path = "../../ph-extensions/tests/support/mod.rs"]
+mod places;
 mod polling;
 mod run_history;
 mod runs;

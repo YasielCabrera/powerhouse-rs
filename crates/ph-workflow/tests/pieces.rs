@@ -1,5 +1,5 @@
 //! The host side of the piece context, with a fixture piece in a real worker.
-use crate::support;
+use crate::{places::on_each_host, support};
 use anyhow::{Context, Result};
 use ph_extensions::{NodeOptions, PackageEntry};
 use ph_store::Store;
@@ -11,6 +11,18 @@ use std::{
     time::Duration,
 };
 use support::*;
+
+on_each_host! {
+    props_errors_retries_and_stored_values,
+    resume_links_and_held_answers_over_http,
+    files_stay_with_their_run,
+    polled_items_start_once_and_a_failed_poll_keeps_its_place,
+    provider_webhooks_are_registered_verified_and_released,
+    a_long_step_reports_progress_and_holds_up_nobody,
+    a_call_that_times_out_ends_alone,
+    the_defaults_of_a_piece_apply_after_the_settings_of_the_author,
+    a_piece_with_client_credentials_is_refused_at_the_start,
+}
 
 const PIECE: &str = "@test/piece";
 struct Connections;
@@ -26,36 +38,39 @@ fn step(id: &str, action: &str, config: Value) -> Value {
 fn trigger(name: &str, config: Value) -> Value {
     json!({"id":"start","pieceName":PIECE,"pieceVersion":"1","triggerName":name,"config":config})
 }
-async fn builder(store: Arc<dyn Store>) -> Result<Builder> {
+async fn builder(place: Place, store: Arc<dyn Store>) -> Result<Builder> {
     let options = json!({"name":PIECE,"version":"1","effects":{"props":"PURE","flaky":"EXTERNAL"}});
-    piece(Builder::new(store), options).await
+    piece(place, Builder::new(store), options).await
 }
-async fn piece(builder: Builder, package: Value) -> Result<Builder> {
-    fixture(builder, "piece.mjs", package).await
+async fn piece(place: Place, builder: Builder, package: Value) -> Result<Builder> {
+    fixture(place, builder, "piece.mjs", package).await
 }
-async fn fixture(builder: Builder, file: &str, package: Value) -> Result<Builder> {
+fn entry(place: Place, file: &str, package: Value) -> Result<(PackageEntry, NodeOptions, Access)> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let options = NodeOptions {
         project_root: root.join("../..").canonicalize()?,
         ..Default::default()
     };
     let path = root.join("tests/fixtures").join(file);
-    let entry = PackageEntry::trusted(path.to_str().context("path")?, "piece", "piece", package);
+    let entry = place.entry(path.to_str().context("path")?, "piece", "piece", package)?;
     let access = Access::new(BTreeMap::new(), || anyhow::bail!("no identity"));
+    Ok((entry, options, access))
+}
+async fn fixture(place: Place, builder: Builder, file: &str, package: Value) -> Result<Builder> {
+    let (entry, options, access) = entry(place, file, package)?;
     builder
         .secrets(Connections)
         .piece(entry, options, access)
         .await
 }
-#[tokio::test]
-async fn props_errors_retries_and_stored_values() -> Result<()> {
+async fn props_errors_retries_and_stored_values(place: Place) -> Result<()> {
     let store = memory();
     let mut leak = step("leak", "leak", json!({}));
     leak["connectionId"] = json!("login");
     let mut dynamic = step("a", "props", json!({"name":"x","extra":{"from":""}}));
     dynamic["propertySettings"] = json!([{"prop":"extra","schema":{
         "from":{"displayName":"Sender","required":true}}}]);
-    let engine = builder(store.clone())
+    let engine = builder(place, store.clone())
         .await?
         .workflow(flow(
             "props",
@@ -133,8 +148,7 @@ async fn props_errors_retries_and_stored_values() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn resume_links_and_held_answers_over_http() -> Result<()> {
+async fn resume_links_and_held_answers_over_http(place: Place) -> Result<()> {
     let hook = |id: &str, steps| {
         flow(
             id,
@@ -149,7 +163,7 @@ async fn resume_links_and_held_answers_over_http() -> Result<()> {
         ..Default::default()
     };
     let (engine, server) = serve(
-        builder(memory())
+        builder(place, memory())
             .await?
             .limits(limits)
             .workflow(hook("respond", vec![step("a", "respond", json!({}))])?)?
@@ -293,17 +307,8 @@ impl Files for Shelf {
         })
     }
 }
-#[tokio::test]
-async fn files_stay_with_their_run_and_private_addresses_are_refused() -> Result<()> {
-    // Fetch refuses some ports up to 10080 by itself. Windows can assign them.
-    let (listener, address) = loop {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        if address.port() > 10080 {
-            break (listener, address);
-        }
-    };
-    let engine = builder(memory())
+async fn files_stay_with_their_run(place: Place) -> Result<()> {
+    let engine = builder(place, memory())
         .await?
         .files(Shelf::default())
         .workflow(flow(
@@ -319,6 +324,28 @@ async fn files_stay_with_their_run_and_private_addresses_are_refused() -> Result
             Value::Null,
             vec![step("r", "read", json!({"file":"attachment://shelf/0"}))],
         )?)?
+        .build()?;
+    let run = engine.run("own", "1", json!({})).await?;
+    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+    assert_eq!(run.steps[1].output["text"], "quarterly numbers");
+    assert_eq!(run.steps[1].output["name"], "report.txt");
+    let run = engine.run("other", "1", json!({})).await?;
+    assert!(run.error.context("read")?.contains("may not read"));
+    Ok(())
+}
+/// The test of the Worker does this for an isolate.
+#[tokio::test]
+async fn a_private_address_is_refused() -> Result<()> {
+    // Fetch refuses some ports up to 10080 by itself. Windows can assign them.
+    let (listener, address) = loop {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        if address.port() > 10080 {
+            break (listener, address);
+        }
+    };
+    let engine = builder(Place::Node, memory())
+        .await?
         .workflow(flow(
             "connect",
             Value::Null,
@@ -329,12 +356,6 @@ async fn files_stay_with_their_run_and_private_addresses_are_refused() -> Result
             )],
         )?)?
         .build()?;
-    let run = engine.run("own", "1", json!({})).await?;
-    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
-    assert_eq!(run.steps[1].output["text"], "quarterly numbers");
-    assert_eq!(run.steps[1].output["name"], "report.txt");
-    let run = engine.run("other", "1", json!({})).await?;
-    assert!(run.error.context("read")?.contains("may not read"));
     let run = engine.run("connect", "1", json!({})).await?;
     let error = run.error.context("connected")?;
     assert!(error.contains("127.0.0.1"), "{error}");
@@ -347,13 +368,12 @@ async fn files_stay_with_their_run_and_private_addresses_are_refused() -> Result
     Ok(())
 }
 
-#[tokio::test]
-async fn polled_items_start_once_and_a_failed_poll_keeps_its_place() -> Result<()> {
+async fn polled_items_start_once_and_a_failed_poll_keeps_its_place(place: Place) -> Result<()> {
     let store = memory();
     let build = |crash: Value| {
         let store = store.clone();
         async move {
-            builder(store)
+            builder(place, store)
                 .await?
                 .workflow(flow(
                     "feed",
@@ -510,10 +530,9 @@ async fn a_trigger_in_rust_polls_and_gets_deliveries() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> {
+async fn provider_webhooks_are_registered_verified_and_released(place: Place) -> Result<()> {
     let store = memory();
-    let (engine, server) = serve(builder(store.clone()).await?.workflow(flow(
+    let (engine, server) = serve(builder(place, store.clone()).await?.workflow(flow(
         "hook",
         trigger("hook", json!({})),
         vec![step(
@@ -569,18 +588,17 @@ async fn provider_webhooks_are_registered_verified_and_released() -> Result<()> 
     assert_eq!(http.post(bad).send().await?.status(), 401);
     server.stop().await?;
     // The workflow is gone from the configuration. The provider is told.
-    let engine = builder(store).await?.build()?;
+    let engine = builder(place, store).await?.build()?;
     engine.tick().await?;
     assert_eq!(engine.shared_value("address").await?, Some(Value::Null));
     Ok(())
 }
 
-#[tokio::test]
-async fn a_long_step_reports_progress_and_holds_up_nobody() -> Result<()> {
+async fn a_long_step_reports_progress_and_holds_up_nobody(place: Place) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let file = directory.path().join("finish");
     let (engine, server) = serve(
-        builder(memory())
+        builder(place, memory())
             .await?
             .workflow(flow(
                 "slow",
@@ -643,7 +661,7 @@ async fn send(action: &str, config: Value, effect: Value) -> Result<(Run, usize)
     let edge = json!({"id":"error","from":"send","to":"recover","port":"error"});
     flow.definition.edges.push(serde_json::from_value(edge)?);
     let options = json!({"name":HTTP,"version":"1","allowAddresses":["127.0.0.1"]});
-    let builder = piece(Builder::new(memory()), options).await?;
+    let builder = piece(Place::Node, Builder::new(memory()), options).await?;
     let engine = builder.workflow(flow)?.build()?;
     let run = engine.run("send", "1", json!({})).await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), site.stop()).await;
@@ -680,13 +698,12 @@ async fn only_a_request_that_is_safe_to_repeat_is_sent_again() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_call_that_times_out_ends_alone() -> Result<()> {
+async fn a_call_that_times_out_ends_alone(place: Place) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let file = directory.path().join("trace");
     let nap = |id: &str, ms: u32| flow(id, Value::Null, vec![step("a", "nap", json!({"ms":ms}))]);
     let haunt = step("a", "haunt", json!({"file":file}));
-    let engine = builder(memory())
+    let engine = builder(place, memory())
         .await?
         .workflow(nap("long", 2_500)?)?
         .workflow(nap("short", 0)?)?
@@ -713,8 +730,9 @@ async fn a_call_that_times_out_ends_alone() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn the_defaults_of_a_piece_apply_after_the_settings_of_the_author() -> Result<()> {
+async fn the_defaults_of_a_piece_apply_after_the_settings_of_the_author(
+    place: Place,
+) -> Result<()> {
     let once = json!({"maxAttempts":1});
     let twice = json!({"maxAttempts":2});
     let workflow = |id: &str, own: &Value, shared: &Value| -> Result<Workflow> {
@@ -724,7 +742,7 @@ async fn the_defaults_of_a_piece_apply_after_the_settings_of_the_author() -> Res
         flow.policy.default_retry = serde_json::from_value(shared.clone())?;
         Ok(flow)
     };
-    let engine = builder(memory())
+    let engine = builder(place, memory())
         .await?
         .workflow(workflow("piece", &Value::Null, &Value::Null)?)?
         .workflow(workflow("unset", &Value::Null, &once)?)?
@@ -757,18 +775,86 @@ async fn the_defaults_of_a_piece_apply_after_the_settings_of_the_author() -> Res
     Ok(())
 }
 
-#[tokio::test]
-async fn a_piece_with_client_credentials_is_refused_at_the_start() -> Result<()> {
+async fn a_piece_with_client_credentials_is_refused_at_the_start(place: Place) -> Result<()> {
     let action = step("a", "go", json!({}));
     for flow in [
         flow("step", Value::Null, vec![action])?,
         flow("trigger", trigger("go", json!({})), vec![])?,
     ] {
         let package = json!({"name":PIECE,"version":"1"});
-        let builder = fixture(Builder::new(memory()), "client-credentials.mjs", package).await?;
+        let builder = fixture(
+            place,
+            Builder::new(memory()),
+            "client-credentials.mjs",
+            package,
+        )
+        .await?;
         let error = builder.workflow(flow)?.build().err().context("started")?;
         let reason = "the piece \"@test/piece\" cannot run here: OAuth2 client credentials is not supported yet";
         assert!(error.to_string().starts_with(reason), "{error}");
     }
+    Ok(())
+}
+
+/// As on a host whose packages come and go while it runs.
+#[tokio::test]
+async fn pieces_come_and_go_while_the_engine_runs() -> Result<()> {
+    const PACKAGE: &str = "@test/package";
+    let open = async || {
+        let package = json!({"name":PIECE,"version":"1"});
+        let (entry, options, access) = entry(Place::Node, "piece.mjs", package)?;
+        Piece::open(entry, options, access, &Limits::default()).await
+    };
+    let feed = trigger("feed", json!({"size":2,"pollEverySeconds":3600}));
+    let store = memory();
+    let engine = Builder::new(store.clone())
+        .changing_pieces()
+        .workflow(flow("feed", feed, vec![])?)?
+        .workflow(flow(
+            "props",
+            Value::Null,
+            vec![step("a", "props", json!({"name":"x"}))],
+        )?)?
+        .build()?;
+    let absent = |starts| Absent {
+        reason: "its code did not start".into(),
+        starts,
+    };
+    let names = || vec![(PIECE.to_owned(), "1".to_owned())];
+    // The run waits for the code, and does not fail.
+    engine.suspend_pieces(PACKAGE, Some(names()), absent(true));
+    let run = engine.fire("props", "1", json!({})).await?;
+    assert_eq!(engine.drive(&run.id).await?.status, Status::Pending);
+    engine.replace_pieces(PACKAGE, vec![open().await?])?;
+    engine.tick().await?;
+    let run = until("the run", async || {
+        let run = engine.drive(&run.id).await?;
+        Ok(run.status.terminal().then_some(run))
+    });
+    assert_eq!(run.await?.status, Status::Succeeded);
+    engine.poll_now("feed").await?;
+
+    // Whether it starts soon or not at all, the trigger keeps its position.
+    for starts in [true, false] {
+        engine.suspend_pieces(PACKAGE, Some(names()), absent(starts));
+        assert!(engine.poll_now("feed").await.is_err());
+        engine.tick().await?;
+        engine.replace_pieces(PACKAGE, vec![open().await?])?;
+        engine.tick().await?;
+        engine.poll_now("feed").await?;
+    }
+    let cursor = engine.stored_value("feed", "cursor").await?;
+    assert_eq!(cursor, Some(json!(6)));
+    // Another package cannot take the name of a piece.
+    let same = vec![open().await?];
+    assert!(engine.check_pieces("@test/other", &same).is_err());
+    assert!(engine.replace_pieces("@test/other", same).is_err());
+
+    // Nobody can go on where an uninstalled piece was.
+    engine.replace_pieces(PACKAGE, vec![])?;
+    engine.tick().await?;
+    assert_eq!(engine.stored_value("feed", "cursor").await?, None);
+    let run = engine.run("props", "2", json!({})).await?;
+    assert_eq!(run.status, Status::Failed);
     Ok(())
 }
