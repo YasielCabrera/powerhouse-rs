@@ -1574,8 +1574,9 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 
 | `node.limits` | Default | Range | Applies to |
 | --- | --- | --- | --- |
-| `maxActions` | 4,096 | 10 to 100,000 | Actions in one job, and jobs in one batch |
-| `maxJobBytes` | 64 MiB | 1 MiB to 512 MiB | The actions of one job as JSON |
+| `maxActions` | 4,096. On a Worker 2,048 | 10 to 100,000 | Actions in one job, and jobs in one batch |
+| `maxJobBytes` | 64 MiB. On a Worker 4 MiB | 1 MiB to 512 MiB | The actions of one job as JSON |
+| `maxStateBytes` | No limit. On a Worker 4 MiB | 1 MiB to 512 MiB | The `global` and `local` state of one document, as the bytes of its JSON with 32 more for each value and 320 for each object. The state and an edit of it can have half as much again together. The nodes of a `powerhouse/document-drive` do not count. An edit above the limit fails with `WriteRefusedError`. [Memory of a Worker](worker.md#memory) has more |
 | `maxQueuedJobs` | 8,192 | 1 to 100,000 | Jobs that wait for one document. The next one gets `QueueFullError` |
 | `maxRetries` | 3 | 0 to 10 | New attempts of a job after a [temporary failure](#temporary-failures) |
 | `readSeconds` | 30 | 1 to 3,600 | How long a request waits for its job, or for a write that it wants to read |

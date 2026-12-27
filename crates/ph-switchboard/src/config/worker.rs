@@ -13,6 +13,8 @@ use serde_json::Value;
 /// other. An object has 128 MB, and a request needs several times the size of
 /// its body. So the usual 50 MiB would let one request end the object.
 const BODY: usize = 4 * 1024 * 1024;
+/// The most actions of one edit. Each one needs about 25 KB of memory.
+const ACTIONS: usize = 2048;
 
 /// Why a setting does not work in a Worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,6 +273,10 @@ impl Config {
         if !has("/server/limits/maxMessageBytes") {
             limits.max_message_bytes = BODY;
         }
+        let limits = &mut config.node.limits;
+        limits.max_actions.get_or_insert(ACTIONS);
+        limits.max_job_bytes.get_or_insert(BODY);
+        limits.max_state_bytes.get_or_insert(BODY);
         let server = &mut config.server;
         // The Worker in front overwrites these headers.
         server.trust_forwarded_headers = true;

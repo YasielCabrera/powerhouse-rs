@@ -9,7 +9,9 @@ use ph_history::{Evidence, Replay, SubjectBindings};
 use ph_policy::{GROUP_DOCUMENT_TYPE, mentioned_group_ids, referenced_group_ids};
 use ph_store::{Append, Commit, Event as Stored, Stream};
 use ph_wire::Fault;
-use ph_wire::{AUTH, Coordinate, Coordinates, DOCUMENT, GLOBAL, Row, parse_millis, timestamp};
+use ph_wire::{
+    AUTH, Coordinate, Coordinates, DOCUMENT, GLOBAL, LOCAL, Row, Weight, parse_millis, timestamp,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -151,6 +153,16 @@ pub fn event_row(event: &Stored) -> Result<Row> {
         "invalid persisted operation"
     );
     Ok(row)
+}
+
+/// What the edits of the model made. The other scopes only have what the server
+/// needs, so permissions and the end of a document are never too large.
+fn state_weight(document: &Document) -> Result<usize> {
+    let scopes = [GLOBAL, LOCAL].iter();
+    let scopes = scopes.filter_map(|scope| document.state.get(scope));
+    scopes
+        .map(|state| Ok(Weight::measure(state)?.total()))
+        .sum()
 }
 
 impl Reactor {
@@ -433,6 +445,16 @@ impl Reactor {
         let distinct = ids.iter().collect::<BTreeSet<_>>().len() == ids.len();
         let (id, branch) = (&key.document_id, &key.branch);
         Ok(distinct && !self.store().has_operations(id, branch, &ids).await?)
+    }
+    async fn are_stored(&self, key: &DocumentKey, actions: &[ph_wire::Action]) -> Result<bool> {
+        let (id, branch) = (&key.document_id, &key.branch);
+        for action in actions {
+            let ids = [action.operation_id(key)];
+            if !self.store().has_operations(id, branch, &ids).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     /// The document of a head for these next rows: with the relationships that
     /// they name, and with its nodes if a row can use them. `None` if only a
@@ -741,6 +763,58 @@ impl Reactor {
         Ok(())
     }
 
+    /// Refuse an edit that needs too much memory beside the state that it
+    /// changes. Both are in the memory several times while it runs. A small one
+    /// can always run, so that a state above the limit can shrink.
+    async fn check_edit(
+        &self,
+        key: &DocumentKey,
+        previous: Option<&Head>,
+        actions: &[ph_wire::Action],
+    ) -> Result<()> {
+        let Some(most) = self.config().max_state_bytes else {
+            return Ok(());
+        };
+        let edit = Weight::measure(&actions)?.total();
+        if edit <= most / 8 {
+            return Ok(());
+        }
+        let state = previous.map(|head| state_weight(&head.document));
+        let state = state.transpose()?.unwrap_or_default();
+        // A peer can send again what is stored already.
+        ensure!(
+            state + edit <= most + most / 2 || self.are_stored(key, actions).await?,
+            Fault::WRITE_REFUSED.because(crate::exceeded(
+                format!("an edit of {edit} bytes is too large beside a state of {state} bytes, with 32 more for each value and 320 for each object"),
+                "maxStateBytes",
+                most
+            ))
+        );
+        Ok(())
+    }
+    /// Refuse a state that is too large for the memory of this server. A state
+    /// that is larger already can still shrink.
+    fn check_state(&self, previous: Option<&Head>, next: &Document) -> Result<()> {
+        let Some(most) = self.config().max_state_bytes else {
+            return Ok(());
+        };
+        let size = state_weight(next)?;
+        if size <= most {
+            return Ok(());
+        }
+        let before = previous.map(|head| state_weight(&head.document));
+        ensure!(
+            before.transpose()?.is_some_and(|before| size <= before),
+            Fault::WRITE_REFUSED.because(crate::exceeded(
+                format!(
+                    "the state of the document would have {size} bytes, with 32 more for each value and 320 for each object"
+                ),
+                "maxStateBytes",
+                most
+            ))
+        );
+        Ok(())
+    }
     /// The outcome of a peer page that the log already holds completely. A
     /// repeated delivery needs no reducer.
     async fn stored_result(
@@ -840,6 +914,8 @@ impl Reactor {
                 None => Err(missing.into()),
             };
         }
+        self.check_edit(&input.key, previous.as_ref(), &actions)
+            .await?;
         let result = self.evaluate_input(input, previous.as_ref(), &actions, batch);
         let Evaluated {
             delta,
@@ -848,6 +924,7 @@ impl Reactor {
             moved,
             appended,
         } = Box::pin(result).await?;
+        self.check_state(previous.as_ref(), &projection.document)?;
         self.note_unnamed(input, previous.as_ref(), &head, &delta, batch)
             .await?;
         let mut touched = BTreeMap::new();

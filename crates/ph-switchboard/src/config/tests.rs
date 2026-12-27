@@ -880,6 +880,14 @@ fn a_worker_is_a_closed_server_with_one_address() -> Result<()> {
     );
     assert_eq!(config.server.limits.max_body_bytes, 4 << 20);
     assert_eq!(config.server.limits.max_push_bytes, Some(50 << 20));
+    let limits = config.node.limits;
+    assert_eq!(limits.max_actions, Some(2048));
+    assert_eq!(limits.max_job_bytes, Some(4 << 20));
+    assert_eq!(limits.max_state_bytes, Some(4 << 20));
+    let own = json!({"node": {"limits": {"maxStateBytes": 8 << 20, "maxActions": 100}}});
+    let own = worker(own)?.config.node.limits;
+    assert_eq!(own.max_state_bytes, Some(8 << 20));
+    assert_eq!(own.max_actions, Some(100));
     assert_eq!(config.server.allowed_hosts, ["docs.example.org"]);
     let more = json!({"server": {"publicUrl": "docs.example.org", "allowedHosts": ["*"]}});
     let more = worker(more)?.config.server;
