@@ -124,8 +124,9 @@ async fn a_processor_gets_its_operations_again_after_each_crash_of_a_subgraph() 
     until("the operations are lost", || told("done") == 1).await?;
     assert_eq!(told("start"), 3);
     let log = server.log();
-    let line = log.lines().find(|line| line.contains(expected));
+    // The processor can report the same end before the package does.
     let named = r#"package="@team/work" extension="Crash""#;
-    assert!(line.is_some_and(|line| line.contains(named)), "{log}");
+    let told = |line: &str| line.contains(expected) && line.contains(named);
+    assert!(log.lines().any(told), "{log}");
     server.stop()
 }
