@@ -160,7 +160,15 @@ const renew = async (host) => {
     Array(count).fill(3 * MB),
   );
 
-  await until("a new start", async () => (await host.usage()).number > number);
+  // The end of the object can meet a question, which then has to come again.
+  const again = async () => {
+    const answer = await host.fetch("/test/usage");
+    const usage = await answer.json();
+    if (answer.status === 503)
+      assert.equal(usage.errors[0].extensions.code, "SERVER_RESTARTED");
+    return usage.number > number;
+  };
+  await until("a new start", again);
   const { memory } = await host.usage();
   assert(memory < 80 * MB, mb(memory));
   await host.edit(id, "After it");
