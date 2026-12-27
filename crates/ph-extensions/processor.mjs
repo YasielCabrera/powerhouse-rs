@@ -120,5 +120,6 @@ const {
   prepare: prepareFactory,
 } = processorSession({
   call,
+  batches: tables() && tableBatches,
   create: async (request) => component(await hostModule(request)),
 });

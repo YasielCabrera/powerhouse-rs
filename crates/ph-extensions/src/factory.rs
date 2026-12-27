@@ -33,10 +33,13 @@ impl FactoryHost for Native<'_> {
     fn on_demand(&self) -> Option<String> {
         self.worker.on_demand()
     }
+    fn positions(&self) -> bool {
+        self.worker.has_tables()
+    }
     async fn ready(&self) -> Result<()> {
         self.worker.start().await
     }
-    async fn request(&self, payload: Value, limit: Duration) -> Result<Value> {
+    async fn request(&self, mut payload: Value, limit: Duration) -> Result<Value> {
         let write = self.factory.allow_dispatch && payload["method"] == "deliver";
         // The caller already enforces the limit.
         let limit = limit.saturating_add(Duration::from_secs(1));
@@ -51,7 +54,15 @@ impl FactoryHost for Native<'_> {
                 Some(Ended::ByAnother) | None => return Err(error),
                 // The process may have died for another reason. A handler
                 // that stops it again is at fault.
-                Some(Ended::ByItself) if attempt == 0 => self.ready().await?,
+                Some(Ended::ByItself) if attempt == 0 => {
+                    if payload["position"].is_object() {
+                        // Its tables can have the rows already.
+                        let head = self.host.reactor.store().head().await?;
+                        payload["position"]["check"] = json!(true);
+                        payload["position"]["head"] = json!(head);
+                    }
+                    self.ready().await?;
+                }
                 Some(Ended::ByItself) => return Err(HandlerFailed(error.to_string()).into()),
             }
         }

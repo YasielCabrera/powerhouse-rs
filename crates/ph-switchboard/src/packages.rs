@@ -536,7 +536,8 @@ impl Packages {
         self.follow_locked().await?;
         let r = &self.0.reactor;
         let change = if install {
-            self.manager().install(r, name, url).await?
+            let accepts = |package: &_| self.0.provision.check_tables(package);
+            self.manager().install(r, name, url, accepts).await?
         } else {
             self.manager().uninstall(r, name).await?
         };

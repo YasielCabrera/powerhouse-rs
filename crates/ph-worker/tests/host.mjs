@@ -176,8 +176,6 @@ await check(
         .filter(({ length }) => length === 2)
         .map(([name]) => name),
       [
-        "extensionDatabase",
-        "extensionDatabases",
         "node.dataDir",
         "node.identityStore",
         "node.leaseMs",

@@ -11,6 +11,12 @@ const SHARED = [
   "@powerhousedao/analytics-engine-core",
   "@powerhousedao/reactor-attachments/client",
 ];
+/** The same for a package whose own code uses the member with its tables. The
+ * server also reads from the first file that the package needs a database. */
+const TABLES = ["kysely", "@powerhousedao/shared/processors"];
+const TABLES_MEMBER = "relationalDb";
+/** The classes of the SDK have this member for every package. */
+const SDK_CODE = /node_modules.@powerhousedao.(shared|reactor[\w-]*)[\\/]/;
 const nodePath = process.getBuiltinModule("node:path");
 const AGAIN = Symbol("again");
 const CHUNK = "ph-shared-chunk-";
@@ -84,26 +90,59 @@ export async function bundleParts(esbuild, options) {
   // With `splitting`, esbuild keeps everything that an `import()` in unused
   // code would load, and what that shares with the package. This is most of
   // the TypeScript server. So the first build finds out what is in use.
-  const { metafile } = await buildParts(esbuild, options, { splitting: false });
-  const needed = new Set();
-  for (const { inputs } of Object.values(metafile.outputs))
-    for (const [path, { bytesInOutput }] of Object.entries(inputs))
-      if (bytesInOutput) needed.add(nodePath.resolve(options.root, path));
+  const { metafile } = await buildParts(esbuild, options, {
+    shared: SHARED,
+    splitting: false,
+  });
+  const needed = new Set(used(metafile, options));
+  const tables = await usesTables(esbuild, needed);
+  const shared = tables ? [...SHARED, ...TABLES] : SHARED;
+  // The first build did not have these, so it cannot tell what they load.
+  if (tables) {
+    const { metafile } = await buildParts(esbuild, options, {
+      shared: TABLES,
+      splitting: false,
+    });
+    for (const file of used(metafile, options)) needed.add(file);
+  }
   return reachable(
-    await buildParts(esbuild, options, { splitting: true, needed }),
+    await buildParts(esbuild, options, { shared, splitting: true, needed }),
     options,
+    shared,
   );
+}
+/** The files that a build took something from. */
+function used({ outputs }, { root }) {
+  const inputs = Object.values(outputs).flatMap(({ inputs }) =>
+    Object.entries(inputs).filter(([, { bytesInOutput }]) => bytesInOutput),
+  );
+  return inputs.map(([path]) => nodePath.resolve(root, path));
+}
+/** Whether the code of the package itself reads the member with its tables. */
+async function usesTables(esbuild, files) {
+  const { readFileSync, existsSync } = process.getBuiltinModule("node:fs");
+  for (const file of files) {
+    const loader = /\.[cm]?([jt]sx?)$/.exec(file)?.[1];
+    if (!loader || SDK_CODE.test(file) || !existsSync(file)) continue;
+    const text = readFileSync(file, "utf8");
+    if (!text.includes(TABLES_MEMBER)) continue;
+    // Without its comments and types.
+    const options = { loader, legalComments: "none", logLevel: "silent" };
+    const { code } = await esbuild.transform(text, options);
+    if (code.includes(TABLES_MEMBER)) return true;
+  }
+  return false;
 }
 function buildParts(
   esbuild,
   { parts, root, sdk, plugins = [] },
-  { splitting, needed },
+  { shared: libraries, splitting, needed },
 ) {
   const entry = (name) => ({ in: "part:" + name, out: name });
   const shared = (name) => ({ in: "shared:" + name, out: "library/" + name });
   return esbuild.build({
     absWorkingDir: root,
-    entryPoints: [...Object.keys(parts).map(entry), ...SHARED.map(shared)],
+    entryPoints: [...Object.keys(parts).map(entry), ...libraries.map(shared)],
     outdir: "out",
     chunkNames: CHUNK + "[hash]",
     write: false,
@@ -129,7 +168,7 @@ function buildParts(
   });
 }
 /** The files that the parts and the shared libraries can load. */
-function reachable(result, { parts, root }) {
+function reachable(result, { parts, root }, shared) {
   const { outputs } = result.metafile;
   const reached = new Set();
   /** The modules of Node that an output can import. */
@@ -155,7 +194,7 @@ function reachable(result, { parts, root }) {
       follow(`out/${name}.js`, source),
     ]),
   );
-  for (const name of SHARED) {
+  for (const name of shared) {
     const output = `out/library/${name}.js`;
     follow(output, name);
     // The server uses it with `import *`, which leaves out the default.

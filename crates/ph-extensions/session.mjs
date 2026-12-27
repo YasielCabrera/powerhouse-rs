@@ -208,6 +208,7 @@ export {
   resolveEntry,
   printer,
   library,
+  tables,
   track,
   prepareSources,
 };

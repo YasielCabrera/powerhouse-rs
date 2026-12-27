@@ -1,10 +1,9 @@
 //! The processes and the databases of packages on this computer.
-use super::{DATABASE_URL, is_postgres};
+use super::{DATABASE_URL, database_name, is_postgres};
 use crate::{Config, place::Variables};
 use anyhow::{Context, Result, ensure};
 use ph_extensions::{Database, Modules, NodeOptions, PackageEntry, SharedProcess, Storage};
 use ph_packages::VerifiedPackage;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -46,12 +45,7 @@ impl Tables {
         Ok(Self::Directory(folder.join("package-databases")))
     }
     fn storage(&self, package: &str) -> Storage {
-        // Two names can have the same letters, so the hash decides.
-        let letters = package.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
-        let mut letters = letters.trim_matches('_').to_ascii_lowercase();
-        letters.truncate(28);
-        let hash = hex::encode(Sha256::digest(package));
-        let name = format!("{letters}_{}", &hash[..8]);
+        let name = database_name(package);
         match self {
             Self::Memory => Storage::Memory,
             Self::Directory(folder) => Storage::Directory(folder.join(name)),

@@ -47,9 +47,10 @@ class Isolate {
   #calls = new Map();
   #closed = false;
   #opening;
-  constructor(loader, outbound, code, sink) {
+  constructor({ loader, outbound, tables }, code, sink) {
     this.loader = loader;
     this.outbound = outbound;
+    this.tables = tables;
     this.code = code;
     this.sink = sink;
   }
@@ -61,7 +62,10 @@ class Isolate {
       compatibilityFlags: ["nodejs_compat"],
       mainModule: "main.js",
       modules: Object.fromEntries(code.modules()),
-      env: JSON.parse(code.environment),
+      env: {
+        ...JSON.parse(code.environment),
+        ...(code.tables && { PH_TABLES: this.tables(code) }),
+      },
       globalOutbound: this.outbound(code),
       limits: { cpuMs: code.compute },
     }));
@@ -134,13 +138,15 @@ class Isolate {
 }
 
 /** The isolates of one server. `loader` is the binding of the Worker Loader,
- * and `outbound` gives the network of the package of a code. */
+ * `outbound` gives the network of the package of a code, and `tables` the entry
+ * to its tables. */
 export class Isolates {
-  constructor(loader, outbound) {
+  constructor(loader, outbound, tables) {
     this.loader = loader;
     this.outbound = outbound;
+    this.tables = tables;
   }
   open(code, sink) {
-    return new Isolate(this.loader, this.outbound, code, sink);
+    return new Isolate(this, code, sink);
   }
 }

@@ -1,13 +1,53 @@
 // The Worker, with a class that also shows its inside and breaks on request.
 // Only the tests have this entry. A test gives the names of the bindings
 // `TEST_...` to its host.
+import { RpcTarget } from "cloudflare:workers";
 import worker, {
   Companion as Container,
   Switchboard as Base,
+  Tables as Entry,
   forward,
 } from "../js/worker.mjs";
 
 export { Gateway } from "../js/worker.mjs";
+
+/** With `TEST_CUT`, the object ends each time that its tables have this many
+ * more batches. Nobody then gets the answer of the last one. The next start
+ * does not wait for the processors of the last object, which are gone. */
+export class Tables extends Entry {
+  async begin(options) {
+    const begun = await super.begin(options);
+    if (!options?.batch || begun.error) return begun;
+    return { value: new Counted(begun.value, this) };
+  }
+}
+let commits = 0;
+class Counted extends RpcTarget {
+  constructor(inner, { env, ctx }) {
+    super();
+    this.inner = inner;
+    this.object = env.SWITCHBOARD.get(
+      env.SWITCHBOARD.idFromString(ctx.props.object),
+    );
+    this.every = Number(env.TEST_CUT ?? Infinity);
+  }
+  statement(...args) {
+    return this.inner.statement(...args);
+  }
+  settle(good) {
+    return this.inner.settle(good);
+  }
+  async end(good) {
+    const ended = await this.inner.end(good);
+    if (ended.value?.command !== "COMMIT") return ended;
+    console.log("tables commit");
+    if (++commits % this.every === 0) await this.object.cut().catch(() => {});
+    return ended;
+  }
+  [Symbol.dispose]() {
+    this.inner[Symbol.dispose]();
+  }
+}
 
 /** `TEST_SLEEP` has the milliseconds until its container sleeps. With
  * `TEST_CONTAINER`, a server at this address plays the container. */
@@ -203,6 +243,13 @@ export class Switchboard extends Base {
     console.log("start");
     const { sql } = storage;
     sql.exec("CREATE TABLE IF NOT EXISTS test_steps(at INTEGER)");
+    const [old] = sql.exec(
+      "SELECT 1 FROM sqlite_master WHERE name = 'ph_store_kv'",
+    );
+    if (old && this.env.TEST_CUT)
+      sql.exec(`UPDATE ph_store_kv
+        SET payload = json_set(payload, '$.expiresAtMs', 0)
+        WHERE namespace = '$ph/lease' AND payload LIKE '%expiresAtMs%'`);
     const soon = Number(this.env.TEST_ALARM ?? Infinity);
     const clock = this.env.TEST_CLOCK ?? "0 0 1";
     [since, shown, factor] = clock.split(" ").map(Number);
@@ -327,6 +374,11 @@ export class Switchboard extends Base {
     const { memory } = this.exports;
     if (!memories.includes(memory)) memories.push(memory);
     return memories.indexOf(memory);
+  }
+  /** The platform moves the object, for example. */
+  cut() {
+    console.log("cut");
+    this.ctx.abort("the test ends the object");
   }
   /** No memory has this alignment, so the module ends itself. */
   trap() {

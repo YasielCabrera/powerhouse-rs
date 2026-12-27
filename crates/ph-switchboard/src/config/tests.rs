@@ -842,6 +842,19 @@ fn a_worker_tells_which_settings_have_no_effect() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_worker_names_the_databases_of_its_packages() -> Result<()> {
+    assert!(worker(json!({}))?.config.database_bindings().is_empty());
+    let settings = worker(json!({
+        "extensionDatabase": "SHARED",
+        "extensionDatabases": {"@team/one": "ONE", "@team/two": "SHARED"},
+    }))?;
+    assert_eq!(settings.warnings, Vec::<String>::new());
+    let names: Vec<_> = settings.config.database_bindings().into_iter().collect();
+    assert_eq!(names, ["ONE", "SHARED"]);
+    Ok(())
+}
+
 /// `ph-rs` writes the digest and the Worker reads it, from another text.
 #[test]
 fn a_worker_takes_a_site_and_knows_which_settings_it_has() -> Result<()> {

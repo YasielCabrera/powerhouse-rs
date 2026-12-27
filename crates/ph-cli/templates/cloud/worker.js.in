@@ -1,1 +1,1 @@
-export { @CLASS@default, Gateway, Switchboard } from "@PACKAGE@";
+export { @CLASS@default, Gateway, Switchboard, Tables } from "@PACKAGE@";

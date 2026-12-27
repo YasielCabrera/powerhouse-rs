@@ -113,8 +113,8 @@ const databasePool = {
   link: undefined,
   /** The link when it is open. Until then, all queries wait for one call. */
   open: undefined,
-  async connect() {
-    const signal = local.getStore()?.controller?.signal;
+  async session() {
+    if (tables()) return tablesSession();
     if (!this.link || this.open?.closed) {
       this.open = undefined;
       const link = hostCall("database").then(
@@ -125,7 +125,11 @@ const databasePool = {
         if (this.link === link) this.link = undefined;
       });
     }
-    const session = (await this.link).session();
+    return (await this.link).session();
+  },
+  async connect() {
+    const signal = local.getStore()?.controller?.signal;
+    const session = await this.session();
     // A call that is over its limit must not keep its transaction open.
     if (signal?.aborted) session.release();
     signal?.addEventListener("abort", session.release, { once: true });
@@ -159,6 +163,8 @@ function insideSchema(db, schema, hash) {
 }
 async function openDefaultDatabase({ schema }) {
   const load = async (name) => {
+    // The host looked at the files of the package before it gave it tables.
+    if (tables()) return library(name);
     try {
       return await import(name);
     } catch (error) {

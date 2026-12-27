@@ -76,7 +76,8 @@ pub struct Config {
     /// plugins of the packages run.
     pub host_plugins: Option<Vec<ph_host::plugins::Selection>>,
     /// The variable with the PostgreSQL URL for the tables of a package, by
-    /// package name. The code of the package can read this URL.
+    /// package name. The code of the package can read this URL, but not in a
+    /// Worker.
     pub extension_databases: std::collections::BTreeMap<String, String>,
     /// The variable with the PostgreSQL URL for the tables of all packages
     /// that `extension_databases` does not name.

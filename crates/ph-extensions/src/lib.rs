@@ -28,7 +28,7 @@ mod subgraph;
 pub use calls::{Listeners, Services};
 #[cfg(feature = "native")]
 pub use database::{Database, Modules, Storage};
-pub use entry::PackageEntry;
+pub use entry::{PackageEntry, Tables};
 pub use host::{
     ByteStream, CallScope, Code, Crowded, Ended, HttpReply, Node, PackageHost, PieceCall,
     PieceHost, PieceProcess, execute_package, invoke,

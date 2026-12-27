@@ -132,6 +132,11 @@ impl PackageCode {
         // A list of texts is always valid JSON.
         serde_json::to_string(hosts).ok()
     }
+    /// Where the package has its tables, as JSON.
+    #[wasm_bindgen(getter)]
+    pub fn tables(&self) -> Option<String> {
+        serde_json::to_string(self.code.tables()?).ok()
+    }
     /// In milliseconds.
     #[wasm_bindgen(getter)]
     pub fn compute(&self) -> f64 {

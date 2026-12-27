@@ -465,6 +465,7 @@ With `dedupe`, a webhook gets an event once, and a repeated delivery gets status
 - PGlite and PostgreSQL differ as in TypeScript. For example, PGlite returns a `count` as a number and PostgreSQL returns a string. Write an array to a `jsonb` column with `JSON.stringify`, which works in both.
 - PGlite runs one transaction at a time. Inside a transaction use only its own handle, because a query of `relationalDb` would wait for the transaction. The host rolls back a transaction that sends nothing for a minute.
 - `streamQuery` is not supported.
+- [In a Worker](worker.md#transactions-of-a-package), a transaction has 30 seconds, and all statements of one delivery to a processor are one transaction.
 - The package option `database: "memory"` gives each export its own database, which ends with its process. It is for tests.
 
 #### Environment, logs and limits

@@ -1,1 +1,1 @@
-export { default, Gateway, Switchboard } from "@powerhousedao/ph-worker";
+export { default, Gateway, Switchboard, Tables } from "@powerhousedao/ph-worker";

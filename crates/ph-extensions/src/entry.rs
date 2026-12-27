@@ -4,7 +4,25 @@ use crate::{Database, node::SharedProcess};
 use crate::{Hosts, PackageHost, Result, Value, json};
 use anyhow::{Context, ensure};
 use ph_packages::VerifiedPackage;
+use serde::Serialize;
 use std::sync::Arc;
+
+/// Where a host without Node has the tables of a package. The platform knows
+/// the address, and the code never gets it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Tables {
+    /// The name of the binding with the database.
+    pub binding: String,
+    /// The setting that names it, for the text of an error.
+    pub setting: &'static str,
+    /// Only this package has the database user, so nothing else may be open to
+    /// it.
+    pub own: bool,
+    /// Everything of the package is in this schema, or in one below its name.
+    pub schema: String,
+}
+
+const NO_TABLES: &str = "This server has no database for the tables of packages.";
 
 /// An operator-approved entrypoint. Reverify immutable artifacts before
 /// every cold worker start, including restarts caused by a trapped extension.
@@ -19,6 +37,8 @@ pub struct PackageEntry {
     pub(crate) network: Option<Hosts>,
     /// Without one, a native server starts a process.
     pub(crate) host: Option<Arc<dyn PackageHost>>,
+    /// Only for a host without Node: its tables, or why it has none.
+    pub(crate) tables: std::result::Result<Tables, String>,
     #[cfg(feature = "native")]
     pub(crate) database: Option<Arc<Database>>,
     #[cfg(feature = "native")]
@@ -42,6 +62,7 @@ impl PackageEntry {
             package: Some(package),
             network: None,
             host: None,
+            tables: Err(NO_TABLES.into()),
             #[cfg(feature = "native")]
             database: None,
             #[cfg(feature = "native")]
@@ -65,6 +86,11 @@ impl PackageEntry {
     /// Run on this host.
     pub fn on(mut self, host: Arc<dyn PackageHost>) -> Self {
         self.host = Some(host);
+        self
+    }
+    /// The tables on a host without Node, or why the package has none.
+    pub fn tables(mut self, tables: std::result::Result<Tables, String>) -> Self {
+        self.tables = tables;
         self
     }
     /// The default database, for an entry that has no other one.
@@ -94,6 +120,7 @@ impl PackageEntry {
             package: None,
             network: None,
             host: None,
+            tables: Err(NO_TABLES.into()),
             #[cfg(feature = "native")]
             database: None,
             #[cfg(feature = "native")]

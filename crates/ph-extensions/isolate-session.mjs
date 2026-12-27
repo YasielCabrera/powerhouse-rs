@@ -4,7 +4,7 @@
 // The platform can drop an isolate at any time and start it again. So each
 // message names the session that opened the part, and a new isolate knows none.
 // A timer or a request that no call waits for ends with its call.
-import { WorkerEntrypoint } from "cloudflare:workers";
+import { WorkerEntrypoint, env } from "cloudflare:workers";
 import { ClientRequest } from "node:http";
 import { format } from "node:util";
 
@@ -59,6 +59,8 @@ function documentFeed(method, args, fail) {
   (scope.settling ??= []).push(done);
   done.catch(() => {});
 }
+/** The entry to the tables of the package, if the server has a database. */
+const tables = () => env.PH_TABLES;
 /** The call that runs now must not end before this. */
 const track = (work) => void carrier.getStore().work.push(work);
 const platform = {

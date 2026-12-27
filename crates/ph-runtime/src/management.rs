@@ -617,12 +617,14 @@ impl PackageManager {
     }
 
     /// Install an approved package, or replace the files that run by the ones
-    /// that the operator approved since.
+    /// that the operator approved since. Nothing changes if `accepts` refuses the
+    /// package.
     pub async fn install(
         &self,
         reactor: &Reactor,
         name: &str,
         registry: Option<&str>,
+        accepts: impl Fn(&VerifiedPackage) -> Result<()>,
     ) -> Result<PackageChange> {
         let guard = self.gate.clone().lock_owned().await;
         let source = self.installable(name).await?;
@@ -656,6 +658,7 @@ impl PackageManager {
             ))
         );
         self.fits(name, &source.package)?;
+        accepts(&source.package)?;
         let mut info = source.entry.clone();
         info.installed_at = ph_wire::timestamp();
         self.stage(guard, reactor, info, Some(source.package)).await

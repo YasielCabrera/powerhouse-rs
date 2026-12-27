@@ -634,7 +634,7 @@ fn without_tests(text: &str) -> &str {
 
 /// Names that the parts of this repository give to each other, and names in
 /// checks. A user does not set them.
-const INTERNAL: [&str; 27] = [
+const INTERNAL: [&str; 28] = [
     // Set by Cargo, or while Cargo builds.
     "CARGO_CFG_TARGET_ARCH",
     "CARGO_CFG_TARGET_OS",
@@ -648,6 +648,8 @@ const INTERNAL: [&str; 27] = [
     // Text that a script replaces, and not a variable.
     "PH_SHELL_",
     "PH_SHELL_CACHE",
+    // The entry that a Worker gives the isolate of a package.
+    "PH_TABLES",
     "PH_VERSION",
     // One program of this repository gives them to another one.
     "NODE_OPTIONS",

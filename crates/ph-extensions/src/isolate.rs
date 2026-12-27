@@ -46,6 +46,8 @@ use tokio::sync::{Mutex, mpsc};
 const PART: u32 = 0;
 /// The most bytes of one message. An isolate has 128 MB for everything.
 const MESSAGE: usize = 8 * 1024 * 1024;
+/// The companion has no way to the database.
+const COMPANION_TABLES: &str = "The companion runs code that needs Node, and has no database for the tables of packages. Use them in another export of the package, without a module that needs Node.";
 /// How the packages described themselves, so that a start needs no isolate.
 const NAMESPACE: &str = "extensions.descriptions";
 
@@ -515,6 +517,9 @@ impl Code for Local {
         let code = &self.0.code;
         code.companion().then(|| code.identity().to_owned())
     }
+    fn has_tables(&self) -> bool {
+        self.0.code.tables().is_some()
+    }
     fn replays(&self, replay: Arc<Replay>) -> bool {
         self.0.code.companion() && self.0.replay.set(replay).is_ok()
     }
@@ -619,7 +624,11 @@ impl Isolate {
             self.server.as_ref(),
             specifier,
             approved,
-            json!({"missing":"A server without Node has no database for the tables of packages."}),
+            match (self.code.tables(), self.code.companion()) {
+                (Some(tables), _) => json!({"schema":tables.schema}),
+                (None, true) => json!({"missing":COMPANION_TABLES}),
+                (None, false) => json!({"missing":self.entry.tables.as_ref().err()}),
+            },
         )
         .await
     }
