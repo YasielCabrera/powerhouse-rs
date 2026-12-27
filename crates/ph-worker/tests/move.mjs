@@ -385,13 +385,16 @@ await renown(async (url, address, _, { first, second }) => {
             const data = join(last.disk, "data");
             const file = join(last.disk, "settings.json");
             writeFileSync(file, JSON.stringify(last.settings));
+            // More than arrived, if a job that waited made a document.
+            const { count } = await heads(worker);
+            assert(count >= report.documents, `${count} documents`);
             const home = moving(worker.url, data, join(last.disk, "move"));
             await assert.rejects(command(home, { token }), /--address/);
             const back = await command(
               [...home, "--address", PUBLIC, "--switchboard-config", file],
               { token, secrets },
             );
-            assert.equal(back.documents, report.documents);
+            assert.equal(back.documents, count);
             await until("the end", async () => {
               const { moved } = await worker.json(ROUTE);
               return moved?.to === PUBLIC;
