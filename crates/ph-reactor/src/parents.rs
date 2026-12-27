@@ -11,6 +11,15 @@ use std::{
     sync::{Arc, RwLock, RwLockWriteGuard},
 };
 
+/// Names of documents on the main branch that divide the store into parts, so
+/// that a start can use several processors. The names have their ID in Base64,
+/// and most IDs begin with a hexadecimal digit: up to 3, 7, 9, c and f. Other
+/// names only make the parts less equal.
+const PARTS: [&str; 5] = ["bWFpbg:M", "bWFpbg:N", "bWFpbg:O", "bWFpbg:Y", "bWFpbg:Z"];
+
+/// How often a server asks for the changes of the others while it loads.
+const FOLLOW: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Only a live document on the main branch passes grants on.
 fn is_live(document: &Value) -> bool {
     let state = &document["state"]["document"];
@@ -308,21 +317,51 @@ impl Reactor {
             let _turn = self.0.following.lock().await;
             return self.replace_parents(index, revision).await;
         }
-        let mut after = None;
+        self.load_parts(index).await
+    }
+    /// Add all documents of the store.
+    async fn load_parts(&self, index: &ParentIndex) -> anyhow::Result<()> {
+        let ends = PARTS.iter().map(|end| Some(*end)).chain([None]);
+        let begins = [None].into_iter().chain(PARTS.map(Some));
+        // The parts end when nobody waits for them any more.
+        let waiting = Arc::new(());
+        let parts = begins.zip(ends).map(|(begin, end)| {
+            let (reactor, index) = (self.clone(), index.clone());
+            let waiting = Arc::downgrade(&waiting);
+            ph_rt::spawn(async move {
+                let stopped = || waiting.strong_count() == 0;
+                reactor.load_part(&index, begin, end, stopped).await
+            })
+        });
+        for part in parts.collect::<Vec<_>>() {
+            part.await??;
+        }
+        Ok(())
+    }
+    /// Add the documents between these two names.
+    async fn load_part(
+        &self,
+        index: &ParentIndex,
+        begin: Option<&str>,
+        end: Option<&str>,
+        stopped: impl Fn() -> bool,
+    ) -> anyhow::Result<()> {
+        let mut after = begin.map(str::to_owned);
         loop {
-            let rows = self.store().scan(HEAD, "", after.as_deref(), 256).await?;
-            if rows.is_empty() {
-                break;
-            }
-            after = rows.last().map(|e| e.key.clone());
+            let mut rows = self.store().scan(HEAD, "", after.as_deref(), 256).await?;
+            // No name is equal to a border, because the borders are incomplete.
+            rows.retain(|row| end.is_none_or(|end| row.key.as_str() < end));
+            let done = rows.len() < 256;
+            after = rows.last().map(|row| row.key.clone());
             for row in rows {
                 let (revision, image) =
                     self.parent_image(&row.key, row.revision, row.value).await?;
-                let mut state = index.edit()?;
-                state.install(row.key, revision, image);
+                index.edit()?.install(row.key, revision, image);
+            }
+            if done || stopped() {
+                return Ok(());
             }
         }
-        Ok(())
     }
     /// Read all parents again, at least as of this revision of the topic.
     async fn replace_parents(&self, index: &ParentIndex, mut revision: u64) -> anyhow::Result<()> {
@@ -343,17 +382,12 @@ impl Reactor {
     /// document from a later page before its parents and its owner, so this
     /// follows both. False if it fell too far behind.
     async fn read_parents(&self, next: &ParentIndex, revision: &mut u64) -> anyhow::Result<bool> {
-        let mut after = None;
+        let mut parts = std::pin::pin!(self.load_parts(next));
         let mut done = false;
         loop {
-            if !done {
-                let rows = self.store().scan(HEAD, "", after.as_deref(), 256).await?;
-                done = rows.len() < 256;
-                after = rows.last().map(|e| e.key.clone());
-                for row in rows {
-                    let (at, image) = self.parent_image(&row.key, row.revision, row.value).await?;
-                    next.edit()?.install(row.key, at, image);
-                }
+            if !done && let Ok(loaded) = ph_rt::time::timeout(FOLLOW, &mut parts).await {
+                loaded?;
+                done = true;
             }
             let [parents, permissions] = self.news_of_rights().await?;
             if parents == *revision {
