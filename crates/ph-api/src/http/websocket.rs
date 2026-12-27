@@ -43,6 +43,7 @@ async fn serve(socket: WebSocket, connection: Connection) {
     let mut keep_alive = ph_rt::time::interval_at(started + KEEP_ALIVE, KEEP_ALIVE);
     let close = loop {
         let mut frames = vec![];
+        let mut answered = None;
         let outputs = tokio::select! {
             biased;
             _ = connection.host().shutdown.cancelled() => break Close::new(1001, "shutdown"),
@@ -70,7 +71,10 @@ async fn serve(socket: WebSocket, connection: Connection) {
                     Some(Err(_)) | None => return,
                 }
             }
-            (key, answer) = running.next() => Vec::from_iter(session.event(key, answer)),
+            (key, answer) = running.next() => {
+                answered = Some(key);
+                Vec::from_iter(session.event(key, answer))
+            }
         };
         let mut close = None;
         let mut started = false;
@@ -95,15 +99,13 @@ async fn serve(socket: WebSocket, connection: Connection) {
         // starts checks it by itself.
         if !(started && frames.is_empty())
             && let Some(identity) = &identity
-            && let Err(revoked) = connection.admit(identity).await
+            && let Err(revoked) = running.during(answered, connection.admit(identity)).await
         {
             break revoked;
         }
         for frame in frames {
-            if !matches!(
-                ph_rt::time::timeout(SEND, output.send(frame)).await,
-                Ok(Ok(()))
-            ) {
+            let sent = ph_rt::time::timeout(SEND, output.send(frame));
+            if !matches!(running.during(answered, sent).await, Ok(Ok(()))) {
                 return;
             }
         }
