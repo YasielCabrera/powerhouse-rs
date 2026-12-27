@@ -3,8 +3,7 @@
 //! runs has both keys meanwhile, because a part of it can still store a value
 //! that it encrypted before that commit.
 use crate::{
-    CHECK, Keys, MASTER_ENV, MasterKey, NEW_MASTER_ENV, RECORDS, Row, SEALED, Vault,
-    record_context,
+    CHECK, Keys, MASTER_ENV, MasterKey, NEW_MASTER_ENV, RECORDS, Row, SEALED, Vault, record_context,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_store::{Commit, Store, StoreError};

@@ -91,6 +91,7 @@ impl Services<'_> {
             notice,
             platform,
             output,
+            other_key,
             setup,
         } = parts;
         ensure!(
@@ -129,6 +130,7 @@ impl Services<'_> {
             reports: reports.clone(),
             notice,
             platform,
+            other_key,
             connects: true,
             sleeps: true,
             #[cfg(feature = "native")]
@@ -512,7 +514,7 @@ impl Installation {
                 "{}",
                 config.workflow_setup()
             );
-            let vault = vault.context("missing workflow credential store")?;
+            let vault = vault.clone().context("missing workflow credential store")?;
             let limits = config.workflow_limits.clone();
             let max_bytes = limits.file_bytes as u64;
             let mut setup = workflow::Builder::new(reactor.store().clone())
@@ -796,6 +798,9 @@ impl Installation {
             }),
             Box::new(maintenance::VaultRotation {
                 vault: vault.clone(),
+            }),
+            Box::new(maintenance::KeyRotation {
+                handover: place.handover(runtime),
             }),
         ];
         let upkeep = maintenance::Service::new(reactor.clone(), kinds);

@@ -10,8 +10,8 @@ use std::sync::Arc;
 /// The name in the log, which filters of operators use.
 const LOG: &str = "ph_runtime::identity";
 
-/// The key pair that signs for this process, in place of the stored key.
-pub(crate) const KEY_ENV: &str = "PH_RENOWN_PRIVATE_KEY";
+/// It holds the key pair that signs for this process, in place of the stored key.
+pub(crate) use crate::handover::KEY_ENV;
 /// The signed credential of the own account, in place of the stored one.
 const ACCOUNT_ENV: &str = "PH_ACCOUNT_CREDENTIAL";
 const IN_STORE: &str = "the identity of this server is in its store. Set node.identityStore or PH_IDENTITY_STORE to \"store\", or see \"Keep the identity in the store\" in docs/operations.md for the way back to files";

@@ -114,7 +114,9 @@ The Worker reads these bindings:
 | `PH_SWITCHBOARD_PUBLIC_URL` | Text | The address for the clients. It wins over `server.publicUrl` |
 | `ADMINS` | Text | The administrators, with commas. It wins over `authorization.admins` |
 | `PH_RENOWN_PRIVATE_KEY` | Secret | Required. The signing key, as [for a server with its identity in the store](operations.md#keep-the-identity-in-the-store) |
+| `PH_RENOWN_NEXT_PRIVATE_KEY` | Secret | Optional. Another signing key, to [change it](#change-the-keys) |
 | `PH_WORKFLOWS_SECRETS_MASTER_KEY` | Secret | Required if the server runs [workflows](#workflows). The key of their vault |
+| `PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY` | Secret | Optional. Another key of the vault, to [change it](#change-the-keys) |
 | `PH_ACCOUNT_CREDENTIAL` | Secret | Optional. The signed credential of the account of the server, as JSON |
 | `PH_ATTACHMENTS` | R2 bucket | Optional. The bucket for the [attachments](#attachments) and the [packages](#install-a-package). Without it, the server has no attachment routes and takes no packages, and its log has a warning |
 | `SENTRY_DSN` | Secret | Optional. Turns on [error reports](#logs-metrics-traces-and-error-reports). The other [variables of the telemetry](operations.md#metrics-traces-and-error-reports) can be text bindings |
@@ -181,6 +183,32 @@ ph-rs cloud site notes
 - A site cannot have the files `admin.css`, `admin.js`, `_headers`, `_redirects`, `_routes.json` and `_worker.js` at the root, because the server or the platform uses these names. A file can have at most 25 MB.
 - The platform sends a client from a name with `@` or `+` to its encoded form, for example from `/@team/a.js` to `/%40team/a.js`. A native server answers at once.
 - **Every address of the Worker serves the files, the pages and the configuration.** The API answers only at the address of the settings, so open Connect there. The static files have no line in the log and no headers for `server.origins`. The lines of the Worker in front have the route `(static)`.
+
+### Change the keys
+
+Do this if somebody else could have read a key. The guide [Replace a leaked key](operations.md#replace-a-leaked-key) tells what a thief can do and what to do on other servers. Its commands also work with `--url`, while the server runs. A program cannot change the secrets of the platform, so you add the new key first and remove the old one at the end. Each `wrangler secret put` starts the server again. **Keep a copy of both keys until the last step is done**, because the platform does not show a secret again. Do not restore a backup in between. The commands need `server.inspectionAdmin` and the token of an administrator.
+
+**The signing key:**
+
+1. Make a new key as in [the guide](operations.md#2-replace-the-keys), and store it: `npx wrangler secret put PH_RENOWN_NEXT_PRIVATE_KEY`. The server still signs with the first key. Until step 2, you can delete the secret again.
+2. Run the command. It gives the new key full access to each protected document that the server can manage, and prints both keys. From now on the server needs the new key to start:
+
+   ```sh
+   ph-rs identity rotate --url https://docs.example.org --token-env TEAM_TOKEN
+   ```
+
+3. Start the server again, for example with `npx wrangler deploy`. From this start on the new key signs, and the server accepts the old one no longer. The log has a line about that.
+4. If the server has `PH_ACCOUNT_CREDENTIAL`, replace it with a credential for the new key. Until then the server signs as a device, and the log has a warning.
+5. Run the command again. It gives the access to the account from step 4, and also finds the documents that the server protected between steps 2 and 3. If it warns about documents that refused the new key, such as those of a package that you removed, only the old key can change them.
+6. Store the new key as `PH_RENOWN_PRIVATE_KEY` too. Then delete `PH_RENOWN_NEXT_PRIVATE_KEY`.
+
+The operations that the old key signed stay valid. If the new key is in neither secret after step 2, the server does not start, and the log names the key that it needs.
+
+**The key of the vault:**
+
+1. Store the new key: `npx wrangler secret put PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY`.
+2. Run `ph-rs workflow secrets rotate --url …`. It encrypts everything in the vault again, and workflows go on meanwhile. The command takes about 30 seconds, because a step that began before can still store a value.
+3. When the command has ended without an error, store the new key as `PH_WORKFLOWS_SECRETS_MASTER_KEY`, and then delete the other secret. If somebody cancelled it, run it again first.
 
 ### Limits
 
@@ -735,6 +763,7 @@ The other tests look inside the object:
 - [purge.mjs](../crates/ph-worker/tests/purge.mjs) erases a document with 20,000 operations, and kills the process three times in the middle of a page. Nobody sees the document in between.
 - [maintenance.mjs](../crates/ph-worker/tests/maintenance.mjs) checks and rebuilds 400 documents, or as many as you name. It kills the process three times during the rebuild and edits documents meanwhile.
 - [segments.mjs](../crates/ph-worker/tests/segments.mjs) moves [old operations](#old-operations) into the bucket and kills the process during a move and during an erasure. A new peer and a backup must get every operation with the same hash.
+- [keys.mjs](../crates/ph-worker/tests/keys.mjs) changes the signing key and the key of the vault while the server runs, with a kill in between.
 - [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, the settings of a native server, a start without a key or an administrator, the page that this gives, streams, and peers that never answer.
 - [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server.
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.

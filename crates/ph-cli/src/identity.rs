@@ -1,4 +1,4 @@
-use crate::{online::Server, shared};
+use crate::{maintenance, online::Server, shared};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use ph_identity::{ConsoleLogin, Credentials};
@@ -82,8 +82,9 @@ pub enum Command {
         #[arg(long, default_value_t = 1)]
         chain_id: u64,
     },
-    /// Replace the app key of a stopped server and revoke the earlier one.
-    #[command(args = shared::uses(shared::OTHER_STORAGE))]
+    /// Replace the app key and revoke the earlier one. A running server in a
+    /// Worker needs the new key in PH_RENOWN_NEXT_PRIVATE_KEY.
+    #[command(args = shared::uses(shared::ONLINE_ROTATION))]
     Rotate {
         /// Continue although nobody can manage some protected documents after it.
         #[arg(long)]
@@ -323,6 +324,9 @@ impl Command {
                 let revoked = server.identity(&call, variables, field).await?;
                 Ok(json!({"revoked":u8::from(revoked == true)}))
             }
+            Self::Rotate {
+                abandon_documents: false,
+            } => maintenance::rotate_key(server).await,
             _ => bail!("this command needs the data directory, so it cannot be used with `--url`"),
         }
     }

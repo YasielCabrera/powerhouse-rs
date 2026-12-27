@@ -16,6 +16,31 @@ use ph_wire::{GLOBAL, LOCAL};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+/// A page of all documents with their permissions, and the place of each one
+/// for the next page. A deleted document has none.
+pub async fn permissions(
+    store: &dyn Store,
+    after: Option<&str>,
+    rows: u32,
+) -> Result<Vec<(String, DocumentKey, Value)>> {
+    let page = store.scan(HEAD, "", after, rows).await?;
+    let row = |entry: ph_store::Entry| {
+        let document = &entry.value["document"];
+        let header = &document["header"];
+        let id = header["id"].as_str().context("a document without an ID")?;
+        let branch = header["branch"]
+            .as_str()
+            .context("a document without a branch")?;
+        let deleted = document["state"]["document"]["isDeleted"] == true;
+        let auth = match deleted {
+            true => Value::Null,
+            false => document["state"]["auth"].clone(),
+        };
+        Ok((entry.key, DocumentKey::new(id, branch), auth))
+    };
+    page.into_iter().map(row).collect()
+}
+
 /// The live documents that nobody can manage without this app key
 /// and the account that ends with it. It reads the store alone, so a caller
 /// does not need the models.
@@ -23,18 +48,16 @@ pub async fn managed_only_by(store: &dyn Store, key: &str, address: &str) -> Res
     let mut found = vec![];
     let mut after = None;
     loop {
-        let page = store.scan(HEAD, "", after.as_deref(), 64).await?;
-        let Some(last) = page.last() else {
+        let page = permissions(store, after.as_deref(), 64).await?;
+        let Some((last, ..)) = page.last() else {
             found.sort();
             found.dedup();
             return Ok(found);
         };
-        after = Some(last.key.clone());
-        for head in page {
-            let document = &head.value["document"];
-            let live = document["state"]["document"]["isDeleted"] != true;
-            if live && ph_policy::managed_only_by(&document["state"]["auth"], key, address) {
-                found.extend(document["header"]["id"].as_str().map(str::to_owned));
+        after = Some(last.clone());
+        for (_, document, auth) in page {
+            if ph_policy::managed_only_by(&auth, key, address) {
+                found.push(document.document_id);
             }
         }
     }
