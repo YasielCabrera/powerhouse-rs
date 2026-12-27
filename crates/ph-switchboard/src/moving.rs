@@ -50,6 +50,8 @@ pub struct Side {
     pub identity: String,
     pub head: u64,
     pub moved: Option<Moved>,
+    /// The move that brought its store here.
+    pub arrived: Option<String>,
     /// The bytes of the database. Not every database tells them.
     pub size: Option<u64>,
     /// The most that the database can have.
@@ -155,6 +157,7 @@ async fn describe(reactor: &Reactor, fixed: &Fixed) -> Result<Side> {
         identity: fixed.identity.clone(),
         head: store.head().await?,
         moved: Moved::read(store.as_ref()).await?,
+        arrived: Moved::arrived(store.as_ref()).await?,
         size: space.as_ref().map(|space| space.used).or(file),
         limit: space.map(|space| space.limit),
         changes_key,

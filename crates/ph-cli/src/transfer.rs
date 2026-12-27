@@ -145,7 +145,7 @@ pub async fn restore(server: Server, path: &Path) -> Result<Value> {
     };
     // The server must never get a part of an archive that is damaged.
     let checked = check(&archive).await?;
-    let files = remote.fill(&archive, checked.end.head).await?;
+    let files = remote.fill(None, &archive, checked.end.head).await?;
     if checked.attachments > 0 {
         let place = files.as_deref().unwrap_or("the place for its files");
         eprintln!(
@@ -290,11 +290,20 @@ impl Remote {
         }
     }
     /// Send a part, or only ask with an empty one.
-    async fn put(&self, lines: u64, digest: &str, data: Vec<u8>) -> Result<Result<At, Refused>> {
+    async fn put(
+        &self,
+        of: Option<&str>,
+        lines: u64,
+        digest: &str,
+        data: Vec<u8>,
+    ) -> Result<Result<At, Refused>> {
         let request = self.client.put(self.server.endpoint(ROUTE));
+        let request = request.query(&of.map(|id| [("move", id)]));
         let position = lines.to_string();
         let request = request.query(&[("position", &*position), ("digest", digest)]);
-        let answer = self.send(request.body(data)).await?;
+        self.at(self.send(request.body(data)).await?).await
+    }
+    async fn at(&self, answer: Response) -> Result<Result<At, Refused>> {
         if !answer.status().is_success() {
             return Ok(Err(self.refusal(answer).await));
         }
@@ -307,26 +316,51 @@ impl Remote {
             files: answer["attachments"].as_str().map(str::to_owned),
         }))
     }
-    /// Make a new server wait for an archive, and ask where the files of its
-    /// attachments go. From then on it does nothing else.
-    pub async fn reserve(&self) -> Result<At> {
+    /// Make a new server wait for the archive of this move, and ask where the
+    /// files of its attachments go. From then on it does nothing else.
+    pub async fn reserve(&self, id: &str) -> Result<At> {
+        let answer = self.settle(Method::POST, id).await?;
+        self.at(answer).await?.map_err(|r| anyhow::anyhow!(r.text))
+    }
+    /// Make sure that nobody can fill the new server for this move any more.
+    /// This fails if it has the store already.
+    pub async fn cancel(&self, id: &str) -> Result<()> {
+        let answer = self.settle(Method::DELETE, id).await?;
+        match answer.status().is_success() {
+            true => Ok(()),
+            false => bail!(self.refusal(answer).await.text),
+        }
+    }
+    /// The server can end in between, and a part can be on its way.
+    async fn settle(&self, method: Method, id: &str) -> Result<Response> {
         for tries in 0.. {
-            match self.put(0, "", vec![]).await? {
-                Ok(at) => return Ok(at),
-                Err(refused) if tries < TRIES && refused.status.is_server_error() => {
-                    tokio::time::sleep(Duration::from_millis(250 << tries.min(5))).await;
+            let request = self
+                .client
+                .request(method.clone(), self.server.endpoint(ROUTE));
+            let answer = self.send(request.query(&[("move", id)])).await?;
+            if tries == TRIES || !answer.status().is_server_error() {
+                // `refusal` needs the body, so only the code decides here.
+                let busy = answer.status() == StatusCode::CONFLICT
+                    && answer.headers().contains_key(header::RETRY_AFTER);
+                if tries == TRIES || !busy {
+                    return Ok(answer);
                 }
-                Err(refused) => bail!(refused.text),
             }
+            tokio::time::sleep(Duration::from_millis(250 << tries.min(5))).await;
         }
         unreachable!("each try ends")
     }
     /// Send the parts that the server does not have. It can end at any time, and
     /// an answer can get lost, so after each failure this asks for the position.
-    pub async fn fill(&self, archive: &Path, head: u64) -> Result<Option<String>> {
+    pub async fn fill(
+        &self,
+        of: Option<&str>,
+        archive: &Path,
+        head: u64,
+    ) -> Result<Option<String>> {
         let (mut tries, mut last, mut ended, mut reached) = (0, None, false, false);
         loop {
-            let failure = match self.put(0, "", vec![]).await {
+            let failure = match self.put(of, 0, "", vec![]).await {
                 Ok(Ok(at)) if at.head == Some(head) => return Ok(at.files),
                 Ok(Ok(at)) => {
                     // Something arrived since the last failure.
@@ -334,7 +368,7 @@ impl Remote {
                         tries = 0;
                     }
                     last = Some(at.digest.clone());
-                    match self.parts(archive, at, &mut ended).await {
+                    match self.parts(of, archive, at, &mut ended).await {
                         Ok(Ok(at)) => return Ok(at.files),
                         Ok(Err(refused)) => Ok(refused),
                         Err(error) => Err(error),
@@ -363,7 +397,13 @@ impl Remote {
             tokio::time::sleep(Duration::from_millis(250 << tries.min(5))).await;
         }
     }
-    async fn parts(&self, archive: &Path, at: At, ended: &mut bool) -> Result<Result<At, Refused>> {
+    async fn parts(
+        &self,
+        of: Option<&str>,
+        archive: &Path,
+        at: At,
+        ended: &mut bool,
+    ) -> Result<Result<At, Refused>> {
         let mut cutter = Cutter::new(File::open(archive)?);
         if at.position > 0 {
             match cutter.skip_to(at.position, &at.digest)? {
@@ -376,7 +416,7 @@ impl Remote {
         }
         while let Some(part) = cutter.next(PART)? {
             *ended = cutter.is_ended()?;
-            match self.put(part.lines, &part.digest, part.data).await? {
+            match self.put(of, part.lines, &part.digest, part.data).await? {
                 Ok(at) if at.head.is_some() => return Ok(Ok(at)),
                 Ok(at) => eprintln!("The server has {} lines.", at.position),
                 Err(refused) => {

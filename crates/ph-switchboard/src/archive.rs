@@ -2,6 +2,10 @@
 //! [`ph_store::archive`]. `GET` reads the store of a running server. `PUT`
 //! fills the store of a new server on a host without folders, in parts. Such a
 //! host answers with [`filling`] until the store is complete.
+//!
+//! `ph-rs cloud move` names its move in each request. `POST` makes a new server
+//! wait for one move, and `DELETE` takes that back for good. So nobody can fill
+//! a new server after the old one works again.
 use crate::uploads::{caller, refused};
 use anyhow::{Result, ensure};
 use axum::{
@@ -16,11 +20,11 @@ use futures::{SinkExt, StreamExt, channel::mpsc, stream};
 use ph_api::{Host, RequestContext};
 use ph_rt::{async_trait, time::timeout};
 use ph_store::{
-    StoreError,
+    Commit, Moved, StoreError,
     archive::{Header, Writer},
 };
 use ph_wire::Fault;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -62,7 +66,10 @@ pub(crate) fn router(host: Host, identity: &str, platform: Option<Platform>) -> 
         platform,
     };
     Router::new()
-        .route(PATH, get(download).put(replace))
+        .route(
+            PATH,
+            get(download).put(replace).post(reserve).delete(cancel),
+        )
         .with_state(route)
 }
 pub(crate) async fn operator(host: &Host, headers: &HeaderMap) -> Result<RequestContext> {
@@ -175,13 +182,78 @@ async fn pages(route: &Route, out: &mut Blocks) -> Result<Option<u64>> {
     }
 }
 
+/// The move that a request is for.
+#[derive(Deserialize)]
+struct For {
+    #[serde(rename = "move")]
+    id: Option<String>,
+}
+type Named = Result<Query<For>, QueryRejection>;
+fn named(ask: Named) -> Result<String> {
+    let id = ask.ok().and_then(|Query(ask)| ask.id);
+    let id = id.filter(|id| !id.is_empty() && id.len() <= 100);
+    id.ok_or_else(|| Fault::BAD_USER_INPUT.because("name the `move`").into())
+}
+fn given_up() -> Response {
+    let message = "This server does not wait for this move. Somebody gave the move up, or the server waits for another one. Run `ph-rs cloud move` again.";
+    conflict(message, json!({"code": "MOVE_GIVEN_UP"}))
+}
+/// The new server has the store, so nobody may open the old one.
+fn arrived() -> Response {
+    let message = "This server has the store of the move already.";
+    conflict(message, json!({"code": "MOVE_ARRIVED"}))
+}
+
 /// This server has a store. If it has nothing in it yet, the next start of the
 /// server takes the archive.
-async fn replace(State(route): State<Route>, headers: HeaderMap) -> Response {
+async fn replace(State(route): State<Route>, ask: Named, headers: HeaderMap) -> Response {
     let caller = match operator(&route.host, &headers).await {
         Ok(caller) => caller,
         Err(error) => return refused(&error),
     };
+    // A move reserves the server first.
+    if named(ask).is_ok() {
+        let head = route.host.reactor.store().head().await.ok();
+        return not_accepted("This server does not wait for a move.", head);
+    }
+    restart(&route, &caller).await
+}
+async fn reserve(State(route): State<Route>, ask: Named, headers: HeaderMap) -> Response {
+    let work = async {
+        let caller = operator(&route.host, &headers).await?;
+        let id = named(ask)?;
+        let store = route.host.reactor.store();
+        if Moved::arrived(store.as_ref())
+            .await?
+            .is_some_and(|own| own == id)
+        {
+            return Ok(arrived());
+        }
+        if Moved::is_refused(store.as_ref(), &id).await? {
+            return Ok(given_up());
+        }
+        Ok(restart(&route, &caller).await)
+    };
+    work.await.unwrap_or_else(|error| refused(&error))
+}
+async fn cancel(State(route): State<Route>, ask: Named, headers: HeaderMap) -> Response {
+    let work = async {
+        operator(&route.host, &headers).await?;
+        let id = named(ask)?;
+        let store = route.host.reactor.store();
+        if Moved::arrived(store.as_ref())
+            .await?
+            .is_some_and(|own| own == id)
+        {
+            return Ok(arrived());
+        }
+        // The request that reserves the server can still be on its way.
+        ph_rt::sendable(store.commit(Commit::default().refuse_move(&id).clone())).await?;
+        anyhow::Ok(Json(json!({"cancelled": id})).into_response())
+    };
+    work.await.unwrap_or_else(|error| refused(&error))
+}
+async fn restart(route: &Route, caller: &RequestContext) -> Response {
     let result = match &route.platform {
         Some(platform) => (platform.give_up)().await,
         None => {
@@ -197,7 +269,7 @@ async fn replace(State(route): State<Route>, headers: HeaderMap) -> Response {
     };
     match result {
         Ok(()) => {
-            tracing::info!(target: crate::LOG, account = name(&caller), "an administrator begins to restore an archive, so the server starts again");
+            tracing::info!(target: crate::LOG, account = name(caller), "an administrator begins to restore an archive, so the server starts again");
             let mut answer = ph_api::failure(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "SERVER_RESTARTED",
@@ -247,9 +319,46 @@ pub trait Fill: Send + Sync {
     fn files(&self) -> Option<&str>;
     async fn filled(&self) -> Result<Filled>;
     /// Add a part after so many lines with this digest. Without lines, it
-    /// begins again. `None` if the store has other lines, or if another part is
-    /// on its way.
-    async fn add(&self, lines: u64, digest: &str, part: Bytes) -> Result<Option<Filled>>;
+    /// begins again. `None` if the store has other lines, if it does not wait for
+    /// this move any more, or if another part is on its way.
+    async fn add(
+        &self,
+        id: Option<&str>,
+        lines: u64,
+        digest: &str,
+        part: Bytes,
+    ) -> Result<Option<Filled>>;
+    /// The move that this store waits for.
+    async fn bound(&self) -> Result<Option<Bound>>;
+    /// Change that, unless the store is complete or a part is on its way.
+    async fn bind(&self, bound: Bound) -> Result<Binding>;
+}
+/// Which archives a new store takes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Bound {
+    /// Only the one of this move.
+    Waits(String),
+    /// Any one except that of this move.
+    GivenUp(String),
+}
+impl Bound {
+    /// Whether the store takes an archive for this move, or for none.
+    pub fn admits(own: Option<&Self>, id: Option<&str>) -> bool {
+        match (own, id) {
+            (Some(Self::Waits(own)), Some(id)) => own == id,
+            (Some(Self::Waits(_)), None) | (_, Some(_)) => false,
+            (_, None) => true,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    Bound,
+    /// It waits for a move that somebody gave up. Nothing changed.
+    GivenUp,
+    Complete,
+    Busy,
 }
 #[derive(Clone)]
 struct Filling {
@@ -305,6 +414,8 @@ struct At {
     position: u64,
     #[serde(default)]
     digest: String,
+    #[serde(rename = "move")]
+    id: Option<String>,
 }
 
 /// The server around a store that is not complete. It only takes the archive,
@@ -319,7 +430,7 @@ pub fn filling(host: Host, fill: Arc<dyn Fill>) -> Router {
     let router = Router::new()
         .route("/health", get(|| async { "OK" }))
         .route("/ready", get(waits))
-        .route(PATH, get(waits).put(part))
+        .route(PATH, get(waits).put(part).post(wait_for).delete(forget))
         .fallback(waits)
         .with_state(state);
     let router = trust.protect(router);
@@ -344,6 +455,41 @@ async fn waits(State(state): State<Filling>) -> Response {
     let later = header::HeaderValue::from_static("60");
     answer.headers_mut().insert(header::RETRY_AFTER, later);
     answer
+}
+async fn bind(state: Filling, ask: Named, headers: HeaderMap, wait: bool) -> Response {
+    let work = async {
+        operator(&state.host, &headers).await?;
+        let id = named(ask)?;
+        let bound = if wait {
+            Bound::Waits(id)
+        } else {
+            Bound::GivenUp(id)
+        };
+        Ok(match ph_rt::sendable(state.fill.bind(bound)).await? {
+            Binding::Bound => position(&state, ph_rt::sendable(state.fill.filled()).await?),
+            Binding::GivenUp => given_up(),
+            Binding::Complete => arrived(),
+            Binding::Busy => not_next(),
+        })
+    };
+    work.await
+        .unwrap_or_else(|error: anyhow::Error| refused(&error))
+}
+async fn wait_for(State(state): State<Filling>, ask: Named, headers: HeaderMap) -> Response {
+    bind(state, ask, headers, true).await
+}
+async fn forget(State(state): State<Filling>, ask: Named, headers: HeaderMap) -> Response {
+    bind(state, ask, headers, false).await
+}
+fn position(state: &Filling, filled: Filled) -> Response {
+    let Filled {
+        lines,
+        digest,
+        head,
+    } = filled;
+    let files = state.fill.files();
+    Json(json!({"position": lines, "digest": digest, "head": head, "attachments": files}))
+        .into_response()
 }
 /// The parameters say which lines come before the part. A request without a
 /// body only asks.
@@ -373,31 +519,36 @@ async fn part(
         }
     };
     let work = async {
+        let bound = ph_rt::sendable(state.fill.bound()).await?;
+        if !Bound::admits(bound.as_ref(), at.id.as_deref()) {
+            return Ok(None);
+        }
         let Some((part, _turn)) = body else {
-            return ph_rt::sendable(state.fill.filled()).await.map(Some);
+            return Ok(Some(Some(ph_rt::sendable(state.fill.filled()).await?)));
         };
         // The rights can end while the bytes come.
         ensure!(caller.is_operator()?, Fault::FORBIDDEN);
         if at.position == 0 {
             tracing::info!(target: crate::LOG, account = name(&caller), "an administrator restores an archive");
         }
-        ph_rt::sendable(state.fill.add(at.position, &at.digest, part)).await
+        let added = ph_rt::sendable(state.fill.add(
+            at.id.as_deref(),
+            at.position,
+            &at.digest,
+            part,
+        ))
+        .await?;
+        Ok(Some(added))
     };
     match work.await {
-        Ok(Some(filled)) => {
+        Ok(None) => given_up(),
+        Ok(Some(Some(filled))) => {
             if let Some(head) = filled.head {
                 tracing::info!(target: crate::LOG, account = name(&caller), head, "the archive is complete, and the server starts with it");
             }
-            let Filled {
-                lines,
-                digest,
-                head,
-            } = filled;
-            let files = state.fill.files();
-            Json(json!({"position": lines, "digest": digest, "head": head, "attachments": files}))
-                .into_response()
+            position(&state, filled)
         }
-        Ok(None) => not_next(),
+        Ok(Some(None)) => not_next(),
         Err(error) => match error.downcast_ref::<StoreError>() {
             Some(StoreError::Invalid(reason)) => {
                 refused(&Fault::BAD_USER_INPUT.because(reason.clone()).into())
@@ -412,8 +563,11 @@ async fn part(
     }
 }
 fn not_next() -> Response {
-    conflict(
+    let mut answer = conflict(
         "This is not the next part of the archive, or another part is on its way. Ask for the position without a body, and go on there.",
         json!({"code": "ARCHIVE_POSITION"}),
-    )
+    );
+    let soon = header::HeaderValue::from_static("1");
+    answer.headers_mut().insert(header::RETRY_AFTER, soon);
+    answer
 }

@@ -1632,7 +1632,7 @@ ph-rs cloud move --from https://old.example.org --to https://new.example.workers
 
 #### While the old server is closed
 
-A closed server answers queries, downloads and `/ready` as before, also after a restart, and each server with the same store does so. It refuses everything that changes the store, with status 421, the code `STORE_MOVED`, and the new address in `movedTo`. Its workflows, schedules and other background work stand still. An edit that it accepted before, but did not finish, is done by the new server.
+A closed server answers queries, downloads and `/ready` as before, also after a restart, and each server with the same store does so. It starts with changed settings too, but it stores none of them. It refuses everything that changes the store, with status 421, the code `STORE_MOVED`, and the new address in `movedTo`. Its workflows, schedules and other background work stand still. The new server finishes an edit or a new document that the old one accepted before. The client then gets the code `JOB_TIMEOUT` with this reason, and must not send it again.
 
 Plan for a short pause. On one computer, 100,000 operations with 143 MB of JSON were closed for 15 seconds, until the new server was ready. Over a network, add the time to send the compressed archive twice, from the old server to you and from you to the new one.
 
@@ -1645,13 +1645,21 @@ ph-rs cloud move --from https://old.example.org --to https://new.example.workers
   --from-token-env TOKEN --to-token-env TOKEN --give-up
 ```
 
-The old server then accepts edits again, and does the work that waited. The command refuses this if the new server has the store already, or if it does not answer. In that case, first make sure that nobody can use the new server again, and then add `--target-is-gone`. A reserved server never becomes a normal empty one. Use it for the next try, or take another `PH_SWITCHBOARD_NAME`.
+The new server first refuses the archive of this move for good, also from a command that still runs on another computer. Only then the old server accepts edits again, and does the work that waited. So the command needs an answer of both servers, and it refuses if the new one has the store already.
+
+Add `--target-is-gone` only if nobody can ever use the new server again. You need it in two cases:
+
+- The new server does not answer.
+- The new server is a folder, and the copy into it has begun. An empty folder is no proof, because the store can be in a copy of it.
+
+A reserved server never becomes a normal empty one. Use it for the next move, or take another `PH_SWITCHBOARD_NAME`.
 
 #### What does not move
 
 - **The tables of packages.** Their processors start again from the first operation in the new server.
 - **The files of attachments and of uploaded packages.** The command says how many there are, and [where to copy them](worker.md#the-attachments-of-a-moved-store).
 - **The keys and the settings.**
+- **The packages of the old server.** If a document has a model from a package, put this package into the deployment or the settings of the new server before the move. Do not install it there with the package manager, because the new server must be empty.
 
 A store of a TypeScript server first goes [into a folder](#import-the-store) with `ph-rs import-server`, and from there into a Worker with `--from <folder>`.
 
