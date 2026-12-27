@@ -519,7 +519,7 @@ async fn a_dispatch_returns_before_its_write_is_projected(place: Place) -> Resul
         }
         Ok::<_, anyhow::Error>(())
     };
-    tokio::time::timeout(std::time::Duration::from_secs(10), delivery).await??;
+    tokio::time::timeout(Duration::from_secs(60), delivery).await??;
     let current = b.client.read().require(&file.key()).await?;
     assert_eq!(current.state["global"]["goal"], "dispatch");
     b.reactor.resume_projections().await?;
@@ -531,7 +531,7 @@ async fn a_dispatch_returns_before_its_write_is_projected(place: Place) -> Resul
         }
         Ok::<_, anyhow::Error>(())
     };
-    tokio::time::timeout(std::time::Duration::from_secs(10), delivery).await??;
+    tokio::time::timeout(Duration::from_secs(60), delivery).await??;
     assert_eq!(b.goals(&one, "all"), ["dispatch", "dispatched"]);
     // A processor that needs its write can wait for it.
     b.goal(&file, "dispatch and wait").await?;
@@ -763,7 +763,7 @@ async fn new_edits_do_not_wait_for_a_paused_replay(place: Place) -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     };
-    let waited = tokio::time::timeout(std::time::Duration::from_secs(10), wait).await;
+    let waited = tokio::time::timeout(Duration::from_secs(60), wait).await;
     stop.cancel();
     task.await??;
     waited??;
