@@ -976,9 +976,13 @@ impl Host {
         // A disconnected caller must not leave revoked access in the live
         // cache after the store has accepted the revocation.
         let host = self.clone();
+        let changed = stored.changed_by(&batch);
         ph_rt::spawn(async move {
             let _lock = lock;
             let store = host.reactor.store().as_ref();
+            if let Some(rows) = &host.permissions.4 {
+                rows.begin(changed)?;
+            }
             if let Err(error) = follow::commit(store, batch).await {
                 if let Some(rows) = &host.permissions.4 {
                     rows.clear()?;

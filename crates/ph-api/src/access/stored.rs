@@ -141,6 +141,15 @@ impl Stored {
         }
         all
     }
+    /// The rows that this commit changes, as they were.
+    pub fn changed_by(&self, batch: &Commit) -> BTreeMap<String, Option<DocumentPermissions>> {
+        let ids = batch.changes.iter().filter(|change| change.0 == DOCUMENTS);
+        let old = |id: &String| match &self.settings {
+            Some(settings) if self.single => settings.permissions(id).cloned(),
+            _ => self.rows.get(id).and_then(|row| row.1.clone()),
+        };
+        ids.map(|(_, id, _)| (id.clone(), old(id))).collect()
+    }
     /// Store what differs from `next`. The commit fails if another process
     /// changed the settings or one of these documents in the meantime.
     pub async fn save(

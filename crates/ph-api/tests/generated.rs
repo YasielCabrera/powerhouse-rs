@@ -361,3 +361,50 @@ async fn nobody_gets_more_rights_while_changes_run() -> Result<()> {
     assert!(lost > 20, "{lost}");
     Ok(())
 }
+
+/// A child is open to everyone, except that it or its parent is protected.
+/// Every change moves the protection from one to the other, so nobody can ever
+/// read the child.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_two_documents_shows_at_once() -> Result<()> {
+    let world = World::new(10, false).await?;
+    let (parent, child) = (&world.documents[0], &world.documents[1]);
+    let link = Relationship::new(parent, &child.document_id, "child").action("ADD_RELATIONSHIP");
+    let handle = world.host.reactor.submit(parent, vec![link]).await?;
+    handle.readable().await?;
+    let bob = login(&world.host, &user(1))?;
+    let (host, done) = (world.host.clone(), Arc::new(AtomicBool::new(false)));
+    let ids = [parent, child].map(|key| key.document_id.clone());
+    let protect = move |parent: bool| {
+        let (host, ids) = (host.clone(), ids.clone());
+        async move {
+            let change = |p: &mut Authorization| {
+                p.set_protected(&ids[0], parent);
+                p.set_protected(&ids[1], !parent);
+            };
+            host.edit_permissions(change).await
+        }
+    };
+    protect(true).await?;
+    let ended = done.clone();
+    let changes = tokio::spawn(async move {
+        for n in 0..500 {
+            protect(n % 2 == 1).await?;
+        }
+        ended.store(true, SeqCst);
+        anyhow::Ok(())
+    });
+    let mut wrong = 0;
+    while !done.load(SeqCst) {
+        // These take the place of the parent in memory, but not of the child.
+        for other in &world.documents[2..] {
+            bob.granted(&other.document_id, Right::Read);
+        }
+        bob.granted(&child.document_id, Right::Read);
+        wrong += usize::from(bob.can_read(&child.document_id));
+        tokio::task::yield_now().await;
+    }
+    changes.await??;
+    assert_eq!(wrong, 0);
+    Ok(())
+}
