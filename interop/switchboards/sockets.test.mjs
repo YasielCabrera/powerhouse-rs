@@ -251,6 +251,17 @@ export const tests = [
       assert.deepEqual(kinds, ["connection_ack", "data", "complete"]);
       eager.say({ type: "connection_terminate" });
       assert.match(await eager.closed, /^1000 /);
+      // A client that leaves gets an answer, so its socket does not stay open.
+      for (const [end, wanted] of [
+        [[], /^1005 /],
+        [[1000], /^1000 /],
+        [[4321, "bye"], /^4321 /],
+      ]) {
+        const leaving = await new Client(server).start();
+        leaving.run("a", WATCH);
+        leaving.socket.close(...end);
+        assert.match(await leaving.closed, wanted);
+      }
     },
   ],
   [
