@@ -277,7 +277,7 @@ impl Feed {
         let (mut first, mut start) = (None, 0);
         loop {
             let page = Box::pin(ctx.find_page(&filter, start..start + 64));
-            let (drives, more) = page.await?;
+            let (drives, next) = page.await?;
             for Document { header, .. } in drives {
                 let folder = match Box::pin(declared(ctx, &header.key(), &key.document_id)).await {
                     Err(error) if is_outage(&error) => return Err(error),
@@ -298,10 +298,8 @@ impl Feed {
                     first = Some(first.map_or(found.clone(), |old| found.min(old)));
                 }
             }
-            if !more {
-                break;
-            }
-            start += 64;
+            let Some(next) = next else { break };
+            start = next;
         }
         Ok(first.map_or((None, None), |(_, id, folder)| (Some(id), folder)))
     }

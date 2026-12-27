@@ -37,6 +37,7 @@ mod structure;
 pub use scheduler::WorkerStats;
 pub mod keyframes;
 mod links;
+mod loads;
 pub use links::{Followed, LinkPosition, VERSION as RECORDS_VERSION};
 mod maintenance;
 mod members;
@@ -164,6 +165,11 @@ pub struct Config {
     /// all, and so does a store that other processes write to or that takes
     /// time to answer. Both parts count each parent and each grant too.
     pub access_cache: Option<usize>,
+    /// How much the documents or operations of one page can weigh, in the same
+    /// unit as `max_state_bytes`, for a host with little memory. A larger page
+    /// ends early and tells where the next one begins. The first item always
+    /// fits. `None` has no limit.
+    pub page_weight: Option<usize>,
     /// How long `prune_receipts` keeps the receipt of a finished job. `None`
     /// keeps every receipt.
     pub job_retention: Option<Duration>,
@@ -192,6 +198,7 @@ impl Default for Config {
             },
             withhold_uninitialized: false,
             access_cache: None,
+            page_weight: None,
             job_retention: Some(Duration::from_secs(7 * 24 * 60 * 60)),
         }
     }
@@ -297,6 +304,7 @@ struct Inner {
     refresh_retries: AtomicBool,
     structure: tokio::sync::Mutex<structure::Structure>,
     reads: reads::Reads,
+    loads: loads::Loads,
     states: states::States,
     checked: checked::Checked,
     parents: std::sync::OnceLock<ParentIndex>,
@@ -367,6 +375,7 @@ impl Builder {
                 unsettled: Default::default(),
                 structure: Default::default(),
                 reads: Default::default(),
+                loads: Default::default(),
                 states: states::States::new(self.config.state_cache),
                 checked: checked::Checked::default(),
                 store: self.store,

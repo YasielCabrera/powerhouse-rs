@@ -598,6 +598,7 @@ async fn open(
     let mut parts =
         ph_runtime::Parts::with_models(store.clone(), key, account, models, node).await?;
     parts.reactor.access_cache = Some(ACCESS);
+    parts.reactor.page_weight = Some(PAGE);
     parts.reactor.observer = Some(reports.observer());
     let slept = last == Ending::Quiet;
     parts.restarts = Some(Arc::new(Object {
@@ -701,6 +702,9 @@ const OUTPUT: Output = match cfg!(feature = "examples") {
 /// How many documents keep their parents and permissions in memory, in each of
 /// three caches. A document with one owner needs less than one kilobyte.
 const ACCESS: usize = 4096;
+/// What the documents or operations of one page can weigh, as much as the largest
+/// state of one document.
+const PAGE: usize = 4 * 1024 * 1024;
 /// So many documents without an administrator are read to find one that has it.
 const OWNERLESS: usize = 1000;
 

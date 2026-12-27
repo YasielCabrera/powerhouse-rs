@@ -102,7 +102,7 @@ impl Service {
         let part = &ids[range.start.min(end)..end];
         let branch = filter.branch.as_deref().unwrap_or("main");
         let docs = view.documents(part, branch, filter.scopes.as_deref());
-        let mut docs = docs.await?;
+        let (mut docs, _) = docs.await?;
         docs.retain(|doc| {
             let kind = filter.document_type.as_ref();
             kind.is_none_or(|kind| *kind == doc.header.document_type)
@@ -196,9 +196,9 @@ impl Service {
                     return Ok(Some(self.listed(call, &view, &filter, ids).await?));
                 }
                 let range = range(&a[2])?;
-                let (docs, more) = view.find_page(&filter, &window(&range)).await?;
+                let (docs, next) = view.find_page(&filter, &window(&range)).await?;
                 let docs = docs.iter().map(|d| d.as_ph_document()).collect();
-                self.result_page(call, 2, docs, more.then(|| range.end.to_string()))?
+                self.result_page(call, 2, docs, next.map(|next| next.to_string()))?
             }
             "getOperations" => {
                 let mut filter = if a[2].is_null() {
@@ -248,7 +248,7 @@ impl Service {
                     let ids: Vec<_> = ids.collect();
                     let requested = scopes(&a[2])?;
                     let docs = view.documents(&ids, &target.branch, requested.as_deref());
-                    let docs = docs.await?;
+                    let (docs, _) = docs.await?;
                     docs.iter().map(|doc| doc.as_ph_document()).collect()
                 };
                 self.result_page(call, 3, items, more.then(|| range.end.to_string()))?

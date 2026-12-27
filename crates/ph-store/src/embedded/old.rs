@@ -246,6 +246,24 @@ impl<S: Sql> EmbeddedStore<S> {
         Ok(())
     }
 
+    /// The first positions in this part of the log, without their operations.
+    pub(super) async fn old_positions(
+        &self,
+        names: Names<'_>,
+        range: (u64, u64),
+        limit: u32,
+    ) -> Result<Vec<u64>> {
+        self.session().await;
+        self.moment(|s| {
+            let old = self.places(s, names, range, limit as usize, |_| true)?;
+            let mut found: BTreeSet<_> = old.into_keys().collect();
+            for names in engine::lists::<Open<'_, S>>(names) {
+                found.extend(at_once(engine::ordinals(s, names, range, (0, limit)))?);
+            }
+            Ok(found.into_iter().take(limit as usize).collect())
+        })
+    }
+
     /// The first places of segments in this part of the log.
     fn places(
         &self,

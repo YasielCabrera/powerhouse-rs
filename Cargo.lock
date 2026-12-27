@@ -5964,6 +5964,7 @@ dependencies = [
  "ph-api",
  "ph-drive",
  "ph-examples",
+ "ph-reactor",
  "ph-rt",
  "ph-runtime",
  "ph-sdk",

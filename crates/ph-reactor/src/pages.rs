@@ -1,14 +1,54 @@
 //! One page of a search or of the relationships of a document. The entries of
 //! the indexes say which documents belong to the page, and only these are read.
 use crate::{
-    Document, DocumentKey, Edge, Filter, SLUG, VIEW, View,
+    Document, DocumentKey, Edge, Filter, Reactor, SLUG, VIEW, View,
     index::{CARD, Card, RECENT, Summary, recent_id, recent_prefix},
     links::{Linked, Published},
     view::pause,
 };
 use anyhow::{Context, Result};
 use ph_history::EdgeChange;
+use ph_wire::Weight;
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// How many rows a host with little memory reads at once. Only their text tells
+/// how large they are.
+const STEP: usize = 4;
+
+/// How full one page is on a host with [`Config::page_weight`].
+///
+/// [`Config::page_weight`]: crate::Config::page_weight
+pub struct Filling {
+    most: Option<usize>,
+    weight: usize,
+}
+impl Filling {
+    /// How many rows to read at once, if the page could take this many.
+    pub fn step(&self, wanted: usize) -> usize {
+        self.most.map_or(wanted, |_| wanted.min(STEP))
+    }
+    /// Whether the page still takes this item. It always takes the first one,
+    /// and it is complete after an item that it did not take.
+    pub fn takes(&mut self, item: &impl Serialize) -> Result<bool> {
+        let Some(most) = self.most else {
+            return Ok(true);
+        };
+        let weight = Weight::measure(item)?.total();
+        let fits = self.weight == 0 || self.weight + weight <= most;
+        self.weight += weight;
+        Ok(fits)
+    }
+}
+impl Reactor {
+    /// An empty page.
+    pub fn filling(&self) -> Filling {
+        Filling {
+            most: self.config().page_weight,
+            weight: 0,
+        }
+    }
+}
 
 /// A part of a list, and what else the caller hides from its reader. A hidden
 /// document leaves no gap in a page.
@@ -60,16 +100,19 @@ impl View {
     /// The documents of a type, the last changed one first, or the documents
     /// below a parent, in the order of their relationships. Without both, all
     /// documents in the order of their creation. They come without their own
-    /// relationships. The result also says whether more follow.
+    /// relationships. If more follow, the result has the offset of the next
+    /// page.
     pub async fn find_page(
         &self,
         filter: &Filter,
         window: &Window<'_>,
-    ) -> Result<(Vec<Document>, bool)> {
+    ) -> Result<(Vec<Document>, Option<usize>)> {
         let branch = filter.branch.as_deref().unwrap_or("main");
         let (ids, more) = self.find_ids(filter, window).await?;
-        let documents = self.documents(&ids, branch, filter.scopes.as_deref());
-        Ok((documents.await?, more))
+        let scopes = filter.scopes.as_deref();
+        let (documents, read) = self.documents(&ids, branch, scopes).await?;
+        let more = more || read < ids.len();
+        Ok((documents, more.then_some(window.offset + read)))
     }
     /// The IDs of the documents of `find_page`. It reads no document except the
     /// parent.
@@ -193,16 +236,19 @@ impl View {
     }
 
     /// The documents with these IDs in this order, without their
-    /// relationships. One that is gone meanwhile is left out.
+    /// relationships. One that is gone meanwhile is left out. The second
+    /// value tells how many of the IDs fit into the page.
     pub async fn documents(
         &self,
         ids: &[String],
         branch: &str,
         scopes: Option<&[String]>,
-    ) -> Result<Vec<Document>> {
+    ) -> Result<(Vec<Document>, usize)> {
         let keys: Vec<_> = ids.iter().map(|id| DocumentKey::new(id, branch)).collect();
         let mut result = Vec::with_capacity(ids.len());
-        for keys in keys.chunks(128) {
+        let mut filling = self.reactor.filling();
+        let step = filling.step(128);
+        for (n, keys) in keys.chunks(step).enumerate() {
             let names: Vec<_> = keys.iter().map(DocumentKey::storage_key).collect();
             let names: Vec<_> = names.iter().map(String::as_str).collect();
             self.reactor.verify_profile().await?;
@@ -229,17 +275,23 @@ impl View {
             }
             // Two relationships can name the same document.
             let mut places = BTreeMap::new();
-            for name in names {
-                if let Some(document) = found.remove(name) {
-                    places.insert(name, result.len());
-                    result.push(document);
-                } else if let Some(&place) = places.get(name) {
-                    let again: Document = result[place].clone();
-                    result.push(again);
+            for (place, name) in names.into_iter().enumerate() {
+                let document = match places.get(name) {
+                    Some(&place) => {
+                        let again: &Document = &result[place];
+                        Some(again.clone())
+                    }
+                    None => found.remove(name),
+                };
+                let Some(document) = document else { continue };
+                if !filling.takes(&document.state)? {
+                    return Ok((result, n * step + place));
                 }
+                places.insert(name, result.len());
+                result.push(document);
             }
         }
-        Ok(result)
+        Ok((result, ids.len()))
     }
 
     async fn oldest(&self, branch: &str, window: &Window<'_>) -> Result<Vec<String>> {
@@ -338,6 +390,8 @@ impl View {
         let Some(((document, links), current)) = read else {
             return Ok(vec![]);
         };
+        // Its state can be large.
+        drop(document);
         let mut walk = if incoming {
             // Their number is the number of the parents.
             Walk::All(self.incoming_edges(&key).await?)
@@ -351,7 +405,6 @@ impl View {
                 }
             } else {
                 // The index of the relationships is newer than the view.
-                drop(document);
                 let document = self.get(&key).await?;
                 Walk::All(document.map(|d| d.relationships).unwrap_or_default())
             }

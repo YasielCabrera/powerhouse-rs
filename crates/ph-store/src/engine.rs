@@ -1604,9 +1604,19 @@ mod old {
     pub(crate) async fn nth<S: Session>(
         s: &mut S,
         names: Names<'_>,
-        (after, through): (u64, u64),
+        range: (u64, u64),
         number: u32,
     ) -> Result<Option<u64>> {
+        let part = (number.saturating_sub(1), 1);
+        Ok(ordinals(s, names, range, part).await?.pop())
+    }
+    /// The ordinals of so many rows in this part of the log, after an offset.
+    pub(crate) async fn ordinals<S: Session>(
+        s: &mut S,
+        names: Names<'_>,
+        (after, through): (u64, u64),
+        (offset, limit): (u32, u32),
+    ) -> Result<Vec<u64>> {
         let mut row = Statement::new(
             "SELECT ordinal FROM ph_store_events WHERE document_id NOT IN
              (SELECT entry_key FROM ph_store_kv WHERE namespace='store.purges')
@@ -1616,10 +1626,12 @@ mod old {
             .push(" AND ordinal<=")
             .bind(validation::counter(through)?);
         named::<S>(&mut row, names)?;
-        row.push(" ORDER BY ordinal LIMIT 1 OFFSET ")
-            .bind(number.saturating_sub(1));
-        let row = s.first(row).await?;
-        row.map(|mut row| row.counter(0)).transpose()
+        row.push(" ORDER BY ordinal LIMIT ")
+            .bind(limit)
+            .push(" OFFSET ")
+            .bind(offset);
+        let rows = s.rows(row).await?;
+        rows.into_iter().map(|mut row| row.counter(0)).collect()
     }
     /// The rows of this part of the log.
     pub(crate) async fn between<S: Session>(

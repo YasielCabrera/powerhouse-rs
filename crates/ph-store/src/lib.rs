@@ -568,6 +568,19 @@ pub trait Store: Send + Sync {
         }
         Ok(result)
     }
+    /// The positions of a [`Store::collection`]. A host with little memory reads
+    /// them first, and then a few events at once with [`Store::events_at`].
+    async fn positions(
+        &self,
+        ids: &[&str],
+        branch: &str,
+        after: u64,
+        through: u64,
+        limit: u32,
+    ) -> Result<Vec<u64>> {
+        let events = self.collection(ids, branch, after, through, limit).await?;
+        Ok(events.iter().map(|event| event.ordinal).collect())
+    }
     /// Read the specified source positions once each, in increasing order.
     /// Missing or purged positions are holes, never replaced by a later row.
     async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
