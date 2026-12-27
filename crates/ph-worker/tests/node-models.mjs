@@ -13,8 +13,10 @@ import { bundleForNode } from "../../ph-model-js/bundle.mjs";
 import { check, finish, Native, OPEN, until } from "./harness.mjs";
 import { cargo, files, lock, script } from "./packed.mjs";
 
+// Another choice of crates changes their features, and `verify` would build all
+// of them a second time.
 if (!process.argv.includes("--no-build"))
-  cargo("build", "-p", "ph-extensions", "-p", "ph-switchboard", "--bins");
+  cargo("build", "-p", "ph-switchboard", "-p", "ph-cli", "-p", "ph-extensions");
 const exe = process.platform === "win32" ? ".exe" : "";
 const PROGRAM = resolve("target/debug/ph-extension-host" + exe);
 
