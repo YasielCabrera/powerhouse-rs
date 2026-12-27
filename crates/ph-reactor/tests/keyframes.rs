@@ -1,9 +1,9 @@
 use anyhow::Result;
 use ph_reactor::{Action, Config, Creation, DocumentKey, Reactor, keyframes::Settings};
-use ph_store::Commit;
+use ph_store::{Commit, Reclaim};
 use ph_store_sqlite::SqliteStore;
 use serde_json::json;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 fn action(n: u32) -> Action {
     Action::new("SET_GOAL", json!({"goal":n.to_string()}))
@@ -130,9 +130,18 @@ async fn branch_snapshots_are_disposable_and_ordinal_reads_always_match_replay()
             .is_empty()
     );
     let before = r.store().export().await?;
-    let reclaimed = r.store().reclaim(1000).await?;
+    // A pool takes back the connection of the export a moment later.
+    let reclaimed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match r.store().reclaim(1000).await? {
+                Reclaim::Busy => tokio::time::sleep(Duration::from_millis(5)).await,
+                other => return anyhow::Ok(other),
+            }
+        }
+    })
+    .await??;
     assert!(
-        matches!(reclaimed,ph_store::Reclaim::Done{before,after,..} if after<=before),
+        matches!(reclaimed,Reclaim::Done{before,after,..} if after<=before),
         "{reclaimed:?}"
     );
     assert_eq!(r.store().export().await?, before);
