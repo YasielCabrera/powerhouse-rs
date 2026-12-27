@@ -1,0 +1,19 @@
+{
+  "private": true,
+  "name": "@powerhousedao/ph-worker",
+  "description": "A Powerhouse Switchboard for one Cloudflare Durable Object",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YasielCabrera/powerhouse-rs.git"
+  },
+  "type": "module",
+  "exports": "./worker.js",
+  "files": [
+    "worker.js",
+    "ph_worker.wasm",
+    "quickjs.wasm",
+    "THIRD-PARTY-LICENSES.txt",
+    "powerhouse-LICENSE"
+  ]
+}

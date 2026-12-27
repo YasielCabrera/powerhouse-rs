@@ -79,6 +79,7 @@
     "build:workspace": "node scripts/verify.mjs build",
     "build:browser": "node crates/ph-connect-worker/js/build.mjs",
     "build:worker": "node crates/ph-worker/js/build.mjs",
+    "pack:worker": "node crates/ph-worker/js/pack.mjs",
     "test:models": "cargo build --locked -p ph-conformance --example model_driver && node contracts/models.mjs",
     "test:contracts": "npm run build:wasm && cargo build --locked -p ph-switchboard -p ph-conformance --bins --example model_driver --example operations_driver --example contract_peer --target-dir target && node contracts/qualify.mjs --port contracts/ports/rust.json --port contracts/ports/typescript.json",
     "contracts:pack": "node scripts/pack-contracts.mjs",
