@@ -1,0 +1,116 @@
+// The behavior that a Switchboard has on each host, as one list of tests with
+// only HTTP and WebSocket. The files of the folder `switchboards` have them.
+//   node interop/switchboards.mjs --kind native|worker [part of a name]
+//   PH_TOKEN=... node interop/switchboards.mjs --kind url --url http://...
+// Each file exports `tests`: a name, options and the test. The options are
+// - `own`: it needs a server of its own or a second account.
+// - `only` and `because`: the one host that it is for, and the difference.
+import assert from "node:assert/strict";
+import { globSync } from "node:fs";
+import { basename } from "node:path";
+import { parseArgs } from "node:util";
+import { fileURLToPath } from "node:url";
+import { SETTINGS, SECRETS } from "./switchboards/settings.mjs";
+import { allowed } from "./switchboards/differences.mjs";
+import { start } from "./target.mjs";
+
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    kind: { type: "string" },
+    url: { type: "string" },
+  },
+});
+const { kind, url } = values;
+const folder = fileURLToPath(new URL("switchboards/", import.meta.url));
+const failures = [];
+let [passed, skipped] = [0, 0];
+const began = performance.now();
+
+/** For a test that waits for something that never comes. */
+const LIMIT = 120_000;
+const within = (work) => {
+  let timer;
+  const late = new Promise((_, fail) => {
+    timer = setTimeout(() => fail(Error(`no end in ${LIMIT} ms`)), LIMIT);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+};
+
+const server = await start({
+  kind,
+  url,
+  token: process.env.PH_TOKEN,
+  settings: SETTINGS,
+  secrets: SECRETS,
+});
+const run = async (name, { only, because, own }, test) => {
+  // This counts for both hosts, so a wrong reason is never seen on only one.
+  if (only) {
+    assert(["native", "worker"].includes(only), `no host is ${only}`);
+    allowed(because);
+  }
+  if (positionals.length && !positionals.some((part) => name.includes(part)))
+    return;
+  const unable =
+    kind === "url" && own && "it needs more than this server and a token";
+  if (unable || (only && only !== kind)) {
+    skipped++;
+    return console.log(`skip ${name}: ${unable || because}`);
+  }
+  const others = [];
+  const context = {
+    kind,
+    server,
+    /** Another server of this kind, until the end of the test. */
+    async start(settings, options) {
+      const next = await start({
+        kind,
+        settings,
+        secrets: SECRETS,
+        ...options,
+      });
+      others.push(next);
+      return next;
+    },
+  };
+  const started = performance.now();
+  try {
+    await within(test(context));
+    passed++;
+    console.log(`ok   ${name} (${Math.round(performance.now() - started)} ms)`);
+  } catch (error) {
+    failures.push(name);
+    const logs = [server, ...others].map((s) => s.server?.log().slice(-3000));
+    console.log(`FAIL ${name}`, error, "\nThe servers wrote:", logs.join("\n"));
+  } finally {
+    await Promise.all(others.map((other) => other.close()));
+  }
+};
+try {
+  const files = globSync("*.test.mjs", { cwd: folder }).sort();
+  assert(files.length, "there are no tests");
+  // The tests of one file run in order. The files share the server.
+  await Promise.all(
+    files.map(async (file) => {
+      const { tests } = await import(`./switchboards/${file}`);
+      for (const [name, options, test] of tests)
+        await run(
+          `${basename(file, ".test.mjs")}: ${name}`,
+          options,
+          test,
+        ).catch((error) => {
+          failures.push(name);
+          console.log(`FAIL ${name}`, error);
+        });
+    }),
+  );
+} finally {
+  await server.close();
+}
+const seconds = ((performance.now() - began) / 1000).toFixed(1);
+console.log(
+  `${kind}: ${passed} passed, ${skipped} skipped, ${failures.length} failed in ${seconds} s`,
+);
+if (failures.length) throw Error(`Failed: ${failures.join(", ")}`);
+if (!passed) throw Error("No test has this name");

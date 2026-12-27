@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { check, finish, OPEN, renown, until } from "./harness.mjs";
-import { archive, script } from "./packed.mjs";
+import { archive } from "../../../interop/archive.mjs";
+import { script } from "./packed.mjs";
 
 const CODE = `
 export const Notes = () => ({

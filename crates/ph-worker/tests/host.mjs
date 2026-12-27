@@ -11,7 +11,6 @@ import { SCRIPT } from "../js/page.mjs";
 import {
   check,
   CREATE,
-  drive,
   finish,
   OPEN,
   PUBLIC,
@@ -151,7 +150,7 @@ await check(
     assert.equal(nobody.headers["x-forwarded-for"], undefined);
 
     // The settings decide about the address in the answers of the server.
-    const link = await host.json(`/d/${await drive(host)}`, {
+    const link = await host.json(`/d/${await host.drive()}`, {
       headers: {
         "x-forwarded-host": "evil.example",
         "x-forwarded-prefix": "/x",
@@ -161,34 +160,10 @@ await check(
   },
 );
 
-/** The status and the text for this path under another name of the server.
- * `fetch` does not send this header. */
-async function under(host, name, path) {
-  const headers = { host: name };
-  const [answer] = await once(
-    get(host.server.url + path, { headers }),
-    "response",
-    { signal: AbortSignal.timeout(20_000) },
-  );
-  let text = "";
-  for await (const block of answer) text += block;
-  return [answer.statusCode, text];
-}
 const guarded = {
   node: { examples: true },
   authorization: { admins: ["0x" + "1".repeat(40)] },
 };
-for (const settings of [OPEN, guarded])
-  await check("Only the public address is served", settings, async (host) => {
-    const { hostname } = new URL(PUBLIC);
-    assert.equal((await under(host, hostname, "/explorer"))[0], 200);
-    const [status, text] = await under(host, "evil.example", "/explorer");
-    assert.equal(status, 403);
-    assert.match(text, /HOST_NOT_ALLOWED/);
-    // Whoever watches the server cannot know its name.
-    assert.equal((await under(host, "evil.example", "/health"))[0], 200);
-  });
-
 await check(
   "The settings of a native server",
   JSON.parse(readFileSync(new URL("native.json", import.meta.url), "utf8")),
@@ -294,17 +269,6 @@ await check("Bodies are streams", OPEN, async (host) => {
   assert.equal(head.status, 200);
 });
 
-await check("A large body is refused", OPEN, async (host) => {
-  const send = (bytes) => {
-    const query = CREATE + " ".repeat(bytes);
-    const headers = { "content-type": "application/json" };
-    const body = JSON.stringify({ query });
-    return host.fetch("/graphql", { method: "POST", headers, body });
-  };
-  assert.equal((await send(3 * 2 ** 20)).status, 200);
-  assert.equal((await send(5 * 2 ** 20)).status, 413);
-});
-
 // The stack of the program is 1 MB, and a stack that is full ends the object.
 await check("A deep document is refused", OPEN, async (host) => {
   const { number } = await host.usage();
@@ -322,32 +286,6 @@ await check("A deep document is refused", OPEN, async (host) => {
       assert.match(await answer.text(), /QUERY_TOO_COMPLEX/);
     }
   assert.equal((await host.usage()).number, number, "the object ended");
-});
-
-await check("Two Workers keep a drive in sync", OPEN, async (office) => {
-  const parent = await drive(office);
-  const id = await office.create({ parent });
-  await office.edit(id, "From the office");
-  const url = office.server.url + "/graphql/r";
-  const settings = {
-    ...OPEN,
-    peers: [{ id: "office", url, drive: parent, intervalMs: 100 }],
-  };
-  await check("The Worker that follows", settings, async (home) => {
-    // Only the alarm brings its turn to ask.
-    const has = (host, name) => async () => {
-      const read = host.read(id).catch(() => undefined);
-      return (await read)?.name === name;
-    };
-    await until("the document", has(home, "From the office"));
-    await home.edit(id, "From home");
-    await until("the edit from home", has(office, "From home"));
-    await Promise.all([office.edit(id, "One"), home.edit(id, "Two")]);
-    await until("equal documents", async () => {
-      const all = await Promise.all([office.names(id), home.names(id)]);
-      return all[0].length === 4 && String(all[0]) === String(all[1]);
-    });
-  });
 });
 
 /** Whether the object can sleep. */
@@ -406,7 +344,7 @@ const quietAfterPeers = silent(async (url, requests) => {
   }));
   const settings = { ...OPEN, analytics: true, peers };
   await check("Peers that never answer", settings, async (host) => {
-    const parent = await drive(host);
+    const parent = await host.drive();
     await until("a request to each peer", () => requests() >= peers.length);
     await host.create({ parent });
     // The analytics follow the edit although the peers still wait.
@@ -427,24 +365,12 @@ const quietAfterPeers = silent(async (url, requests) => {
 await Promise.all([quietAfterStream, quietAfterPeers]);
 
 await renown(async (url, address, authorization) => {
+  // The policy is DOCUMENT_PERMISSIONS without a word in the settings.
   const settings = {
     node: { examples: true, renown: { source: "rest", url } },
-    authorization: { policy: "ADMIN_ONLY", admins: [address] },
+    authorization: { admins: [address] },
   };
-  await check("Sign-in", settings, async (host) => {
-    await assert.rejects(host.create());
-    const broken = { headers: { authorization: "Bearer broken" } };
-    await assert.rejects(host.create(broken), /401/);
-    const admin = { headers: { authorization } };
-    const id = await host.create(admin);
-    await host.edit(id, "By the administrator", admin);
-    assert.equal((await host.read(id, admin)).name, "By the administrator");
-    // The deployment decided nothing about rights that the caller names.
-    await assert.rejects(host.read(id));
-  });
-  // The policy is DOCUMENT_PERMISSIONS without a word in the settings.
-  const first = { node: { ...settings.node } };
-  await check("The first administrator", first, async (host) => {
+  await check("The first administrator", settings, async (host) => {
     assert.equal(await host.text("/health"), "OK");
     await host.create({ headers: { authorization } });
     // The store now names one, so the settings need not.

@@ -2,8 +2,7 @@
 //   node crates/ph-worker/js/build.mjs
 //   node crates/ph-worker/tests/edit.mjs [edits]
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
-import { check, finish, LATER, OPEN, part, rename } from "./harness.mjs";
+import { check, finish, OPEN, part } from "./harness.mjs";
 
 const EDITS = Number(process.argv[2] ?? 60);
 const timed = async (run) => {
@@ -65,16 +64,6 @@ await check("Create, edit and read a document", OPEN, async (host) => {
     `database: ${Math.round((end.database - start.database) / EDITS)} bytes for each edit`,
   ])
     console.log("     " + line);
-});
-
-await check("Jobs that nobody waits for", OPEN, async (host) => {
-  const id = await host.create();
-  const names = Array.from({ length: 20 }, (_, n) => `Later ${n}`);
-  for (const name of names)
-    await host.query(LATER, { id, actions: rename(name) });
-  // No other request comes, so nothing but the object itself can end them.
-  await delay(2000);
-  assert.deepEqual(await host.names(id), names);
 });
 
 await check("Edits at the same time", OPEN, async (host) => {

@@ -61,7 +61,8 @@ const main :Workerd.Worker = (
   for (const stream of [child.stdout, child.stderr])
     stream.on("data", (data) => {
       if (print) process.stderr.write(data);
-      else log += data;
+      // On Windows its lines end with two characters.
+      else log += String(data).replaceAll("\r\n", "\n");
     });
   const kill = () => child.kill("SIGKILL");
   process.once("exit", kill);

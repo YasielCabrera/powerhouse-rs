@@ -1,0 +1,33 @@
+// The settings of the server that all tests of the list share. The starter adds
+// the sign-in and the administrator.
+import { PUBLIC } from "../target.mjs";
+
+const core = { pieceName: "@powerhousedao/piece-core", pieceVersion: "1" };
+/** A workflow that a webhook starts. */
+const hook = (config) => ({
+  trigger: { id: "start", ...core, triggerName: "webhook", config },
+  steps: [
+    {
+      id: "pause",
+      key: "pause",
+      ...core,
+      actionName: "delay",
+      config: { amount: 1, unit: "seconds" },
+    },
+  ],
+  edges: [{ id: "1", from: "start", to: "pause", port: "next" }],
+});
+
+export const SECRETS = {
+  PH_WORKFLOWS_SECRETS_MASTER_KEY: "7".repeat(64),
+  PH_ATTACHMENT_URL_SIGNING_SECRET: "example-attachment-key-for-test-only",
+};
+export const SETTINGS = {
+  node: { examples: true },
+  // A Worker takes the name from the public address.
+  server: { modelGraphs: true, allowedHosts: [new URL(PUBLIC).hostname] },
+  authorization: { policy: "DOCUMENT_PERMISSIONS" },
+  workflows: [
+    { id: "hook", definition: hook({ scheme: "none", dedupeField: "id" }) },
+  ],
+};

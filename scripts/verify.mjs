@@ -369,7 +369,7 @@ if (hosts) {
     "5",
   );
   const files = globSync([
-    "interop/*.test.ts",
+    "interop/*.test.{ts,mjs}",
     "crates/ph-*/js/*.test.mjs",
     "crates/ph-*/tests/*.test.mjs",
     "scripts/load/*.test.mjs",
@@ -413,6 +413,8 @@ if (hosts) {
     "target/conformance/paged",
     "--paged",
   );
+  // Not beside the other steps, because some of them build the server again.
+  play("Behavior of a Switchboard", "switchboards.mjs", "--kind", "native");
 }
 if (pg && !ignored) {
   cargo(
@@ -478,7 +480,6 @@ if (profiles.has("interop")) {
     "request-peer.ts",
     "serve-peer.ts",
     "replaced.ts",
-    "attachments.ts",
     "processor-reach.mjs",
     "platform.mjs",
     "document-drive.mjs",
@@ -627,6 +628,8 @@ if (cell) {
     lane = "worker " + file;
     js(name, `crates/ph-worker/tests/${file}.mjs`, ...args);
   }
+  lane = "worker switchboards";
+  play("Behavior of the Worker", "switchboards.mjs", "--kind", "worker");
 }
 if (profiles.has("browser")) {
   lane = BUILD;

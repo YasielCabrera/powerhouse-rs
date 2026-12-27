@@ -8,7 +8,7 @@ import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { createClient as eventStreams } from "graphql-sse";
 import { createClient as webSockets } from "graphql-ws";
-import { check as checked, drive, finish, OPEN, until } from "./harness.mjs";
+import { check as checked, finish, OPEN, until } from "./harness.mjs";
 
 process.setMaxListeners(30);
 const only = process.argv[2];
@@ -350,7 +350,7 @@ check("Jobs and processors after a restart", OPEN, async (host) => {
     ),
   ]);
   await started(host);
-  const parent = await drive(host);
+  const parent = await host.drive();
   const id = await host.create({ parent });
   const both = async (name, count) => {
     await host.edit(id, name);
