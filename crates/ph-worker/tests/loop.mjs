@@ -17,7 +17,6 @@ const POISON = "Ends the program";
 const CRASHES = `{ inspection { crashes {
   careful starts setAside { kind name documentId reason }
 } } }`;
-const starts = (host) => host.server.log().split("start\n").length - 1;
 
 await renown(async (url, address, authorization) => {
   const settings = {
@@ -34,16 +33,14 @@ await renown(async (url, address, authorization) => {
       id: bad,
       actions: rename(POISON),
     });
-    await until("the job", () => /disk is busy/.test(host.server.log()));
+    await until("the job", () => host.count(/disk is busy/));
     delete host.secrets.TEST_BUSY;
     await host.restart();
     // Nothing opens the object after a kill if no alarm is set. This request
     // does, and the alarm does everything after it.
     assert.equal((await host.fetch("/ready")).status, 503);
-    await until("the end of the loop", () =>
-      /set aside/.test(host.server.log()),
-    );
-    const ended = host.server.log().split("The server ended: ").length - 1;
+    await until("the end of the loop", () => host.count(/set aside/));
+    const ended = host.count(/^The server ended: /);
     assert(ended <= 5, `the job began ${ended} times`);
     const status = `query ($job: String!) {
     jobStatus(jobId: $job) { status error }
@@ -62,7 +59,7 @@ await renown(async (url, address, authorization) => {
     assert.match(aside.reason, /unreachable|RuntimeError/);
     const ready = async () => !(await host.text("/ready")).includes("careful");
     await until("the end of the careful mode", ready);
-    return `${ended} ends, ${starts(host)} starts`;
+    return `${ended} ends, ${host.count("start")} starts`;
   });
 
   const duties = ["trap", "fill"].map((name) =>
@@ -75,12 +72,11 @@ await renown(async (url, address, authorization) => {
         host.secrets.TEST_ALARM = "1000";
         await host.restart();
         const id = await host.create().catch(() => undefined);
-        const log = () => host.server.log();
-        await until("the end of the loop", () => /set aside/.test(log()));
-        const runs = () => log().split(`${name} ran\n`).length - 1;
+        await until("the end of the loop", () => host.count(/set aside/));
+        const runs = () => host.count(`${name} ran`);
         const before = runs();
         assert(before <= 5, `the duty ran ${before} times`);
-        await until("the other duty", () => /often ran/.test(log()));
+        await until("the other duty", () => host.count("often ran"));
         await host.edit(id ?? (await host.create()), "Works");
         const { crashes } = (await host.query(CRASHES)).inspection;
         assert.equal(crashes.setAside[0].name, `test/${name}`);

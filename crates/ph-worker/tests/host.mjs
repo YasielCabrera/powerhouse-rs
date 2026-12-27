@@ -101,7 +101,7 @@ for (const [name, path] of [
     const { errors } = await answer.json();
     assert.equal(errors[0].extensions.code, "SERVER_RESTARTED");
     // The reason is in the log of the operator, and not in the answer.
-    assert.match(host.server.log(), /The server ended: /);
+    assert.equal(host.count(/^The server ended: /), 1);
     assert.doesNotMatch(JSON.stringify(errors), /panic|unreachable|test/);
     await within(1000, waits.end, "The end of an open stream");
 
@@ -169,10 +169,13 @@ await check(
   JSON.parse(readFileSync(new URL("native.json", import.meta.url), "utf8")),
   async (host) => {
     assert.equal(await host.text("/health"), "OK");
-    const log = host.server.log();
-    const warnings = log.matchAll(/WARN .*?(\S+) has no effect in a Worker: /g);
+    const warnings = host.entries().filter(({ level }) => level === "warn");
+    const ignored = / has no effect in a Worker: /;
     assert.deepEqual(
-      [...warnings].map(([, name]) => name),
+      warnings
+        .map(({ message }) => message.split(ignored))
+        .filter(({ length }) => length === 2)
+        .map(([name]) => name),
       [
         "extensionDatabase",
         "extensionDatabases",
@@ -466,8 +469,10 @@ for (const [name, settings, secrets, reason] of [
       const answer = await host.fetch("/health");
       assert.equal(answer.status, 503);
       const log = host.server.log();
-      assert.match(log, /The server did not start: /);
-      assert.match(log, reason);
+      const [{ message }] = host.entries().filter(({ message }) => {
+        return message.startsWith("The server did not start: ");
+      });
+      assert.match(message, reason);
       const refused = await answer.text();
       assert.match(refused, /SERVER_NOT_STARTED/);
       assert.doesNotMatch(log + refused, /a-secret-text/);

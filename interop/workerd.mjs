@@ -112,3 +112,22 @@ const main :Workerd.Worker = (
     },
   };
 }
+
+/**
+ * The entries of a log. The server writes each as one JSON object. A line of a
+ * test or of the runtime is plain text, and becomes an entry with this message.
+ */
+export function entries(log) {
+  return log
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      try {
+        const entry = JSON.parse(line);
+        if (typeof entry?.message === "string") return entry;
+      } catch {
+        // It is plain text.
+      }
+      return { message: line };
+    });
+}

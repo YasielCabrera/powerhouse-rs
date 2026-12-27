@@ -15,12 +15,11 @@ import {
   until,
 } from "./harness.mjs";
 
-const count = (host, line) => host.server.log().split(`${line}\n`).length - 1;
 /** Waits for the alarm without a request, and until its work is done. */
 const alarm = (host, more = 1) => {
-  const before = count(host, "alarm ended");
+  const before = host.count("alarm ended");
   return until("the end of an alarm", () => {
-    return count(host, "alarm ended") >= before + more;
+    return host.count("alarm ended") >= before + more;
   });
 };
 
@@ -62,9 +61,9 @@ const jobs = check(
       // The alarm opens the object, which begins with the jobs. Each time the
       // end comes at another place.
       const line = kill % 2 ? "alarm began" : "start";
-      await until(line, () => count(host, line));
+      await until(line, () => host.count(line));
       await delay(kill * 10);
-      assert.equal(count(host, "alarm ended"), 0, "the alarm was too quick");
+      assert.equal(host.count("alarm ended"), 0, "the alarm was too quick");
       await host.server.stop();
     }
     assert(left[0], "all jobs ended before each kill");
@@ -91,21 +90,21 @@ const steps = [false, true].map((kill) =>
       await host.restart();
       await host.create();
       const started = performance.now();
-      await until("the step", () => count(host, "step began"));
+      await until("the step", () => host.count("step began"));
       if (kill) {
-        await until("a pause", () => count(host, "often ran") > 1);
+        await until("a pause", () => host.count("often ran") > 1);
         await host.restart();
       }
-      await until("the end of the step", () => count(host, "step ended"));
+      await until("the end of the step", () => host.count("step ended"));
       const time = performance.now() - started;
       assert(time > 4500, `it ended after ${time} ms`);
       // A kill in the middle of an alarm moves everything to the next one, and
       // then the step can end first.
       if (kill)
-        await until("the other duty", () => count(host, "often ran") >= 3);
+        await until("the other duty", () => host.count("often ran") >= 3);
       // One that always fails holds up nobody, and does not run all the time.
       const [often, broken] = ["often ran", "broken ran"].map((line) =>
-        count(host, line),
+        host.count(line),
       );
       assert(often >= 3, `the other duty ran ${often} times`);
       assert(broken <= 2, `the broken duty ran ${broken} times`);
@@ -149,7 +148,7 @@ const mutation = check("An edit with a slow body", OPEN, async (host) => {
   const id = await host.create();
   const variables = { id, actions: rename("Slow") };
   const body = JSON.stringify({ query: LATER, variables });
-  const before = () => count(host, "alarm set");
+  const before = () => host.count("alarm set");
   const [status, alarms] = await slowly(host, "/graphql", body, before);
   assert.equal(status, 200);
   assert(before() > alarms, "the commit set no alarm");
@@ -184,14 +183,14 @@ const hook = renown(async (url, address, authorization) => {
     );
     // The link has the public address, and this test asks the server directly.
     const path = new URL(workflowRuntime.webhookEndpoint.url).pathname;
-    const before = () => count(host, "alarm set");
+    const before = () => host.count("alarm set");
     const [status, alarms] = await slowly(host, path, '{"a":1}', before);
     assert.equal(status, 202);
     assert(before() > alarms, "the webhook set no alarm");
     // A run that is not at rest belongs to the old server for a minute.
-    await until("the pause of the run", () => count(host, "run waits"));
+    await until("the pause of the run", () => host.count("run waits"));
     await host.restart();
-    await until("the end of the run", () => count(host, "run ended"));
+    await until("the end of the run", () => host.count("run ended"));
     const { runs } = (await query("runs { status startedAt endedAt }"))
       .workflowRuntime;
     assert.deepEqual(
@@ -239,7 +238,7 @@ const push = check("A push with a slow body", OPEN, async (office) => {
   let alarms;
   await behind(
     () => office.server.url,
-    () => (alarms = count(office, "alarm set")),
+    () => (alarms = office.count("alarm set")),
     async (proxy, seen) => {
       const url = `${proxy}/graphql/r`;
       const settings = {
@@ -256,7 +255,7 @@ const push = check("A push with a slow body", OPEN, async (office) => {
         await home.server.stop();
       });
       assert(seen.every((status) => status === 200));
-      assert(count(office, "alarm set") > alarms, "the push set no alarm");
+      assert(office.count("alarm set") > alarms, "the push set no alarm");
       await until("the edit", async () => (await office.names(id)).length);
       assert.deepEqual(await office.names(id), ["From home"]);
     },
@@ -270,15 +269,15 @@ const refused = check(
     host.secrets.TEST_DUTIES = "step";
     await host.restart();
     await host.create();
-    await until("the step", () => count(host, "step began"));
+    await until("the step", () => host.count("step began"));
     const key = host.secrets.PH_RENOWN_PRIVATE_KEY;
     host.secrets.PH_RENOWN_PRIVATE_KEY = "broken";
     await host.restart();
-    const failed = () => host.server.log().split("did not start: ").length - 1;
+    const failed = () => host.count(/^The server did not start: /);
     await until("two starts", () => failed() > 1);
     host.secrets.PH_RENOWN_PRIVATE_KEY = key;
     await host.restart();
-    await until("the end of the step", () => count(host, "step ended"));
+    await until("the end of the step", () => host.count("step ended"));
   },
 );
 

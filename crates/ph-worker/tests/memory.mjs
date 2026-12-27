@@ -125,7 +125,8 @@ const many = check("Many requests at once", OPEN, async (host) => {
   return notes.join(", ");
 });
 
-const renewed = check("The object gives memory back", OPEN, async (host) => {
+const TOKEN = "token-of-this-test-".padEnd(40, "x");
+const renew = async (host) => {
   const id = await host.create();
   await host.edit(id, "x".repeat(3 * MB));
   const { number } = await host.usage();
@@ -168,6 +169,13 @@ const renewed = check("The object gives memory back", OPEN, async (host) => {
   assert.match(log, /The server starts again, because it holds \d+ MB/);
   // This is no crash.
   assert(!log.includes("The server ended"), log);
+  const headers = { authorization: `Bearer ${TOKEN}` };
+  const metrics = await (await host.fetch("/metrics", { headers })).text();
+  assert.match(metrics, /^powerhouse_memory_restarts_total 1\.0$/m);
+  assert.match(metrics, /^powerhouse_careful 0\.0$/m);
+};
+const renewed = check("The object gives memory back", OPEN, renew, {
+  PH_METRICS_TOKEN: TOKEN,
 });
 
 await Promise.all([largest, many, renewed]);

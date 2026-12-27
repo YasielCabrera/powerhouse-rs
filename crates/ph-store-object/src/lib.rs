@@ -40,6 +40,8 @@ extern "C" {
         text: &str,
         params: &Array,
     ) -> std::result::Result<SqlStorageCursor, JsValue>;
+    #[wasm_bindgen(method, getter, js_name = databaseSize)]
+    fn database_size(this: &SqlStorage) -> f64;
 
     type SqlStorageCursor;
     #[wasm_bindgen(method, catch)]
@@ -89,6 +91,10 @@ impl ObjectDatabase {
             read: AtomicU64::new(0),
             written: AtomicU64::new(0),
         }
+    }
+    /// The bytes of the database, which the platform limits.
+    pub fn size(&self) -> u64 {
+        self.sql.database_size() as u64
     }
     /// All rows since the store was opened.
     pub fn rows(&self) -> Rows {

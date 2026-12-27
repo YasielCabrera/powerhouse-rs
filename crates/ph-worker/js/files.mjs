@@ -3,6 +3,8 @@
 // holds more than one part of a file. The files of packages are small, and the
 // object reads and writes them whole.
 
+import * as log from "./log.mjs";
+
 /** The smallest part that R2 takes, for a file without a known size. */
 const PART = 5 * 1024 * 1024;
 /** So many of them move at once. Their parts are in the 128 MB of the isolate,
@@ -167,7 +169,7 @@ async function store(files, body, order, moves) {
       if (stored) await work();
     } catch (error) {
       stored = false;
-      console.error(`The bucket did not take a file: ${error?.message}`);
+      log.error(`The bucket did not take a file: ${error?.message}`);
       await upload.abort();
     }
   };

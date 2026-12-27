@@ -94,6 +94,8 @@ mod platform {
         /// Between an alarm and the end of its work.
         working: AtomicBool,
         orders: AtomicU64,
+        /// How late the last alarm came, in milliseconds.
+        delay: AtomicU64,
     }
     impl Timer {
         /// `at` is the alarm that the object has now.
@@ -104,6 +106,7 @@ mod platform {
                 at: AtomicU64::new(at.unwrap_or_default() as u64),
                 working: AtomicBool::new(false),
                 orders: AtomicU64::new(0),
+                delay: AtomicU64::new(0),
             })
         }
         /// The changes of the alarm. Each costs a written row.
@@ -132,8 +135,19 @@ mod platform {
             let working = self.working.load(Relaxed);
             self.give(at_commit(self.set(), working, now()));
         }
-        /// The platform forgets an alarm when it comes.
-        pub fn came(&self) {
+        pub fn delay(&self) -> u64 {
+            self.delay.load(Relaxed)
+        }
+        /// An earlier program saw this delay.
+        pub fn restore_delay(&self, delay: u64) {
+            self.delay.store(delay, Relaxed);
+        }
+        /// The platform forgets an alarm when it comes. `planned` is the time
+        /// that it had, if the platform tells it.
+        pub fn came(&self, planned: Option<f64>) {
+            if let Some(at) = planned.map(|at| at as u64).or_else(|| self.set()) {
+                self.restore_delay(now().saturating_sub(at));
+            }
             self.working.store(true, Relaxed);
             self.give(at_alarm(now()));
         }

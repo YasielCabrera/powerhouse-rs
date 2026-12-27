@@ -40,11 +40,10 @@ ph-packages = { path = "../ph-packages", features = ["quickjs"] }
 ph-runtime = { path = "../ph-runtime", default-features = false }
 ph-store-object = { path = "../ph-store-object" }
 ph-switchboard = { path = "../ph-switchboard", default-features = false }
+ph-wire = { path = "../ph-wire" }
 send_wrapper = { version = "0.6", features = ["futures"] }
 tower = { version = "0.5", features = ["util"] }
 uuid.workspace = true
-# The workspace asks for a filter that reads the environment.
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 wasm-streams = "0.5"

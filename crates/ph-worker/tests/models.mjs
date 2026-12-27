@@ -223,7 +223,7 @@ await check("A model that needs Node", without, async (host) => {
   const ready = await host.fetch("/ready");
   assert.equal(ready.status, 200);
   assert.match(await ready.text(), /the package test\/careless is set aside/);
-  assert.match(host.server.log(), /test\/careless need Node.*QuickJS/);
+  assert(host.count(/test\/careless need Node.*QuickJS/));
   assert.equal((await host.read(id)).text, "");
   await assert.rejects(send(host, id, action("SET_TEXT", { text: "a" })));
   await create(host, "lab/sprint");

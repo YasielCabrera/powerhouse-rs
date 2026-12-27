@@ -114,6 +114,7 @@ The Worker reads these bindings:
 | `PH_WORKFLOWS_SECRETS_MASTER_KEY` | Secret | Required if the server runs [workflows](#workflows). The key of their vault |
 | `PH_ACCOUNT_CREDENTIAL` | Secret | Optional. The signed credential of the account of the server, as JSON |
 | `PH_ATTACHMENTS` | R2 bucket | Optional. The bucket for the [attachments](#attachments) and the [packages](#install-a-package). Without it, the server has no attachment routes and takes no packages, and its log has a warning |
+| `SENTRY_DSN` | Secret | Optional. Turns on [error reports](#logs-metrics-traces-and-error-reports). The other [variables of the telemetry](operations.md#metrics-traces-and-error-reports) can be text bindings |
 | `PH_SWITCHBOARD_NAME` | Text | Optional. The name of the object. The default is `switchboard`. **Another name is another, empty server** |
 
 Every other secret has the name of the [environment variable](settings.md#environment-variables) that the settings ask for. A secret in `PH_CONFIG` would be readable for everybody who can see the deployment.
@@ -263,6 +264,48 @@ An object has one alarm. The platform wakes the object at its time, also after t
 - **The tools only read until you set `mcp.allowWrites` to `true`**, because a Worker always has a public address. The variable `PH_MCP_ALLOW_WRITES` has no effect here. Each caller still needs the permission for the document. `"mcp": false` turns the endpoint off.
 - `addRemoteDrive` connects a drive of another server, also after the next start. The alarm wakes the object for each exchange with that server. With the policy `OPEN`, nobody can use this tool here.
 - `fireWorkflow` waits for the end of the run, but not longer than [`server.requestSeconds`](settings.md#server) permits. The object stays awake for that time.
+
+### Logs, metrics, traces and error reports
+
+**The log has one JSON object in each line**, so Workers Logs and `wrangler tail` can filter by its fields:
+
+```json
+{"level":"info","message":"POST /graphql 200","method":"POST","ms":12,"route":"/graphql","status":200,"target":"ph_worker::request"}
+```
+
+- `level`, `target` and `message` are in each entry. `target` is the part of the server that wrote it.
+- **Each request has one line** with the target `ph_worker::request`. The object writes it. For the bytes of a file, and for a request without an answer from the object, the Worker in front writes it. `ms` is the time until the answer began, and the clock of the platform stands still while code runs.
+- `route` is the pattern of the route and never the path, because the path of a webhook is a secret. No entry has a header, a query or a token.
+
+**`/metrics` works as on [a native server](operations.md#scrape-the-metrics)**, for an administrator or with the token of `PH_METRICS_TOKEN`. An object starts after each sleep, so it keeps its counters in the database. It writes them at the first work after a start, once a minute while it works, and one second after the last work. An object that works every few seconds waits five seconds instead, so that not each request costs a row. A write is one row.
+
+- **An object that is killed loses the counts of the last minute at most.** The documents are safe.
+- Each question wakes the object. If a scraper asks more often than every 10 seconds, the object never sleeps.
+- `server.metricsAddress` is refused, because a Worker has only one address.
+
+These values exist only here:
+
+| Name | Value |
+| --- | --- |
+| `powerhouse_database_size_bytes`, `powerhouse_database_limit_bytes` | The size of the database, and the 10 GB that the platform allows |
+| `powerhouse_database_rows_written_total` | The rows that the platform charges for, with the changes of the alarm |
+| `powerhouse_starts_total` | Starts of the server, also after each sleep |
+| `powerhouse_memory_restarts_total` | The starts among them because the object [held too much memory](#memory) |
+| `powerhouse_alarm_delay_seconds` | How late the last alarm came |
+| `powerhouse_careful` | 1 while the server is [careful](#work-that-ends-the-server) |
+
+**From 7 GB on, `/ready` has a line about the size of the database**, and still answers 200. A full database takes no more edits.
+
+**Metrics and traces go to an OpenTelemetry collector** if `telemetry` is in the settings, and error reports go to Sentry if `SENTRY_DSN` is set. They have the [settings and the content](operations.md#metrics-traces-and-error-reports) of a native server, with these differences:
+
+- The server sends them as JSON over HTTPS. After the first work it sends at once, then in the interval of `telemetry.intervalMs`, and one to five seconds after the last work. An object that nobody uses sends nothing and sleeps.
+- **Metrics have delta temporality**: each export has only what happened since the last one. A collector for Prometheus needs the processor `deltatocumulative`.
+- The numbers of the table above are gauges there, with the same names but without `_total`.
+- A collector that does not answer costs a warning in the log. The data waits in the memory for the next export, and gets lost if the object sleeps before.
+- The report about a panic leaves with the next start. It has the place in the source and never the text. A start that fails is only in the log.
+- Store the DSN with `npx wrangler secret put SENTRY_DSN`.
+
+The memory telemetry of the inspector is refused, because a program cannot see the memory of its isolate. The dashboard of the platform shows it.
 
 ### Work that ends the server
 
@@ -423,7 +466,7 @@ A package that cannot start does not stop the server or other packages. **`/read
 ## What does not work yet
 
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
-- The Connect site, metrics at an address of their own, traces and error reports.
+- The Connect site.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
 - Code of packages that needs Node or [tables](packages.md#store-tables), plugins, and models that cannot run in QuickJS.
 - Commands of `ph-rs` that open a data directory, and with them `ph-rs backup`. A native server can take over the store of a Worker, because [`ph-rs restore`](operations.md#backup-and-recovery-drill) reads the exported database.
@@ -497,6 +540,7 @@ The other tests look inside the object:
 - [push.mjs](../crates/ph-worker/tests/push.mjs) sends a large push from a TypeScript peer, ends the object in the middle of it and after its answer, and sends ten large pushes at once. Give it the number of edits and the size of each one for more than its 3 MB.
 - [memory.mjs](../crates/ph-worker/tests/memory.mjs) sends the largest edits that are allowed, larger ones, and many at once. The program must stay below 90 MB. It also checks that a full object starts again, but not under an open WebSocket or an answer that a client reads slowly.
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
+- [telemetry.mjs](../crates/ph-worker/tests/telemetry.mjs) reads each line of the log, compares the counters after a sleep and an end, and sends metrics, traces and one report about a panic to a server on the same computer. The object still sleeps.
 - [purge.mjs](../crates/ph-worker/tests/purge.mjs) erases a document with 20,000 operations, and kills the process three times in the middle of a page. Nobody sees the document in between.
 - [host.mjs](../crates/ph-worker/tests/host.mjs) checks two objects in one isolate, errors that end the object, headers that a caller invents, the settings of a native server, a start without a key or an administrator, the page that this gives, streams, and peers that never answer.
 - [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server.
