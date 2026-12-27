@@ -741,6 +741,7 @@ The app stays small for these reasons. Keep them in mind when you write an edito
 - **The Node process of a JavaScript package** starts only when a profile has such a package. It ends after a minute without a call, and the next call starts it again, which takes a part of a second. The new process accepts only the files that the app started with, so restart the app after an update of a package. To keep the process, set `idle` to `None` in the `runtime.loader.node` of your `Desktop`.
 - **The web view of a React editor** exists only while its document is open. An app without such an editor never starts a web engine.
 - **The fonts of the computer** are read only for a writing system that Inter does not have.
+- **The program has no driver for PostgreSQL.** An app of your own that keeps its store there turns on the feature `postgres` of `ph-desktop`.
 - **The program exports no functions.** The linker of macOS otherwise keeps the names of all of them, which are 4 MB here. An app of your own gets this with the same [build script](../crates/ph-desktop/build.rs).
 
 On Ubuntu 24.04 (arm64, one run on a hosted computer, without a graphics card and with a display of one pixel per point) the same command gave 34.5 MB for the program, 54 MB of memory after the start, 110 MB with the large drive and also after the scroll, and 1.6 ms for a frame of the scroll. That was before the sign-in with Renown and the inspector. The command is written for Windows too, but nobody has run it there yet.
