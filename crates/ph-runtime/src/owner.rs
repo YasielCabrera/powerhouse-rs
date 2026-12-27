@@ -14,8 +14,8 @@ use anyhow::{Context, bail, ensure};
 use async_trait::async_trait;
 use ph_sdk::CancellationToken;
 use ph_store::{
-    AtOnce, Commit, Deleted, Entry, Event, Keys, Lease, Receipt, Record, Result, Snapshot, Store,
-    StoreError, Stream, Visitor,
+    AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Lease, Receipt, Record, Result,
+    Store, StoreError, Stream, Visitor,
 };
 use std::{
     sync::{
@@ -733,10 +733,10 @@ impl Store for GuardedStore {
     async fn now_ms(&self) -> Result<u64> {
         self.backend.now_ms().await
     }
-    async fn export(&self) -> Result<Snapshot> {
-        self.backend.export().await
+    async fn begin_export(&self) -> Result<Box<dyn Export + '_>> {
+        self.backend.begin_export().await
     }
-    async fn restore(&self, _: Snapshot) -> Result<()> {
+    async fn begin_import(&self) -> Result<Box<dyn Import + '_>> {
         Err(StoreError::Invalid(
             "restore requires an empty, offline database".into(),
         ))

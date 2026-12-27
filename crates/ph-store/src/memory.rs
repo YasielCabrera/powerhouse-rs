@@ -1,5 +1,6 @@
 use super::*;
-use serde_json::value::{RawValue, to_raw_value};
+use crate::transfer::{Checks, Line, Text, parts};
+use serde_json::value::to_raw_value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Excluded, Unbounded},
@@ -13,7 +14,7 @@ type EventLog = BTreeMap<u64, Arc<Row>>;
 /// the history need more than three times the memory.
 pub(crate) struct Cell {
     pub revision: u64,
-    pub value: Option<Box<RawValue>>,
+    pub value: Option<Text>,
 }
 impl Cell {
     fn new(revision: u64, value: Option<Value>) -> Result<Self> {
@@ -43,26 +44,11 @@ fn entries(cells: Vec<(String, Arc<Cell>)>) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 /// An event with its payload as JSON text, see `Cell`.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Row {
-    pub ordinal: u64,
-    pub stream: Stream,
-    index: u64,
-    operation_id: String,
-    payload: Box<RawValue>,
-    source_peer: Option<String>,
-}
+pub(crate) type Row = Event<Text>;
 impl Row {
     fn new(event: Event) -> Result<Self> {
-        Ok(Self {
-            ordinal: event.ordinal,
-            stream: event.stream,
-            index: event.index,
-            operation_id: event.operation_id,
-            payload: to_raw_value(&event.payload).map_err(text)?,
-            source_peer: event.source_peer,
-        })
+        let payload = to_raw_value(&event.payload).map_err(text)?;
+        Ok(event.with(payload))
     }
     fn event(&self) -> Result<Event> {
         Ok(Event {
@@ -113,6 +99,16 @@ impl Data {
             .or_default()
             .insert(row.ordinal, row.clone());
         self.events.insert(row.ordinal, row);
+    }
+
+    fn forget(&mut self, ns: &str, key: &str) {
+        if let Some(keys) = self.records.get_mut(ns) {
+            keys.remove(key);
+            // A store without records counts as empty.
+            if keys.is_empty() {
+                self.records.remove(ns);
+            }
+        }
     }
 
     fn purge(&mut self, id: String) {
@@ -415,37 +411,95 @@ impl Store for MemoryStore {
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
         Ok(self.decide(batch)?.0)
     }
-    async fn export(&self) -> Result<Snapshot> {
+    /// The rows of this moment. The export shares them with the store.
+    async fn begin_export(&self) -> Result<Box<dyn Export + '_>> {
         let data = self.read()?;
-        Ok(Snapshot {
-            version: SNAPSHOT_VERSION,
-            head: data.head,
-            records: data
-                .records
-                .iter()
-                .flat_map(|(ns, keys)| {
-                    keys.iter().map(move |(key, cell)| {
-                        Ok(StoredRecord {
-                            namespace: ns.clone(),
-                            key: key.clone(),
-                            revision: cell.revision,
-                            value: cell.value()?,
-                        })
-                    })
-                })
-                .collect::<Result<_>>()?,
-            events: data
-                .events
-                .values()
-                .map(|row| row.event())
-                .collect::<Result<_>>()?,
-            purged: data.purged.iter().cloned().collect(),
-        })
+        let mut lines = Vec::new();
+        lines.extend(data.events.values().cloned().map(Shared::Event));
+        for (namespace, keys) in &data.records {
+            lines.extend(
+                keys.iter().map(|(key, cell)| {
+                    Shared::Record(namespace.clone(), key.clone(), cell.clone())
+                }),
+            );
+        }
+        lines.extend(data.purged.iter().cloned().map(Shared::Purged));
+        let (store, purged) = (self.clone(), data.purged.len());
+        let changed = move || Ok(store.read()?.purged.len() != purged);
+        Ok(Box::new(parts(lines, data.head, changed)))
     }
+    async fn begin_import(&self) -> Result<Box<dyn Import + '_>> {
+        Ok(Box::new(self.importing()?))
+    }
+}
 
-    async fn restore(&self, mut snapshot: Snapshot) -> Result<()> {
-        snapshot.prepare_restore()?;
-        self.install(snapshot)
+/// A line of an export.
+enum Shared {
+    Event(Arc<Row>),
+    Record(String, String, Arc<Cell>),
+    Purged(String),
+}
+impl From<Shared> for Line {
+    fn from(line: Shared) -> Self {
+        match line {
+            Shared::Event(row) => Self::Event(Row::clone(&row)),
+            Shared::Record(namespace, key, cell) => Self::Record(StoredRecord {
+                namespace,
+                key,
+                revision: cell.revision,
+                value: cell.value.clone(),
+            }),
+            Shared::Purged(id) => Self::Purged(id),
+        }
+    }
+}
+
+/// Nobody sees the data before the end.
+pub(crate) struct Importing {
+    target: MemoryStore,
+    data: Data,
+    checks: Checks,
+}
+#[async_trait]
+impl Import for Importing {
+    async fn add(&mut self, lines: Vec<Line>) -> Result<()> {
+        let data = &mut self.data;
+        for mut line in lines {
+            self.checks.line(&mut line)?;
+            match line {
+                Line::Event(event) => {
+                    if data.purged.contains(&event.stream.document_id) {
+                        return Err(StoreError::Purged(event.stream.document_id));
+                    }
+                    let next = data.streams.get(&event.stream).map_or(0, Vec::len);
+                    if event.index != next as u64 {
+                        let text = "non-contiguous stream index";
+                        return Err(StoreError::Invalid(text.into()));
+                    }
+                    data.append(Arc::new(event));
+                }
+                Line::Record(StoredRecord {
+                    namespace,
+                    key,
+                    revision,
+                    value,
+                }) => {
+                    let keys = data.records.entry(namespace).or_default();
+                    keys.insert(key, Arc::new(Cell { revision, value }));
+                }
+                Line::Forgotten { namespace, key } => data.forget(&namespace, &key),
+                Line::Purged(id) => data.purge(id),
+            }
+        }
+        Ok(())
+    }
+    async fn finish(mut self: Box<Self>, head: u64) -> Result<()> {
+        self.checks.end(head)?;
+        self.data.head = head;
+        let mut data = self.target.write()?;
+        MemoryStore::empty(&data)?;
+        *data = self.data;
+        Ok(())
     }
 }
 impl MemoryStore {
@@ -472,12 +526,24 @@ impl MemoryStore {
             restored.append(Arc::new(Row::new(event)?));
         }
         let mut data = self.write()?;
+        Self::empty(&data)?;
+        *data = restored;
+        Ok(())
+    }
+    pub(crate) fn importing(&self) -> Result<Importing> {
+        Self::empty(&*self.read()?)?;
+        Ok(Importing {
+            target: self.clone(),
+            data: Data::default(),
+            checks: Checks::default(),
+        })
+    }
+    fn empty(data: &Data) -> Result<()> {
         if data.head != 0 || !data.records.is_empty() || !data.purged.is_empty() {
             return Err(StoreError::Conflict(
                 "restore requires an empty store".into(),
             ));
         }
-        *data = restored;
         Ok(())
     }
 }
@@ -513,13 +579,7 @@ fn apply(data: &mut Data, change: &Change) {
             .insert(key.clone(), record.clone());
     }
     for (ns, key) in &change.forgotten {
-        if let Some(keys) = data.records.get_mut(ns) {
-            keys.remove(key);
-            // A store without records counts as empty.
-            if keys.is_empty() {
-                data.records.remove(ns);
-            }
-        }
+        data.forget(ns, key);
     }
     for row in &change.events {
         data.append(row.clone());
@@ -597,8 +657,10 @@ impl MemoryStore {
     pub(crate) fn fork(&self) -> Result<Self> {
         Ok(Self(Arc::new(RwLock::new(self.read()?.clone()))))
     }
-    pub(crate) fn is_empty(&self) -> Result<bool> {
-        let data = self.read()?;
-        Ok(data.head == 0 && data.records.is_empty() && data.purged.is_empty())
+    /// Take the contents of another store, and share its rows.
+    pub(crate) fn adopt(&self, other: &Self) -> Result<()> {
+        let data = other.read()?.clone();
+        *self.write()? = data;
+        Ok(())
     }
 }

@@ -6,11 +6,13 @@
 //! Every read gives the last durable state, and no commit returns before its
 //! write. Only `Store::ahead` shows the state with the waiting commits.
 use crate::{
-    Commit, Deleted, Entry, Event, Keys, MemoryStore, Receipt, Record, Result, Snapshot, Store,
-    StoreError, StoredRecord, Stream, Visitor, memory::Change,
+    Commit, Deleted, Entry, Event, Export, Import, Keys, MemoryStore, Receipt, Record, Result,
+    Snapshot, Store, StoreError, StoredRecord, Stream, Visitor,
+    memory::{self, Change},
+    transfer::Line,
 };
 use async_trait::async_trait;
-use futures::lock::Mutex;
+use futures::lock::{Mutex, MutexGuard as Position};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -174,6 +176,8 @@ struct Progress {
     durable: u64,
     /// A write has an unknown outcome. Only a new session knows the store.
     lost: Option<String>,
+    /// An import holds the writer. It would replace a commit that waits for it.
+    importing: bool,
 }
 impl Progress {
     fn check(&self) -> Result<()> {
@@ -202,6 +206,9 @@ impl Shared {
     fn decide(&self, batch: Commit) -> Result<Receipt> {
         let mut progress = self.progress()?;
         progress.check()?;
+        if progress.importing {
+            return Err(StoreError::Conflict("an import fills this store".into()));
+        }
         let (receipt, change) = self.ahead.decide(batch)?;
         progress.waiting.push(change);
         progress.decided += 1;
@@ -390,31 +397,69 @@ impl Store for JournalStore {
         }
         decided
     }
-    async fn export(&self) -> Result<Snapshot> {
-        self.state()?.export().await
+    async fn begin_export(&self) -> Result<Box<dyn Export + '_>> {
+        self.state()?.begin_export().await
     }
-    async fn restore(&self, snapshot: Snapshot) -> Result<()> {
-        let Shared {
-            journal,
-            durable,
-            ahead,
-            ..
-        } = self.shared.as_ref();
-        let mut position = self.shared.writer.lock().await;
-        self.shared.progress()?.check()?;
-        if !ahead.is_empty()? {
-            return Err(StoreError::Conflict(
-                "restore requires an empty store".into(),
-            ));
+    /// The journal takes one write, so everything waits in memory for it. This
+    /// store holds all of its rows there in any case.
+    async fn begin_import(&self) -> Result<Box<dyn Import + '_>> {
+        let position = self.shared.writer.lock().await;
+        let mut progress = self.shared.progress()?;
+        progress.check()?;
+        // It fails if the store is not empty.
+        self.shared.ahead.importing()?;
+        if !progress.waiting.is_empty() {
+            let text = "restore requires an empty store";
+            return Err(StoreError::Conflict(text.into()));
         }
-        let candidate = MemoryStore::default();
-        candidate.restore(snapshot).await?;
-        let snapshot = candidate.export().await?;
-        let delta = Delta::from_snapshot(snapshot.clone())?;
-        let mut outcome = Outcome::unknown(&self.shared);
-        *position = journal.persist(&position, delta).await?;
-        durable.install(snapshot.clone())?;
-        ahead.install(snapshot)?;
+        progress.importing = true;
+        let only = Only(&self.shared);
+        drop(progress);
+        let filled = MemoryStore::default();
+        Ok(Box::new(Importing {
+            shared: &self.shared,
+            only,
+            position,
+            lines: filled.importing()?,
+            filled,
+        }))
+    }
+}
+/// Keeps commits out until the import ends or goes away.
+struct Only<'a>(&'a Shared);
+impl Drop for Only<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut progress) = self.0.progress() {
+            progress.importing = false;
+        }
+    }
+}
+struct Importing<'a> {
+    shared: &'a Shared,
+    only: Only<'a>,
+    position: Position<'a, String>,
+    filled: MemoryStore,
+    lines: memory::Importing,
+}
+#[async_trait]
+impl Import for Importing<'_> {
+    async fn add(&mut self, lines: Vec<Line>) -> Result<()> {
+        self.lines.add(lines).await
+    }
+    async fn finish(self: Box<Self>, head: u64) -> Result<()> {
+        let Self {
+            shared,
+            only: _only,
+            mut position,
+            filled,
+            lines,
+        } = *self;
+        Box::new(lines).finish(head).await?;
+        let delta = Delta::from_snapshot(filled.export().await?)?;
+        let mut outcome = Outcome::unknown(shared);
+        *position = shared.journal.persist(&position, delta).await?;
+        shared.durable.adopt(&filled)?;
+        shared.ahead.adopt(&filled)?;
         outcome.0 = None;
         Ok(())
     }

@@ -5,9 +5,10 @@
 
 pub use crate::engine::{Dialect, Migration, SQLITE_MIGRATIONS};
 use crate::{
-    Commit, Deleted, Entry, Event, Keys, Receipt, Record, Result, Snapshot, Store, StoreError,
-    Stream, Visitor,
-    engine::{self, Param, Session, Statement},
+    Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Store,
+    StoreError, Stream, Visitor,
+    engine::{self, Param, Reading, Session, Statement},
+    transfer::{Checks, Line, Page},
     validation,
 };
 use async_trait::async_trait;
@@ -482,18 +483,104 @@ where
         Ok(found)
     }
 
-    async fn export(&self) -> Result<Snapshot> {
+    async fn begin_export(&self) -> Result<Box<dyn Export + '_>> {
         let mut tx = snapshot(self).await?;
-        let image = engine::export(&mut Connected::<B>(&mut tx)).await?;
-        tx.commit().await?;
-        Ok(image)
+        if matches!(B::DIALECT, Dialect::Postgres) {
+            // Somebody can take the pages slowly, so the limit of the database
+            // is too short. Without any, a process that hangs would keep the
+            // rows of this moment forever.
+            Connected::<B>(&mut tx)
+                .script("SET LOCAL idle_in_transaction_session_timeout='10min'")
+                .await?;
+        }
+        Ok(Box::new(Exporting {
+            backend: self,
+            tx: Some(tx),
+            at: Reading::default(),
+        }))
     }
 
-    async fn restore(&self, mut snapshot: Snapshot) -> Result<()> {
-        snapshot.prepare_restore()?;
-        let (_turn, mut tx, head) = writer(self).await?;
-        engine::restore(&mut Connected::<B>(&mut tx), snapshot, head).await?;
-        tx.commit().await?;
+    async fn begin_import(&self) -> Result<Box<dyn Import + '_>> {
+        let (turn, mut tx, head) = writer(self).await?;
+        let mut session = Connected::<B>(&mut tx);
+        if matches!(B::DIALECT, Dialect::Postgres) {
+            // The next page can take longer to read than any commit. An empty
+            // store has no other servers that work with it.
+            session
+                .script("SET LOCAL idle_in_transaction_session_timeout=0")
+                .await?;
+        }
+        engine::empty(&mut session, head).await?;
+        Ok(Box::new(Importing::<B> {
+            tx,
+            _turn: turn,
+            checks: Checks::default(),
+        }))
+    }
+}
+
+/// All pages come from one transaction.
+struct Exporting<'a, B: Backend> {
+    backend: &'a B,
+    tx: Option<Transaction<'static, B::Db>>,
+    at: Reading,
+}
+#[async_trait]
+impl<B: Backend<Db = DB>, DB: Database> Export for Exporting<'_, B>
+where
+    DB::Arguments: IntoArguments<DB>,
+    usize: ColumnIndex<DB::Row>,
+    for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
+{
+    async fn next(&mut self) -> Result<Page> {
+        let Some(mut tx) = self.tx.take() else {
+            return Err(StoreError::Invalid("the export has ended".into()));
+        };
+        let page = engine::export(&mut Connected::<B>(&mut tx), &mut self.at).await?;
+        if page.head.is_none() {
+            self.tx = Some(tx);
+            return Ok(page);
+        }
+        let mut session = Connected::<B>(&mut tx);
+        let before = engine::purges_so_far(&mut session).await?;
+        // The store can have only this connection.
+        tx.rollback().await?;
+        if engine::purges_so_far(&mut Pooled::new(self.backend)).await? != before {
+            return Err(crate::transfer::purged());
+        }
+        Ok(page)
+    }
+}
+/// Without its end, the transaction leaves an empty store.
+struct Importing<'a, B: Backend> {
+    tx: Transaction<'static, B::Db>,
+    _turn: Option<tokio::sync::MutexGuard<'a, ()>>,
+    checks: Checks,
+}
+#[async_trait]
+impl<B: Backend<Db = DB>, DB: Database> Import for Importing<'_, B>
+where
+    DB::Arguments: IntoArguments<DB>,
+    usize: ColumnIndex<DB::Row>,
+    for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
+{
+    async fn add(&mut self, lines: Vec<Line>) -> Result<()> {
+        let mut session = Connected::<B>(&mut self.tx);
+        engine::import(&mut session, &mut self.checks, lines).await
+    }
+    async fn finish(mut self: Box<Self>, head: u64) -> Result<()> {
+        let mut session = Connected::<B>(&mut self.tx);
+        while engine::purge_rest(&mut session).await? {}
+        engine::finish(&mut session, &self.checks, head).await?;
+        self.tx.commit().await?;
         Ok(())
     }
 }

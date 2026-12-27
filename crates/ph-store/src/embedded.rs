@@ -10,18 +10,25 @@
 //!   get a turn. The store therefore gives one away after a fixed amount of
 //!   work. It never decides this by time, because the clock of a Worker stands
 //!   still while code runs.
+//! - An export takes many turns, so the store notes what others change
+//!   meanwhile. Only the commits of the same [`EmbeddedStore`] count, so a
+//!   database can have only one.
 //! - A cursor has no stable view after a wait. [`Sql::run`] therefore returns
 //!   all rows, and a call never waits between two of its statements.
 
 pub use crate::engine::Param;
 use crate::{
-    AtOnce, Commit, Deleted, Entry, Event, Keys, Receipt, Record, Result, Snapshot, Store,
+    AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Store,
     StoreError, Stream, Visitor, at_once,
-    engine::{self, Dialect, Migration, Row, SQLITE_MIGRATIONS, Session, Statement},
+    engine::{self, Dialect, Migration, Reading, Row, SQLITE_MIGRATIONS, Session, Statement},
+    transfer::{Checks, Line, Page},
     validation,
 };
 use async_trait::async_trait;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError, Weak,
+    atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 /// A value of an answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,22 +102,41 @@ pub struct EmbeddedStore<S> {
     work: AtomicU32,
     /// The number of these turns.
     turns: AtomicU32,
+    /// The exports that run.
+    exports: Mutex<Vec<Weak<Mutex<Reading>>>>,
+    /// The number of imports that began. Only the last one may write.
+    imports: AtomicU32,
+}
+
+/// Nothing fails while it has one of these locks.
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl<S: Sql> EmbeddedStore<S> {
     /// Create the tables, or bring those of an earlier version up to date. A
     /// store of a later version is refused, and nothing in it changes.
     pub fn open(sql: S) -> Result<Self> {
-        let store = Self {
-            sql,
-            work: AtomicU32::new(0),
-            turns: AtomicU32::new(0),
-        };
+        let store = Self::new(sql);
         store.transaction(|| {
             at_once(engine::migrate(&mut Open(&store)))?;
             store.sql.run(PARTS, &[]).map(drop)
         })?;
         Ok(store)
+    }
+    /// Open a store in which an import did not end, see
+    /// [`StoreError::Unfinished`]. Only [`Store::begin_import`] works.
+    pub fn unfinished(sql: S) -> Self {
+        Self::new(sql)
+    }
+    fn new(sql: S) -> Self {
+        Self {
+            sql,
+            work: AtomicU32::new(0),
+            turns: AtomicU32::new(0),
+            exports: Mutex::default(),
+            imports: AtomicU32::new(0),
+        }
     }
     /// The database of the host.
     pub fn sql(&self) -> &S {
@@ -146,6 +172,26 @@ impl<S: Sql> EmbeddedStore<S> {
             }
         }
         Open(self)
+    }
+
+    /// Tell the exports what this commit changes.
+    fn note(&self, batch: &Commit) {
+        let mut exports = lock(&self.exports);
+        if exports.is_empty() {
+            return;
+        }
+        let changed = batch.changes.iter().map(|(ns, key, _)| (ns, key));
+        let forgotten = batch.forgotten.iter().map(|(ns, key)| (ns, key));
+        let names = changed.chain(forgotten);
+        let names = names.map(|(ns, key)| (ns.clone(), key.clone()));
+        let names = names.collect::<Vec<_>>();
+        exports.retain(|export| {
+            let Some(export) = export.upgrade() else {
+                return false;
+            };
+            lock(&export).note(&names, &batch.purges);
+            true
+        });
     }
 
     fn query(&self, mut s: Statement<'_>) -> Result<Vec<Vec<Cell>>> {
@@ -341,6 +387,8 @@ impl<S: Sql> Store for EmbeddedStore<S> {
         batch.inputs()?;
         let mut session = self.session().await;
         self.work.fetch_add(COMMIT, Relaxed);
+        // Also if the commit fails, because an export reads what is there.
+        self.note(&batch);
         self.transaction(|| {
             at_once(async {
                 let head = engine::locked_head(&mut session).await?;
@@ -355,26 +403,98 @@ impl<S: Sql> Store for EmbeddedStore<S> {
         self.work.fetch_add(COMMIT, Relaxed);
         self.transaction(|| at_once(engine::purge_rest(&mut session)))
     }
-    async fn export(&self) -> Result<Snapshot> {
-        let mut session = self.session().await;
-        self.transaction(|| at_once(engine::export(&mut session)))
+    async fn begin_export(&self) -> Result<Box<dyn Export + '_>> {
+        let at = Arc::new(Mutex::new(Reading::default()));
+        lock(&self.exports).push(Arc::downgrade(&at));
+        Ok(Box::new(Exporting { store: self, at }))
     }
-    async fn restore(&self, mut snapshot: Snapshot) -> Result<()> {
-        snapshot.prepare_restore()?;
-        let revisions = snapshot.records.iter().map(|record| record.revision);
-        if revisions.chain([snapshot.head]).any(|n| n > MAX_COUNTER) {
-            let text = "this store holds counters up to 2^53 - 1";
-            return Err(StoreError::Invalid(text.into()));
-        }
+    async fn begin_import(&self) -> Result<Box<dyn Import + '_>> {
         let mut session = self.session().await;
-        self.transaction(|| {
-            at_once(async {
-                let head = engine::locked_head(&mut session).await?;
-                engine::restore(&mut session, snapshot, head).await
-            })
-        })
+        self.transaction(|| at_once(engine::close(&mut session)))?;
+        let import = Importing {
+            store: self,
+            number: self.imports.fetch_add(1, Relaxed).wrapping_add(1),
+            checks: Checks::default(),
+        };
+        // An earlier import can have left these.
+        loop {
+            let mut session = import.session().await?;
+            if !self.transaction(|| at_once(engine::clear(&mut session)))? {
+                break;
+            }
+        }
+        // It can also come from an earlier version of this program.
+        let mut session = import.session().await?;
+        self.transaction(|| at_once(engine::renew(&mut session)))?;
+        Ok(Box::new(import))
     }
     async fn now_ms(&self) -> Result<u64> {
         Ok(self.sql.now_ms())
     }
+}
+
+struct Exporting<'a, S> {
+    store: &'a EmbeddedStore<S>,
+    at: Arc<Mutex<Reading>>,
+}
+#[async_trait]
+impl<S: Sql> Export for Exporting<'_, S> {
+    /// Nobody else gets a turn within a page.
+    async fn next(&mut self) -> Result<Page> {
+        let mut session = self.store.session().await;
+        let mut at = lock(&self.at);
+        at_once(engine::export(&mut session, &mut at))
+    }
+}
+
+/// Each page is a transaction of its own, because nobody can wait in one. The
+/// store stays closed until the last one.
+struct Importing<'a, S> {
+    store: &'a EmbeddedStore<S>,
+    number: u32,
+    checks: Checks,
+}
+impl<'a, S: Sql> Importing<'a, S> {
+    async fn session(&self) -> Result<Open<'a, S>> {
+        let session = self.store.session().await;
+        if self.store.imports.load(Relaxed) != self.number {
+            let text = "another import into this store began";
+            return Err(StoreError::Conflict(text.into()));
+        }
+        Ok(session)
+    }
+}
+#[async_trait]
+impl<S: Sql> Import for Importing<'_, S> {
+    async fn add(&mut self, lines: Vec<Line>) -> Result<()> {
+        for line in &lines {
+            match line {
+                Line::Event(event) => exact(event.ordinal.max(event.index))?,
+                Line::Record(record) => exact(record.revision)?,
+                Line::Forgotten { .. } | Line::Purged(_) => {}
+            }
+        }
+        let mut session = self.session().await?;
+        let work = engine::import(&mut session, &mut self.checks, lines);
+        self.store.transaction(|| at_once(work))
+    }
+    async fn finish(self: Box<Self>, head: u64) -> Result<()> {
+        exact(head)?;
+        loop {
+            let mut session = self.session().await?;
+            if !(self.store).transaction(|| at_once(engine::purge_rest(&mut session)))? {
+                break;
+            }
+        }
+        let mut session = self.session().await?;
+        let work = engine::finish(&mut session, &self.checks, head);
+        self.store.transaction(|| at_once(work))
+    }
+}
+fn exact(counter: u64) -> Result<()> {
+    if counter > MAX_COUNTER {
+        let text = "this store holds counters up to 2^53 - 1";
+        return Err(StoreError::Invalid(text.into()));
+    }
+    Ok(())
 }

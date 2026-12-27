@@ -72,6 +72,14 @@ impl Checks {
         let store = self.store.clone();
         common::contract(store.clone(), store).await.map_err(failed)
     }
+    pub async fn export(&self) -> Result<()> {
+        let checks = common::an_export_shows_one_moment(self.store.clone());
+        checks.await.map_err(failed)
+    }
+    pub async fn import(&self) -> Result<()> {
+        let checks = common::an_import_is_complete_or_absent(self.store.as_ref());
+        checks.await.map_err(failed)
+    }
     /// The complete store as text, to compare it after a restart.
     pub async fn image(&self) -> Result<String> {
         let image = self.store.export().await.map_err(failed)?;

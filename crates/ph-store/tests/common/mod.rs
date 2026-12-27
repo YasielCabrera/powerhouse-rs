@@ -1,6 +1,7 @@
 use ph_store::{
     Append, Commit, Deleted, Keys, MAX_JSON_DEPTH, MAX_PAGE, MemoryStore, Record, Result, Snapshot,
     Store, StoreError, Stream,
+    transfer::{Line, Page, copy},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -766,4 +767,299 @@ async fn visit_shows_one_commit(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<
     }
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     writer.await.expect("the writer")
+}
+
+/// Commits come between the pages of an export. Each of them is complete in
+/// it, or absent.
+pub async fn an_export_shows_one_moment(a: Arc<dyn Store>) -> Result<()> {
+    let many = |n: u64| format!("many-{n:05}");
+    let mut batch = Commit::default();
+    batch.put("export", "count", json!(0));
+    for n in 0..1300 {
+        batch.put("export.many", many(n), json!(n));
+    }
+    for n in 0..4 {
+        let mut large = append("export-large", "main", "global", n);
+        large.payload = json!("x".repeat(700_000));
+        batch
+            .append(large)
+            .append(append("export-purged", "main", "global", n))
+            .put("export.large", n.to_string(), json!("x".repeat(700_000)));
+    }
+    batch.put("export.purged", "export-purged", json!(1));
+    a.commit(batch).await?;
+
+    let mut export = a.begin_export().await?;
+    let (mut pages, mut commits) = (Vec::<Page>::new(), 0);
+    while pages.last().is_none_or(|page| page.head.is_none()) {
+        let page = match export.next().await {
+            // A store that shows its first moment does not know the purge.
+            Err(error) if error.is_conflict() && commits > 5 => {
+                drop(export);
+                export = a.begin_export().await?;
+                pages.clear();
+                continue;
+            }
+            page => page?,
+        };
+        let size: usize = page.lines.iter().map(Line::size).sum();
+        assert!(page.lines.len() == 1 || size < 17_000_000, "{size}");
+        pages.push(page);
+        // A store that shows its last moment must also come to an end.
+        if commits < 40 {
+            let mut batch = Commit::default();
+            // The value moves from one end of the store to the other.
+            let [from, to] = [["export.a", "export.z"], ["export.z", "export.a"]][commits % 2];
+            batch
+                .put(to, "value", json!(commits))
+                .put("export", "count", json!(commits + 1))
+                .put("export.large", "0", json!(commits))
+                .append(append("export-doc", "main", "global", commits as u64));
+            if commits > 0 {
+                batch.forget(from, "value");
+            }
+            if commits == 5 {
+                batch
+                    .purge("export-purged")
+                    .delete("export.purged", "export-purged");
+            }
+            a.commit(batch).await?;
+            commits += 1;
+            // A purge that the store refuses changes nothing.
+            let mut refused = Commit::default();
+            refused
+                .guard("export", "count", 0)
+                .purge("export-large")
+                .delete("export.large", "1");
+            assert!(a.commit(refused).await.is_err_and(|e| e.is_conflict()));
+        }
+    }
+    assert!(pages.len() > 4, "{} pages", pages.len());
+    drop(export);
+
+    let copied = MemoryStore::default();
+    let mut import = copied.begin_import().await?;
+    for page in pages {
+        import.add(page.lines).await?;
+        if let Some(head) = page.head {
+            import.finish(head).await?;
+            break;
+        }
+    }
+    let count = copied.get("export", "count").await?.value.unwrap();
+    let events = |id: &'static str| {
+        let stream = Stream::new(id, "main", "global");
+        let copied = copied.clone();
+        async move { copied.stream(&stream, 0, 100).await.map(|rows| rows.len()) }
+    };
+    assert_eq!(json!(events("export-doc").await?), count);
+    let count = count.as_u64().unwrap();
+    let large = copied.get("export.large", "0").await?;
+    let moved = [
+        copied.get("export.a", "value").await?,
+        copied.get("export.z", "value").await?,
+    ];
+    let moved = moved.iter().filter_map(|record| record.value.clone());
+    let moved: Vec<_> = moved.collect();
+    assert_eq!((large.revision, moved), (count + 1, vec![json!(count - 1)]));
+    // The purge came during the export.
+    let purged = copied.is_purged("export-purged").await?;
+    assert!(purged && count > 5);
+    assert_eq!(events("export-purged").await?, 0);
+    assert_eq!(events("export-large").await?, 4);
+    let record = copied.get("export.purged", "export-purged").await?;
+    assert_eq!(record.value, None);
+    assert_eq!(
+        copied.scan("export.many", "", None, 2000).await?.len(),
+        1300
+    );
+
+    // Without changes the copy is exact, to the text of a value.
+    let again = MemoryStore::default();
+    copy(a.begin_export().await?.as_mut(), &again).await?;
+    let mut image = a.export().await?;
+    for record in &mut image.records {
+        if record.namespace == "$ph/lease" && record.value.take().is_some() {
+            record.revision += 1;
+        }
+    }
+    assert_eq!(again.export().await?, image);
+    an_export_leaves_out_a_purge(a.as_ref()).await
+}
+
+/// A purge hides a document at once, but a store can delete its rows later. An
+/// export has neither these rows nor the list of the store about them.
+async fn an_export_leaves_out_a_purge(a: &dyn Store) -> Result<()> {
+    let mut batch = Commit::default();
+    for n in 0..1200 {
+        batch.append(append("export-hidden", "main", "global", n));
+    }
+    batch.append(append("export-shown", "main", "global", 0));
+    a.commit(batch).await?;
+    let mut purge = Commit::default();
+    a.commit(purge.purge("export-hidden").clone()).await?;
+
+    let mut image = a.export().await?;
+    let read = async |during: bool| -> Result<Vec<String>> {
+        let mut export = a.begin_export().await?;
+        let mut lines = Vec::new();
+        loop {
+            let page = export.next().await?;
+            lines.extend(page.lines);
+            if page.head.is_some() {
+                break;
+            }
+            // The store can go on with the purge.
+            if during {
+                a.purge_rest().await?;
+            }
+        }
+        let lines = lines
+            .iter()
+            .map(|line| serde_json::to_string(line).unwrap());
+        Ok(lines.collect())
+    };
+    let before = read(false).await?;
+    let hidden: Vec<_> = before
+        .iter()
+        .filter(|line| line.contains("export-hidden"))
+        .collect();
+    assert_eq!(hidden, [r#"{"purged":"export-hidden"}"#]);
+    assert!(!before.iter().any(|line| line.contains("store.purges")));
+    assert_eq!(read(true).await?, before);
+    while a.purge_rest().await? {}
+    assert_eq!(read(false).await?, before);
+
+    let copied = MemoryStore::default();
+    copy(a.begin_export().await?.as_mut(), &copied).await?;
+    for record in &mut image.records {
+        if record.namespace == "$ph/lease" && record.value.take().is_some() {
+            record.revision += 1;
+        }
+    }
+    assert_eq!(copied.export().await?, image);
+    Ok(())
+}
+
+/// An import that fails or stops leaves nothing, and the next one can begin.
+/// The store must be empty.
+pub async fn an_import_is_complete_or_absent(store: &dyn Store) -> Result<()> {
+    let source = MemoryStore::default();
+    let mut batch = Commit::default();
+    for n in 0..300 {
+        batch
+            .append(append("doc", "main", "global", n))
+            .append(append(&format!("doc-{n}"), "main", "global", 0))
+            .put("records", format!("{n:03}"), json!({"n": n}));
+    }
+    batch.put("records", "long", json!("速".repeat(500_000)));
+    for n in 0..1200 {
+        batch.append(append("late", "main", "global", n));
+    }
+    source.commit(batch).await?;
+    source.acquire_lease("job", "somebody", 60_000).await?;
+    let mut batch = Commit::default();
+    batch.purge("doc-7").delete("records", "007");
+    source.commit(batch).await?;
+    let lines = async || -> Result<Vec<Line>> {
+        let mut export = source.begin_export().await?;
+        let mut lines = Vec::new();
+        loop {
+            let page = export.next().await?;
+            lines.extend(page.lines);
+            if page.head.is_some() {
+                return Ok(lines);
+            }
+        }
+    };
+    let line = |value: Value| -> Line { serde_json::from_str(&value.to_string()).unwrap() };
+    let event = |ordinal: u64, index: u64, document: &str| {
+        line(json!({"event": append(document, "main", "global", index).at(ordinal)}))
+    };
+
+    // It stops after a part of the lines.
+    let mut import = store.begin_import().await?;
+    import.add(lines().await?.drain(..400).collect()).await?;
+    drop(import);
+    // Each of these is wrong.
+    let deep = (0..200).fold(json!(1), |value, _| json!([value]));
+    let deep = serde_json::value::to_raw_value(&deep).unwrap();
+    let deep = format!(r#"{{"record":{{"namespace":"n","key":"k","revision":1,"value":{deep}}}}}"#);
+    let wrong: [(Vec<Line>, u64); 10] = [
+        (vec![event(1, 0, "a"), event(1, 1, "a")], 1),
+        (vec![event(1, 0, "a"), event(2, 2, "a")], 2),
+        (vec![event(1, 0, "a"), event(3, 1, "a")], 3),
+        (vec![event(1, 0, "a")], 2),
+        (vec![event(1, 0, "a"), event(2, 1, "a")], 1),
+        (vec![line(json!({"purged": "a"})), event(1, 0, "a")], 1),
+        (vec![line(json!({"purged": ""}))], 0),
+        (
+            vec![line(
+                json!({"record": {"namespace": "n", "key": "k", "revision": 0}}),
+            )],
+            0,
+        ),
+        (vec![serde_json::from_str(&deep).unwrap()], 0),
+        // It would hide the operations of a document.
+        (
+            vec![line(
+                json!({"record": {"namespace": "store.purges", "key": "a", "revision": 1, "value": true}}),
+            )],
+            0,
+        ),
+    ];
+    for (n, (lines, head)) in wrong.into_iter().enumerate() {
+        let mut import = store.begin_import().await?;
+        let result = match import.add(lines).await {
+            Ok(()) => import.finish(head).await,
+            Err(error) => Err(error),
+        };
+        assert!(result.is_err(), "lines {n}");
+    }
+
+    // The last line of a record counts, also within one part.
+    let mut all = lines().await?;
+    let earlier = |key: &str| {
+        line(json!({"record": {"namespace": "records", "key": key, "revision": 9, "value": 0}}))
+    };
+    all.insert(0, earlier("001"));
+    all.insert(1, earlier("gone"));
+    all.push(line(
+        json!({"forgotten": {"namespace": "records", "key": "gone"}}),
+    ));
+    // The purge came after an export read all operations of the document.
+    all.push(line(json!({"purged": "late"})));
+    let mut purge = Commit::default();
+    source.commit(purge.purge("late").clone()).await?;
+    let mut import = store.begin_import().await?;
+    let mut all = all.into_iter();
+    loop {
+        let part: Vec<_> = all.by_ref().take(250).collect();
+        if part.is_empty() {
+            break;
+        }
+        import.add(part).await?;
+    }
+    import.finish(source.head().await?).await?;
+    assert_eq!(store.lease("job").await?, None);
+    let mut expected = source.export().await?;
+    for record in &mut expected.records {
+        if record.namespace == "$ph/lease" {
+            record.value = None;
+            record.revision += 1;
+        }
+    }
+    assert_eq!(store.export().await?, expected);
+    assert!(store.scan("store.purges", "", None, 1).await?.is_empty());
+    // The store works, and nobody can fill it again.
+    let mut batch = Commit::default();
+    batch.append(append("doc", "main", "global", 300));
+    assert_eq!(store.commit(batch).await?.head, 1801);
+    assert!(
+        store
+            .begin_import()
+            .await
+            .is_err_and(|error| error.is_conflict())
+    );
+    Ok(())
 }

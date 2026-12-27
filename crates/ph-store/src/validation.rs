@@ -1,16 +1,16 @@
 use crate::{
-    Commit, Lease, MAX_JSON_DEPTH, MAX_PAGE, Receipt, Record, Result, SNAPSHOT_VERSION, Snapshot,
-    StoreError, Stream,
+    Commit, Event, Lease, MAX_JSON_DEPTH, MAX_PAGE, Receipt, Record, Result, SNAPSHOT_VERSION,
+    Snapshot, StoreError, Stream,
     lease::{self, NAMESPACE},
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) fn present<'de, D: Deserializer<'de>>(
+pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
-) -> std::result::Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 fn invalid(message: &str) -> StoreError {
@@ -144,6 +144,13 @@ impl Stream {
         document(&self.document_id)?;
         branch(&self.branch)?;
         field(&self.scope, "scope", 256)
+    }
+}
+
+impl<P> Event<P> {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let source = self.source_peer.as_deref();
+        operation(&self.stream, self.index, &self.operation_id, source)
     }
 }
 
@@ -346,12 +353,7 @@ impl Snapshot {
         let mut indexes = BTreeMap::new();
         for row in &self.events {
             json(&row.payload, MAX_JSON_DEPTH)?;
-            operation(
-                &row.stream,
-                row.index,
-                &row.operation_id,
-                row.source_peer.as_deref(),
-            )?;
+            row.validate()?;
             if purged.contains(&row.stream.document_id) {
                 return Err(invalid("purged document in history"));
             }
@@ -370,17 +372,6 @@ impl Snapshot {
         }
         if purged.is_empty() && last != self.head {
             return Err(invalid("snapshot head does not match event history"));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn prepare_restore(&mut self) -> Result<()> {
-        self.validate()?;
-        // No previous process retains ownership across a restore.
-        for entry in &mut self.records {
-            if entry.namespace == NAMESPACE && entry.value.take().is_some() {
-                entry.revision = increment(entry.revision)?;
-            }
         }
         Ok(())
     }

@@ -13,6 +13,7 @@ sqlx = { version = "0.9", default-features = false, features = ["sqlite-bundled"
 tokio = { version = "1", features = ["sync", "time"] }
 
 [dev-dependencies]
+ph-store = { path = "../ph-store", features = ["archive"] }
 ph-rt = { path = "../ph-rt" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 serde_json = "1"
@@ -21,3 +22,7 @@ tempfile = "3"
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[[test]]
+name = "memory"
+path = "tests/memory.rs"

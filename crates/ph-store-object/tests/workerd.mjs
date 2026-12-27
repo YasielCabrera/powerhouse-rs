@@ -87,6 +87,13 @@ await check(
     assert.equal(await ask("image"), image);
   },
 );
+await check("An export while others write", (ask) => ask("export"));
+await check("An import that stops, and one that ends", async (ask, restart) => {
+  await ask("import");
+  const image = await ask("image");
+  await restart();
+  assert.equal(await ask("image"), image);
+});
 await check("A value of 20 MB", async (ask) => {
   assert.equal(await ask("long_value"), true);
 });

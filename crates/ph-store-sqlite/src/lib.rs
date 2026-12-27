@@ -18,6 +18,31 @@ pub struct SqliteStore {
     turns: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
+/// An import converts the records of an earlier version.
+const EXPORTED_CLOCK: &str = "CREATE TEMP VIEW ph_store_clock AS
+    SELECT singleton, 5 AS version, head FROM main.ph_store_clock";
+const _: () = assert!(ph_store::LAYOUT == 5);
+/// See `ph_store::embedded` for the name of the parts, such as `!7-9`.
+const EXPORTED_VALUES: &str = "
+CREATE TEMP VIEW ph_store_kv AS
+SELECT namespace, entry_key, revision,
+    CASE WHEN substr(payload,1,1)='!' THEN (
+        SELECT group_concat(part.payload, '' ORDER BY part.id) FROM main.ph_store_parts AS part
+        WHERE part.id BETWEEN CAST(substr(kv.payload,2) AS INTEGER)
+        AND CAST(substr(kv.payload,instr(kv.payload,'-')+1) AS INTEGER)
+    ) ELSE payload END AS payload
+FROM main.ph_store_kv AS kv;
+CREATE TEMP VIEW ph_store_events AS
+SELECT ordinal, document_id, branch, scope, stream_index, operation_id,
+    CASE WHEN substr(payload,1,1)='!' THEN (
+        SELECT group_concat(part.payload, '' ORDER BY part.id) FROM main.ph_store_parts AS part
+        WHERE part.id BETWEEN CAST(substr(event.payload,2) AS INTEGER)
+        AND CAST(substr(event.payload,instr(event.payload,'-')+1) AS INTEGER)
+    ) ELSE payload END AS payload,
+    source_peer
+FROM main.ph_store_events AS event;
+";
+
 impl SqliteStore {
     /// Open or create an app-owned database. SQLx handles paths directly, so
     /// special characters in file names are not interpreted as URL options.
@@ -96,6 +121,51 @@ impl SqliteStore {
             .connect("sqlite::memory:")
             .await?;
         Self::initialize(pool).await
+    }
+
+    /// Read the database file of a Durable Object, as `cf durable-objects
+    /// export` writes it. Its long values lie in parts, and the views join
+    /// them. This changes nothing in the file. Only an export works.
+    pub async fn exported(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        // The last changes of a native server can be in a file of their own,
+        // which SQLite then reads too. Without one, it needs no other files, so
+        // the folder can be read-only.
+        let alone = !["-wal", "-journal"].into_iter().any(|end| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(end);
+            Path::new(&name).exists()
+        });
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .immutable(alone)
+            .busy_timeout(Duration::from_secs(15));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .max_lifetime(None)
+            .idle_timeout(None)
+            .connect_with(options)
+            .await?;
+        let schema = sql::schema::<Self, _>(&mut *pool.acquire().await?).await?;
+        if schema.version == 0 {
+            return Err(StoreError::Invalid("the file has no store".into()));
+        }
+        if !(1..=i64::from(ph_store::LAYOUT)).contains(&schema.version) {
+            return Err(StoreError::Schema(schema.version));
+        }
+        let parts = "SELECT COUNT(*) FROM main.sqlite_master WHERE name='ph_store_parts'";
+        let parts: i64 = sqlx::query_scalar(parts).fetch_one(&pool).await?;
+        // A temporary view hides the table with its name.
+        sqlx::raw_sql(EXPORTED_CLOCK).execute(&pool).await?;
+        if parts > 0 {
+            sqlx::raw_sql(EXPORTED_VALUES).execute(&pool).await?;
+        }
+        Ok(Self {
+            pool,
+            monitor: Default::default(),
+            turns: Default::default(),
+        })
     }
 
     async fn initialize(pool: SqlitePool) -> Result<Self> {

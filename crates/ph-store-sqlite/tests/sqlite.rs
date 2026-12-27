@@ -35,6 +35,85 @@ async fn file_contract_reopen_and_restore() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_store_moves_in_parts() -> Result<()> {
+    let dir = scratch();
+    let store = SqliteStore::open(dir.path().join("a.sqlite")).await?;
+    common::an_export_shows_one_moment(Arc::new(store.clone())).await?;
+    store.close().await;
+    let store = SqliteStore::open(dir.path().join("b.sqlite")).await?;
+    common::an_import_is_complete_or_absent(&store).await?;
+    store.close().await;
+    Ok(())
+}
+
+/// A Durable Object keeps long values in parts. The names are those of
+/// `ph_store::embedded`.
+#[tokio::test]
+async fn the_file_of_an_object_is_read_and_not_changed() -> Result<()> {
+    let dir = scratch();
+    let path = dir.path().join("object.sqlite");
+    let store = SqliteStore::open(&path).await?;
+    let mut batch = Commit::default();
+    let mut event = common::append("a", "main", "global", 0);
+    event.payload = json!("one two three");
+    batch
+        .append(event)
+        .put("records", "long", json!("four five"))
+        .put("records", "gone", json!(1))
+        .put("records", "short", json!("!1-2"));
+    store.commit(batch).await?;
+    let mut batch = Commit::default();
+    batch.delete("records", "gone");
+    store.commit(batch).await?;
+    let image = store.export().await?;
+    sqlx::raw_sql(
+        "CREATE TABLE ph_worker_sockets(id TEXT);
+         CREATE TABLE ph_store_parts(id INTEGER PRIMARY KEY, payload TEXT NOT NULL) STRICT;
+         INSERT INTO ph_store_parts VALUES(8,'two'),(9,' three\"'),(7,'\"one '),
+             (10,'\"four'),(11,' five\"');
+         UPDATE ph_store_events SET payload='!7-9';
+         UPDATE ph_store_kv SET payload='!10-11' WHERE entry_key='long';
+         UPDATE ph_store_clock SET version=3",
+    )
+    .execute(store.pool())
+    .await?;
+    store.close().await;
+    let bytes = std::fs::read(&path).unwrap();
+
+    let object = SqliteStore::exported(&path).await?;
+    assert_eq!(object.export().await?, image);
+    object.close().await;
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    // The last changes of a native server are not in the database file yet.
+    let path = dir.path().join("native.sqlite");
+    let native = SqliteStore::open(&path).await?;
+    let mut batch = Commit::default();
+    batch.put("job", "a", json!(1));
+    for n in 0..600 {
+        batch.append(common::append("purged", "main", "global", n));
+    }
+    native.commit(batch).await?;
+    let mut batch = Commit::default();
+    native.commit(batch.purge("purged").clone()).await?;
+    let wal = dir.path().join("native.sqlite-wal");
+    assert!(std::fs::metadata(wal).unwrap().len() > 0);
+    let read = SqliteStore::exported(&path).await?;
+    let image = read.export().await?;
+    assert_eq!(image, native.export().await?);
+    // The file still has rows of the purged document.
+    assert!(native.purge_rest().await?);
+    assert_eq!((image.events.len(), image.records.len()), (0, 1));
+    read.close().await;
+    native.close().await;
+    let empty = dir.path().join("empty.sqlite");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(SqliteStore::exported(&empty).await.is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn rollback_uncommitted_metadata_and_events() -> Result<()> {
     let db = SqliteStore::memory().await?;

@@ -63,11 +63,13 @@ A store may offer `Store::ahead`, a view that already holds commits that are not
 
 `EmbeddedStore`, behind the feature `embedded`, works on a database that is a function and not a connection. The host implements the trait `Sql`: run one statement, run a function in a transaction, and tell the time. `ph-store-object` does this for Cloudflare. These rules keep the store within the limits of that platform:
 
-- **A long value lies in parts.** A row can have 8 MB there. The store splits a JSON text above 1 MB into rows of the table `ph_store_parts`. Reads join it again, and the parts go away with the value. A program that opens such a database as a SQLite file cannot read these values.
+- **A long value lies in parts.** A row can have 8 MB there. The store splits a JSON text above 1 MB into rows of the table `ph_store_parts`. Reads join it again, and the parts go away with the value. A program that opens such a database as a SQLite file cannot read these values. `SqliteStore::exported` can.
 - **The store gives others a turn.** No call waits for the database, so nothing else in the program would run otherwise. After at most 16 commits, 1,024 statements or rows, or 4 MB of text, each next call first waits for one turn of the event loop. Then it goes on, whatever the others do. A turn after each commit would make an edit several times slower. The store never decides this by time, because the clock of a Worker stands still while code runs.
-- **No call waits between two statements.** Each statement returns all of its rows, because a cursor has no stable view after a wait. So `visit` and `export` hold up everything else until they end. Give `visit` short ranges, and do not call `export` for a large store.
+- **No call waits between two statements.** Each statement returns all of its rows, because a cursor has no stable view after a wait. So `visit` holds up everything else until it ends. Give it short ranges.
+- **An export gives others a turn between two pages.** While it runs, the store notes the records that a commit changes and the documents that it purges, and the export reads them again. The last page has everything that was left, so it is the moment of the export. The notes are in the memory of the `EmbeddedStore`, so a database can have only one.
+- **An import takes many transactions.** Until its end the store refuses everything else with `StoreError::Unfinished`, also in an earlier version of this program. If the object stops, open the store with `EmbeddedStore::unfinished` and import again, which first deletes what the last attempt left.
 - **Rows cost money.** A scan reads only live keys, through the index `ph_store_live_keys`, and not the markers of deleted ones. `store.sql().rows()` returns what the platform counted since the store was opened. [A test](../ph-store-object/tests/workerd.mjs) counts one signed edit: 28 rows written and 44 read.
-- **Counters go up to 2^53 - 1**, the highest exact number of JavaScript. `restore` refuses a snapshot with a higher one.
+- **Counters go up to 2^53 - 1**, the highest exact number of JavaScript. An import refuses a higher one.
 
 A store belongs to one object. Objects of one class can share an isolate, so give each of them its own instance of the WebAssembly module.
 
@@ -77,9 +79,18 @@ Acquire a named lease with `acquire_lease(name, owner, ttl_ms)`. Include `batch.
 
 `batch.purge(document_id)` removes history across branches and permanently rejects new events for that document. It leaves the ordinal unchanged, so readers can encounter gaps. Include the corresponding metadata deletions in the same batch. The host manages external attachment bytes, old backups and peer notification.
 
-The commit deletes only the first 500 rows of a long history. No reader sees the others, and `purge_rest()` deletes the next 500 in a transaction of its own. Call it until it returns `false`, also after a restart. The namespace `store.purges` belongs to the store, and has a row for each document with rows left.
+The commit deletes only the first 500 rows of a long history. No reader sees the others, and `purge_rest()` deletes the next 500 in a transaction of its own. Call it until it returns `false`, also after a restart. The namespace `store.purges` belongs to the store, and has a row for each document with rows left. An export leaves out these rows and this namespace, and an import refuses the namespace.
 
-`export` materializes a consistent snapshot in memory. It includes tombstones and purge fences. Authenticate external snapshots before import. `restore` validates the version, identifiers and ordering, accepts an empty destination and revokes imported leases. A restore preserves database ordinals. A peer still tracks its own delivery positions.
+## Move a whole store
+
+`begin_export` reads the whole store in pages of about 1 MB, and `begin_import` fills an empty one with them. `transfer::copy` does both. The pages have the events, the records with their revisions, also of deleted ones, and the purged documents.
+
+- **All pages together show one moment**, also while others write. A SQL store reads them in one transaction. PostgreSQL then gives the moment of the first page, and a Durable Object the one of the last. PostgreSQL ends an export if nobody asks for the next page within ten minutes, because it keeps the old rows for it.
+- **A later line replaces the earlier ones** about the same record. A purge removes the events of its document in earlier lines. So a purge during an export of a Durable Object does not come back with an import, but the text of the operations can be in the pages. The other stores show an earlier moment. Their last page then fails with a conflict, and you have to start again.
+- **An import is complete or absent.** It checks names, revisions, positions in the streams and the head. It keeps the ordinals and ends the leases. Authenticate an archive from somebody else first.
+- `export` and `restore` do the same with one `Snapshot` in memory. Use them only for a small store.
+
+The feature `archive` adds the file of `ph-rs backup`: lines of JSON, compressed with gzip. `archive::Writer` writes it and `archive::Reader` is an export that reads it. The first line has the version and the key of the server, and the last one the head, the number of lines of each kind and a digest of all lines. The reader gives the last page only if they match, so a cut or changed file never fills a store. Show the lines of an archive with `gunzip -c store.jsonl.gz`.
 
 ## Errors
 
