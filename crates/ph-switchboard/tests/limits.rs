@@ -155,13 +155,17 @@ async fn a_query_over_the_memory_store_ends_at_the_deadline() -> Result<()> {
 async fn queries_of_one_caller_wait_in_line() -> Result<()> {
     let mut config = memory();
     config.server.trust_forwarded_headers = true;
+    config.server.client_address_header = Some("Fly-Client-IP".into());
     config.server.limits.max_running_queries = 1;
     let server = Switchboard::start(config).await?;
     fill(&server).await?;
     let ask = async |caller: &str, delay: u64, query: Value| {
         tokio::time::sleep(Duration::from_millis(delay)).await;
         let url = format!("{}/graphql", server.url());
-        let request = Client::new().post(url).header("x-forwarded-for", caller);
+        // The last address is the one of the server itself on such a platform.
+        let own = [caller, "198.51.100.1"].join(", ");
+        let request = Client::new().post(url).header("x-forwarded-for", own);
+        let request = request.header("fly-client-ip", caller);
         let response = request.json(&query).send().await?;
         assert_eq!(response.status(), 200);
         Ok::<_, anyhow::Error>(Instant::now())

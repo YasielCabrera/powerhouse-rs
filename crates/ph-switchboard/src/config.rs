@@ -297,6 +297,11 @@ pub struct ServerConfig {
     pub sync_url: Option<String>,
     /// Take the client address, host and protocol from the headers of a proxy.
     pub trust_forwarded_headers: bool,
+    /// The header in which that proxy writes the address of the client, such as
+    /// `Fly-Client-IP`. Without it, this is the last address in
+    /// `X-Forwarded-For`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_address_header: Option<String>,
     /// Origins of the web pages that can use this server, or `*` for all.
     pub origins: Vec<String>,
     /// More host names that requests can use, or `*` for all.
@@ -354,6 +359,7 @@ impl Default for ServerConfig {
             public_url: None,
             sync_url: None,
             trust_forwarded_headers: false,
+            client_address_header: None,
             origins: vec![],
             allowed_hosts: vec![],
             model_graphs: true,
@@ -754,6 +760,15 @@ impl Config {
         let mut trust = ph_api::Trust::default()
             .forwarded_headers(s.trust_forwarded_headers)
             .rpc_path("/mcp");
+        if let Some(name) = &s.client_address_header {
+            ensure!(
+                s.trust_forwarded_headers,
+                "server.clientAddressHeader needs server.trustForwardedHeaders"
+            );
+            trust = trust
+                .client_address_header(name)
+                .context("invalid server.clientAddressHeader")?;
+        }
         if let Some(origin) = &s.public_url {
             trust = trust
                 .public_origin(origin)

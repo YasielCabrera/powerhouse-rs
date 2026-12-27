@@ -88,6 +88,10 @@ const MARKS: &[(&str, Mark)] = &[
         NoMeaning("the Worker in front always writes these headers itself"),
     ),
     (
+        "server.clientAddressHeader",
+        NoMeaning("the Worker in front always writes the address itself"),
+    ),
+    (
         "server.metricsAddress",
         OtherForm("a Worker has no other address. Use /metrics with server.metricsTokenEnv"),
     ),

@@ -150,23 +150,9 @@ struct Client(Option<String>);
 impl FromRequestParts<Api> for Client {
     type Rejection = Infallible;
     async fn from_request_parts(parts: &mut Parts, api: &Api) -> Result<Self, Infallible> {
-        // The proxy itself appends the last address.
-        let forwarded = || {
-            let value = parts
-                .headers
-                .get_all("x-forwarded-for")
-                .iter()
-                .next_back()?;
-            Some(value.to_str().ok()?.rsplit(',').next()?.trim().to_owned())
-        };
         let peer = parts.extensions.get::<Peer>();
-        let trusted = api.host.trust.trusts_forwarded_headers();
-        Ok(Self(
-            trusted
-                .then(forwarded)
-                .flatten()
-                .or_else(|| peer.map(|p| p.0.to_string())),
-        ))
+        let own = api.host.trust.client_address(&parts.headers);
+        Ok(Self(own.or_else(|| peer.map(|p| p.0.to_string()))))
     }
 }
 impl Client {
