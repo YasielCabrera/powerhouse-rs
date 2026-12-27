@@ -1,6 +1,9 @@
 //! What a package processor is promised: its own position per drive, the
 //! deletion as its last delivery, and batches in order.
-use crate::support::{Place, on_each_host};
+use crate::{
+    support::{Place, on_each_host},
+    watched::Watched,
+};
 use anyhow::Result;
 use ph_api::Host;
 use ph_extensions::{
@@ -9,9 +12,11 @@ use ph_extensions::{
 use ph_identity::{Authorization, AuthorizationPolicy, Credentials};
 use ph_processors::{CancellationToken, Priority, stored_processors};
 use ph_sdk::{Action, Client, Document, Propagation, Reactor, system_models};
+use ph_store::{MemoryStore, Store};
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
 
 on_each_host! {
@@ -42,10 +47,13 @@ struct Bench {
 }
 impl Bench {
     fn new(place: Place) -> Result<Self> {
+        Self::on(place, Arc::new(MemoryStore::default()))
+    }
+    fn on(place: Place, store: Arc<dyn Store>) -> Result<Self> {
         let mut registry = ph_examples::registry()?;
         system_models::register(&mut registry)?;
         registry.register(system_models::document_drive::model()?)?;
-        let reactor = Reactor::memory(registry)?;
+        let reactor = Reactor::builder(registry).store(store).build()?;
         Ok(Self {
             place,
             tmp: tempfile::tempdir()?,
@@ -772,10 +780,13 @@ async fn new_edits_do_not_wait_for_a_paused_replay(place: Place) -> Result<()> {
 }
 
 /// Each new document changes the drive, and the processor gets the whole drive
-/// with that operation. So the work must not grow with the drive's history.
+/// with that operation. So the work must not grow with the drive's history. A
+/// time says little here, because each delivery waits for the processor's turn
+/// in two processes.
 /// The first `before` of the 1,000 documents are there when the package starts.
 async fn stay_close_while_a_drive_grows(kind: &str, before: usize) -> Result<()> {
-    let b = Bench::new(Place::Node)?;
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let b = Bench::on(Place::Node, store.clone())?;
     let drive = b.client.create_named(kind, "Growing").await?;
     let layout = ph_sdk::DriveLayout::read(&drive)?;
     let mut links = vec![];
@@ -797,33 +808,32 @@ async fn stay_close_while_a_drive_grows(kind: &str, before: usize) -> Result<()>
         async move { runner.run(stop).await }
     });
     let files = b.client.drive(&drive.key());
-    let writing = Instant::now();
+    // The operations that the store read since the last call.
+    let operations = || {
+        let records: usize = store.take_namespaces().values().sum();
+        store.take().read - records
+    };
+    operations();
     for n in before..1000 {
         let name = format!("File {n}");
         files.create(ph_examples::SPRINT, &name, None).await?;
     }
     let head = b.reactor.store().head().await?;
-    // Together with the time of the writes, the processor takes at most four
-    // times as long as they do. A busy computer needs longer for both.
-    let close = 3 * writing.elapsed().max(Duration::from_secs(2));
-    let start = Instant::now();
-    let limit = close.max(Duration::from_secs(60));
-    tokio::time::timeout(limit, async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         while runner.checkpoint().await?.ordinal < head && !task.is_finished() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    let behind = start.elapsed();
     stop.cancel();
     task.await??;
     assert_eq!(runner.checkpoint().await?.ordinal, head);
     node.close().await?;
-    assert!(
-        behind < close,
-        "{behind:?} behind, and {close:?} is allowed"
-    );
+    // The write of a document and its delivery read 8 to 11 together. Without the
+    // states in memory, they read at least 15.
+    let each = operations() / (1000 - before);
+    assert!(each < 14, "{each} operations read for each document");
     Ok(())
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
