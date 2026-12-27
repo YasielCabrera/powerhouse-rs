@@ -1,7 +1,7 @@
 //! The master key of a host with an operating system: in a variable, or in a
 //! file. During a change of the key, a new file waits beside the current one.
 use crate::{
-    MASTER_ENV, MasterKey, Rotation, Vault,
+    MASTER_ENV, MasterKey, NEW_MASTER_ENV, Rotation, Vault,
     key::Value,
     rotation::{RESUMED, check},
 };
@@ -12,8 +12,6 @@ use std::{path::Path, sync::Arc};
 use zeroize::Zeroizing;
 
 const FILE: &str = "secrets.key";
-/// The next key of a host that gets its current key from `MASTER_ENV`.
-pub const NEW_MASTER_ENV: &str = "PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY";
 const NEXT: &str = "secrets.key.next";
 
 impl MasterKey {
@@ -90,12 +88,15 @@ fn variable(name: &str) -> Result<Option<Value>> {
 impl Vault {
     /// Open with the key of this host, and finish an interrupted rotation.
     pub async fn load(store: Arc<dyn Store>, local: Option<&Path>, memory: bool) -> Result<Self> {
-        if let Some(folder) = local.filter(|_| !memory)
-            && variable(MASTER_ENV)?.is_none()
-        {
+        let mut next = None;
+        if variable(MASTER_ENV)?.is_some() {
+            // A template of a container can set it to nothing.
+            next = variable(NEW_MASTER_ENV)?.filter(|key| !key.expose().is_empty());
+        } else if let Some(folder) = local.filter(|_| !memory) {
             recover(store.as_ref(), folder).await?;
         }
-        Self::open(store, MasterKey::load(local, memory)?).await
+        let next = next.map(|key| MasterKey::from_hex(key.expose()).context(NEW_MASTER_ENV));
+        Self::open_with(store, MasterKey::load(local, memory)?, next.transpose()?).await
     }
 
     /// Replace the key of this host. The caller keeps every server away.
@@ -288,10 +289,76 @@ mod tests {
 
     #[test]
     fn a_record_outside_the_known_namespaces_is_refused() {
+        let keys = crate::Keys {
+            current: Arc::new(MasterKey::generate()),
+            other: None,
+            changed: false,
+        };
         let vault = Vault {
             store: Arc::new(MemoryStore::default()),
-            key: Arc::new(MasterKey::generate()),
+            keys: Arc::new(keys.into()),
         };
         assert!(vault.seal_record("workflow.new", "row", "text").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_running_server_changes_its_key_and_loses_no_value() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let (store, references) = filled(folder.path()).await?;
+        let old = MasterKey::file(folder.path().join(FILE))?;
+        let new = MasterKey::generate();
+        let open = |key: &MasterKey, next: Option<&MasterKey>| {
+            Vault::open_with(store.clone(), key.duplicate(), next.map(MasterKey::duplicate))
+        };
+        let error = open(&old, None).await?.begin_rotation().await;
+        assert!(error.unwrap_err().to_string().contains(NEW_MASTER_ENV));
+
+        let vault = open(&old, Some(&new)).await?;
+        let other = vault.clone();
+        // Another part of the server encrypts a value now and stores it later.
+        let late = vault.seal_record(RUN_VALUES, "late", "late")?;
+        assert_eq!(vault.begin_rotation().await?.values, 304);
+        let mut changes = Commit::default();
+        changes.put(RUN_VALUES, "late", json!({"sealed": late}));
+        store.commit(changes).await?;
+        readable(&other, &references).await?;
+        assert_eq!(other.open_record(RUN_VALUES, "late", &late)?.expose(), "late");
+
+        // Until the end, a start needs both keys, in any order.
+        for (key, next) in [(&new, None), (&old, None), (&MasterKey::generate(), Some(&new))] {
+            assert!(open(key, next).await.is_err());
+        }
+        let started = open(&old, Some(&new)).await?;
+        readable(&started, &references).await?;
+        assert_eq!(started.begin_rotation().await?, RESUMED);
+        assert_eq!(started.end_rotation().await?, 1);
+        assert_eq!(started.end_rotation().await?, 0);
+
+        // Then the new one is enough.
+        let vault = open(&new, None).await?;
+        readable(&vault, &references).await?;
+        let row = store.get(RUN_VALUES, "late").await?.value.unwrap();
+        let text = row["sealed"].as_str().unwrap();
+        assert_eq!(vault.open_record(RUN_VALUES, "late", text)?.expose(), "late");
+        assert!(open(&old, None).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_command_on_a_stopped_server_ends_an_online_change() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let (store, _) = filled(folder.path()).await?;
+        let old = MasterKey::file(folder.path().join(FILE))?;
+        let new = MasterKey::generate();
+        let vault = Vault::open_with(store.clone(), old.duplicate(), Some(new.duplicate())).await?;
+        let late = vault.seal_record(RUN_VALUES, "late", "late")?;
+        vault.begin_rotation().await?;
+        let mut changes = Commit::default();
+        changes.put(RUN_VALUES, "late", json!({"sealed": late}));
+        store.commit(changes).await?;
+        let ended = Vault::rotate_to(store.clone(), old, &new).await?;
+        assert_eq!((ended.values, ended.resumed), (1, true));
+        Vault::open(store, new).await?;
+        Ok(())
     }
 }

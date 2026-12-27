@@ -32,6 +32,9 @@ impl MasterKey {
         OsRng.fill_bytes(&mut *key.0);
         key
     }
+    pub(crate) fn duplicate(&self) -> Self {
+        Self(self.0.clone())
+    }
     pub fn from_hex(hex: &str) -> Result<Self> {
         let mut key = Self(Zeroizing::new([0; 32]));
         hex::decode_to_slice(hex, &mut *key.0)

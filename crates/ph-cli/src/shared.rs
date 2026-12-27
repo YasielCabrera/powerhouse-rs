@@ -64,6 +64,8 @@ pub const ADMIN: &[Names] = &[SETTINGS, &["data_dir"], CONNECTION];
 pub const OTHER_STORAGE: &[Names] = &[&["postgres_env", "hypercore"]];
 /// The database, without its models.
 pub const STORE: &[Names] = &[SETTINGS, STORAGE];
+/// The same, or a running server that has it.
+pub const ONLINE_STORE: &[Names] = &[SETTINGS, STORAGE, CONNECTION];
 /// The installed models, without documents.
 pub const CATALOG: &[Names] = &[SETTINGS, MODELS];
 /// A replay in memory that never opens the selected database.
@@ -257,7 +259,7 @@ mod tests {
             ("csd--------u", "identity grant x.json"),
             ("csd--------u", "identity accepted"),
             ("csd--------u", "identity revoke 0x1 did:key:x"),
-            ("csd--gh-----", "workflow secrets rotate"),
+            ("csd--gh----u", "workflow secrets rotate"),
             ("cs--p--en---", "models"),
             ("cs--p--en---", "model inspect lab/sprint"),
             ("cs--p--en---", "bindings lab/sprint"),

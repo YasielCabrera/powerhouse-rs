@@ -5,7 +5,7 @@
 //! store of a stopped server, and give the same report.
 mod kinds;
 use anyhow::{Context, Result, anyhow};
-pub use kinds::{Check, Compact, Facts, Rebuild};
+pub use kinds::{Check, Compact, Facts, Rebuild, VaultRotation};
 use ph_rt::{
     async_trait,
     duty::{Budget, Duty, Next},

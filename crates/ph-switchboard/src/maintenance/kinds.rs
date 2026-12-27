@@ -6,6 +6,7 @@ use ph_sdk::{
     Reactor,
     reactor::{Check as Found, Checking, Compacting, Compaction, Rebuilding},
 };
+use ph_secrets::Vault;
 use ph_store::Reclaim;
 use ph_sync::SyncManager;
 use serde::{Deserialize, Serialize};
@@ -231,5 +232,35 @@ impl Kind for Rebuild {
         } else {
             Step::NOW
         })
+    }
+}
+
+/// Encrypts the vault with another master key.
+pub struct VaultRotation {
+    pub vault: Option<Vault>,
+}
+impl VaultRotation {
+    /// A part of the server that encrypted a value before the change has stored
+    /// it after this time.
+    const PAUSE: Duration = Duration::from_secs(30);
+}
+#[async_trait]
+impl Kind for VaultRotation {
+    fn name(&self) -> &'static str {
+        "vault-rotation"
+    }
+    async fn step(&self, work: &mut Work, _: &Budget) -> Result<Step> {
+        let vault = self.vault.as_ref();
+        let vault = vault.context("this server has no encrypted values, because it runs no workflows and no AI gateway")?;
+        let changed: bool = read(&work.place)?;
+        if !changed {
+            work.report = json!(vault.begin_rotation().await?);
+            work.place = json!(true);
+            return Ok(Step::More(Self::PAUSE));
+        }
+        let late = vault.end_rotation().await?;
+        let values = work.report["values"].as_u64().unwrap_or(0);
+        work.report["values"] = json!(values + late as u64);
+        Ok(Step::Done)
     }
 }

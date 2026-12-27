@@ -4,8 +4,6 @@
 mod files;
 mod key;
 mod rotation;
-#[cfg(not(target_arch = "wasm32"))]
-pub use files::NEW_MASTER_ENV;
 pub use key::{MasterKey, Value};
 pub use rotation::Rotation;
 
@@ -14,10 +12,12 @@ use chrono::{SecondsFormat, Utc};
 use ph_store::{Commit, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_value, json, to_value};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// The variable with the master key, as 64 hex characters.
 pub const MASTER_ENV: &str = "PH_WORKFLOWS_SECRETS_MASTER_KEY";
+/// The variable with the next key, during a change of the key.
+pub const NEW_MASTER_ENV: &str = "PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY";
 const RECORDS: &str = "host.secrets.v1.rows";
 const SETTINGS: &str = "host.secrets.v1.settings";
 const CHECK: &str = "host.secrets.v1.check";
@@ -122,10 +122,10 @@ impl Row {
         );
         Ok(row)
     }
-    fn open(&self, key: &MasterKey, owner: Option<&str>) -> Result<Value> {
+    fn open(&self, keys: &Keys, owner: Option<&str>) -> Result<Value> {
         ensure!(self.stat.owned_by(owner), "secret owner mismatch");
         ensure!(self.stat.status == Status::Active, "secret was deleted");
-        key.open(
+        keys.open(
             self.enc.as_deref().context("missing encrypted value")?,
             &serde_json::to_vec(&self.stat)?,
         )
@@ -136,14 +136,38 @@ fn record_context(namespace: &str, key: &str) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&("host-record/1", namespace, key))?)
 }
 
+/// The keys of this process. One of them belongs to the store.
+#[derive(Clone)]
+struct Keys {
+    current: Arc<MasterKey>,
+    /// The other one, during a change of the key. It opens what was encrypted
+    /// before the change.
+    other: Option<Arc<MasterKey>>,
+    /// The current one is the new one.
+    changed: bool,
+}
+impl Keys {
+    fn open(&self, encoded: &str, context: &[u8]) -> Result<Value> {
+        self.current.open(encoded, context).or_else(|error| {
+            let other = self.other.as_ref();
+            other.map_or(Err(error), |key| key.open(encoded, context))
+        })
+    }
+}
+
 /// Server-only. The store sees metadata and ciphertext only. No secret is
 /// placed in a Reactor operation, event, package catalog or sync payload.
 #[derive(Clone)]
 pub struct Vault {
     store: Arc<dyn Store>,
-    key: Arc<MasterKey>,
+    /// All clones change together.
+    keys: Arc<RwLock<Keys>>,
 }
 impl Vault {
+    fn keys(&self) -> Keys {
+        let keys = self.keys.read();
+        keys.unwrap_or_else(PoisonError::into_inner).clone()
+    }
     /// Protect a private host record that must be committed atomically with
     /// another mutation. Distinct namespaces and keys bind the ciphertext
     /// to the intended row. This is disjoint from owner-facing secret refs.
@@ -152,12 +176,22 @@ impl Vault {
             SEALED.contains(&namespace) && !key.is_empty(),
             "unknown secret record identity"
         );
-        self.key.seal(text, &record_context(namespace, key)?)
+        let context = record_context(namespace, key)?;
+        self.keys().current.seal(text, &context)
     }
     pub fn open_record(&self, namespace: &str, key: &str, encoded: &str) -> Result<Value> {
-        self.key.open(encoded, &record_context(namespace, key)?)
+        self.keys().open(encoded, &record_context(namespace, key)?)
     }
     pub async fn open(store: Arc<dyn Store>, key: MasterKey) -> Result<Self> {
+        Self::open_with(store, key, None).await
+    }
+    /// Open with the one of both keys that belongs to the store. `next` is the
+    /// one of [`Self::begin_rotation`].
+    pub async fn open_with(
+        store: Arc<dyn Store>,
+        key: MasterKey,
+        next: Option<MasterKey>,
+    ) -> Result<Self> {
         let check = store.get(CHECK, "master").await?;
         if check.value.is_none() {
             ensure!(
@@ -179,10 +213,24 @@ impl Vault {
             .await?
             .value
             .context("workflow key missing")?;
-        key.verify(check.as_str().context("invalid workflow key metadata")?)?;
+        let check = check.as_str().context("invalid workflow key metadata")?;
+        let changed = next.as_ref().is_some_and(|key| key.verify(check).is_ok());
+        let (current, other) = match next {
+            Some(next) if changed => (next, Some(key)),
+            next => {
+                key.verify(check)?;
+                (key, next)
+            }
+        };
+        rotation::unfinished(store.as_ref(), other.as_ref()).await?;
+        let keys = Keys {
+            current: Arc::new(current),
+            other: other.map(Arc::new),
+            changed,
+        };
         Ok(Self {
             store,
-            key: Arc::new(key),
+            keys: Arc::new(keys.into()),
         })
     }
     fn stage(
@@ -195,7 +243,7 @@ impl Vault {
         let id = parse_ref(&stat.reference)?;
         let context = serde_json::to_vec(stat)?;
         let enc = value
-            .map(|text| self.key.seal(text, &context))
+            .map(|text| self.keys().current.seal(text, &context))
             .transpose()?;
         changes.guard(RECORDS, id, revision).put(
             RECORDS,
@@ -269,7 +317,7 @@ impl Vault {
         Ok(self.row(reference).await?.0.stat)
     }
     pub async fn get(&self, reference: &str, owner: Option<&str>) -> Result<Value> {
-        self.row(reference).await?.0.open(&self.key, owner)
+        self.row(reference).await?.0.open(&self.keys(), owner)
     }
     /// Use an exact owner. Host settings stay outside every document list.
     pub async fn list(&self, owner: Option<&str>) -> Result<Vec<SecretStat>> {
@@ -316,7 +364,7 @@ impl Vault {
         if row.stat.status == Status::Deleted {
             return Ok(None);
         }
-        let value = row.open(&self.key, None)?;
+        let value = row.open(&self.keys(), None)?;
         Ok(Some((row.stat, value)))
     }
     /// Replace one host setting at a time. Create the index and its row in
