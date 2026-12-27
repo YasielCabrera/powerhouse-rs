@@ -59,6 +59,10 @@ const PING: Duration = Duration::from_secs(30);
 /// The time for the end of all processes.
 const END: Duration = Duration::from_secs(10);
 
+/// The time that the server has before that, for `onShutdown` of its plugins.
+/// The end of a container often leaves ten seconds for everything.
+const GOODBYE: Duration = Duration::from_secs(7);
+
 /// What this program reads from its environment.
 struct Settings {
     listen: String,
@@ -95,11 +99,19 @@ pub async fn run() -> Result<()> {
         packages: Packages::new()?,
         last: Default::default(),
         live: Default::default(),
+        leaving: CancellationToken::new(),
     });
     let app = Router::new().fallback(connect).with_state(host.clone());
     tokio::select! {
         served = axum::serve(listener, app) => served?,
         stopped = stopped() => stopped?,
+    }
+    // A plugin can say goodbye first. The server ends the connection when it
+    // needs no process any more.
+    host.leaving.cancel();
+    let live = host.live().clone();
+    if let Some(live) = &live {
+        let _ = timeout(GOODBYE, live.ended.cancelled()).await;
     }
     // The packages of this run go with the program, after their processes.
     let live = host.live().take();
@@ -137,6 +149,8 @@ struct Host {
     /// The number of the last connection, which grows.
     last: Mutex<u64>,
     live: Mutex<Option<Live>>,
+    /// The system wants the end of this program.
+    leaving: CancellationToken,
 }
 /// A connection, which can wait for the end of an earlier one.
 #[derive(Clone, Default)]
@@ -258,6 +272,8 @@ enum Command {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum Report<'a> {
+    /// The program ends soon, and starts no other process.
+    Leaving,
     Read {
         package: &'a str,
         file: &'a str,
@@ -297,8 +313,14 @@ async fn serve(host: &Arc<Host>, socket: WebSocket, stop: &CancellationToken) {
         let mut sessions = HashMap::<u64, Session>::new();
         let mut heard = Instant::now();
         let mut ping = interval(PING);
+        let mut leaving = false;
         loop {
             let message = tokio::select! {
+                () = host.leaving.cancelled(), if !leaving => {
+                    leaving = true;
+                    out.send(Report::Leaving.message()).await?;
+                    continue;
+                }
                 message = stream.next() => message.context("the server left")??,
                 _ = ping.tick() => {
                     ensure!(heard.elapsed() < PING * 3, "the server does not answer");
@@ -327,6 +349,13 @@ async fn serve(host: &Arc<Host>, socket: WebSocket, stop: &CancellationToken) {
                 continue;
             }
             match serde_json::from_str(text)? {
+                Command::Start(start) if leaving => {
+                    let ended = Report::Ended {
+                        session: start.session,
+                        reason: "the companion stops, so try it again",
+                    };
+                    out.send(ended.message()).await?;
+                }
                 Command::Start(start) => {
                     let (input, lines) = mpsc::unbounded_channel();
                     let stop = all.child_token();
@@ -390,6 +419,7 @@ mod tests {
             packages: Packages::new().unwrap(),
             last: Default::default(),
             live: Default::default(),
+            leaving: Default::default(),
         }
     }
     fn proof(token: &str, number: u64) -> HeaderMap {

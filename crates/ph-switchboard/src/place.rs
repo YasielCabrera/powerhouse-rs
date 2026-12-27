@@ -63,6 +63,9 @@ pub struct Parts<'a> {
     /// synchronous webhook for its run. The host then does the work beside the
     /// request. This must not wait.
     pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Starts the server again when it has a quiet moment. A plugin of a host
+    /// without processes needs this once, because it can change the settings.
+    pub renew: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The longest time for one attempt of a workflow step on this host.
     pub step_limit: Option<Duration>,
     /// Where large request bodies go, for a host with little memory. The
@@ -94,6 +97,7 @@ impl<'a> Parts<'a> {
             site: None,
             packages: None,
             wake: None,
+            renew: None,
             step_limit: None,
             large: None,
             recovery: None,
@@ -130,6 +134,7 @@ pub(crate) struct Place {
     pub code: Code,
     pub background: Background,
     pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub renew: Option<Arc<dyn Fn() + Send + Sync>>,
     pub step_limit: Option<Duration>,
     pub large: Option<ph_api::Large>,
     pub recovery: Option<Duration>,
@@ -162,6 +167,7 @@ impl Place {
                 _ => Background::Program,
             },
             wake: None,
+            renew: None,
             step_limit: None,
             large: None,
             recovery: None,

@@ -192,6 +192,9 @@ impl PackageSink {
     pub fn rest(&self) -> bool {
         self.0.rest()
     }
+    pub fn leave(&self) {
+        self.0.leave();
+    }
     pub fn note(&self, text: &str) -> Result<(), JsError> {
         self.0.note(text).map_err(shown)
     }

@@ -83,6 +83,7 @@ impl Services<'_> {
             site,
             packages,
             wake,
+            renew,
             step_limit,
             large,
             recovery,
@@ -121,6 +122,7 @@ impl Services<'_> {
             code: packages.map_or(Code::Nobody, Code::Host),
             background: Background::Host(Passes::default()),
             wake,
+            renew,
             step_limit,
             large,
             recovery,
@@ -205,9 +207,10 @@ impl Installation {
         place: Place,
     ) -> Result<Embedded> {
         config.check(&place.variables)?;
-        let provision = Provision::new(&config, self.javascript.clone(), &place)?;
+        let mut provision = Provision::new(&config, self.javascript.clone(), &place)?;
         let pipeline =
             Pipeline::prepare(&mut config, &provision, plugins, Some(runtime), &place).await?;
+        provision.plugins = pipeline.packages();
         let configured =
             Box::pin(self.configure(&config, runtime, place, pipeline.clone(), provision)).await;
         let mut embedded = match configured {
@@ -642,9 +645,11 @@ impl Installation {
             builder.mount(graph)?;
         }
         let contributed = plugins.ready(&host).await?;
-        for group in &contributed {
-            for graph in &group.graphs {
-                builder.mount(Arc::new(graph.clone()))?;
+        if !provision.hosted() {
+            for group in &contributed {
+                for graph in &group.graphs {
+                    builder.mount(Arc::new(graph.clone()))?;
+                }
             }
         }
         let failures = Failures::new(config.strict_extensions, host.omitted.clone());
@@ -655,6 +660,13 @@ impl Installation {
         }
         let mut graphs = vec![];
         let mut nodes = workflow_nodes;
+        let max_body = host.limits.max_body_bytes;
+        let mut contributed = contributed;
+        if provision.hosted() {
+            // Its plugins do not stop the server, like all code of packages.
+            contributed = failures.plugins(&nodes, contributed, max_body)?;
+            graphs.extend(contributed.iter().flat_map(|group| group.graphs.clone()));
+        }
         let mut runners = processors
             .into_iter()
             .map(|p| Runner::shared(reactor.clone(), p))
@@ -757,7 +769,6 @@ impl Installation {
             site.as_ref().and_then(|s| s.models.clone()),
             failures.clone(),
         );
-        let max_body = host.limits.max_body_bytes;
         let (mut graphs, fixed) = failures
             .routes(&nodes, graphs, &contributed, max_body)
             .await?;
@@ -765,6 +776,9 @@ impl Installation {
         let count = graphs.len();
         graphs.extend(managed.restore().await?);
         tasks.extend(managed.late()?);
+        if let Some(duty) = plugins.duties(&host, place.renew.clone()) {
+            tasks.push(Arc::new(Duties::one(duty, changes)));
+        }
         if let Some(uploads) = runtime.manager.uploads() {
             tasks.push(Arc::new(Duties::one(uploads.unused(), changes)));
             if !runtime.manager.aside().is_empty() {

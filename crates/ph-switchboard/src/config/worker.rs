@@ -28,10 +28,12 @@ use Mark::*;
 
 const OBJECT: &str = "the documents are in the database of the object";
 const ONE_THREAD: &str = "an object has one thread";
-const NO_NODE: &str = "it needs a process of Node, which a Worker does not have";
+const NO_NODE: &str =
+    "it needs a process of Node, which a Worker has only with `extensions.companion`";
 const MEMORY: &str = "the platform gives 128 MB to each part of a package. This counts only for a companion, see `extensions.companion`";
 /// These have a meaning in a companion.
-const PROCESSES: [&str; 2] = [
+const PROCESSES: [&str; 3] = [
+    "hostPlugins",
     "extensionLimits.workerMemoryMb",
     "workflowLimits.workerMemoryMb",
 ];
@@ -255,7 +257,10 @@ impl Config {
         let _: Config = serde_json::from_str(text)?;
         let mut given: Value = serde_json::from_str(text)?;
         let mut found = Found {
-            companion: given["extensions"]["companion"] == true,
+            companion: match &given["extensions"]["companion"] {
+                Value::Bool(on) => *on,
+                other => other.is_string(),
+            },
             ..Default::default()
         };
         found.look(

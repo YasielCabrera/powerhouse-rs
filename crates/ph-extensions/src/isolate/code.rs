@@ -111,7 +111,9 @@ impl IsolateCode {
         let Some(package) = entry.package().cloned() else {
             return refuse("a folder");
         };
-        if !matches!(kind, "subgraph" | "processor" | "job" | "piece") {
+        // A plugin lives as long as its server, and an isolate does not.
+        let plugin = kind == "plugin";
+        if !plugin && !matches!(kind, "subgraph" | "processor" | "job" | "piece") {
             return refuse(&format!("a process, like each {kind}"));
         }
         if entry.options["database"] == "memory"
@@ -130,6 +132,7 @@ impl IsolateCode {
         let needs = needs_node(|path| package.bytes(path).ok(), path);
         let marked = package.manifest().bundles.get(path);
         let needs = match needs {
+            None if plugin => Some("a process of Node".into()),
             Some(feature) => Some(format!("node:{feature}")),
             // The bundler can know of more.
             None => marked

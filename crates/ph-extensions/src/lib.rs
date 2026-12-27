@@ -23,7 +23,7 @@ mod network;
 #[cfg(feature = "native")]
 mod node;
 mod plugin;
-pub use plugin::{NodePlugin, PluginServices};
+pub use plugin::{NodePlugin, PluginServices, Replay};
 mod subgraph;
 pub use calls::{Listeners, Services};
 #[cfg(feature = "native")]

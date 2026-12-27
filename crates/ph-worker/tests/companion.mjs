@@ -5,7 +5,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { createServer as createHttp } from "node:http";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -18,6 +24,7 @@ import { startCompanion } from "../../../interop/companion.mjs";
 import { dialer } from "../../ph-extensions/companion-host.mjs";
 import {
   check,
+  CREATE,
   finish,
   flow,
   OPEN,
@@ -65,6 +72,11 @@ async function companion(run) {
   /** Ends it without a word, and starts it again for the next connection. */
   own.kill = async () => {
     await program.kill();
+    program = await startCompanion(PROGRAM, { listen: address, token });
+  };
+  /** The same, as the platform ends a container. */
+  own.stop = async () => {
+    await program.stop();
     program = await startCompanion(PROGRAM, { listen: address, token });
   };
   try {
@@ -216,6 +228,8 @@ const containers = (async () => {
       const { env, enableInternet } = JSON.parse(await body(request));
       assert(enableInternet);
       starts.push(env);
+      await program?.kill();
+      program = undefined;
       if (!broken)
         program = await startCompanion(PROGRAM, {
           token: env.PH_EXTENSION_HOST_TOKEN,
@@ -254,8 +268,7 @@ const containers = (async () => {
         ]);
         await kill();
         assert.deepEqual(await host.query("{ calls }"), { calls: 1 });
-        // The object lost what it knew, and its container ran on. It has the
-        // token on its disk, but this fake object cannot see the container.
+        // The object of the container starts again too.
         await host.restart();
         await started(host);
         assert.deepEqual(await host.query("{ calls }"), { calls: 1 });
@@ -292,6 +305,180 @@ const containers = (async () => {
     await program?.kill();
   }
 })();
+
+const PLUGIN = `
+import { appendFileSync } from "node:fs";
+const tell = (event) => appendFileSync(process.env.EVENTS, event + "\\n");
+const graph = {
+  name: "audit",
+  typeDefs: "type Query { audit: String! }",
+  resolvers: { Query: { audit: () => "process " + process.pid } },
+};
+export const audit = {
+  name: "audit",
+  appliesTo: "switchboard",
+  hooks: {
+    transformServerOptions(options) {
+      tell("transform");
+      return { ...options, mcp: true };
+    },
+    onReadModelsRegistering: () => tell("models"),
+    onHttpMounting(ctx) {
+      tell("http");
+      ctx.api.app.get("/hello", (_, response) => response.end("hello"));
+    },
+    onReactorReady: () => tell("reactor"),
+    onSubgraphsRegistering(ctx) {
+      tell("graphs");
+      ctx.graphqlManager.registerSubgraphInstance(graph, "graphql", false);
+    },
+    onDrivesReady: () => tell("ready"),
+    onShutdown: () => tell("shutdown"),
+  },
+};`;
+const START = ["transform", "models", "http", "reactor", "graphs", "ready"];
+const plugins = (name, setting, run) => {
+  const file = join(folder, name);
+  const events = () =>
+    existsSync(file) ? readFileSync(file, "utf8").trim().split("\n") : [];
+  return companion((own) =>
+    check(
+      name,
+      {
+        ...OPEN,
+        extensions: { companion: setting },
+        extensionEnvironment: { "@team/audit": ["EVENTS"] },
+      },
+      async (host) => {
+        host.companion = own;
+        await host.supply([pack("@team/audit", PLUGIN, ["plugin", "audit"])]);
+        // The object asks the plugin once, and starts again with its answers.
+        await until("the answers of the plugin", async () => {
+          const ready = await host.text("/ready").catch(() => "");
+          return ready === "OK";
+        });
+        assert.deepEqual(events().slice(0, 7), [...START, "shutdown"]);
+        return run(host, own, events);
+      },
+      { EVENTS: file },
+    ),
+  );
+};
+const plugin = plugins("A host plugin", true, async (host, own, events) => {
+  // A start with the answers needs no process.
+  const { connections } = own;
+  await host.restart();
+  assert.equal(await host.text("/ready"), "OK");
+  const mcp = await host.fetch("/mcp", { method: "POST", body: "{}" });
+  assert.notEqual(mcp.status, 404, "the plugin turned MCP on");
+  assert.equal(own.connections, connections);
+  assert.equal(events().length, 7);
+
+  // The first call starts one, which runs the hooks first. On a slow computer
+  // it can rest between two calls.
+  const route = await host.fetch("/api/@team/audit/hello");
+  assert.equal(await route.text(), "hello");
+  const first = await host.query("{ audit }");
+  const second = await host.query("{ audit }");
+  if (events().length === 7 + START.length) assert.deepEqual(second, first);
+  // It can clean up before the container stops, and before it rests.
+  await own.stop();
+  assert.notDeepEqual(await host.query("{ audit }"), second);
+  await until("the end of the connection", () => own.open.size === 0);
+  const starts = events().length / (START.length + 1);
+  assert(starts >= 3, `${starts}`);
+  assert.deepEqual(
+    events(),
+    Array.from({ length: starts }, () => [...START, "shutdown"]).flat(),
+  );
+});
+const stays = plugins(
+  "A plugin that always runs",
+  "always",
+  async (host, own, events) => {
+    await until("the start of the plugin", () => events().length === 13);
+    const first = await host.query("{ audit }");
+    await delay(12_000);
+    assert.deepEqual(await host.query("{ audit }"), first);
+    assert.equal(own.open.size, 1);
+  },
+);
+
+const clash = renown((url, address, token) =>
+  companion((own) => {
+    const names = ["@team/audit", "@team/clash"];
+    const file = join(folder, "clash");
+    return check(
+      "Two plugins with the same graph",
+      {
+        ...COMPANION,
+        node: { ...OPEN.node, renown: { source: "rest", url } },
+        authorization: { policy: "ADMIN_ONLY", admins: [address] },
+        hostPlugins: names.map((name) => ({ module: `${name}/audit` })),
+        extensionEnvironment: Object.fromEntries(
+          names.map((name) => [name, ["EVENTS"]]),
+        ),
+      },
+      async (host) => {
+        host.headers = { authorization: token };
+        host.companion = own;
+        await host.supply(
+          names.map((name) => {
+            const own = PLUGIN.replace(
+              /name: "audit",(?=\s+appliesTo)/,
+              `name: "${name}",`,
+            );
+            return pack(name, own, ["plugin", "audit"]);
+          }),
+        );
+        // The second one does not stop the server.
+        const out = "subgraph audit of @team/clash is left out";
+        await until("the plugin that is left out", async () =>
+          (await host.text("/ready").catch(() => "")).includes(out),
+        );
+        assert.match((await host.query("{ audit }")).audit, /^process/);
+
+        // The server that waits for an archive runs no plugin.
+        const put = async () => {
+          const answer = await host.fetch("/operator/archive", {
+            method: "PUT",
+          });
+          return { status: answer.status, ...(await answer.json()) };
+        };
+        const { errors } = await put();
+        assert.equal(errors?.[0].extensions.code, "SERVER_RESTARTED");
+        await until("the start for an archive", async () => {
+          const { status, position } = await put().catch(() => ({}));
+          return status === 200 && position === 0;
+        });
+      },
+      { EVENTS: file },
+    );
+  }),
+);
+
+const broken = companion((own) => {
+  const file = join(folder, "broken");
+  const tries = () => readFileSync(file, "utf8").split("transform").length - 1;
+  return check(
+    "A plugin that fails waits for its next try",
+    { ...COMPANION, extensionEnvironment: { "@team/audit": ["EVENTS"] } },
+    async (host) => {
+      host.companion = own;
+      const source = PLUGIN.replace('tell("reactor")', "missing()");
+      await host.supply([pack("@team/audit", source, ["plugin", "audit"])]);
+      const fails = async () =>
+        /code of the host plugins is set aside/.test(await host.text("/ready"));
+      await until("the failure of the plugin", fails);
+      await host.query(CREATE);
+      await host.restart();
+      await until("the note about the plugin", fails);
+      await host.query(CREATE);
+      assert.equal(tries(), 1);
+    },
+    { EVENTS: file },
+  );
+});
 
 const PIECE = "@team/piece-shell";
 const SHELL = `
@@ -432,7 +619,17 @@ const tokens = companion(async ({ direct, token }) => {
 });
 
 try {
-  await Promise.all([queries, refused, containers, steps, tokens]);
+  await Promise.all([
+    queries,
+    refused,
+    containers,
+    plugin,
+    stays,
+    clash,
+    broken,
+    steps,
+    tokens,
+  ]);
 } finally {
   rmSync(folder, { recursive: true, force: true });
 }

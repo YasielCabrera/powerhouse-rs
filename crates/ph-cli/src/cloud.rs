@@ -259,8 +259,10 @@ impl Project {
         }
         let lacks = self.worker.lacks_companion();
         ensure!(
-            !settings.config.extensions.companion || self.worker.has_program() || lacks.is_empty(),
-            "extensions.companion is true, but {CONFIG} has no container for it. Add there: {}. {ENTRY} also has to export the class Companion",
+            !settings.config.extensions.companion.on()
+                || self.worker.has_program()
+                || lacks.is_empty(),
+            "extensions.companion is on, but {CONFIG} has no container for it. Add there: {}. {ENTRY} also has to export the class Companion",
             lacks.join("; ")
         );
         Ok(settings.config)

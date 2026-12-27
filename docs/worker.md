@@ -495,8 +495,7 @@ Subgraphs, HTTP routes, webhooks, processors, jobs and [workflow pieces](#pieces
 
 These need Node or a database, and the server leaves them out with the reason:
 
-- Plugins.
-- Entries that use modules of Node that an isolate does not have, for example `node:child_process`. [A companion](#code-that-needs-node) runs them.
+- [Host plugins](#host-plugins), and entries that use modules of Node that an isolate does not have, for example `node:child_process`. [A companion](#code-that-needs-node) runs both.
 - Subgraphs and processors with [tables](packages.md#store-tables).
 
 `getDocumentModelModule` throws an error, because an isolate cannot wait for an answer inside a function that is not asynchronous. Import the model from the package, or send actions.
@@ -516,6 +515,18 @@ On Cloudflare the companion is a container that belongs to the class `Companion`
 - The code of all packages runs as one user of the companion, as on a native server. Install only packages that you trust.
 
 If the setting is on and the deployment has no companion, `/ready` says so. A model that needs Node stays refused.
+
+### Host plugins
+
+With a companion, the server also runs the [lifecycle plugins](packages.md#mount-a-lifecycle-plugin) of the packages that come with the deployment, which are the `packages()` of your own class. `hostPlugins` selects them as on a native server. A plugin of a package that you installed later does not run.
+
+**The server asks each plugin only once.** It runs all hooks of a start, and stores the options and the names of the routes and graphs that the plugin has chosen. Then it starts again with these. It asks again after a change of the settings, of the variables of the plugin, of the packages or of the version of the server. Until it has the answers, `/ready` names the plugins, and the server works without them. If a plugin fails, `/ready` says so, the reason is in the log, and the server tries again with pauses that grow.
+
+- **The process of a plugin runs only while something calls it.** Each new process first runs all hooks of a start, in the same order, and only then the call. So a hook can run many times, and must register the same routes and graphs each time. If they differ, the call fails, and the next start of the server asks the plugin again.
+- `onShutdown` runs before such a process ends: when nobody used it for some seconds, and when the container stops. It has five seconds. It does not run if the platform ends the object or the container without a warning.
+- **A plugin that works without a call**, for example with a timer, needs `"companion": "always"`. The processes of the plugins and the container then never sleep, and the server starts them again within 30 seconds if they end. The object also stays awake. Your account pays for all this time.
+- A plugin cannot add a drive. Declare it in `node.drives`.
+- A graph or a route that is there already does not stop the server. The later plugin is left out, and `/ready` names it.
 
 ### Start of a package
 
@@ -601,7 +612,7 @@ The server works without them, and only their downloads fail until you have copi
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The Connect site.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
-- Code of packages with [tables](packages.md#store-tables), plugins, and models that cannot run in QuickJS.
+- Code of packages with [tables](packages.md#store-tables), and models that cannot run in QuickJS, also with [a companion](#code-that-needs-node).
 - Other commands of `ph-rs` that open a data directory. `doctor`, `compact`, `rebuild` and `processors` work with [`--url`](operations.md#maintain-a-running-server). For the others, [move the store to your computer](#back-up-and-move-a-store).
 
 ## Size and speed
@@ -687,7 +698,7 @@ The other tests look inside the object:
 - [files.mjs](../crates/ph-worker/tests/files.mjs) uploads and downloads 90 MB, sends wrong files and invented orders, ends uploads and the object in the middle, and copies the files of a drive from and to a native server.
 - [sockets.mjs](../crates/ph-worker/tests/sockets.mjs) lets the object sleep under 50 WebSockets with both protocols and under event streams, also with the clients of `graphql-ws` and `graphql-sse`. It revokes a credential meanwhile, lets a token end, and checks that a mutation runs once. It also has clients that do not read, streams that the client closed, and errors that end the program.
 - [packages.mjs](../crates/ph-worker/tests/packages.mjs) runs the code of 12 packages at once, and packages that cannot start. It checks what a package can reach, with and without `extensionNetwork`, a call that never ends, jobs and processors after a restart, and subscriptions that keep the object awake.
-- [companion.mjs](../crates/ph-worker/tests/companion.mjs) runs code that needs Node in a companion on the same computer. It kills the companion during a query and during a step, ends the object during a step, and counts the connections: none without the setting, and none without work. It also starts the class of the container with a program in place of the container.
+- [companion.mjs](../crates/ph-worker/tests/companion.mjs) runs code that needs Node in a companion on the same computer. It kills the companion during a query and during a step, ends the object during a step, and counts the connections: none without the setting, and none without work. It also starts the class of the container with a program in place of the container, and runs a host plugin over a restart, a pause and a stop.
 - [container.mjs](../crates/ph-worker/tests/container.mjs) runs code that needs Node in a real container, kills it during a call, and lets it sleep. It needs Docker on Linux, and the internet for one image.
 - [uploads.mjs](../crates/ph-worker/tests/uploads.mjs) uploads, installs and removes a package. It ends the server in the middle of the upload and before the installation, and sends wrong archives.
 - [cloud.mjs](../crates/ph-worker/tests/cloud.mjs) packs the Worker, and runs `ph-rs cloud init`, `dev` and `deploy --dry-run` and the template with the real `wrangler`. This one needs the npm registry.

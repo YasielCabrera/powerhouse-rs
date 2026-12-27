@@ -79,6 +79,9 @@ extern "C" {
     /// Call [`Server::work`] soon. The caller does not wait for it.
     #[wasm_bindgen(method)]
     fn wake(this: &Host);
+    /// Start the object again as soon as no call needs it.
+    #[wasm_bindgen(method)]
+    fn renew(this: &Host);
     /// Runs the models in JavaScript.
     #[wasm_bindgen(method, getter)]
     pub fn quickjs(this: &Host) -> models::Engines;
@@ -529,7 +532,7 @@ pub(crate) fn deployment(settings: &str, bindings: SendWrapper<JsValue>) -> Resu
         // A complete server also starts without it, and says so at /ready.
         let text: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
         let wanted = &text["extensions"]["companion"];
-        if lacks_companion && *wanted == true {
+        if lacks_companion && (*wanted == true || wanted.is_string()) {
             missing.0.push(COMPANION);
         }
         return Err(missing.into());
@@ -603,7 +606,7 @@ async fn open(
     models.files = host
         .uploads()
         .map(|files| Arc::new(Uploads::new(files)) as _);
-    models.companion = config.extensions.companion;
+    models.companion = config.extensions.companion.on();
     let mut parts =
         ph_runtime::Parts::with_models(store.clone(), key, account, models, node).await?;
     parts.reactor.access_cache = Some(ACCESS);
@@ -624,7 +627,7 @@ async fn open(
         );
     }
     let lacks_administrator = config.lacks_administrator();
-    let companion = config.extensions.companion;
+    let companion = config.extensions.companion.on();
     let companion = packages::companion(companion, host.companion(), &host.name());
     let lacks_companion = matches!(companion, Companion::Missing);
     if lacks_companion {
@@ -659,6 +662,8 @@ async fn open(
     });
     let waits = host.clone();
     parts.wake = Some(Arc::new(move || waits.wake()));
+    let again = host.clone();
+    parts.renew = Some(Arc::new(move || again.renew()));
     parts.large = Some(Large::new(Arc::new(bodies::Table::open(store.clone())?)));
     let isolates = host.isolates();
     let isolates =

@@ -32,6 +32,9 @@ use wasm_bindgen::prelude::*;
 const START: &[&str] = &[
     "$ph/lease",
     "attachments.compared",
+    // What the code of the deployment said about itself, soon after a start.
+    "extensions.descriptions",
+    "extensions.plugins",
     "host.secrets.v1.check",
     "processor.checkpoint",
     "reactor.settings",

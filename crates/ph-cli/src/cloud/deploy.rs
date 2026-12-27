@@ -144,7 +144,7 @@ impl<'a> Plan<'a> {
             administrators: access.admins.clone(),
             secrets: names,
             values,
-            container: settings.extensions.companion && !worker.has_program(),
+            container: settings.extensions.companion.on() && !worker.has_program(),
         })
     }
     fn upload(&self) -> Vec<&str> {
