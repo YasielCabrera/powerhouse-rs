@@ -249,7 +249,8 @@ export const tests = [
       await until("its answers", () => eager.heard.length >= 3);
       const kinds = eager.heard.map((message) => message.type);
       assert.deepEqual(kinds, ["connection_ack", "data", "complete"]);
-      eager.socket.close();
+      eager.say({ type: "connection_terminate" });
+      assert.match(await eager.closed, /^1000 /);
     },
   ],
   [

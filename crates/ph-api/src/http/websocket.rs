@@ -109,7 +109,7 @@ async fn serve(socket: WebSocket, connection: Connection) {
         }
         match close {
             Some(Some(close)) => break close,
-            Some(None) => return,
+            Some(None) => break Close::new(1000, ""),
             None => {}
         }
     };

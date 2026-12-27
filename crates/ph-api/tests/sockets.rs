@@ -50,8 +50,7 @@ async fn talk(address: SocketAddr, offered: &[&str], say: &[&str]) -> Result<Vec
                 break;
             }
             Ok(_) => {}
-            // The older protocol ends without a close message.
-            Err(_) => break,
+            Err(error) => heard.push(error.to_string()),
         }
     }
     Ok(heard)
@@ -73,7 +72,7 @@ async fn both_protocols_speak_over_a_real_socket() -> Result<()> {
 
     let cases: [(&[&str], &[&str], &[&str]); 2] = [
         (&[TRANSPORT], &[INIT, INIT], &[TRANSPORT, ack, &too_many]),
-        (&[LEGACY], &[INIT, INIT], &[LEGACY, ack, &error]),
+        (&[LEGACY], &[INIT, INIT], &[LEGACY, ack, &error, "1000 "]),
     ];
     for (offered, say, expected) in cases {
         assert_eq!(talk(address, offered, say).await?, expected);
