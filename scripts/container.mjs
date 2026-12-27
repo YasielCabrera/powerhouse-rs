@@ -180,6 +180,16 @@ const compose = (...args) => {
   assert.equal(run.status, 0, `compose ${args[0]}: ${run.stderr}`);
   return run.stdout.trim();
 };
+/** Registries fail now and then, and that says nothing about the image. */
+async function pull(...services) {
+  for (let tries = 3; ; await sleep(10_000))
+    try {
+      return compose("pull", "--quiet", "--policy", "missing", ...services);
+    } catch (error) {
+      if (!--tries) throw error;
+      console.log(`again: ${error.message}`);
+    }
+}
 const randomPassword = randomBytes(24).toString("hex");
 async function graphql(query, headers = {}) {
   const response = await fetch(`${url}/graphql`, {
@@ -220,6 +230,7 @@ function secure(host, path, headers = {}, body) {
 const passed = (text) => console.log("ok " + text);
 
 try {
+  await pull("postgres", "connect", "prometheus");
   compose("up", "--detach", "--wait", "--wait-timeout", "180", "--no-build");
   const server = compose("ps", "--quiet", "switchboard");
   assert.equal(docker("exec", server, "id", "-u"), "1000");
@@ -283,6 +294,7 @@ try {
   passed("a document is present after the container was replaced");
 
   https = { port: httpsPort };
+  await pull("caddy");
   compose("up", "--detach", "--wait", "--no-build");
   const authority = "/data/caddy/pki/authorities/local/root.crt";
   await until("Caddy has no certificate", () => {
