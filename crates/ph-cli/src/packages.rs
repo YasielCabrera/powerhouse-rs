@@ -1,8 +1,9 @@
-use crate::{guest, sdk};
+use crate::{assemble, guest, sdk};
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use ph_model::{Model, Registry};
 use ph_model_js::NodeOptions;
+use ph_packages::VerifiedPackage;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -96,23 +97,38 @@ pub enum Package {
         #[arg(long)]
         output: Option<String>,
     },
-    /// Bundle the models of a trusted JavaScript or TypeScript package into one
-    /// file that runs without Node.
+    /// Bundle a trusted JavaScript or TypeScript package into one file that
+    /// needs no folder node_modules.
     ///
-    /// The file runs in QuickJS, on a server and on a Worker. Some modules of
-    /// Node have a small replacement: the hashes of node:crypto, and Buffer. A
-    /// model that needs another one is refused. The command runs the cases in
-    /// the folder `cases` in Node and in QuickJS, and both must give the
-    /// expected results.
+    /// The file is an archive for a server without folders, such as a Worker,
+    /// with the models, subgraphs, processors and jobs of the package. The
+    /// command prints the digest that the server needs with it. `ph-rs install
+    /// --url` bundles a published package and sends it.
+    ///
+    /// The models run in QuickJS. Some modules of Node have a small replacement
+    /// there: the hashes of node:crypto, and Buffer. A model that needs another
+    /// one is refused. The command also runs the cases in the folder `cases`.
     Bundle {
-        /// An installed npm package or a source file.
+        /// The folder of a package, an installed npm package, a source file, or
+        /// the powerhouse.json of a package without Node.
         module: String,
-        /// Bundle the models. Other parts of a package cannot be bundled yet.
-        #[arg(long, required = true)]
+        /// Write only the models, as one JavaScript file. The cases then run in
+        /// Node too.
+        #[arg(long)]
         models: bool,
         /// One export with a model. The default is all models.
-        #[arg(long, value_name = "EXPORT")]
+        #[arg(long, value_name = "EXPORT", requires = "models")]
         select: Option<String>,
+        /// The name of the package. The default is the one in package.json.
+        #[arg(long, conflicts_with = "models")]
+        name: Option<String>,
+        /// JSON declaring models, extension entrypoints and typed host options.
+        /// The default is everything that a server can load.
+        #[arg(long, value_name = "FILE", conflicts_with = "models")]
+        recipe: Option<PathBuf>,
+        /// Rust SDK checkout with npm dependencies installed.
+        #[arg(long, conflicts_with = "models")]
+        sdk: Option<PathBuf>,
         /// The file to write.
         #[arg(long)]
         output: PathBuf,
@@ -246,11 +262,30 @@ impl Package {
             }
             Self::Bundle {
                 module,
-                models: _,
+                models: true,
                 select,
                 output,
                 cases,
+                ..
             } => bundle(module, select.as_deref().unwrap_or_default(), output, cases)?,
+            Self::Bundle {
+                module,
+                name,
+                recipe,
+                sdk,
+                output,
+                cases,
+                ..
+            } => {
+                let archive = Archive::build(module, name, recipe, sdk).await?;
+                let cases = archive.verify(cases)?;
+                std::fs::write(output, &archive.bytes)
+                    .with_context(|| format!("write {}", output.display()))?;
+                let mut report = archive.report()?;
+                report["archive"] = json!(output);
+                report["cases"] = json!(cases);
+                report
+            }
             Self::Lock {
                 name,
                 host,
@@ -293,6 +328,127 @@ impl Package {
     }
 }
 
+/// A package in one file, for a server without folders.
+pub struct Archive {
+    pub package: VerifiedPackage,
+    pub version: Option<String>,
+    pub digest: String,
+    pub bytes: Vec<u8>,
+}
+impl Archive {
+    async fn build(
+        module: &str,
+        name: &Option<String>,
+        recipe: &Option<PathBuf>,
+        sdk: &Option<PathBuf>,
+    ) -> Result<Self> {
+        let path = Path::new(module);
+        if path
+            .file_name()
+            .is_some_and(|name| name == "powerhouse.json")
+        {
+            ensure!(
+                name.is_none() && recipe.is_none(),
+                "{module} has the name and the parts of the package already"
+            );
+            return Self::pack(path);
+        }
+        // The build must find the modules that the package imports.
+        let folder = match dunce::canonicalize(path) {
+            Ok(path) if path.is_dir() => path,
+            Ok(path) => path.parent().context("no folder")?.to_owned(),
+            Err(_) => std::env::current_dir()?,
+        };
+        let stage = tempfile::Builder::new()
+            .prefix(".ph-bundle-")
+            .tempdir_in(folder)?;
+        let output = stage.path().join("package");
+        let options = assemble::Options::portable(
+            module.to_owned(),
+            output.clone(),
+            name.clone(),
+            recipe.clone(),
+            sdk.clone(),
+        );
+        options.build().await?;
+        Self::pack(&output.join("powerhouse.json"))
+    }
+    /// Pack an approved package whose files need no folder.
+    pub fn pack(manifest: &Path) -> Result<Self> {
+        let package = ph_packages::verify(manifest)?;
+        let bundled = |path: &String| package.manifest().bundles.contains_key(path);
+        let mut paths = package
+            .manifest()
+            .extensions
+            .iter()
+            .map(|entry| &entry.path);
+        // Its code can import modules that an archive does not have.
+        if let Some(path) = paths.find(|path| !bundled(path)) {
+            anyhow::bail!(
+                "nobody bundled {path} of {}. Make the archive from the source of the package",
+                package.name
+            );
+        }
+        let mut bytes = vec![];
+        let digest = ph_packages::bundle::write(&package, &mut bytes)?;
+        // The folder can be a temporary one, so go on as the server will.
+        let manifest = package.manifest().canonical()?;
+        let package =
+            ph_packages::verify_files(&manifest, |path| package.bytes(path).map(<[u8]>::to_vec))?;
+        let about = package.bytes("package.json").ok();
+        let about = about.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+        let version = about.and_then(|about| Some(about["version"].as_str()?.to_owned()));
+        Ok(Self {
+            package,
+            version,
+            digest,
+            bytes,
+        })
+    }
+    /// Run the cases with the models of the archive.
+    fn verify(&self, cases: &[PathBuf]) -> Result<Vec<Value>> {
+        let mut registry = Registry::new();
+        ph_packages::PackageLoader::default().install_verified(&mut registry, &self.package)?;
+        if registry.iter().next().is_none() && cases.is_empty() {
+            return Ok(vec![]);
+        }
+        let suites = suites(cases)?;
+        let results = suites.iter().map(|(path, bytes)| {
+            let result = ph_model::cases::verify(&registry, bytes);
+            Ok(json!(result.with_context(|| path.display().to_string())?))
+        });
+        results.collect()
+    }
+    pub fn report(&self) -> Result<Value> {
+        let package = &self.package;
+        let needs_node = package.manifest().needs_node();
+        for reason in &needs_node {
+            eprintln!("warning: a server without Node refuses this archive, because {reason}");
+        }
+        Ok(json!({
+            "name": package.name,
+            "version": self.version,
+            "digest": self.digest,
+            "bytes": self.bytes.len(),
+            "models": package.models().map(|m| json!({"id":m.id,"version":m.version})).collect::<Vec<_>>(),
+            "extensions": package.extensions.iter().map(|e| json!({"kind":e.kind,"export":e.export})).collect::<Vec<_>>(),
+            "bundles": package.manifest().bundles,
+            "missing": package.missing(),
+            "needsNode": needs_node,
+        }))
+    }
+}
+
+/// The cases of the project in this folder, and the other files.
+fn suites(cases: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    let mut suites = guest::suites(&std::env::current_dir()?.join("cases"))?;
+    for path in cases {
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        suites.push((path.clone(), bytes));
+    }
+    Ok(suites)
+}
+
 /// Whether the first model of these cases is in the registry. Cases that are
 /// not valid count too, so that running them gives the reason.
 fn opens(cases: &[u8], registry: &Registry) -> bool {
@@ -316,22 +472,18 @@ fn bundle(module: &str, export: &str, output: &Path, cases: &[PathBuf]) -> Resul
     let same = |(one, other): (&Model, &Model)| one.definition() == other.definition();
     ensure!(
         node.len() == quickjs.len() && node.iter().zip(quickjs).all(same),
-        "the models have other definitions in QuickJS than in Node. A definition must not depend on the engine, the time or random numbers"
+        assemble::OTHER_MODELS
     );
     let models = guest::summary(registry);
-    let mut suites = guest::suites(&project.join("cases"))?;
+    let mut suites = suites(cases)?;
     if !export.is_empty() {
         suites.retain(|(path, bytes)| {
-            let bundled = opens(bytes, registry);
+            let bundled = cases.contains(path) || opens(bytes, registry);
             if !bundled {
                 eprintln!("{} is for other models, so it did not run", path.display());
             }
             bundled
         });
-    }
-    for path in cases {
-        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        suites.push((path.clone(), bytes));
     }
     let mut results = vec![];
     for (path, bytes) in &suites {

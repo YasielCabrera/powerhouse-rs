@@ -3,11 +3,13 @@
 //! ancestry. Standalone builds use the local npm cache with scripts disabled.
 use anyhow::{Context, Result, ensure};
 use ph_model_js::NodeOptions;
-use ph_packages::{Artifact, Binding, ExtensionEntry, MissingPart, ModelPin, PackageManifest};
+use ph_packages::{
+    Artifact, Binding, Bundle, ExtensionEntry, MissingPart, ModelPin, PackageManifest, Runs,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::Stdio,
@@ -17,6 +19,9 @@ use tokio::{io::AsyncWriteExt, process::Command};
 
 /// One module of several files. It uses the constant `request`.
 const IMPORT: &str = concat!(
+    // It has constants, so it must run before the rest.
+    include_str!("../../ph-extensions/bundle.mjs"),
+    "\n",
     include_str!("../js/import.mjs"),
     "\n",
     include_str!("../js/web.mjs"),
@@ -25,8 +30,12 @@ const IMPORT: &str = concat!(
     "\n",
     include_str!("../js/offline.mjs"),
     "\n",
+    include_str!("../js/portable.mjs"),
+    "\n",
     include_str!("../../ph-extensions/federation.mjs")
 );
+
+pub const OTHER_MODELS: &str = "the models have other definitions in QuickJS than in Node. A definition must not depend on the engine, the time or random numbers";
 
 #[derive(clap::Args, Default)]
 pub struct Options {
@@ -106,6 +115,9 @@ pub struct Options {
     /// The runtime dependency project has peers in versions that do not match.
     #[arg(skip)]
     peer_conflicts: bool,
+    /// The files need no folder node_modules, and the models run in QuickJS.
+    #[arg(skip)]
+    portable: bool,
 }
 /// A package from a registry, with its dependencies in an npm project.
 pub struct Published {
@@ -119,6 +131,8 @@ pub struct Published {
     pub sdk: Option<PathBuf>,
     /// Exports that the package does not list itself, with their kind.
     pub exports: Vec<(String, String)>,
+    /// For a server without folders.
+    pub portable: bool,
 }
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -152,11 +166,20 @@ struct Output {
     extensions: Vec<ExtensionEntry>,
     external: Vec<String>,
     missing: Vec<MissingPart>,
+    portable: Option<Portable>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Portable {
+    files: BTreeSet<String>,
+    /// The modules of Node that the code of a part can import.
+    uses: BTreeMap<String, Vec<String>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Built {
     path: String,
+    source: PathBuf,
     export: String,
     args: Vec<Value>,
 }
@@ -174,15 +197,18 @@ impl Options {
             name: Some(from.name),
             piece: exports("piece"),
             plugin: exports("plugin"),
-            recipe: from.recipe,
             sdk: from.sdk,
-            discover: true,
-            standalone: true,
+            // For a server without folders, a recipe names all parts, so that
+            // it can leave out one that needs Node.
+            discover: !(from.portable && from.recipe.is_some()),
+            standalone: !from.portable,
+            portable: from.portable,
             node_project: Some(from.project),
             server: true,
             npm_cache: Some(from.cache),
             partial: true,
             peer_conflicts: from.peer_conflicts,
+            recipe: from.recipe,
             ..Default::default()
         }
     }
@@ -196,6 +222,28 @@ impl Options {
             discover: true,
             server: true,
             development: true,
+            ..Default::default()
+        }
+    }
+    /// The parts of a trusted package that a server without folders can load.
+    /// `output` must be beside the modules that the package imports.
+    pub fn portable(
+        source: String,
+        output: PathBuf,
+        name: Option<String>,
+        recipe: Option<PathBuf>,
+        sdk: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            // A recipe names all parts, and one file has only models.
+            discover: recipe.is_none() && !Path::new(&source).is_file(),
+            source,
+            output,
+            name,
+            recipe,
+            sdk,
+            server: true,
+            portable: true,
             ..Default::default()
         }
     }
@@ -249,6 +297,10 @@ impl Options {
                 });
             }
         }
+        if self.portable {
+            let browser = |kind: &str| kind == "editor" || kind.starts_with("web-");
+            recipe.extensions.retain(|extra| !browser(&extra.kind));
+        }
         Ok(recipe)
     }
     async fn compile(&self, dir: &Path) -> Result<Output> {
@@ -256,7 +308,7 @@ impl Options {
         let recipe = self.recipe()?;
         let request = json!({"source":self.source,"dir":dir,"sdk":root,"name":self.name,"recipe":recipe,"discover":self.discover,
                 "connect":self.connect || recipe.extensions.iter().any(|e|e.kind.starts_with("web-")),
-                "standalone":self.standalone,"project":self.node_project,"dependencies":self.with_dependency,"server":self.server,"development":self.development,
+                "standalone":self.standalone,"project":self.node_project,"dependencies":self.with_dependency,"server":self.server,"development":self.development,"portable":self.portable,
                 "takeModules":self.npm_cache.is_some(),
                 "partial":self.partial,"peerConflicts":self.peer_conflicts});
         let npm_cache = match &self.npm_cache {
@@ -308,6 +360,22 @@ impl Options {
             dir.join("entrypoints.json"),
         )?)?)
     }
+    /// Bundle models for QuickJS. They must be the ones that Node found.
+    fn embed(&self, item: &Built, file: &Path, provides: &[ModelPin]) -> Result<()> {
+        ensure!(
+            item.args.is_empty(),
+            "a model from a function with arguments cannot run without Node. Export the finished model"
+        );
+        let folder = item.source.parent().context("no folder")?;
+        let module = item.source.to_str().context("the path is not Unicode")?;
+        let sdk = crate::sdk::root(self.sdk.as_deref())?;
+        let code = ph_model_js::bundle(folder, &sdk, module, &item.export)?;
+        let models = ph_model_js::load_bundle(&code)?;
+        let found = models.iter().map(ModelPin::new);
+        let found = found.collect::<ph_model::Result<Vec<_>>>()?;
+        ensure!(found == provides, OTHER_MODELS);
+        Ok(fs::write(file, code)?)
+    }
     pub async fn build(&self) -> Result<Value> {
         ensure!(!self.output.try_exists()?, "output already exists");
         let parent = self
@@ -321,19 +389,26 @@ impl Options {
             .tempdir_in(parent)?;
         let dir = dunce::canonicalize(stage.path())?;
         let built = self.compile(&dir).await?;
-        let mut files = BTreeSet::new();
-        files.extend(built.models.iter().map(|item| item.path.clone()));
+        let modules = built.models.iter().map(|item| item.path.clone());
+        let mut files: BTreeSet<_> = match &built.portable {
+            Some(portable) => portable.files.clone(),
+            None => modules.clone().collect(),
+        };
         files.extend(built.extensions.iter().map(|item| item.path.clone()));
         let mut manifest = PackageManifest::new(built.name);
         for file in &files {
             ensure!(
-                Path::new(file).components().count() == 1
-                    && (file.ends_with(".mjs") || file.ends_with(".js") || file.ends_with(".css")),
+                built.portable.is_some()
+                    || Path::new(file).components().count() == 1
+                        && (file.ends_with(".mjs")
+                            || file.ends_with(".js")
+                            || file.ends_with(".css")),
                 "unexpected bundle path"
             );
             manifest.artifacts.push(Artifact::capture(&dir, file)?);
         }
-        let mut approved_sources: Vec<_> = files.iter().map(|file| dir.join(file)).collect();
+        let sources = modules.chain(files.iter().cloned());
+        let mut approved_sources: Vec<_> = sources.map(|file| dir.join(file)).collect();
         if self.standalone {
             for name in ["package.json", "package-lock.json"] {
                 manifest.artifacts.push(Artifact::capture(&dir, name)?);
@@ -358,7 +433,18 @@ impl Options {
             let provides = models
                 .iter()
                 .map(ModelPin::new)
-                .collect::<ph_model::Result<_>>()?;
+                .collect::<ph_model::Result<Vec<_>>>()?;
+            if self.portable {
+                let path = item
+                    .path
+                    .replace("server-", "models-")
+                    .replace(".mjs", ".js");
+                self.embed(&item, &dir.join(&path), &provides)?;
+                manifest.artifacts.push(Artifact::capture(&dir, &path)?);
+                files.insert(path.clone());
+                manifest.models.push(Binding::QuickJs { path, provides });
+                continue;
+            }
             manifest.models.push(Binding::Node {
                 path: item.path,
                 export: item.export,
@@ -379,6 +465,18 @@ impl Options {
                 item.export
             );
         }
+        for (path, node) in built
+            .portable
+            .into_iter()
+            .flat_map(|portable| portable.uses)
+        {
+            let read = |path: &str| fs::read(dir.join(path)).ok();
+            let runs = match ph_extensions::isolate::needs_node(read, &path) {
+                Some(_) => Runs::Node,
+                None => Runs::Isolate,
+            };
+            manifest.bundles.insert(path, Bundle { runs, node });
+        }
         manifest.extensions = built.extensions;
         manifest.missing = built.missing;
         let mut bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -393,7 +491,9 @@ impl Options {
         fs::create_dir(&self.output)?;
         for name in files {
             // Copy the bytes whose digest was checked, never a newly resolved path.
-            super::backup::write(&self.output.join(&name), approved.bytes(&name)?)?;
+            let place = self.output.join(&name);
+            fs::create_dir_all(place.parent().context("no folder")?)?;
+            super::backup::write(&place, approved.bytes(&name)?)?;
         }
         if self.standalone {
             let (from, to) = (&dir, &self.output);

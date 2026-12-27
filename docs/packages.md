@@ -180,6 +180,21 @@ The archive is a tar file in the `ustar` format, without compression. **There is
 3. Each header has the mode `0000644`, and zero for the user, the group and the time. A path longer than 100 bytes begins in the field `prefix`, up to the first `/` after which the rest fits. The checksum has six digits, a zero byte and a space. The fields for names, links and devices are empty.
 4. Each file is filled with zero bytes up to 512, and two empty blocks end the archive.
 
+`ph-rs package bundle` makes the archive of a JavaScript or TypeScript package, or of a package that already has a `powerhouse.json`:
+
+```sh
+ph-rs package bundle . --output boards.tar
+```
+
+The first argument is the folder of a package, an installed npm package or a source file.
+
+- The models become [one file for QuickJS](#run-a-typescript-model-without-node). The subgraphs, processors and jobs become bundles, with the [libraries that they share with the server](worker.md#code-of-packages). The parts that a server cannot use, such as editors, are left out.
+- The command loads the models in Node and in QuickJS, compares their definitions, and runs the suites in the folder `cases` in QuickJS, and each `--case FILE`. If anything differs, it writes no file. It does not start the other code in an isolate.
+- It prints the `digest` for the address of the upload. The same files, dependencies and SDK give the same digest, in each folder. The code in the archive is minified, and has no paths of your computer.
+- `needsNode` in the answer lists the parts that a server without Node refuses, with the reason. To leave a part out, name the others in a [recipe](#mount-a-package-with-several-roles) with `--recipe`.
+- `missing` lists the parts that did not load, [as for an import](#when-a-part-of-the-package-does-not-load).
+- The code of the package runs on your computer, so bundle only packages that you trust.
+
 A manifest with `nodeTree` is refused, because the server does not look for imports in a folder `node_modules`. So every entry must be a bundle with all that it imports. The optional field `bundles` of the manifest tells what the bundler found out about each file:
 
 ```json
@@ -594,7 +609,7 @@ Use `invoke` for a trusted exported function with JSON-compatible inputs and out
 
 ## Run a TypeScript model without Node
 
-`ph-rs package bundle` writes the models of a package into one JavaScript file. The file runs in QuickJS, which is a part of the server. A server without Node needs it, for example [a Worker](worker.md#models-of-packages). Building the file still needs Node, and `esbuild` in the project.
+`ph-rs package bundle --models` writes the models of a package into one JavaScript file. The file runs in QuickJS, which is a part of the server. A server without Node needs it, for example [a Worker](worker.md#models-of-packages). Without `--models` the command makes [an archive of the whole package](#the-archive-of-a-package), with this file in it. Building the file still needs Node, and `esbuild` in the project.
 
 ```sh
 ph-rs package bundle ./interop/sprint.ts --models --select Sprint --case contracts/models/sprint.json --output target/sprint.quick.js

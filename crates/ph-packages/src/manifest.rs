@@ -154,6 +154,9 @@ impl PackageManifest {
                     entry.kind
                 ));
             }
+            if entry.options["database"] == "memory" {
+                return Some(format!("{part} needs a database for its tables"));
+            }
             let bundle = self.bundles.get(&entry.path)?;
             (bundle.runs == Runs::Node)
                 .then(|| format!("{part} needs Node ({})", bundle.node.join(", ")))
