@@ -345,7 +345,9 @@ impl Keeper {
                     return Writer::Taken;
                 }
                 // Another version changed the store. Waiting does not help.
-                Ok(Err(error @ (StoreError::Schema(_) | StoreError::Invalid(_)))) => {
+                Ok(Err(
+                    error @ (StoreError::Schema(_) | StoreError::Newer(_) | StoreError::Invalid(_)),
+                )) => {
                     tracing::error!("this process cannot use {} any more: {error}", self.name);
                     return Writer::Broken;
                 }

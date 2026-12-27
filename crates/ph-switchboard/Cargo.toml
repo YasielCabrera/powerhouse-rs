@@ -86,6 +86,7 @@ ph-processors={path="../ph-processors"}
 ph-router={path="../ph-router"}
 ph-store-pg={path="../ph-store-pg"}
 ph-store-sqlite={path="../ph-store-sqlite"}
+sqlx = { version = "0.9", default-features = false, features = ["sqlite-bundled", "runtime-tokio"] }
 opentelemetry-proto={version="0.33.1",default-features=false,features=["gen-tonic-messages","metrics","trace"]}
 prost="0.14"
 hmac.workspace=true

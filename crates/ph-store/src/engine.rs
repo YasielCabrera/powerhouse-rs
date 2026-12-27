@@ -5,8 +5,9 @@
 //! means.
 
 use crate::{
-    Commit, Deleted, Entry, Event, Keys, Receipt, Record, Result, StoreError, StoredRecord, Stream,
-    Visitor,
+    Commit, Deleted, Entry, Event, Keys, Layout, Receipt, Record, Result, StoreError, StoredRecord,
+    Stream, Visitor,
+    layout::{self, UNNOTED},
     transfer::{Checks, IMPORT, Line, PAGE, Page, ROW, Room, Text},
     validation,
 };
@@ -17,18 +18,46 @@ use std::{
     fmt::Display,
 };
 
-/// One step of the storage schema.
+/// One change of the form of a store. Its place in the list is its number.
 #[derive(Clone, Copy, Debug)]
 pub struct Migration {
-    // Only the adapters of sqlx tell it.
-    #[allow(dead_code)]
     pub name: &'static str,
     pub(crate) script: &'static str,
+    /// Work beside the requests converts the rest after the script. It has the
+    /// name of the migration, see [`crate::Layout`].
+    pub slow: bool,
+    /// The lowest form that a program must know to use the store after this. By
+    /// default it is this one.
+    reads: Option<u32>,
 }
 impl Migration {
+    /// A quick change. The script runs before the first request, so it touches a
+    /// fixed number of rows, however large the store is.
     pub const fn new(name: &'static str, script: &'static str) -> Self {
-        Self { name, script }
+        Self {
+            name,
+            script,
+            slow: false,
+            reads: None,
+        }
     }
+    /// A slow change. The program must read both forms from now on.
+    pub const fn slow(name: &'static str, script: &'static str) -> Self {
+        let mut own = Self::new(name, script);
+        own.slow = true;
+        own
+    }
+    /// A program that knows only the first `layout` migrations can still read
+    /// and write the store after this one.
+    pub const fn readable_from(mut self, layout: u32) -> Self {
+        self.reads = Some(layout);
+        self
+    }
+}
+/// The lowest form that a program must know to use a store after all of these.
+pub fn lowest_reader(all: &[Migration]) -> u32 {
+    let reads = |(index, step): (usize, &Migration)| step.reads.unwrap_or(index as u32 + 1);
+    all.iter().enumerate().map(reads).max().unwrap_or(0)
 }
 
 /// The steps of each store in SQLite, in a file or in a Durable Object.
@@ -338,7 +367,7 @@ fn prefix_end(prefix: &str) -> Option<String> {
 /// So a program that knows no such mark refuses the store.
 const CLOSED: i64 = 1_000_000;
 /// The version of the tables, and whether the store is closed.
-pub(crate) fn layout(version: i64) -> (i64, bool) {
+pub(crate) fn form(version: i64) -> (i64, bool) {
     match version >= CLOSED {
         true => (version - CLOSED, true),
         false => (version, false),
@@ -357,13 +386,14 @@ pub(crate) async fn migrate<S: Session>(s: &mut S) -> Result<()> {
          ON CONFLICT(singleton) DO NOTHING",
     )
     .await?;
-    let (version, closed) = layout(head_row(s, true).await?.int(1)?);
+    let (version, closed) = form(head_row(s, true).await?.int(1)?);
     let steps = S::MIGRATIONS;
     if version < 0 {
         return Err(StoreError::Unfinished);
     }
-    if !(0..=steps.len() as i64).contains(&version) {
-        return Err(StoreError::Schema(version));
+    let own = steps.len() as i64;
+    if version > own {
+        later::<S>(s, version).await?;
     }
     for (index, step) in steps.iter().enumerate().skip(version as usize) {
         s.script(step.script).await?;
@@ -372,6 +402,9 @@ pub(crate) async fn migrate<S: Session>(s: &mut S) -> Result<()> {
             [stored(index as i64 + 1, closed).into()],
         ))
         .await?;
+    }
+    if version <= own && own > UNNOTED {
+        note(s, version).await?;
     }
     for sql in [
         "SELECT namespace,entry_key,revision,payload FROM ph_store_kv WHERE 1=0",
@@ -398,6 +431,67 @@ pub(crate) async fn migrate<S: Session>(s: &mut S) -> Result<()> {
         return Err(StoreError::Backend("inconsistent event log head".into()));
     }
     Ok(())
+}
+
+/// A program of an earlier version can use this store only if the store says so.
+async fn later<S: Session>(s: &mut S, version: i64) -> Result<(u64, Layout)> {
+    let record = get(s, layout::NAMESPACE, layout::KEY).await?;
+    let Some(found) = Layout::of(record.value)? else {
+        return Err(StoreError::Schema(version));
+    };
+    if i64::from(found.reads) > S::MIGRATIONS.len() as i64 {
+        return Err(StoreError::Newer(found.program));
+    }
+    Ok((record.revision, found))
+}
+/// An import, or the wait for one, gives the store the form of this program.
+/// So it does not begin in a store that a later program made.
+async fn imports<S: Session>(s: &mut S, version: i64) -> Result<()> {
+    if version <= S::MIGRATIONS.len() as i64 {
+        return Ok(());
+    }
+    let record = get(s, layout::NAMESPACE, layout::KEY).await?;
+    Err(match Layout::of(record.value)? {
+        Some(found) => StoreError::Newer(found.program),
+        None => StoreError::Schema(version),
+    })
+}
+/// Write the record of a store that has the form of this program now.
+async fn note<S: Session>(s: &mut S, before: i64) -> Result<()> {
+    let steps = S::MIGRATIONS;
+    let record = get(s, layout::NAMESPACE, layout::KEY).await?;
+    let found = Layout::of(record.value)?;
+    let mixed = found.as_ref().is_some_and(|found| found.mixed);
+    // A new store has nothing to convert. Any record of an earlier program can
+    // have an old form.
+    let first = match (before, mixed) {
+        (0, _) => steps.len(),
+        (_, true) => 0,
+        (before, false) => before as usize,
+    };
+    let slow = steps.iter().skip(first).filter(|step| step.slow);
+    let mut slow: BTreeSet<_> = slow.map(|step| step.name.to_owned()).collect();
+    slow.extend(found.iter().flat_map(|found| found.slow.clone()));
+    let own = steps.len() as i64;
+    if before == own && !mixed && found.is_some() {
+        return Ok(());
+    }
+    let next = Layout {
+        reads: lowest_reader(steps),
+        program: env!("CARGO_PKG_VERSION").into(),
+        slow,
+        mixed: false,
+    };
+    write_layout(s, record.revision, &next).await
+}
+async fn write_layout<S: Session>(s: &mut S, revision: u64, layout: &Layout) -> Result<()> {
+    let record = StoredRecord {
+        namespace: layout::NAMESPACE.into(),
+        key: layout::KEY.into(),
+        revision: revision + 1,
+        value: Some(serde_json::json!(layout)),
+    };
+    write_rows::<S, Value>(s, &[record], &[], &[], None).await
 }
 
 /// The segments of a store in SQLite, see [`crate::segments`].
@@ -434,19 +528,36 @@ fn importing<S: Session>() -> i64 {
 #[derive(Clone, Copy)]
 pub(crate) struct Head {
     pub ordinal: u64,
+    /// The form of the store. It is later than the one of this program after a
+    /// change that this program can go on with.
+    version: i64,
     closed: bool,
+}
+impl Head {
+    /// Whether this program is earlier than the store.
+    fn is_later<S: Session>(self) -> bool {
+        self.version > S::MIGRATIONS.len() as i64
+    }
 }
 async fn checked<S: Session>(s: &mut S, lock: bool) -> Result<Head> {
     let mut row = head_row(s, lock).await?;
-    let (version, closed) = layout(row.int(1)?);
+    let (version, closed) = form(row.int(1)?);
     if version < 0 {
         return Err(StoreError::Unfinished);
     }
-    if version != S::MIGRATIONS.len() as i64 {
+    let own = S::MIGRATIONS.len() as i64;
+    if version < own {
         return Err(StoreError::Schema(version));
     }
-    let ordinal = row.counter(0)?;
-    Ok(Head { ordinal, closed })
+    if version > own {
+        // Only while an earlier program uses the store.
+        later::<S>(s, version).await?;
+    }
+    Ok(Head {
+        ordinal: row.counter(0)?,
+        version,
+        closed,
+    })
 }
 pub(crate) async fn head<S: Session>(s: &mut S) -> Result<u64> {
     Ok(checked(s, false).await?.ordinal)
@@ -868,7 +979,14 @@ pub(crate) async fn write<S: Session>(
     head: Head,
 ) -> Result<()> {
     if let Some(closed) = batch.closes() {
-        version(s, stored(S::MIGRATIONS.len() as i64, closed)).await?;
+        version(s, stored(head.version, closed)).await?;
+    }
+    if head.is_later::<S>() && !batch.is_of_program() {
+        let (revision, mut found) = later::<S>(s, head.version).await?;
+        if !found.mixed {
+            found.mixed = true;
+            write_layout(s, revision, &found).await?;
+        }
     }
     // One final value per key keeps repeated in-batch writes legal on Postgres.
     let records = batch
@@ -1073,7 +1191,7 @@ impl Reading {
     pub fn note(&mut self, records: &[(String, String)], purges: &[String]) {
         let read = records
             .iter()
-            .filter(|name| **name <= self.record && !crate::moved::is_mark(&name.0));
+            .filter(|name| **name <= self.record && !crate::moved::stays(&name.0));
         self.changed.extend(read.cloned());
         self.purged.extend(purges.iter().cloned());
     }
@@ -1317,7 +1435,12 @@ async fn changes<S: Session>(
 
 /// Whether an import can fill this store. The caller took the head.
 pub(crate) async fn empty<S: Session>(s: &mut S, head: Head) -> Result<()> {
-    let records = Statement::new("SELECT namespace FROM ph_store_kv LIMIT 1");
+    imports(s, head.version).await?;
+    // The start of a program notes the form of a new store.
+    let records = Statement::fixed(
+        "SELECT namespace FROM ph_store_kv WHERE namespace<>$1 LIMIT 1",
+        [layout::NAMESPACE.into()],
+    );
     let purges = Statement::new("SELECT document_id FROM ph_store_purges LIMIT 1");
     if head.ordinal != 0 || s.first(records).await?.is_some() || s.first(purges).await?.is_some() {
         return Err(StoreError::Conflict(
@@ -1426,8 +1549,13 @@ pub(crate) async fn finish<S: Session>(s: &mut S, checks: &Checks, head: u64) ->
             (S::MIGRATIONS.len() as i64).into(),
         ],
     ))
-    .await
-    .map(drop)
+    .await?;
+    // The archive can come from an earlier program, or from a store that was
+    // not complete, so each slow change looks at it once.
+    match S::MIGRATIONS.len() as i64 > UNNOTED {
+        true => note(s, 1).await,
+        false => Ok(()),
+    }
 }
 
 /// The move that an unfinished store waits for, beside the place of the import.
@@ -1454,6 +1582,7 @@ pub(crate) async fn kept<S: Session>(s: &mut S, key: &str) -> Result<Option<Valu
 #[cfg(feature = "embedded")]
 pub(crate) async fn give_up<S: Session>(s: &mut S, namespaces: &[&str]) -> Result<()> {
     let head = locked_head(s).await?;
+    imports(s, head.version).await?;
     let mut others = Statement::new("SELECT namespace FROM ph_store_kv WHERE namespace NOT IN (");
     others.separated(namespaces, |q, name| {
         q.bind(*name);
@@ -1471,8 +1600,9 @@ pub(crate) async fn give_up<S: Session>(s: &mut S, namespaces: &[&str]) -> Resul
 /// transaction. An import that did not end left it closed already.
 #[cfg(feature = "embedded")]
 pub(crate) async fn close<S: Session>(s: &mut S) -> Result<()> {
-    if head_row(s, true).await?.int(1)? < 0 {
-        return Ok(());
+    let found = head_row(s, true).await?.int(1)?;
+    if found < 0 {
+        return imports(s, -found).await;
     }
     let head = locked_head(s).await?;
     empty(s, head).await?;

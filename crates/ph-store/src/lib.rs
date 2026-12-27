@@ -12,6 +12,7 @@ pub mod embedded;
 mod engine;
 #[cfg(feature = "journal")]
 pub mod journal;
+mod layout;
 mod lease;
 mod memory;
 mod moved;
@@ -22,6 +23,7 @@ pub mod transfer;
 mod validation;
 
 use async_trait::async_trait;
+pub use layout::Layout;
 pub use lease::{Lease, acquire as acquire_lease, stored as stored_lease};
 pub use memory::MemoryStore;
 pub use moved::Moved;
@@ -54,8 +56,15 @@ pub enum StoreError {
     Invalid(String),
     #[error("lease expired or superseded: {0}")]
     LeaseLost(String),
-    #[error("incompatible schema version {0}")]
+    #[error(
+        "this program cannot use the store, because its data has version {0} and this program has version {LAYOUT}. If the first is higher, install a later version of the program"
+    )]
     Schema(i64),
+    /// It has the version of the program that changed the store, see [`Layout`].
+    #[error(
+        "this program is too old for the store, because version {0} changed its form. Install version {0} or a later one. Nothing was changed"
+    )]
+    Newer(String),
     /// See [`Import`].
     #[error("a restore into this store did not end. Restore it again")]
     Unfinished,
@@ -79,6 +88,7 @@ impl StoreError {
             Self::Conflict(_)
             | Self::LeaseLost(_)
             | Self::Schema(_)
+            | Self::Newer(_)
             | Self::Unfinished
             | Self::Moved(_)
             | Self::Backend(_) => true,

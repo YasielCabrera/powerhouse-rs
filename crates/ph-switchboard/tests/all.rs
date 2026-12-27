@@ -3,6 +3,7 @@
 mod ai;
 mod anonymous;
 mod attachments;
+mod changes;
 #[path = "support/cloud.rs"]
 mod cloud;
 mod drives;

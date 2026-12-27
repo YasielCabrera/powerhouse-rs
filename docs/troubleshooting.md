@@ -19,7 +19,7 @@ RUST_LOG=debug ph-switchboard               # more details in the log
 | `an OPEN server on a network address lets everybody read and write` | The server has no sign-in and listens on more than this computer | Turn on [a policy with sign-in](operations.md#choose-the-trust-boundary) |
 | `… is a PGlite folder, the format of a TypeScript server` | The store belongs to the TypeScript server | Use another folder, and [import the documents](moving.md) |
 | `… has the documents of a TypeScript reactor` | The same, for PostgreSQL | The same |
-| ``missing field `bindings` ``, or `incompatible schema version` | A newer version already used the store | Use the newer version, or restore a backup. See [migrations](#after-an-upgrade) |
+| ``missing field `bindings` ``, `this program is too old for the store`, or `this program cannot use the store` | A newer version already used the store | Use the newer version, or restore a backup. See [migrations](#after-an-upgrade) |
 | `these settings give everyone access to documents that were protected` | A setting changed, or a settings file or `.env` is missing | Restore the file. If you want the change, read [change the access settings](operations.md#change-the-access-settings) |
 | `unknown field …` | The settings file has a name that does not exist | Compare it with [the settings](settings.md#settings-file) |
 

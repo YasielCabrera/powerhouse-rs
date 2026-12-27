@@ -3,6 +3,10 @@
 //! the next step goes on. So a server does it beside its requests, and goes on
 //! with it after a restart. The commands of `ph-rs` take the same steps on the
 //! store of a stopped server, and give the same report.
+//!
+//! A slow change of the form of the store is such work too, see
+//! [`ph_store::Layout`]. Nobody starts it: the server does it as soon as
+//! nothing else runs.
 mod kinds;
 use anyhow::{Context, Result, anyhow};
 pub use kinds::{Check, Compact, Facts, KeyRotation, Rebuild, VaultRotation};
@@ -12,13 +16,16 @@ use ph_rt::{
     time::{Duration, sleep},
 };
 use ph_sdk::{Reactor, reactor::is_outage};
-use ph_store::{Commit, StoreError};
+use ph_store::{Commit, Layout, StoreError};
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::sync::{
-    Arc, Mutex, PoisonError,
-    atomic::{AtomicBool, Ordering::SeqCst},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
 };
 use tokio::sync::Notify;
 
@@ -32,6 +39,15 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// How long a server that shares its store waits without news. Another server
 /// can end before it tells about new work.
 const LOOK: Duration = Duration::from_secs(60 * 60);
+/// How long a slow change waits before it looks at everything again. An earlier
+/// server on the same store writes the old form until it ends.
+const AGAIN: Duration = Duration::from_secs(5 * 60);
+
+/// The work of each slow migration of the stores, with the name of the
+/// migration.
+pub fn changes(_: &Reactor) -> Vec<Arc<dyn Kind>> {
+    vec![]
+}
 
 /// A kind of work.
 #[async_trait]
@@ -149,6 +165,14 @@ pub(crate) struct Service(Arc<Inner>);
 struct Inner {
     reactor: Reactor,
     kinds: Vec<Box<dyn Kind>>,
+    /// The slow changes, each with the name of its migration. A step can meet
+    /// records that have the new form already.
+    slow: Vec<Arc<dyn Kind>>,
+    /// The slow changes that this process began. One that failed begins again
+    /// with the next start.
+    tried: Mutex<BTreeSet<String>>,
+    /// This process has no slow change to do any more.
+    settled: AtomicBool,
     wake: Notify,
     /// Nothing runs, so no commit is a reason to look at the record. Another
     /// server can change it if they share the store.
@@ -158,11 +182,14 @@ struct Inner {
     begun: Mutex<Option<String>>,
 }
 impl Service {
-    pub fn new(reactor: Reactor, kinds: Vec<Box<dyn Kind>>) -> Self {
+    pub fn new(reactor: Reactor, kinds: Vec<Box<dyn Kind>>, slow: Vec<Arc<dyn Kind>>) -> Self {
         let shared = reactor.store().shared().is_some();
         Self(Arc::new(Inner {
             reactor,
             kinds,
+            slow,
+            tried: Mutex::default(),
+            settled: AtomicBool::new(false),
             wake: Notify::new(),
             idle: AtomicBool::new(false),
             shared,
@@ -237,14 +264,66 @@ impl Service {
             return Ok(run.answer());
         }
     }
+    /// The next slow change that the store waits for.
+    async fn slow_change(&self) -> Result<Option<Run>> {
+        if self.0.settled.load(SeqCst) {
+            return Ok(None);
+        }
+        let (_, layout) = Layout::read(self.0.reactor.store().as_ref()).await?;
+        let slow = layout.map(|layout| layout.slow).unwrap_or_default();
+        let tried = self.0.tried.lock().unwrap_or_else(PoisonError::into_inner);
+        // Without a kind it is the change of a later program that lets this one
+        // use the store.
+        let own = |name: &&String| self.0.slow.iter().any(|kind| kind.name() == **name);
+        let next = slow.difference(&tried).find(own);
+        if next.is_none() {
+            self.0.settled.store(true, SeqCst);
+        }
+        Ok(next.map(|name| Run::new(name)))
+    }
+    /// Note that a slow change is complete. False if it has to begin again.
+    async fn complete(&self, name: &str) -> Result<bool> {
+        let store = self.0.reactor.store();
+        let (revision, layout) = Layout::read(store.as_ref()).await?;
+        let Some(mut layout) = layout else {
+            return Ok(true);
+        };
+        let complete = layout.complete(name, self.0.slow.iter().map(|kind| kind.name()));
+        let mut batch = Commit::default();
+        store
+            .commit(batch.layout(revision, &layout).clone())
+            .await?;
+        if !complete {
+            // The others begin again too.
+            let mut tried = self.0.tried.lock().unwrap_or_else(PoisonError::into_inner);
+            tried.retain(|tried| tried == name);
+            self.0.settled.store(false, SeqCst);
+        }
+        Ok(complete)
+    }
     fn waits(&self) -> Next {
+        if !self.0.settled.load(SeqCst) {
+            return Next::Now;
+        }
         match self.0.shared {
             true => Next::after(LOOK),
             false => Next::Change(None),
         }
     }
     async fn next(&self, mut revision: u64, mut run: Run, budget: &Budget) -> Result<Next> {
-        let Some(kind) = self.0.kinds.iter().find(|kind| kind.name() == run.kind) else {
+        let slow = self.0.slow.iter().find(|kind| kind.name() == run.kind);
+        let own = self.0.kinds.iter().find(|kind| kind.name() == run.kind);
+        if slow.is_some() {
+            let mut tried = self.0.tried.lock().unwrap_or_else(PoisonError::into_inner);
+            tried.insert(run.kind.clone());
+        }
+        let Some(kind) = slow.map(|kind| &**kind).or(own.map(|kind| &**kind)) else {
+            let (_, layout) = Layout::read(self.0.reactor.store().as_ref()).await?;
+            if layout.is_some_and(|layout| layout.slow.contains(&run.kind)) {
+                // A later server began it, and goes on with it.
+                self.0.settled.store(true, SeqCst);
+                return Ok(self.waits());
+            }
             run.fail(format!("this version of the server has no {}", run.kind));
             self.save(revision, &run).await?;
             return Ok(self.waits());
@@ -272,7 +351,20 @@ impl Service {
         let mut work = run.work.clone();
         // A panic ends only this task, and then the next pass counts a try.
         self.begun().take();
-        let result = kind.step(&mut work, budget).await;
+        let mut result = kind.step(&mut work, budget).await;
+        if slow.is_some() && matches!(result, Ok(Step::Done)) {
+            result = match self.complete(&run.kind).await {
+                Ok(true) => Ok(Step::Done),
+                Ok(false) => {
+                    work = Work::default();
+                    Ok(Step::More(match self.0.shared {
+                        true => AGAIN,
+                        false => Duration::ZERO,
+                    }))
+                }
+                Err(error) => Err(error),
+            };
+        }
         *self.begun() = Some(run.id.clone());
         let next = match result {
             Ok(step) => {
@@ -319,10 +411,26 @@ impl Duty for Service {
             return Ok(self.waits());
         }
         let loaded = self.load().await;
-        if let Ok((_, run)) = &loaded
+        if let Ok((revision, run)) = &loaded
             && run.as_ref().is_none_or(|run| run.state != State::Running)
         {
-            return Ok(self.waits());
+            let next = self.slow_change().await.inspect_err(|_| {
+                // The next pass has to look again.
+                self.0.idle.store(false, SeqCst);
+            })?;
+            let Some(next) = next else {
+                return Ok(self.waits());
+            };
+            tracing::info!(
+                change = next.kind,
+                "converting the store beside the requests"
+            );
+            self.0.idle.store(false, SeqCst);
+            return match self.save(*revision, &next).await {
+                // The operator, or another server, began something else.
+                Err(error) if !error.is_conflict() => Err(error.into()),
+                _ => Ok(Next::Now),
+            };
         }
         self.0.idle.store(false, SeqCst);
         let (revision, Some(run)) = loaded? else {

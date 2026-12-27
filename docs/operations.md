@@ -1015,7 +1015,11 @@ The first start also converts the rows of analytics sources, if analytics is on.
 - A package that counted on seeing one drive only must [select the documents itself](packages.md#write-a-processor).
 - Processors exist once for each drive, and not for each branch of a drive. The positions of other branches are dropped, and the log names them.
 
-**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` ``, `this version cannot read the stored records, version 6` or an unsupported schema version. This holds from the first step of the conversion on. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
+**An earlier version cannot open the store any more** after the new version opened it, wrote to it or compacted it. It stops with ``missing field `bindings` ``, ``unknown field `documentsIn` ``, `this version cannot read the stored records, version 6` or a message that names the version of the data. This holds from the first step of the conversion on. [Make a backup](#backup-and-recovery-drill) with the earlier version first if you need a way back.
+
+**Each later change of the tables says what it does to the store.** A quick change touches a fixed number of rows, and the server does it before its first request. A slow one converts the records while the server works. It is [maintenance](#maintain-a-running-server) that starts by itself, so it goes on at its place after a restart, and `ph-rs maintenance status` shows it. If you cancel it, or if it fails five times in a row, it goes on with the next start. Until it is complete, the server reads both forms. If an earlier server still changes the same PostgreSQL database, the work begins again every five minutes, until that server ends.
+
+The store also notes which versions can still use it. An earlier version that cannot read it stops with `this program is too old for the store`, names the version that you need, and changes nothing. For a server in a Worker, [`ph-rs cloud rollback`](worker.md#update-it-and-go-back) goes back. For a native one, use your backup.
 
 ### Tested load
 

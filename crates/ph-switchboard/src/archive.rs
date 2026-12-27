@@ -553,7 +553,7 @@ async fn part(
             Some(StoreError::Invalid(reason)) => {
                 refused(&Fault::BAD_USER_INPUT.because(reason.clone()).into())
             }
-            Some(StoreError::Schema(_)) => refused(
+            Some(StoreError::Schema(_) | StoreError::Newer(_)) => refused(
                 &Fault::BAD_USER_INPUT
                     .because("the archive comes from a later version of this server. Deploy that version first")
                     .into(),

@@ -122,6 +122,9 @@ pub struct Parts<'a> {
     /// The key that does not sign, during a change of the signing key. See
     /// [`ph_runtime::SigningKeys`].
     pub other_key: Option<ph_runtime::OtherKey>,
+    /// Does the slow changes of the form of the store beside the requests. Only
+    /// a test has others than [`crate::maintenance::changes`].
+    pub changes: Option<Vec<Arc<dyn crate::maintenance::Kind>>>,
     pub(crate) setup: Vec<Setup>,
 }
 impl<'a> Parts<'a> {
@@ -144,6 +147,7 @@ impl<'a> Parts<'a> {
             platform: None,
             output: Output::default(),
             other_key: None,
+            changes: None,
             setup: vec![],
         }
     }
@@ -182,6 +186,7 @@ pub(crate) struct Place {
     pub notice: Option<ph_api::Notice>,
     pub platform: Option<crate::archive::Platform>,
     pub other_key: Option<ph_runtime::OtherKey>,
+    pub changes: Option<Vec<Arc<dyn crate::maintenance::Kind>>>,
     /// Whether the server connects the drives on other servers. A desktop app
     /// has its own way.
     pub connects: bool,
@@ -217,6 +222,7 @@ impl Place {
             notice: None,
             platform: None,
             other_key: None,
+            changes: None,
             connects: true,
             sleeps: false,
             files: true,

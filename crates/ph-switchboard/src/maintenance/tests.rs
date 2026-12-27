@@ -65,7 +65,7 @@ impl Test {
             kind("wait", |_, steps| if steps < 3 { away() } else { Ok(()) }),
             kind("away", |_, _| away()),
         ];
-        Service::new(self.runtime.reactor().clone(), kinds)
+        Service::new(self.runtime.reactor().clone(), kinds, vec![])
     }
 }
 async fn pass(service: &Service) -> Result<Next> {
@@ -228,5 +228,75 @@ async fn a_run_goes_on_after_its_record_could_not_be_read() -> Result<()> {
     }
     put(record).await?;
     assert_eq!(finish(&service).await?["state"], "done");
+    Ok(())
+}
+
+const LAYOUT: (&str, &str) = ("runtime.layout", "store");
+async fn put(service: &Service, value: Value) -> Result<()> {
+    let mut batch = Commit::default();
+    batch.put(LAYOUT.0, LAYOUT.1, value);
+    let store = service.0.reactor.store();
+    Ok(store.commit(batch).await.map(drop)?)
+}
+fn layout(slow: &[&str], mixed: bool) -> Value {
+    json!({"reads": 6, "program": "9.0.0", "slow": slow, "mixed": mixed})
+}
+
+/// Records of an earlier server can need each of the slow changes, also those
+/// that were complete.
+#[tokio::test]
+async fn all_slow_changes_begin_again_after_an_earlier_server_wrote() -> Result<()> {
+    let test = Test::new().await?;
+    let kind = |name| {
+        let steps = test.steps.clone();
+        let fault = |_, _| Ok(());
+        Arc::new(Count { name, steps, fault }) as Arc<dyn Kind>
+    };
+    let reactor = test.runtime.reactor().clone();
+    let service = Service::new(reactor, vec![], vec![kind("one"), kind("two")]);
+    put(&service, layout(&["one", "two"], false)).await?;
+    // The first change is complete now, and the second one is in its middle.
+    for _ in 0..8 {
+        assert_eq!(pass(&service).await?, Next::Now);
+    }
+    let run = service.current().await?;
+    assert_eq!(
+        (&run["kind"], &run["state"]),
+        (&json!("two"), &json!("running"))
+    );
+    put(&service, layout(&["two"], true)).await?;
+    finish(&service).await?;
+    assert_eq!(test.steps.load(SeqCst), 20);
+    let (_, left) = Layout::read(service.0.reactor.store().as_ref()).await?;
+    let left = left.context("no form")?;
+    assert!(left.slow.is_empty() && !left.mixed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_earlier_server_leaves_the_slow_change_of_a_later_one() -> Result<()> {
+    let test = Test::new().await?;
+    let service = test.start();
+    put(&service, layout(&["later"], false)).await?;
+    service.save(0, &Run::new("later")).await?;
+    assert_ne!(pass(&service).await?, Next::Now);
+    assert_eq!(service.current().await?["state"], "running");
+    // No later server is there for this one.
+    put(&service, layout(&[], false)).await?;
+    pass(&service).await?;
+    assert_eq!(service.current().await?["state"], "failed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_slow_change_waits_until_the_store_answers() -> Result<()> {
+    let test = Test::new().await?;
+    let service = test.start();
+    put(&service, json!("no form")).await?;
+    for _ in 0..2 {
+        assert!(pass(&service).await.is_err());
+    }
+    put(&service, layout(&[], false)).await?;
+    assert_ne!(pass(&service).await?, Next::Now);
     Ok(())
 }
