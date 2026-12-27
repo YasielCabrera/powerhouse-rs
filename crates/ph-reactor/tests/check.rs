@@ -7,7 +7,9 @@ use ph_reactor::{
 };
 use ph_store::Snapshot;
 use ph_system_models::document_drive;
-use ph_wire::{AUTH, DOCUMENT, GLOBAL, millis_iso, parse_millis, timestamp};
+use ph_wire::{
+    AUTH, Coordinates, DOCUMENT, GLOBAL, Operation, Row, millis_iso, parse_millis, timestamp,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering::SeqCst};
@@ -51,6 +53,7 @@ fn open_on(store: Arc<dyn Store>, factor: i64) -> Result<Reactor> {
         mix(2, factor + 2)?,
         ph_system_models::group()?,
         document_drive::model()?,
+        ph_system_models::drive()?,
     ])?;
     Reactor::builder(registry)
         .config(Config::default())
@@ -272,6 +275,70 @@ async fn a_late_operation_is_no_damage() -> Result<()> {
         assert_eq!(places(&check.hashes), [at(&key, GLOBAL, index)]);
         assert!(check.uncertain.is_empty(), "{:?}", check.uncertain);
     }
+    Ok(())
+}
+
+/// An earlier version stored no hash for an upgrade that a policy refused.
+#[tokio::test]
+async fn a_refused_upgrade_without_a_hash_is_no_damage() -> Result<()> {
+    let r = open(MemoryStore::default())?;
+    let mut clock = Clock::new()?;
+    let key = create(&r, KIND).await?;
+    let me = json!({"address":r.identity().user().address});
+    let grants = json!([{"id":"a","effect":"allow","description":"","principal":me,
+        "capability":{"can":"execute","scope":AUTH}}]);
+    let init = Action::scoped(
+        AUTH,
+        "INITIALIZE_AUTH",
+        json!({"version":1,"grants":grants}),
+    );
+    send(&r, &key, vec![clock.stamp(init)?]).await?;
+    let input = json!({"fromVersion":1,"toVersion":2,"documentId":key.document_id,"model":KIND});
+    let mut upgrade = clock.stamp(Action::scoped(DOCUMENT, "UPGRADE_DOCUMENT", input))?;
+    r.identity().sign(&key.document_id, &mut upgrade, "")?;
+    let arrived = Row {
+        context: Coordinates {
+            document_id: key.document_id.clone(),
+            document_type: KIND.into(),
+            scope: DOCUMENT.into(),
+            branch: key.branch.clone(),
+            ordinal: 1,
+        },
+        operation: Operation::new(&key, upgrade),
+    };
+    r.ingest("peer", &[arrived]).await?.ensure_success()?;
+    let mut image = r.store().export().await?;
+    let refused = row(&mut image, &key, DOCUMENT, 2);
+    assert!(refused["deniedReason"].is_string());
+    assert_ne!(refused["hash"], "");
+    assert_sound(&r.check().await?);
+
+    refused["hash"] = json!("");
+    let r = open(MemoryStore::resume(image.clone())?)?;
+    assert_sound(&r.check().await?);
+    row(&mut image, &key, DOCUMENT, 2)["hash"] = json!("bad");
+    let check = open(MemoryStore::resume(image)?)?.check().await?;
+    assert_eq!(places(&check.hashes), [at(&key, DOCUMENT, 2)]);
+    Ok(())
+}
+
+/// Nor for the folders of a drive, whose operations are in the same scope.
+#[tokio::test]
+async fn a_folder_without_a_hash_is_no_damage() -> Result<()> {
+    let r = open(MemoryStore::default())?;
+    let mut clock = Clock::new()?;
+    let key = create(&r, ph_drive::DRIVE).await?;
+    let input = json!({"folderId":"a","name":"A"});
+    let add = clock.stamp(Action::scoped(DOCUMENT, "ADD_FOLDER", input))?;
+    send(&r, &key, vec![add]).await?;
+    let mut image = r.store().export().await?;
+    let folder = row(&mut image, &key, DOCUMENT, 2);
+    assert_eq!(folder["action"]["type"], "ADD_FOLDER");
+    // What a TypeScript Reactor stores for the same operation.
+    assert_eq!(folder["hash"], "xY7c9LTQetDEgrquYl+LpCjZufE=");
+    assert_sound(&r.check().await?);
+    folder["hash"] = json!("");
+    assert_sound(&open(MemoryStore::resume(image)?)?.check().await?);
     Ok(())
 }
 

@@ -122,10 +122,47 @@ fn equivalent(mut actual: Row, mut source: Row) -> bool {
     if source.operation.error_name.is_none() {
         actual.operation.error_name = None;
     }
+    if source.operation.lacks_hash() {
+        actual.operation.hash.clear();
+    }
     // ISO-8601 or decimal milliseconds both validate against the signed action.
     source
         .operation
         .timestamp_utc_ms
         .clone_from(&actual.operation.timestamp_utc_ms);
     source == actual
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ph_sdk::{Action, DocumentKey};
+    use ph_wire::{Coordinates, DOCUMENT, GLOBAL, Operation};
+
+    /// An earlier version wrote a log without the hashes of this scope.
+    #[test]
+    fn a_log_without_the_hashes_of_the_document_scope_is_the_same() {
+        let row = |scope: &str, hash: &str| {
+            let key = DocumentKey::new("drive", "main");
+            let action = Action::scoped(scope, "ADD_FOLDER", json!({"folderId":"a","name":"A"}));
+            let mut operation = Operation::new(&key, action);
+            operation.id = "same".into();
+            operation.action.id = "same".into();
+            operation.action.timestamp_utc_ms = "0".into();
+            operation.hash = hash.into();
+            Row {
+                context: Coordinates {
+                    document_id: key.document_id,
+                    document_type: "powerhouse/reactor-drive".into(),
+                    scope: scope.into(),
+                    branch: key.branch,
+                    ordinal: 1,
+                },
+                operation,
+            }
+        };
+        assert!(equivalent(row(DOCUMENT, "new"), row(DOCUMENT, "")));
+        assert!(!equivalent(row(DOCUMENT, "new"), row(DOCUMENT, "bad")));
+        assert!(!equivalent(row(GLOBAL, "new"), row(GLOBAL, "")));
+    }
 }

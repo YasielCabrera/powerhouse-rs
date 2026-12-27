@@ -107,19 +107,24 @@ impl Relationship {
 }
 
 impl Action {
+    /// The field of the input that names the document, for the operations of the
+    /// `document` scope that a Reactor reduces itself. A model reduces the
+    /// others, such as the folders of a drive.
+    pub fn target_field(&self) -> Option<&'static str> {
+        match self.kind.as_str() {
+            "ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP" | "UPDATE_RELATIONSHIP" => Some("sourceId"),
+            "CREATE_DOCUMENT" | "DELETE_DOCUMENT" | "UPGRADE_DOCUMENT" | "PURGE_DOCUMENT" => {
+                Some("documentId")
+            }
+            _ => None,
+        }
+    }
     /// The job id selects the default stream. Document operations can write
     /// to another stream, most commonly a new file's parent relationship.
     /// The signature and operation id cover that physical target.
     pub fn write_key(&self, job: &DocumentKey) -> DocumentKey {
-        if self.scope != DOCUMENT {
+        let Some(key) = self.target_field().filter(|_| self.scope == DOCUMENT) else {
             return job.clone();
-        }
-        let key = match self.kind.as_str() {
-            "ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP" | "UPDATE_RELATIONSHIP" => "sourceId",
-            "CREATE_DOCUMENT" | "DELETE_DOCUMENT" | "UPGRADE_DOCUMENT" | "PURGE_DOCUMENT" => {
-                "documentId"
-            }
-            _ => return job.clone(),
         };
         match self.input[key].as_str().filter(|id| !id.is_empty()) {
             Some(id) => DocumentKey::new(id, &job.branch),
@@ -392,6 +397,11 @@ impl Action {
 }
 
 impl Operation {
+    /// Whether the empty hash of this row says nothing. An earlier version left
+    /// it empty in each row of the `document` scope.
+    pub fn lacks_hash(&self) -> bool {
+        self.action.scope == DOCUMENT && self.hash.is_empty()
+    }
     pub fn new(key: &DocumentKey, action: Action) -> Self {
         Self {
             id: action.operation_id(key),

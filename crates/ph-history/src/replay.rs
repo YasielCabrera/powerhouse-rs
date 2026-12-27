@@ -420,6 +420,12 @@ impl<'a> Replay<'a> {
                 p.hash(scope)?
             };
             p.document.hashes.insert(scope.clone(), op.hash.clone());
+            // TypeScript hashes the state of this scope for the operations of a
+            // model, and for each one that a policy refused.
+            let hashed = op.denied_reason.is_some() || op.action.target_field().is_none();
+            if scope == DOCUMENT && hashed {
+                op.hash = p.document.scope_hash(DOCUMENT)?;
+            }
             p.rows.push(op);
         }
         p.document.revisions = revisions;

@@ -14,7 +14,7 @@ use ph_drive::document_drive;
 use ph_history::{Document, Link, Projection};
 use ph_rt::time::Duration;
 use ph_store::{Commit, Entry, Event, StoreError, Stream};
-use ph_wire::Operation;
+use ph_wire::{DOCUMENT, Operation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -297,7 +297,9 @@ impl SavedRows {
             let settled = latest <= saved.ordinal;
             latest = latest.max(saved.ordinal);
             other_decision |= saved.denied != op.denied_reason;
-            if saved.hash != op.hash {
+            // An earlier version stored no hash for any row of this scope.
+            let unhashed = op.action.scope == DOCUMENT && saved.hash.is_empty();
+            if saved.hash != op.hash && !unhashed {
                 found.push(Differing {
                     scope: op.action.scope.clone(),
                     index: op.index.into(),
