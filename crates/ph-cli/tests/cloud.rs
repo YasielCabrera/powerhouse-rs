@@ -137,6 +137,80 @@ fn private(path: &Path) -> Result<()> {
 }
 
 #[test]
+fn a_deployment_takes_only_a_site_that_fits() -> Result<()> {
+    let mut cloud = Cloud::new()?;
+    let answers = format!("docs.example.org\n{ADMIN}\n");
+    cloud.done(&["init", "--server", "server.tgz"], &answers)?;
+    fs::create_dir_all(cloud.path(PACKAGE).parent().context("folder")?)?;
+    fs::write(cloud.path(PACKAGE), r#"{"version":"0.1.0"}"#)?;
+    let config = cloud.read("wrangler.jsonc")?;
+    let connect = r#""server": { "connect": { "bundle": "site.zip" },"#;
+    fs::write(
+        cloud.path("wrangler.jsonc"),
+        config.replace("\"server\": {", connect),
+    )?;
+    let source = cloud.folder.path().join("site");
+    fs::create_dir(&source)?;
+    fs::write(
+        source.join("index.html"),
+        "<script src=\"/main.js\"></script>",
+    )?;
+    fs::write(source.join("main.js"), "start()")?;
+    let models = |digest: &str| {
+        let pin =
+            json!({"id": "powerhouse/reactor-drive", "version": 1, "definitionSha256": digest});
+        json!({"formatVersion": 1, "models": [pin]}).to_string()
+    };
+    let archive = cloud.path("site.zip");
+    ph_connect::pack(&source, &archive)?;
+    let pack = |models: String| -> Result<()> {
+        fs::write(source.join("powerhouse.models.json"), models)?;
+        fs::remove_file(&archive)?;
+        ph_connect::pack(&source, &archive).map(drop)
+    };
+
+    let plan = cloud.done(&["deploy", "--dry-run"], "")?;
+    assert_eq!(plan["connect"]["files"], 2);
+    assert_eq!(cloud.calls()?.len(), 1);
+    assert_eq!(cloud.read(".wrangler/site/main.js")?, "start()");
+    // The Worker answers a page, because it has a policy.
+    ensure!(!cloud.path(".wrangler/site/index.html").exists());
+    let known: Value = serde_json::from_str(&cloud.read(".wrangler/site/__ph/site.json")?)?;
+    let page = &known["pages"]["index.html"];
+    ensure!(
+        page["policy"]
+            .as_str()
+            .is_some_and(|p| p.contains("script-src"))
+    );
+
+    // A site for another server stops before the first call.
+    pack(models(&"b".repeat(64)))?;
+    let reason = "disagree on powerhouse/reactor-drive v1";
+    for args in [
+        &["deploy", "--yes"][..],
+        &["deploy", "--dry-run"],
+        &["site"],
+    ] {
+        cloud.refused(args, reason)?;
+    }
+    assert_eq!(cloud.calls()?, [""; 0]);
+
+    // The server has this file itself.
+    fs::remove_file(source.join("powerhouse.models.json"))?;
+    fs::write(source.join("admin.js"), "own()")?;
+    fs::remove_file(&archive)?;
+    ph_connect::pack(&source, &archive)?;
+    cloud.refused(&["deploy", "--yes"], "the file admin.js")?;
+    assert_eq!(cloud.calls()?, [""; 0]);
+
+    // Without the setting, no file of the site stays.
+    fs::write(cloud.path("wrangler.jsonc"), &config)?;
+    assert_eq!(cloud.done(&["site"], "")?, json!({"connect": null}));
+    ensure!(!cloud.path(".wrangler/site").exists());
+    Ok(())
+}
+
+#[test]
 fn a_deployment_can_stop_anywhere_and_creates_everything_once() -> Result<()> {
     let mut cloud = Cloud::new()?;
     let init = ["init", "--server", "server.tgz"];
@@ -200,6 +274,7 @@ fn a_deployment_can_stop_anywhere_and_creates_everything_once() -> Result<()> {
             "\"PH_RENOWN_PRIVATE_KEY\": \"\", \"ADMINS\"",
             "`vars`",
         ),
+        ("\"ASSETS\"", "\"FILES\"", "static files"),
     ] {
         ensure!(config.contains(part), "{part}");
         fs::write(cloud.path("wrangler.jsonc"), config.replace(part, other))?;

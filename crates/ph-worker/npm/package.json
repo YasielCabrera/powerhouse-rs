@@ -13,6 +13,8 @@
     "worker.js",
     "ph_worker.wasm",
     "quickjs.wasm",
+    "assets.mjs",
+    "assets",
     "THIRD-PARTY-LICENSES.txt",
     "powerhouse-LICENSE"
   ]

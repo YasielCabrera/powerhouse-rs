@@ -11,7 +11,14 @@
 //   4. Run `npm install --package-lock-only` in examples/cloud, so that the
 //      template has the checksum.
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  cpSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { folder } from "./build.mjs";
@@ -27,6 +34,12 @@ export function pack(examples, release = false) {
   mkdirSync(stage, { recursive: true });
   for (const name of ["worker.js", "ph_worker.wasm", "quickjs.wasm"])
     copyFileSync(join(out, name), join(stage, name));
+  copyFileSync(
+    join(root, "crates/ph-worker/js/assets.mjs"),
+    join(stage, "assets.mjs"),
+  );
+  rmSync(join(stage, "assets"), { recursive: true, force: true });
+  cpSync(join(out, "own"), join(stage, "assets"), { recursive: true });
   copyFileSync(source("README.md"), join(stage, "README.md"));
   copyFileSync(join(root, "LICENSE"), join(stage, "LICENSE"));
   const workspace = readFileSync(join(root, "Cargo.toml"), "utf8");

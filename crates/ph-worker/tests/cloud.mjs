@@ -60,6 +60,21 @@ async function freePort() {
   await once(server, "close");
   return port;
 }
+/** Gives the deployment a small Connect site. */
+async function connect(project) {
+  const site = join(work, "site");
+  mkdirSync(site);
+  writeFileSync(join(site, "index.html"), `<script src="/main.js"></script>`);
+  writeFileSync(join(site, "main.js"), "start()");
+  await run(work, command, "connect", "pack", site, "-o", site + ".zip");
+  cpSync(site + ".zip", join(project, "site.zip"));
+  const file = join(project, "wrangler.jsonc");
+  const [server, bundle] = [`"server": {`, `{ "bundle": "site.zip" }`];
+  const text = readFileSync(file, "utf8");
+  assert(text.includes(server));
+  const changed = text.replace(server, `${server} "connect": ${bundle},`);
+  writeFileSync(file, changed);
+}
 /** Runs a server until `use` ends, and stops it as Ctrl-C does. */
 async function serve(cwd, port, program, args, use) {
   const path = join(work, `${port}.log`);
@@ -97,6 +112,11 @@ async function serve(cwd, port, program, args, use) {
     } catch {} // It ended before.
   }
 }
+async function got(url) {
+  const answer = await fetch(url);
+  const { status, headers } = answer;
+  return { status, headers, text: await answer.text() };
+}
 async function step(name, run) {
   const start = Date.now();
   await run();
@@ -117,11 +137,38 @@ try {
       ...["--url", "https://notes.example.org"],
       ...["--admin", `0x${"1".repeat(40)}`],
     );
+    await connect(notes);
     const port = await freePort();
     const args = ["cloud", "dev", notes, "--port", port];
     const code = await serve(work, port, command, args, async (url) => {
       const ready = await fetch(url + "/ready");
       assert.equal(ready.status, 200, await ready.text());
+      const page = await fetch(url, { headers: { accept: "text/html" } });
+      assert.match(await page.text(), /main\.js/);
+      const policy = page.headers.get("content-security-policy");
+      assert.match(policy, /script-src 'self'/);
+      // The platform answers these. The rules of its headers are ours.
+      for (const [path, text, cache] of [
+        ["/main.js", "start()", "no-cache"],
+        ["/robots.txt", "User-agent", "no-cache"],
+        ["/admin.css", "{", "no-cache"],
+        ["/explorer/assets/v1/react.js", "React", "public,max-age=86400"],
+      ]) {
+        const { status, headers, ...file } = await got(url + path);
+        assert.equal(status, 200, path);
+        assert(file.text.includes(text), path);
+        assert.equal(headers.get("cache-control"), cache, path);
+        assert.equal(headers.get("x-content-type-options"), "nosniff", path);
+      }
+      assert.equal((await got(url + "/__ph/site.json")).status, 404);
+      // A change in this folder needs no new start.
+      writeFileSync(join(notes, "public/news.txt"), "news");
+      const late = Date.now() + 120_000;
+      while ((await got(url + "/news.txt")).text !== "news") {
+        assert(Date.now() < late, "the new file is not served");
+        await delay(200);
+      }
+      assert.equal((await got(url + "/graphql/main.js")).status, 404);
       const { data, errors } = await (
         await fetch(url + "/graphql", {
           method: "POST",
@@ -144,6 +191,14 @@ try {
       await run(work, command, "cloud", "deploy", notes, "--dry-run"),
     );
     assert.equal(plan.domain, "notes.example.org");
+    assert.equal(plan.connect.files, 2);
+    // wrangler without `ph-rs` must not upload the files of an older ZIP.
+    const zip = join(notes, "site.zip");
+    const before = readFileSync(zip);
+    writeFileSync(zip, Buffer.concat([before, Buffer.from([0])]));
+    const wrangler = ["--no-install", "wrangler", "deploy", "--dry-run"];
+    await assert.rejects(run(notes, "npx", ...wrangler), /site\.zip changed/);
+    writeFileSync(zip, before);
     assert(!existsSync(join(notes, ".prod.vars")));
   });
 

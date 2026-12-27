@@ -40,8 +40,18 @@
   ],
   // Runs the code of packages.
   "worker_loaders": [{ "binding": "LOADER" }],
-  // These files need no server. A file hides a route with the same path.
-  "assets": { "directory": "./public" },
+  // These files need no server. The command puts the ones of `public`, of the
+  // explorer and of the Connect site into one folder. A file of `public` hides a
+  // route with the same path.
+  "build": {
+    "command": "node node_modules/@powerhousedao/ph-worker/assets.mjs",
+    "watch_dir": ["src", "public"]
+  },
+  "assets": {
+    "directory": "./.wrangler/assets",
+    "binding": "ASSETS",
+    "run_worker_first": ["/__ph/*"]
+  },
   // Five minutes, the most that the platform permits.
   "limits": { "cpu_ms": 300000 },
   // Keeps the log, which has the reason if the server does not start.

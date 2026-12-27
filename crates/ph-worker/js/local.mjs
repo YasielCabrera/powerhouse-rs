@@ -2,13 +2,15 @@
 // account. docs/worker.md describes it.
 //   node crates/ph-worker/js/local.mjs --config settings.json [--data DIR]
 //     [--port 4001] [--secret NAME]... [--companion ADDRESS] [--examples]
+import { execFileSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { bucket } from "../../../interop/r2.mjs";
 import { serve } from "../../../interop/workerd.mjs";
+import { collect } from "./assets.mjs";
 import { folder } from "./build.mjs";
 
 const KEY = "PH_RENOWN_PRIVATE_KEY";
@@ -22,6 +24,24 @@ export function key() {
   });
 }
 
+/** Writes the Connect site of these settings below this folder with the real
+ * command, and gives the folder with all static files. */
+export function prepare(settings, project, examples = false) {
+  mkdirSync(project, { recursive: true });
+  const vars = { PH_CONFIG: settings };
+  const config = JSON.stringify({ name: "local", vars });
+  writeFileSync(join(project, "wrangler.jsonc"), config);
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  execFileSync(join(root, "target/debug/ph-rs"), ["cloud", "site", project], {
+    stdio: ["ignore", "ignore", "pipe"],
+    encoding: "utf8",
+  });
+  const site = join(project, ".wrangler/site");
+  const out = join(project, ".wrangler/assets");
+  collect({ own: join(folder(examples), "own"), site, out });
+  return out;
+}
+
 /**
  * Starts the Worker with these settings. The objects are in the folder `data`,
  * and `secrets` has their values by name. The files are in the folder `files`,
@@ -30,6 +50,8 @@ export function key() {
  * `companion` has the address and the token of a running ph-extension-host. Or
  * it has the `image` of one, and the class Companion then runs it with the
  * Docker of this computer. `engine` has the settings of workerd for that.
+ * `assets` has the static files, if the settings name a site. The runtime serves
+ * them as the platform does, before the Worker runs.
  */
 export async function start({
   data,
@@ -39,6 +61,7 @@ export async function start({
   worker = "worker.js",
   examples = false,
   companion,
+  assets = join(folder(examples), "assets"),
   bindings = [],
   // Peers and sign-in services, also on this computer.
   internet = `network = (allow = ["public", "private"], tlsOptions = (trustBrowserCas = true))`,
@@ -52,11 +75,17 @@ export async function start({
   const names = Object.keys(secrets).map(
     (name) => `(name = ${text(name)}, fromEnvironment = ${text(name)})`,
   );
+  const routes = text({
+    run_worker_first: ["/__ph/*"],
+    headers: readFileSync(join(assets, "_headers"), "utf8"),
+  });
   const stored = files ? await bucket(files, "files") : undefined;
   const server = await serve(folder(examples), {
     ...rest,
     env: secrets,
+    first: "assets",
     services: [
+      `(name = "assets", assets = (path = ${text(resolve(assets))}, config = ${text(routes)}, userWorker = "main"))`,
       `(name = "disk", disk = (path = ${text(resolve(data))}, writable = true))`,
       ...(stored ? [stored.service] : []),
       `(name = "internet", ${internet})`,
@@ -78,6 +107,7 @@ export async function start({
   durableObjectStorage = (localDisk = "disk"),
   ${image ? `containerEngine = (localDocker = (${engine})),` : ""}
   bindings = [
+    (name = "ASSETS", service = (name = "assets", entrypoint = "AssetWorker")),
     (name = "SWITCHBOARD", durableObjectNamespace = "Switchboard"),
     ${stored ? `(name = "PH_ATTACHMENTS", r2Bucket = "files"),` : ""}
     (name = "LOADER", workerLoader = (id = "packages")),
@@ -140,10 +170,17 @@ async function main() {
     throw Error(
       "PH_COMPANION_TOKEN is not set. The companion has the same one",
     );
+  const settings = JSON.parse(readFileSync(values.config, "utf8"));
+  const connect = settings.server?.connect;
+  if (connect?.bundle)
+    connect.bundle = resolve(dirname(values.config), connect.bundle);
   const server = await start({
     data: join(values.data, "objects"),
     files: join(values.data, "files"),
-    settings: JSON.parse(readFileSync(values.config, "utf8")),
+    settings,
+    assets: connect?.bundle
+      ? prepare(settings, join(values.data, "site"), examples)
+      : undefined,
     secrets,
     examples,
     companion: values.companion && { address: values.companion, token },

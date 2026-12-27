@@ -76,6 +76,8 @@ struct Plan<'a> {
     values: BTreeMap<String, (String, &'static str)>,
     /// Whether code of packages runs in a container.
     container: bool,
+    /// The Connect site.
+    site: Option<Value>,
 }
 const CONTAINER: &str =
     "builds the image for code that needs Node with the Docker of this computer, and stores it";
@@ -107,6 +109,7 @@ impl<'a> Plan<'a> {
                 .all(|step| step.deleted_classes.is_empty() && step.renamed_classes.is_empty()),
             "{CONFIG} deletes or renames the class of an object. This can delete all documents, so `ph-rs` does not deploy it"
         );
+        project.check_files()?;
         let own = worker.route.is_some() || worker.routes.is_some();
         let host = url.host_str().unwrap_or_default();
         let domain = (!own && !host.ends_with(PLATFORM)).then(|| host.to_owned());
@@ -137,6 +140,7 @@ impl<'a> Plan<'a> {
         names.extend(values.keys().cloned());
         names.retain(|name| !worker.vars.contains_key(name));
         Ok(Self {
+            site: project.site(&settings)?,
             project,
             url,
             domain,
@@ -185,6 +189,7 @@ impl<'a> Plan<'a> {
             "administrators": self.administrators,
             "bucket": bucket,
             "container": self.container,
+            "connect": self.site,
             "secrets": self.secrets,
             "server": Package::VERSION,
             "plan": "Workers Paid",

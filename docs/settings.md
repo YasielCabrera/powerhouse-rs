@@ -301,6 +301,7 @@ A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` f
 | `PH_CONFIG` | The settings as JSON, like the file below |
 | `PH_SWITCHBOARD_PUBLIC_URL`, `ADMINS` | As the variables above. They win over `PH_CONFIG` |
 | `PH_ATTACHMENTS` | The R2 bucket for the attachments and [the packages](worker.md#install-a-package) |
+| `ASSETS` | The scripts of the explorer and [the files of the Connect site](worker.md#the-connect-site) |
 | `LOADER` | Loads [the code of packages](worker.md#code-of-packages). Without it, a package has only its models |
 | `COMPANION` | Leads to [the companion](worker.md#code-that-needs-node), for code that needs Node. The namespace of the class `Companion`, or a service |
 | `PH_COMPANION_TOKEN` | Secret, only if `COMPANION` is a service. The token of this start of the companion |
@@ -413,11 +414,11 @@ The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-b
 
 | Setting | Value | Default | In a Worker | Purpose |
 | --- | --- | --- | --- | --- |
-| `server.connect` | object |  | Refused: a Worker does not serve the site yet. Serve it at another address, and name that in server.origins | A public Connect site. GraphiQL remains available at /explorer. |
-| `server.connect.bundle` | path |  | Refused: a Worker does not serve the site yet. Serve it at another address, and name that in server.origins | The ZIP of the site. The command line or the environment can name it for the other settings. |
-| `server.connect.sha256` | text |  | Refused: a Worker does not serve the site yet. Serve it at another address, and name that in server.origins | The digest that the ZIP must have. |
-| `server.connect.settings` | JSON |  | Refused: a Worker does not serve the site yet. Serve it at another address, and name that in server.origins | Changes to the public `powerhouse.config.json` of the site for this deployment, in the shape of the whole file. |
-| `server.connect.contentSecurityPolicy` | JSON |  | Refused: a Worker does not serve the site yet. Serve it at another address, and name that in server.origins | The Content-Security-Policy of the pages. An object adds sources to the default, a text replaces it and `false` turns it off. |
+| `server.connect` | object |  | Works | A public Connect site. GraphiQL remains available at /explorer. |
+| `server.connect.bundle` | path |  | Works | The ZIP of the site. The command line or the environment can name it for the other settings. |
+| `server.connect.sha256` | text |  | Works | The digest that the ZIP must have. |
+| `server.connect.settings` | JSON |  | Works | Changes to the public `powerhouse.config.json` of the site for this deployment, in the shape of the whole file. |
+| `server.connect.contentSecurityPolicy` | JSON |  | Works | The Content-Security-Policy of the pages. An object adds sources to the default, a text replaces it and `false` turns it off. |
 | `server.host` | IP address | `"127.0.0.1"` | No meaning: the platform has the address | The address to listen on. |
 | `server.port` | number | `4001` | No meaning: the platform has the address | The port to listen on. 0 takes a free one. |
 | `server.allowPublicOpen` | `true` or `false` | `false` | Works | Accept the policy `OPEN` on a network address. Everybody who reaches it can then read and write. |

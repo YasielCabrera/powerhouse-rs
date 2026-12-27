@@ -106,6 +106,7 @@ The Worker reads these bindings:
 | Binding | Kind | Meaning |
 | --- | --- | --- |
 | `SWITCHBOARD` | Durable Object namespace | The class `Switchboard`, with SQLite |
+| `ASSETS` | Static files | The scripts of the explorer and of the page for administrators, the files of [the Connect site](#the-connect-site), and the folder `public`. Without it, these pages have no scripts |
 | `LOADER` | Worker Loader | Optional. Loads [the code of packages](#code-of-packages). Without it, a package has only its models |
 | `COMPANION` | Durable Object namespace or service | Optional. Leads to [the companion](#code-that-needs-node), which runs code that needs Node. A namespace has the class `Companion`, with SQLite and a container. Only with `extensions.companion` |
 | `PH_COMPANION_TOKEN` | Secret | Required if `COMPANION` is a service. The token of this start of the companion |
@@ -141,6 +142,45 @@ If a setting or a secret is wrong, each request gets the status 503 with the cod
   - with `DOCUMENT_PERMISSIONS`, an owner or administrator of a document that is already in the database. The server looks at about 1,000 documents. If none of them has one and there are more, it starts with a warning in its log
   - the policy `OPEN` with `server.allowPublicOpen`, where everybody can do everything
 - `authorization.ownerClaim` is refused. On the internet, the first stranger who signs in would own the server.
+
+### The Connect site
+
+A Worker serves [a Connect site](connect.md) with the settings of a native server. Copy the ZIP into the project, and name it in `wrangler.jsonc`. The path starts at the folder of the project:
+
+```jsonc
+"PH_CONFIG": {
+  "server": {
+    "connect": { "bundle": "site.zip", "sha256": "EXPECTED" }
+  }
+}
+```
+
+`settings` and `contentSecurityPolicy` work as [on a native server](connect.md#limit-what-the-pages-can-load), and the pages have the same policy.
+
+**The files are not in the program.** `ph-rs cloud dev` and `ph-rs cloud deploy` check the ZIP and write its files into `.wrangler/site`. They refuse a site with other models or replay settings than the server has, and a site that needs a drive which `node.drives` does not name. This happens before the first request to your account. If you call `wrangler` yourself, first run this command after each change of the ZIP or of `server.connect`:
+
+```sh
+ph-rs cloud site notes
+```
+
+`wrangler` then runs `assets.mjs` of the npm package. It puts the files of the server, of the site and of `public/` into `.wrangler/assets`. `ph-rs cloud init` writes the entries `build` and `assets` for this. If the ZIP changed since the last `ph-rs cloud site`, `assets.mjs` stops. An older project needs both entries too, and `ph-rs cloud deploy` prints them if they are missing.
+
+[`local.mjs`](#start-it) runs the same command, so it needs `cargo build --locked -p ph-cli` once. There the path of the ZIP starts at the folder of the settings file.
+
+| Request | Who answers |
+| --- | --- |
+| A file of the site, of the explorer or of `public/` | The platform. No code runs |
+| A page of the site, and its configuration | The Worker in front. The object does not start |
+| The configuration of a site with `${drive:SLUG}` | The object tells the ids of its drives once. Then each Worker in front keeps them |
+| Everything else, also `/explorer` and `/admin` | The object |
+
+- **The names of the API stay with the API.** A site cannot have a file with such a name, and a path below `/graphql`, `/api` or another one of them never gives the page of the site. Only a file of `public/` can hide a route.
+- Everybody can read the files and the configuration, as on a native server. Never put a secret into them.
+- **The object starts only with the files of its own settings.** After a deployment with older files, the server does not start, and its log says so. An installed package must also fit to the models of the site.
+- **A file of `public/` also wins over one of the site**, and the build prints a warning. `ph-rs cloud init` writes a `robots.txt` that keeps search engines away. Remove it if the site has its own one.
+- A site cannot have the files `admin.css`, `admin.js`, `_headers`, `_redirects`, `_routes.json` and `_worker.js` at the root, because the server or the platform uses these names. A file can have at most 25 MB.
+- The platform sends a client from a name with `@` or `+` to its encoded form, for example from `/@team/a.js` to `/%40team/a.js`. A native server answers at once.
+- **Every address of the Worker serves the files, the pages and the configuration.** The API answers only at the address of the settings, so open Connect there. The static files have no line in the log and no headers for `server.origins`. The lines of the Worker in front have the route `(static)`.
 
 ### Limits
 
@@ -198,7 +238,7 @@ A TypeScript peer sends what it wrote offline in pushes of up to 10,000 operatio
 
 ## How it works
 
-- **The Worker in front has no state.** It gives each request to the object with the configured name. A caller cannot choose the object. It removes the headers `Forwarded`, `X-Real-IP` and all `X-Forwarded-` ones of the caller. The server then takes the address of the client from `CF-Connecting-IP`, which the platform writes.
+- **The Worker in front has no state of its own.** It answers for [the pages of the Connect site](#the-connect-site), and gives each other request to the object with the configured name. A caller cannot choose the object. It removes the headers `Forwarded`, `X-Real-IP` and all `X-Forwarded-` ones of the caller. The server then takes the address of the client from `CF-Connecting-IP`, which the platform writes.
 - **Requests and answers are streams**, also server-sent events. The platform tells only at the next write that a client left. The Worker in front writes at least every 15 seconds, so a closed event stream can keep its place for that long.
 - **Each object has its own instance of the program.** The platform can put several objects into one isolate, but the storage of one must never serve another.
 - **An error that the program cannot survive ends the object.** The waiting requests get the status 503 with the code `SERVER_RESTARTED`, and the next request starts a new object. An edit that got this answer may be stored. Read the document before you send it again.
@@ -610,22 +650,23 @@ The server works without them, and only their downloads fail until you have copi
 ## What does not work yet
 
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
-- The Connect site.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
 - Code of packages with [tables](packages.md#store-tables), and models that cannot run in QuickJS, also with [a companion](#code-that-needs-node).
 - Other commands of `ph-rs` that open a data directory. `doctor`, `compact`, `rebuild` and `processors` work with [`--url`](operations.md#maintain-a-running-server). For the others, [move the store to your computer](#back-up-and-move-a-store).
 
 ## Size and speed
 
-`npm run build:worker` writes `worker.js`, `ph_worker.wasm` and `quickjs.wasm` into `target/worker`. It prints the versions of its tools and the sizes. It does not use `wasm-opt`.
+`npm run build:worker` writes `worker.js`, `ph_worker.wasm` and `quickjs.wasm` into `target/worker`, and the static files into its folder `assets`. It prints the versions of its tools and the sizes. It does not use `wasm-opt`.
 
 The build fails if the size with gzip is more than 10% above the one in [numbers.json](../crates/ph-worker/numbers.json). The test of the edits fails if the rows of an edit are more than 20% above that file. If a change needs more, write the new numbers into the file in the same pull request, and say why.
 
 | Part | Size | With gzip |
 | --- | --- | --- |
-| The program | 20.4 MB | 7.4 MB |
+| The program | 20.8 MB | 7.2 MB |
 | The engine of JavaScript | 1.4 MB | 0.5 MB |
-| `worker.js` | 0.04 MB | 0.01 MB |
+| `worker.js` | 0.06 MB | 0.02 MB |
+
+The scripts of the explorer are 0.7 MB with gzip. They are static files, so they do not count for the size of the Worker.
 
 This build takes several minutes, because it makes the program small. With `--examples` it is faster and larger, only for tests.
 
@@ -701,6 +742,7 @@ The other tests look inside the object:
 - [companion.mjs](../crates/ph-worker/tests/companion.mjs) runs code that needs Node in a companion on the same computer. It kills the companion during a query and during a step, ends the object during a step, and counts the connections: none without the setting, and none without work. It also starts the class of the container with a program in place of the container, and runs a host plugin over a restart, a pause and a stop.
 - [container.mjs](../crates/ph-worker/tests/container.mjs) runs code that needs Node in a real container, kills it during a call, and lets it sleep. It needs Docker on Linux, and the internet for one image.
 - [uploads.mjs](../crates/ph-worker/tests/uploads.mjs) uploads, installs and removes a package. It ends the server in the middle of the upload and before the installation, and sends wrong archives.
+- [site.mjs](../crates/ph-worker/tests/site.mjs) asks a native server and a Worker with the same Connect site for the same paths and compares the answers. It counts the starts of the object, and gives it sites that do not fit. The [browser test](../crates/ph-connect/tests/site.mjs) runs Connect from a Worker with `--worker`.
 - [cloud.mjs](../crates/ph-worker/tests/cloud.mjs) packs the Worker, and runs `ph-rs cloud init`, `dev` and `deploy --dry-run` and the template with the real `wrangler`. This one needs the npm registry.
 
 The [tests of ph-extensions](../crates/ph-extensions/tests) run the same packages in processes of Node, in isolates of `workerd` and in the companion. They need no build of the Worker.

@@ -14,6 +14,7 @@ const START = 60_000;
  * configuration embeds files of the folder `modules`.
  *
  * - `port`: a free one without it.
+ * - `first`: the service that gets the requests instead of `main`.
  * - `http`: options for the requests that arrive.
  * - `env`: variables, for bindings that read them. Secrets then do not get
  *   into the file of the configuration.
@@ -26,6 +27,7 @@ export async function serve(
     services = [],
     worker,
     port: wanted = 0,
+    first = "main",
     http = "",
     env = {},
     file = "config.capnp",
@@ -40,7 +42,7 @@ const config :Workerd.Config = (
   services = [
     ${['(name = "main", worker = .main)', ...services].join(",\n    ")},
   ],
-  sockets = [(name = "http", address = "127.0.0.1:${wanted}", http = (${http}), service = "main")],
+  sockets = [(name = "http", address = "127.0.0.1:${wanted}", http = (${http}), service = "${first}")],
 );
 const main :Workerd.Worker = (
   compatibilityDate = "2026-12-01",

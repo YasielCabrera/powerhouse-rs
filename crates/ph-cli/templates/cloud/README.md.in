@@ -26,4 +26,8 @@ It answers at <http://127.0.0.1:4001/explorer>, and its data is in `.wrangler/`.
    - `npx wrangler login`, and then `npm run deploy`.
 3. With the second way, open the address. The page names what is missing, for example the signing key. Keep a copy of the key: Cloudflare does not show it again.
 
+## Serve Connect
+
+Put the ZIP of a Connect site into this folder, and write `"server": { "connect": { "bundle": "site.zip" } }` into `PH_CONFIG`. `ph-rs cloud dev` and `ph-rs cloud deploy` check it and prepare its files. With `npm run`, run `ph-rs cloud site` first, after each change.
+
 Never remove the class `Switchboard` from `wrangler.jsonc`, because its database has all documents.

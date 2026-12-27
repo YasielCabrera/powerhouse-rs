@@ -31,7 +31,8 @@ use ph_sdk::reactor::{Ending, Restarts};
 use ph_store::{StoreError, embedded::EmbeddedStore};
 use ph_store_object::{DurableObjectStorage, ObjectDatabase};
 use ph_switchboard::{
-    Config, Embedded, Missing, Parts, Reports, Route, Services, Variables, archive::Platform,
+    Config, Embedded, Missing, Parts, Published, Reports, Route, Services, Site, Variables,
+    archive::Platform,
 };
 use ph_wire::{redact, redact_entry};
 use send_wrapper::SendWrapper;
@@ -122,6 +123,10 @@ extern "C" {
     /// The old operations of this object, in the same bucket.
     #[wasm_bindgen(method, getter)]
     fn segments(this: &Host) -> Option<Files>;
+    /// What `ph-rs cloud` wrote about the Connect site, if the settings name
+    /// one and the static files of the deployment have it.
+    #[wasm_bindgen(method, getter)]
+    fn site(this: &Host) -> Option<String>;
     /// The sockets that are open at the start, as pairs of a name and a socket.
     #[wasm_bindgen(method, getter)]
     pub fn sockets(this: &Host) -> Array;
@@ -149,6 +154,8 @@ pub struct Server {
     extra: Extra,
     news: Changes,
     rest: Rest,
+    /// What [`Server::configuration`] gives.
+    page: Option<String>,
 }
 type Extra = Arc<Mutex<Vec<Arc<dyn Duty>>>>;
 
@@ -366,6 +373,13 @@ impl Server {
         .to_string()
     }
 
+    /// The public configuration of the Connect site with the ids of its drives,
+    /// as JSON. `page` has `text`, `mime` and `etag`, and `settings` names the
+    /// settings of the site. Everybody may read it.
+    pub fn configuration(&self) -> Option<String> {
+        self.page.clone()
+    }
+
     /// Why the code of a package may not send a request to this URL, or nothing.
     /// `network` comes from its isolate.
     pub fn refusal(&self, url: &str, network: Option<String>) -> Option<String> {
@@ -555,6 +569,24 @@ pub(crate) fn deployment(settings: &str, bindings: SendWrapper<JsValue>) -> Resu
     })
 }
 
+/// The Connect site of the settings. Its files are outside of the server, so
+/// somebody could deploy the ones of other settings.
+fn site(config: &Config, published: Option<String>) -> Result<Option<Published>> {
+    const AGAIN: &str = "`ph-rs cloud deploy` and `ph-rs cloud site` make them";
+    let Some(connect) = config.server.site() else {
+        return Ok(None);
+    };
+    let published = published.with_context(|| {
+        format!("the deployment does not have the files of the site in server.connect. {AGAIN}")
+    })?;
+    let site: Published = serde_json::from_str(&published)?;
+    ensure!(
+        site.settings == connect.digest()?,
+        "the files of the site belong to other settings than server.connect. {AGAIN}"
+    );
+    Ok(Some(site))
+}
+
 async fn open(
     storage: DurableObjectStorage,
     settings: &str,
@@ -564,9 +596,11 @@ async fn open(
     let Deployment {
         key,
         account,
-        config,
+        mut config,
         read,
     } = deployment(settings, bindings)?;
+    let site = site(&config, host.site())?;
+    config.server.connect = None;
     let timer = Timer::new(&storage, host.alarm());
     let mut store = EmbeddedStore::open(Armed {
         database: ObjectDatabase::new(storage),
@@ -642,6 +676,7 @@ async fn open(
         service.follow_erasures();
         service
     });
+    parts.site = site.map(Site::Published);
     parts.step_limit = Some(STEP);
     parts.recovery = Some(RECOVERY);
     parts.output = OUTPUT;
@@ -696,6 +731,10 @@ async fn open(
         store,
         timer,
         router: services.router(),
+        page: services.site.as_ref().and_then(|site| {
+            let page = site.configuration()?;
+            Some(serde_json::json!({"settings": site.settings, "page": page}).to_string())
+        }),
         sockets,
         news: services.news(),
         work: RefCell::new(Some(work(&runtime, services, extra.clone()).await?)),

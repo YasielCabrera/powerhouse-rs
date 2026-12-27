@@ -9,14 +9,15 @@ license.workspace = true
 [features]
 default = ["native"]
 # What a native program needs: the listener with its connection limits, its
-# WebSockets, and threads. Without it, another host drives the router.
+# WebSockets, threads, and the files of the explorer. Without it, another host
+# drives the router and serves these files.
 native = [
-    "axum/default", "axum/ws", "dep:hyper", "dep:hyper-util", "dep:tower",
+    "axum/default", "axum/ws", "dep:flate2", "dep:hyper", "dep:hyper-util", "dep:tower",
     "tokio/io-util", "tokio/net", "tokio/rt-multi-thread",
 ]
 
 [dependencies]
-flate2 = "1.1"
+flate2 = { version = "1.1", optional = true }
 heck="0.5"
 anyhow.workspace = true
 async-graphql.workspace = true

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
+import { gzipSync } from "node:zlib";
 import { createClient as eventStreams } from "graphql-sse";
 import { createClient as webSockets } from "graphql-ws";
 import { check as checked, finish, OPEN, pack, until } from "./harness.mjs";
@@ -49,6 +50,9 @@ export const Graph = ({ http }) => {
     Response.json({ id: params.id, calls: ++calls }));
   http.post("echo", { auth: "public", body: "stream" }, (request) =>
     new Response(request.body, { headers: { "x-from": "${name}" } }));
+  http.get("packed", { auth: "public" }, () =>
+    new Response(Uint8Array.of(${gzipSync(name).join()}),
+      { headers: { "content-encoding": "gzip" } }));
   return {
     name: "${name}",
     sdl: "type Query { ${name}: Int! } type Mutation { ${name}Rename(id: String!, to: String!): String! }",
@@ -102,6 +106,10 @@ check("Graphs and routes of 12 packages at once", OPEN, async (host) => {
   });
   assert.equal(echo.headers.get("x-from"), "graph1");
   assert(body.equals(Buffer.from(await echo.arrayBuffer())));
+  // An answer that is compressed already stays as it is.
+  const packed = await host.fetch("/api/@team/graph1/packed");
+  assert.equal(packed.headers.get("content-encoding"), "gzip");
+  assert.equal(await packed.text(), "graph1");
   // The object now knows what each package offers, so nothing waits.
   await host.restart();
   return `${first} ms, and ${await all()} ms after a restart`;

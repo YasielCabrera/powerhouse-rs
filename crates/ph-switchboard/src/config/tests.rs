@@ -842,6 +842,25 @@ fn a_worker_tells_which_settings_have_no_effect() -> Result<()> {
     Ok(())
 }
 
+/// `ph-rs` writes the digest and the Worker reads it, from another text.
+#[test]
+fn a_worker_takes_a_site_and_knows_which_settings_it_has() -> Result<()> {
+    let digest = |connect: &str| -> Result<String> {
+        let text = format!(
+            r#"{{"server":{{"publicUrl":"https://docs.example.org","connect":{connect}}}}}"#
+        );
+        let settings = Config::for_worker(&text, |_| None)?;
+        assert_eq!(settings.warnings, Vec::<String>::new());
+        settings.config.server.site().context("no site")?.digest()
+    };
+    let first = digest(r#"{"bundle":"a.zip","settings":{"connect":{"a":1,"b":2}}}"#)?;
+    let same = digest(r#"{"settings":{"connect":{"b":2,"a":1}},"bundle":"a.zip"}"#)?;
+    let other = digest(r#"{"bundle":"a.zip","settings":{"connect":{"a":1,"b":3}}}"#)?;
+    assert_eq!(first, same);
+    assert_ne!(first, other);
+    Ok(())
+}
+
 /// The memory of a process counts where the server has processes.
 #[test]
 fn a_companion_gives_the_limits_of_processes_a_meaning() -> Result<()> {

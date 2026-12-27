@@ -4,9 +4,8 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { createServer, get, request } from "node:http";
+import { createServer, request } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
-import { gunzipSync } from "node:zlib";
 import { SCRIPT } from "../js/page.mjs";
 import {
   check,
@@ -255,17 +254,6 @@ await check("Bodies are streams", OPEN, async (host) => {
   await within(1000, stream.end, "The end of the stream");
   await host.edit(ids[0], "After the stream");
 
-  // An answer that is compressed already stays as it is.
-  const [asset] = await once(
-    get(host.server.url + "/explorer/assets/v1/explorer.js", {
-      headers: { "accept-encoding": "gzip" },
-    }),
-    "response",
-  );
-  assert.equal(asset.headers["content-encoding"], "gzip");
-  const packed = [];
-  for await (const block of asset) packed.push(block);
-  assert(gunzipSync(Buffer.concat(packed)).length > 1000);
   const head = await host.fetch("/health", { method: "HEAD" });
   assert.equal(head.status, 200);
 });

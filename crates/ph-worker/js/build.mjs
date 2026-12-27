@@ -10,14 +10,17 @@ import { createHash } from "node:crypto";
 import {
   copyFileSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { bindings, program } from "../../ph-connect-worker/js/bindgen.mjs";
+import { collect } from "./assets.mjs";
 import { compare, report } from "./numbers.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -158,6 +161,27 @@ function compile(out, examples) {
   copyFileSync(join(folder, "ph_worker.wasm"), join(out, "program.wasm"));
 }
 
+/** The files of the explorer and of the page for administrators, which a native
+ * server has in its program. The platform compresses them itself. */
+function files(out) {
+  const own = join(out, "own");
+  const explorer = join(own, "explorer/assets/v1");
+  rmSync(own, { recursive: true, force: true });
+  mkdirSync(explorer, { recursive: true });
+  const packed = join(root, "crates/ph-api/assets/graphiql");
+  for (const name of readdirSync(packed).filter((n) => n.endsWith(".gz")))
+    writeFileSync(
+      join(explorer, name.slice(0, -3)),
+      gunzipSync(readFileSync(join(packed, name))),
+    );
+  for (const name of ["admin.css", "admin.js"])
+    copyFileSync(
+      join(root, "crates/ph-switchboard/assets", name),
+      join(own, name),
+    );
+  collect({ own, out: join(out, "assets") });
+}
+
 async function main() {
   process.chdir(root);
   const args = process.argv.slice(2);
@@ -179,6 +203,7 @@ async function main() {
   renameSync(join(out, "ph_worker_bg.wasm"), join(out, "ph_worker.wasm"));
   await instances(out);
   await bundle(out, source("worker.mjs"), "worker.js");
+  files(out);
   let compressed = 0;
   for (const name of ["ph_worker.wasm", "quickjs.wasm", "worker.js"]) {
     const file = readFileSync(join(out, name));
