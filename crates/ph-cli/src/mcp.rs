@@ -39,12 +39,17 @@ pub async fn run(server: Server) -> Result<()> {
     let bridge = Arc::new(Bridge::new(server)?);
     let slots = Arc::new(Semaphore::new(PARALLEL));
     let mut requests = JoinSet::new();
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
+    let mut input = BufReader::new(tokio::io::stdin());
+    let mut line = Vec::new();
+    // Bytes, because a line that is no text gets an error and no end.
+    while input.read_until(b'\n', &mut line).await? > 0 {
+        let read = serde_json::from_slice::<Value>(&line);
+        let empty = line.trim_ascii().is_empty();
+        line.clear();
+        if empty {
             continue;
         }
-        let message = match serde_json::from_str::<Value>(&line) {
+        let message = match read {
             Ok(message) => message,
             Err(error) => {
                 print(&failure(

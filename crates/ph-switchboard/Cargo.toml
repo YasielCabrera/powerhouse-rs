@@ -60,12 +60,12 @@ regex = "1"
 [features]
 default = ["native", "s3"]
 # The program: its listener, command line and log, the files and databases of
-# this computer, Node processes for packages, the MCP tools and the exporters.
+# this computer, Node processes for packages and the exporters.
 # Without it, another host calls `Services::build`.
 native = [
     "axum/default", "axum/ws", "dep:clap", "dep:memory-stats", "dep:tracing-subscriber",
     "ph-ai/native", "ph-api/native", "ph-attachments/native", "ph-extensions/native",
-    "ph-host/native", "ph-mcp/native", "ph-privacy/native", "ph-runtime/default",
+    "ph-host/native", "ph-privacy/native", "ph-runtime/default",
     "ph-telemetry/native", "ph-workflow/native", "tokio/rt-multi-thread", "tokio/time",
 ]
 s3 = ["native", "ph-attachments/s3"]

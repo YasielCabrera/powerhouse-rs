@@ -220,6 +220,14 @@ An object has one alarm. The platform wakes the object at its time, also after t
 - **One attempt of a step takes at most 10 minutes**, also if the step or [`workflowLimits`](operations.md#workflow-limits-and-addresses) permits more. The error of a longer step tells both numbers. A native server permits a day. The object stays awake for the whole step, and the platform counts this time. Divide longer work into steps, or let the other server call back and wait for it.
 - The keys of webhooks and all other values of the vault are encrypted in the database. This needs the secret `PH_WORKFLOWS_SECRETS_MASTER_KEY`, because an object has no disk for a `secrets.key`. A server that runs workflows does not start without it, and `ph-rs cloud deploy` tells when it is missing. Make one with `openssl rand -hex 32`, and keep a copy: without this key nobody can read the vault again.
 
+### MCP tools
+
+`/mcp` has the [tools for MCP clients](operations.md#mcp-tools), and [`ph-rs mcp --url`](operations.md#connect-an-mcp-client-over-stdio) connects a program to it. Each request stands for itself, so a client notices nothing if the object ends or sleeps between two of them.
+
+- **The tools only read until you set `mcp.allowWrites` to `true`**, because a Worker always has a public address. The variable `PH_MCP_ALLOW_WRITES` has no effect here. Each caller still needs the permission for the document. `"mcp": false` turns the endpoint off.
+- `addRemoteDrive` connects a drive of another server, also after the next start. The alarm wakes the object for each exchange with that server. With the policy `OPEN`, nobody can use this tool here.
+- `fireWorkflow` waits for the end of the run, but not longer than [`server.requestSeconds`](settings.md#server) permits. The object stays awake for that time.
+
 ### Work that ends the server
 
 A panic in the reducer of a model, or work that needs more than the 104 MiB of the program, ends the whole object here. On a native server a panic ends only one task. The edit is accepted already, so the next start would run it again and end again. The server gets out of this by itself:
@@ -379,7 +387,7 @@ A package that cannot start does not stop the server or other packages. **`/read
 ## What does not work yet
 
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
-- The MCP route, the Connect site, metrics at an address of their own, traces and error reports.
+- The Connect site, metrics at an address of their own, traces and error reports.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
 - Code of packages that needs Node or [tables](packages.md#store-tables), plugins, and models that cannot run in QuickJS.
 - Commands of `ph-rs` that open a data directory, and with them the backup.
@@ -392,7 +400,7 @@ The build fails if the size with gzip is more than 10% above the one in [numbers
 
 | Part | Size | With gzip |
 | --- | --- | --- |
-| The program | 19.8 MB | 7.2 MB |
+| The program | 20.4 MB | 7.4 MB |
 | The engine of JavaScript | 1.4 MB | 0.5 MB |
 | `worker.js` | 0.04 MB | 0.01 MB |
 
@@ -429,7 +437,7 @@ The second row grows with the document, because the server hashes the whole stat
 
 `npm run verify -- worker` builds the Worker and runs its tests in `workerd`. It needs no account.
 
-What a client can see is the same on each host, so one list has the tests for it: [switchboards](../interop/switchboards). They use only HTTP and WebSocket: queries, mutations, errors, permissions, both protocols for subscriptions, sync, files, packages, webhooks, workflow pieces, a sign-in with OAuth, and an end without a warning. One of them compares the text of all GraphQL schemas with those of a native server. Run the list, or the tests with a part of a name:
+What a client can see is the same on each host, so one list has the tests for it: [switchboards](../interop/switchboards). They use only HTTP and WebSocket: queries, mutations, errors, permissions, both protocols for subscriptions, sync, files, packages, webhooks, workflow pieces, a sign-in with OAuth, the MCP tools, and an end without a warning. One of them compares the text of all GraphQL schemas with those of a native server. Run the list, or the tests with a part of a name:
 
 ```sh
 node interop/switchboards.mjs --kind worker

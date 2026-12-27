@@ -120,7 +120,6 @@ const MARKS: &[(&str, Mark)] = &[
     ("attachments.bucket", OtherForm(BUCKET)),
     ("attachments.s3", OtherForm(BUCKET)),
     ("attachments.directory", OtherForm(BUCKET)),
-    ("mcp", NoMeaning("a Worker does not have the MCP tools yet")),
     (
         "ai.allowWithoutAuth",
         OtherForm("it needs a server that only this computer reaches"),

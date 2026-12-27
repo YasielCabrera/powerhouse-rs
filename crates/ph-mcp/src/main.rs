@@ -1,10 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use ph_api::Host;
-use ph_mcp::{
-    Options, Tools,
-    rmcp::{self, ServiceExt},
-};
+use ph_mcp::{Options, Tools};
 use ph_runtime::{Config, Runtime};
 use std::path::PathBuf;
 
@@ -61,13 +58,8 @@ async fn main() -> Result<()> {
     };
     let host = Host::open(runtime.reactor().clone());
     let tools = Tools::local(host, Default::default(), options);
-    let service = async {
-        let server = tools.serve(rmcp::transport::stdio()).await?;
-        server.waiting().await?;
-        Ok::<(), anyhow::Error>(())
-    };
     let stopped = tokio::select! {
-        result = service => return runtime.close().await.and(result),
+        result = tools.stdio() => return runtime.close().await.and(result),
         stopped = stop => stopped,
     };
     runtime.close().await.and(stopped)?;

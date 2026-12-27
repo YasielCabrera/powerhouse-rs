@@ -317,7 +317,7 @@ server.close().await?;
 - **The server counts as one with a public address**, because it cannot know who can send a request. So it needs sign-in, or `allowPublicOpen` for the policy `OPEN`, and it gives no rights to callers from the same computer.
 - [Call the work](#call-the-background-work) of `runtime.duties()` and of `server.duties()`. The assembly starts no task and no timer. It refuses settings that need them or a listener: `telemetry`, `errorReports`, `server.metricsAddress`, `server.connect`, `attachments.directory` and `attachments.bucket`.
 - Give each request the address of its caller as the extension `ph_api::Peer`. [A host without a listener](implementation.md#where-to-make-a-change) tells how to answer a WebSocket.
-- In WebAssembly, the MCP route is absent.
+- The [MCP tools](operations.md#mcp-tools) only read until `mcp.allowWrites` is `true`.
 
 ### Store attachments in another storage
 
