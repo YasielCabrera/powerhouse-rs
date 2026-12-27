@@ -54,9 +54,12 @@ export function instance(program, abort) {
 
 /** One file from this entry and the code that it imports. */
 export async function bundle(out, entry, name) {
+  // Scripts that run at the same time make the same file, and a server that
+  // starts meanwhile must never read an incomplete one.
+  const outfile = join(out, `${name}.${process.pid}`);
   await build({
     entryPoints: [entry],
-    outfile: join(out, name),
+    outfile,
     bundle: true,
     minify: true,
     format: "esm",
@@ -79,6 +82,7 @@ export async function bundle(out, entry, name) {
       },
     ],
   });
+  renameSync(outfile, join(out, name));
 }
 
 function version(command, ...args) {
