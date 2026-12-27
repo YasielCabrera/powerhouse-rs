@@ -656,6 +656,7 @@ if (cell) {
     ["Archives of the Worker", "archive"],
     ["Move of a server to a Worker and back", "move"],
     ["Maintenance of the Worker", "maintenance"],
+    ["Two versions of the Worker", "versions"],
     ["Static files of the Worker", "site"],
     ["Keys of the Worker", "keys"],
     ["Deployment of the Worker", "cloud"],
