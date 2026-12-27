@@ -2,7 +2,7 @@ use crate::http::{
     large::Handover,
     room::{Answer, Held, NoAnswer, Ticket},
 };
-use crate::{Host, Identity, ReactorGraph, RequestContext, arguments::Inputs};
+use crate::{Host, Identity, OperationKind, ReactorGraph, RequestContext, arguments::Inputs};
 use anyhow::{Context, Result, ensure};
 use async_graphql::{
     Error, ErrorExtensions, Request, Response,
@@ -32,9 +32,11 @@ use std::{
     sync::{Arc, Mutex, OnceLock, RwLock, Weak},
 };
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FieldRequest {
+    /// The kind of the whole operation. A field below `Mutation` can write too.
+    pub operation: OperationKind,
     pub parent_type: String,
     pub field: String,
     pub arguments: Value,
@@ -674,6 +676,7 @@ fn context(
     Ok((
         context,
         FieldRequest {
+            operation: OperationKind::of(ctx),
             parent_type: parent.into(),
             field: field.into(),
             arguments: Value::Object(inputs.resolve(ctx, declared)?),
@@ -1185,20 +1188,21 @@ fn field(
                 let result = async {
                     let (session, request) =
                         context(&ctx, &parent, &name, &catalog.inputs, &declared)?;
+                    let mutation = request.operation == OperationKind::Mutation;
                     // Before it does anything outside of the store.
                     if parent == "Mutation"
                         && let Some(to) = session.host.reactor.store().moved_to()
                     {
                         return Err(graphql_error(Refusal::moved(&to).into()));
                     }
-                    let answer = answer.filter(|_| parent == "Mutation");
+                    let answer = answer.filter(|_| mutation);
                     if let Some(answer) = answer {
                         answer.changes();
                     }
                     let result = graph.resolve(&session, request).await;
                     // A read without the lease can miss what the caller may
-                    // see. A write that is done stays done.
-                    let sure = result.is_ok() && parent == "Mutation";
+                    // see. A write that is done stays done, wherever its field is.
+                    let sure = result.is_ok() && mutation;
                     if !sure && !session.host.reactor.store().writable() {
                         let refusal = Refusal::new(STORE_UNAVAILABLE, NOT_WRITABLE.into());
                         return Err(graphql_error(refusal.into()));
@@ -1218,7 +1222,7 @@ fn field(
                     }
                     let held = match hold(ctx.data_opt(), &value) {
                         // The parts that the client asked for can be small.
-                        Err(_) if parent == "Mutation" => None,
+                        Err(_) if mutation => None,
                         held => held?,
                     };
                     let graph = graph.clone();

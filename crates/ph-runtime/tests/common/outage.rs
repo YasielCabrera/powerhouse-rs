@@ -20,6 +20,8 @@ pub struct Outage<S = MemoryStore> {
     pub down: AtomicBool,
     /// While true, only a new start can reach the database again.
     pub broken: AtomicBool,
+    /// While true, this process has no lease.
+    pub fenced: AtomicBool,
     /// The next commit to this namespace reaches the database, and its answer
     /// is lost.
     pub silent: Mutex<Option<&'static str>>,
@@ -46,6 +48,7 @@ impl<S: Store> Outage<S> {
             inner,
             down: Default::default(),
             broken: Default::default(),
+            fenced: Default::default(),
             silent: Default::default(),
             delay: Default::default(),
             commits: Default::default(),
@@ -103,6 +106,9 @@ impl<S: Store> AtOnce for Outage<S> {
 
 #[async_trait]
 impl<S: Store> Store for Outage<S> {
+    fn writable(&self) -> bool {
+        !self.fenced.load(SeqCst)
+    }
     fn at_once(&self) -> Option<&dyn AtOnce> {
         self.inner.at_once().map(|_| self as _)
     }
