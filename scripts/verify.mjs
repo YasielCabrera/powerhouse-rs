@@ -44,7 +44,7 @@ const names = [
 const parts = {
   core: ["rust", "hosts"],
   rust: ["servers", "apps", "crates"],
-  worker: ["bundle", "cell"],
+  worker: ["bundle", "adapters", "cell"],
 };
 const partial = Object.values(parts).flat();
 if (values.help) {
@@ -596,7 +596,7 @@ const built = values["no-build"] ? ["--no-build"] : [];
 lane = BUILD;
 if (packed)
   js("Worker with a Switchboard", "crates/ph-worker/js/build.mjs", ...built);
-if (cell) {
+if (profiles.has("adapters")) {
   js(
     "Store in a Durable Object",
     "crates/ph-store-object/tests/workerd.mjs",

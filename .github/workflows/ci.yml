@@ -102,7 +102,7 @@ jobs:
 
   # workerd is the runtime of Cloudflare Workers. It needs no account. The
   # program for the platform, which has a size limit, takes long to build, and
-  # the tests use another one.
+  # the tests use another one. The adapters to the platform need neither.
   worker:
     name: ${{ matrix.name }}
     runs-on: ubuntu-26.04
@@ -114,8 +114,8 @@ jobs:
           - name: Switchboard in a Durable Object
             profile: cell
             cache: worker
-          - name: Size of the Worker
-            profile: bundle
+          - name: Size and adapters of the Worker
+            profile: bundle adapters
             cache: bundle
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

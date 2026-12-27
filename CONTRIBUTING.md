@@ -30,7 +30,7 @@ Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml).
 | Rust tests (apps crates) | `npm run verify -- apps crates`, for all other crates |
 | Model hosts and contracts | `npm run verify -- hosts` |
 | Switchboard in a Durable Object | `npm run verify -- cell` |
-| Size of the Worker | `npm run verify -- bundle` |
+| Size and adapters of the Worker | `npm run verify -- bundle adapters` |
 | Build and test on Windows x64 | `npm run verify -- servers`, `apps` and `crates`, each on its own machine |
 
 A pull request that changes the container image also starts the [container workflow](.github/workflows/container.yml). It is not part of `required`. Run `node scripts/container.mjs` for the same check. It needs Docker.
