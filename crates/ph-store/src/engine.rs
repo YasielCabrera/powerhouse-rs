@@ -7,7 +7,7 @@
 use crate::{
     Commit, Deleted, Entry, Event, Keys, Receipt, Record, Result, StoreError, StoredRecord, Stream,
     Visitor,
-    transfer::{Checks, Line, PAGE, Page, ROW, Room, Text},
+    transfer::{Checks, IMPORT, Line, PAGE, Page, ROW, Room, Text},
     validation,
 };
 use serde_json::{Value, value::RawValue};
@@ -1317,6 +1317,7 @@ async fn append<S: Session>(s: &mut S, events: &[Event<Text>]) -> Result<()> {
 /// rows left.
 pub(crate) async fn finish<S: Session>(s: &mut S, checks: &Checks, head: u64) -> Result<()> {
     checks.end(head)?;
+    forget(s, &[(IMPORT, IMPORT)]).await?;
     s.rows(Statement::fixed(
         "UPDATE ph_store_clock SET head=$1, version=$2 WHERE singleton=1",
         [
@@ -1326,6 +1327,41 @@ pub(crate) async fn finish<S: Session>(s: &mut S, checks: &Checks, head: u64) ->
     ))
     .await
     .map(drop)
+}
+
+/// Keep the place of an import.
+#[cfg(feature = "embedded")]
+pub(crate) async fn keep<S: Session>(s: &mut S, place: &Value) -> Result<()> {
+    let record = StoredRecord {
+        namespace: IMPORT.into(),
+        key: IMPORT.into(),
+        revision: 1,
+        value: Some(place),
+    };
+    write_rows::<S, &Value>(s, &[record], &[], &[], None).await
+}
+#[cfg(feature = "embedded")]
+pub(crate) async fn kept<S: Session>(s: &mut S) -> Result<Option<Value>> {
+    if head_row(s, false).await?.int(1)? != importing::<S>() {
+        return Ok(None);
+    }
+    Ok(get(s, IMPORT, IMPORT).await?.value)
+}
+/// Close a store that has nothing except records in these namespaces.
+#[cfg(feature = "embedded")]
+pub(crate) async fn give_up<S: Session>(s: &mut S, namespaces: &[&str]) -> Result<()> {
+    let head = locked_head(s).await?;
+    let mut others = Statement::new("SELECT namespace FROM ph_store_kv WHERE namespace NOT IN (");
+    others.separated(namespaces, |q, name| {
+        q.bind(*name);
+    });
+    others.push(") LIMIT 1");
+    let purges = Statement::new("SELECT document_id FROM ph_store_purges LIMIT 1");
+    if head != 0 || s.first(others).await?.is_some() || s.first(purges).await?.is_some() {
+        let text = "the store has data of its own";
+        return Err(StoreError::Conflict(text.into()));
+    }
+    version(s, importing::<S>()).await
 }
 
 /// Close an empty store for everything but an import, which needs more than one

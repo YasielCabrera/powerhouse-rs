@@ -2,7 +2,7 @@
 use crate::common;
 use ph_store::{
     Commit, Export, LAYOUT, MemoryStore, Result, Store, StoreError,
-    archive::{Header, Reader, Writer, write},
+    archive::{Cutter, Header, Place, Reader, Writer, write},
     transfer::copy,
 };
 use serde_json::json;
@@ -132,5 +132,75 @@ async fn an_archive_that_is_cut_or_changed_fills_nothing() -> Result<()> {
     let later = pack(&text.replacen("\"version\":2", "\"version\":3", 1));
     let error = read(&later).await.1.unwrap_err().to_string();
     assert!(error.contains("version 3"), "{error}");
+    Ok(())
+}
+
+/// The parts of an archive, and how a program goes on after a stop.
+#[tokio::test]
+async fn an_archive_comes_in_parts() -> Result<()> {
+    let store = store().await?;
+    let mut large = Commit::default();
+    large.put("records", "large", json!("x".repeat(300_000)));
+    store.commit(large).await?;
+    let (whole, end) = write(
+        store.begin_export().await?.as_mut(),
+        Writer::new(Vec::new(), &Header::new(None))?,
+    )
+    .await?;
+    let mut cutter = Cutter::new(&whole[..]);
+    let (mut parts, mut place, mut lines) = (0, None::<Place>, Vec::new());
+    let mut head = None;
+    while let Some(part) = cutter.next(20_000)? {
+        assert_eq!(head, None);
+        let before = place.as_ref().map_or(0, Place::lines);
+        assert_eq!(part.lines, before);
+        if let Some(place) = &place {
+            assert_eq!(part.digest, place.digest());
+        }
+        // Another program can cut at this place.
+        let mut again = Cutter::new(&whole[..]);
+        assert!(again.skip_to(part.lines, &part.digest)?);
+        assert_eq!(again.next(20_000)?.unwrap().data, part.data);
+        let mut again = Cutter::new(&whole[..]);
+        assert!(!again.skip_to(part.lines + 1, &part.digest)?);
+
+        let mut reader = Reader::part(&part.data[..], place)?;
+        while !reader.is_ended() {
+            let page = reader.next().await?;
+            lines.extend(page.lines);
+            head = page.head;
+        }
+        let text = serde_json::to_string(&reader.place()).unwrap();
+        place = Some(serde_json::from_str(&text).unwrap());
+        parts += 1;
+    }
+    assert!(parts > 3, "{parts} parts");
+    assert_eq!(
+        (head, lines.len() as u64),
+        (Some(end.head), end.events + end.records + end.purged)
+    );
+
+    let copied = MemoryStore::default();
+    let mut import = copied.begin_import().await?;
+    import.add(lines).await?;
+    import.finish(end.head).await?;
+    assert_eq!(copied.export().await?, store.export().await?);
+    let mut beyond = Cutter::new(&whole[..]);
+    assert!(!beyond.skip_to(100_000, "")?);
+
+    // A part that is not the next one does not have the digest of the end.
+    let mut cutter = Cutter::new(&whole[..]);
+    let first = cutter.next(20_000)?.unwrap();
+    let mut reader = Reader::part(&first.data[..], None)?;
+    while !reader.is_ended() {
+        reader.next().await?;
+    }
+    let mut last = first.data.clone();
+    while let Some(part) = cutter.next(20_000)? {
+        last = part.data;
+    }
+    let mut reader = Reader::part(&last[..], Some(reader.place()))?;
+    let result = reader.next().await;
+    assert!(matches!(result, Err(StoreError::Invalid(_))), "{result:?}");
     Ok(())
 }

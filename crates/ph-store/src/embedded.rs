@@ -25,6 +25,8 @@ use crate::{
     validation,
 };
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, Weak,
     atomic::{AtomicU32, Ordering::Relaxed},
@@ -125,9 +127,59 @@ impl<S: Sql> EmbeddedStore<S> {
         Ok(store)
     }
     /// Open a store in which an import did not end, see
-    /// [`StoreError::Unfinished`]. Only [`Store::begin_import`] works.
+    /// [`StoreError::Unfinished`]. Only [`Store::begin_import`] and
+    /// [`Self::continue_import`] work.
     pub fn unfinished(sql: S) -> Self {
         Self::new(sql)
+    }
+    /// Close a store for everything except an import, if it has nothing but
+    /// records in these namespaces, which the import deletes. Otherwise this is
+    /// a conflict.
+    pub async fn give_up(&self, namespaces: &[&str]) -> Result<()> {
+        let mut session = self.session().await;
+        self.transaction(|| at_once(engine::give_up(&mut session, namespaces)))
+    }
+    /// The last note of the import that did not end, if it left one.
+    pub async fn import_note(&self) -> Result<Option<Value>> {
+        let kept = at_once(engine::kept(&mut self.session().await))?;
+        let kept = kept.map(serde_json::from_value::<Kept>).transpose();
+        let kept = kept.map_err(|e| StoreError::Backend(format!("invalid place: {e}")))?;
+        Ok(kept.map(|kept| kept.note))
+    }
+    /// Go on with the import that did not end, after the lines before its last
+    /// note. No earlier [`Importing`] can write after this.
+    pub async fn continue_import(&self) -> Result<Option<(Importing<'_, S>, Value)>> {
+        let kept = at_once(engine::kept(&mut self.session().await))?;
+        let Some(kept) = kept else {
+            return Ok(None);
+        };
+        let kept: Kept = serde_json::from_value(kept)
+            .map_err(|e| StoreError::Backend(format!("invalid place: {e}")))?;
+        Ok(Some((self.importing(kept.checks), kept.note)))
+    }
+    /// Like [`Store::begin_import`], for an import that keeps notes.
+    pub async fn start_import(&self) -> Result<Importing<'_, S>> {
+        let mut session = self.session().await;
+        self.transaction(|| at_once(engine::close(&mut session)))?;
+        let import = self.importing(Checks::default());
+        // An earlier import can have left these.
+        loop {
+            let mut session = import.session().await?;
+            if !self.transaction(|| at_once(engine::clear(&mut session)))? {
+                break;
+            }
+        }
+        // It can also come from an earlier version of this program.
+        let mut session = import.session().await?;
+        self.transaction(|| at_once(engine::renew(&mut session)))?;
+        Ok(import)
+    }
+    fn importing(&self, checks: Checks) -> Importing<'_, S> {
+        Importing {
+            store: self,
+            number: self.imports.fetch_add(1, Relaxed).wrapping_add(1),
+            checks,
+        }
     }
     fn new(sql: S) -> Self {
         Self {
@@ -409,24 +461,7 @@ impl<S: Sql> Store for EmbeddedStore<S> {
         Ok(Box::new(Exporting { store: self, at }))
     }
     async fn begin_import(&self) -> Result<Box<dyn Import + '_>> {
-        let mut session = self.session().await;
-        self.transaction(|| at_once(engine::close(&mut session)))?;
-        let import = Importing {
-            store: self,
-            number: self.imports.fetch_add(1, Relaxed).wrapping_add(1),
-            checks: Checks::default(),
-        };
-        // An earlier import can have left these.
-        loop {
-            let mut session = import.session().await?;
-            if !self.transaction(|| at_once(engine::clear(&mut session)))? {
-                break;
-            }
-        }
-        // It can also come from an earlier version of this program.
-        let mut session = import.session().await?;
-        self.transaction(|| at_once(engine::renew(&mut session)))?;
-        Ok(Box::new(import))
+        Ok(Box::new(self.start_import().await?))
     }
     async fn now_ms(&self) -> Result<u64> {
         Ok(self.sql.now_ms())
@@ -447,9 +482,16 @@ impl<S: Sql> Export for Exporting<'_, S> {
     }
 }
 
-/// Each page is a transaction of its own, because nobody can wait in one. The
-/// store stays closed until the last one.
-struct Importing<'a, S> {
+/// What the store has about an import that did not end.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    checks: Checks,
+    note: Value,
+}
+
+/// An import into this store. Each page is a transaction of its own, because
+/// nobody can wait in one. The store stays closed until the last one.
+pub struct Importing<'a, S> {
     store: &'a EmbeddedStore<S>,
     number: u32,
     checks: Checks,
@@ -463,10 +505,12 @@ impl<'a, S: Sql> Importing<'a, S> {
         }
         Ok(session)
     }
-}
-#[async_trait]
-impl<S: Sql> Import for Importing<'_, S> {
-    async fn add(&mut self, lines: Vec<Line>) -> Result<()> {
+    /// Add these lines, and store the note with them. A later program can then
+    /// go on after them, see [`EmbeddedStore::continue_import`].
+    pub async fn add_noted(&mut self, lines: Vec<Line>, note: Value) -> Result<()> {
+        self.add_lines(lines, Some(note)).await
+    }
+    async fn add_lines(&mut self, lines: Vec<Line>, note: Option<Value>) -> Result<()> {
         for line in &lines {
             match line {
                 Line::Event(event) => exact(event.ordinal.max(event.index))?,
@@ -475,8 +519,30 @@ impl<S: Sql> Import for Importing<'_, S> {
             }
         }
         let mut session = self.session().await?;
-        let work = engine::import(&mut session, &mut self.checks, lines);
-        self.store.transaction(|| at_once(work))
+        let mut checks = self.checks.clone();
+        self.store.transaction(|| {
+            at_once(async {
+                engine::import(&mut session, &mut checks, lines).await?;
+                if let Some(note) = note {
+                    let kept = Kept {
+                        checks: checks.clone(),
+                        note,
+                    };
+                    let kept = serde_json::to_value(kept);
+                    let kept = kept.map_err(|e| StoreError::Backend(e.to_string()))?;
+                    engine::keep(&mut session, &kept).await?;
+                }
+                Ok(())
+            })
+        })?;
+        self.checks = checks;
+        Ok(())
+    }
+}
+#[async_trait]
+impl<S: Sql> Import for Importing<'_, S> {
+    async fn add(&mut self, lines: Vec<Line>) -> Result<()> {
+        self.add_lines(lines, None).await
     }
     async fn finish(self: Box<Self>, head: u64) -> Result<()> {
         exact(head)?;
