@@ -347,6 +347,7 @@ impl Task<'_> {
             peer_conflicts,
             recipe: self.source.recipe.clone(),
             sdk: self.source.sdk.clone(),
+            portable: false,
             exports: [
                 extra("piece", &self.source.piece),
                 extra("plugin", &self.source.plugin),

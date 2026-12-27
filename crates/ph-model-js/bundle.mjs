@@ -108,6 +108,8 @@ export async function bundle(specifier, selected, outfile, sdk) {
     globalName: "PowerhouseCodeFirst",
     target: "es2022",
     minify: true,
+    // The other forms name the files of this computer.
+    legalComments: "inline",
     metafile: true,
     // Only a package that uses the global `Buffer` gets it.
     inject: [here("shims/global.mjs")],

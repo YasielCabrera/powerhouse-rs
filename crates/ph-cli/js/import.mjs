@@ -205,12 +205,12 @@ function choose(
 }
 function leaveOut(part, error) {
   // The names of temporary folders would change the digest of the package.
-  const reason = String(error?.message ?? error)
-    .replaceAll(pathToFileURL(dir).href + "/", "")
-    .replaceAll(dir + sep, "")
-    .replaceAll(root + sep, "")
-    .slice(0, 500);
-  missing.push({ part, reason });
+  let reason = String(error?.message ?? error);
+  for (const folder of [dir, root, request.project, sdk].filter(Boolean))
+    reason = reason
+      .replaceAll(pathToFileURL(folder).href + "/", "")
+      .replaceAll(folder + sep, "");
+  missing.push({ part, reason: reason.slice(0, 500) });
 }
 async function optional(part, load) {
   if (!request.partial) return load();
@@ -289,12 +289,16 @@ function bundleOnce(entry, name) {
       ],
     })
     .catch((error) => {
-      const place = ({ location: at }) =>
-        at ? `${join(root, at.file)}:${at.line}:${at.column + 1}: ` : "";
-      throw new SourceError(
-        error.errors?.map((e) => place(e) + e.text).join("\n") ?? error.message,
-      );
+      throw sourceError(error);
     });
+}
+/** An error of the bundler, with the places in the source. */
+function sourceError(error) {
+  const place = ({ location: at }) =>
+    at ? `${join(root, at.file)}:${at.line}:${at.column + 1}: ` : "";
+  return new SourceError(
+    error.errors?.map((e) => place(e) + e.text).join("\n") ?? error.message,
+  );
 }
 // Whether code of the package ran before its modules were installed.
 let packageCodeRan = false;
@@ -365,6 +369,7 @@ for (const item of recipe.models ?? [{ export: "" }]) {
     );
   models.push({
     path: await nodeBundle(path),
+    source: path,
     export: item.export ?? "",
     args: item.args ?? [],
   });
@@ -509,6 +514,7 @@ for (const graph of extensions.filter((e) => e.kind === "subgraph")) {
 }
 if (!models.length && !extensions.length)
   throw new SourceError("No usable models or extensions selected");
+if (request.portable) result.portable = await makePortable();
 writeFileSync(join(dir, "entrypoints.json"), JSON.stringify(result), {
   flag: "wx",
 });

@@ -56,7 +56,7 @@ Some commands run JavaScript of the SDK or compile more of its crates:
 
 - `ph-rs run connect`, `ph-rs connect build` and `ph-rs connect shell`
 - `ph-rs worker`, and `ph-rs dev` and `ph-rs run HOST build` for a host with a window
-- `ph-rs install`, `ph-rs package import` and `ph-rs package add`
+- `ph-rs install`, `ph-rs package import`, `ph-rs package bundle` and `ph-rs package add`
 - `ph-rs import-server`, `ph-rs import-desktop`, and stores with `--hypercore`
 
 They find the files in the checkout that Cargo made for the installation. They also need Node 24, and the npm packages of the SDK. If those are not there, the error names the folder in which you run `npm ci --ignore-scripts`.
