@@ -16,12 +16,12 @@ const target = resolve("target");
 const modules = join(target, "object");
 const wasm = join(
   target,
-  "wasm32-unknown-unknown/release/examples/store_checks.wasm",
+  "wasm32-unknown-unknown/worker-tests/examples/store_checks.wasm",
 );
 if (!process.argv.includes("--no-build"))
   execFileSync(
     "cargo",
-    "build --quiet --locked --release --target wasm32-unknown-unknown -p ph-store-object --example store_checks"
+    "build --quiet --locked --profile worker-tests --target wasm32-unknown-unknown -p ph-store-object --example store_checks"
       .split(" ")
       .concat("--target-dir", target),
     { stdio: "inherit" },

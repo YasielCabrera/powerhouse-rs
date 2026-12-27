@@ -151,7 +151,7 @@ function compile(out, examples) {
   const program = ["-p", "ph-worker", "--lib"];
   // The tests need no small program, and this one is ready much sooner.
   const folder = examples
-    ? cargo("release", {}, ...program, "--features", "examples")
+    ? cargo("worker-tests", {}, ...program, "--features", "examples")
     : cargo("worker", {}, ...program);
   copyFileSync(join(folder, "ph_worker.wasm"), join(out, "program.wasm"));
 }
