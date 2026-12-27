@@ -224,27 +224,6 @@ async function openServer({ url, schema, name }) {
   };
 }
 
-const errorFields = [
-  "code",
-  "detail",
-  "hint",
-  "severity",
-  "position",
-  "schema",
-  "table",
-  "column",
-  "dataType",
-  "constraint",
-  "where",
-  "routine",
-];
-function describe(error) {
-  const known = { message: String(error?.message ?? error) };
-  for (const field of errorFields)
-    if (typeof error?.[field] === "string") known[field] = error[field];
-  return known;
-}
-
 /** One client session: at most one leased connection, used in order. */
 class Session {
   #tail = Promise.resolve();

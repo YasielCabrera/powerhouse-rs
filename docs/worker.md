@@ -110,6 +110,7 @@ The Worker reads these bindings:
 | `LOADER` | Worker Loader | Optional. Loads [the code of packages](#code-of-packages). Without it, a package has only its models |
 | `COMPANION` | Durable Object namespace or service | Optional. Leads to [the companion](#code-that-needs-node), which runs code that needs Node. A namespace has the class `Companion`, with SQLite and a container. Only with `extensions.companion` |
 | `PH_COMPANION_TOKEN` | Secret | Required if `COMPANION` is a service. The token of this start of the companion |
+| The name in `extensionDatabase` or `extensionDatabases` | Hyperdrive, or a secret | Optional. The PostgreSQL database for [the tables of packages](#tables-of-packages) |
 | `PH_CONFIG` | JSON | The settings, with the names of a [settings file](settings.md) |
 | `PH_SWITCHBOARD_PUBLIC_URL` | Text | The address for the clients. It wins over `server.publicUrl` |
 | `ADMINS` | Text | The administrators, with commas. It wins over `authorization.admins` |
@@ -554,20 +555,72 @@ If the bucket does not answer when the object starts, the server runs without th
 
 Subgraphs, HTTP routes, webhooks, processors, jobs and [workflow pieces](#pieces-of-workflows) of a package run in a [Dynamic Worker](https://developers.cloudflare.com/dynamic-workers/), an isolate that the platform loads while the server runs. [The members that code can use](packages.md#what-package-code-can-use) are the ones of a native server, and the same tests check both. The code also has the same rights: a call of the server gets the ones of its request, and work without a request the ones of the package.
 
-- **The Worker needs the binding `LOADER`** and the class `Gateway` as an export of its main module. The build has both.
+- **The Worker needs the binding `LOADER`** and the class `Gateway` as an export of its main module. The build has both. [Tables](#tables-of-packages) also need the class `Tables`.
 - **Each entry must be a bundled JavaScript module** with all that it imports. A source in TypeScript does not run. `ph-rs package bundle` and `ph-rs install --url` make such modules, and add the libraries of the next item.
-- **A few libraries must also be files of their own in the package**, because the server uses them together with the code. `library/graphql.js` is needed for `typeDefs` that are not a text, `library/@powerhousedao/reactor-attachments/client.js` for attachments, and `library/@powerhousedao/analytics-engine-core.js` with `library/luxon.js` for queries and listeners of analytics. Each has all functions of the library as named exports, and the code can import them by the name of the library. Without the file, only these calls fail.
+- **A few libraries must also be files of their own in the package**, because the server uses them together with the code. `library/graphql.js` is needed for `typeDefs` that are not a text, `library/@powerhousedao/reactor-attachments/client.js` for attachments, and `library/@powerhousedao/analytics-engine-core.js` with `library/luxon.js` for queries and listeners of analytics. A package that uses `relationalDb` has `library/kysely.js` and `library/@powerhousedao/shared/processors.js`. Each has all functions of the library as named exports, and the code can import them by the name of the library. Without the file, only these calls fail.
 - **Each exported part has an isolate of its own.** So a subgraph and a processor of one package do not share their variables, as they do in [one process of Node](operations.md#processes-of-a-package). Keep shared data in documents.
 - The platform can end an isolate at any time. The next call starts it again, with new variables. The calls and subscriptions that were open get an error.
 - `extensionEnvironment` gives variables to the code, in `process.env`.
 - **What the code writes with `console` is not in the log**, because it can be a secret or a part of a document. The log tells why the code failed. To see the output, run the package on a [native server](operations.md#read-the-output-of-packages).
 
-These need Node or a database, and the server leaves them out with the reason:
-
-- [Host plugins](#host-plugins), and entries that use modules of Node that an isolate does not have, for example `node:child_process`. [A companion](#code-that-needs-node) runs both.
-- Subgraphs and processors with [tables](packages.md#store-tables).
+[Host plugins](#host-plugins), and entries that use modules of Node that an isolate does not have, for example `node:child_process`, need Node. The server leaves them out with the reason. [A companion](#code-that-needs-node) runs both.
 
 `getDocumentModelModule` throws an error, because an isolate cannot wait for an answer inside a function that is not asynchronous. Import the model from the package, or send actions.
+
+### Tables of packages
+
+Subgraphs and processors can keep [tables](packages.md#store-tables) in a PostgreSQL server outside of the platform. The settings name a binding, as they name a variable on a native server:
+
+- `"extensionDatabase": "TABLES"` is one database user for all packages.
+- `"extensionDatabases": { "@team/billing": "BILLING" }` gives a package a database user of its own.
+
+**Without one, `installPackage` refuses a package that uses `relationalDb`**, and nothing changes. The bundler finds out whether it does. A package from an older `ph-rs` does not say so, and then only the use of its tables fails. Bundle it again.
+
+1. Make the database user. The next part has the SQL.
+2. Make the pool of the platform, [Hyperdrive](https://developers.cloudflare.com/hyperdrive/): `npx wrangler hyperdrive create powerhouse-tables --connection-string="postgres://…" --caching-disabled`. **`--caching-disabled` is necessary.** With the cache, a query can return rows that are up to a minute old. For a pool that you have already, run `npx wrangler hyperdrive update ID --caching-disabled`. The server cannot see this setting.
+3. Add `"hyperdrive": [{ "binding": "TABLES", "id": "ID" }]` to `wrangler.jsonc`.
+4. If the project is older than this feature, add `Tables` to the exports in `src/worker.js`.
+
+You can also use a secret with the URL and no pool. Each transaction then opens a connection of its own, with TLS, and checks the certificate. `sslmode=disable` in the URL turns this off. `ph-rs cloud deploy` checks before it calls your account that the database has a binding or a secret. It checks neither the cache nor the export. `/ready` names a binding that is missing, and the server runs without the tables.
+
+#### Keep packages apart
+
+**With `extensionDatabase`, a hostile package can read the tables of all other packages**, as on a native server. Each package has a schema of its own, such as `package_team_billing_1a2b3c4d`, but all of them have the same rights. Use it for packages that you trust with each other.
+
+**With `extensionDatabases`, PostgreSQL itself keeps the packages apart.** Make a user for each package, with SQL and not in the console of a provider, because such a console often adds the user to an administrative role:
+
+```sql
+CREATE ROLE billing LOGIN PASSWORD '…' NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT 20;
+GRANT CREATE ON DATABASE app TO billing;
+```
+
+At each transaction the server looks at this user. It refuses one that is a superuser, can make roles, is a member of another role, or owns the schema of another package. It also refuses the database if a schema with the name of the package belongs to somebody else, because its owner could read everything in it. The error says what to change. The server does not filter SQL, and does not look at schemas of other programs: give the user no right on them.
+
+**A hostile package can still disturb the others of the same database.** It can make a schema with a name that another package needs, and the server then refuses that package. It can also leave long queries behind, and only `CONNECTION LIMIT` keeps them from taking all connections of PostgreSQL. Hyperdrive must not need more connections than this limit. Give a package that you do not trust at all a database of its own.
+
+The code of a package never gets the URL, and no error or log has it. If the database does not answer, the log has the reason.
+
+#### Transactions of a package
+
+A separate class of the Worker, `Tables`, has the connections, so the rows do not go through the object. When a transaction ends, its connection closes, and nothing of it keeps the object awake.
+
+- **Each statement runs in a transaction**, because the pool gives the connection to another caller after it. So `CREATE INDEX CONCURRENTLY`, `VACUUM`, `LISTEN`, cursors and other things that need a session do not work. Use `db.transaction()` and never `BEGIN` or `COMMIT` in SQL of your own.
+- **A transaction has 30 seconds.** Then the server rolls it back, and the error names the limit.
+- A package has at most 4 connections at once, and all packages together 16. A call waits up to 10 seconds for one.
+- An answer has at most 8 MiB of rows.
+- Values have the types of `pg`: `count(*)` is a string, a date is a `Date` in UTC, and `bytea` is a `Buffer`. An `interval` is an object without the methods of `pg`.
+
+**A processor of a factory counts each operation once in its tables.** All its statements for one delivery are in one transaction, and the same transaction writes how far the processor is, into the table `ph_positions` in the schema of the package. If the object ends before it knows of the commit, it compares the positions after its next start, and leaves out what the tables have. Consequences for the author:
+
+- A statement that fails does not end the others, but an error that `onOperations` throws rolls back everything of the delivery.
+- Transactions in `onOperations` are parts of this one. Only one of them runs at a time. Inside of it use only its own object: a statement of `relationalDb` would wait for its end, and fails after 15 seconds. Only the first statement can choose the isolation level, and `read only` has no effect.
+- If a delivery takes longer than 30 seconds, the processor gets its operations again, in smaller parts. A single operation that takes longer stops the processor, as each error does.
+- Effects outside of the tables, such as a message to another service, can still happen twice. A delivery without any statement writes no position.
+- While the database does not answer, the processor waits, and gets the operations later. The same happens after a deadlock with another transaction, or a failed serialization.
+
+**The tables are not in a backup of the store**, and they do not move with it. [Back them up](operations.md#back-up-the-tables-of-packages) in PostgreSQL. After a restore, or after you take the object back to an earlier moment, [clear and replay](operations.md#inspect-retry-and-replay-processors) each processor with tables. Without this, the tables can have operations twice, or miss some. Only if the same object went back, and its tables have more operations than it has, does the processor stop with an error that says this. When you uninstall a package, its tables stay.
+
+A job has tables only with `extensionDatabases`. Code in [the companion](#code-that-needs-node) has none. The option `database: "memory"` does not work here.
 
 ### Code that needs Node
 
@@ -694,7 +747,7 @@ The server works without them, and only their downloads fail until you have copi
 
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
-- Code of packages with [tables](packages.md#store-tables), also with [a companion](#code-that-needs-node).
+- [Tables](#tables-of-packages) for code of packages that runs in [a companion](#code-that-needs-node).
 - Other commands of `ph-rs` that open a data directory. `doctor`, `compact`, `rebuild` and `processors` work with [`--url`](operations.md#maintain-a-running-server). For the others, [move the server to your computer](operations.md#move-a-server-to-a-worker-or-back).
 
 ## Size and speed

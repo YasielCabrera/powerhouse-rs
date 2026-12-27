@@ -579,11 +579,11 @@ The lifecycle plugins to run, in this order. Without a list, all plugins of the 
 
 ### `extensionDatabases`
 
-The variable with the PostgreSQL URL for the tables of a package, by package name. The code of the package can read this URL. Value: text by name. In a Worker: No meaning: the code of packages has no database for tables in a Worker yet.
+The variable with the PostgreSQL URL for the tables of a package, by package name. The code of the package can read this URL, but not in a Worker. Value: text by name.
 
 ### `extensionDatabase`
 
-The variable with the PostgreSQL URL for the tables of all packages that `extensionDatabases` does not name. Value: text. See [the tables of packages](operations.md#store-the-tables-of-packages). In a Worker: No meaning: the code of packages has no database for tables in a Worker yet.
+The variable with the PostgreSQL URL for the tables of all packages that `extensionDatabases` does not name. Value: text. See [the tables of packages](operations.md#store-the-tables-of-packages).
 
 ### `extensionEnvironment`
 

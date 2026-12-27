@@ -1,7 +1,7 @@
 //! What an isolate runs: the program of this crate, and the files of a package.
 use super::models::KIND;
 use crate::{
-    Hosts, NodeOptions, Output, PackageEntry, Result, Value,
+    Hosts, NodeOptions, Output, PackageEntry, Result, Tables, Value,
     guest::{IMPORTS, PART},
     json,
 };
@@ -91,6 +91,7 @@ pub struct IsolateCode {
     log: bool,
     /// It runs in the companion.
     companion: bool,
+    tables: Option<Tables>,
 }
 impl IsolateCode {
     /// `refusal` is what a person can do about code that needs Node. Without
@@ -117,12 +118,8 @@ impl IsolateCode {
         if !plugin && !matches!(kind, "subgraph" | "processor" | "job" | "piece") {
             return refuse(&format!("a process, like each {kind}"));
         }
-        if entry.options["database"] == "memory"
-            || options
-                .environment
-                .contains_key(std::ffi::OsStr::new("PH_EXTENSION_DATABASE_URL"))
-        {
-            return refuse("a database for its tables");
+        if entry.options["database"] == "memory" {
+            return refuse("a database in memory (its option \"database\")");
         }
         let path = entry.specifier();
         ensure!(
@@ -164,6 +161,10 @@ impl IsolateCode {
         if companion {
             setup["companion"] = json!(true);
         }
+        let tables = entry.tables.as_ref().ok().filter(|_| !companion).cloned();
+        if let Some(tables) = &tables {
+            setup["tables"] = json!(tables);
+        }
         for part in [&setup.to_string(), IMPORTS, SESSION, PART] {
             hash.update(part.len().to_le_bytes());
             hash.update(part);
@@ -184,6 +185,7 @@ impl IsolateCode {
             limit: options.max_frame_bytes,
             log: matches!(options.output, Output::Log | Output::Print),
             companion,
+            tables,
         })
     }
     /// The models of an export, which always need Node here.
@@ -214,6 +216,7 @@ impl IsolateCode {
             limit: options.max_frame_bytes,
             log: matches!(options.output, Output::Log | Output::Print),
             companion: true,
+            tables: None,
             package,
         })
     }
@@ -269,6 +272,10 @@ impl IsolateCode {
     /// The variables of the package as an object of JSON.
     pub fn environment(&self) -> &str {
         &self.environment
+    }
+    /// The tables of the package. The platform gives the code an entry to them.
+    pub fn tables(&self) -> Option<&Tables> {
+        self.tables.as_ref()
     }
     /// The most time of the processor for one request.
     pub fn compute(&self) -> Duration {

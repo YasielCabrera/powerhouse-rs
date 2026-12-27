@@ -201,6 +201,8 @@ impl Database {
         let source = concat!(
             include_str!("../../ph-model-js/lines.mjs"),
             "\n",
+            include_str!("../database-errors.mjs"),
+            "\n",
             include_str!("../database.mjs")
         );
         let modules = {

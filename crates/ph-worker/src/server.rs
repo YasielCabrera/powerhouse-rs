@@ -32,13 +32,14 @@ use ph_sdk::reactor::{Ending, Restarts};
 use ph_store::{StoreError, embedded::EmbeddedStore};
 use ph_store_object::{DurableObjectStorage, ObjectDatabase};
 use ph_switchboard::{
-    Config, Embedded, Missing, Parts, Published, Reports, Route, Services, Site, Variables,
-    archive::Platform,
+    Config, Databases, Embedded, Missing, Parts, Published, Reports, Route, Services, Site,
+    Variables, archive::Platform,
 };
 use ph_wire::{redact, redact_entry};
 use send_wrapper::SendWrapper;
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -97,6 +98,9 @@ extern "C" {
     /// a companion.
     #[wasm_bindgen(method, getter)]
     fn companion(this: &Host) -> Option<packages::Loader>;
+    /// Whether the main module of the deployment exports the class `Tables`.
+    #[wasm_bindgen(method, getter)]
+    fn tables(this: &Host) -> bool;
     /// The name of the object, which no other one has.
     #[wasm_bindgen(method, getter)]
     fn name(this: &Host) -> String;
@@ -528,10 +532,29 @@ pub(crate) struct Deployment {
     pub account: Option<serde_json::Value>,
     pub config: Config,
     pub read: Secrets,
+    pub databases: Databases,
+}
+/// Whether the binding `name` can be the database for the tables of packages.
+fn database(bindings: &JsValue, name: &str) -> Result<(), String> {
+    let binding = Reflect::get(bindings, &name.into()).unwrap_or_default();
+    // Hyperdrive gives an object.
+    let address = Reflect::get(&binding, &"connectionString".into()).ok();
+    let address = binding.as_string().or(address.and_then(|a| a.as_string()));
+    match address {
+        Some(url) if url.starts_with("postgres") => Ok(()),
+        Some(_) => Err(format!(
+            "The binding {name} for the tables of packages has no URL of PostgreSQL"
+        )),
+        None => Err(format!(
+            "The deployment has no binding {name}, which the settings name as the database for the tables of packages. Make it a Hyperdrive configuration or a secret with the URL, as docs/worker.md describes"
+        )),
+    }
 }
 pub(crate) fn deployment(settings: &str, bindings: SendWrapper<JsValue>) -> Result<Deployment> {
     let companion = Reflect::get(&bindings, &COMPANION.into());
     let lacks_companion = companion.is_ok_and(|binding| binding.is_undefined());
+    let of = bindings.clone();
+    let databases: Databases = Arc::new(move |name| database(&of, name));
     let read = move |name: &str| Reflect::get(&bindings, &name.into()).ok()?.as_string();
     // A secret can also be a text that is not a key, for example the answer to
     // a question of a template.
@@ -572,6 +595,7 @@ pub(crate) fn deployment(settings: &str, bindings: SendWrapper<JsValue>) -> Resu
         account,
         config,
         read: Box::new(read),
+        databases,
     })
 }
 
@@ -604,6 +628,7 @@ async fn open(
         account,
         mut config,
         read,
+        databases,
     } = deployment(settings, bindings)?;
     let site = site(&config, host.site())?;
     config.server.connect = None;
@@ -697,10 +722,22 @@ async fn open(
     if let Some(notice) = limit_notice(&store) {
         tracing::warn!("{notice}");
     }
+    let exported = host.tables();
+    let databases: Databases = Arc::new(move |name| match exported {
+        true => databases(name),
+        false => Err(NO_TABLES.into()),
+    });
+    let named = parts.config.database_bindings().into_iter();
+    let lacks_tables: BTreeSet<_> = named.filter_map(|name| databases(name).err()).collect();
+    for problem in &lacks_tables {
+        tracing::warn!("{problem}");
+    }
+    parts.databases = Some(databases);
     let full = store.clone();
     parts.notice = Some(Arc::new(move || {
         let companion = lacks_companion.then(|| NO_COMPANION.to_owned());
-        let lines: Vec<_> = limit_notice(&full).into_iter().chain(companion).collect();
+        let lines = limit_notice(&full).into_iter().chain(companion);
+        let lines: Vec<_> = lines.chain(lacks_tables.iter().cloned()).collect();
         let notice = (!lines.is_empty()).then(|| lines.join("\n"));
         std::future::ready(notice).boxed()
     }));
@@ -764,6 +801,7 @@ async fn open(
 /// The binding of the processes for Node.
 const COMPANION: &str = "COMPANION";
 const NO_COMPANION: &str = "extensions.companion is on, but the deployment has no binding COMPANION for the class Companion, or for a service with the secret PH_COMPANION_TOKEN, so code of packages that needs Node does not start";
+const NO_TABLES: &str = "The main module of the deployment does not export the class Tables, so packages have no tables. Add it to the exports of worker.js, as docs/worker.md describes";
 /// What a package prints can have a secret, and everybody with access to the
 /// platform reads the log. The tests need it.
 const OUTPUT: Output = match cfg!(feature = "examples") {

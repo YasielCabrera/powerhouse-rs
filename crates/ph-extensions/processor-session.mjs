@@ -48,7 +48,9 @@ export function recentStates({ limit = 8 << 20, time = 5000 } = {}) {
 
 // Shared by the Node adapter and the Connect owner. A session never
 // outlives its trusted package or its authenticated Reactor.
-export function processorSession({ create, call }) {
+// With `batches`, the tables of the package keep the position of a processor in
+// the same transaction as its rows.
+export function processorSession({ create, call, batches }) {
   let processorFactory;
   const driveRecords = new Map();
   const recent = recentStates();
@@ -171,6 +173,51 @@ export function processorSession({ create, call }) {
     return operations;
   }
   const busy = new WeakSet();
+  /** How many operations of a processor fit into the time of a transaction. */
+  const sizes = new WeakMap();
+  /** Deliver operations whose rows and position the tables keep together. */
+  async function keep(record, { rows, purged, position }) {
+    const { processor } = record;
+    const { check, head, last, ...mark } = position;
+    let after = 0;
+    if (check) {
+      after = await batches.position(mark);
+      if (after > head)
+        return failure(
+          "The tables have operations that this server does not have, for example after a restore. Clear and replay the processor",
+        );
+      // An earlier delivery kept its rows, and its answer was lost.
+      if (after >= last) return { delivered: 0 };
+    }
+    const ordinal = ({ context }) => context.ordinal;
+    const operations = await materialize(
+      record,
+      rows.filter((row) => ordinal(row) > after),
+    );
+    const total = operations.length;
+    do {
+      const size = Math.min(sizes.get(processor) ?? total, operations.length);
+      const part = operations.slice(0, size);
+      const end = size === operations.length ? last : ordinal(part.at(-1));
+      const range = { first: part.length ? ordinal(part[0]) : last, last: end };
+      const { error, late } = await batches.run(
+        { ...mark, ...range },
+        async () => {
+          if (part.length) await processor.onOperations(part);
+          if (purged !== undefined) await processor.onPurge?.(purged);
+        },
+      );
+      if (late && size > 1) {
+        // The time of this delivery is nearly over. The host sends the
+        // operations again, and then they come in smaller parts.
+        sizes.set(processor, Math.ceil(size / 2));
+        throw error;
+      }
+      if (error) return failure(error);
+      operations.splice(0, size);
+    } while (operations.length);
+    return { delivered: total };
+  }
   async function deliver(request) {
     let record;
     try {
@@ -183,6 +230,14 @@ export function processorSession({ create, call }) {
     // run it a second time meanwhile.
     if (busy.has(record.processor))
       return failure("ProcessorBusy: an earlier delivery is still running");
+    if (request.position && batches) {
+      busy.add(record.processor);
+      try {
+        return await keep(record, request);
+      } finally {
+        busy.delete(record.processor);
+      }
+    }
     const operations = await materialize(record, request.rows);
     busy.add(record.processor);
     try {

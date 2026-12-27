@@ -37,7 +37,6 @@ const PROCESSES: [&str; 3] = [
     "extensionLimits.workerMemoryMb",
     "workflowLimits.workerMemoryMb",
 ];
-const NO_TABLES: &str = "the code of packages has no database for tables in a Worker yet";
 const NO_FILES: &str = "a Worker has no files. Upload the package to the server instead";
 const BUCKET: &str = "the files are in the R2 bucket with the binding PH_ATTACHMENTS";
 
@@ -133,8 +132,6 @@ const MARKS: &[(&str, Mark)] = &[
         ),
     ),
     ("hostPlugins", OtherForm(NO_NODE)),
-    ("extensionDatabases", NoMeaning(NO_TABLES)),
-    ("extensionDatabase", NoMeaning(NO_TABLES)),
     ("extensionLimits.workerMemoryMb", NoMeaning(MEMORY)),
     (
         "extensionLimits.idleSeconds",
@@ -324,6 +321,13 @@ impl Config {
             config,
             warnings: found.warnings,
         })
+    }
+    /// The bindings with the databases for the tables of packages. Each is a
+    /// Hyperdrive configuration, or a secret with the URL.
+    pub fn database_bindings(&self) -> std::collections::BTreeSet<&str> {
+        let named = self.extension_databases.values();
+        let all = named.chain(&self.extension_database);
+        all.map(String::as_str).collect()
     }
     /// The variables that must have a value, or the server does not start. The
     /// signing key is not one of the settings.

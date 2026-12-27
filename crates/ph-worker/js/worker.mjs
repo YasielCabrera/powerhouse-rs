@@ -15,8 +15,10 @@ import module from "./ph_worker.wasm";
 import quickjs from "./quickjs.wasm";
 import { Engines } from "./quickjs.mjs";
 import * as site from "./site.mjs";
+import { Connections } from "./tables.mjs";
 
 export { Companion } from "./companion.mjs";
+export { Tables } from "./tables.mjs";
 
 /** What the Worker in front gets instead of the reason. After it come the names
  * of what the deployment did not give, which are no secret. */
@@ -78,6 +80,8 @@ export class Switchboard extends DurableObject {
   #processes;
   /** The program wants to start again. */
   #stale = false;
+  /** Of the packages to their tables. */
+  #connections = new Connections();
 
   constructor(ctx, env) {
     super(ctx, env);
@@ -125,7 +129,10 @@ export class Switchboard extends DurableObject {
         wake: () => this.#work(),
         renew: () => (this.#stale = true),
         quickjs: this.engines,
-        isolates: env.LOADER && new Isolates(env.LOADER, this.#network(name)),
+        isolates:
+          env.LOADER &&
+          new Isolates(env.LOADER, this.#network(name), this.#tables(name)),
+        tables: Boolean(ctx.exports.Tables),
         // It connects when a call needs it, and only if the settings ask for it.
         companion: this.#processes,
         packages: await this.packages(),
@@ -187,6 +194,18 @@ export class Switchboard extends DurableObject {
     const { Gateway } = this.ctx.exports;
     return ({ package: name, network }) =>
       Gateway({ props: { object, package: name, network } });
+  }
+
+  /** The tables of the packages, for the isolates of this object. */
+  #tables(object) {
+    const { Tables } = this.ctx.exports;
+    return ({ package: name, tables }) =>
+      Tables({ props: { ...JSON.parse(tables), object, package: name } });
+  }
+
+  /** `Tables` asks this for each connection, and gives it back. */
+  connection(name) {
+    return this.#connections.take(name);
   }
 
   /** `Gateway` asks this. The program has the rules for the addresses. */

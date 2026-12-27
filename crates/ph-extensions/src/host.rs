@@ -58,6 +58,10 @@ pub trait Code: Send + Sync + 'static {
     fn on_demand(&self) -> Option<String> {
         None
     }
+    /// Whether the code has tables that can keep the position of a processor.
+    fn has_tables(&self) -> bool {
+        false
+    }
     /// Each process of the code that starts from now on replays this before its
     /// first call. False if the code has one process for its whole life.
     fn replays(&self, _: Arc<crate::Replay>) -> bool {
@@ -306,6 +310,9 @@ impl Node {
     }
     pub(crate) fn on_demand(&self) -> Option<String> {
         self.0.code.on_demand()
+    }
+    pub(crate) fn has_tables(&self) -> bool {
+        self.0.code.has_tables()
     }
     pub(crate) fn replays(&self, replay: Arc<crate::Replay>) -> bool {
         self.0.code.replays(replay)

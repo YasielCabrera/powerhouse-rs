@@ -69,6 +69,9 @@ impl Site {
     }
 }
 
+/// Whether a deployment has the database with this name, or what is wrong.
+pub type Databases = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
 /// Everything that a server is made of, for a host without a listener, files
 /// or processes. See [`Services::build`](crate::Services::build).
 ///
@@ -87,6 +90,9 @@ pub struct Parts<'a> {
     pub site: Option<Site>,
     /// Runs the code of packages. Without it, a package has only its models.
     pub packages: Option<Arc<dyn PackageHost>>,
+    /// Looks at the databases that `extensionDatabase` and `extensionDatabases`
+    /// name, for a host that connects to them itself.
+    pub databases: Option<Databases>,
     /// Called when a request begins to wait for the background work, such as a
     /// synchronous webhook for its run. The host then does the work beside the
     /// request. This must not wait.
@@ -127,6 +133,7 @@ impl<'a> Parts<'a> {
             attachments: None,
             site: None,
             packages: None,
+            databases: None,
             wake: None,
             renew: None,
             step_limit: None,
@@ -164,6 +171,7 @@ pub(crate) struct Place {
     pub attachments: Option<Service>,
     pub site: Option<Site>,
     pub code: Code,
+    pub databases: Option<Databases>,
     pub background: Background,
     pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub renew: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -194,6 +202,7 @@ impl Place {
             attachments: None,
             site: None,
             code: Code::Processes,
+            databases: None,
             background: match role {
                 // Another server does the background work, or `run-due`.
                 ph_runtime::Role::Requests => Background::Host(Default::default()),

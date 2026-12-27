@@ -16,6 +16,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { builtinModules } from "node:module";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -55,6 +56,9 @@ export function instance(program, abort) {
   );
 }
 
+/** A part of Node, by its name with or without the prefix. */
+const NODE = new RegExp(`^(node:)?(${builtinModules.join("|")})$`);
+
 /** One file from this entry and the code that it imports. */
 export async function bundle(out, entry, name) {
   // Scripts that run at the same time make the same file, and a server that
@@ -69,6 +73,8 @@ export async function bundle(out, entry, name) {
     target: "es2022",
     // The platform has these.
     external: ["cloudflare:*", "node:*"],
+    // The client of PostgreSQL then takes the sockets of the platform.
+    conditions: ["workerd"],
     logLevel: "warning",
     plugins: [
       {
@@ -81,6 +87,15 @@ export async function bundle(out, entry, name) {
             { filter: /\/(ph_worker|quickjs)\.wasm$/ },
             ({ path }) => ({ path, external: true }),
           );
+          // That client loads its parts of Node when it starts.
+          build.onResolve({ filter: NODE }, ({ path, kind }) =>
+            kind === "require-call"
+              ? { path: path.replace("node:", ""), namespace: "node" }
+              : undefined,
+          );
+          build.onLoad({ filter: /.*/, namespace: "node" }, ({ path }) => ({
+            contents: `import * as part from "node:${path}"; module.exports = part.default ?? part;`,
+          }));
         },
       },
     ],

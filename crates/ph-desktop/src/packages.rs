@@ -54,7 +54,9 @@ impl Change {
             let failed = self.failed();
             let change = match &self {
                 Self::Install { name, registry } => {
-                    manager.install(&reactor, name, Some(registry)).await
+                    manager
+                        .install(&reactor, name, Some(registry), |_| Ok(()))
+                        .await
                 }
                 Self::Uninstall(name) => manager.uninstall(&reactor, name).await,
             };

@@ -134,6 +134,7 @@ async fn open(
         account,
         mut config,
         read,
+        ..
     } = deployment(settings, bindings)?;
     // It has nothing to report before its start.
     config.telemetry = None;

@@ -3,14 +3,15 @@
 use crate::{
     Config,
     pieces::Pieces,
-    place::{Code, Place, Variables},
+    place::{Code, Databases, Place, Variables},
 };
 use anyhow::{Context, Result, bail, ensure};
-use ph_extensions::{Background, Hosts, NodeOptions, PackageEntry};
+use ph_extensions::{Background, Hosts, NodeOptions, PackageEntry, Tables};
 use ph_packages::VerifiedPackage;
 use ph_sdk::Fault;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -173,6 +174,10 @@ pub(crate) struct Provision {
     network: BTreeMap<String, Hosts>,
     analytics: bool,
     databases: BTreeMap<String, String>,
+    /// For all packages that `databases` does not name.
+    shared_database: Option<String>,
+    /// Whether the deployment of a hosted server has the binding with this name.
+    bindings: Option<Databases>,
     processor_time: Duration,
     variables: Variables,
     code: Code,
@@ -186,6 +191,17 @@ pub(crate) struct Provision {
     #[cfg(feature = "native")]
     processes: Option<Processes>,
 }
+/// The name of a package in a database. Two names can have the same letters, so
+/// the hash decides.
+fn database_name(package: &str) -> String {
+    let letters = package.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    let mut letters = letters.trim_matches('_').to_ascii_lowercase();
+    letters.truncate(28);
+    let hash = hex::encode(Sha256::digest(package));
+    format!("{letters}_{}", &hash[..8])
+}
+/// A bundled package has this file if its own code uses `relationalDb`.
+const TABLES_LIBRARY: &str = "library/kysely.js";
 pub(crate) fn is_postgres(url: &str) -> bool {
     url.starts_with("postgres://") || url.starts_with("postgresql://")
 }
@@ -228,6 +244,8 @@ impl Provision {
             network: network(config)?,
             analytics: config.analytics != Some(false),
             databases: config.extension_databases.clone(),
+            shared_database: config.extension_database.clone(),
+            bindings: place.databases.clone(),
             processor_time,
             variables: place.variables.clone(),
             code: place.code.clone(),
@@ -261,7 +279,16 @@ impl Provision {
         }
         let options = self.options(&package.name, entry.kind())?;
         let entry = match &self.code {
-            Code::Host(host) => entry.on(host.clone()),
+            Code::Host(host) => {
+                let tables = self.tables(&package.name).map_err(|error| error + ".");
+                // As in a process, a job has only a database of its own.
+                let shared = tables.as_ref().is_ok_and(|tables| !tables.own);
+                match shared && entry.kind() == "job" {
+                    true => entry,
+                    false => entry.tables(tables),
+                }
+                .on(host.clone())
+            }
             Code::Nobody => entry.on(Arc::new(Nobody)),
             #[cfg(feature = "native")]
             Code::Processes => match &self.processes {
@@ -270,6 +297,44 @@ impl Provision {
             },
         };
         Ok((entry, options))
+    }
+    /// Where a hosted server has the tables of a package, or what is missing.
+    fn tables(&self, package: &str) -> Result<Tables, String> {
+        let own = self.databases.get(package);
+        let Some(binding) = own.or(self.shared_database.as_ref()) else {
+            return Err(format!(
+                "This server has no database for the tables of {package}. Name a binding with a PostgreSQL database in extensionDatabase, or in extensionDatabases for this package, as docs/worker.md describes"
+            ));
+        };
+        let known = self.bindings.as_ref().map(|look| look(binding));
+        if let Some(Err(problem)) = known {
+            return Err(problem);
+        }
+        Ok(Tables {
+            binding: binding.clone(),
+            setting: match own {
+                Some(_) => "extensionDatabases",
+                None => "extensionDatabase",
+            },
+            own: own.is_some(),
+            schema: format!("package_{}", database_name(package)),
+        })
+    }
+    /// Refuse a package whose code would fail without tables, before its
+    /// installation changes anything.
+    pub fn check_tables(&self, package: &VerifiedPackage) -> Result<()> {
+        let mut parts = package.extensions.iter();
+        let uses = |kind: &str| matches!(kind, "subgraph" | "processor");
+        if !self.hosted()
+            || !parts.any(|part| uses(&part.kind))
+            || package.bytes(TABLES_LIBRARY).is_err()
+        {
+            return Ok(());
+        }
+        let refuse =
+            |error| Fault::BAD_USER_INPUT.because(format!("PackageNeedsDatabaseError: {error}"));
+        self.tables(&package.name).map_err(refuse)?;
+        Ok(())
     }
     /// Whether somebody can run the code of packages.
     pub fn runs_code(&self) -> bool {
@@ -302,7 +367,9 @@ impl Provision {
         if let Some(variables) = self.environment.get(package) {
             options.environment.extend(variables.clone());
         }
-        if let Some(variable) = self.databases.get(package) {
+        // The code on another host never gets the address.
+        let own = self.databases.get(package).filter(|_| !self.hosted());
+        if let Some(variable) = own {
             let dsn = self
                 .variables
                 .string(variable)

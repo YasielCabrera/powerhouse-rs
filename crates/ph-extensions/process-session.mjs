@@ -67,6 +67,8 @@ function synchronous(method, args) {
 }
 /** Gives the function that runs a model of the server at once. */
 const hostModels = () => (args) => synchronous("invokeModel", args);
+/** A process has the tables of its package through a socket. */
+const tables = () => undefined;
 /** Open or close a listener of documents. */
 const documentFeed = (method, args) => void synchronous(method, args);
 /** The work of a listener, for which no request waits. */

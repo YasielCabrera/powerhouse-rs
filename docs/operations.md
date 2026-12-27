@@ -1154,7 +1154,7 @@ Subgraphs, processors and plugins of a package can write their own tables. The s
 | `package-databases` in `node.dataDir` | The server stores documents in SQLite. Each package has a PGlite directory |
 | Memory | The server runs with `--memory` |
 
-Both settings have names of variables, never a URL.
+Both settings have names of variables, never a URL. [A server in a Worker](worker.md#tables-of-packages) has only the first two places, and each package has its own schema in both.
 
 - **In PostgreSQL** each package has one schema, such as `package_team_billing_1a2b3c4d`, and more schemas whose names start with it. The role of the server needs the right to create schemas. If the role does not have it, or the database does not answer, only the queries of packages fail, and the log has the reason. Each package opens at most 4 connections.
 - **The connection** uses the URL as the Reactor does. Without `sslmode` it uses TLS if the server has it, and does not check the certificate. `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` and `PGSSLMODE` complete the URL. Use a pooler such as PgBouncer only in session mode, because the schema is a setting of the connection.
@@ -1257,7 +1257,7 @@ For a project that you have already:
    ```
 
 2. Add `"extensions": { "companion": true }` to `PH_CONFIG`.
-3. Export the class in `src/worker.js`: `export { Companion, default, Gateway, Switchboard } from "@powerhousedao/ph-worker";`
+3. Export the class in `src/worker.js`: `export { Companion, default, Gateway, Switchboard, Tables } from "@powerhousedao/ph-worker";`
 4. Write `companion/Dockerfile` with the line `FROM powerhouse-companion`.
 
 For a new version of the server, also build the image again. `ph-rs cloud deploy` stops if a part is missing, and names it.
@@ -2710,6 +2710,8 @@ The next start of the server creates an empty store. Other servers and browsers 
 - For PostgreSQL, dump the schemas of packages, for example `pg_dump --schema='package_*' "$DATABASE_URL"`. A dump of the whole database also has them.
 
 Restore them before the first start of the recovered server. The snapshot has the positions of the processors, so a processor does not deliver old operations again by itself. Without a copy of the tables, run `processors replay` for each processor that writes tables. Data that a subgraph wrote itself exists only in your copy.
+
+[In a Worker](worker.md#tables-of-packages) the tables are always in PostgreSQL. They have the position of each processor too, but only for the object that wrote it. So clear and replay the processors after each restore, and after a move of the store if the tables are not in the same database.
 
 ### Add a replica after a credential ended
 
