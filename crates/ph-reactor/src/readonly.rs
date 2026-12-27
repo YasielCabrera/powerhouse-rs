@@ -3,7 +3,7 @@
 //! the model, and no other document waits with them.
 use crate::{
     HEAD, HELD, INPUT, MAX_TRIES, QUEUE, Reactor, admission::Input, execution::Head, jobs::Queue,
-    over_limit,
+    over_limit, recovery::AT_START,
 };
 use anyhow::Result;
 use ph_history::ModelUnavailable;
@@ -30,6 +30,13 @@ impl std::fmt::Display for ReadOnlyModel {
             version => write!(f, " v{version}"),
         }
     }
+}
+
+/// How far a count of the read-only documents came.
+#[derive(Default)]
+pub struct ReadOnlyCount {
+    after: Option<String>,
+    documents: BTreeMap<(String, u32), usize>,
 }
 
 /// What the last start left waiting for a missing model.
@@ -75,26 +82,38 @@ impl Reactor {
     /// Count the documents that are read only because their model is missing.
     /// This reads every head, so call it only when a model is known to be gone.
     pub async fn count_read_only(&self) -> Result<Vec<ReadOnlyModel>> {
-        self.verify_profile().await?;
-        let mut counts = BTreeMap::<(String, u32), usize>::new();
-        let mut after = None;
+        let mut count = ReadOnlyCount::default();
         loop {
-            let page = self.store().scan(HEAD, "", after.as_deref(), 256).await?;
-            let done = page.len() < 256;
-            after = page.last().map(|e| e.key.clone());
-            for entry in page {
-                let head: Head = serde_json::from_value(entry.value)?;
-                if !head.document.deleted() && self.check_head(&head).is_err() {
-                    let version = head.document.version();
-                    let slot = (head.document.header.document_type, version);
-                    *counts.entry(slot).or_default() += 1;
-                }
-            }
-            if done {
-                break;
+            if let Some(found) = self.count_read_only_page(&mut count, 256).await? {
+                return Ok(found);
             }
         }
-        let found: Vec<_> = counts
+    }
+    /// The same for the next `limit` documents. There is a result, also in
+    /// [`Self::read_only_models`], after the last one.
+    pub async fn count_read_only_page(
+        &self,
+        count: &mut ReadOnlyCount,
+        limit: u32,
+    ) -> Result<Option<Vec<ReadOnlyModel>>> {
+        self.verify_profile().await?;
+        let after = count.after.as_deref();
+        let page = self.store().scan(HEAD, "", after, limit).await?;
+        let done = page.len() < limit as usize;
+        for entry in page {
+            let head: Head = serde_json::from_value(entry.value)?;
+            if !head.document.deleted() && self.check_head(&head).is_err() {
+                let version = head.document.version();
+                let slot = (head.document.header.document_type, version);
+                *count.documents.entry(slot).or_default() += 1;
+            }
+            count.after = Some(entry.key);
+        }
+        if !done {
+            return Ok(None);
+        }
+        let found: Vec<_> = std::mem::take(count)
+            .documents
             .into_iter()
             .map(|((document_type, version), documents)| ReadOnlyModel {
                 document_type,
@@ -103,7 +122,7 @@ impl Reactor {
             })
             .collect();
         *self.0.read_only.write().unwrap_or_else(|e| e.into_inner()) = found.clone();
-        Ok(found)
+        Ok(Some(found))
     }
 
     /// The documents that wait for a missing model, and the jobs that cannot
@@ -173,12 +192,41 @@ impl Reactor {
         Ok(inputs)
     }
 
+    /// Like [`Reactor::hold_unrunnable`] for the start of a host, which must
+    /// not read the waiting writes of many documents. Then the next write or
+    /// [`Reactor::recover_rest`] does it first, before any job runs.
+    pub async fn hold_at_start(&self) -> Result<usize> {
+        let (queues, held) = futures::try_join!(
+            self.store().scan(QUEUE, "", None, AT_START),
+            self.store().scan(HELD, "", None, AT_START)
+        )?;
+        if queues.len().max(held.len()) < AT_START as usize {
+            return self.hold_unrunnable().await;
+        }
+        *self.0.unheld.lock().await = true;
+        Ok(0)
+    }
+    /// Do what [`Reactor::hold_at_start`] left.
+    pub(crate) async fn settle_held(&self) -> Result<()> {
+        let mut unheld = self.0.unheld.lock().await;
+        if *unheld {
+            let writes = Box::pin(self.durable().hold_unrunnable()).await?;
+            *unheld = false;
+            if writes > 0 {
+                tracing::warn!(
+                    writes,
+                    "accepted writes wait for a missing model. They run at the first start that has it"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Take accepted writes whose model is gone out of the queues, and put
     /// back those whose model returned. A held write keeps its job, its signed
     /// input and its place, so nothing is lost, and a queue that it shared with
     /// another document moves on. Call this only during startup, before
-    /// `recover`: a released creation can carry a receipt that the host must
-    /// claim before it serves the document.
+    /// `recover`.
     pub async fn hold_unrunnable(&self) -> Result<usize> {
         for _ in 0..MAX_TRIES {
             let mut queues = BTreeMap::new();

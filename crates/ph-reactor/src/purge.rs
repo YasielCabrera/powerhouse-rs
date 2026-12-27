@@ -304,6 +304,7 @@ impl Reactor {
         let mut releases = BTreeMap::<String, usize>::new();
         let mut needed = BTreeSet::new();
         let mut erased = BTreeSet::new();
+        self.settle_held().await?;
         let entries = self.entries(JOB).await?;
         let doomed = self.held_dependents(id).await?;
         for entry in entries {

@@ -501,28 +501,33 @@ impl SyncManager {
     ) -> Result<Vec<Channel>> {
         let mut result = vec![];
         let mut after = None;
-        loop {
-            let page = self
-                .reactor
-                .store()
-                .scan(STATE, "", after.as_deref(), 512)
-                .await?;
-            let done = page.len() < 512;
-            for entry in page {
-                let mut channel: Channel = serde_json::from_value(entry.value)?;
-                after = Some(entry.key);
-                channel.revision = entry.revision;
-                channel.saved_exchange_at = channel.last_exchange_at;
-                channel.track_letters();
-                if keep(&channel) {
-                    result.push(channel);
-                }
-            }
-            if done {
-                self.recall_exchanges(&mut result);
-                return Ok(result);
-            }
+        while let Some(mut page) = self.states_page(&mut after, 512).await? {
+            page.retain(&mut keep);
+            result.append(&mut page);
         }
+        self.recall_exchanges(&mut result);
+        Ok(result)
+    }
+    /// The next channels in the order of their keys, or `None` after the last.
+    pub(crate) async fn states_page(
+        &self,
+        after: &mut Option<String>,
+        limit: u32,
+    ) -> Result<Option<Vec<Channel>>> {
+        let store = self.reactor.store();
+        let page = store.scan(STATE, "", after.as_deref(), limit).await?;
+        let Some(last) = page.last() else {
+            return Ok(None);
+        };
+        *after = Some(last.key.clone());
+        let page = page.into_iter().map(|entry| {
+            let mut channel: Channel = serde_json::from_value(entry.value)?;
+            channel.revision = entry.revision;
+            channel.saved_exchange_at = channel.last_exchange_at;
+            channel.track_letters();
+            Ok(channel)
+        });
+        page.collect::<Result<_>>().map(Some)
     }
     pub async fn remove(&self, role: Role, id: &str) -> Result<()> {
         let key = role.key(id);

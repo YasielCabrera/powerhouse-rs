@@ -29,13 +29,17 @@ const WRITER: &str = "job";
 const PATIENCE: Duration = Duration::from_secs(10);
 const PAGE: u32 = 256;
 
-/// Keeps in memory who may see the documents, in a store that other processes
-/// change too.
+/// Keeps in memory who may see the documents, also for writes that no request of
+/// this process waits for.
 #[async_trait::async_trait]
 pub trait Guardian: Send + Sync {
     /// Learn what every process did, up to this revision of [`PERMISSIONS`].
     async fn follow(&self, revision: u64) -> Result<()>;
-    /// The process that made this document ended before it stored the owner.
+    /// A stored write makes this document now. Nobody may see it before
+    /// [`Guardian::adopt`].
+    fn hide(&self, document: &str) -> Result<()>;
+    /// Store the owner of a document that no request finishes, because the
+    /// process that made it ended.
     async fn adopt(&self, document: &str) -> Result<()>;
 }
 
@@ -121,6 +125,24 @@ impl Reactor {
             guardian.follow(permissions).await?;
         }
         Ok(())
+    }
+    /// Before a creation with a receipt is committed.
+    pub(crate) fn hide_creation(&self, document: &str) -> Result<()> {
+        let guardians = self.guardians().clone();
+        guardians.iter().try_for_each(|one| one.hide(document))
+    }
+    /// After a creation with a receipt ended. An error leaves the document
+    /// hidden and its receipt in the store, and fails nothing else.
+    pub(crate) async fn adopt_creation(&self, document: &str) {
+        let guardians = self.guardians().clone();
+        for guardian in guardians {
+            if let Err(error) = guardian.adopt(document).await {
+                tracing::error!(
+                    document,
+                    "the document stays hidden, because its owner could not be recorded: {error:#}"
+                );
+            }
+        }
     }
     /// Name the writer of each operation for the readers in other processes.
     pub(crate) fn sign_log(&self, job: &Job, batch: &mut Commit) {

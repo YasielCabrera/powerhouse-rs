@@ -262,7 +262,7 @@ async fn assemble(parts: Parts) -> Result<Runtime> {
     let session = CancellationToken::new();
     let reactor = cfg.session(&reactor, &key, &claims, &session, member);
     let started = resume(&cfg, &reactor, &manager).await;
-    let (client, drives) = started.inspect_err(|_| reactor.pause_queue())?;
+    let (client, drives, unchecked) = started.inspect_err(|_| reactor.pause_queue())?;
     let mut runtime = Runtime {
         client,
         drives,
@@ -280,33 +280,40 @@ async fn assemble(parts: Parts) -> Result<Runtime> {
         native: None,
         writing: Writing::alone(),
         session,
+        unchecked,
         duties: vec![],
     };
     runtime.duties = runtime.background();
     Ok(runtime)
 }
 
+/// How many operations and documents a start reads to find missing models.
+const MODEL_ROWS: u32 = 64;
+
 /// Go on with what the store has.
 async fn resume(
     cfg: &Config,
     reactor: &Reactor,
     manager: &PackageManager,
-) -> Result<(Client, DriveReport)> {
+) -> Result<(Client, DriveReport, bool)> {
     reactor.verify_profile().await?;
     let policy = ph_sdk::ModelPolicy {
         strict: cfg.strict_models,
+        // The duty `Models` reads the rest.
+        limit: Some(MODEL_ROWS),
         ..Default::default()
     };
     let report = ph_sdk::check_models(reactor, &policy).await?;
     registry::log_changes(&report);
     registry::log_missing(&report, cfg.examples);
-    reactor.recover().await?;
+    reactor.recover_at_start().await?;
     if cfg.rebuild {
+        reactor.recover().await?;
         reactor.rebuild_all().await?;
     }
     let limited = cfg.model_limits.packages.keys();
     manager.check_names(limited).await?;
     let client = Client::new(reactor.clone());
     let drives = cfg.provision(&client).await?;
-    Ok((client, drives))
+    Ok((client, drives, report.partial))
 }

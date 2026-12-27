@@ -81,10 +81,14 @@ struct Hidden {
     here: std::collections::BTreeSet<String>,
     /// They are in the store, and another process made them.
     elsewhere: std::collections::BTreeSet<String>,
+    /// This process makes them for one that ended.
+    left: std::collections::BTreeSet<String>,
 }
 impl Hidden {
     fn contains(&self, id: &str) -> bool {
-        self.here.contains(id) || self.elsewhere.contains(id)
+        [&self.here, &self.elsewhere, &self.left]
+            .iter()
+            .any(|ids| ids.contains(id))
     }
 }
 #[derive(Clone)]
@@ -363,7 +367,7 @@ impl Host {
             credentials,
             ..Self::with(reactor, permissions, Arc::default())
         };
-        host.follow_others();
+        host.guard();
         host
     }
     fn with(
@@ -693,13 +697,34 @@ impl Host {
         ctx.server = true;
         ctx
     }
+    /// Go on with everything that the last process left in the store. A host
+    /// with background work calls [`Host::restore`].
     pub async fn recover(&self) -> Result<()> {
-        self.restore_permissions().await?;
-        self.reactor.load_parents().await?;
+        self.load_rights().await?;
         self.reactor.recover().await?;
         self.recover_creations().await?;
         self.sync.join().await?;
         self.sync.recover_channels().await?;
+        Ok(())
+    }
+    /// Like [`Host::recover`] for a server that does the rest in the
+    /// background: the writes of many documents with
+    /// [`ph_reactor::Reactor::recover_rest`], and the channels with
+    /// [`SyncManager::recover_channels_page`].
+    pub async fn restore(&self) -> Result<()> {
+        self.load_rights().await?;
+        self.reactor.recover_at_start().await?;
+        self.recover_creations().await?;
+        self.sync.join().await
+    }
+    async fn load_rights(&self) -> Result<()> {
+        if self.reactor.store().shared().is_some() {
+            self.restore_permissions().await?;
+            self.reactor.load_parents().await?;
+        } else {
+            let parents = self.reactor.load_parents();
+            futures::try_join!(self.restore_permissions(), parents)?;
+        }
         Ok(())
     }
     /// Continue after an outage of the store. A commit without an answer can

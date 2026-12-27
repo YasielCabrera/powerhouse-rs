@@ -401,6 +401,8 @@ pub struct Runtime {
     native: Option<Box<open::Native>>,
     writing: writer::Writing,
     session: CancellationToken,
+    /// The start did not look at the whole log for missing models.
+    unchecked: bool,
     duties: Vec<Arc<dyn Duty>>,
 }
 
@@ -458,12 +460,14 @@ impl Runtime {
             ..
         } = self;
         session.cancel();
+        let began = ph_rt::time::Instant::now();
+        let reactor = client.reactor();
         #[cfg(feature = "native")]
         let owner = match native {
-            Some(native) => Some(native.stop().await),
+            Some(native) => Some(native.stop(limit, reactor).await),
             None => None,
         };
-        let reactor = client.reactor();
+        let limit = limit.saturating_sub(began.elapsed());
         // Without a store, this would only delay the stop.
         let drained = if reactor.store().writable() {
             let running = reactor.clone();

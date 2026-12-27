@@ -1,7 +1,7 @@
 use crate::idle;
 use anyhow::Result;
 use ph_rt::duty::{Budget, Next};
-use ph_runtime::{Config, Parts, Registry, Runtime};
+use ph_runtime::{AppKey, Config, Parts, Registry, Runtime};
 use ph_sdk::{Action, Admission};
 use ph_store::{Commit, MemoryStore, Store};
 use serde_json::json;
@@ -318,6 +318,60 @@ async fn a_write_that_the_store_refuses_does_not_stop_the_start() -> Result<()> 
     assert_eq!(job.error_name.as_deref(), Some("WriteRefusedError"));
     let next = runtime.reactor().handle(&next.id).await?;
     assert_eq!(next.document().await?.state["global"]["goal"], "next");
+    runtime.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_model_late_in_the_log_is_found_in_the_background() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let open = async |examples: bool| {
+        let node = Config {
+            examples,
+            memory: true,
+            ..Default::default()
+        };
+        let key = AppKey::generate();
+        let parts = Parts::in_store(store.clone(), key, None, Default::default(), node);
+        Runtime::assemble(parts.await?).await
+    };
+    let runtime = open(true).await?;
+    for n in 0..100 {
+        let name = format!("Drive {n}");
+        let drive = runtime
+            .client
+            .create_named("powerhouse/reactor-drive", &name);
+        drive.await?;
+    }
+    let doc = runtime.client.create_named(ph_examples::SPRINT, "Last");
+    let doc = doc.await?.key();
+    runtime.close().await?;
+    // As after an import, or with a store from before this record.
+    let mut batch = Commit::default();
+    batch.delete("runtime.used-models", "current");
+    store.commit(batch).await?;
+
+    let runtime = open(false).await?;
+    let reactor = runtime.reactor();
+    assert!(reactor.read_only_models().is_empty(), "read by the start");
+    // It is read only all the same.
+    let error = runtime.client.rename(&doc, "late").await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("ModelUnavailable"),
+        "{error:#}"
+    );
+    let duties = runtime.duties();
+    let duty = duties.iter().find(|d| d.name() == "powerhouse/models");
+    let duty = duty.expect("the duty of the models");
+    let mut passes = 1;
+    while duty.pass(&Budget::new(10, 50)).await? == Next::Now {
+        passes += 1;
+        assert!(passes < 100, "the passes do not end");
+    }
+    assert!(passes > 1, "everything in one pass");
+    let models = reactor.read_only_models();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].to_string(), "lab/sprint v1");
     runtime.close().await?;
     Ok(())
 }

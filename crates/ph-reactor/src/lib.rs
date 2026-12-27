@@ -57,8 +57,9 @@ mod purge;
 mod readonly;
 mod reads;
 mod receipts;
+mod recovery;
 mod refusal;
-pub use readonly::ReadOnlyModel;
+pub use readonly::{ReadOnlyCount, ReadOnlyModel};
 pub use refusal::is_outage;
 mod telemetry;
 mod unnamed;
@@ -291,11 +292,14 @@ struct Inner {
     states: states::States,
     checked: checked::Checked,
     parents: std::sync::OnceLock<ParentIndex>,
+    recovery: tokio::sync::Mutex<recovery::Waiting>,
     guardians: std::sync::Mutex<Vec<Arc<dyn Guardian>>>,
     /// One at a time applies what other processes did to the parents.
     following: tokio::sync::Mutex<()>,
     read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
     held: std::sync::RwLock<readonly::Held>,
+    /// Whether the start left the search for writes without a model.
+    unheld: tokio::sync::Mutex<bool>,
     /// The nodes of the drives that changed last.
     contents: contents::Recent,
     careful: Option<careful::Careful>,
@@ -374,11 +378,13 @@ impl Builder {
                 refreshing: Default::default(),
                 refresh_waits: AtomicBool::new(false),
                 refresh_retries: AtomicBool::new(false),
+                recovery: Default::default(),
                 guardians: Default::default(),
                 following: Default::default(),
                 parents: Default::default(),
                 read_only: Default::default(),
                 held: Default::default(),
+                unheld: Default::default(),
                 contents: Default::default(),
                 careful: self.restarts.map(careful::Careful::new),
                 erasure: Default::default(),

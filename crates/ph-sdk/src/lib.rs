@@ -9,7 +9,8 @@ mod job_info;
 pub use job_info::{graphql_job, job_info};
 mod registry;
 pub use registry::{
-    ModelChange, ModelPolicy, ModelReport, ModelSet, check_models, compare_models, model_set,
+    ModelChange, ModelCheck, ModelPolicy, ModelReport, ModelSet, check_models, compare_models,
+    model_set,
 };
 mod dispatch;
 mod draft;

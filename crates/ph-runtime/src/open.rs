@@ -30,10 +30,15 @@ impl Native {
     pub fn crew(&self) -> Option<Crew> {
         self.fleet.as_ref()?.crew.clone()
     }
-    /// End the background work, and wait until its last commit is done.
-    pub async fn stop(mut self) -> owner::Owner {
+    /// End the background work, and wait until its last commit is done. A
+    /// document with many accepted writes can need longer than `limit`. Then
+    /// the queue is paused, and the rest stays for the next start.
+    pub async fn stop(mut self, limit: Duration, reactor: &ph_reactor::Reactor) -> owner::Owner {
         self.background.stop.cancel();
-        let _ = (&mut self.background.task).await;
+        let ended = tokio::time::timeout(limit, &mut self.background.task);
+        if ended.await.is_err() {
+            reactor.pause_queue();
+        }
         // The duties of the server that uses this runtime ended before it.
         self.fleet = None;
         self.owner

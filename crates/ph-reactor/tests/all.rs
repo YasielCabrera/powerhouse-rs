@@ -16,6 +16,7 @@ mod protocol;
 mod reactor;
 mod receipts;
 mod recent;
+mod recovery;
 mod refused;
 mod retries;
 mod scheduler;

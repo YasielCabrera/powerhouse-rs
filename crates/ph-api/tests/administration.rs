@@ -4,9 +4,13 @@ use ph_api::{Api, Host, Identity, Value, json};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, DocumentPermissions,
 };
+use ph_reactor::{Admission, DocumentKey, Guardian, MemoryStore};
 use ph_sdk::{Creation, Reactor};
 use ph_store::Commit;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 const ALICE: &str = "0x000000000000000000000000000000000000aaaa";
 const BOB: &str = "0x000000000000000000000000000000000000bbbb";
@@ -281,7 +285,7 @@ async fn signed_batch_requires_each_parent_and_installs_child_rights_exactly_onc
 
 #[tokio::test]
 async fn creation_receipts_survive_loss_before_and_after_the_write() -> Result<()> {
-    use ph_reactor::{Admission, CREATED};
+    use ph_reactor::CREATED;
     for committed in [false, true] {
         let reactor = common::memory(ph_examples::registry()?)?;
         let draft = Creation::default().prepare(&ph_examples::sprint()?, reactor.identity())?;
@@ -344,6 +348,75 @@ async fn creation_receipts_survive_loss_before_and_after_the_write() -> Result<(
         fresh.recover().await?;
         assert_eq!(fresh.authorization()?, host.authorization()?);
         assert!(reactor.store().get(CREATED, id).await?.value.is_none());
+    }
+    Ok(())
+}
+
+/// Asks the host for each document before the host hears about it.
+#[derive(Default)]
+struct Early {
+    host: std::sync::OnceLock<(Host, Identity)>,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+#[async_trait::async_trait]
+impl Guardian for Early {
+    async fn follow(&self, _: u64) -> Result<()> {
+        Ok(())
+    }
+    fn hide(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn adopt(&self, document: &str) -> Result<()> {
+        let (host, admin) = self.host.get().unwrap();
+        let key = DocumentKey::main(document);
+        assert!(host.reactor.local().get(&key).await?.is_some());
+        let admin = host.request(admin.clone());
+        assert!(admin.require(&key).await.is_err(), "it has no owner yet");
+        self.asked.lock().unwrap().push(document.into());
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn documents_that_a_pass_creates_have_an_owner_before_anybody_sees_them() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let open = || {
+        let builder = common::builder(ph_examples::registry()?);
+        builder.store(store.clone()).build()
+    };
+    let ended = open()?;
+    let mut drafts = vec![];
+    for _ in 0..40 {
+        let draft = Creation::default().prepare(&ph_examples::sprint()?, ended.identity())?;
+        let receipt = Some(json!({"creator":ALICE,"parents":[]}));
+        let accepted = ended.accept_creation(&draft.key, draft.actions, Admission::Local, receipt);
+        accepted.await?;
+        drafts.push(draft.key);
+    }
+    drop(ended);
+
+    let reactor = open()?;
+    let early = Arc::new(Early::default());
+    reactor.guard_with(early.clone());
+    let host = Host::new(
+        reactor.clone(),
+        Authorization::new(
+            AuthorizationPolicy::DocumentPermissions,
+            [DAVE.into()],
+            true,
+        ),
+        Credentials::default(),
+    );
+    let admin = login(&host, DAVE)?;
+    let _ = early.host.set((host.clone(), admin.clone()));
+    host.restore().await?;
+    assert_eq!(early.asked.lock().unwrap().len(), 0, "a start leaves them");
+    while !reactor.recover_rest(256, &|| false).await? {}
+    assert_eq!(early.asked.lock().unwrap().len(), 40);
+    for key in &drafts {
+        host.request(admin.clone()).require(key).await?;
+        let owner = host.request(login(&host, ALICE)?).require(key).await;
+        assert!(owner.is_ok());
+        assert!(host.request(login(&host, BOB)?).require(key).await.is_err());
     }
     Ok(())
 }

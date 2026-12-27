@@ -302,7 +302,7 @@ impl Installation {
         host.request_timeout = Some(Duration::from_secs(config.server.request_seconds));
         let hooks = package_http::WebhookStore::new(&host);
         host.provide("webhooks", hooks.clone())?;
-        host.recover().await?;
+        host.restore().await?;
         let analytics = match config.analytics {
             Some(false) => None,
             Some(true) => Some(Analytics::document_counts(reactor.clone())),
@@ -790,6 +790,8 @@ impl Installation {
             };
             tasks.push(Arc::new(Duties::one(follower, changes)));
         }
+        let channels = background::Channels::new(host.sync.clone());
+        tasks.push(Arc::new(Duties::one(channels, changes)));
         // A desktop app has its own way to connect a drive.
         let remotes = if place.connects {
             let peers = config.peers.iter().chain(&declared);

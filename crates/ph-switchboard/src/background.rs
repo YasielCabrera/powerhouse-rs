@@ -26,6 +26,44 @@ impl Task for Resume {
     }
 }
 
+/// Goes on with what the channels of peers left at the end of the last server:
+/// a page that arrived, and the documents that wait for a model or an access.
+/// A channel that a peer uses first resumes its page by itself.
+pub(crate) struct Channels {
+    sync: ph_sync::SyncManager,
+    /// The last channel, or `None` at the end.
+    place: tokio::sync::Mutex<Option<Option<String>>>,
+}
+impl Channels {
+    pub fn new(sync: ph_sync::SyncManager) -> Self {
+        let place = tokio::sync::Mutex::new(Some(None));
+        Self { sync, place }
+    }
+}
+#[ph_rt::async_trait]
+impl Duty for Channels {
+    fn name(&self) -> &str {
+        "powerhouse/channels"
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let mut place = self.place.lock().await;
+        while let Some(after) = &mut *place {
+            let rows = budget.page(512);
+            let page = self.sync.recover_channels_page(after, rows).await?;
+            if page.is_none() {
+                *place = None;
+                break;
+            }
+            budget.item();
+            budget.rows(rows as usize);
+            if budget.spent() {
+                return Ok(Next::Now);
+            }
+        }
+        Ok(Next::Change(None))
+    }
+}
+
 pub(crate) struct Follower {
     pub session: PeerSession,
     pub interval: Duration,

@@ -885,6 +885,7 @@ impl PackageChange {
                 true => Default::default(),
                 false => ph_sdk::model_set(&self.previous),
             },
+            limit: None,
         };
         let (mut batch, report) =
             ph_sdk::compare_models(self.manager.store.as_ref(), &self.registry, &policy)

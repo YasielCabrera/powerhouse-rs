@@ -239,23 +239,36 @@ impl SyncManager {
     /// Returns the number of resumed pages and documents. A channel where nothing
     /// waits costs no write, because most belong to clients that are gone.
     pub async fn recover_channels(&self) -> Result<usize> {
-        let mut all = vec![];
-        let list = |ch: &Channel| {
-            all.push((ch.storage_key(), ch.role, ch.id.clone(), ch.waits()));
-            false
-        };
-        self.states_where(list).await?;
-        let mut waiting = vec![];
-        for channels in all.chunks(512) {
-            let keys: Vec<_> = channels.iter().map(|(key, ..)| key.as_str()).collect();
-            // An earlier version stored a page as a whole.
-            let pages = self.reactor.store().lookup(INBOX, &keys).await?;
-            let pages: BTreeSet<_> = pages.into_iter().map(|page| page.key).collect();
-            let waits = channels
-                .iter()
-                .filter(|(key, .., waits)| *waits || pages.contains(key));
-            waiting.extend(waits.map(|(key, role, id, _)| (key, *role, id)));
+        let (mut count, mut after) = (0, None);
+        while let Some(resumed) = self.recover_channels_page(&mut after, 512).await? {
+            count += resumed;
         }
+        Ok(count)
+    }
+    /// The same for the next `limit` channels, or `None` after the last one.
+    /// Until then a channel goes on with its page at its next use, but not with
+    /// the documents that wait.
+    pub async fn recover_channels_page(
+        &self,
+        after: &mut Option<String>,
+        limit: u32,
+    ) -> Result<Option<usize>> {
+        let mut next = after.clone();
+        let Some(channels) = self.states_page(&mut next, limit).await? else {
+            return Ok(None);
+        };
+        let channels: Vec<_> = channels
+            .iter()
+            .map(|ch| (ch.storage_key(), ch.role, ch.id.clone(), ch.waits()))
+            .collect();
+        let keys: Vec<_> = channels.iter().map(|(key, ..)| key.as_str()).collect();
+        // An earlier version stored a page as a whole.
+        let pages = self.reactor.store().lookup(INBOX, &keys).await?;
+        let pages: BTreeSet<_> = pages.into_iter().map(|page| page.key).collect();
+        let waiting = channels
+            .iter()
+            .filter(|(key, .., waits)| *waits || pages.contains(key));
+        let waiting = waiting.map(|(key, role, id, _)| (key, *role, id));
         let mut count = 0;
         for (key, role, id) in waiting {
             let _guard = self.lock(key).await;
@@ -281,6 +294,7 @@ impl SyncManager {
                 ),
             }
         }
-        Ok(count)
+        *after = next;
+        Ok(Some(count))
     }
 }
