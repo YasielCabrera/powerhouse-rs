@@ -1,6 +1,8 @@
 #[cfg(feature = "native")]
 mod connections;
 mod discovery;
+pub(crate) mod large;
+mod outline;
 #[cfg(feature = "native")]
 pub(crate) mod server;
 mod session;
@@ -16,10 +18,10 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{
-        DefaultBodyLimit, FromRequestParts, MatchedPath, Path, RawPathParams, State,
+        DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, RawPathParams, State,
         rejection::RawPathParamsRejection,
     },
-    http::{HeaderMap, StatusCode, header, request::Parts},
+    http::{HeaderMap, Method, StatusCode, header, request::Parts},
     middleware::{Next, from_fn, from_fn_with_state},
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -90,7 +92,15 @@ async fn body_limit(
     }
     let path = path.strip_prefix(&api.host.prefix).unwrap_or(&path);
     let limit = api.host.limits.body(path);
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
+    let pushes = parts.method == Method::POST && matches!(path, "/graphql" | "/graphql/r");
+    if api.host.large.is_some() && pushes {
+        let push = api.host.limits.push(path);
+        parts.extensions.insert(large::Sizes { usual: limit, push });
+        // The handler reads the body in parts, and has the limits.
+        let request = axum::extract::Request::from_parts(parts, body);
+        return next.run(request).await;
+    }
     if let Some(body) = within_limit(&parts.headers, body, limit).await {
         let mut request = axum::extract::Request::from_parts(parts, body);
         DefaultBodyLimit::max(limit).apply(&mut request);
@@ -99,11 +109,18 @@ async fn body_limit(
             return response;
         }
     }
+    too_large(limit)
+}
+fn too_large(limit: usize) -> Response {
     failure(
         StatusCode::PAYLOAD_TOO_LARGE,
         "PAYLOAD_TOO_LARGE",
         &format!("The request body is larger than {limit} bytes."),
     )
+}
+/// A client that still sends would miss the answer.
+async fn drain(mut rest: axum::body::BodyDataStream) {
+    while let Some(Ok(_)) = rest.next().await {}
 }
 /// None for a body that announces more than `limit` bytes. Like Express, read
 /// and drop it first. A client that still sends would miss the answer.
@@ -115,8 +132,7 @@ pub async fn within_limit(headers: &HeaderMap, body: Body, limit: usize) -> Opti
         return Some(body);
     }
     if length <= crate::limits::MAX_SIZE && !headers.contains_key(header::EXPECT) {
-        let mut rest = body.into_data_stream();
-        while let Some(Ok(_)) = rest.next().await {}
+        drain(body.into_data_stream()).await;
     }
     None
 }
@@ -469,57 +485,76 @@ async fn execute(
         Ok(id) => id,
         Err(response) => return response,
     };
-    let origin = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let origin = origin(&headers);
     let _running = client.enter(&api.host, &identity).await;
     let request = request.data(crate::Headers::new(&headers));
     match api.execute_admitted(route, identity, request, origin).await {
-        Ok(response) => {
-            let temporary = [crate::STORE_UNAVAILABLE, Fault::TRUST_UNAVAILABLE.name()]
-                .map(async_graphql::Value::from);
-            let refused = response.errors.iter().any(|error| {
-                let code = error.extensions.as_ref().and_then(|e| e.get("code"));
-                code.is_some_and(|code| temporary.contains(code))
-            });
-            let status = if refused {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else if crate::weight::invalid(&response) {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::OK
-            };
-            (status, Json(response)).into_response()
-        }
-        Err(_) => denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND"),
+        Ok(response) => answered(response),
+        Err(_) => no_route(),
     }
 }
-fn creating_drive(request: &mut Request, id: &str) -> bool {
-    use async_graphql_parser::types::{OperationType, Selection};
-    let (variables, chosen) = (request.variables.clone(), request.operation_name.clone());
-    let Ok(doc) = crate::text::parse(request) else {
-        return false;
+fn origin(headers: &HeaderMap) -> Option<String> {
+    let origin = headers.get(header::ORIGIN)?;
+    origin.to_str().ok().map(str::to_owned)
+}
+fn no_route() -> Response {
+    denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND")
+}
+fn answered(response: async_graphql::Response) -> Response {
+    let has = |name: &str| {
+        response.errors.iter().any(|error| {
+            let code = error.extensions.as_ref().and_then(|e| e.get("code"));
+            code.is_some_and(|code| *code == async_graphql::Value::from(name))
+        })
     };
+    let busy = has(Fault::SERVER_BUSY.name());
+    let refused = busy || has(crate::STORE_UNAVAILABLE) || has(Fault::TRUST_UNAVAILABLE.name());
+    let status = if refused {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if crate::weight::invalid(&response) {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    let mut answer = (status, Json(response)).into_response();
+    if busy {
+        large::later(&mut answer);
+    }
+    answer
+}
+/// The field of an operation that has only this one.
+fn only_field(
+    request: &mut Request,
+    kind: async_graphql_parser::types::OperationType,
+) -> Option<async_graphql_parser::types::Field> {
+    use async_graphql_parser::types::Selection;
+    let chosen = request.operation_name.clone();
+    let doc = crate::text::parse(request).ok()?;
     let mut selected = doc.operations.iter().filter(|(name, _)| {
         chosen
             .as_deref()
             .is_none_or(|n| name.is_some_and(|k| k.as_str() == n))
     });
-    let Some((_, op)) = selected.next() else {
-        return false;
-    };
-    if selected.next().is_some() || op.node.ty != OperationType::Mutation {
-        return false;
+    let (_, op) = selected.next()?;
+    if selected.next().is_some() || op.node.ty != kind {
+        return None;
     }
-    let [item] = op.node.selection_set.node.items.as_slice() else {
-        return false;
-    };
-    let Selection::Field(field) = &item.node else {
+    match op.node.selection_set.node.items.as_slice() {
+        [item] => match &item.node {
+            Selection::Field(field) => Some(field.node.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn creating_drive(request: &mut Request, id: &str) -> bool {
+    use async_graphql_parser::types::OperationType;
+    let variables = request.variables.clone();
+    let Some(field) = only_field(request, OperationType::Mutation) else {
         return false;
     };
     let value = |key: &str| -> Option<Value> {
-        let arg = field.node.get_argument(key)?;
+        let arg = field.get_argument(key)?;
         let v = arg
             .node
             .clone()
@@ -533,7 +568,7 @@ fn creating_drive(request: &mut Request, id: &str) -> bool {
     {
         return false;
     }
-    match field.node.name.node.as_str() {
+    match field.name.node.as_str() {
         "createDocument" => value("document").is_some_and(|v| {
             v["header"]["id"] == id
                 && v["header"]["documentType"]
@@ -567,22 +602,37 @@ fn no_query() -> Response {
     let text = "The request must be a JSON object with a non-empty `query`. A list of requests is not supported.";
     failure(StatusCode::BAD_REQUEST, "BAD_REQUEST", text)
 }
-async fn post(
-    State(api): State<Api>,
-    client: Client,
-    headers: HeaderMap,
-    Asked(request): Asked,
-) -> Response {
-    execute(api, "", client, headers, request).await
+async fn post(State(api): State<Api>, client: Client, request: axum::extract::Request) -> Response {
+    ask(api, "", client, request).await
 }
 async fn graph_post(
     State(api): State<Api>,
     Path(route): Path<String>,
     client: Client,
-    headers: HeaderMap,
-    Asked(request): Asked,
+    request: axum::extract::Request,
 ) -> Response {
-    execute(api, &route, client, headers, request).await
+    ask(api, &route, client, request).await
+}
+async fn ask(
+    api: Api,
+    route: &str,
+    client: Client,
+    mut request: axum::extract::Request,
+) -> Response {
+    let sizes = request.extensions_mut().remove::<large::Sizes>();
+    match (api.host.large.clone(), sizes) {
+        (Some(large), Some(sizes)) => {
+            Box::pin(large::answer(api, route, client, &large, sizes, request)).await
+        }
+        _ => asked(api, route, client, request).await,
+    }
+}
+async fn asked(api: Api, route: &str, client: Client, request: axum::extract::Request) -> Response {
+    let headers = request.headers().clone();
+    match Asked::from_request(request, &api).await {
+        Ok(Asked(request)) => execute(api, route, client, headers, request).await,
+        Err(refusal) => refusal,
+    }
 }
 async fn websocket(
     State(api): State<Api>,

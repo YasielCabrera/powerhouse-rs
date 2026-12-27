@@ -1,5 +1,6 @@
 //! Variables as graphql-js checks them, before a resolver runs. async-graphql
 //! checks them where a query uses them, and accepts a missing one.
+use crate::http::large::Handover;
 use async_graphql::{
     Name, ServerError, Value, Variables,
     indexmap::IndexMap,
@@ -8,7 +9,7 @@ use async_graphql::{
 use async_graphql_parser::types::OperationDefinition;
 
 /// graphql-js stops after this many errors.
-const MAX_ERRORS: usize = 50;
+pub(crate) const MAX_ERRORS: usize = 50;
 /// Each error repeats a part of the request, so 50 of them could make a large
 /// answer from a small request.
 const MAX_SHOWN: usize = 1000;
@@ -17,6 +18,7 @@ pub(crate) fn check(
     operation: &OperationDefinition,
     variables: &Variables,
     registry: &Registry,
+    handover: Option<&Handover>,
 ) -> Vec<ServerError> {
     let mut errors = vec![];
     for definition in &operation.variable_definitions {
@@ -42,6 +44,9 @@ pub(crate) fn check(
                     registry,
                     path: name.to_string(),
                     root: name.len(),
+                    first: handover
+                        .filter(|handover| handover.variable == name.as_str())
+                        .map(|handover| handover.first),
                     faults: vec![],
                 };
                 input.value(&ty.to_string(), value);
@@ -61,11 +66,33 @@ struct Input<'a> {
     path: String,
     /// The length of the path of the variable itself.
     root: usize,
+    /// Where a piece of a push begins: its envelope, and the operation in it.
+    first: Option<ph_sync::Place>,
     faults: Vec<String>,
 }
 impl Input<'_> {
+    /// The number of the first element of this list in the whole request.
+    fn offset(&self) -> usize {
+        let Some((envelope, row)) = self.first else {
+            return 0;
+        };
+        match &self.path[self.root..] {
+            "" => envelope as usize,
+            path if path == format!("[{envelope}].operations") => row as usize,
+            _ => 0,
+        }
+    }
+    /// Whether an earlier piece reported this place already, because it had the
+    /// begin of the same envelope.
+    fn is_known(&self) -> bool {
+        self.first.is_some_and(|(envelope, row)| {
+            let own = format!("[{envelope}]");
+            let path = self.path[self.root..].strip_prefix(own.as_str());
+            row > 0 && path.is_some_and(|path| !path.starts_with(".operations["))
+        })
+    }
     fn refuse(&mut self, value: &Value, reason: String) {
-        if self.faults.len() < MAX_ERRORS {
+        if self.faults.len() < MAX_ERRORS && !self.is_known() {
             let at = match self.path.len() == self.root {
                 true => String::new(),
                 false => format!(" at \"{}\"", self.path),
@@ -91,7 +118,7 @@ impl Input<'_> {
             (_, Value::Null) => {}
             (MetaTypeName::NonNull(ty), value) => self.value(ty, value),
             (MetaTypeName::List(item), Value::List(values)) => {
-                for (index, value) in values.iter().enumerate() {
+                for (index, value) in (self.offset()..).zip(values) {
                     self.below(&format!("[{index}]"), |input| input.value(item, value));
                 }
             }

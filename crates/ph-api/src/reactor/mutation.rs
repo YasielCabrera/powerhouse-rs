@@ -58,6 +58,9 @@ pub(super) async fn resolve(
         )),
         "pushSyncEnvelopes" => {
             let envelopes: Vec<ph_wire::Envelope> = input(&args["envelopes"], "envelopes")?;
+            if let Some(handover) = &ctx.handover {
+                return handover.meet(envelopes).map(Value::Bool);
+            }
             Ok(json!(
                 ctx.host
                     .sync

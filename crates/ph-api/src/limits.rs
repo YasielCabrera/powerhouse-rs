@@ -54,6 +54,9 @@ pub struct Limits {
     pub platform: Option<Platform>,
     /// The largest request body.
     pub max_body_bytes: usize,
+    /// The largest body of a sync push, if a host takes larger ones of them.
+    #[serde(skip)]
+    pub max_push_bytes: Option<usize>,
     /// Other body limits by GraphQL path without the mount prefix, for
     /// instance `/graphql/r` for sync pushes.
     pub route_body_bytes: BTreeMap<String, usize>,
@@ -80,6 +83,7 @@ impl Default for Limits {
         Self {
             platform: None,
             max_body_bytes: 50 * 1024 * 1024,
+            max_push_bytes: None,
             route_body_bytes: BTreeMap::new(),
             max_push_operations: ph_sync::MAX_PUSH_OPERATIONS,
             max_message_bytes: 50 * 1024 * 1024,
@@ -145,6 +149,10 @@ impl Limits {
             .get(path)
             .copied()
             .unwrap_or(self.max_body_bytes)
+    }
+    pub(crate) fn push(&self, path: &str) -> usize {
+        let own = self.route_body_bytes.get(path).copied();
+        own.or(self.max_push_bytes).unwrap_or(self.max_body_bytes)
     }
 }
 

@@ -1,7 +1,7 @@
 //! Bound the work in a query before async-graphql sees it. The library
 //! follows every copy of a fragment when it checks its own limits, so a
 //! short query can ask for 2^30 visits. Measure each fragment once instead.
-use crate::text::parse;
+use crate::{http::large::Handover, text::parse};
 use async_graphql::{
     ErrorExtensionValues, Pos, Positioned, Request, Response, ServerError, ServerResult,
     ValidationResult, Value, Variables,
@@ -17,6 +17,7 @@ use async_graphql_parser::types::{
 use async_graphql_value::{Name, Value as Input};
 use async_trait::async_trait;
 use std::{
+    any::TypeId,
     collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
 };
@@ -72,12 +73,18 @@ impl Extension for Admission {
         let mut request = next.run(ctx, request).await?;
         let variables = std::mem::take(&mut request.variables);
         let name = request.operation_name.clone();
+        let handover = request.data.get(&TypeId::of::<Arc<Handover>>());
+        let handover = handover
+            .and_then(|h| h.downcast_ref::<Arc<Handover>>())
+            .cloned();
         let doc = parse(&mut request)?;
         aside(|| {
             let registry = &ctx.schema_env.registry;
             let result = check(doc, registry, &variables, self.max_cost);
             let _ = self.unusable.set(match operation(doc, name.as_deref()) {
-                Ok(operation) => crate::variables::check(operation, &variables, registry),
+                Ok(operation) => {
+                    crate::variables::check(operation, &variables, registry, handover.as_deref())
+                }
                 Err(error) => vec![error],
             });
             result

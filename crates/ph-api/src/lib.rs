@@ -56,6 +56,7 @@ pub use engine::{
     STORE_UNAVAILABLE, Subgraph, WeakApi, store_unavailable,
 };
 pub use headers::Headers;
+pub use http::large::{Bodies, Large, Moves, StoredBody};
 #[cfg(feature = "native")]
 pub use http::server::{Server, Waiting, serve, serve_metrics, serve_router, serve_with};
 pub use http::{
