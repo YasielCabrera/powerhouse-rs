@@ -21,6 +21,15 @@ const NOT_STARTED = "the server did not start:";
  */
 const crashes = new Map();
 
+/** A program never gives memory back, and the platform ends an object that has
+ * 128 MB. So one with more than this starts again when nobody needs it. */
+const FULL_MEMORY = 80 * 2 ** 20;
+/** A program that is large from its start would do so again and again. */
+const GROWTH = 24 * 2 ** 20;
+
+/** The platform takes so much of an answer at once. */
+const SMALL = 64 * 1024;
+
 /** One Switchboard. Its store is the SQLite database of the object. */
 export class Switchboard extends DurableObject {
   /** The program and its raw functions, for a class that extends this one. */
@@ -30,6 +39,12 @@ export class Switchboard extends DurableObject {
   engines = new Engines(quickjs);
   /** After a start that failed, in milliseconds. */
   pause = 10 * 60_000;
+  /** The calls of the platform that still run. */
+  #running = 0;
+  /** All of them until now. */
+  #calls = 0;
+  /** The object starts again when it has more bytes and nothing to do. */
+  #most = FULL_MEMORY;
 
   constructor(ctx, env) {
     super(ctx, env);
@@ -68,7 +83,7 @@ export class Switchboard extends DurableObject {
           abort,
           name,
           // The program must not wait for a call that comes back into it.
-          wake: () => ctx.waitUntil(this.server.work()),
+          wake: () => this.#work(),
           quickjs: this.engines,
           isolates: env.LOADER && new Isolates(env.LOADER, this.#network(name)),
           packages: await this.packages(),
@@ -83,6 +98,7 @@ export class Switchboard extends DurableObject {
         crashes.delete(name);
         const storage = this.storage(ctx.storage);
         this.server = await Server.open(storage, settings, env, host);
+        this.#most = Math.max(FULL_MEMORY, this.#memory() + GROWTH);
       } catch (error) {
         console.error(`The server did not start: ${error?.message ?? error}`);
         // The platform gives up an alarm after some errors. The work must go on
@@ -117,6 +133,65 @@ export class Switchboard extends DurableObject {
     return this.server.refusal(url, network);
   }
 
+  /** The bytes that the program and the models in JavaScript hold. */
+  #memory() {
+    return this.exports.memory.buffer.byteLength + this.engines.size;
+  }
+
+  /** Nothing would miss this program if it ended now. */
+  #idle() {
+    const open = ({ readyState }) => readyState === WebSocket.OPEN;
+    const used = this.#running || this.ctx.getWebSockets().some(open);
+    return !used && this.server.idle();
+  }
+
+  /** Runs something that the end of the program would cut off. */
+  async #during(run) {
+    this.#running++;
+    this.#calls++;
+    try {
+      return await run();
+    } finally {
+      this.#running--;
+    }
+  }
+
+  /** The work that a request leaves goes on after its answer. */
+  #work() {
+    const work = this.#during(() => this.server.work());
+    this.ctx.waitUntil(work.then(() => this.#renew()));
+  }
+
+  /** Ends the object if it holds too much memory. The next call starts it. */
+  async #renew() {
+    if (this.#memory() <= this.#most || !this.#idle()) return;
+    // The next program must find everything, also the alarm. And the last bytes
+    // of an answer can still be on their way. A call that comes meanwhile does
+    // all of this again at its end.
+    const calls = this.#calls;
+    await this.ctx.storage.sync();
+    await new Promise((go) => setTimeout(go, 1000));
+    if (calls !== this.#calls || !this.#idle()) return;
+    const size = Math.round(this.#memory() / 2 ** 20);
+    console.log(`The server starts again, because it holds ${size} MB`);
+    this.ctx.abort("the server starts again to give memory back");
+  }
+
+  /** The same answer. The object counts as used until the client has it. */
+  #sending(answer, method) {
+    const { status, headers } = answer;
+    const length = headers.get("content-length");
+    if (!answer.body || method === "HEAD" || (length && length <= SMALL))
+      return answer;
+    const { readable, writable } = length
+      ? new FixedLengthStream(Number(length))
+      : new IdentityTransformStream();
+    const sent = this.#during(() => answer.body.pipeTo(writable));
+    // A client that leaves is no mistake.
+    this.ctx.waitUntil(sent.catch(() => {}).then(() => this.#renew()));
+    return new Response(readable, { status, headers, encodeBody: "manual" });
+  }
+
   /** The storage for the program. A test puts its own functions around it. */
   storage(storage) {
     return storage;
@@ -124,19 +199,21 @@ export class Switchboard extends DurableObject {
 
   /** The platform calls this, also when no request comes. */
   async alarm() {
-    await this.server.alarm();
+    await this.#during(() => this.server.alarm());
+    this.ctx.waitUntil(this.#renew());
   }
 
   async fetch(request) {
-    const answer = await this.server.fetch(request);
-    this.ctx.waitUntil(this.server.work());
-    return answer;
+    const answer = await this.#during(() => this.server.fetch(request));
+    this.#work();
+    return this.#sending(answer, request.method);
   }
 
   async webSocketMessage(socket, message) {
     // The object sleeps only after the end of this.
-    await this.server.message(this.ctx.getTags(socket)[0], message);
-    this.ctx.waitUntil(this.server.work());
+    const [name] = this.ctx.getTags(socket);
+    await this.#during(() => this.server.message(name, message));
+    this.#work();
   }
 
   webSocketClose(socket, code, reason) {
@@ -153,6 +230,7 @@ export class Switchboard extends DurableObject {
 
   webSocketError(socket) {
     this.server.closed(this.ctx.getTags(socket)[0]);
+    this.ctx.waitUntil(this.#renew());
   }
 }
 

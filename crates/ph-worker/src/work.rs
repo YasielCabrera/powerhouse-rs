@@ -265,6 +265,10 @@ impl Work {
         self.times.working = true;
         self.save().await
     }
+    /// Whether no duty has work that goes on after its pass.
+    pub fn rests(&self) -> bool {
+        !self.times.working
+    }
     /// Run the duties that are due until none is, or until a limit. They run
     /// side by side, so that one which waits for another server holds up no
     /// other. As long as `busy`, a job runs, and duties can become due at its

@@ -269,6 +269,13 @@ impl Server {
             self.rounds().await;
         }
     }
+    /// Whether nothing runs or waits that the end of the program would cut off,
+    /// apart from the calls of the platform and its sockets.
+    pub fn idle(&self) -> bool {
+        let rests = self.work.borrow().as_ref().is_some_and(Work::rests);
+        let busy = self.runtime.reactor().is_busy();
+        rests && !busy && self.bodies.borrow().is_empty() && !self.sockets.waits()
+    }
     async fn rounds(&self) {
         self.more.set(true);
         let Some(mut work) = self.work.take() else {

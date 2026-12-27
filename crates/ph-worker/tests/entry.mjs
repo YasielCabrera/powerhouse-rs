@@ -223,6 +223,14 @@ export class Switchboard extends Base {
       this.ctx.waitUntil(this.server.work());
       return new Response();
     }
+    if (pathname === "/test/grow") {
+      // The program keeps what it once had.
+      const { memory, __wbindgen_malloc, __wbindgen_free } = this.exports;
+      const [parts, size] = [[], 2 ** 20];
+      while (memory.buffer.byteLength < 88 * size)
+        parts.push(__wbindgen_malloc(size, 8));
+      for (const part of parts) __wbindgen_free(part, size, 8);
+    }
     this.begin();
     return super.fetch(request);
   }
