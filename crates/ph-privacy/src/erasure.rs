@@ -763,14 +763,22 @@ impl Duty for Erasure {
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         let mut state = self.state.lock().await;
         let woken = self.woken.swap(false, SeqCst);
-        if state.turn.is_none() {
+        // An index that is far behind does not hold up the requests.
+        if state.turn.is_none() || state.indexes {
             // Changes of documents can come with each edit.
             let interval = Duration::from_millis(self.privacy.options.interval_ms);
             let rest = state.began.map(|at| at.rest(interval));
-            if let Some(rest) = rest.filter(|rest| !woken && !rest.is_zero()) {
-                return Ok(Next::after(rest));
+            let rest = rest.filter(|rest| !woken && !rest.is_zero());
+            match rest {
+                Some(rest) if state.turn.is_none() => return Ok(Next::after(rest)),
+                Some(_) => {}
+                None => {
+                    *state = State {
+                        began: Some(Moment::now()),
+                        ..State::default()
+                    };
+                }
             }
-            state.began = Some(Moment::now());
         }
         let next = self.go_on(&mut state, budget).await;
         if next.is_err() {

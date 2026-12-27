@@ -292,7 +292,13 @@ async fn a_second_host_does_not_start_a_purge_that_outlives_the_lease() -> Resul
 async fn passes_of_one_item_erase_the_same_as_the_loop() -> Result<()> {
     let mut found = vec![];
     for small in [false, true] {
-        let b = Bench::new()?;
+        let mut b = Bench::new()?;
+        // No turn begins because a slow computer needs long for the last one.
+        let options = Options {
+            interval_ms: 3_600_000,
+            ..Options::default()
+        };
+        b.service = Privacy::new(b.host.clone(), Secret::new([b's'; 32])?, options)?;
         let names = ["a", "b", "c", "broken"];
         let mut keys = vec![];
         for name in names {
@@ -301,18 +307,17 @@ async fn passes_of_one_item_erase_the_same_as_the_loop() -> Result<()> {
         b.store.set(&keys[3], Fate::Fails);
         let first = b.request(&[&keys[0], &keys[3]]).await?;
         let second = b.request(&[&keys[1], &keys[2]]).await?;
-        let duty = b.service.duties().remove(0);
         for turn in 0..200 {
             let purges = b.store.purges.load(SeqCst);
             if small {
+                // A new duty does not wait for the interval.
+                let duty = b.service.duties().remove(0);
                 let mut passes = 1;
                 while duty.pass(&Budget::new(1, 1)).await? == Next::Now {
                     passes += 1;
                     ensure!(passes < 50, "it does not end");
                 }
                 ensure!(turn > 0 || passes > 4, "{passes} passes are no small steps");
-                // The next turn begins after the interval.
-                tokio::time::sleep(Duration::from_millis(25)).await;
             } else {
                 b.service.tick().await?;
             }
