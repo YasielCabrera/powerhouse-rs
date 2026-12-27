@@ -34,7 +34,7 @@ async fn a_slow_call_ends_alone_and_a_stuck_process_starts_again() -> Result<()>
     let expected = "@team/probe did not answer in 2 seconds";
     ensure!(slow["message"] == expected, "{slow}");
     ensure!(sibling? == process, "the slow call ended the process");
-    ensure!(server.log().contains(expected), "{}", server.log());
+    server.logged(expected).await?;
 
     // A late transaction does not block the next call.
     let late = refused(&server, "hold", "").await?;
@@ -64,7 +64,7 @@ async fn the_default_limit_names_the_package_before_the_request_ends() -> Result
     let late = refused(&server, "wait", "60000").await?;
     ensure!(late["extensions"]["code"] == "TIMEOUT", "{late}");
     let expected = "@team/probe did not answer in 2.7 seconds";
-    ensure!(server.log().contains(expected), "{}", server.log());
+    server.logged(expected).await?;
     server.stop()
 }
 

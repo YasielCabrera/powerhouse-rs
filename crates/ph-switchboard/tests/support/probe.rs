@@ -135,6 +135,13 @@ impl Server {
     pub fn log(&self) -> String {
         String::from_utf8_lossy(&std::fs::read(&self.log).unwrap_or_default()).into_owned()
     }
+    /// Wait for a text in the log. A client can have its answer before the
+    /// server has written the line about it.
+    #[allow(dead_code)]
+    pub async fn logged(&self, text: &str) -> Result<()> {
+        let written = until("the text is not in the log", || self.log().contains(text)).await;
+        written.with_context(|| format!("{text}: {}", self.log()))
+    }
     pub async fn post(&self, query: &str, headers: &[(&str, &str)]) -> Result<Value> {
         let mut request = reqwest::Client::new()
             .post(format!("{}/graphql", self.url()))

@@ -118,12 +118,9 @@ async fn the_fields_are_small_and_have_no_secrets(server: &Server) -> Result<()>
     for input in ["large", "deep", "circular"] {
         assert_eq!(ask(input).await?.1, json!({"code": "OWN"}), "{input}");
     }
-    ensure!(server.log().contains("more than 16384 characters"));
-    ensure!(server.log().contains("are not JSON"));
-    ensure!(
-        server
-            .log()
-            .contains("the extensions of an error are left out")
-    );
-    Ok(())
+    server.logged("more than 16384 characters").await?;
+    server.logged("are not JSON").await?;
+    server
+        .logged("the extensions of an error are left out")
+        .await
 }
