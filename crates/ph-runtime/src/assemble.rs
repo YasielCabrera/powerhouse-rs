@@ -6,6 +6,7 @@ use crate::{
     management::PackageManager, registry, writer::Writing,
 };
 use anyhow::Result;
+use futures::future::join_all;
 use ph_identity::{Authority, IssuedCredentials, Records};
 use ph_packages::{PackageFiles, PackageLoader, VerifiedPackage};
 use ph_sdk::reactor::SignerTrust;
@@ -161,6 +162,12 @@ impl Config {
             companion,
             loader: _,
         } = models;
+        let packages = packages.into_iter().map(async |package| {
+            let package = Arc::new(package);
+            let prepared = loader.prepare(&package).await;
+            (package, prepared)
+        });
+        let packages = join_all(packages).await;
         let load = move || registry::load(&settings, registry, packages, aside, &loader);
         let mut catalog = ph_rt::spawn_blocking(load).await??;
         catalog.files = files;

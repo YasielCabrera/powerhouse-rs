@@ -3,7 +3,7 @@
 // beside it. The Rust side is src/isolate.rs, and src/companion.rs describes
 // the messages.
 
-const PROTOCOL = "ph-extension-host.1";
+const PROTOCOL = "ph-extension-host.2";
 /** A process without a call ends after this time, and the connection with the
  * last one. Then nothing keeps the container awake. */
 const PAUSE = 10_000;
@@ -152,7 +152,9 @@ export class Companion {
     if (message.op === "read") return this.#read(message);
     const session = this.#sessions.get(message.session);
     if (message.op === "log") session?.sink.log(message.level, message.text);
-    if (message.op === "ended") session?.sink.lost(message.reason);
+    if (message.op !== "ended") return;
+    if (message.away) session?.sink.away(message.reason);
+    else session?.sink.lost(message.reason);
   }
   #farewell() {
     for (const { sink } of [...this.#sessions.values()]) sink.leave();

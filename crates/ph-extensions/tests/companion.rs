@@ -109,7 +109,7 @@ async fn what_the_code_has_started_ends_with_it() -> Result<()> {
     }
 }
 
-struct Never;
+pub struct Never;
 impl Isolates for Never {
     fn open(&self, _: Arc<IsolateCode>, _: IsolateEvents) -> Result<Arc<dyn IsolatePort>> {
         anyhow::bail!("nothing may start here")
@@ -141,7 +141,7 @@ async fn without_a_companion_the_error_names_the_setting() -> Result<()> {
 }
 
 /// A companion that nobody can reach.
-struct Away;
+pub struct Away;
 impl Isolates for Away {
     fn open(&self, _: Arc<IsolateCode>, events: IsolateEvents) -> Result<Arc<dyn IsolatePort>> {
         events.away("no companion: it sleeps");

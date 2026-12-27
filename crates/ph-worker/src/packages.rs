@@ -4,9 +4,10 @@
 use anyhow::{Result, anyhow};
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
 use ph_extensions::{
-    Hosts,
+    Hosts, Output,
     isolate::{
-        Companion, IsolateCode, IsolateEvents, IsolateHost, IsolatePort, Isolates, ModuleKind,
+        Companion, CompanionModels, IsolateCode, IsolateEvents, IsolateHost, IsolatePort, Isolates,
+        ModuleKind,
     },
 };
 use ph_http::{Egress, Url};
@@ -44,6 +45,17 @@ pub fn host(
     store: Arc<dyn Store>,
 ) -> Arc<IsolateHost> {
     IsolateHost::new(platform(loader, &object), companion, store)
+}
+/// Who runs the models that need Node.
+pub fn models(
+    companion: &Companion,
+    store: Arc<dyn Store>,
+    output: Output,
+) -> Option<Arc<CompanionModels>> {
+    let Companion::On(isolates) = companion else {
+        return None;
+    };
+    Some(CompanionModels::new(isolates.clone(), store, output))
 }
 /// `wanted` is the setting, and `loader` is what the deployment has.
 pub fn companion(wanted: bool, loader: Option<Loader>, object: &str) -> Companion {

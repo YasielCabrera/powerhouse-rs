@@ -298,7 +298,7 @@ export class Switchboard extends Base {
       });
     if (pathname === "/test/cases") {
       const suite = new Uint8Array(await request.arrayBuffer());
-      return new Response(this.server.cases(suite));
+      return new Response(await this.server.cases(suite));
     }
     if (pathname === "/test/panic") return this.server.panic();
     if (pathname === "/test/invalidate") {

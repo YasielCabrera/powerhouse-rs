@@ -18,6 +18,8 @@ pub use capture::Capture;
 pub use checks::Starting;
 pub use files::{Folder, PackageFiles, StoredFiles, verify_stored};
 pub use limits::{ModelLimits, PackageLimits};
+mod remote;
+pub use remote::{ModelCompanion, ModelExport, NotYet, Prepared, RemoteModels};
 mod verify;
 pub use manifest::{
     Artifact, Binding, Bundle, ExtensionEntry, MissingPart, ModelPin, PackageManifest, Runs, sha256,
@@ -46,6 +48,8 @@ type Factory = Arc<dyn Fn() -> Result<Vec<Model>> + Send + Sync>;
 pub struct PackageLoader {
     /// Set to None to disallow Node execution.
     pub node: Option<NodeOptions>,
+    /// Runs the models that need Node if `node` is None.
+    pub companion: ModelCompanion,
     /// Set to None to disallow Wasm execution.
     pub wasm: Option<WasmOptions>,
     #[cfg(feature = "quickjs")]
@@ -62,6 +66,7 @@ impl Default for PackageLoader {
     fn default() -> Self {
         Self {
             node: Some(NodeOptions::default()),
+            companion: ModelCompanion::Off,
             wasm: Some(WasmOptions::default()),
             #[cfg(feature = "quickjs")]
             quickjs: Some(ph_model_js::QuickJsOptions::default()),
@@ -105,6 +110,16 @@ impl PackageLoader {
         registry: &mut Registry,
         package: &VerifiedPackage,
     ) -> Result<Vec<InstalledModel>> {
+        self.install_prepared(registry, package, Prepared::default())
+    }
+
+    /// The same with the models that [`PackageLoader::prepare`] found.
+    pub fn install_prepared(
+        &self,
+        registry: &mut Registry,
+        package: &VerifiedPackage,
+        mut prepared: Prepared,
+    ) -> Result<Vec<InstalledModel>> {
         for pin in package.requires() {
             let required = registry.get(&pin.id, pin.version).ok_or_else(|| {
                 ModelError::Unavailable(format!("missing dependency {} v{}", pin.id, pin.version))
@@ -127,8 +142,11 @@ impl PackageLoader {
         package.recheck()?;
         let mut draft = registry.clone();
         let mut installed = Vec::new();
-        for binding in &package.manifest.models {
-            let models = self.bind(package, binding)?;
+        for (index, binding) in package.manifest.models.iter().enumerate() {
+            let models = match prepared.0.remove(&index) {
+                Some(models) => models,
+                None => self.bind(package, binding)?,
+            };
             let actual = models
                 .iter()
                 .map(ModelPin::new)
@@ -185,8 +203,9 @@ impl PackageLoader {
                     .clone()
                     .ok_or_else(|| {
                         ModelError::Unavailable(format!(
-                            "the models of the package {} need Node, and this server runs without it. Bundle them for QuickJS with `ph-rs package bundle --models`",
-                            package.name
+                            "the models of the package {} need Node, and this server runs without it. {}",
+                            package.name,
+                            self.companion.advice()
                         ))
                     })?;
                 limits.node(&mut node);

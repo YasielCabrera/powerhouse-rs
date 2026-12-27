@@ -50,7 +50,7 @@ use tokio::{
 };
 
 /// The version of the messages, as the subprotocol of the WebSocket.
-pub const PROTOCOL: &str = "ph-extension-host.1";
+pub const PROTOCOL: &str = "ph-extension-host.2";
 /// A message has a file or a line, and these have limits of their own.
 const MESSAGE: usize = 32 * 1024 * 1024;
 /// A server that is gone without a word loses its processes after three of
@@ -286,6 +286,8 @@ enum Report<'a> {
     Ended {
         session: u64,
         reason: &'a str,
+        /// The code of the package is not the reason.
+        away: bool,
     },
 }
 impl Report<'_> {
@@ -353,6 +355,7 @@ async fn serve(host: &Arc<Host>, socket: WebSocket, stop: &CancellationToken) {
                     let ended = Report::Ended {
                         session: start.session,
                         reason: "the companion stops, so try it again",
+                        away: true,
                     };
                     out.send(ended.message()).await?;
                 }
@@ -374,6 +377,7 @@ async fn serve(host: &Arc<Host>, socket: WebSocket, stop: &CancellationToken) {
                             let ended = Report::Ended {
                                 session,
                                 reason: &reason,
+                                away: false,
                             };
                             let _ = out.send(ended.message()).await;
                         }

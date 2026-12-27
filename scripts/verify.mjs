@@ -637,6 +637,7 @@ if (cell) {
     ["Host of the Worker", "host"],
     ["Packages of the Worker", "packages"],
     ["Companion of the Worker", "companion", "--no-build"],
+    ["Models that need Node", "node-models", ...built],
     ["Container of the Worker", "container"],
     ["Uploads of packages", "uploads", ...built],
     ["Files of the Worker", "files"],

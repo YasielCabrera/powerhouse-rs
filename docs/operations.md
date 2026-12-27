@@ -1222,7 +1222,7 @@ An invalid value stops startup.
 
 ### Run code that needs Node beside a Worker
 
-A native server starts Node itself and needs nothing of this. A server [in a Worker](worker.md#code-that-needs-node) cannot, so it gives such code and the host plugins to the program `ph-extension-host`.
+A native server starts Node itself and needs nothing of this. A server [in a Worker](worker.md#code-that-needs-node) cannot, so it gives such code, [models that need Node](worker.md#models-that-need-node) and the host plugins to the program `ph-extension-host`.
 
 **On Cloudflare**, the program runs in a container. No image is published, so build it from a checkout of this repository with the version of your server. Then make the project with it:
 
@@ -1261,6 +1261,14 @@ For a project that you have already:
 4. Write `companion/Dockerfile` with the line `FROM powerhouse-companion`.
 
 For a new version of the server, also build the image again. `ph-rs cloud deploy` stops if a part is missing, and names it.
+
+A model needs nothing more than another part of a package. `ph-rs install` and `ph-rs package bundle` try QuickJS first, and [write a file for Node](packages.md#the-archive-of-a-package) if the models cannot run there:
+
+```sh
+ph-rs install @team/boards --url https://docs.example.org --server-token-env SERVER_TOKEN
+```
+
+**While the program is away, the edits of documents with these models wait in the database**, and the log says so. Nothing is lost, and nobody has to send them again. If you want to remove the companion, first install a version of the package that runs in QuickJS. Otherwise its documents are read-only after the next start.
 
 **On your own computer**, the program needs Node 24 in its `PATH`, and one server:
 

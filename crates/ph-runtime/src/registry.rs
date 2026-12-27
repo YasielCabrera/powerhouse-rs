@@ -1,7 +1,9 @@
 use super::Config;
 use anyhow::{Context, Result, anyhow};
 use ph_model::{Model, Registry};
-use ph_packages::{PackageFiles, PackageLoader, Starting, VerifiedPackage, verify_to_start};
+use ph_packages::{
+    NotYet, PackageFiles, PackageLoader, Prepared, Starting, VerifiedPackage, verify_to_start,
+};
 use ph_sdk::{ModelReport, reactor::ReadOnlyModel};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,6 +22,8 @@ pub struct Catalog {
     pub starting: Vec<Starting>,
     /// The packages that this start runs without.
     pub aside: Vec<Aside>,
+    /// The ones of them that the host brought, and that another try can start.
+    pub later: Packages,
     /// A package that cannot start joins `aside`, and is not an error.
     pub lenient: bool,
     /// Where the server keeps uploaded packages. See [`crate::Models`].
@@ -36,7 +40,11 @@ pub struct Aside {
 impl std::fmt::Display for Aside {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { package, reason } = self;
-        write!(f, "the package {package} is set aside: {reason:#}")
+        write!(f, "the package {package} is set aside: {reason:#}")?;
+        match reason.is::<NotYet>() {
+            true => f.write_str(". The server tries it again"),
+            false => Ok(()),
+        }
     }
 }
 /// Resolve dependencies from approved manifests only. Once an implementation
@@ -48,12 +56,14 @@ pub fn load_packages(
 ) -> Result<Catalog> {
     load(config, registry, vec![], None, loader)
 }
+/// A package, and the models that another computer runs for it.
+pub(crate) type Ready = (Arc<VerifiedPackage>, Result<Prepared>);
 /// `packages` are the ones that the host has read already. A package that does
 /// not fit is an error, or joins `aside` if the host has this list.
 pub(crate) fn load(
     config: &Config,
     mut registry: Registry,
-    mut packages: Vec<VerifiedPackage>,
+    mut packages: Vec<Ready>,
     mut aside: Option<Vec<Aside>>,
     loader: &PackageLoader,
 ) -> Result<Catalog> {
@@ -75,9 +85,9 @@ pub(crate) fn load(
         let (package, checked) = verify_to_start(path)
             .with_context(|| format!("could not approve {}", path.display()))?;
         starting.push(checked);
-        packages.push(package);
+        packages.push((Arc::new(package), Ok(Prepared::default())));
     }
-    for package in packages {
+    for (package, prepared) in packages {
         let name = package.name.clone();
         if remaining.contains_key(&name) {
             refuse(
@@ -89,7 +99,7 @@ pub(crate) fn load(
         for pin in package.models() {
             owned.insert(pin.id.clone());
         }
-        remaining.insert(name, package);
+        remaining.insert(name, (package, prepared));
     }
     let mut defaults = vec![];
     if config.system_models {
@@ -115,14 +125,19 @@ pub(crate) fn load(
         }
     }
     let mut packages = vec![];
+    let mut later = vec![];
     while !remaining.is_empty() {
-        let next = remaining.iter().find(|(_, p)| {
+        let next = remaining.iter().find(|(_, (p, _))| {
             p.requires()
                 .iter()
                 .all(|m| registry.get(&m.id, m.version).is_some())
         });
         let Some(key) = next.map(|(name, _)| name.clone()) else {
-            for name in remaining.keys() {
+            for (name, (package, _)) in &remaining {
+                // It can need the models of one that comes later.
+                if !later.is_empty() {
+                    later.push(package.clone());
+                }
                 let names = remaining.keys();
                 refuse(
                     name,
@@ -131,11 +146,19 @@ pub(crate) fn load(
             }
             break;
         };
-        let package = remaining.remove(&key).unwrap();
-        // The registry stays as it was after an error.
-        match loader.install_verified(&mut registry, &package) {
-            Ok(_) => packages.push(Arc::new(package)),
-            Err(error) => refuse(&key, error.into())?,
+        let (package, prepared) = remaining.remove(&key).unwrap();
+        let installed = prepared.and_then(|prepared| {
+            // The registry stays as it was after an error.
+            Ok(loader.install_prepared(&mut registry, &package, prepared)?)
+        });
+        match installed {
+            Ok(_) => packages.push(package),
+            Err(error) => {
+                if error.is::<NotYet>() {
+                    later.push(package);
+                }
+                refuse(&key, error)?;
+            }
         }
     }
     if config.system_models {
@@ -159,6 +182,7 @@ pub(crate) fn load(
         starting,
         lenient: aside.is_some(),
         aside: aside.unwrap_or_default(),
+        later,
         files: None,
         companion: false,
     })

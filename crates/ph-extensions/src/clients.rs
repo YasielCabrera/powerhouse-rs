@@ -283,10 +283,15 @@ pub(crate) async fn service(
                 "unsupported model method"
             );
             payload["index"] = json!(0);
-            Ok(serde_json::from_slice(&ph_sdk::model::wasm::exchange(
-                Ok(std::slice::from_ref(model)),
-                &serde_json::to_vec(&payload)?,
-            ))?)
+            let payload = serde_json::to_vec(&payload)?;
+            let model = model.clone();
+            ctx.compute(move || {
+                Ok(serde_json::from_slice(&ph_sdk::model::wasm::exchange(
+                    Ok(std::slice::from_ref(&model)),
+                    &payload,
+                ))?)
+            })
+            .await
         }
         "get" => Ok(select(ctx.read_document(&key(args)?, None).await?, view)),
         "getMany" => {

@@ -142,9 +142,9 @@ impl PackageManifest {
     /// must still look for itself when it starts the code.
     pub fn needs_node(&self, companion: bool) -> Vec<String> {
         let models = self.models.iter().filter_map(|binding| match binding {
-            Binding::Node { path, .. } => Some(format!(
-                "the models in {path} need Node. Bundle them for QuickJS with `ph-rs package bundle --models`"
-            )),
+            Binding::Node { path, .. } if !companion => {
+                Some(format!("the models in {path} need Node"))
+            }
             _ => None,
         });
         let entries = self.extensions.iter().filter_map(|entry| {
@@ -160,5 +160,21 @@ impl PackageManifest {
                 .then(|| format!("{part} needs Node ({})", bundle.node.join(", ")))
         });
         models.chain(entries).collect()
+    }
+    /// What a person can do about [`PackageManifest::needs_node`] without a
+    /// companion. None if nothing helps.
+    pub fn node_advice(&self) -> Option<String> {
+        if !self.needs_node(true).is_empty() {
+            return None;
+        }
+        let companion = "Set extensions.companion to true, and a companion with Node runs this";
+        let models = self.models.iter();
+        let bundle = models
+            .into_iter()
+            .any(|binding| matches!(binding, Binding::Node { .. }));
+        Some(match bundle {
+            true => format!("{companion}. {}", crate::remote::BUNDLE),
+            false => companion.into(),
+        })
     }
 }

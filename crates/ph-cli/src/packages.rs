@@ -454,6 +454,13 @@ impl Archive {
                 "warning: a server without Node refuses this archive{unless}, because {reason}"
             );
         }
+        if let Some(advice) = package
+            .manifest()
+            .node_advice()
+            .filter(|_| !needs_node.is_empty())
+        {
+            eprintln!("{advice}");
+        }
         Ok(json!({
             "name": package.name,
             "version": self.version,
