@@ -29,7 +29,7 @@ use futures::{
 };
 use js_sys::{Array, JsString, Uint8Array};
 use ph_api::{
-    Api, Identity, Response as Answer,
+    Api, Full, Identity, Place, Response as Answer, Room,
     socket::{Close, Connection, Events, INIT_TIME, Output, Running, Session},
 };
 use ph_rt::{
@@ -79,9 +79,11 @@ fn locked<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What a client sent, and its place in the memory.
+type Message = (Vec<u8>, Place);
 /// A connection, for the calls of the platform.
 struct Line {
-    input: mpsc::UnboundedSender<Vec<u8>>,
+    input: mpsc::UnboundedSender<Message>,
     /// The bytes of the messages that wait.
     waiting: Arc<AtomicUsize>,
     /// Whether work runs that must not be cut off.
@@ -93,14 +95,14 @@ struct Line {
 }
 /// The same connection, for its task.
 struct Ear {
-    input: mpsc::UnboundedReceiver<Vec<u8>>,
+    input: mpsc::UnboundedReceiver<Message>,
     waiting: Arc<AtomicUsize>,
     busy: watch::Sender<bool>,
     end: oneshot::Receiver<Option<Close>>,
     _place: OwnedSemaphorePermit,
 }
 enum Heard {
-    Message(Vec<u8>),
+    Message(Message),
     End(Option<Close>),
 }
 impl Ear {
@@ -110,7 +112,7 @@ impl Ear {
             biased;
             end = &mut self.end => Heard::End(end.ok().flatten()),
             Some(message) = self.input.recv(), if messages => {
-                self.waiting.fetch_sub(message.len(), Relaxed);
+                self.waiting.fetch_sub(message.0.len(), Relaxed);
                 Heard::Message(message)
             }
         }
@@ -158,6 +160,8 @@ pub struct Sockets {
     pub api: Api,
     host: Arc<SendWrapper<Host>>,
     table: Arc<Table>,
+    /// The memory for the messages of all connections and for the requests.
+    room: Room,
     /// One for each connection.
     places: Arc<Semaphore>,
     lines: Mutex<HashMap<String, Line>>,
@@ -182,7 +186,9 @@ impl Sockets {
         let given: Vec<(String, Socket)> = given.collect();
         let names: Vec<_> = given.iter().map(|(name, _)| name.as_str()).collect();
         let places = api.host.limits.max_streams();
+        let large = api.host.large.as_ref();
         let sockets = Arc::new(Self {
+            room: large.map(|large| large.room.clone()).unwrap_or_default(),
             table: Arc::new(Table::open(store, &names)?),
             places: Arc::new(Semaphore::new(places)),
             lines: Mutex::default(),
@@ -259,6 +265,10 @@ impl Sockets {
     /// A place for one more connection.
     pub fn place(&self) -> Option<OwnedSemaphorePermit> {
         self.places.clone().try_acquire_owned().ok()
+    }
+    /// Whether the Worker in front still has to open an event stream.
+    pub fn waits(&self) -> bool {
+        !locked(&self.tickets).is_empty()
     }
     pub fn count(&self) -> usize {
         locked(&self.lines).len()
@@ -385,9 +395,16 @@ impl Sockets {
             if message.len() + waiting > largest {
                 return refuse(line, Close::new(1013, "too many messages wait"));
             }
+            let place = match self.room.place(&message) {
+                Ok(place) => place,
+                Err(full) => {
+                    let code = if full == Full::Busy { 1013 } else { 1009 };
+                    return refuse(line, Close::new(code, full.to_string()));
+                }
+            };
             line.waiting.fetch_add(message.len(), Relaxed);
             line.busy.send_replace(true);
-            let _ = line.input.send(message);
+            let _ = line.input.send((message, place));
             line.busy.subscribe()
         };
         // An error means that the connection ended.
@@ -423,7 +440,7 @@ impl Sockets {
             tokio::select! {
                 biased;
                 heard = ear.hear(true) => match heard {
-                    Heard::Message(message) => {
+                    Heard::Message((message, _)) => {
                         slow = message == b"slow";
                         late = OptionFuture::from(slow.then(|| Box::pin(sleep(SLOW))));
                     }
@@ -449,10 +466,14 @@ impl Sockets {
         let mut init = OptionFuture::from(waits.then(|| sleep(INIT_TIME)));
         let close = loop {
             ear.is_busy(talk.session.is_checking() || !talk.unkept.is_empty());
+            let mut place = Place::default();
             let outputs = tokio::select! {
                 biased;
                 heard = ear.hear(!talk.session.is_checking()) => match heard {
-                    Heard::Message(message) => talk.session.receive(&message),
+                    Heard::Message((message, its)) => {
+                        place = its;
+                        talk.session.receive(&message)
+                    }
                     Heard::End(close) => break close,
                 },
                 Some(()) = &mut init, if !talk.session.is_ready() => {
@@ -479,7 +500,7 @@ impl Sockets {
                         started = true;
                     }
                     Output::Open { key, request } => {
-                        for refused in talk.begin(key, *request) {
+                        for refused in talk.begin(key, *request, std::mem::take(&mut place)) {
                             if let Output::Text(text) = refused {
                                 frames.push(text);
                             }
@@ -583,9 +604,13 @@ struct Talk {
 }
 impl Talk {
     /// Run an operation. The answer is there only if the server refuses it.
-    fn begin(&mut self, key: u64, mut request: ph_api::Request) -> Vec<Output> {
+    fn begin(&mut self, key: u64, mut request: ph_api::Request, place: Place) -> Vec<Output> {
         let holds = self.connection.holds_state(&mut request);
         let message = self.session.take_message(key);
+        if message.is_none() {
+            // It is no subscription, so it ends soon and then gives this back.
+            request = request.data(place);
+        }
         let kept = match message.filter(|_| !holds) {
             Some(message) => self.kept.put(key as i64, message),
             None => {

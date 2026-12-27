@@ -57,6 +57,7 @@ pub use engine::{
 };
 pub use headers::Headers;
 pub use http::large::{Bodies, Large, Moves, StoredBody};
+pub use http::room::{Full, Place, Room, Ticket};
 #[cfg(feature = "native")]
 pub use http::server::{Server, Waiting, serve, serve_metrics, serve_router, serve_with};
 pub use http::{

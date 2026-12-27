@@ -84,6 +84,10 @@ impl Server {
         host.sync = host.sync.with_max_push(limits.max_push_operations);
         host.limits = Arc::new(limits);
         let router = router(Api::new(host.clone())?);
+        let router = match host.large.as_ref().map(|large| large.room.clone()) {
+            Some(room) => with_room(router, room),
+            None => router,
+        };
         let server = Self {
             host,
             router,
@@ -143,6 +147,12 @@ impl Server {
     }
 }
 
+fn with_room(router: Router, room: ph_api::Room) -> Router {
+    router.layer(axum::middleware::from_fn(move |request, next| {
+        let room = room.clone();
+        async move { room.answer(request, next).await }
+    }))
+}
 async fn log(client: &Client, key: &DocumentKey) -> Result<Vec<Row>> {
     client.read().operations(key, &Default::default()).await
 }
@@ -588,6 +598,149 @@ async fn few_large_bodies_are_stored_at_once() -> Result<()> {
     }
     while server.stored.open.load(SeqCst) > 0 {
         tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+/// Each value needs much more memory than its text.
+#[tokio::test]
+async fn a_push_can_have_only_so_many_values_in_one_operation() -> Result<()> {
+    let hub = Client::new(common::memory(ph_examples::registry()?)?);
+    let drive = hub.create_named(ph_examples::DRIVE, "Hub").await?;
+    let server = Server::with(&log(&hub, &drive.key()).await?, Some(4 << 20)).await?;
+    let push = |count: usize, goal: usize, values: usize| {
+        let input = json!({"goal": "x".repeat(goal), "more": vec![1; values]});
+        let time = "2026-01-01T00:00:00.000Z";
+        let row = |n: usize| {
+            let action = json!({"id": format!("a{n}"), "type": "SET_GOAL", "scope": "global",
+                "timestampUtcMs": time, "input": input});
+            let action: ph_wire::Action = serde_json::from_value(action).expect("an action");
+            let id = action.operation_id(&DocumentKey::new("d", "main"));
+            json!({"operation": {"index": n, "skip": 0, "hash": "", "id": id, "timestampUtcMs": time, "action": action},
+                "context": {"documentId": "d", "documentType": "lab/sprint", "scope": "global", "branch": "main", "ordinal": n + 1}})
+        };
+        let rows: Vec<_> = (0..count).map(row).collect();
+        let envelopes =
+            json!([{"type": "OPERATIONS", "channelMeta": {"id": CHANNEL}, "operations": rows}]);
+        let body = json!({"query": PUSH, "variables": {"envelopes": envelopes}});
+        body.to_string().into_bytes()
+    };
+    let (status, body) = server.ask(push(1, 1 << 20, 200_000)).await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let text = body["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(text.contains("needs too much memory"), "{text}");
+    let (status, body) = server.ask(push(1, 1 << 20, 20_000)).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Many operations can have more values together, also in a push that is
+    // small enough to stay in the memory otherwise.
+    let stored = server.stored.opened.load(SeqCst);
+    for (values, more) in [(100, 0), (1000, 1)] {
+        let body = push(400, 10, values);
+        assert!(body.len() < 1 << 20);
+        let (status, body) = server.ask(body).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["pushSyncEnvelopes"], true, "{body}");
+        assert_eq!(server.stored.opened.load(SeqCst), stored + more);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_sends_nothing_gives_its_room_to_others() -> Result<()> {
+    let reactor = common::memory(ph_examples::registry()?)?;
+    let api = Api::new(Host::open(reactor))?;
+    let router = with_room(router(api), ph_api::Room::default());
+    let body = json!({"query": "{ __typename }", "variables": {"more": "x".repeat(7 << 19)}});
+    let body = body.to_string().into_bytes();
+    let ask = |body: Body| {
+        let request = Request::post("/graphql").header(header::CONTENT_TYPE, "application/json");
+        let request = request.body(body).expect("a request");
+        router.clone().oneshot(request)
+    };
+    let (word, go) = tokio::sync::oneshot::channel();
+    let slow = tokio::spawn(ask(slow([body.clone(), vec![b' '; 4 << 20]].concat(), go)));
+    let time = std::time::Duration::from_secs;
+    tokio::time::sleep(time(9)).await;
+    let status = ask(body.clone().into()).await?.status();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    tokio::time::sleep(time(2)).await;
+    // Its answer still waits, because it can go on sending.
+    assert!(!slow.is_finished());
+    let status = ask(body.into()).await?.status();
+    assert_eq!(status, StatusCode::OK);
+    drop(word);
+    // A sync client then tries again.
+    assert_eq!(slow.await??.status(), StatusCode::GATEWAY_TIMEOUT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_that_finds_no_room_can_come_later() -> Result<()> {
+    let reactor = common::memory(ph_examples::registry()?)?;
+    let id = {
+        let client = Client::new(reactor.clone());
+        client
+            .create_named(ph_examples::SPRINT, "A")
+            .await?
+            .header
+            .id
+    };
+    let room = ph_api::Room::default();
+    let router = with_room(router(Api::new(Host::open(reactor.clone()))?), room);
+    let ask = |path: &str, body: Body| {
+        let request = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "text/event-stream, application/json");
+        router
+            .clone()
+            .oneshot(request.body(body).expect("a request"))
+    };
+    let query = |more: Value| {
+        let body = json!({"query": "{ __typename }", "variables": {"more": more}});
+        body.to_string().into_bytes()
+    };
+    let large = || query(json!("x".repeat(3 << 20)));
+    let read = async |answer: axum::response::Response| -> Result<(u16, Value)> {
+        let status = answer.status().as_u16();
+        let body = to_bytes(answer.into_body(), usize::MAX).await?;
+        Ok((status, serde_json::from_slice(&body)?))
+    };
+    let code = |body: &Value| body["errors"][0]["extensions"]["code"].clone();
+
+    // The half of one body and then a whole one do not leave room for a third.
+    let (word, go) = tokio::sync::oneshot::channel();
+    let mut first = Box::pin(ask("/graphql", slow(large(), go)));
+    assert!(futures::poll!(&mut first).is_pending());
+    let edit = "mutation ($id: String!, $actions: [JSONObject!]!) { mutateDocument(documentIdentifier: $id, actions: $actions) { id } }";
+    let edit = json!({"query": edit, "variables": {"id": id, "more": "x".repeat(3 << 20), "actions": [
+        {"type": "RENAME_SPRINT", "scope": "global", "input": {"name": "B"}}]}});
+    // Nobody reads this answer yet, so its mutation waits and keeps its place.
+    let events = ask("/graphql/stream", Body::from(edit.to_string())).await?;
+    assert_eq!(events.status(), StatusCode::OK);
+    let answer = ask("/graphql", Body::from(large())).await?;
+    assert!(answer.headers().contains_key(header::RETRY_AFTER));
+    let (status, body) = read(answer).await?;
+    assert_eq!((status, code(&body)), (503, json!("SERVER_BUSY")), "{body}");
+    // A small one always has room.
+    let (status, _) = read(ask("/graphql", Body::from(query(json!(1)))).await?).await?;
+    assert_eq!(status, 200);
+
+    let events = to_bytes(events.into_body(), usize::MAX).await?;
+    let events = String::from_utf8(events.to_vec())?;
+    assert!(events.contains("event: complete"), "{events}");
+    let _ = word.send(());
+    let (status, body) = read(first.await?).await?;
+    assert_eq!(status, 200, "{body}");
+    let (status, _) = read(ask("/graphql", Body::from(large())).await?).await?;
+    assert_eq!(status, 200);
+
+    // This one can never have room, so the client must not try again.
+    let many = query(json!(vec![1; 300_000]));
+    for path in ["/graphql", "/graphql/stream"] {
+        let answer = ask(path, Body::from(many.clone())).await?;
+        assert!(!answer.headers().contains_key(header::RETRY_AFTER));
+        let (status, body) = read(answer).await?;
+        assert_eq!((status, code(&body)), (413, json!("PAYLOAD_TOO_LARGE")));
     }
     Ok(())
 }
