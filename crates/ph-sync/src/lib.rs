@@ -114,6 +114,7 @@ pub struct SyncManager {
     tally: Arc<tally::Tally>,
     forget_after: std::time::Duration,
     health: Arc<std::sync::Mutex<BTreeMap<String, Health>>>,
+    sessions: Arc<std::sync::Mutex<BTreeMap<String, requester::Session>>>,
     page_size: usize,
     max_buffered: usize,
     max_push: usize,
@@ -152,6 +153,7 @@ impl SyncManager {
             tally: Arc::default(),
             forget_after: std::time::Duration::from_secs(600),
             health: Arc::default(),
+            sessions: Arc::default(),
             page_size: 128,
             // Every poll writes the queue again. The rest stays in the log.
             max_buffered: 1024,
