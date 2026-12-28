@@ -23,7 +23,7 @@ pub use repair::Repair;
 mod requester;
 mod responder;
 mod retention;
-pub use retention::Silence;
+pub use retention::{Round, Silence, Swept};
 mod state;
 mod status;
 mod tally;

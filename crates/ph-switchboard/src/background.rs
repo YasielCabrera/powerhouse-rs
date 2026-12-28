@@ -8,7 +8,7 @@ use ph_rt::{
     time::SystemTime,
 };
 use ph_runtime::{DriveLink, Peer, PeerSession};
-use ph_sync::{Silence, SyncManager, Transport};
+use ph_sync::{Round, Silence, SyncManager, Transport};
 use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -98,8 +98,8 @@ pub(crate) struct Silent {
     pub grace: Duration,
     /// It knows which erasures did not end.
     pub privacy: Option<ph_privacy::Privacy>,
-    /// The last channel of this round. A new start begins again.
-    pub place: tokio::sync::Mutex<Option<String>>,
+    /// The place in this round. A new start begins again.
+    pub place: tokio::sync::Mutex<Option<Round>>,
 }
 /// The pause between two rounds.
 const ROUND: Duration = Duration::from_secs(24 * 60 * 60);
@@ -122,12 +122,11 @@ impl Duty for Silent {
         loop {
             let rows = budget.page(128);
             let page = self.sync.forget_silent_page(&silence, &mut place, rows);
-            if page.await?.is_none() {
-                *place = None;
+            let Some(page) = page.await? else {
                 return Ok(Next::after(ROUND));
-            }
+            };
             budget.item();
-            budget.rows(rows as usize);
+            budget.rows(page.rows);
             if budget.spent() {
                 return Ok(Next::Now);
             }

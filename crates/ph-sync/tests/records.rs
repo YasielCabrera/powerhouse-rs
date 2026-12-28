@@ -1,5 +1,5 @@
 //! What the store has of a channel, and what the log gives again.
-use crate::watched::Watched;
+use crate::watched::{Pause, Watched};
 use anyhow::Result;
 use ph_reactor::{MemoryStore, Store};
 use ph_sdk::{Action, Client, DocumentKey, Propagation, Reactor, Subject};
@@ -349,7 +349,7 @@ fn silence() -> Silence {
 async fn pass(server: &SyncManager, silence: &Silence) -> Result<usize> {
     let (mut count, mut after) = (0, None);
     while let Some(removed) = server.forget_silent_page(silence, &mut after, 2).await? {
-        count += removed;
+        count += removed.removed;
     }
     Ok(count)
 }
@@ -453,6 +453,8 @@ async fn a_silent_channel_with_something_to_do_stays() -> Result<()> {
     host.delete(&file, Propagation::Orphan).await?;
     assert_eq!(server.delete_pending(&id).await?.len(), 1);
     assert_eq!(sweep(&server).await?, 0);
+    age(&store, 250).await?;
+    assert_eq!(sweep(&server).await?, 0);
     let all = ph_reactor::PurgeOptions::default();
     host.reactor().purge_with(&id, all).await?;
     assert_eq!(server.marker_pending(&id).await?.len(), 1);
@@ -471,6 +473,143 @@ async fn a_silent_channel_with_something_to_do_stays() -> Result<()> {
     assert_eq!(pass(&server, &silence).await?, 0);
     silence.erasing.clear();
     assert_eq!(pass(&server, &silence).await?, 1);
+    Ok(())
+}
+
+/// The deletion that a client did not hear of keeps its channel for four times
+/// the age, and an erasure that did not end still keeps it then.
+#[tokio::test]
+async fn a_deletion_keeps_a_silent_channel_for_a_year() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let file = add(&host, &drive, "File").await?;
+    let mut laptop = Laptop::open(&server, &drive).await?;
+    while laptop.poll(&server).await? {}
+    host.delete(&file, Propagation::Orphan).await?;
+    age(&store, 359).await?;
+    assert_eq!(sweep(&server).await?, 0);
+    age(&store, 2).await?;
+    yesterday(&server).await?;
+    let mut silence = silence();
+    silence.erasing.insert(file.document_id);
+    assert_eq!(pass(&server, &silence).await?, 0);
+    silence.erasing.clear();
+    assert_eq!(pass(&server, &silence).await?, 1);
+    Ok(())
+}
+
+/// A page reads the heads of the documents that each client has.
+#[tokio::test]
+async fn a_page_ends_after_enough_documents() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    for n in 0..10 {
+        add(&host, &drive, &format!("File {n}")).await?;
+    }
+    for n in 0..6 {
+        let (_, sync) = node(Arc::new(MemoryStore::default()))?;
+        let remote = Remote::drive(&format!("laptop-{n}"), &drive.document_id);
+        sync.sync(&remote, &server.peer(Subject::default()), TIME)
+            .await?;
+    }
+    age(&store, 100).await?;
+    yesterday(&server).await?;
+    let (mut place, mut pages) = (None, vec![]);
+    while let Some(page) = server
+        .forget_silent_page(&silence(), &mut place, 20)
+        .await?
+    {
+        pages.push((page.removed, page.rows));
+    }
+    // Two clients with 11 documents each, and the channels that are left.
+    assert_eq!(pages, [(2, 22 + 6), (2, 22 + 4), (2, 22 + 2)]);
+    Ok(())
+}
+
+/// The clock jumps after the first page.
+#[tokio::test]
+async fn a_round_keeps_its_time() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let peer = server.peer(Subject::default());
+    for n in 0..2 {
+        let (_, sync) = node(Arc::new(MemoryStore::default()))?;
+        let remote = Remote::drive(&format!("laptop-{n}"), &drive.document_id);
+        sync.sync(&remote, &peer, TIME).await?;
+    }
+    yesterday(&server).await?;
+    let mut place = None;
+    // A moment is enough for this age.
+    let silence = Silence {
+        age: Duration::from_millis(1),
+        ..silence()
+    };
+    let remote = Remote::drive("laptop-1", &drive.document_id);
+    server.forget_silent_page(&silence, &mut place, 1).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let (_, sync) = node(Arc::new(MemoryStore::default()))?;
+    sync.sync(&remote, &peer, TIME).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let page = server.forget_silent_page(&silence, &mut place, 1).await?;
+    assert_eq!(page.map(|page| page.removed), Some(0));
+    Ok(())
+}
+
+/// The client registers and pushes at another server while this one removes
+/// the rest of the old channel.
+#[tokio::test]
+async fn the_records_of_a_new_channel_stay_while_the_old_one_goes() -> Result<()> {
+    let watched = Watched::new(Arc::new(MemoryStore::default()));
+    let store: Arc<dyn Store> = watched.clone();
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let put = async |name: &str| {
+        let mut batch = Commit::default();
+        for namespace in REST {
+            batch.put(namespace, format!("{KEY}\n{name}"), json!(true));
+        }
+        store.commit(batch).await
+    };
+    let other = restart(&store, &server)?;
+    for registers in [false, true] {
+        if !registers {
+            Laptop::open(&server, &drive).await?;
+        }
+        put("old").await?;
+        let pause = Pause {
+            namespace: "sync.quarantine",
+            read: Default::default(),
+            resume: Default::default(),
+        };
+        *watched.pause.lock().unwrap() = Some(pause.clone());
+        let work = async {
+            match registers {
+                true => Laptop::open(&server, &drive).await.map(drop),
+                false => server.remove(Role::Serve, ID).await,
+            }
+        };
+        let rival = async {
+            pause.read.notified().await;
+            Laptop::open(&other, &drive).await?;
+            put("new").await?;
+            pause.resume.notify_one();
+            anyhow::Ok(())
+        };
+        let (done, second) = tokio::join!(work, rival);
+        second?;
+        // Only servers that share a store begin again.
+        assert_eq!(done.is_err(), registers);
+        for namespace in REST {
+            let left = store.scan(namespace, "", None, 9).await?;
+            let left: Vec<_> = left.into_iter().map(|entry| entry.key).collect();
+            assert_eq!(left, [format!("{KEY}\nnew")], "{namespace}");
+        }
+        server.remove(Role::Serve, ID).await?;
+        assert!(store.scan(SWEEP, "removed:", None, 1).await?.is_empty());
+    }
     Ok(())
 }
 

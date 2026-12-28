@@ -2,7 +2,7 @@
 //! its own, so the other documents of the channel continue. The rows stay in
 //! the order in which they arrived. Those of the dead letter come first.
 use crate::{
-    Channel, DeadLetter, HASH_MISMATCH, ProgressReceipt, Role, Row, SyncManager,
+    Channel, DeadLetter, HASH_MISMATCH, ProgressReceipt, Role, Row, STATE, SyncManager,
     received::{pack, unpack},
 };
 use anyhow::{Context, Result};
@@ -516,6 +516,17 @@ impl SyncManager {
             .await
     }
     pub(crate) async fn clear(&self, table: &str, prefix: &str, page: u32) -> Result<()> {
+        self.clear_while(table, prefix, page, None).await
+    }
+    /// Delete these records only while the state of this channel is at this
+    /// revision.
+    pub(crate) async fn clear_while(
+        &self,
+        table: &str,
+        prefix: &str,
+        page: u32,
+        channel: Option<(&str, u64)>,
+    ) -> Result<()> {
         loop {
             let store = self.reactor.store();
             let entries = store.scan(table, prefix, None, page).await?;
@@ -525,6 +536,9 @@ impl SyncManager {
             let mut batch = Commit::default();
             for entry in entries {
                 batch.delete(table, entry.key);
+            }
+            if let Some((key, revision)) = channel {
+                batch.guard(STATE, key, revision);
             }
             store.commit(batch).await?;
         }
