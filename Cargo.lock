@@ -6021,7 +6021,6 @@ dependencies = [
 name = "ph-model-js"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "dunce",
  "ph-model",
  "ph-quickjs",

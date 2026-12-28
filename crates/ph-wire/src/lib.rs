@@ -298,9 +298,22 @@ pub fn timestamp() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// The end of a day can be hour 24, as in JavaScript.
 pub fn parse_millis(s: &str) -> Result<i64> {
-    let instant = chrono::DateTime::parse_from_rfc3339(s).context("invalid operation time")?;
-    Ok(instant.timestamp_millis())
+    let parse = chrono::DateTime::parse_from_rfc3339;
+    let instant = parse(s).or_else(|error| {
+        let Some((day, rest)) = s.split_once("T24:00:00") else {
+            return Err(error);
+        };
+        let start = parse(&format!("{day}T00:00:00{rest}"))?;
+        match start.timestamp_subsec_nanos() {
+            0 => Ok(start + chrono::Duration::days(1)),
+            _ => Err(error),
+        }
+    });
+    Ok(instant
+        .context("invalid operation time")?
+        .timestamp_millis())
 }
 
 /// Whether a new operation can have this time: UTC with a `Z`, and with or
@@ -407,7 +420,7 @@ impl Action {
         validate_name(&self.id)?;
         validate_name(&self.kind)?;
         validate_name(&self.scope)?;
-        parse_millis(&self.timestamp_utc_ms)?;
+        check_time(&self.timestamp_utc_ms)?;
         ensure!(!self.input.is_null(), "missing action input");
         if self.scope == DOCUMENT {
             for member in ["documentId", "sourceId", "targetId"] {
@@ -480,9 +493,19 @@ impl Operation {
             self.id == self.action.operation_id(key),
             "operation id mismatch"
         );
-        parse_millis(&self.timestamp_utc_ms)?;
-        Ok(())
+        check_time(&self.timestamp_utc_ms)
     }
+}
+/// The text can be long, and it can come from a peer.
+fn check_time(time: &str) -> Result<()> {
+    if parse_millis(time).is_err() {
+        let start: String = time.chars().take(64).collect();
+        bail!(
+            Fault::INVALID_OPERATION_TIMESTAMP
+                .because(format!("{start:?} is not a time of an operation"))
+        );
+    }
+    Ok(())
 }
 
 /// ECMAScript string comparisons order UTF-16 code units.
@@ -540,6 +563,34 @@ mod tests {
         op.validate(&key).unwrap();
         assert!(op.validate(&DocumentKey::main("example")).is_err());
     }
+    #[test]
+    fn midnight_has_two_texts() {
+        let midnight = parse_millis("2026-01-02T00:00:00Z").unwrap();
+        for time in [
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T24:00:00.000Z",
+            "2026-01-02T00:00:00.000Z",
+            "2026-01-01T24:00:00+00:00",
+            "2026-01-02T01:00:00+01:00",
+            "2026-01-01T23:00:00-01:00",
+        ] {
+            assert_eq!(parse_millis(time).unwrap(), midnight, "{time}");
+        }
+        assert_eq!(
+            parse_millis("2026-12-31T24:00:00+02:00").unwrap(),
+            parse_millis("2026-12-31T22:00:00Z").unwrap()
+        );
+        for time in [
+            "2026-01-01T24:00:01Z",
+            "2026-01-01T24:01:00Z",
+            "2026-01-01T24:00:00.0009Z",
+            "2026-01-01T24:00:00.5Z",
+            "2026-02-30T24:00:00Z",
+            "2026-01-01T25:00:00Z",
+        ] {
+            assert!(parse_millis(time).is_err(), "{time}");
+        }
+    }
     /// The answers of `isValidISOTimestamp` in TypeScript.
     #[test]
     fn a_new_operation_has_a_time_that_typescript_accepts() {
@@ -551,6 +602,7 @@ mod tests {
             "2026-01-02T03:04:05.6789012345678Z",
             "0000-01-01T00:00:00Z",
             "9999-12-31T23:59:59.999Z",
+            "2026-01-02T24:00:00Z",
         ] {
             assert!(is_operation_time(time), "{time}");
         }
@@ -578,10 +630,8 @@ mod tests {
         ] {
             assert!(!is_operation_time(time), "{time}");
         }
-        // JavaScript moves these to the next day.
-        for time in ["2026-02-30T03:04:05Z", "2026-01-02T24:00:00Z"] {
-            assert!(!is_operation_time(time), "{time}");
-        }
+        // JavaScript moves this to March.
+        assert!(!is_operation_time("2026-02-30T03:04:05Z"));
     }
     #[test]
     fn increasing_ids() {
