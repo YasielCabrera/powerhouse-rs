@@ -182,7 +182,7 @@ fn poll_every(trigger: &Trigger) -> Option<u64> {
     (seconds.is_finite() && seconds > 0.).then_some((seconds * 1000.) as u64)
 }
 pub(crate) fn cron(expression: &str, timezone: &str) -> Result<Schedule> {
-    Schedule::parse(&json!({"mode":"cron","cron":expression.trim(),"timezone":timezone}))
+    Schedule::of_piece(expression, timezone)
 }
 fn backoff(interval: u64, failures: u32) -> u64 {
     interval

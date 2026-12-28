@@ -2,7 +2,7 @@ use crate::{
     CORE, Engine, Result, Run, Trigger, Value, Workflow, digest, duty::Outcome, json,
     redact::Known, sealed::Given,
 };
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -11,9 +11,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use chrono::{DateTime, SecondsFormat};
+use chrono::{DateTime, NaiveDateTime, Offset, SecondsFormat, TimeDelta, TimeZone, Utc};
 use chrono_tz::Tz;
-use croner::Cron;
+use croner::{Cron, errors::CronError, parser::CronParser};
 use ph_store::Commit;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,51 +34,142 @@ pub struct Schedule {
     timezone: Tz,
     mode: Mode,
 }
+/// The characters of a field that TypeScript takes. The parser takes more.
+fn is_field(field: &str) -> bool {
+    field.split(',').all(|part| {
+        let mut pieces = part.split(['-', '/']);
+        let first = pieces.next().unwrap_or_default();
+        let name = |piece: &str| piece.chars().all(|c| c.is_ascii_alphanumeric());
+        !first.is_empty()
+            && first
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '*' | '?'))
+            && pieces.all(|piece| !piece.is_empty() && name(piece))
+    })
+}
+/// A cron expression with one space between its fields, and these fields.
+fn split(text: &str) -> Result<(String, Vec<&str>)> {
+    let fields: Vec<_> = text.split_whitespace().collect();
+    let pattern = fields.join(" ");
+    ensure!(
+        fields.len() == 5,
+        "Schedule: cron \"{pattern}\" must have exactly five fields (minute hour day month weekday)"
+    );
+    Ok((pattern, fields))
+}
+fn timezone(value: &Value) -> Result<Tz> {
+    let name = match value {
+        Value::Null => "UTC",
+        Value::String(name) if name.is_empty() => "UTC",
+        Value::String(name) => name,
+        _ => bail!("Schedule: \"timezone\" must be an IANA name"),
+    };
+    let mut zones = chrono_tz::TZ_VARIANTS.iter();
+    let zone = zones.find(|zone| zone.name().eq_ignore_ascii_case(name));
+    zone.copied().with_context(|| {
+        format!("Schedule: unknown timezone \"{name}\" (use an IANA name such as Europe/Lisbon)")
+    })
+}
 impl Schedule {
+    /// The errors have the texts of TypeScript.
     pub fn parse(v: &Value) -> Result<Self> {
-        let timezone = v["timezone"].as_str().unwrap_or("UTC").parse::<Tz>()?;
-        let mode = match v["mode"].as_str().unwrap_or("cron") {
-            "interval" => {
-                let n = v["every"]
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .context("positive schedule interval required")?;
+        ensure!(v.is_object(), "Schedule: the config must be an object");
+        let timezone = timezone(&v["timezone"])?;
+        match v.get("mode") {
+            Some(mode) if mode == "interval" => {
+                let every = &v["every"];
+                let whole = every.as_f64().filter(|n| n.fract() == 0. && *n >= 1.);
+                let n = every.as_u64().or(whole.map(|n| n as u64));
+                let n = n.filter(|n| *n > 0).context(
+                    "Schedule: \"every\" must be a whole number of at least 1 in interval mode",
+                )?;
                 let factor = match v["unit"].as_str() {
                     Some("minutes") => 60_000,
                     Some("hours") => 3_600_000,
                     Some("days") => 86_400_000,
-                    _ => bail!("unsupported schedule unit"),
+                    _ => bail!("Schedule: \"unit\" must be one of minutes, hours, days"),
                 };
-                Mode::Interval(
-                    n.checked_mul(factor)
-                        .context("schedule interval too large")?,
-                )
+                let n = n.checked_mul(factor);
+                let n = n.context("Schedule: the interval is too large")?;
+                let mode = Mode::Interval(n);
+                Ok(Self { timezone, mode })
             }
-            "cron" => {
-                let s = v["cron"].as_str().context("missing cron expression")?;
-                ensure!(
-                    s.split_whitespace().count() == 5,
-                    "expected five fields in a cron expression"
-                );
-                Mode::Cron(s.to_string(), Box::new(s.parse()?))
+            Some(mode) if mode == "cron" => {
+                let text = v["cron"].as_str().filter(|text| !text.trim().is_empty());
+                let text = text.context("Schedule: \"cron\" is required in cron mode")?;
+                let (pattern, fields) = split(text)?;
+                if let Some(field) = fields.iter().find(|field| !is_field(field)) {
+                    bail!("Schedule: cron \"{pattern}\" has an invalid field \"{field}\"");
+                }
+                Self::cron(pattern, timezone)
             }
-            _ => bail!("unsupported schedule kind"),
-        };
+            Some(mode) => {
+                bail!("Schedule: \"mode\" must be \"cron\" or \"interval\", not {mode}")
+            }
+            None => bail!("Schedule: \"mode\" is required (\"cron\" or \"interval\")"),
+        }
+    }
+    /// A day of the month and a day of the week must both match, as in
+    /// TypeScript. Other programs take a day that matches one of them.
+    fn cron(pattern: String, timezone: Tz) -> Result<Self> {
+        let parser = CronParser::builder().dom_and_dow(true).build();
+        // The parser takes `?` only for days.
+        let cron = parser.parse(&pattern.replace('?', "*"));
+        let cron =
+            cron.map_err(|error| anyhow!("Schedule: invalid cron \"{pattern}\": {error}"))?;
+        let mode = Mode::Cron(pattern, Box::new(cron));
         Ok(Self { timezone, mode })
+    }
+    /// What a piece asks for. TypeScript does not look at its fields first.
+    pub(crate) fn of_piece(expression: &str, name: &str) -> Result<Self> {
+        Self::cron(split(expression)?.0, timezone(&json!(name))?)
+    }
+    /// Whether earlier versions took a day that matches only one of two fields.
+    fn has_both_days(&self) -> bool {
+        let Mode::Cron(pattern, _) = &self.mode else {
+            return false;
+        };
+        let fields: Vec<_> = pattern.split(' ').collect();
+        [2, 4]
+            .iter()
+            .all(|day| !matches!(fields.get(*day), Some(&("*" | "?"))))
     }
     pub fn next(&self, from: u64) -> Result<u64> {
         match &self.mode {
             Mode::Interval(n) => from.checked_add(*n).context("schedule time overflow"),
-            Mode::Cron(_, cron) => {
-                let local = DateTime::from_timestamp_millis(from.try_into()?)
-                    .context("schedule time out of range")?
-                    .with_timezone(&self.timezone);
-                Ok(cron
-                    .find_next_occurrence(&local, false)?
-                    .timestamp_millis()
-                    .try_into()?)
+            Mode::Cron(pattern, cron) => {
+                let from = DateTime::from_timestamp_millis(from.try_into()?)
+                    .context("schedule time out of range")?;
+                // The clock on the wall, as if it was one without a change.
+                let mut local = from.with_timezone(&self.timezone).naive_local().and_utc();
+                loop {
+                    local = match cron.find_next_occurrence(&local, false) {
+                        Err(CronError::TimeSearchLimitExceeded) => {
+                            bail!("Schedule: cron \"{pattern}\" never fires")
+                        }
+                        next => next?,
+                    };
+                    let next = self.instant(local.naive_utc());
+                    // The clock can show an hour twice, and the first one counts.
+                    if next > from {
+                        return Ok(next.timestamp_millis().try_into()?);
+                    }
+                }
             }
         }
+    }
+    /// When the clock shows this time. A time that it leaves out comes as much
+    /// later as the clock goes ahead, as in TypeScript.
+    fn instant(&self, local: NaiveDateTime) -> DateTime<Utc> {
+        let known = self.timezone.from_local_datetime(&local).earliest();
+        known.map_or_else(
+            || {
+                let before = local - TimeDelta::days(1);
+                let offset = self.timezone.offset_from_utc_datetime(&before).fix();
+                (local - offset).and_utc()
+            },
+            |time| time.to_utc(),
+        )
     }
     pub fn after(&self, scheduled: u64, now: u64) -> Result<u64> {
         if let Mode::Interval(_) = self.mode
@@ -164,6 +255,11 @@ impl Engine {
         let version = match self.entry(flow) {
             Some(entry) => digest(&(t, entry.enabled.as_ref().map(|(id, _)| id)))?,
             None => digest(t)?,
+        };
+        // An earlier version can have stored a day that no longer matches.
+        let version = match s.has_both_days() {
+            true => digest(&(&version, "both days"))?,
+            false => version,
         };
         // Persist the exact payload time before delivery. Recovery can
         // always reconstruct the same request for an already claimed slot.
