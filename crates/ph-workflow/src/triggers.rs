@@ -11,7 +11,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use chrono::{DateTime, NaiveDateTime, Offset, SecondsFormat, TimeDelta, TimeZone, Utc};
+use chrono::{
+    DateTime, FixedOffset, NaiveDateTime, Offset, SecondsFormat, TimeDelta, TimeZone, Utc,
+};
 use chrono_tz::Tz;
 use croner::{Cron, errors::CronError, parser::CronParser};
 use ph_store::Commit;
@@ -29,9 +31,31 @@ enum Mode {
     Cron(String, Box<Cron>),
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Zone {
+    Named(Tz),
+    Offset(FixedOffset),
+}
+impl Zone {
+    fn at(&self, time: &NaiveDateTime) -> FixedOffset {
+        match self {
+            Self::Named(zone) => zone.offset_from_utc_datetime(time).fix(),
+            Self::Offset(offset) => *offset,
+        }
+    }
+    /// None if the clock leaves this time out.
+    fn first(&self, local: &NaiveDateTime) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Named(zone) => Some(zone.from_local_datetime(local).earliest()?.to_utc()),
+            Self::Offset(offset) => Some((*local - *offset).and_utc()),
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Schedule {
-    timezone: Tz,
+    zone: Zone,
+    /// The name of the zone in the config.
+    timezone: String,
     mode: Mode,
 }
 /// The characters of a field that TypeScript takes. The parser takes more.
@@ -57,7 +81,26 @@ fn split(text: &str) -> Result<(String, Vec<&str>)> {
     );
     Ok((pattern, fields))
 }
-fn timezone(value: &Value) -> Result<Tz> {
+/// `+02`, `+0200` or `+02:00`, which `Intl` takes as well.
+fn offset(name: &str) -> Option<FixedOffset> {
+    let digits = name.strip_prefix(['+', '-'])?;
+    let number = |text: &str, end: i32| {
+        let digits = text.len() == 2 && text.bytes().all(|byte| byte.is_ascii_digit());
+        let number = text.parse().ok().filter(|_| digits)?;
+        (number < end).then_some(number)
+    };
+    let (hours, minutes) = digits.split_at_checked(2)?;
+    let minutes = match minutes {
+        "" => 0,
+        minutes => number(minutes.strip_prefix(':').unwrap_or(minutes), 60)?,
+    };
+    let seconds = (number(hours, 24)? * 60 + minutes) * 60;
+    match name.starts_with('-') {
+        true => FixedOffset::west_opt(seconds),
+        false => FixedOffset::east_opt(seconds),
+    }
+}
+fn timezone(value: &Value) -> Result<(Zone, String)> {
     let name = match value {
         Value::Null => "UTC",
         Value::String(name) if name.is_empty() => "UTC",
@@ -66,16 +109,24 @@ fn timezone(value: &Value) -> Result<Tz> {
     };
     let mut zones = chrono_tz::TZ_VARIANTS.iter();
     let zone = zones.find(|zone| zone.name().eq_ignore_ascii_case(name));
-    zone.copied().with_context(|| {
+    let zone = zone.map(|zone| Zone::Named(*zone));
+    let zone = zone.or_else(|| offset(name).map(Zone::Offset));
+    let zone = zone.with_context(|| {
         format!("Schedule: unknown timezone \"{name}\" (use an IANA name such as Europe/Lisbon)")
-    })
+    })?;
+    Ok((zone, name.to_owned()))
+}
+/// Earlier versions took a `cron` without a `mode`. TypeScript refuses it.
+fn lacks_mode(config: &Value) -> bool {
+    config.get("mode").is_none() && config["cron"].is_string()
 }
 impl Schedule {
     /// The errors have the texts of TypeScript.
     pub fn parse(v: &Value) -> Result<Self> {
         ensure!(v.is_object(), "Schedule: the config must be an object");
-        let timezone = timezone(&v["timezone"])?;
-        match v.get("mode") {
+        let zone = timezone(&v["timezone"])?;
+        let mode = lacks_mode(v).then(|| json!("cron"));
+        match mode.as_ref().or(v.get("mode")) {
             Some(mode) if mode == "interval" => {
                 let every = &v["every"];
                 let whole = every.as_f64().filter(|n| n.fract() == 0. && *n >= 1.);
@@ -91,8 +142,7 @@ impl Schedule {
                 };
                 let n = n.checked_mul(factor);
                 let n = n.context("Schedule: the interval is too large")?;
-                let mode = Mode::Interval(n);
-                Ok(Self { timezone, mode })
+                Ok(Self::new(zone, Mode::Interval(n)))
             }
             Some(mode) if mode == "cron" => {
                 let text = v["cron"].as_str().filter(|text| !text.trim().is_empty());
@@ -101,7 +151,7 @@ impl Schedule {
                 if let Some(field) = fields.iter().find(|field| !is_field(field)) {
                     bail!("Schedule: cron \"{pattern}\" has an invalid field \"{field}\"");
                 }
-                Self::cron(pattern, timezone)
+                Self::cron(pattern, zone)
             }
             Some(mode) => {
                 bail!("Schedule: \"mode\" must be \"cron\" or \"interval\", not {mode}")
@@ -109,16 +159,22 @@ impl Schedule {
             None => bail!("Schedule: \"mode\" is required (\"cron\" or \"interval\")"),
         }
     }
+    fn new((zone, timezone): (Zone, String), mode: Mode) -> Self {
+        Self {
+            zone,
+            timezone,
+            mode,
+        }
+    }
     /// A day of the month and a day of the week must both match, as in
     /// TypeScript. Other programs take a day that matches one of them.
-    fn cron(pattern: String, timezone: Tz) -> Result<Self> {
+    fn cron(pattern: String, zone: (Zone, String)) -> Result<Self> {
         let parser = CronParser::builder().dom_and_dow(true).build();
         // The parser takes `?` only for days.
         let cron = parser.parse(&pattern.replace('?', "*"));
         let cron =
             cron.map_err(|error| anyhow!("Schedule: invalid cron \"{pattern}\": {error}"))?;
-        let mode = Mode::Cron(pattern, Box::new(cron));
-        Ok(Self { timezone, mode })
+        Ok(Self::new(zone, Mode::Cron(pattern, Box::new(cron))))
     }
     /// What a piece asks for. TypeScript does not look at its fields first.
     pub(crate) fn of_piece(expression: &str, name: &str) -> Result<Self> {
@@ -141,7 +197,8 @@ impl Schedule {
                 let from = DateTime::from_timestamp_millis(from.try_into()?)
                     .context("schedule time out of range")?;
                 // The clock on the wall, as if it was one without a change.
-                let mut local = from.with_timezone(&self.timezone).naive_local().and_utc();
+                let offset = self.zone.at(&from.naive_utc());
+                let mut local = from.with_timezone(&offset).naive_local().and_utc();
                 loop {
                     local = match cron.find_next_occurrence(&local, false) {
                         Err(CronError::TimeSearchLimitExceeded) => {
@@ -161,15 +218,10 @@ impl Schedule {
     /// When the clock shows this time. A time that it leaves out comes as much
     /// later as the clock goes ahead, as in TypeScript.
     fn instant(&self, local: NaiveDateTime) -> DateTime<Utc> {
-        let known = self.timezone.from_local_datetime(&local).earliest();
-        known.map_or_else(
-            || {
-                let before = local - TimeDelta::days(1);
-                let offset = self.timezone.offset_from_utc_datetime(&before).fix();
-                (local - offset).and_utc()
-            },
-            |time| time.to_utc(),
-        )
+        self.zone.first(&local).unwrap_or_else(|| {
+            let before = local - TimeDelta::days(1);
+            (local - self.zone.at(&before)).and_utc()
+        })
     }
     pub fn after(&self, scheduled: u64, now: u64) -> Result<u64> {
         if let Mode::Interval(_) = self.mode
@@ -186,7 +238,8 @@ impl Schedule {
                 .context("invalid time")?
                 .to_rfc3339_opts(SecondsFormat::Millis, true))
         };
-        let mut v = json!({"scheduledFor":iso(scheduled)?,"firedAt":iso(now)?,"timezone":self.timezone.name()});
+        let mut v =
+            json!({"scheduledFor":iso(scheduled)?,"firedAt":iso(now)?,"timezone":self.timezone});
         match &self.mode {
             Mode::Interval(n) => v["everyMs"] = json!(n),
             Mode::Cron(s, _) => v["cron"] = json!(s),
@@ -201,13 +254,20 @@ struct Slot {
     started: Option<u64>,
 }
 
-pub(crate) fn validate(trigger: &Option<Trigger>) -> Result<()> {
-    let Some(t) = trigger.as_ref().filter(|t| t.piece_name == CORE) else {
+pub(crate) fn validate(flow: &Workflow) -> Result<()> {
+    let trigger = flow.definition.trigger.as_ref();
+    let Some(t) = trigger.filter(|t| t.piece_name == CORE) else {
         return Ok(());
     };
     match t.trigger_name.as_str() {
         "schedule" => {
             Schedule::parse(&t.config)?.next(1_700_000_000_000)?;
+            if lacks_mode(&t.config) {
+                tracing::warn!(
+                    workflow = flow.id,
+                    "the schedule of this workflow has no \"mode\" and counts as \"cron\". TypeScript refuses it, so set \"mode\": \"cron\""
+                );
+            }
         }
         "webhook" => {
             Webhook::parse(&t.config)?;
@@ -252,14 +312,18 @@ impl Engine {
     async fn schedule(&self, flow: &str, t: &Trigger) -> Result<u64> {
         let s = Schedule::parse(&t.config)?;
         // A document that was enabled again starts its schedule again.
-        let version = match self.entry(flow) {
+        let former = match self.entry(flow) {
             Some(entry) => digest(&(t, entry.enabled.as_ref().map(|(id, _)| id)))?,
             None => digest(t)?,
         };
         // An earlier version can have stored a day that no longer matches.
         let version = match s.has_both_days() {
-            true => digest(&(&version, "both days"))?,
-            false => version,
+            true => digest(&(&former, "both days"))?,
+            false => former.clone(),
+        };
+        let counts = |slot: &Slot| {
+            let matches = || s.next(slot.next.saturating_sub(1)).ok() == Some(slot.next);
+            slot.version == version || (slot.version == former && matches())
         };
         // Persist the exact payload time before delivery. Recovery can
         // always reconstruct the same request for an already claimed slot.
@@ -268,14 +332,15 @@ impl Engine {
             let prior: Option<Slot> = row.value.map(serde_json::from_value).transpose()?;
             let now = self.store.now_ms().await?;
             let mut repeat = false;
-            let next = if let Some(mut slot) = prior.filter(|p| p.version == version) {
+            let next = if let Some(mut slot) = prior.filter(counts) {
                 if slot.next > now {
                     return Ok(slot.next);
                 }
                 if let Some(fired) = slot.started {
-                    let id = format!("schedule/{version}/{}", slot.next);
+                    let id = format!("schedule/{}/{}", slot.version, slot.next);
                     self.fire(flow, &id, s.payload(slot.next, fired)?).await?;
                     slot.next = s.after(slot.next, now)?;
+                    slot.version.clone_from(&version);
                     slot.started = None;
                 } else {
                     slot.started = Some(now);

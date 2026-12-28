@@ -360,7 +360,7 @@ impl Engine {
     pub(crate) fn check(&self, f: &Workflow) -> Result<()> {
         crate::dag::check_loops(&f.definition)?;
         self.check_references(&f.definition)?;
-        crate::triggers::validate(&f.definition.trigger)?;
+        crate::triggers::validate(f)?;
         if let Some(t) = &f.definition.trigger {
             if let Some(block) = self.trigger_block(t) {
                 block.check_piece(&t.piece_name)?;
