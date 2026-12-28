@@ -464,7 +464,14 @@ async fn delete(
         return Ok((vec![], vec![]));
     }
     let batch = ctx.submit_batch(plans).await?;
-    for job in batch.wait().await?.values() {
+    let ended = batch.wait().await.map_err(|error| {
+        // One commit took all of the jobs.
+        match batch.jobs.first() {
+            Some((_, first)) => crate::Kept::with_job(error, &first.id),
+            None => error,
+        }
+    })?;
+    for job in ended.values() {
         job.ensure_applied()?;
     }
     let (mut receipts, mut parents) = (vec![], vec![]);

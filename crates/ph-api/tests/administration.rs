@@ -1,5 +1,5 @@
 use crate::common;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_api::{Api, Host, Identity, Value, json};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, DocumentPermissions,
@@ -427,7 +427,6 @@ async fn documents_that_a_pass_creates_have_an_owner_before_anybody_sees_them() 
 /// The queue goes on after the request gave up.
 #[tokio::test]
 async fn a_creation_that_ends_after_its_request_is_news_too() -> Result<()> {
-    use anyhow::Context;
     use futures::StreamExt;
     let config = ph_reactor::Config {
         read_timeout: std::time::Duration::from_millis(50),
@@ -716,6 +715,36 @@ async fn preflighting_new_drafts_checks_the_parent_and_every_existing_target() -
     assert!(alice.get(&handles[0].key).await?.is_none());
     assert_eq!(bob.drive_listing(&parent).await?.get(id).unwrap().id, id);
     assert!(bob.link_drafts(&parent, actions, drafts).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_error_of_the_parent_knows_the_documents_that_exist_already() -> Result<()> {
+    use ph_sdk::Relationship;
+    let most = 64 * 1024;
+    let r = common::builder(ph_examples::registry()?)
+        .config(ph_reactor::Config {
+            max_job_bytes: most,
+            ..common::config()
+        })
+        .build()?;
+    let ctx = Host::open(r.clone()).request(Identity::default());
+    let parent = ctx
+        .create(ph_examples::SPRINT, Creation::default())
+        .await?
+        .key();
+    let draft = ctx.draft(ph_examples::SPRINT, None, Creation::default())?;
+    let id = draft["header"]["id"].as_str().context("id")?.to_owned();
+    let mut link = Relationship::new(&parent, &id, "child").action("ADD_RELATIONSHIP");
+    link.input["metadata"] = json!({"note":"x".repeat(most)});
+    let drafts = std::slice::from_ref(&draft);
+    let error = ctx.submit_drafts(&parent, vec![link], drafts).await;
+    let error = error.err().context("the link is too large")?;
+    assert!(error.to_string().contains("maxJobBytes"), "{error}");
+    let kept = error.downcast_ref::<ph_api::Kept>().context("kept")?;
+    assert_eq!(kept.created, [id.as_str()]);
+    assert_eq!(kept.job, None);
+    assert!(r.is_document_id_taken(&id).await?);
     Ok(())
 }
 

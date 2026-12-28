@@ -1,5 +1,9 @@
 //! What a piece learns when a document does not accept its change.
-use crate::{places::on_each_host, support};
+use crate::{
+    outage::{Ended, Outage},
+    places::on_each_host,
+    support,
+};
 use anyhow::{Context, Result, ensure};
 use ph_api::{Api, ApiBuilder, Host, Identity, RequestContext};
 use ph_extensions::{Node, NodeOptions, PackageEntry, PieceCall};
@@ -13,6 +17,7 @@ use ph_workflow::{
 };
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use support::*;
@@ -31,6 +36,8 @@ const EDITOR: &str = "0x000000000000000000000000000000000000bbbb";
 
 struct Setup {
     engine: Engine,
+    /// The store of the Reactor. The runs have another one.
+    store: Arc<Outage>,
     host: Host,
     entry: PackageEntry,
     options: NodeOptions,
@@ -60,7 +67,8 @@ impl Setup {
             write: true,
             ..Default::default()
         };
-        let grants = ["change", "explain", "again"].map(|id| (id.to_owned(), grant.clone()));
+        let grants =
+            ["change", "explain", "again", "always"].map(|id| (id.to_owned(), grant.clone()));
         let token = editor.clone();
         let access = Access::new(grants.into(), move || Ok(token.clone()));
 
@@ -79,6 +87,7 @@ impl Setup {
             ("change", "change"),
             ("explain", "explain"),
             ("again", "change"),
+            ("always", "change"),
         ] {
             let mut step = json!({"id":"a","key":"a","pieceName":PIECE,"pieceVersion":"1",
                 "actionName":action,"config":{
@@ -86,6 +95,9 @@ impl Setup {
                     "actions":"{{trigger.payload.actions}}"}});
             if id == "again" {
                 step["retry"] = json!({"maxAttempts":2,"retryOn":["ReactorActionsFailedError"]});
+            }
+            if id == "always" {
+                step["retry"] = json!({"maxAttempts":2});
             }
             builder = builder.workflow(flow(id, Value::Null, vec![step])?)?;
         }
@@ -97,7 +109,8 @@ impl Setup {
         ])?;
         let policy = AuthorizationPolicy::DocumentPermissions;
         let permissions = Authorization::new(policy, [ADMIN.into()], true);
-        let reactor = Reactor::memory(registry)?;
+        let store = Outage::new();
+        let reactor = Reactor::builder(registry).store(store.clone()).build()?;
         let host = Host::new(reactor, permissions, credentials);
         let context =
             |token: &str| -> Result<_> { Ok(host.request(host.authenticate(Some(token))?)) };
@@ -107,6 +120,7 @@ impl Setup {
         access.attach(&api)?;
         Ok(Self {
             engine,
+            store,
             host,
             entry,
             options,
@@ -201,6 +215,38 @@ async fn a_write_without_permission_names_the_denied_actions(place: Place) -> Re
     assert_eq!(goal(s.admin.require(&key).await?), "");
     let run = s.run("change", "execute", &id, json!([actions[1]])).await?;
     assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+    Ok(())
+}
+
+/// The server took the write, and then its store fails. An ordinary failure
+/// would let the step write again.
+#[tokio::test]
+async fn a_write_whose_end_nobody_knows_has_no_second_try() -> Result<()> {
+    let s = Setup::start(Place::Node).await?;
+    let goal = json!([action("SET_GOAL", json!({"goal":"Once"}))]);
+    for (ended, how, model) in [
+        (Ended::Unread, "execute", ph_examples::SPRINT),
+        (Ended::Unread, "delete", ph_examples::SPRINT),
+        (Ended::Unread, "addFile", system_models::DRIVE),
+        (Ended::Missing, "executeAsync", ph_examples::SPRINT),
+    ] {
+        let doc = s.editor.create(model, Creation::default()).await?;
+        *s.store.ended.lock().unwrap() = ended;
+        let run = s.run("always", how, &doc.header.id, goal.clone()).await;
+        *s.store.ended.lock().unwrap() = Ended::Stored;
+        let run = run?;
+        let step = &run.steps[0];
+        assert_eq!(step.status, StepStatus::Indeterminate, "{how}: {step:?}");
+        let name = step.error_name.as_deref();
+        assert_eq!(name, Some("ReactorJobPendingError"), "{how}");
+        let error = step.error.as_deref().context("no error")?;
+        assert!(error.contains("Reactor job "), "{how}: {error}");
+        assert_eq!(step.attempts, 1, "{how}");
+        if how.starts_with("execute") {
+            let doc = s.editor.require(&doc.key()).await?;
+            assert_eq!(doc.revision("global"), 1, "{how}");
+        }
+    }
     Ok(())
 }
 

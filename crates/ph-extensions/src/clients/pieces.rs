@@ -3,11 +3,11 @@
 use super::action;
 use crate::{Result, Value, json};
 use anyhow::Context;
-use ph_api::{FailedJob, Refusal, RequestContext};
+use ph_api::{FailedJob, Kept, Refusal, RequestContext};
 use ph_drive::document_drive;
-use ph_sdk::{Action, DocumentKey};
+use ph_sdk::{Action, DocumentKey, reactor::is_outage};
 use ph_wire::Fault;
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 const ACCESS_DENIED: &str = "ReactorAccessDeniedError";
 const ACTIONS_FAILED: &str = "ReactorActionsFailedError";
@@ -16,6 +16,8 @@ const JOB_PENDING: &str = "ReactorJobPendingError";
 const MODEL_UNAVAILABLE: &str = "DocumentModelUnavailableError";
 /// Set in the arguments of each call of a piece.
 pub(super) const OUTCOMES: &str = "outcomes";
+/// The job of the write that a read belongs to.
+const AFTER: &str = "after";
 const READS: [&str; 11] = [
     "describeModels",
     "draft",
@@ -39,13 +41,20 @@ const WRITES: [&str; 5] = [
 
 #[derive(Debug)]
 pub(crate) struct ReactorError {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     message: String,
 }
 impl ReactorError {
+    /// Another try could write the same again.
+    fn pending(created: &[String], message: impl fmt::Display) -> Self {
+        Self {
+            name: JOB_PENDING.into(),
+            message: after_creation(created, message),
+        }
+    }
     fn denied(message: impl Into<String>) -> Self {
         Self {
-            name: ACCESS_DENIED,
+            name: ACCESS_DENIED.into(),
             message: message.into(),
         }
     }
@@ -56,6 +65,13 @@ impl fmt::Display for ReactorError {
     }
 }
 impl std::error::Error for ReactorError {}
+/// The author has to learn about a document that a failed call made.
+fn after_creation(created: &[String], message: impl fmt::Display) -> String {
+    match created {
+        [] => message.to_string(),
+        ids => format!("Document {} was created, but: {message}", ids.join(", ")),
+    }
+}
 
 pub(crate) async fn service(
     ctx: &RequestContext,
@@ -66,14 +82,46 @@ pub(crate) async fn service(
     let fields = args.as_object_mut().context("missing arguments")?;
     fields.insert(OUTCOMES.into(), json!(true));
     check(op, args)?;
-    if op.starts_with("drive.") {
-        only_drive(ctx, args).await?;
-    }
-    let done = super::service(ctx, &json!(op), args, write).await;
-    match done {
+    match answer(ctx, op, args, write).await {
         Ok(value) => Ok(value),
         Err(error) => Err(named(ctx, op, args, error).await),
     }
+}
+async fn answer(ctx: &RequestContext, op: &str, args: &Value, write: bool) -> Result<Value> {
+    if op.starts_with("drive.") {
+        only_drive(ctx, args).await?;
+    }
+    super::service(ctx, &json!(op), args, write).await
+}
+/// The error of a call if its run could not note the documents of the answer.
+/// The piece may not get the answer then.
+pub(crate) fn unnoted(
+    op: &str,
+    args: &Value,
+    done: &Result<Value>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let (wrote, created) = match done {
+        Ok(value) => {
+            let id = value["documentId"].as_str().map(str::to_owned);
+            let created = id.filter(|_| matches!(op, "create" | "drive.addFile"));
+            (WRITES.contains(&op), Vec::from_iter(created))
+        }
+        Err(error) => {
+            let known = error.downcast_ref::<ReactorError>();
+            let pending = known.is_some_and(|known| known.name == JOB_PENDING);
+            let kept = error.downcast_ref::<Kept>();
+            let created = kept.map(|kept| kept.created.clone());
+            (pending || kept.is_some(), created.unwrap_or_default())
+        }
+    };
+    if !wrote && args[AFTER].is_null() {
+        return error;
+    }
+    let reason =
+        "The server accepted the change, but it could not note in the run which documents have it";
+    let pending = ReactorError::pending(&created, reason);
+    error.context(pending)
 }
 /// A piece changes documents only with the operations of their models.
 fn check(op: &str, args: &Value) -> Result<(), ReactorError> {
@@ -124,6 +172,44 @@ async fn named(
 ) -> anyhow::Error {
     let is = |kinds: &[Fault]| kinds.iter().any(|kind| kind.caused(&error));
     let text = || Refusal::of(&error).to_string();
+    let kept = error.downcast_ref::<Kept>();
+    let created = kept.map(|kept| kept.created.as_slice()).unwrap_or_default();
+    let lost = is_outage(&error);
+    let pending = if is(&[Fault::JOB_TIMEOUT]) {
+        Some(format!("{}; its actions may yet be written", text()))
+    } else if let Some(id) = kept.and_then(|kept| kept.job.as_deref()) {
+        let reason = if lost {
+            "the server lost its store before it knew the end"
+        } else if is(&[Fault::UNAUTHENTICATED, Fault::TRUST_UNAVAILABLE]) {
+            "the server could not check the sign-in of the run after that"
+        } else {
+            "the server does not know it any more, as after a restart"
+        };
+        Some(format!(
+            "Reactor job {id} was accepted, but {reason}; its actions may or may not have been written"
+        ))
+    } else if lost && !created.is_empty() {
+        let text = "the server lost its store before it could give the document its place";
+        Some(text.into())
+    } else if let Some(id) = args[AFTER].as_str()
+        && (lost
+            || is(&[
+                Fault::CONSISTENCY_TIMEOUT,
+                Fault::REACTOR_BUSY,
+                Fault::TRUST_UNAVAILABLE,
+                Fault::UNAUTHENTICATED,
+            ]))
+    {
+        Some(format!(
+            "Reactor job {id} is done, but the server could not read the document after it"
+        ))
+    } else {
+        None
+    };
+    if let Some(message) = pending {
+        let pending = ReactorError::pending(created, message);
+        return error.context(pending);
+    }
     let (name, message) = if is(&[
         Fault::FORBIDDEN,
         Fault::UNAUTHENTICATED,
@@ -131,35 +217,27 @@ async fn named(
         Fault::SIGNED_ACTION_REQUIRED,
     ]) {
         let denied = denied(ctx, op, args).await;
-        (ACCESS_DENIED, denied.unwrap_or_else(text))
+        (ACCESS_DENIED.into(), denied.unwrap_or_else(text))
     } else if is(&[Fault::MODEL_UNAVAILABLE]) || error.is::<ph_sdk::reactor::ModelUnavailable>() {
         let kind = args["type"].as_str().or(args["model"].as_str());
         let message = kind.map_or_else(text, |kind| {
             format!("No document model for \"{kind}\" is available to this piece")
         });
-        (MODEL_UNAVAILABLE, message)
-    } else if is(&[Fault::JOB_TIMEOUT]) {
-        let message = format!("{}; its actions may yet be written", text());
-        (JOB_PENDING, message)
+        (MODEL_UNAVAILABLE.into(), message)
     } else if is(&[Fault::REDUCER]) {
-        (ACTIONS_FAILED, format!("An action failed: {}", text()))
+        let message = format!("An action failed: {}", text());
+        (ACTIONS_FAILED.into(), message)
     } else if let Some(FailedJob { id, .. }) = error.downcast_ref() {
-        (JOB_FAILED, format!("Reactor job {id} failed: {}", text()))
-    } else {
+        let message = format!("Reactor job {id} failed: {}", text());
+        (JOB_FAILED.into(), message)
+    } else if created.is_empty() {
         return error;
+    } else {
+        let refusal = Refusal::of(&error);
+        (refusal.code().to_owned().into(), refusal.to_string())
     };
-    let message = match created(ctx, args).await.filter(|_| name != ACCESS_DENIED) {
-        Some(id) => format!("Document {id} was created, but: {message}"),
-        None => message,
-    };
-    ReactorError { name, message }.into()
-}
-/// The document of a call that wanted to create it, if it exists now.
-async fn created<'a>(ctx: &RequestContext, args: &'a Value) -> Option<&'a str> {
-    let header = &args["document"]["header"];
-    let id = header["id"].as_str()?;
-    let key = DocumentKey::new(id, header["branch"].as_str().unwrap_or("main"));
-    ctx.get_outline(&key).await.ok()?.map(|_| id)
+    let message = after_creation(created, message);
+    error.context(ReactorError { name, message })
 }
 /// Which actions of a write its caller may not apply. A piece reads the numbers
 /// at the end with `deniedActionIndexes`.
@@ -224,10 +302,80 @@ mod tests {
     use super::*;
     use ph_api::{Host, Identity};
     use ph_sdk::Reactor;
+    use ph_store::StoreError;
 
     fn context() -> Result<RequestContext> {
         let reactor = Reactor::memory(ph_examples::registry()?)?;
         Ok(Host::open(reactor).request(Identity::default()))
+    }
+    fn outage() -> anyhow::Error {
+        StoreError::Backend("connection reset".into()).into()
+    }
+    fn name(error: &anyhow::Error) -> Option<&str> {
+        let error = error.downcast_ref::<ReactorError>()?;
+        Some(&error.name)
+    }
+
+    #[tokio::test]
+    async fn only_a_read_after_a_write_hides_the_end_of_a_write() -> Result<()> {
+        let ctx = context()?;
+        let after = json!({"id":"a","after":"job"});
+        let plain = json!({"id":"a"});
+        for op in ["get", "drive.get"] {
+            let error = named(&ctx, op, &after, outage()).await;
+            assert_eq!(name(&error), Some(JOB_PENDING), "{op}");
+            // Its run fails to note the documents for the same reason.
+            let error = unnoted(op, &after, &Err(error), outage());
+            assert_eq!(name(&error), Some(JOB_PENDING), "{op}");
+            let error = named(&ctx, op, &plain, outage()).await;
+            assert_eq!(name(&error), None, "{op}");
+            let error = unnoted(op, &plain, &Ok(json!({})), outage());
+            assert_eq!(name(&error), None, "{op}");
+        }
+        // Nobody took this write.
+        let error = named(&ctx, "execute", &plain, outage()).await;
+        assert_eq!(name(&error), None);
+        let done = Ok(json!({"documentId":"new"}));
+        let error = unnoted("execute", &plain, &done, outage());
+        assert_eq!(name(&error), Some(JOB_PENDING));
+        assert!(!error.to_string().contains("was created"), "{error}");
+        let error = unnoted("create", &plain, &done, outage());
+        assert_eq!(name(&error), Some(JOB_PENDING));
+        assert!(
+            error.to_string().starts_with("Document new was created"),
+            "{error}"
+        );
+        // Another try could get a new sign-in.
+        let ended = || Fault::UNAUTHENTICATED.into();
+        let error = named(&ctx, "execute", &plain, Kept::with_job(ended(), "job")).await;
+        assert_eq!(name(&error), Some(JOB_PENDING));
+        let error = named(&ctx, "execute", &plain, ended()).await;
+        assert_eq!(name(&error), Some(ACCESS_DENIED));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn each_error_names_the_document_that_exists_now() -> Result<()> {
+        let ctx = context()?;
+        for (error, kind) in [
+            (Fault::FORBIDDEN.into(), ACCESS_DENIED),
+            (Fault::REDUCER.because("full").into(), ACTIONS_FAILED),
+            (outage(), JOB_PENDING),
+            (
+                Fault::BAD_USER_INPUT.because("long").into(),
+                "BAD_USER_INPUT",
+            ),
+        ] {
+            let error = Kept::with_created(error, &["new".to_owned()]);
+            let error = named(&ctx, "create", &json!({}), error).await;
+            assert_eq!(name(&error), Some(kind));
+            let text = error.to_string();
+            assert!(
+                text.starts_with("Document new was created, but: "),
+                "{text}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -243,8 +391,7 @@ mod tests {
         ] {
             let error = service(&ctx, op, &mut json!({"id":"a"}), true).await;
             let error = error.err().context("an open call")?;
-            let error = error.downcast::<ReactorError>()?;
-            assert_eq!(error.name, ACCESS_DENIED);
+            assert_eq!(name(&error), Some(ACCESS_DENIED));
             let text = format!("{op} is not available to workflow pieces");
             assert_eq!(error.to_string(), text);
         }

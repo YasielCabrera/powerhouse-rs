@@ -1,6 +1,6 @@
 use crate::{Result, Value, json};
 use anyhow::{Context, bail, ensure};
-use ph_api::{FailedJob, RequestContext};
+use ph_api::{FailedJob, Kept, RequestContext};
 use ph_sdk::{Action, Document, DocumentKey, Filter, WriteHandle};
 use ph_wire::Fault;
 use std::{collections::BTreeSet, ops::Range};
@@ -102,6 +102,30 @@ async fn receipt(ctx: &RequestContext, args: &Value, h: WriteHandle) -> Result<V
 fn of_piece(args: &Value) -> bool {
     args[pieces::OUTCOMES] == true
 }
+/// The end of a job, and what the caller may see of it. A piece writes again
+/// after an ordinary failure, so it learns when nobody knows the end.
+async fn ended(
+    ctx: &RequestContext,
+    args: &Value,
+    h: &WriteHandle,
+) -> Result<(ph_sdk::Job, ph_sdk::Job)> {
+    let unknown = |error| Kept::with_job(error, &h.id);
+    let done = loop {
+        match h.wait_status(true).await {
+            // The limit of the step ends this wait.
+            Err(error)
+                if of_piece(args) && Fault::JOB_TIMEOUT.caused(&error) && h.moved().is_none() =>
+            {
+                ctx.valid().map_err(unknown)?;
+            }
+            done => break done.map_err(unknown)?,
+        }
+    };
+    done.ensure_success()
+        .map_err(|error| FailedJob::of(&h.id, error))?;
+    let current = ctx.job(&h.id).await.map_err(unknown)?;
+    Ok((done, current))
+}
 async fn composite(
     ctx: &RequestContext,
     args: &Value,
@@ -113,22 +137,7 @@ async fn composite(
     let mut ids = vec![];
     let mut jobs = vec![];
     for h in std::iter::once(&primary).chain(&others) {
-        let done = loop {
-            match h.wait_status(true).await {
-                // The limit of the step ends this wait.
-                Err(error)
-                    if of_piece(args)
-                        && Fault::JOB_TIMEOUT.caused(&error)
-                        && h.moved().is_none() =>
-                {
-                    ctx.valid()?;
-                }
-                done => break done?,
-            }
-        };
-        done.ensure_success()
-            .map_err(|error| FailedJob::of(&h.id, error))?;
-        let mut current = ctx.job(&h.id).await?;
+        let (done, mut current) = ended(ctx, args, h).await?;
         tokens.push(current.consistency_token.clone());
         // Who made the write learns the outcome of each action, also of one in
         // a scope that only others can read.

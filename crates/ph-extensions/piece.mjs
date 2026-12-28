@@ -59,10 +59,14 @@ function pieceWrites() {
     },
     addFile: (...args) => created(write.drives.addFile(...args)),
     addFolder: async (...args) => {
-      const { documentId, nodeId } = await landed(
+      const { documentId, nodeId, jobId } = await landed(
         write.drives.addFolder(...args),
       );
-      const node = await read.drives.getNode(documentId, nodeId);
+      const node = await call("drive.get", {
+        id: documentId,
+        node: nodeId,
+        after: jobId,
+      });
       if (node.kind !== "folder") throw new Error("Folder creation failed");
       return node;
     },

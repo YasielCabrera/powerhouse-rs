@@ -1,5 +1,5 @@
 //! Shared, subject-bound services for subgraphs and package adapters.
-use crate::RequestContext;
+use crate::{Kept, RequestContext};
 use anyhow::{Context, Result, ensure};
 use ph_reactor::Evaluation;
 use ph_sdk::{Action, ActionCandidate, Client, Creation, DocumentKey, DrivePages, WriteHandle};
@@ -84,7 +84,10 @@ impl RequestContext {
                 ph_reactor::Admission::LocalFor(self.subject.clone()),
             )
             .await?;
-        handle.readable().await?.ensure_applied()?;
+        let job = crate::access::creation_job(&handle).await?;
+        let id = std::slice::from_ref(&handle.key.document_id);
+        job.ensure_applied()
+            .map_err(|error| Kept::with_created(error, id))?;
         Ok(handle)
     }
 

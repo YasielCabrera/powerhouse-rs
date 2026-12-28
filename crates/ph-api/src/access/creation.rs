@@ -2,6 +2,7 @@
 //! host journals those facts with the creation, but applies local permissions
 //! in its own transaction. No network import can mint a host receipt.
 use super::*;
+use crate::Kept;
 use opentelemetry::context::FutureExt;
 use ph_reactor::{Batch, CREATED, Plan, is_outage};
 use ph_wire::DOCUMENT;
@@ -24,6 +25,15 @@ pub(crate) struct New {
     pub key: DocumentKey,
     pub actions: Vec<Action>,
     pub admission: Admission,
+}
+
+/// What a request for several documents did until now.
+#[derive(Default)]
+struct Made {
+    /// The jobs of the new documents. Nobody can read these before the end.
+    hidden: Vec<WriteHandle>,
+    /// The new documents that the store has.
+    created: Vec<String>,
 }
 
 impl RequestContext {
@@ -140,11 +150,12 @@ impl RequestContext {
         // The documents are hidden until the end, so this survives the loss of
         // the request.
         let work = async move {
-            let mut made = Vec::with_capacity(children.len());
+            let mut made = Made::default();
             let written = ctx.write_linked(&parent, changes, children, &pending, &mut made);
             let written = written.await;
+            let Made { hidden, created } = made;
             let mut shown = Ok(());
-            for child in &made {
+            for child in &hidden {
                 shown = shown.and(ctx.host.show_creation(child).await);
             }
             let written = written.and_then(|link| shown.map(|()| link));
@@ -152,7 +163,7 @@ impl RequestContext {
             // and nothing else. So the client must neither send all again nor
             // nothing.
             let link = written.map_err(|error| {
-                let accepted = !made.is_empty() || is_timeout(&error);
+                let accepted = !hidden.is_empty() || is_timeout(&error);
                 let store = ctx.host.reactor.store();
                 let Some(to) = store.moved_to().filter(|_| accepted) else {
                     return error;
@@ -164,27 +175,30 @@ impl RequestContext {
                         parent.document_id
                     ))
                     .into()
-            })?;
-            Ok((link, made))
+            });
+            let link = link.map_err(|error| Kept::with_created(error, &created))?;
+            Ok((link, hidden))
         };
         ph_rt::spawn(work.with_current_context())
             .await
             .context("creation task interrupted")?
     }
-    /// Store the documents and then the change of their parent. `made` gets
-    /// each document that is stored and still hidden.
+    /// Store the documents and then the change of their parent. `made` also
+    /// has what this did before an error.
     async fn write_linked(
         &self,
         parent: &DocumentKey,
         changes: Vec<Action>,
         children: Vec<New>,
         pending: &BTreeSet<String>,
-        made: &mut Vec<WriteHandle>,
+        made: &mut Made,
     ) -> Result<WriteHandle> {
         for new in children {
             let child = self.store_creation(new, Some(parent.clone())).await?;
-            made.push(child.clone());
-            child.readable().await?.ensure_applied()?;
+            made.hidden.push(child.clone());
+            let job = creation_job(&child).await?;
+            made.created.push(child.key.document_id.clone());
+            job.ensure_applied()?;
         }
         let admission = self
             .admission_with_drafts(parent, &changes, pending)
@@ -330,7 +344,7 @@ impl RequestContext {
                 }
                 let handle = accepted?;
                 // The archive of a move has the job already.
-                let moved = |error| handle.moved().unwrap_or(error);
+                let moved = |error| Kept::with_job(handle.moved().unwrap_or(error), &handle.id);
                 if !restricted {
                     let done = host.reactor.run(&key).await;
                     if done.as_ref().is_err_and(is_outage) {
@@ -403,7 +417,7 @@ impl Host {
             self.leave_creation(handle).await;
         }
         // The archive of a move has the job already.
-        done.map_err(|error| handle.moved().unwrap_or(error))
+        done.map_err(|error| Kept::with_job(handle.moved().unwrap_or(error), &handle.id))
     }
     /// Run the creation, and tell whether the store has the document.
     async fn run_creation(&self, handle: &WriteHandle) -> Result<bool> {
@@ -560,6 +574,13 @@ impl Host {
         }
         Ok(())
     }
+}
+/// The job of a new document that the store has now.
+pub(crate) async fn creation_job(handle: &WriteHandle) -> Result<ph_reactor::Job> {
+    let job = handle.wait_status(true).await;
+    let job = job.map_err(|error| Kept::with_job(error, &handle.id))?;
+    job.ensure_success()?;
+    Ok(job)
 }
 fn is_timeout(error: &anyhow::Error) -> bool {
     let fault = error.downcast_ref::<Fault>();
