@@ -458,7 +458,8 @@ try {
     await change("Move " + sketch, "Moved");
     await shows(sketch + " in " + plans);
     await change("Copy " + plans, "Copied");
-    const copy = plans + " (copy) 1";
+    // The drive numbers a second entry with this name, as for the note above.
+    const copy = plans + " (2)";
     await shows(copy + " in the drive");
     await shows(sketch + " in " + copy);
     await shows(sketch + " in " + plans);
