@@ -67,7 +67,7 @@ impl Moves {
         (self.0)();
     }
     /// The result of the work, which others hold up.
-    async fn during<T>(&self, work: impl Future<Output = T>) -> T {
+    pub async fn during<T>(&self, work: impl Future<Output = T>) -> T {
         tokio::pin!(work);
         loop {
             let pause = ph_rt::time::sleep(Duration::from_millis(500));

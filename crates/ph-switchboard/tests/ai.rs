@@ -10,8 +10,9 @@ use futures::StreamExt;
 use ph_identity::AuthorizationPolicy;
 use ph_runtime::{AppKey, Claims, now};
 use ph_switchboard::{Config, Switchboard, ai};
+use reqwest::RequestBuilder;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 use tokio::sync::mpsc;
 
 const ADDRESS: &str = "0x000000000000000000000000000000000000bbee";
@@ -38,6 +39,90 @@ impl Drop for Disconnected {
     fn drop(&mut self) {
         let _ = self.0.send(());
     }
+}
+
+/// A server whose requests may take ten seconds, with this provider.
+async fn gateway(
+    folder: &Path,
+    provider: &ph_api::Server,
+    provider_seconds: u64,
+) -> Result<(Switchboard, RequestBuilder)> {
+    let mut cfg = Config::default();
+    cfg.node.data_dir = folder.into();
+    cfg.server.port = 0;
+    cfg.server.request_seconds = 10;
+    cfg.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    cfg.authorization.admins = vec![ADDRESS.into()];
+    cfg.ai = Some(ai::Options {
+        upstream_url: format!("http://{}", provider.address),
+        default_model: "default/model".into(),
+        provider_seconds,
+        ..Default::default()
+    });
+    let key = identity(&cfg, ADDRESS)?;
+    let sb = Switchboard::start(cfg).await?;
+    let url = format!("{}/api/{}/ai", sb.url(), ai::PACKAGE);
+    let client = reqwest::Client::new();
+    let saved = client.put(format!("{url}/key")).bearer_auth(&key);
+    let saved = saved.json(&json!({"value":KEY})).send().await?;
+    saved.error_for_status()?;
+    let chat = client.post(format!("{url}/v1/chat/completions"));
+    let chat = chat.bearer_auth(&key).json(&json!({"messages":[]}));
+    Ok((sb, chat))
+}
+
+#[tokio::test]
+async fn an_answer_can_take_longer_than_other_requests() -> Result<()> {
+    let provider = Router::new().route("/key", get(StatusCode::OK)).route(
+        "/chat/completions",
+        post(|| async {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            Json(json!({"choices":[{"message":{"content":"at last"}}]}))
+        }),
+    );
+    let provider = ph_api::serve_router(provider, "127.0.0.1:0".parse()?).await?;
+    let folder = tempfile::tempdir()?;
+    let (sb, chat) = gateway(folder.path(), &provider, 300).await?;
+    let answer = chat.send().await?.error_for_status()?;
+    let answer = answer.json::<Value>().await?;
+    assert_eq!(answer["choices"][0]["message"]["content"], "at last");
+    sb.stop().await
+}
+
+#[tokio::test]
+async fn a_provider_without_an_answer_is_left() -> Result<()> {
+    let (arrived, mut requests) = mpsc::unbounded_channel();
+    let (left, mut ended) = mpsc::unbounded_channel();
+    let provider = Router::new().route("/key", get(StatusCode::OK)).route(
+        "/chat/completions",
+        post(move || async move {
+            let _guard = Disconnected(left);
+            arrived.send(()).unwrap();
+            std::future::pending::<StatusCode>().await
+        }),
+    );
+    let provider = ph_api::serve_router(provider, "127.0.0.1:0".parse()?).await?;
+    let patience = Duration::from_secs(60);
+
+    // The client leaves first.
+    let folder = tempfile::tempdir()?;
+    let (sb, chat) = gateway(folder.path(), &provider, 3600).await?;
+    let client = tokio::spawn(chat.send());
+    tokio::time::timeout(patience, requests.recv()).await?;
+    client.abort();
+    tokio::time::timeout(patience, ended.recv()).await?;
+    sb.stop().await?;
+
+    let folder = tempfile::tempdir()?;
+    let (sb, chat) = gateway(folder.path(), &provider, 3).await?;
+    let answer = chat.send().await?;
+    assert_eq!(answer.status(), 504);
+    let answer = answer.json::<Value>().await?;
+    assert_eq!(answer["error"]["code"], "upstream_timeout");
+    let text = answer["error"]["message"].as_str().unwrap();
+    assert!(text.contains("nothing for 3 seconds"), "{text}");
+    tokio::time::timeout(patience, ended.recv()).await?;
+    sb.stop().await
 }
 
 #[tokio::test]
