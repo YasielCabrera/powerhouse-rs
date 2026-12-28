@@ -600,7 +600,9 @@ An administrator can ask for the last 20 of them:
 query { inspection { crashes { careful starts setAside { kind name documentId reason at } } } }
 ```
 
-The reason of the first error is also in the log. Correct the model before you send the edit again. A server that everybody can write to, with the policy `OPEN`, has no administrators. Read its log instead.
+An administrator is an account in `authorization.admins`, also with the policy `OPEN`. On a server without such accounts, nobody can ask. The person who runs it finds the same in the [log](#logs-metrics-traces-and-error-reports): filter by the target `ph_reactor::careful`. The message is `this work ended the server 2 times and is set aside`, with the reason behind it and the fields `kind`, `name` and `document`.
+
+Correct the model before you send the edit again.
 
 ## Models of packages
 

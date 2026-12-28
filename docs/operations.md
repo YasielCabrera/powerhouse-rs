@@ -2588,7 +2588,7 @@ A loop goes over its items again. A step in it is not repeated if the item, the 
 
 ### Settle a step whose outcome is unknown
 
-When a call times out, loses its worker or returns too much data, or when the server stops during a call, nobody knows whether the call worked. The step then ends as `INDETERMINATE` and the run as `FAILED`. The server does not make such a call again without permission: the retry and the `error` branch of the step do not apply, and `rerun` is refused. When the call fails with an answer, such as an error of the service, both apply as usual.
+When a call times out, loses its worker or returns too much data, or when the server stops during a call, nobody knows whether the call worked. The step then ends as `INDETERMINATE` and the run as `FAILED`. If the process of the piece ended, the error of the step names the package and says how it ended, such as `exit code 3`. The log of the server names the package too. The server does not make such a call again without permission: the retry and the `error` branch of the step do not apply, and `rerun` is refused. When the call fails with an answer, such as an error of the service, both apply as usual.
 
 A step that is safe to repeat never gets this state. It fails like any other step, so its retry and `error` branch work. The first of these that says something decides:
 

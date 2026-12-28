@@ -240,6 +240,11 @@ const actions = {
       return { process: process.pid };
     },
   ),
+  // Ends its process, after words that only its author should read.
+  quit: block("quit", { name: text(true) }, ({ propsValue: { name } }) => {
+    console.error("no place for", name);
+    process.exit(3);
+  }),
   // Never ends, and leaves a trace for as long as it works.
   haunt: block(
     "haunt",
