@@ -145,7 +145,7 @@ The server answers at `http://127.0.0.1:4001`, only on this computer. The comman
 | `--public-url URL` | The address for the clients, in place of `PH_SWITCHBOARD_PUBLIC_URL` in `wrangler.jsonc` |
 | `--workerd FILE` | The program, in place of the one in `node_modules` of the project |
 | `--client-address-header NAME` | The header in which your proxy writes the address of a client |
-| `--allow-private-network` | The server can reach private addresses and this computer, for example a database or another server. The code of packages [cannot](#the-network-of-a-package) |
+| `--allow-private-network` | The server can reach private addresses and this computer, for example a database or another server. The [gateway](#the-network-of-a-package) still refuses private addresses in the URL of a package, but a package can reach them through a public name. Use the option only with packages that you trust |
 | `--companion HOST:PORT` | A running `ph-extension-host` for [code that needs Node](#code-that-needs-node) |
 
 - **The command downloads nothing.** `npm ci` installs `workerd` together with `wrangler`. The command needs version 2026-12-17 or later, and one that is not older than the `compatibility_date` in `wrangler.jsonc`. It says so before it writes a file.
@@ -166,9 +166,9 @@ The folder has these parts:
 | `files/` | The bucket: attachments, packages and [old operations](#old-operations) |
 | `server/` | The program, the static files and the configuration. Each start writes them again |
 | `serve.lock` | Shows that a server uses the folder |
-| `workerd.version` | The version that used the folder last. The command refuses an older one |
+| `workerd.version` | The version that used the folder last. The command refuses an older one, because it could misread the files |
 
-To copy the folder, stop the server first, and copy `objects/` and `files/` together.
+To copy the folder, stop the server first, and copy all of it. If a newer `workerd` does not start, use one that is newer still, or go back to a copy from before.
 
 What is different from the platform:
 
