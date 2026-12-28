@@ -33,7 +33,7 @@ The adapter builds real code-first declarations and refuses mismatched structure
 
 ## ABI 1
 
-The guest owns its memory and a request buffer. Call `prepare(len)` and copy UTF-8 JSON to the returned unsigned wasm32 offset. Call `run()` for the response length, then copy that many bytes from `output()`. Refresh the memory view after each guest call. A guest can also export `warm()`, which builds its models. Call it in one instance and write the bytes that it changed into the memory of each new instance, before `prepare`. Export it only if all globals and tables have their first values again after a call, as in a Rust guest. The response contains either `value` or a structured `error` with `kind`, `message` and a domain `code` where applicable.
+The guest owns its memory and a request buffer. Call `prepare(len)` and copy UTF-8 JSON to the returned unsigned wasm32 offset. Call `run()` for the response length, then copy that many bytes from `output()`. Refresh the memory view after each guest call. A guest can also export `warm()`, which builds its models. Call it in one instance and write the bytes that it changed into the memory of each new instance, before `prepare`. An export with this name and another type is ignored. Export it only if all globals and tables have their first values again after a call, as in a Rust guest. The response contains either `value` or a structured `error` with `kind`, `message` and a domain `code` where applicable.
 
 | Method | Request fields | Result |
 | --- | --- | --- |

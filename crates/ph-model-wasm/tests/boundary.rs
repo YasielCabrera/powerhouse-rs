@@ -214,6 +214,16 @@ fn each_call_starts_with_the_models_of_one_build() {
     let (early, _) = counter("");
     assert_eq!(run(&early, WasmOptions::default().fuel).unwrap(), states);
 
+    // Another export can have the name too.
+    for other in [
+        r#"(func (export "warm") (result i32) unreachable)"#,
+        r#"(func (export "warm") (param i32) unreachable)"#,
+        r#"(global (export "warm") i32 (i32.const 0))"#,
+    ] {
+        let (other, _) = counter(other);
+        assert_eq!(run(&other, WasmOptions::default().fuel).unwrap(), states);
+    }
+
     // The least that each of them needs.
     let least = |wasm: &[u8]| {
         let (mut low, mut high) = (0, 1_000_000);
