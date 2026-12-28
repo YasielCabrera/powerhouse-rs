@@ -673,12 +673,13 @@ const INTERNAL: [&str; 28] = [
 ];
 
 /// Text in the shape of a variable that is something else.
-const WORDS: [&str; 21] = [
+const WORDS: [&str; 23] = [
     "ADMIN_ONLY",
     "BASE_URL",
     "DOCUMENT_PERMISSIONS",
     "E404",
     "ELOCKED",
+    "ENABLED",
     "EOTP",
     "EXPORT",
     "FILE",
@@ -692,6 +693,7 @@ const WORDS: [&str; 21] = [
     "PAYLOAD_TOO_LARGE",
     "PG_VERSION",
     "PUT",
+    "REPLACE",
     "REQUEST_TIMEOUT",
     "TIME",
     "UNAUTHENTICATED",
