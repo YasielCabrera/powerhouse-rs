@@ -163,11 +163,19 @@ impl Manager {
         let row = self.0.store.get(TOKENS, &c.id).await?;
         let grant: Grant =
             self.open_record(TOKENS, &c.id, &row.value.context("sign-in required")?)?;
-        let app = self.registration(c, &self.redirect(Some(&grant.callback))?)?;
-        ensure!(
-            grant.binding == binding(c, &app)?,
-            "connection changed, sign in again"
-        );
+        let callback = self.redirect(Some(&grant.callback))?;
+        let app = self.registration(c, &callback)?;
+        if grant.binding != binding(c, &app)? {
+            // The relay stands in for the client that signed in. That one can
+            // come back, and then the sign-in is good again.
+            if app.mode == "RELAY"
+                && grant.tokens["relayed"] != true
+                && let Some(reason) = self.left_out(&c.app_id, &callback)
+            {
+                bail!(reason);
+            }
+            bail!("connection changed, sign in again");
+        }
         Ok((grant, row.revision))
     }
     /// Whether the provider no longer accepts the sign-in.
@@ -311,6 +319,62 @@ mod tests {
         let whole: Value = serde_json::from_str(secret.for_piece())?;
         assert_eq!(whole["access_token"], "at");
         assert_eq!(whole["refresh_token"], "");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_relay_does_not_hide_that_a_client_is_not_usable() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("web.json");
+        let store: Arc<dyn Store> = Arc::new(ph_store::MemoryStore::default());
+        let vault = Vault::open(store.clone(), ph_secrets::MasterKey::generate()).await?;
+        let open = async |client: &str, name: &str| {
+            std::fs::write(&file, client)?;
+            let relay = json!({"clientId":"relay","redirectUri":"https://relay.test/back",
+                "tokenUrl":"https://relay.test/token"});
+            let connection = json!({"id":"mail","name":name,"workflowId":"w","connectorId":"p",
+                "appId":"a","authUrl":"https://x.test/a","tokenUrl":"https://x.test/t"});
+            let app = json!({"id":"a","clients":{"web":file},"relay":relay});
+            let settings = json!({"apps":[app],"connections":[connection]});
+            let settings = serde_json::from_value(settings)?;
+            let public = Some("https://app.test");
+            Manager::open(settings, store.clone(), vault.clone(), public, "").await
+        };
+        let error = async |manager: &Manager| {
+            let c = manager.connection("mail").context("connection")?;
+            anyhow::Ok(manager.current(c).await.err().map(|e| e.to_string()))
+        };
+        let web = r#"{"web":{"client_id":"one","client_secret":"hidden"}}"#;
+        let sign_in = async |manager: &Manager| {
+            let c = manager.connection("mail").context("connection")?;
+            let callback = manager.redirect(None)?;
+            let app = manager.registration(c, &callback)?;
+            let answer = Map::from_iter([("access_token".to_owned(), json!("at"))]);
+            let grant = manager.grant(c, &callback, &app, answer, None).await?;
+            let mut commit = Commit::default();
+            commit.put(TOKENS, &c.id, manager.sealed(TOKENS, &c.id, &grant)?);
+            store.commit(commit).await?;
+            anyhow::Ok(())
+        };
+        let manager = open(web, "Mail").await?;
+        sign_in(&manager).await?;
+        assert_eq!(error(&manager).await?, None);
+
+        let reason = error(&open("{", "Mail").await?)
+            .await?
+            .context("no error")?;
+        assert!(reason.contains("it is not valid JSON"), "{reason}");
+        // The sign-in is still there.
+        assert_eq!(error(&open(web, "Mail").await?).await?, None);
+        let other = web.replace("one", "two");
+        let changed = Some("connection changed, sign in again".to_owned());
+        assert_eq!(error(&open(&other, "Mail").await?).await?, changed);
+
+        // Only a new sign-in helps one that went through the relay.
+        let relayed = open("{", "Mail").await?;
+        sign_in(&relayed).await?;
+        assert_eq!(error(&relayed).await?, None);
+        assert_eq!(error(&open("{", "Post").await?).await?, changed);
         Ok(())
     }
 }

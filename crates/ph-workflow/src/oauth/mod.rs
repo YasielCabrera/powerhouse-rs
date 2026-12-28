@@ -120,12 +120,19 @@ impl Manager {
             return Ok(found);
         }
         let kind = if loopback(callback) { "desktop" } else { "web" };
-        match app.and_then(|app| app.problem(callback)) {
-            Some(problem) => bail!(
-                "The app \"{id}\" has no {kind} client on this host, because {problem}. An administrator can correct it and start the server again"
-            ),
+        match self.left_out(id, callback) {
+            Some(reason) => bail!(reason),
             None => bail!("The app \"{id}\" has no {kind} client on this host"),
         }
+    }
+    /// What to do about a client of an app that the settings have, but that is
+    /// not usable.
+    fn left_out(&self, id: &str, callback: &Url) -> Option<String> {
+        let kind = if loopback(callback) { "desktop" } else { "web" };
+        let problem = self.0.issuers.get(id)?.problem(callback)?;
+        Some(format!(
+            "The app \"{id}\" has no {kind} client on this host, because {problem}. An administrator can correct it and start the server again"
+        ))
     }
     fn open_record<T: DeserializeOwned>(
         &self,
