@@ -94,7 +94,7 @@ ph-rs run web --shell connect-shell.zip   # in a second terminal
 ```
 
 - `ph-rs run` and `ph-rs dev` look in the run records of the project. `{ host: "api" }` finds the host from the folder `hosts/api`, or a member from this folder in a compound host. With `member`, it finds only that member.
-- A site gets the outputs when it is built. This example builds it from a [reusable shell](connect.md#reuse-the-connect-shell) at each start. A finished site of `--connect` keeps the outputs of its own build. The start fails when the host needs an address that this site does not have.
+- A site gets the outputs when it is built. This example builds it from a [reusable shell](connect.md#reuse-the-connect-shell) at each start. A finished site of `--connect` keeps the outputs of its own build. The start fails when the host needs an address that this site does not have. The [settings of one deployment](connect.md#change-the-settings-of-one-deployment) can replace such an address.
 - With a JSON export, `api` is the name inside the host file of the producer.
 - The start fails when no such host runs, or when more than one does. The error names them and the command to use.
 - With a data folder for each host, list the folders of the others in `PH_OUTPUT_DATA_DIRS`, separated as in `PATH`.
