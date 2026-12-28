@@ -1554,7 +1554,7 @@ query { erasureRequest(requestId: "<id>") { status items { documentId status las
 ```
 
 - **The server tries again by itself.** The first delay is two times `privacy.intervalMs`, so 2 minutes by default. It doubles with each failure, up to 6 hours. It is counted from the end of the attempt.
-- **A document is `purging` with an error** after a timeout or an unknown error. When a purge needs more than `privacy.purgeTimeoutMs`, the next attempt goes on with the operations that are left. If already its first step needs more, raise this setting. This step reads the record of every document in the store.
+- **A document is `purging` with an error** after a timeout or an unknown error. When a purge needs more than `privacy.purgeTimeoutMs`, the next attempt goes on where this one stopped, unless the server restarted before its first commit. A purge looks once at the receipts of all jobs of the last seven days, in pages. For 3 million receipts in SQLite, that took 27 seconds. The rest of its time depends on the document and its relationships, not on how many other documents the server has.
 - **A document is `failed`** when its purge is not possible now. Its request is `failed` too. Remove the cause, and the next attempt succeeds and opens the request again. To erase a document with `PurgeTooLargeError`, raise `privacy.maxPurgeOperations`, or send a new request with `allowLarge`. The earlier request then finishes too.
 - **A drive waits for the documents in it, and a group for the documents that use it.** This includes a document that failed. Peers learn through the channels of the drive that its documents are gone, and an erased drive has no channels.
 

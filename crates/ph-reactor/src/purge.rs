@@ -2,10 +2,11 @@
 //! marker replaces the log on every branch, including on a cold replica.
 use crate::{
     ACCOUNTS, ADMISSIONS, Action, DocumentKey, Event, HEAD, HELD, INPUT, JOB, Job, MAX_TRIES,
-    Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW, check_signature, conflict,
-    execution::{DISPATCH, Dispatch, Head},
+    Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW,
+    admission::Input,
+    check_signature, conflict,
+    execution::{DISPATCH, Dispatch},
     index::Index,
-    links::is_child,
     news::Told,
     over_limit,
     unnamed::UNNAMED,
@@ -15,8 +16,12 @@ use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::{DOCUMENT, validate_name};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{MutexGuard, PoisonError},
+};
+use uuid::{NoContext, Timestamp, Uuid};
 
 pub const PURGE_ACTION: &str = "PURGE_DOCUMENT";
 
@@ -30,7 +35,7 @@ pub struct PurgeOptions {
 impl Default for PurgeOptions {
     fn default() -> Self {
         Self {
-            request_id: uuid::Uuid::now_v7().to_string(),
+            request_id: Uuid::now_v7().to_string(),
             max_operations: 200_000,
             allow_large: false,
         }
@@ -128,67 +133,6 @@ impl Reactor {
     pub fn watch_erasures(&self, watcher: std::sync::Arc<dyn Erasure>) {
         let _ = self.0.erasure.set(watcher);
     }
-    /// Trusted administrative metadata, independent of the caller's read view.
-    pub async fn purge_inventory(&self) -> Result<BTreeMap<String, PurgeCandidate>> {
-        let mut entries = BTreeMap::<String, PurgeCandidate>::new();
-        let mut closed = Vec::new();
-        let mut live = BTreeSet::new();
-        self.verify_profile().await?;
-        let mut after = Some(String::new());
-        while let Some(page) = self.next_entries(HEAD, &mut after).await? {
-            for row in page {
-                let head: Head = serde_json::from_value(row.value)?;
-                let doc = head.document;
-                let id = &doc.header.id;
-                let entry = entries.entry(id.clone()).or_default();
-                entry.document_type.clone_from(&doc.header.document_type);
-                entry.live |= !doc.deleted();
-                entry.operation_count += doc.revisions.values().map(|v| u64::from(*v)).sum::<u64>();
-                for group in head.groups {
-                    entries
-                        .entry(group)
-                        .or_default()
-                        .group_referencers
-                        .insert(id.clone());
-                }
-                if !doc.deleted() {
-                    live.insert(row.key);
-                }
-            }
-        }
-        for (_, link) in self.all_incoming().await? {
-            if !is_child(&link.kind) {
-                continue;
-            }
-            let source = link.source.document_id.clone();
-            // A tombstone retains its outgoing edges for replay. They are
-            // evidence for a later erasure, never live ownership of a file
-            // the caller deliberately orphaned.
-            if link.edge.is_some() && live.contains(&link.source.storage_key()) {
-                let owner = entries.entry(source.clone()).or_default();
-                owner.children.insert(link.target.clone());
-                let file = entries.entry(link.target.clone()).or_default();
-                file.parents.insert(source.clone());
-            }
-            closed.push((source, link.target));
-        }
-        entries.retain(|_, v| !v.document_type.is_empty());
-        for (parent, child) in closed {
-            if entries
-                .get(&child)
-                .is_some_and(|c| !c.live && c.parents.is_empty())
-                && let Some(container) = entries.get_mut(&parent)
-            {
-                container.children.insert(child);
-            }
-        }
-        let existing: BTreeSet<_> = entries.keys().cloned().collect();
-        for v in entries.values_mut() {
-            v.children.retain(|id| existing.contains(id));
-        }
-        Ok(entries)
-    }
-
     pub async fn marker(&self, id: &str) -> Result<Option<PurgeRecord>> {
         Ok(self.record::<PurgeRecord>(PURGED, id).await?.1)
     }
@@ -286,6 +230,17 @@ impl Reactor {
     ) -> Result<PurgeRecord> {
         validate_name(id)?;
         let _entering = self.enter([id.to_owned()])?;
+        let result = self.try_to_erase(id, options, peer).await;
+        // Only one that was stopped goes on with it.
+        self.searches().remove(id);
+        result
+    }
+    async fn try_to_erase(
+        &self,
+        id: &str,
+        options: &PurgeOptions,
+        peer: Option<PurgeRecord>,
+    ) -> Result<PurgeRecord> {
         for _ in 0..MAX_TRIES {
             if let Some(stored) = self.marker(id).await? {
                 return Ok(stored);
@@ -331,161 +286,81 @@ impl Reactor {
             .guard(PURGED, id, 0);
         // Capture job versions before inspecting heads. New branches conflict
         // on ADMISSIONS and new jobs cannot appear after a successful erase.
-        let mut releases = BTreeMap::<String, usize>::new();
-        let mut needed = BTreeSet::new();
-        let mut erased = BTreeSet::new();
         self.settle_held().await?;
-        let entries = self.entries(JOB).await?;
         let doomed = self.held_dependents(id).await?;
-        for entry in entries {
-            let job: Job = serde_json::from_value(entry.value)?;
-            if !doomed.contains(&entry.key)
-                && job.document_id != id
-                && !job
-                    .consistency_token
-                    .coordinates
-                    .iter()
-                    .any(|c| c.document_id == id)
-            {
-                if !job.status.finished() {
-                    let pending = self
-                        .record::<crate::admission::Input>(INPUT, &entry.key)
-                        .await?
-                        .1;
-                    if let Some(pending) = pending {
-                        ensure!(
-                            !pending.queues().iter().any(|k| k.document_id == id),
-                            "PurgeBusyError: pending writes"
-                        );
-                        needed.extend(pending.parents);
-                    }
-                }
-                continue;
-            }
-            ensure!(
-                job.status.finished() || doomed.contains(&entry.key),
-                "PurgeBusyError: pending writes"
-            );
-            erased.insert(entry.key.clone());
-            if job.meta.batch_job_ids.is_empty() {
-                *releases.entry(job.meta.batch_id).or_default() += 1;
-            }
-            batch
-                .guard(JOB, &entry.key, entry.revision)
-                .forget(JOB, &entry.key)
-                .forget(INPUT, &entry.key)
-                .delete(HELD, &entry.key)
-                .forget(PROJECT, &entry.key);
-        }
-        ensure!(
-            erased.is_disjoint(&needed),
-            "PurgeBusyError: pending dependents"
-        );
-        self.release_batches(releases, &mut batch).await?;
+        while self.search_page(id, admission.revision).await? {}
+        let mut jobs = self.found_receipts(id);
+        jobs.extend(doomed.iter().cloned());
+        self.check_waiting(id, &jobs, &doomed).await?;
+        let mut receipts = self.receipts(&jobs, &doomed).await?;
         let local = from_peer.is_none();
-        let mut collections = BTreeSet::from([id.to_owned()]);
         let mut kind = None;
         let mut count = 0u64;
-        let mut referenced = BTreeSet::new();
-        let mut live = BTreeSet::new();
-        let mut historical = BTreeMap::<String, BTreeSet<String>>::new();
         let mut index = Index::new(self);
-        let mut branches = vec![];
-        let mut after = Some(String::new());
-        while let Some(page) = self.next_entries(HEAD, &mut after).await? {
-            for entry in page {
-                let head: Head = serde_json::from_value(entry.value)?;
-                let doc = &head.document;
-                let other = &doc.header.id;
-                if !doc.deleted() {
-                    live.insert(entry.key.clone());
-                }
-                if other != id {
-                    if local {
-                        ensure!(
-                            !head.groups.contains(id),
-                            Fault::GROUP_IN_USE.because(other.to_string())
-                        );
-                    }
-                    continue;
-                }
-                ensure!(
-                    !local || doc.deleted(),
-                    Fault::DOCUMENT_NOT_DELETED.because("delete all branches before purge")
-                );
-                applied_deletion |= doc.ready() && !doc.deleted();
-                kind = Some(doc.header.document_type.clone());
-                head.index_references(&mut batch, true);
-                self.purge_keyframes(&doc.key(), &mut batch).await?;
-                self.purge_links(doc, &mut batch).await?;
-                self.0.contents.forget(&entry.key);
-                index.purge(doc, &mut batch).await?;
-                branches.push(doc.header.branch.clone());
-                count += doc.revisions.values().map(|n| u64::from(*n)).sum::<u64>();
-                let q = self.store().get(QUEUE, &entry.key).await?;
-                ensure!(q.value.is_none(), "PurgeBusyError: pending writes");
-                batch
-                    .guard(QUEUE, &entry.key, q.revision)
-                    .guard(HEAD, &entry.key, entry.revision)
-                    .delete(HEAD, &entry.key)
-                    .delete(ACCOUNTS, &entry.key)
-                    .delete(UNNAMED, &entry.key)
-                    .delete(VIEW, &entry.key);
-                let slug = DocumentKey::new(&doc.header.slug, &doc.header.branch).storage_key();
-                let (rev, bound) = self.record::<String>(SLUG, &slug).await?;
-                if bound.as_deref() == Some(id) {
-                    batch.guard(SLUG, &slug, rev).delete(SLUG, &slug);
-                }
-                if doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE {
-                    self.purge_members(id, &mut batch).await?;
-                }
+        let mut kept = vec![];
+        let branches = self.branches().await?;
+        for (revision, head) in self.heads(&[&id.to_owned()], &branches).await? {
+            let doc = &head.document;
+            let slot = doc.key().storage_key();
+            ensure!(
+                !local || doc.deleted(),
+                Fault::DOCUMENT_NOT_DELETED.because("delete all branches before purge")
+            );
+            applied_deletion |= doc.ready() && !doc.deleted();
+            kind = Some(doc.header.document_type.clone());
+            head.index_references(&mut batch, true);
+            self.purge_keyframes(&doc.key(), &mut batch).await?;
+            for (name, _) in self.outgoing(&doc.key(), head.links).await? {
+                self.purge_incoming(&name, &mut batch);
+            }
+            self.purge_links(doc, &mut batch).await?;
+            self.0.contents.forget(&slot);
+            index.purge(doc, &mut batch).await?;
+            kept.push(doc.header.branch.clone());
+            count += doc.revisions.values().map(|n| u64::from(*n)).sum::<u64>();
+            let q = self.store().get(QUEUE, &slot).await?;
+            ensure!(q.value.is_none(), "PurgeBusyError: pending writes");
+            batch
+                .guard(QUEUE, &slot, q.revision)
+                .guard(HEAD, &slot, revision)
+                .delete(HEAD, &slot)
+                .delete(ACCOUNTS, &slot)
+                .delete(UNNAMED, &slot)
+                .delete(VIEW, &slot);
+            let slug = DocumentKey::new(&doc.header.slug, &doc.header.branch).storage_key();
+            let (rev, bound) = self.record::<String>(SLUG, &slug).await?;
+            if bound.as_deref() == Some(id) {
+                batch.guard(SLUG, &slug, rev).delete(SLUG, &slug);
+            }
+            if doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE {
+                self.purge_members(id, &mut batch).await?;
             }
         }
         index.finish(&mut batch).await?;
-        for (key, link) in self.all_incoming().await? {
-            let source = &link.source.document_id;
-            if source == id {
-                self.purge_incoming(&key, &mut batch);
-            }
-            if is_child(&link.kind) {
-                let parents = historical.entry(link.target.clone()).or_default();
-                parents.insert(source.clone());
-                if source != id && link.edge.is_some() && live.contains(&link.source.storage_key())
-                {
-                    referenced.insert(link.target);
-                }
-            }
-        }
         if local {
+            if let Some(other) = self.referencers(id, true).await?.pop_first() {
+                return Err(Fault::GROUP_IN_USE.because(other).into());
+            }
             ensure!(
                 count <= options.max_operations || options.allow_large,
                 "PurgeTooLargeError: {count} operations"
             );
-            let inventory = self.purge_inventory().await?;
-            if let Some(item) = inventory.get(id) {
-                for child in &item.children {
-                    ensure!(
-                        referenced.contains(child),
-                        Fault::DOCUMENT_NOT_DELETED
-                            .because(format!("erase exclusive child {child} first"))
-                    );
-                }
+            let mut inventory = self.inventory();
+            inventory.read([&id.to_owned()]).await?;
+            let children = inventory.get(id).map(|found| &found.children);
+            if let Some(child) = children.and_then(BTreeSet::first) {
+                let first = format!("erase exclusive child {child} first");
+                return Err(Fault::DOCUMENT_NOT_DELETED.because(first).into());
             }
         }
-        // Use historical accepted links as well as active links. A parent can
-        // detach its child in the same operation group that requested deletion.
-        let mut todo = vec![id.to_owned()];
-        while let Some(child) = todo.pop() {
-            for parent in historical.get(&child).into_iter().flatten() {
-                if collections.insert(parent.clone()) {
-                    todo.push(parent.clone());
+        let collections = self.collections(id, &branches).await?;
+        let mut after = Some(String::new());
+        while let Some(page) = self.next_entries(DISPATCH, &mut after).await? {
+            for entry in page {
+                let dispatch: Dispatch = serde_json::from_value(entry.value)?;
+                if dispatch.key.document_id == id {
+                    batch.delete(DISPATCH, &entry.key);
                 }
-            }
-        }
-        for entry in self.entries(DISPATCH).await? {
-            let dispatch: Dispatch = serde_json::from_value(entry.value)?;
-            if dispatch.key.document_id == id {
-                batch.delete(DISPATCH, &entry.key);
             }
         }
         let mut record = if let Some(mut incoming) = from_peer {
@@ -520,8 +395,17 @@ impl Reactor {
         };
         record.operations = Some(count);
         if let Some(watcher) = self.0.erasure.get() {
-            watcher.erase(id, &branches, &mut batch).await?;
+            watcher.erase(id, &kept, &mut batch).await?;
         }
+        // Nothing refuses the erasure any more. The receipts of a document can
+        // be too many for one commit, and nobody needs them without it.
+        while receipts.len() > RECEIPTS_AT_ONCE {
+            let some = receipts.split_off(receipts.len() - RECEIPTS_AT_ONCE);
+            let mut batch = Commit::default();
+            self.forget_receipts(some, &mut batch).await?;
+            self.store().commit(batch).await?;
+        }
+        self.forget_receipts(receipts, &mut batch).await?;
         let head = self.store().head().await?;
         record.ordinal = head.checked_add(1).context("ordinal overflow")?;
         batch
@@ -533,5 +417,195 @@ impl Reactor {
         let told = Told::Purged(id.to_owned(), kind, applied_deletion);
         self.commit_heads(batch, &[told]).await?;
         Ok((record, applied_deletion))
+    }
+
+    fn searches(&self) -> MutexGuard<'_, BTreeMap<String, Search>> {
+        let searches = self.0.searches.lock();
+        searches.unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Look at the next receipts for those of a document. An erasure does this
+    /// too, so this is for a host whose passes are short. False if none are left.
+    pub async fn search_receipts(&self, id: &str) -> Result<bool> {
+        if self.store().is_purged(id).await? {
+            return Ok(false);
+        }
+        let admission = self.store().get(ADMISSIONS, id).await?.revision;
+        self.search_page(id, admission).await
+    }
+    async fn search_page(&self, id: &str, admission: u64) -> Result<bool> {
+        let from = {
+            let mut searches = self.searches();
+            let search = searches
+                .entry(id.to_owned())
+                .or_insert_with(|| Search::new(admission));
+            search.follow(admission);
+            search.after.clone()
+        };
+        let Some(from) = from else { return Ok(false) };
+        let page = self.store().scan(JOB, "", Some(&from), RECEIPTS);
+        let page = page.await?;
+        let last = page.last().map(|row| row.key.clone());
+        let next = last.clone().filter(|_| page.len() == RECEIPTS as usize);
+        let mine = page.into_iter().filter(|row| concerns(&row.value, id));
+        let mine: Vec<_> = mine.map(|row| row.key).collect();
+        let more = next.is_some();
+        let mut searches = self.searches();
+        // Another call can have looked at the same page.
+        if let Some(search) = searches.get_mut(id)
+            && search.admission == admission
+            && search.after.as_ref() == Some(&from)
+        {
+            search.found.extend(mine);
+            search.last = last.unwrap_or(from);
+            search.after = next;
+        }
+        Ok(more)
+    }
+    fn found_receipts(&self, id: &str) -> BTreeSet<String> {
+        let searches = self.searches();
+        let found = searches.get(id).map(|search| search.found.clone());
+        found.unwrap_or_default()
+    }
+    /// Refuse an erasure while a write waits that needs the document or one of
+    /// these jobs.
+    async fn check_waiting(
+        &self,
+        id: &str,
+        jobs: &BTreeSet<String>,
+        doomed: &BTreeSet<String>,
+    ) -> Result<()> {
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.store().scan(INPUT, "", after.as_deref(), 64).await?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = Some(last.key.clone());
+            for row in page {
+                if doomed.contains(&row.key) {
+                    continue;
+                }
+                let input: Input = serde_json::from_value(row.value)?;
+                ensure!(
+                    !input.queues().iter().any(|key| key.document_id == id),
+                    "PurgeBusyError: pending writes"
+                );
+                ensure!(
+                    !input.parents.iter().any(|parent| jobs.contains(parent)),
+                    "PurgeBusyError: pending dependents"
+                );
+            }
+        }
+    }
+    async fn receipts(
+        &self,
+        jobs: &BTreeSet<String>,
+        doomed: &BTreeSet<String>,
+    ) -> Result<Vec<Receipt>> {
+        let mut receipts = vec![];
+        let ids: Vec<_> = jobs.iter().map(String::as_str).collect();
+        for ids in ids.chunks(RECEIPTS as usize) {
+            for row in self.store().lookup(JOB, ids).await? {
+                let job: Job = serde_json::from_value(row.value)?;
+                let held = doomed.contains(&row.key);
+                ensure!(
+                    job.status.finished() || held,
+                    "PurgeBusyError: pending writes"
+                );
+                let shared = job.meta.batch_job_ids.is_empty();
+                receipts.push(Receipt {
+                    id: row.key,
+                    revision: row.revision,
+                    batch: shared.then_some(job.meta.batch_id),
+                    held,
+                });
+            }
+        }
+        Ok(receipts)
+    }
+    async fn forget_receipts(&self, receipts: Vec<Receipt>, batch: &mut Commit) -> Result<()> {
+        let mut releases = BTreeMap::<String, usize>::new();
+        for Receipt {
+            id,
+            revision,
+            batch: shared,
+            held,
+        } in receipts
+        {
+            if let Some(shared) = shared {
+                *releases.entry(shared).or_default() += 1;
+            }
+            batch
+                .guard(JOB, &id, revision)
+                .forget(JOB, &id)
+                .forget(INPUT, &id)
+                .forget(PROJECT, &id);
+            if held {
+                batch.delete(HELD, &id);
+            }
+        }
+        self.release_batches(releases, batch).await
+    }
+}
+
+/// How many receipts one read returns, and one commit removes.
+const RECEIPTS: u32 = 256;
+const RECEIPTS_AT_ONCE: usize = 1024;
+
+/// A job of the document that an erasure removes.
+struct Receipt {
+    id: String,
+    revision: u64,
+    /// The batch whose list it counts for.
+    batch: Option<String>,
+    held: bool,
+}
+
+/// Whether a job wrote to this document. This reads the stored value, because a
+/// server can have millions of them.
+fn concerns(job: &Value, id: &str) -> bool {
+    let places = job["consistencyToken"]["coordinates"].as_array();
+    let mut places = places.into_iter().flatten();
+    job["documentId"] == id || places.any(|place| place["documentId"] == id)
+}
+
+/// How far an erasure looked for the receipts of its document. Nothing names
+/// them by document, because each edit would pay for that with one more row. So
+/// the erasure looks at all of them and keeps only the IDs of its own.
+pub(crate) struct Search {
+    /// The revision of the document's record in `ADMISSIONS`, which each new job
+    /// changes. Zero means that it never had a job.
+    admission: u64,
+    /// `None` at the end.
+    after: Option<String>,
+    last: String,
+    found: BTreeSet<String>,
+}
+impl Search {
+    fn new(admission: u64) -> Self {
+        Self {
+            admission,
+            after: (admission > 0).then(String::new),
+            last: String::new(),
+            found: BTreeSet::new(),
+        }
+    }
+    /// The document had a new job since. Job IDs sort by admission, so look
+    /// again only at the last hour, in case that the clocks differ.
+    fn follow(&mut self, admission: u64) {
+        if self.admission == admission {
+            return;
+        }
+        self.admission = admission;
+        let last = Uuid::parse_str(&self.last).ok();
+        let time = last
+            .and_then(|id| id.get_timestamp())
+            .map(|at| at.to_unix());
+        let from = time
+            .map(|(seconds, _)| Timestamp::from_unix(NoContext, seconds.saturating_sub(3600), 0));
+        let from = from
+            .map(Uuid::new_v7)
+            .map(|id| id.to_string()[..13].to_owned());
+        self.after = Some(from.unwrap_or_default());
     }
 }
