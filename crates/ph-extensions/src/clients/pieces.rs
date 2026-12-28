@@ -1,5 +1,5 @@
-//! The Reactor of a workflow piece: the errors that its code compares by
-//! their names, as in TypeScript.
+//! The Reactor of a workflow piece: what it may not write, and the errors that
+//! its code compares by their names. Both are as in TypeScript.
 use super::action;
 use crate::{Result, Value, json};
 use ph_api::{FailedJob, Refusal, RequestContext};
@@ -18,6 +18,14 @@ pub(crate) struct ReactorError {
     pub name: &'static str,
     message: String,
 }
+impl ReactorError {
+    fn denied(message: impl Into<String>) -> Self {
+        Self {
+            name: ACCESS_DENIED,
+            message: message.into(),
+        }
+    }
+}
 impl fmt::Display for ReactorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
@@ -31,11 +39,37 @@ pub(crate) async fn service(
     args: &Value,
     write: bool,
 ) -> Result<Value> {
+    check(op, args)?;
     let done = super::service(ctx, &json!(op), args, write).await;
     match done {
         Ok(value) => Ok(value),
         Err(error) => Err(named(ctx, op, args, error).await),
     }
+}
+/// A piece changes documents only with the operations of their models.
+fn check(op: &str, args: &Value) -> Result<(), ReactorError> {
+    if op == "delete" && args["propagate"] == "cascade" {
+        return Err(ReactorError::denied(
+            "Cascade delete is not offered to pieces",
+        ));
+    }
+    if op != "execute" {
+        return Ok(());
+    }
+    for item in args["actions"].as_array().into_iter().flatten() {
+        let kind = item["type"].as_str().unwrap_or_default();
+        if !item["context"]["signer"].is_null() {
+            return Err(ReactorError::denied(format!(
+                "Action {kind} carries a signer; the host signs every action"
+            )));
+        }
+        if Action::new(kind, Value::Null).target_field().is_some() {
+            return Err(ReactorError::denied(format!(
+                "{kind} is a document lifecycle action, which pieces may not execute"
+            )));
+        }
+    }
+    Ok(())
 }
 async fn named(
     ctx: &RequestContext,

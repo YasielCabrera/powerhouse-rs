@@ -20,6 +20,7 @@ use support::*;
 on_each_host! {
     a_rejected_action_fails_the_step_with_its_reason,
     a_write_without_permission_names_the_denied_actions,
+    a_piece_deletes_no_children_and_runs_no_action_of_the_lifecycle,
 }
 
 const PIECE: &str = "@test/writes";
@@ -187,6 +188,50 @@ async fn a_write_without_permission_names_the_denied_actions(place: Place) -> Re
     let key = ph_sdk::DocumentKey::new(&id, "main");
     assert_eq!(goal(s.admin.require(&key).await?), "");
     let run = s.run("change", "execute", &id, json!([actions[1]])).await?;
+    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+    Ok(())
+}
+
+async fn a_piece_deletes_no_children_and_runs_no_action_of_the_lifecycle(
+    place: Place,
+) -> Result<()> {
+    let s = Setup::start(place).await?;
+    let id = s.sprint(&s.editor).await?;
+    let delete = json!({"type":"DELETE_DOCUMENT","scope":"document","input":{"documentId":id}});
+    let upgrade = json!({"type":"UPGRADE_DOCUMENT","scope":"document",
+        "input":{"documentId":id,"fromVersion":1,"toVersion":2}});
+    let mut signed = action("SET_GOAL", json!({"goal":"Ship"}));
+    signed["context"] = json!({"signer":{"user":{"address":ADMIN}}});
+    for (how, actions, reason) in [
+        (
+            "cascade",
+            json!([]),
+            "Cascade delete is not offered to pieces",
+        ),
+        (
+            "execute",
+            json!([delete]),
+            "DELETE_DOCUMENT is a document lifecycle action, which pieces may not execute",
+        ),
+        (
+            "write",
+            json!([upgrade]),
+            "UPGRADE_DOCUMENT is a document lifecycle action, which pieces may not execute",
+        ),
+        (
+            "execute",
+            json!([signed]),
+            "Action SET_GOAL carries a signer; the host signs every action",
+        ),
+    ] {
+        let known = s.explain(how, &id, actions).await?;
+        assert_eq!(known["name"], "ReactorAccessDeniedError", "{known}");
+        assert_eq!(known["message"], reason);
+        s.editor
+            .require(&ph_sdk::DocumentKey::new(&id, "main"))
+            .await?;
+    }
+    let run = s.run("change", "delete", &id, Value::Null).await?;
     assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
     Ok(())
 }

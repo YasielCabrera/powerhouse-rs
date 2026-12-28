@@ -678,6 +678,7 @@ A block with `requireReactor: "write"` gets `ctx.reactor` with the access of the
 | `DocumentModelUnavailableError` | The server does not have the model of the document |
 
 - **`execute`, `executeAsync` and the other writes of `ctx.reactor` fail if any action was not applied.** The actions before it stay. Those of `ctx.reactor.write` give the outcome of each action in `job.result.actions` instead.
+- **A piece cannot delete a document with `"cascade"`**, run an action of the lifecycle such as `DELETE_DOCUMENT` or `UPGRADE_DOCUMENT` with `execute`, or pass on an action with a signer. It gets a `ReactorAccessDeniedError`. To delete one document, use `deleteDocument(id)`.
 
 #### Pieces in a Worker
 
