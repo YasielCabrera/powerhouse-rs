@@ -98,6 +98,11 @@ impl Sessions {
     pub fn descriptor(&self, drive: &str, slot: &str) -> Option<Descriptor> {
         self.drives.get(drive)?.as_ref()?.find(slot).cloned()
     }
+    /// The stored place of this drive is another one now.
+    pub fn reopen(&mut self, drive: &str) {
+        self.drives.remove(drive);
+        self.kept = None;
+    }
     /// A drive could not be read yet. No event tells when it can.
     pub fn unread(&self) -> bool {
         self.unread
@@ -117,7 +122,7 @@ impl Opened {
         self.records.iter().find(|d| d.slot == slot)
     }
 }
-fn lock(sessions: &Mutex<Sessions>) -> MutexGuard<'_, Sessions> {
+pub(crate) fn lock(sessions: &Mutex<Sessions>) -> MutexGuard<'_, Sessions> {
     sessions.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1220,7 +1225,7 @@ impl<'a> Pass<'a> {
                 }
             }
         };
-        match answer {
+        let failure = match answer {
             None => Ok((
                 Value::Null,
                 Some(format!("processor deadline of {limit:?} exceeded")),
@@ -1233,6 +1238,14 @@ impl<'a> Pass<'a> {
                 let error = answer["error"].as_str().map(str::to_owned);
                 Ok((answer, error))
             }
+        };
+        match failure {
+            // It can be a write that a drive refused on its way to another
+            // object. The handler gets the same operations again.
+            Ok((_, Some(error))) if self.runner.reactor.refuses_writes() => {
+                Err(Fault::DRIVE_MOVING.because(error).into())
+            }
+            failure => failure,
         }
     }
 

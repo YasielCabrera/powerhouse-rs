@@ -1,9 +1,9 @@
 //! Trusted host services. Processors consume the durable log. Resolvers
 //! get a request-scoped public client and never receive the store.
 pub use ph_processors::{
-    CancellationToken, Checkpoint, Commit, Delivery, Duties, Handover, Installation, Load,
-    Priority, Processor, Projection, ProjectionRecord, Result, Runner, Settings, Succession, Task,
-    Value, async_trait, inspect_processors, json,
+    Arrival, CancellationToken, Checkpoint, Commit, Delivery, DrivePlace, Duties, Handover,
+    Installation, Load, Priority, Processor, Projection, ProjectionRecord, Result, Runner,
+    Settings, Succession, Task, Value, async_trait, inspect_processors, json,
 };
 mod supervisor;
 pub use supervisor::{Background, Monitor, Passes, Supervisor, TaskStatus};

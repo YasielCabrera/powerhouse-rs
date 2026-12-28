@@ -116,18 +116,20 @@ pub fn runner_with(
     name: &'static str,
     reactor: &Reactor,
     log: &Log,
-    mut record: Value,
+    record: Value,
 ) -> Result<Runner> {
+    Runner::new(reactor.clone(), every(name, log, record)?)
+}
+pub fn every(name: &'static str, log: &Log, mut record: Value) -> Result<Every> {
     record["slot"] = json!("0");
     record["clearable"] = json!(true);
     record["shares"] = json!(["0"]);
-    let every = Every {
+    Ok(Every {
         name,
         driver: DriveFactory::new(&Value::Null)?,
         log: log.clone(),
         record,
-    };
-    Runner::new(reactor.clone(), every)
+    })
 }
 pub fn client(store: Arc<dyn Store>) -> Result<Client> {
     let mut registry = ph_examples::registry()?;
