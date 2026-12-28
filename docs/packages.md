@@ -543,6 +543,7 @@ The server refuses these subgraphs, and the error names the subgraph and the typ
 - The schema names a type that neither the package nor an installed model or package defines. For the same reason, a package cannot be uninstalled while another package uses its types or scalars.
 - The schema defines one of these types itself. It may repeat a scalar.
 - The package has a resolver for a field of one of these types. Use `extend type` to add a field.
+- The schema extends an enum, an input, an interface or a union of another subgraph. It can extend its own types of every kind.
 
 #### Export a scalar
 

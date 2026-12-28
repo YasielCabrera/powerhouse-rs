@@ -1540,7 +1540,7 @@ fn reconcile(name: &str, entries: &mut [Definition]) -> Result<()> {
     }) {
         let kind = Shape::new([def].into_iter()).kind;
         anyhow::bail!(
-            "{} extends the {kind} {name}, but only object types can have extensions",
+            "{} extends the {kind} {name} of another subgraph, which is possible only for object types",
             label(graph.as_ref())
         );
     }
@@ -1632,11 +1632,16 @@ fn compile(
         let own = checks.own(graph.as_ref());
         let parsed = crate::text::parse_schema(graph.sdl())
             .with_context(|| format!("invalid schema of {}", label(graph.as_ref())))?;
-        for item in parsed.definitions {
-            let TypeSystemDefinition::Type(ty) = item else {
-                continue;
-            };
-            let def = ty.node;
+        let types = parsed
+            .definitions
+            .into_iter()
+            .filter_map(|item| match item {
+                TypeSystemDefinition::Type(ty) => Some(ty.node),
+                _ => None,
+            });
+        let types = crate::extend::merge(types.collect())
+            .with_context(|| format!("invalid schema of {}", label(graph.as_ref())))?;
+        for def in types {
             checks.insert(&def, &own);
             let name = def.name.node.to_string();
             if let Some(types) = &mut catalog.types {

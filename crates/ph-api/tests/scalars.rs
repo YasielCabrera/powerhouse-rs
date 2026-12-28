@@ -281,6 +281,49 @@ async fn one_package_decides_about_the_name_of_a_scalar() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_schema_extends_its_own_types_of_every_kind() -> Result<()> {
+    let sdl = "extend enum Size { LARGE } enum Size { SMALL }
+        input Pick { size: Size } extend input Pick { code: String! = \"x\" }
+        type Pen { id: ID } type Cup { id: ID, more: Int }
+        union Ware = Pen extend union Ware = Cup
+        interface Named { id: ID } extend interface Named { more: Int }
+        extend type Cup implements Named
+        type Query { pick(pick: Pick, size: Size): String, ware: Ware, named: Named }";
+    let server = Server::open(sdl, false, &[])?;
+    let given = server
+        .given("{ pick(size: LARGE, pick: { size: LARGE }) }", json!({}))
+        .await?;
+    assert_eq!(
+        given,
+        json!({"size": "LARGE", "pick": {"size": "LARGE", "code": "x"}})
+    );
+    let about = "{ ware: __type(name: \"Ware\") { possibleTypes { name } } named: __type(name: \"Named\") { fields { name } } }";
+    let answer = server.ask("", about, json!({})).await?;
+    assert_eq!(
+        answer["data"],
+        json!({"ware": {"possibleTypes": [{"name": "Pen"}, {"name": "Cup"}]},
+            "named": {"fields": [{"name": "id"}, {"name": "more"}]}})
+    );
+    for (sdl, reason) in [
+        (
+            "enum Size { SMALL } extend enum Size { SMALL } type Query { size: Size }",
+            "an extension of Size repeats its value SMALL",
+        ),
+        (
+            "extend enum PropagationMode { MORE } type Query { size: Int }",
+            "subgraph shop extends the enum PropagationMode of another subgraph",
+        ),
+    ] {
+        let error = Server::open(sdl, false, &[])
+            .err()
+            .map(|e| format!("{e:#}"));
+        let error = error.unwrap_or_default();
+        assert!(error.contains(reason), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn no_value_of_a_scalar_reaches_a_resolver_unread() -> Result<()> {
     let server = Server::open(SHOP, false, &[("codes", CODE)])?;
     // The order of the fields has no meaning.
