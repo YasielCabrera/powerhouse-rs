@@ -1,6 +1,7 @@
 use super::{
     Gateway, Secret,
     routes::{Error, Result},
+    turns::Turn,
 };
 use axum::{
     body::Body,
@@ -10,11 +11,11 @@ use axum::{
     },
     response::Response,
 };
-use ph_api::RequestContext;
-use ph_http::{HeaderName, Method, Request, Url, header::AUTHORIZATION};
+use ph_api::{RequestContext, Ticket};
+use ph_http::{Blocks, Bytes, Cause, HeaderName, Method, Request, Url, header::AUTHORIZATION};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::{sync::LazyLock, time::Duration};
+use std::{io, sync::LazyLock, time::Duration};
 
 const FORWARDED: &[&str] = &[
     "messages",
@@ -40,6 +41,18 @@ fn redact(input: &str, key: &str) -> String {
     SK.replace_all(&clean, "[redacted]").into_owned()
 }
 const CHECK_TIME: Duration = Duration::from_secs(15);
+const BLOCK: usize = 64 * 1024;
+
+/// The blocks of a body that has a place in the memory of a small host. The
+/// place ends when the last block is on its way.
+fn leaving(mut body: Bytes, place: Ticket) -> Blocks<Cause> {
+    Box::pin(async_stream::stream! {
+        while !body.is_empty() {
+            yield Ok::<_, Cause>(body.split_to(body.len().min(BLOCK)));
+        }
+        place.release();
+    })
+}
 
 impl From<ph_http::Error> for Error {
     fn from(_: ph_http::Error) -> Self {
@@ -119,23 +132,36 @@ impl Gateway {
         key: Secret,
         chat: Option<Value>,
         ctx: RequestContext,
+        turn: Turn,
+        place: Option<Ticket>,
     ) -> Result<Response> {
+        let stop = ctx.shutdown().clone();
         let streaming = chat.is_some();
-        let request = match chat {
+        let mut request = match chat {
             Some(body) => self
                 .request(Method::POST, "/chat/completions", key.expose())?
                 .json(&body)?,
             None => self.request(Method::GET, "/models", key.expose())?,
         };
-        let mut upstream = self.http.send(request).await.map_err(|e| match e {
+        request.body = match (request.body, &place) {
+            (ph_http::Body::Bytes(body), Some(place)) => {
+                let size = body.len() as u64;
+                ph_http::Body::Stream(leaving(body, place.clone()), size)
+            }
+            (body, _) => body,
+        };
+        let sent = stop.run_until_cancelled(self.http.send(request)).await;
+        let sent = sent.ok_or_else(Error::stopping)?;
+        let mut upstream = sent.map_err(|e| match e {
             ph_http::Error::Timeout(_) => Error::silent(self.options.provider_seconds),
             other => other.into(),
         })?;
         let status = upstream.status;
         if !status.is_success() {
-            let message = upstream
-                .json::<Value>(256 * 1024)
-                .await
+            let answer = upstream.json::<Value>(256 * 1024);
+            let answer = stop.run_until_cancelled(answer).await;
+            let message = answer
+                .ok_or_else(Error::stopping)?
                 .ok()
                 .and_then(|body| {
                     body["error"]["message"]
@@ -163,23 +189,50 @@ impl Gateway {
         // Backpressure and disconnect flow through the body stream, with
         // no detached proxy task or buffer of the complete conversation.
         let stream = async_stream::try_stream! {
-            while let Some(chunk)=upstream.chunk().await.map_err(|_|std::io::Error::other("provider stream interrupted"))?{
+            let _turn = turn;
+            loop {
+                let next = stop.run_until_cancelled(upstream.chunk()).await;
+                let next = next.ok_or_else(|| io::Error::other("the server stops"))?;
+                let next = next.map_err(|_| io::Error::other("provider stream interrupted"))?;
+                let Some(chunk) = next else { break };
                 match ctx.is_admin() {
                     Ok(true)=>{}
                     // The answer is not complete, so it must not look like that.
-                    Err(e) if let Some((_,text))=ph_api::undecided(&e)=>Err(std::io::Error::other(text))?,
+                    Err(e) if let Some((_,text))=ph_api::undecided(&e)=>Err(io::Error::other(text))?,
                     _=>break,
                 }
                 yield chunk;
             }
         };
-        fn body(
-            s: impl futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Send + 'static,
-        ) -> Body {
+        fn body(s: impl futures::Stream<Item = io::Result<Bytes>> + Send + 'static) -> Body {
             Body::from_stream(s)
         }
         response
             .body(body(stream))
             .map_err(|_| Error::unreachable())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{StreamExt, executor::block_on};
+    use ph_api::Room;
+
+    #[test]
+    fn a_body_on_its_way_gives_its_place_back() {
+        let room = Room::default();
+        let text = vec![b'a'; 256 * 1024];
+        let mut held: Vec<_> = std::iter::from_fn(|| room.place(&text).ok()).collect();
+        let place = Ticket::holding(room.clone(), held.pop().unwrap());
+        // The handler still has the place.
+        let mut blocks = leaving(text.clone().into(), place.clone());
+        let mut sent = vec![];
+        while let Some(block) = block_on(blocks.next()) {
+            assert!(room.place(&text).is_err());
+            sent.extend_from_slice(&block.unwrap());
+        }
+        assert_eq!(sent, text);
+        assert!(room.place(&text).is_ok());
     }
 }

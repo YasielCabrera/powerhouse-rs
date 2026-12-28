@@ -1,6 +1,7 @@
 //! Optional Switchboard gateway. The administrator selects the model and
 //! spending limit. The connected client never needs a provider credential.
 mod routes;
+mod turns;
 mod upstream;
 use anyhow::{Result, ensure};
 use ph_http::{Client, Egress, HeaderValue, Url};
@@ -102,6 +103,7 @@ struct Gateway {
     demo: Option<Arc<Secret>>,
     keys: Vault,
     http: Arc<dyn Client>,
+    turns: turns::Turns,
 }
 impl Gateway {
     fn new(mut options: Options, demo: Option<Secret>, keys: Vault) -> Result<Self> {
@@ -121,6 +123,7 @@ impl Gateway {
             demo: demo.map(Arc::new),
             keys,
             http,
+            turns: Default::default(),
         })
     }
     async fn model(&self) -> Result<String> {
