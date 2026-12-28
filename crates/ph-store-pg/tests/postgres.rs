@@ -219,7 +219,7 @@ async fn a_request_goes_on_when_every_connection_of_the_pool_ended() -> anyhow::
             }
             cluster.sql(
                 "postgres",
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                "SELECT pg_terminate_backend(pid, 60000) FROM pg_stat_activity
                  WHERE pid <> pg_backend_pid() AND backend_type = 'client backend'",
             );
             Ok(())
