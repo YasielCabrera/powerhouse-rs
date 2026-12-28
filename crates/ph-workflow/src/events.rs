@@ -233,10 +233,14 @@ impl Feed {
         // A repetition of this delivery has to look for a purge as well.
         if !self.engine.delivered(&self.flow, &key).await? {
             let given = self.engine.item(&self.flow, payload.clone().into())?;
-            let fits = given.too_large.is_none();
+            let size = given.too_large;
             self.engine.fire_with(&self.flow, &key, given).await?;
-            if !self.engine.forget_erased(&documents).await? && fits {
-                self.engine.previews.deliver(&self.flow, payload);
+            if !self.engine.forget_erased(&documents).await? {
+                let tests = &self.engine.previews;
+                match size {
+                    Some(size) => tests.refuse(&self.flow, &self.engine.loss(size)),
+                    None => tests.deliver(&self.flow, payload),
+                }
             }
             return Ok(());
         }

@@ -1171,6 +1171,13 @@ impl Engine {
         tracing::warn!(workflow = flow, size, "a trigger item is too large");
         Ok(Given::too_large(size))
     }
+    /// Why an item of this size starts no run.
+    pub(crate) fn loss(&self, size: usize) -> String {
+        format!(
+            "The trigger gave an item of {size} bytes. A run can have {} (inputBytes), so this item is lost",
+            self.limits.input_bytes
+        )
+    }
     /// The next pass goes on with this item. `source` can have the secrets of
     /// the items, so this changes only the row in the store.
     async fn note_fired(&self, flow: &str, index: usize, lease: &Lease) -> Result<()> {
