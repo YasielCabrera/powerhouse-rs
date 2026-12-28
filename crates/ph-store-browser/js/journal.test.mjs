@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { PGlite } from "@electric-sql/pglite";
 import { memoryBytes } from "./bytes.mjs";
 import { attachJournal, openJournal } from "./pglite.mjs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
@@ -389,4 +389,102 @@ test("records and history come in pages of a limited size", async () => {
   } finally {
     await session.close();
   }
+});
+// A profile with 500 rows in this table. An earlier release deleted those from
+// number 200 on, and did not store that the table became shorter.
+async function withLostRows(table, { insert, deleted }, use) {
+  const temp = await mkdtemp(join(tmpdir(), "ph-pglite-"));
+  const directory = join(temp, "db");
+  const text = randomBytes(1100).toString("base64");
+  const inTable = `SELECT count(*)::int AS rows FROM ${table} TABLESAMPLE SYSTEM (100)`;
+  const earlier = async (...commands) => {
+    const db = new PGlite(directory);
+    for (const command of commands) await db.exec(command);
+    const { rows } = await db.query(
+      `SELECT pg_relation_filepath('${table}') AS path, (${inTable}) AS rows`,
+    );
+    await db.close();
+    return { rows: rows[0].rows, file: join(directory, rows[0].path) };
+  };
+  let session;
+  try {
+    session = await openJournal({ directory, lock: false });
+    await session.close();
+    const { file } = await earlier(
+      `INSERT INTO ${table} SELECT ${insert},'${text}' FROM generate_series(0,499) n`,
+      "CHECKPOINT",
+    );
+    const before = await readFile(file);
+    await earlier(
+      `DELETE FROM ${table} WHERE ${deleted}`,
+      `VACUUM ${table}`,
+      "CHECKPOINT",
+    );
+    const { size } = await stat(file);
+    assert.ok(size < before.length);
+    await appendFile(file, before.subarray(size));
+    await use({
+      earlier,
+      async open(columns) {
+        session = await openJournal({ directory, lock: false });
+        const { rows } = await session.db.query(
+          `SELECT ${columns} FROM ${table} TABLESAMPLE SYSTEM (100) ORDER BY 1`,
+        );
+        await session.close();
+        return rows;
+      },
+    });
+  } finally {
+    if (session && !session.db.closed) await session.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+const records = {
+  insert: "'ns','key-'||lpad(n::text,4,'0')",
+  deleted: "key>='key-0200'",
+  // One hundred of the deleted records are written again.
+  again: `INSERT INTO ph_records
+    SELECT 'ns','key-'||lpad(n::text,4,'0'),'new' FROM generate_series(200,299) n
+    ON CONFLICT(namespace,key) DO UPDATE SET body=excluded.body`,
+};
+const names = (from, to) =>
+  Array.from(
+    { length: to - from },
+    (_, n) => "key-" + String(from + n).padStart(4, "0"),
+  );
+const written = (rows) => rows.filter((row) => row.new).map(({ key }) => key);
+test("deleted records that came back go again", () =>
+  withLostRows("ph_records", records, async ({ earlier, open }) => {
+    assert.ok((await earlier(records.again)).rows > 500);
+    const found = await open("key,body='new' AS new");
+    assert.deepEqual(
+      found.map(({ key }) => key),
+      names(0, 300),
+    );
+    assert.deepEqual(written(found), names(200, 300));
+  }));
+test("the later one of two records with the same key stays", () =>
+  withLostRows("ph_records", records, async ({ earlier, open }) => {
+    // The copy of the table has all rows in its primary key.
+    const { rows } = await earlier(records.again, "VACUUM FULL ph_records");
+    assert.ok(rows > 500);
+    const found = await open("key,body='new' AS new");
+    assert.equal(new Set(found.map(({ key }) => key)).size, found.length);
+    assert.deepEqual(written(found), names(200, 300));
+  }));
+test("only the events of a purged document go when no index names them", () => {
+  const events = {
+    insert: "n,CASE WHEN n<200 THEN 'kept' ELSE 'other' END",
+    deleted: "document_id='other'",
+  };
+  return withLostRows("ph_events", events, async ({ earlier, open }) => {
+    // Nobody purged the document, so this is damage and stays as it is.
+    const { rows } = await earlier();
+    assert.ok(rows > 200);
+    assert.equal((await open("ordinal")).length, rows);
+    await earlier("INSERT INTO ph_purged VALUES ('other')");
+    const found = await open("ordinal,document_id");
+    assert.equal(found.length, 200);
+    assert.ok(found.every((row) => row.document_id === "kept"));
+  });
 });

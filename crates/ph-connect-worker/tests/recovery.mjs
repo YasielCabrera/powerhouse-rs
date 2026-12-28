@@ -214,6 +214,19 @@ try {
   assert((await largest(repaired, "limit")).file < 8 * MIB);
   console.log("PASS a file above the limit of a value works and is cleaned");
 
+  // The worker ends without closing its database.
+  const cut = await tab();
+  await boot(cut, "cut");
+  const inTable = (page, input) =>
+    page.evaluate((input) => ask("test-rows", "test-counted", input), input);
+  assert.equal((await inTable(cut, { cut: true })).rows, 200);
+  await cut.close();
+  const opened = await tab();
+  await boot(opened, "cut");
+  assert.equal((await inTable(opened)).rows, 200);
+  await opened.close();
+  console.log("PASS a table that became shorter stays so after a crash");
+
   const pair = [await tab(), await tab()];
   for (const page of pair) await boot(page, "stuck");
   const safe = await create(pair[0]);
