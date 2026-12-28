@@ -276,7 +276,7 @@ impl Packages {
         let host = &self.0.host;
         let shared = self.0.reactor.store().shared().is_some();
         let mut running = Running::new(self.0.provision.background.clone());
-        running.has_tables = package.bytes(TABLES_LIBRARY).is_ok();
+        running.has_tables = package.has(TABLES_LIBRARY);
         for export in started {
             match export {
                 Export::Graph(_, Ok(graph)) => running.graphs.push(graph),

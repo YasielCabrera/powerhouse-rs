@@ -136,7 +136,7 @@ pub(crate) fn approved(packages: &Packages) -> Result<Sources> {
                 .to_str()
                 .context("non UTF-8 editor path")?
                 .replace('\\', "/");
-            let source: Arc<str> = std::str::from_utf8(package.bytes(&path)?)?.into();
+            let source: Arc<str> = std::str::from_utf8(&package.bytes(&path)?)?.into();
             ensure!(!source.trim().is_empty(), "editor script is empty");
             for ty in types {
                 let id = ty

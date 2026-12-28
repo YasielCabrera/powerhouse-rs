@@ -302,8 +302,7 @@ impl IsolateCode {
     }
     /// The paths of the files, for a process in the folder of the package.
     pub(super) fn paths(&self) -> Value {
-        let files = self.package.files();
-        json!(files.map(|(path, _)| path).collect::<Vec<_>>())
+        json!(self.package.paths().collect::<Vec<_>>())
     }
     /// The file of the package with this digest. The manifest has the digest
     /// of the package.
@@ -311,7 +310,7 @@ impl IsolateCode {
         let manifest = self.package.manifest();
         let mut artifacts = manifest.artifacts.iter();
         if let Some(artifact) = artifacts.find(|artifact| artifact.sha256 == digest) {
-            return Ok(self.package.bytes(&artifact.path)?.into());
+            return Ok(self.package.bytes(&artifact.path)?);
         }
         ensure!(self.digest()? == digest, "the package has no such file");
         Ok(manifest.canonical()?.into())
@@ -334,13 +333,22 @@ impl IsolateCode {
                 Binding::Node { .. } | Binding::Native { .. } => None,
             })
             .collect();
-        for (path, bytes) in self.package.files() {
+        for path in self.package.paths() {
             let Some(kind) = ModuleKind::of(path).filter(|_| !models.contains(path)) else {
                 continue;
             };
+            // The export that needs a changed file fails at its import.
+            let bytes = match self.package.bytes(path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let package = self.package.name.as_str();
+                    tracing::warn!(target: super::LOG_TARGET, package, "{path} is missing in the package: {error}");
+                    continue;
+                }
+            };
             // The platform would refuse the whole package for one such file.
             if matches!(kind, ModuleKind::Json)
-                && serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err()
+                && serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_err()
             {
                 continue;
             }
@@ -354,7 +362,7 @@ impl IsolateCode {
             modules.push(Module {
                 name: format!("package/{path}"),
                 kind,
-                bytes: bytes.into(),
+                bytes,
             });
         }
         modules

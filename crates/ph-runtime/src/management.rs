@@ -115,7 +115,7 @@ pub struct Installed {
 impl Installed {
     fn entry(package: &VerifiedPackage, source: Option<&Approved>) -> Result<Self> {
         let version = source.and_then(|s| s.version.clone());
-        let version = version.or_else(|| version_in(package.bytes("package.json").ok()?));
+        let version = version.or_else(|| version_in(&package.bytes("package.json").ok()?));
         let registry = source.map(|s| s.registry_url.clone());
         Ok(Self {
             managed: source.is_some(),
@@ -303,14 +303,6 @@ fn sources(approved: Vec<Approved>, fixed: &BTreeSet<String>) -> Result<(Sources
         }
     }
     Ok((sources, starting))
-}
-
-/// The bytes of a package that has no folder.
-fn in_memory(package: &VerifiedPackage) -> usize {
-    match package.in_memory() {
-        true => package.files().map(|(_, bytes)| bytes.len()).sum(),
-        false => 0,
-    }
 }
 
 /// The installed uploads by their names, and why one cannot be read.
@@ -682,8 +674,8 @@ impl PackageManager {
     fn fits(&self, name: &str, package: &VerifiedPackage) -> Result<()> {
         let mut all = self.packages();
         all.retain(|other| other.name != name);
-        let bytes: usize = all.iter().map(|other| in_memory(other)).sum();
-        let bytes = bytes + in_memory(package);
+        let bytes: usize = all.iter().map(|other| other.memory()).sum();
+        let bytes = bytes + package.memory();
         ensure!(
             bytes <= IN_MEMORY,
             Fault::BAD_USER_INPUT.because(format!(

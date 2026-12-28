@@ -47,7 +47,8 @@ fn install(loader: &PackageLoader, manifest: &PackageManifest, files: &Files) ->
     let by_digest = block_on(verify_stored(&text, &storage));
     let package = match (by_path, by_digest) {
         (Ok(one), Ok(other)) => {
-            assert!(one.files().eq(other.files()));
+            assert!(one.paths().eq(other.paths()));
+            assert!(other.memory() > 0);
             other
         }
         (Err(one), Err(other)) => {

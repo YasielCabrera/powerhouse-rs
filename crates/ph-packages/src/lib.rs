@@ -229,12 +229,12 @@ impl PackageLoader {
                 match definition {
                     Some(file) => {
                         let definition =
-                            serde_json::from_slice(package.bytes(file)?).map_err(|e| {
+                            serde_json::from_slice(&package.bytes(file)?).map_err(|e| {
                                 ModelError::Invalid(format!("invalid approved definition: {e}"))
                             })?;
-                        Ok(vec![wasm.load(bytes, definition)?])
+                        Ok(vec![wasm.load(&bytes, definition)?])
                     }
-                    None => wasm.load_all(bytes),
+                    None => wasm.load_all(&bytes),
                 }
             }
             #[cfg(feature = "quickjs")]
@@ -245,7 +245,8 @@ impl PackageLoader {
                     .ok_or_else(|| ModelError::Unavailable("QuickJS host disabled".into()))?;
                 limits.quickjs(&mut quickjs);
                 self.cap(&mut quickjs.max_heap_bytes);
-                let bundle = std::str::from_utf8(package.bytes(path)?)
+                let bundle = package.bytes(path)?;
+                let bundle = std::str::from_utf8(&bundle)
                     .map_err(|e| ModelError::Invalid(format!("invalid JavaScript bundle: {e}")))?;
                 quickjs.load(bundle)
             }

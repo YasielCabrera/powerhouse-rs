@@ -130,9 +130,10 @@ fn create(file: &mut File, pkg: &VerifiedPackage) -> Result<usize> {
             bytes.push(b'\n');
             out.write_all(&bytes)?;
             size += bytes.len() as u64;
-        } else if let Ok(bytes) = pkg.bytes(name) {
+        } else if pkg.has(name) {
+            let bytes = pkg.bytes(name)?;
             out.start_file(name, options)?;
-            out.write_all(bytes)?;
+            out.write_all(&bytes)?;
             size += bytes.len() as u64;
         } else {
             let path = pkg.directory().join(name);

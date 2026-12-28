@@ -121,7 +121,7 @@ pub fn prepare(manifests: &[PathBuf], wasm: &[PathBuf], dir: &Path) -> Result<Ap
                 } => {
                     let data = pkg.bytes(path)?;
                     let target = dir.join(format!("guest-{n}-{i}.wasm"));
-                    ph_model_wasm::load_all(data)?;
+                    ph_model_wasm::load_all(&data)?;
                     fs::write(&target, data)?;
                     models.push(json!({"wasm":true,"path":target}));
                 }
