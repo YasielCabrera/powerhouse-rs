@@ -5,7 +5,7 @@ import {
   workerData,
   receiveMessageOnPort,
 } from "node:worker_threads";
-import { setFlagsFromString } from "node:v8";
+import { getHeapStatistics, setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 const invalid = (message) => new TypeError(message);
 outputLog.part = () => {
@@ -110,6 +110,7 @@ const platform = {
     process.getActiveResourcesInfo().length === ports(),
   used: () => (hostPorts ??= ports()),
   opened: () => parentPort && collectSoon(),
+  heap: () => getHeapStatistics().used_heap_size,
 };
 /** Answer the server until the last part has closed. */
 function serveProcess(load) {

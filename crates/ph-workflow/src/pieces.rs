@@ -735,6 +735,7 @@ impl Piece {
         allowed.extend(limits.allow_addresses.iter().cloned());
         let entry = entry.option("allowAddresses", json!(allowed));
         let node = Node::open(entry, options).await?;
+        options.max_requests = limits.worker_max_requests;
         let mut piece = node.description()["descriptor"].clone();
         for trigger in piece["triggers"].as_array_mut().into_iter().flatten() {
             refuse_renewal(trigger);

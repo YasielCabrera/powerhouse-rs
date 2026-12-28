@@ -84,8 +84,11 @@ pub struct Limits {
     pub retention_days: Option<u32>,
     /// Private addresses every piece may connect to, as IPs or CIDR ranges.
     pub allow_addresses: Vec<String>,
-    /// JavaScript heap of each piece worker.
+    /// JavaScript heap of each piece worker. One that uses more than 80 % of it
+    /// after a call is replaced before the next call.
     pub worker_memory_mb: Option<u32>,
+    /// The calls after which a piece worker is replaced.
+    pub worker_max_requests: u32,
 }
 impl Limits {
     pub fn validate(&self) -> Result<()> {
@@ -100,7 +103,8 @@ impl Limits {
                 && self.webhook_reconcile >= crate::sources::MIN_INTERVAL
                 && self.max_steps > 0
                 && !self.step_timeout.is_zero()
-                && self.worker_memory_mb.is_none_or(|mb| mb >= 32),
+                && self.worker_memory_mb.is_none_or(|mb| mb >= 32)
+                && self.worker_max_requests > 0,
             "invalid workflow limits"
         );
         Ok(())
@@ -155,6 +159,7 @@ impl Default for Limits {
             retention_days: Some(30),
             allow_addresses: vec![],
             worker_memory_mb: None,
+            worker_max_requests: 1000,
         }
     }
 }

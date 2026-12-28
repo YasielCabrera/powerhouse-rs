@@ -22,6 +22,8 @@ on_each_host! {
     a_call_that_times_out_ends_alone,
     the_defaults_of_a_piece_apply_after_the_settings_of_the_author,
     a_piece_with_client_credentials_is_refused_at_the_start,
+    a_piece_that_keeps_memory_gets_another_process,
+    a_process_of_a_piece_has_a_number_of_calls,
 }
 
 const PIECE: &str = "@test/piece";
@@ -370,8 +372,6 @@ async fn a_private_address_is_refused() -> Result<()> {
     );
     Ok(())
 }
-
-async fn polled_items_start_once_and_a_failed_poll_keeps_its_place(place: Place) -> Result<()> {
 /// The answer of the DNS server in the piece says that a query left it.
 #[tokio::test]
 async fn a_piece_has_only_the_network_of_its_requests() -> Result<()> {
@@ -402,6 +402,8 @@ async fn a_piece_has_only_the_network_of_its_requests() -> Result<()> {
     site.abort();
     Ok(())
 }
+
+async fn polled_items_start_once_and_a_failed_poll_keeps_its_place(place: Place) -> Result<()> {
     let store = memory();
     let build = |crash: Value| {
         let store = store.clone();
@@ -893,5 +895,52 @@ async fn pieces_come_and_go_while_the_engine_runs() -> Result<()> {
     assert_eq!(engine.stored_value("feed", "cursor").await?, None);
     let run = engine.run("props", "2", json!({})).await?;
     assert_eq!(run.status, Status::Failed);
+    Ok(())
+}
+
+/// The outputs of an action that a loop calls.
+async fn repeat(place: Place, limits: Limits, action: &str, times: usize) -> Result<Vec<Value>> {
+    let options = json!({"name":PIECE,"version":"1"});
+    let edge = |from: &str, port: &str, to: &str| json!({"id":to,"from":from,"to":to,"port":port});
+    let items: Vec<_> = (0..times).collect();
+    let mut each = step("loop", "loop", json!({"items":items}));
+    each["pieceName"] = json!(CORE);
+    let flow = json!({"id":"repeat","definition":{
+        "steps":[each, step("call", action, json!({}))],
+        "edges":[edge("start", "next", "loop"), edge("loop", "each", "call")],
+        "trigger":{"id":"start","pieceName":CORE,"pieceVersion":"1","triggerName":"manual"}}});
+    let engine = piece(place, Builder::new(memory()).limits(limits), options)
+        .await?
+        .workflow(serde_json::from_value(flow)?)?
+        .build()?;
+    let run = engine.run("repeat", "1", json!({})).await?;
+    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+    let calls = run.steps.iter().filter(|step| step.key == "call");
+    Ok(calls.map(|step| step.output.clone()).collect())
+}
+async fn a_piece_that_keeps_memory_gets_another_process(place: Place) -> Result<()> {
+    let mut limits = Limits {
+        worker_memory_mb: Some(128),
+        ..Default::default()
+    };
+    if place == Place::Isolate {
+        // The platform does not tell how much memory it uses.
+        limits.worker_max_requests = 10;
+    }
+    let outputs = repeat(place, limits, "hoard", 200).await?;
+    assert_eq!(outputs.len(), 200);
+    let most = outputs.iter().filter_map(|output| output["kept"].as_u64());
+    let most = most.max().context("no output")?;
+    assert!((2..=20).contains(&most), "{most}");
+    Ok(())
+}
+async fn a_process_of_a_piece_has_a_number_of_calls(place: Place) -> Result<()> {
+    let limits = Limits {
+        worker_max_requests: 3,
+        ..Default::default()
+    };
+    let outputs = repeat(place, limits, "count", 7).await?;
+    let counts: Vec<_> = outputs.iter().map(|output| &output["count"]).collect();
+    assert_eq!(json!(counts), json!([1, 2, 3, 1, 2, 3, 1]));
     Ok(())
 }

@@ -29,6 +29,7 @@ const block = (name, props, run, extra = {}) => ({
   ...extra,
 });
 let attempts = 0;
+const kept = [];
 const enabled = [];
 
 const actions = {
@@ -48,6 +49,11 @@ const actions = {
     text: propsValue.text,
     length: propsValue.text.length,
   })),
+  // Its module keeps five megabytes of each call.
+  hoard: block("hoard", {}, async () => ({
+    kept: kept.push(new Array(655_360).fill(Math.PI)),
+  })),
+  count: block("count", {}, async () => ({ count: ++attempts })),
   flaky: block(
     "flaky",
     {},
@@ -164,12 +170,6 @@ const actions = {
   connect: block("connect", { url: text(true) }, async ({ propsValue }) => ({
     status: (await fetch(propsValue.url)).status,
   })),
-  stubborn: block(
-    "stubborn",
-    {},
-    async () => {
-      throw new Error("not today");
-    },
   // What each way to the network gives. Its own DNS server knows no name.
   network: block("network", { url: text(true) }, async ({ propsValue }) => {
     const outcome = (start) =>
@@ -217,6 +217,12 @@ const actions = {
     server.close();
     return found;
   }),
+  stubborn: block(
+    "stubborn",
+    {},
+    async () => {
+      throw new Error("not today");
+    },
     { defaultRetry: { maxAttempts: 3, initialDelaySeconds: 0 } },
   ),
   sluggish: block(

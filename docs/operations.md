@@ -2423,10 +2423,13 @@ The samples of tests with data of the document go too. A step that is at work fi
 | `PH_WORKFLOWS_WEBHOOK_RECONCILE_MS` | `webhookReconcileMs` | 15 minutes |
 | `PH_WORKFLOWS_WEBHOOK_TIMEOUT_MS` | `webhookTimeoutMs` | 30 seconds |
 | `PH_WORKFLOWS_WORKER_MEMORY_MB` | `workerMemoryMb` | [`extensionLimits.workerMemoryMb`](#limit-the-code-of-packages) |
+| `PH_WORKFLOWS_WORKER_MAX_REQUESTS` | `workerMaxRequests` | 1,000 calls of a process |
 | `PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES` | `allowAddresses` | None |
 | None | `maxSteps` | 100,000 step records of one run. Its loops stop there |
 | None | `journalBytes` | 128 MiB of step records of one run. Its loops stop there, and the steps outside loops can use as much again |
 | `PH_WORKFLOWS_RUN_RETENTION_DAYS` | `retentionDays` | 30. To keep every run use `0`, or `null` in `workflowLimits` |
+
+A process of a piece works on one call at a time, and serves the next one after it. As in TypeScript, another process replaces it after `workerMaxRequests` calls, or when it uses more than 80 % of `workerMemoryMb` after a call. So a piece that keeps something of each call does not end in the middle of one. On a Worker, an isolate is only replaced after the number of calls, because the platform does not tell its memory.
 
 If a step returns more than `outputBytes`, 1 MiB by default, it fails with the error name `OutputLimit` and the size. The action did its work, so the server does not repeat it by itself, and only its output is lost. To go on, raise `workflowLimits.outputBytes` and start a rerun, which calls the action again. The next step can read an output of any size that this limit allows.
 
@@ -2434,11 +2437,11 @@ If a step returns more than `outputBytes`, 1 MiB by default, it fails with the e
 
 Pieces, and the token requests of [connection documents](#sign-in-with-oauth2), cannot connect to private or loopback addresses. List the ones they need, as IPs or CIDR ranges, in `allowAddresses`. To open an address for one piece only, set `allowAddresses` in that piece's options instead.
 
+As in TypeScript, a piece also cannot listen for connections, use UDP or call the resolver functions of `node:dns`, such as `resolve4`. It gets an `EgressDeniedError`. `fetch`, `node:http` and `dns.lookup` work.
+
 A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph, which needs `WRITE` for the workflow. It stays the same across restarts.
 
 ### Workflows with a schedule
-As in TypeScript, a piece also cannot listen for connections, use UDP or call the resolver functions of `node:dns`, such as `resolve4`. It gets an `EgressDeniedError`. `fetch`, `node:http` and `dns.lookup` work.
-
 
 A `schedule` trigger needs a `mode`. Everything that TypeScript refuses is refused with the same text, with one exception: a `cron` without a `mode` still runs, as in earlier versions, and the log has a warning.
 

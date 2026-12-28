@@ -45,6 +45,9 @@ pub struct NodeOptions {
     pub timeout: Duration,
     pub max_frame_bytes: usize,
     pub heap_mb: u32,
+    /// The calls of a workflow piece after which another process gets the next
+    /// one. Nothing else uses it.
+    pub max_requests: u32,
     /// End the process after this time without a call. The next call starts it
     /// again, which takes a part of a second. None keeps it.
     pub idle: Option<Duration>,
@@ -118,6 +121,7 @@ impl Default for NodeOptions {
             timeout: Duration::from_secs(10),
             max_frame_bytes: 16 * 1024 * 1024,
             heap_mb: 256,
+            max_requests: 1000,
             idle: None,
             output: Output::Log,
             package: None,

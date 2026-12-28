@@ -195,6 +195,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_WORKFLOWS_WEBHOOK_RECONCILE_MS` | `workflowLimits.webhookReconcileMs` | The same |
 | `PH_WORKFLOWS_WEBHOOK_TIMEOUT_MS` | `workflowLimits.webhookTimeoutMs` | The same |
 | `PH_WORKFLOWS_WORKER_MEMORY_MB` | `workflowLimits.workerMemoryMb` | The same |
+| `PH_WORKFLOWS_WORKER_MAX_REQUESTS` | `workflowLimits.workerMaxRequests` | The same |
 | `PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES` | `workflowLimits.allowAddresses` | The same |
 | `PH_WORKFLOWS_RUN_RETENTION_DAYS` | `workflowLimits.retentionDays` | The same. `0` keeps every run |
 
@@ -235,7 +236,7 @@ The start logs a warning for each one that is set.
 | `DOCUMENT_PERMISSION_CACHE_TTL_MS`, `WS_CREDENTIAL_RECHECK_INTERVAL_MS` | Permissions are not cached, and open subscriptions are checked every second |
 | `REACTOR_DB_POOL_SIZE_WORKER`, `REACTOR_DB_POOL_SIZE_PROJECTION` | One pool serves every worker. Size it with REACTOR_DB_POOL_SIZE_HOST |
 | `PH_CATCH_UP_PRIORITY` | Catch-up work shares the execution pool. Size it with REACTOR_WORKERS |
-| `PH_WORKFLOWS_RUN_CONCURRENCY`, `PH_WORKFLOWS_RUN_QUEUE_DEPTH`, `PH_WORKFLOWS_TRIGGER_SLOTS`, `PH_WORKFLOWS_ADMIT_MAX_ELU`, `PH_WORKFLOWS_WORKER_MIN`, `PH_WORKFLOWS_WORKER_MAX_REQUESTS` | Each piece package has one worker that serves its calls concurrently. Limit runs with PH_WORKFLOWS_RUNS_IN_FLIGHT |
+| `PH_WORKFLOWS_RUN_CONCURRENCY`, `PH_WORKFLOWS_RUN_QUEUE_DEPTH`, `PH_WORKFLOWS_TRIGGER_SLOTS`, `PH_WORKFLOWS_ADMIT_MAX_ELU`, `PH_WORKFLOWS_WORKER_MIN` | A piece has a worker for each call that runs. Limit runs with PH_WORKFLOWS_RUNS_IN_FLIGHT |
 | `PH_WORKFLOWS_SINGLETON_OWNER` | Servers that share a store run each background work on one of them. See `node.instances` |
 | `PH_WORKFLOWS_HOST_CALL_TIMEOUT_MS`, `PH_WORKFLOWS_ATTACHMENT_CACHE_BYTES`, `PH_WORKFLOWS_PIECE_INSTALL_TIMEOUT_MS`, `PH_WORKFLOWS_WORKER_COMPILE_CACHE`, `PH_WORKFLOWS_WORKER_CPU_PROF_DIR` | It tunes the TypeScript workflow runtime. workflowLimits holds the limits of this one |
 | `PH_TELEMETRY`, `PH_TELEMETRY_DIR`, `PH_PROCESSOR_TIMING`, `PH_PROCESSOR_TIMING_WINDOW_MS`, `PH_PROCESSOR_TIMING_LOG_MS`, `PH_PROCESSOR_SLOW_BATCH_MS`, `PH_MEMORY_TELEMETRY`, `PH_MEMORY_TELEMETRY_CONSOLE`, `PH_MEMORY_TELEMETRY_CONSOLE_INTERVAL_MS`, `PH_MEMORY_TELEMETRY_FILE`, `PH_MEMORY_TELEMETRY_FILE_KEEP`, `PH_MEMORY_TELEMETRY_FILE_MAX_MB`, `PH_MEMORY_TELEMETRY_INTERVAL_MS`, `PH_MEMORY_TELEMETRY_OUTPUT`, `PH_MEMORY_TELEMETRY_RING`, `PH_MEMORY_TELEMETRY_WINDOW_MIN`, `PH_MEMORY_TELEMETRY_WORKERS`, `PH_HEAP_SNAPSHOT_DIR` | Use /metrics or PH_OTEL_ENDPOINT |
@@ -718,7 +719,8 @@ Limits of workflow runs. See [workflow limits](operations.md#workflow-limits-and
 | `workflowLimits.webhookReconcileMs` | number | `900000` | Works | Webhook triggers also poll, to find deliveries their sender dropped. |
 | `workflowLimits.retentionDays` | number | `30` | Works | Days to keep a finished run. `null` keeps every run. |
 | `workflowLimits.allowAddresses` | list of text |  | No meaning: a Worker refuses each private address | Private addresses every piece may connect to, as IPs or CIDR ranges. |
-| `workflowLimits.workerMemoryMb` | number |  | No meaning: the platform gives 128 MB to each part of a package. This counts only for a companion, see `extensions.companion` | JavaScript heap of each piece worker. |
+| `workflowLimits.workerMemoryMb` | number |  | No meaning: the platform gives 128 MB to each part of a package. This counts only for a companion, see `extensions.companion` | JavaScript heap of each piece worker. One that uses more than 80 % of it after a call is replaced before the next call. |
+| `workflowLimits.workerMaxRequests` | number | `1000` | Works | The calls after which a piece worker is replaced. |
 
 ### `peers`
 
