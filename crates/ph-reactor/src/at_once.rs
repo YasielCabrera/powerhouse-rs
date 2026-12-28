@@ -1,0 +1,177 @@
+//! A write of a caller that waits for its end. Nobody else knows the ID of its
+//! job before that. If the job can run at once, one commit has both the job and
+//! its result, so the store never sees it wait. In every other case it goes
+//! through the queue, with the same ID and before every later job.
+use crate::{
+    Action, Admission, DocumentKey, Observation, QUEUE, Reactor, WriteHandle,
+    admission::Input,
+    jobs::{BatchMeta, Begun, Job, Known, Turn, Unanswered},
+    refusal::is_unknown,
+    scheduler::Direct,
+};
+use anyhow::{Context, Result};
+use std::{collections::BTreeMap, time::Duration};
+use uuid::Uuid;
+
+/// A job that needs longer gets into the queue, so that its caller has an ID
+/// that others know before the time of the request ends.
+const LIMIT: Duration = Duration::from_secs(5);
+
+/// The job did not end. With an error, the store can have it.
+type Left = (Input, Option<anyhow::Error>);
+
+impl Reactor {
+    /// Like [`Reactor::submit_as`], for a caller that waits for the end of the
+    /// job and gives its ID to nobody before that. This can already wait for
+    /// the end. It needs fewer writes to the store.
+    pub async fn submit_awaited(
+        &self,
+        key: &DocumentKey,
+        actions: Vec<Action>,
+        admission: Admission,
+    ) -> Result<WriteHandle> {
+        let input = self.prepare_input(key, actions, admission).await?;
+        self.admit_awaited(key, input).await
+    }
+    pub(crate) async fn admit_awaited(
+        &self,
+        key: &DocumentKey,
+        input: Input,
+    ) -> Result<WriteHandle> {
+        let batch = BatchMeta::of(vec![Uuid::now_v7().to_string()]);
+        // With grouped writes, a job costs no write of its own. In careful mode
+        // the store has to know a job before it runs.
+        let waits = self.0.ahead.is_some() || self.is_careful() || self.queue_paused();
+        let flight = match waits {
+            true => None,
+            false => self.0.scheduler.only(key),
+        };
+        let Some(mut flight) = flight else {
+            let handle = self.enqueue_one(input, Known::new(batch)).await?;
+            self.start(key.clone());
+            return Ok(handle);
+        };
+        let id = batch.batch_job_ids[0].clone();
+        let direct = self.0.scheduler.direct(&id);
+        self.observe(Observation::Begun { id: &id });
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let (reactor, key) = (self.clone(), key.clone());
+        // A caller that goes away does not stop it in the middle.
+        ph_rt::spawn(async move {
+            let left = reactor.ahead().at_once(&key, input, &batch, &direct).await;
+            let waits = left.is_some();
+            let handle = match left {
+                None => Ok(WriteHandle {
+                    reactor: reactor.durable(),
+                    id: batch.batch_job_ids[0].clone(),
+                    key: key.clone(),
+                    batch,
+                }),
+                // Nobody else runs this document, so the job keeps its place.
+                Some((input, lost)) => reactor.queue_direct(input, batch, lost, &direct).await,
+            };
+            drop(direct);
+            // The queue has the job, or a stored one needs its publication, or
+            // somebody has to look what became of one without an answer.
+            let unsure = reactor.0.scheduler.next_unsure(&key).is_some();
+            // Without that, the next edit of this caller finds the document free.
+            let more = waits || unsure || flight.again();
+            let _ = tell.send(handle);
+            if more {
+                reactor.work(flight).await;
+            }
+        });
+        told.await.with_context(|| Unanswered { job: id })?
+    }
+    async fn queue_direct(
+        &self,
+        input: Input,
+        batch: BatchMeta,
+        lost: Option<anyhow::Error>,
+        direct: &Direct,
+    ) -> Result<WriteHandle> {
+        let job = batch.batch_job_ids[0].clone();
+        let sent = lost.is_some();
+        let known = Known {
+            lost,
+            direct: Some(direct),
+            ..Known::new(batch)
+        };
+        let queued = self.enqueue_one(input, known).await;
+        queued.map_err(|error| match sent && !error.is::<Unanswered>() {
+            true => error.context(Unanswered { job }),
+            false => error,
+        })
+    }
+    async fn enqueue_one(&self, input: Input, known: Known<'_>) -> Result<WriteHandle> {
+        let handle = self.enqueue(vec![input], Some(known)).await?.pop();
+        handle.context("missing write handle")
+    }
+    /// How long a job can run without a place in a queue.
+    pub(crate) fn at_once_limit(&self) -> Duration {
+        LIMIT.min(self.config().read_timeout / 2)
+    }
+    async fn at_once(
+        &self,
+        key: &DocumentKey,
+        mut input: Input,
+        batch: &BatchMeta,
+        direct: &Direct,
+    ) -> Option<Left> {
+        match self.run_unqueued(key, &mut input, batch, direct).await {
+            Ok(Turn::Done) => None,
+            Ok(_) => Some((input, None)),
+            Err(error) => {
+                let unsure = self.0.scheduler.next_unsure(key);
+                let sent = unsure.is_some_and(|job| job.id == batch.batch_job_ids[0]);
+                Some((input, Some(error).filter(|e| sent && is_unknown(e))))
+            }
+        }
+    }
+    /// The job gets its time while nobody else of this process can use its
+    /// queues. A write that this process accepts after that gets a later time, and
+    /// comes behind it also if this job has to go into the queue. Another server
+    /// knows nothing of the job before its commit, so a write there can sort before
+    /// it. In both cases the guard of the head keeps them apart.
+    async fn run_unqueued(
+        &self,
+        key: &DocumentKey,
+        input: &mut Input,
+        batch: &BatchMeta,
+        direct: &Direct,
+    ) -> Result<Turn> {
+        self.settle_held().await?;
+        // Both see no queue with this job, so they have to wait for its end.
+        let _admission = self.0.model_gate.read().await;
+        let documents = input.queues().into_iter().map(|key| key.document_id);
+        let _entering = self.enter(documents)?;
+        self.verify_profile().await?;
+        let queues: BTreeMap<_, _> = input
+            .queues()
+            .into_iter()
+            .map(|key| (key.storage_key(), key))
+            .collect();
+        let slots: Vec<_> = queues.keys().map(String::as_str).collect();
+        let accepting = self.0.scheduler.queues(slots.iter().copied()).await;
+        if !self.store().lookup(QUEUE, &slots).await?.is_empty() {
+            return Ok(Turn::Idle);
+        }
+        let inputs = std::slice::from_mut(input);
+        direct.until(self.follow_queues(inputs, &BTreeMap::new()).await?);
+        drop(accepting);
+        // A job that is unsure can hold up this one.
+        if self.0.scheduler.next_unsure(key).is_some() {
+            return Ok(Turn::Idle);
+        }
+        let Ok(turn) = self.0.scheduler.permits.try_acquire() else {
+            return Ok(Turn::Idle);
+        };
+        let begun = Begun {
+            job: Job::of(input, batch, 0),
+            revision: 0,
+            input,
+            queues,
+        };
+        self.carry_out(key, turn, true, begun).await
+    }
+}

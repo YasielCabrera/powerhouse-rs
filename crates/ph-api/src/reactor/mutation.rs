@@ -80,7 +80,11 @@ pub(super) async fn resolve(
                 .cloned()
                 .map(action)
                 .collect::<Result<Vec<_>>>()?;
-            let handle = ctx.submit(&key, actions).await.map_err(|error| {
+            let submitted = match field {
+                "mutateDocumentAsync" | "executeAsync" => ctx.submit(&key, actions).await,
+                _ => ctx.submit_awaited(&key, actions).await,
+            };
+            let handle = submitted.map_err(|error| {
                 let untyped = Fault::of(&error).is_none();
                 if untyped || Fault::DOCUMENT_NOT_FOUND.caused(&error) {
                     failed(error)
@@ -327,7 +331,7 @@ impl RequestContext {
                 .await?;
             self.host.reactor.require_relationship(&edge).await?;
         }
-        let h = self.submit(&source.key(), vec![action]).await?;
+        let h = self.submit_awaited(&source.key(), vec![action]).await?;
         let job = h.readable().await;
         let job = job.map_err(|error| Kept::with_lost(error, &h.id))?;
         job.ensure_applied()?;

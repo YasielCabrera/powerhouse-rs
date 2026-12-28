@@ -4,6 +4,7 @@ use crate::{
     DocumentKey, Event, JobStatus, QUEUE, Reactor,
     jobs::{MAX_RETRY_DELAY, Queue},
     refusal::is_short,
+    wait,
 };
 use ph_rt::time::Instant;
 use serde::Serialize;
@@ -43,6 +44,9 @@ pub(crate) struct Unsure {
     pub created: Option<String>,
 }
 
+/// The newest time for each queue of a job.
+type Newest = BTreeMap<String, i64>;
+
 pub(crate) struct Scheduler {
     limit: usize,
     pub permits: Semaphore,
@@ -54,6 +58,9 @@ pub(crate) struct Scheduler {
     /// The jobs that run now. The store has them as pending, because a job
     /// that did not end starts again after a crash in both cases.
     running: Mutex<BTreeSet<String>>,
+    /// The attempts to run a job without a queue. They have no time before they
+    /// looked at the queues.
+    direct: Mutex<BTreeMap<String, Newest>>,
     /// See `Unsure`. The jobs of a document are in their order.
     unsure: Mutex<BTreeMap<DocumentKey, Vec<Unsure>>>,
     /// The workers that wait for a store that failed.
@@ -100,6 +107,7 @@ impl Scheduler {
             pending: Mutex::default(),
             busy: Mutex::default(),
             running: Mutex::default(),
+            direct: Mutex::default(),
             unsure: Mutex::default(),
             resting: AtomicUsize::new(0),
             projection: Arc::new(Semaphore::new(1)),
@@ -124,6 +132,30 @@ impl Scheduler {
     pub fn run(&self, id: &str) -> Running<'_> {
         self.jobs_now().insert(id.to_owned());
         Running(id.to_owned(), self)
+    }
+    /// An attempt to run this job without a queue, until the result is dropped.
+    pub fn direct(self: &Arc<Self>, id: &str) -> Direct {
+        self.direct_now().insert(id.to_owned(), Newest::new());
+        Direct(id.to_owned(), self.clone())
+    }
+    /// The newest time in the jobs that run now without this queue. The caller
+    /// holds the queue.
+    pub fn newest(&self, slot: &str) -> Option<i64> {
+        let direct = self.direct_now();
+        direct
+            .values()
+            .filter_map(|times| times.get(slot))
+            .max()
+            .copied()
+    }
+    /// Wait for the jobs that run without a queue. No queue shows them.
+    pub async fn direct_ended(&self, goes_on: impl Fn() -> bool) {
+        while !self.direct_now().is_empty() && goes_on() {
+            wait(10).await;
+        }
+    }
+    fn direct_now(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Newest>> {
+        self.direct.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn runs(&self, id: &str) -> bool {
         self.jobs_now().contains(id)
@@ -166,7 +198,9 @@ impl Scheduler {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let keys = pending.keys().cloned().collect();
         drop(pending);
-        (keys, self.jobs_now().clone())
+        let mut jobs = self.jobs_now().clone();
+        jobs.extend(self.direct_now().keys().cloned());
+        (keys, jobs)
     }
     pub fn conflict(&self) {
         self.conflicts.fetch_add(1, Relaxed);
@@ -185,12 +219,19 @@ impl Scheduler {
         guards
     }
     fn request(self: &Arc<Self>, key: &DocumentKey) -> Option<Flight> {
+        let flight = self.only(key);
+        if flight.is_none() {
+            self.merged.fetch_add(1, Relaxed);
+        }
+        flight
+    }
+    /// The work on this document, if nobody has it.
+    pub fn only(self: &Arc<Self>, key: &DocumentKey) -> Option<Flight> {
         let mut requests = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(again) = requests.get_mut(key) {
             // The worker may have just observed an empty queue. It must
             // check again, even if no further jobs are submitted.
             *again = true;
-            self.merged.fetch_add(1, Relaxed);
             return None;
         }
         requests.insert(key.clone(), false);
@@ -217,6 +258,25 @@ impl Drop for Running<'_> {
     }
 }
 
+pub(crate) struct Direct(String, Arc<Scheduler>);
+impl Direct {
+    /// The caller holds the queues of the job, and they are empty. So every
+    /// later job follows.
+    pub fn until(&self, newest: Newest) {
+        self.1.direct_now().insert(self.0.clone(), newest);
+    }
+    /// The times of [`Self::until`]. A job with them is the first of its queues.
+    pub fn newest(&self) -> Option<Newest> {
+        let newest = self.1.direct_now().get(&self.0).cloned();
+        newest.filter(|newest| !newest.is_empty())
+    }
+}
+impl Drop for Direct {
+    fn drop(&mut self) {
+        self.1.direct_now().remove(&self.0);
+    }
+}
+
 struct Resting(Arc<Scheduler>);
 impl Resting {
     fn new(pool: &Arc<Scheduler>) -> Self {
@@ -230,13 +290,13 @@ impl Drop for Resting {
     }
 }
 
-struct Flight {
+pub(crate) struct Flight {
     pool: Arc<Scheduler>,
     key: DocumentKey,
     retired: bool,
 }
 impl Flight {
-    fn again(&mut self) -> bool {
+    pub fn again(&mut self) -> bool {
         let mut requests = self.pool.pending.lock().unwrap_or_else(|e| e.into_inner());
         if requests.get_mut(&self.key).is_some_and(std::mem::take) {
             return true;
@@ -297,7 +357,16 @@ impl Reactor {
             let mut events = self.0.events.subscribe();
             for id in jobs {
                 let mut patience = crate::Patience::default();
-                while let Some(job) = self.job(&id).await? {
+                loop {
+                    let Some(job) = self.job(&id).await? else {
+                        // One without a queue is in the store when it ends.
+                        let pool = &self.0.scheduler;
+                        if !pool.runs(&id) && !pool.direct_now().contains_key(&id) {
+                            break;
+                        }
+                        crate::wake_on(&mut events, &mut patience, true, |_| true).await;
+                        continue;
+                    };
                     let readable = self.projections_enabled();
                     let done = job.status == JobStatus::Failed
                         || job.status == JobStatus::ReadReady
@@ -359,13 +428,16 @@ impl Reactor {
         self.start(key.clone());
     }
     pub(crate) fn start(&self, key: DocumentKey) {
-        let Some(mut flight) = self.0.scheduler.request(&key) else {
-            return;
-        };
+        if let Some(flight) = self.0.scheduler.request(&key) {
+            ph_rt::spawn(self.clone().work(flight));
+        }
+    }
+    /// Run the queue of a document until nobody asks for it again.
+    pub(crate) fn work(self, mut flight: Flight) -> impl Future<Output = ()> + use<> {
         // A pause must not keep a closed Reactor alive.
         let origin = (Arc::downgrade(&self.0), self.1.clone());
-        let mut reactor = self.clone();
-        let worker = async move {
+        let (mut reactor, key) = (self, flight.key.clone());
+        async move {
             let mut pause = RETRY;
             let mut told = Instant::now();
             loop {
@@ -402,7 +474,6 @@ impl Reactor {
                     break;
                 }
             }
-        };
-        ph_rt::spawn(worker);
+        }
     }
 }

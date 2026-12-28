@@ -45,7 +45,7 @@ pub struct Outage<S = MemoryStore> {
     /// The next commit to this namespace reaches the database, and its answer
     /// is lost.
     pub silent: Mutex<Option<&'static str>>,
-    /// The database goes away with that answer.
+    /// The database goes away with that answer, or after it `refused` one.
     pub leaves: AtomicBool,
     /// Or only so many reads of a record in the namespace fail after it.
     pub forgets: AtomicUsize,
@@ -131,10 +131,10 @@ impl<S: Store> Outage<S> {
         if !names.any(|name| name == "reactor.job") {
             return None;
         }
-        let mut values = batch
-            .changes
-            .iter()
-            .filter_map(|(.., value)| value.as_ref());
+        let values = batch.changes.iter();
+        let values = values.filter_map(|(.., value)| value.as_ref());
+        // A job that did not wait in a queue comes with its operations.
+        let mut values = values.chain(batch.appends.iter().map(|append| &append.payload));
         let named = values.any(|value| value.to_string().contains(text));
         named.then_some(fate)
     }
@@ -278,7 +278,10 @@ impl<S: Store> Store for Outage<S> {
         let names = batch.changes.iter().map(|(name, ..)| name.as_str());
         Self::fail(&self.unwritten, names)?;
         let names = batch.changes.iter().map(|(name, ..)| name.as_str());
-        Self::fail(&self.refused, names).map_err(StoreError::unwritten)?;
+        if let Err(error) = Self::fail(&self.refused, names) {
+            self.down.fetch_or(self.leaves.load(SeqCst), SeqCst);
+            return Err(error.unwritten());
+        }
         let names = batch.changes.iter().map(|(name, ..)| name.as_str());
         Self::fail(&self.raced, names).map_err(|_| StoreError::Conflict("raced".into()))?;
         if batch.changes.iter().any(|(name, ..)| name == "slow") {

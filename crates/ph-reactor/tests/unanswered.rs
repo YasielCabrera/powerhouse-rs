@@ -126,8 +126,8 @@ async fn a_write_that_arrives_late_is_no_reason_for_a_full_queue() -> Result<()>
     let key = create(&reactor).await?;
     *store.late.lock().unwrap() = Some(JOB);
     *store.overtaken.lock().unwrap() = Some(QUEUE);
-    let job = reactor.execute(&key, task("1")).await?;
-    job.ensure_applied()?;
+    let job = reactor.submit(&key, task("1")).await?;
+    job.readable().await?.ensure_applied()?;
     let document = require(&reactor, &key).await?;
     assert_eq!(document.revision("global"), 1);
     Ok(())

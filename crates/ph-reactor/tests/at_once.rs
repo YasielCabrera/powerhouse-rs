@@ -1,0 +1,414 @@
+//! An edit whose caller waits for its end needs one commit, and nobody can tell
+//! the difference from one that went through the queue.
+use crate::outage::Outage;
+use anyhow::{Context, Result};
+use futures::FutureExt;
+use ph_model::{Model, Registry};
+use ph_reactor::{
+    Action, Admission, Config, Creation, DocumentKey, Event, JobStatus, MemoryStore, Observation,
+    Observer, Reactor, Unanswered,
+};
+use ph_store::Store;
+use ph_wire::Relationship;
+use serde_json::json;
+use std::{
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+
+fn goal(text: &str) -> Vec<Action> {
+    vec![Action::new("SET_GOAL", json!({ "goal": text }))]
+}
+async fn create(reactor: &Reactor) -> Result<DocumentKey> {
+    let handle = reactor.create(ph_examples::SPRINT, Creation::default());
+    Ok(handle.await?.document().await?.key())
+}
+async fn goals(reactor: &Reactor, key: &DocumentKey) -> Result<Vec<String>> {
+    let rows = reactor.history(key).await?;
+    let rows = rows.stream("global").iter();
+    Ok(rows
+        .filter_map(|row| row.action.input["goal"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// Reducers wait while it is closed.
+#[derive(Default)]
+struct Gate {
+    closed: Mutex<bool>,
+    opened: Condvar,
+    began: AtomicUsize,
+}
+impl Gate {
+    fn set(&self, closed: bool) {
+        *self.closed.lock().unwrap() = closed;
+        self.opened.notify_all();
+    }
+    fn pass(&self) {
+        self.began.fetch_add(1, SeqCst);
+        let closed = self.closed.lock().unwrap();
+        drop(self.opened.wait_while(closed, |closed| *closed).unwrap());
+    }
+    async fn reached(&self, count: usize) {
+        while self.began.load(SeqCst) < count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+fn gated(config: Config) -> Result<(Reactor, Arc<Gate>)> {
+    gated_over(Arc::new(MemoryStore::default()), config)
+}
+fn gated_over(store: Arc<dyn Store>, config: Config) -> Result<(Reactor, Arc<Gate>)> {
+    let (gate, model) = (Arc::new(Gate::default()), ph_examples::sprint()?);
+    let (inside, mut registry) = (gate.clone(), Registry::new());
+    registry.register(Model::new(
+        model.definition().clone(),
+        model.version(),
+        move |state, action, context| {
+            if action["type"] == "SET_GOAL" {
+                inside.pass();
+            }
+            model.reduce(state, action, context)
+        },
+    )?)?;
+    let config = Config {
+        executors: 2,
+        ..config
+    };
+    let reactor = Reactor::builder(registry).store(store).config(config);
+    Ok((reactor.build()?, gate))
+}
+
+#[tokio::test]
+async fn an_awaited_edit_is_one_commit_with_the_same_result() -> Result<()> {
+    let store = Outage::new();
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let key = create(&reactor).await?;
+    let slot = key.storage_key();
+    let revision = async |namespace: &str, name: &str| -> Result<u64> {
+        Ok(store.get(namespace, name).await?.revision)
+    };
+    let queue = revision("reactor.queue", &slot).await?;
+    let fence = revision("reactor.admissions", &key.document_id).await?;
+    let mut events = reactor.subscribe();
+    let commits = store.commits.load(SeqCst);
+    let awaited = reactor.execute(&key, goal("1")).await?;
+    assert_eq!(store.commits.load(SeqCst), commits + 1);
+    assert_eq!(revision("reactor.queue", &slot).await?, queue);
+    assert_eq!(revision("reactor.input", &awaited.id).await?, 0);
+    // An erasure that looked for receipts before has to look again.
+    assert_eq!(
+        revision("reactor.admissions", &key.document_id).await?,
+        fence + 1
+    );
+    let mut told = async |id: &str| -> Result<Vec<JobStatus>> {
+        let mut found = vec![];
+        while found.last() != Some(&JobStatus::ReadReady) {
+            if let Event::Job { id: of, status, .. } = events.recv().await?
+                && of == id
+            {
+                found.push(status);
+            }
+        }
+        Ok(found)
+    };
+    let first = told(&awaited.id).await?;
+    let queued = reactor.submit(&key, goal("2")).await?.readable().await?;
+    assert_eq!(first, told(&queued.id).await?);
+
+    let shape = |job: &ph_reactor::Job| {
+        let result = job.result.as_ref().context("no result")?;
+        let index = job.consistency_token.coordinates[0].operation_index;
+        anyhow::Ok((job.status, result.operations.len(), result.appended, index))
+    };
+    assert_eq!(shape(&awaited)?, (JobStatus::ReadReady, 1, 1, 0));
+    assert_eq!(shape(&queued)?, (JobStatus::ReadReady, 1, 1, 1));
+
+    // A refused edit has its receipt too.
+    let failed = reactor
+        .submit_awaited(
+            &key,
+            vec![Action::new("RETRACT", json!({"target":"nothing"}))],
+            Admission::Local,
+        )
+        .await?;
+    assert!(failed.readable().await.is_err());
+    assert_eq!(failed.info().await?.status, JobStatus::Failed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_awaited_edit_comes_after_the_edits_that_wait() -> Result<()> {
+    let store = Outage::new();
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let key = create(&reactor).await?;
+    // Another process accepted it, or this one before it ended.
+    let before = reactor.accept(&key, goal("1"), Admission::Local).await?;
+    reactor.execute(&key, goal("2")).await?.ensure_applied()?;
+    before.readable().await?.ensure_applied()?;
+    // Another commit is faster, so this one takes its turn.
+    *store.raced.lock().unwrap() = ("reactor.job", 1);
+    reactor.execute(&key, goal("3")).await?.ensure_applied()?;
+    assert_eq!(goals(&reactor, &key).await?, ["1", "2", "3"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn whoever_waits_for_the_writes_also_waits_for_an_awaited_one() -> Result<()> {
+    let (reactor, gate) = gated(Config::default())?;
+    let key = create(&reactor).await?;
+    gate.set(true);
+    let writer = tokio::spawn({
+        let (reactor, key) = (reactor.clone(), key.clone());
+        async move { reactor.execute(&key, goal("1")).await }
+    });
+    gate.reached(1).await;
+    assert!(!reactor.settle_writes(Duration::from_millis(20)).await);
+    // Its model cannot go away.
+    let models = reactor.registry();
+    let update = reactor.model_update(&models, true);
+    let mut update = std::pin::pin!(update);
+    assert!(update.as_mut().now_or_never().is_none());
+    // The caller goes away, and the edit still ends.
+    writer.abort();
+    gate.set(false);
+    drop(update.await?);
+    assert!(reactor.settle_writes(Duration::from_secs(60)).await);
+    assert_eq!(goals(&reactor, &key).await?, ["1"]);
+    Ok(())
+}
+
+/// The caller must not send an edit again that the store has.
+#[tokio::test]
+async fn a_stored_edit_is_no_failure_if_its_publication_fails() -> Result<()> {
+    let store = Outage::new();
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let (key, target) = (create(&reactor).await?, create(&reactor).await?);
+    // The commit after the one that stores the edit fails, and then the store
+    // goes away.
+    store.leaves.store(true, SeqCst);
+    *store.refused.lock().unwrap() = ("reactor.view", 1);
+    let edge = Relationship::new(&key, &target.document_id, "child");
+    let actions = vec![edge.action("ADD_RELATIONSHIP")];
+    let handle = reactor.submit_awaited(&key, actions, Admission::Local);
+    let handle = handle.await?;
+    assert!(store.down.load(SeqCst));
+
+    store.down.store(false, SeqCst);
+    let document = tokio::time::timeout(Duration::from_secs(60), handle.document());
+    assert_eq!(document.await??.relationships.len(), 1);
+    let job = reactor.job(&handle.id).await?.context("no job")?;
+    assert_eq!(job.status, JobStatus::ReadReady);
+    let rows = reactor.history(&key).await?;
+    let added = rows.stream("document").iter();
+    let added = added.filter(|row| row.action.kind == "ADD_RELATIONSHIP");
+    assert_eq!(added.count(), 1);
+    Ok(())
+}
+
+/// Otherwise the server would write the first one again behind the other.
+#[tokio::test]
+async fn an_edit_that_comes_during_an_awaited_one_is_behind_it() -> Result<()> {
+    let (reactor, gate) = gated(Config::default())?;
+    let key = create(&reactor).await?;
+    let earlier = goal("2");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    gate.set(true);
+    let writer = tokio::spawn({
+        let (reactor, key) = (reactor.clone(), key.clone());
+        async move { reactor.execute(&key, goal("1")).await }
+    });
+    gate.reached(1).await;
+    let second = reactor.submit(&key, earlier).await?;
+    gate.set(false);
+    for job in [writer.await??, second.readable().await?] {
+        assert_eq!(job.result.context("no result")?.appended, 1);
+    }
+    assert_eq!(goals(&reactor, &key).await?, ["1", "2"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_full_queue_does_not_hide_a_lost_answer() -> Result<()> {
+    let store = Outage::new();
+    let config = Config {
+        queue_capacity: 1,
+        ..Config::default()
+    };
+    let (reactor, gate) = gated_over(store.clone(), config)?;
+    let key = create(&reactor).await?;
+    gate.set(true);
+    let writer = tokio::spawn({
+        let (reactor, key) = (reactor.clone(), key.clone());
+        async move { reactor.execute(&key, goal("1")).await }
+    });
+    gate.reached(1).await;
+    let other = reactor.accept(&key, goal("2"), Admission::Local).await?;
+    *store.unwritten.lock().unwrap() = ("reactor.job", 1);
+    gate.set(false);
+    let error = writer.await?.err().context("an answer")?;
+    assert!(error.is::<Unanswered>(), "{error:#}");
+    other.readable().await?.ensure_applied()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edit_without_a_caller_or_an_answer_is_reported() -> Result<()> {
+    let store = Outage::new();
+    let (reactor, gate) = gated_over(store.clone(), Config::default())?;
+    let key = create(&reactor).await?;
+    let mut events = reactor.subscribe();
+    gate.set(true);
+    let writer = tokio::spawn({
+        let (reactor, key) = (reactor.clone(), key.clone());
+        async move { reactor.execute(&key, goal("1")).await }
+    });
+    gate.reached(1).await;
+    writer.abort();
+    assert!(writer.await.is_err());
+    store.lose("reactor.job");
+    gate.set(false);
+    let ended = async {
+        loop {
+            if let Event::Job { status, .. } = events.recv().await?
+                && status == JobStatus::ReadReady
+            {
+                return anyhow::Ok(());
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), ended).await??;
+    assert_eq!(goals(&reactor, &key).await?, ["1"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_waits_for_an_awaited_edit() -> Result<()> {
+    let (reactor, gate) = gated(Config::default())?;
+    let key = create(&reactor).await?;
+    gate.set(true);
+    let writer = tokio::spawn({
+        let (reactor, key) = (reactor.clone(), key.clone());
+        async move { reactor.execute(&key, goal("1")).await }
+    });
+    gate.reached(1).await;
+    let mut stop = std::pin::pin!(reactor.finish());
+    let early = tokio::time::timeout(Duration::from_millis(50), stop.as_mut());
+    assert!(early.await.is_err());
+    gate.set(false);
+    stop.await?;
+    assert_eq!(goals(&reactor, &key).await?, ["1"]);
+    writer.await??.ensure_applied()?;
+    Ok(())
+}
+
+/// The names of the reports about jobs, in their order.
+#[derive(Debug, Default)]
+struct Reports(Mutex<Vec<String>>);
+impl Observer for Reports {
+    fn record(&self, value: Observation<'_>) {
+        let name = match value {
+            Observation::Begun { .. } => "begun".into(),
+            Observation::Executed { .. } => "executed".into(),
+            Observation::Job { status, .. } => format!("{status:?}"),
+            _ => return,
+        };
+        self.0.lock().unwrap().push(name);
+    }
+}
+#[tokio::test]
+async fn an_awaited_edit_is_measured_from_its_start() -> Result<()> {
+    let reports = Arc::new(Reports::default());
+    let (reactor, gate) = gated(Config {
+        observer: Some(reports.clone()),
+        ..Config::default()
+    })?;
+    let key = create(&reactor).await?;
+    reports.0.lock().unwrap().clear();
+    gate.set(true);
+    let writer = tokio::spawn({
+        let (reactor, key) = (reactor.clone(), key.clone());
+        async move { reactor.execute(&key, goal("1")).await }
+    });
+    gate.reached(1).await;
+    // Nobody hears of a state that is not stored.
+    assert_eq!(*reports.0.lock().unwrap(), ["begun"]);
+    gate.set(false);
+    writer.await??;
+    let expected = [
+        "begun",
+        "Pending",
+        "Running",
+        "executed",
+        "WriteReady",
+        "ReadReady",
+    ];
+    assert_eq!(*reports.0.lock().unwrap(), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_slow_edit_gets_a_job_that_others_can_find() -> Result<()> {
+    let (reactor, gate) = gated(Config {
+        read_timeout: Duration::from_millis(100),
+        ..Config::default()
+    })?;
+    let key = create(&reactor).await?;
+    gate.set(true);
+    let slow = tokio::spawn({
+        let (reactor, key) = (reactor.clone(), key.clone());
+        async move {
+            let handle = reactor.submit_awaited(&key, goal("1"), Admission::Local);
+            handle.await
+        }
+    });
+    gate.reached(1).await;
+    // This one comes while the first one runs, and stays behind it.
+    let second = reactor.submit(&key, goal("2")).await?;
+    let handle = slow.await??;
+    let job = reactor.job(&handle.id).await?.context("no job")?;
+    assert!(!job.status.finished());
+    assert!(handle.readable().await.is_err());
+    gate.set(false);
+    assert!(reactor.settle_writes(Duration::from_secs(60)).await);
+    for job in [handle.info().await?, second.readable().await?] {
+        assert_eq!(job.status, JobStatus::ReadReady);
+        assert_eq!(job.result.context("no result")?.appended, 1);
+    }
+    assert_eq!(goals(&reactor, &key).await?, ["1", "2"]);
+    Ok(())
+}
+
+/// Reactors with one store are like servers that share a database.
+#[tokio::test]
+async fn awaited_edits_of_two_servers_are_all_there_once() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let open = || {
+        let reactor = Reactor::builder(ph_examples::registry()?);
+        reactor.store(store.clone()).build()
+    };
+    let (one, two) = (open()?, open()?);
+    let key = create(&one).await?;
+    let write = async |reactor: &Reactor, name: &str| -> Result<()> {
+        for n in 0..20 {
+            let job = reactor
+                .execute(&key, goal(&format!("{name}{n:02}")))
+                .await?;
+            job.ensure_applied()?;
+        }
+        Ok(())
+    };
+    futures::try_join!(write(&one, "a"), write(&two, "b"), write(&two, "c"))?;
+    let found = goals(&one, &key).await?;
+    assert_eq!(found.len(), 60);
+    for name in ["a", "b", "c"] {
+        let own: Vec<_> = found.iter().filter(|goal| goal.starts_with(name)).collect();
+        assert!(own.is_sorted() && own.len() == 20, "{own:?}");
+    }
+    Ok(())
+}

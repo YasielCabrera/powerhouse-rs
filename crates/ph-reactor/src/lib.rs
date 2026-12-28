@@ -6,6 +6,7 @@
 //! `View` binds the read policy to a subject everywhere it is used.
 mod admission;
 mod ahead;
+mod at_once;
 mod careful;
 pub use careful::{Crashes, Ending, Restarts, SetAside};
 mod catalog;

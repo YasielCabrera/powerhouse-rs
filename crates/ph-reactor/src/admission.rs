@@ -526,7 +526,8 @@ impl Reactor {
         self.submit(&created.key, created.actions).await
     }
     pub async fn execute(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<Job> {
-        self.submit(key, actions).await?.readable().await
+        let handle = self.submit_awaited(key, actions, Admission::Local).await?;
+        handle.readable().await
     }
 
     pub async fn submit(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<WriteHandle> {
@@ -684,9 +685,7 @@ impl Reactor {
             ..Checks::default()
         };
         let input = self.prepare_with(&key, actions, admission, checks).await?;
-        let mut handles = self.enqueue(vec![input], None).await?;
-        self.start(key);
-        let handle = handles.pop().context("missing write handle")?;
+        let handle = self.admit_awaited(&key, input).await?;
         handle.written().await
     }
     pub(crate) async fn prepare_input(

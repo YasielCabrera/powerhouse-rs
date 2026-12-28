@@ -298,7 +298,7 @@ pub(crate) async fn add(
     }
     let op_counts = expanded.iter().map(Vec::len).collect::<Vec<_>>();
     let handle = ctx
-        .submit(&key, expanded.into_iter().flatten().collect())
+        .submit_awaited(&key, expanded.into_iter().flatten().collect())
         .await?;
     let job = handle.readable().await;
     let job = job.map_err(|error| Kept::with_lost(error, &handle.id))?;
