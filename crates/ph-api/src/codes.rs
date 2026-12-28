@@ -84,6 +84,7 @@ mod tests {
         "NOT_FOUND",
         "OPERATION_REJECTED",
         "OPERATION_RESOLUTION_FAILURE",
+        "PurgeBusyError",
         "ReactorBusyError",
         "ReducerError",
         "RelationshipNotFoundError",
