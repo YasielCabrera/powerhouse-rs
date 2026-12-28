@@ -259,6 +259,30 @@ async function asEarlier({ files }) {
   }
   await journal.db.exec("CHECKPOINT");
 }
+// The rows of a table. With `cut` it is new, and loses the ones at its end while
+// the clock stands still. Only the last write makes the file shorter.
+async function rows({ cut }) {
+  const { db } = host.journal;
+  const { now } = Date;
+  const started = now();
+  Date.now = () => started;
+  try {
+    if (cut)
+      for (const change of [
+        "CREATE TABLE cut AS SELECT n,repeat(md5(n::text),40) AS text FROM generate_series(1,500) n",
+        "VACUUM cut",
+        "CHECKPOINT",
+        "DELETE FROM cut WHERE n>200",
+        "VACUUM cut",
+        "CHECKPOINT",
+      ])
+        await db.exec(change);
+  } finally {
+    Date.now = now;
+  }
+  const { rows } = await db.query("SELECT count(*)::int AS rows FROM cut");
+  return rows[0];
+}
 // The rows of a processor table of this size. With `refuse`, the browser refuses
 // one write in the middle of a change, and the next change comes after it.
 async function projection({ mib, refuse }) {
@@ -365,6 +389,8 @@ async function open(port) {
     }
     if (e.data?.k === "test-projection")
       port.postMessage({ k: "test-projected", ...(await projection(e.data)) });
+    if (e.data?.k === "test-rows")
+      port.postMessage({ k: "test-counted", ...(await rows(e.data)) });
     if (e.data?.k === "test-measure")
       port.postMessage({ k: "test-measured", ...(await measure()) });
     if (e.data?.k === "test-purge") {

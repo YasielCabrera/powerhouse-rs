@@ -3,7 +3,13 @@
 import { PGlite } from "@electric-sql/pglite";
 import { live } from "@electric-sql/pglite/live";
 import { memoryBytes, openBytes, removeBytes } from "./bytes.mjs";
-import { ProfileFiles, reclaim, removeDatabase, vacuum } from "./files.mjs";
+import {
+  dropLostRows,
+  ProfileFiles,
+  reclaim,
+  removeDatabase,
+  vacuum,
+} from "./files.mjs";
 const active = new Map();
 let next = 0;
 const schema = `
@@ -159,6 +165,7 @@ export async function openJournal({
         ? memoryBytes()
         : await openBytes(namespace);
     const session = await attachJournal(db, fail, files);
+    await dropLostRows(db);
     await reclaim(db);
     disk?.start();
     await db.syncToFs();

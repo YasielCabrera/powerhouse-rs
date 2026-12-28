@@ -25,6 +25,8 @@ export class ProfileFiles extends IdbFs {
   // a flush that failed, nobody knows its parts, so it is not `known`.
   #split = new Map();
   #hasLargeFile = false;
+  // When a file changed last.
+  #time = 0;
   constructor(name, onFault) {
     super(name);
     this.onFault = onFault;
@@ -38,7 +40,7 @@ export class ProfileFiles extends IdbFs {
   async initialSyncFs() {
     const { FS } = this.pg.Module;
     await this.#connect();
-    this.#track(FS.filesystems.MEMFS.ops_table.file);
+    this.#track(FS.filesystems.MEMFS.ops_table);
     this.#storeParts(FS);
     await super.initialSyncFs();
   }
@@ -72,8 +74,22 @@ export class ProfileFiles extends IdbFs {
     this.#connections[name] = await answer(request);
   }
   // PGlite writes, extends and truncates a file only through these functions.
-  #track({ node: nodes, stream: streams }) {
+  // A flush finds a changed file by its time alone, and PGlite does not set that
+  // of a file that became shorter. So each change here has a time of its own,
+  // also if the clock stands still or goes back.
+  #track({ dir: { node: folders }, file: { node: nodes, stream: streams } }) {
+    const touch = (node) => {
+      this.#time = Math.max(this.#time + 1, Date.now());
+      node.mtime = node.ctime = this.#time;
+    };
+    const { mknod } = folders;
+    folders.mknod = (...args) => {
+      const node = mknod(...args);
+      touch(node);
+      return node;
+    };
     const changed = (node, from, to) => {
+      touch(node);
       if (node.usedBytes > splitAbove) this.#hasLargeFile = true;
       for (const file of this.#split.values())
         if (file.node === node)
@@ -84,7 +100,8 @@ export class ProfileFiles extends IdbFs {
     nodes.setattr = (node, attr) => {
       const before = node.usedBytes;
       setattr(node, attr);
-      changed(node, Math.min(before, node.usedBytes), node.usedBytes);
+      if (attr.size !== undefined && node.usedBytes !== before)
+        changed(node, Math.min(before, node.usedBytes), node.usedBytes);
     };
     const { write, allocate, msync } = streams;
     streams.write = (stream, buffer, offset, length, position, canOwn) => {
@@ -211,11 +228,13 @@ export class ProfileFiles extends IdbFs {
           }
         };
       });
-    IDBFS.storeLocalEntry = (path, { inParts, ...entry }, done) =>
+    IDBFS.storeLocalEntry = (path, { inParts, ...entry }, done) => {
+      this.#time = Math.max(this.#time, Number(entry.timestamp));
       storeLocalEntry(path, entry, (error) => {
         if (inParts && !error) this.#remember(path, nodeOf(path));
         done(error);
       });
+    };
   }
   #remember(path, node) {
     this.#split.set(path, { node, changed: new Set(), known: true });
@@ -267,9 +286,49 @@ export async function reclaim(db) {
 // PostgreSQL keeps old files of its log for later writes. Here they would fill
 // the memory: as much as the largest change since the last checkpoint. PGlite
 // reads no settings from its files, so every session needs this. The recovery at
-// a start comes before it and can keep up to 80 MiB until later writes use them.
+// a start comes before it. After a worker that ended without a checkpoint, it
+// can keep as much as that worker had in its log, until later writes use it.
 export async function shortenLog(db) {
   await db.exec("SET wal_recycle=off");
+}
+// Earlier releases did not store that a table became shorter. The rows that were
+// at its end came back, but no index names them.
+export async function dropLostRows(db) {
+  // A sample reads the table itself. Everything else here reads an index.
+  const inTable = (table) => `${table} TABLESAMPLE SYSTEM (100)`;
+  await db.transaction(async (tx) => {
+    await tx.exec(
+      "SET LOCAL enable_seqscan=off; SET LOCAL enable_tidscan=off; SET LOCAL enable_hashjoin=off",
+    );
+    const differs = async (table, key) => {
+      const { rows } = await tx.query(
+        `SELECT (SELECT count(*) FROM ${inTable(table)})<>
+                (SELECT count(*) FROM (SELECT DISTINCT ${key} FROM ${table}) keys) AS lost`,
+      );
+      return rows[0].lost;
+    };
+    // They were deleted, so they go again. If such a release also copied the
+    // table, two rows can have one key, and the later one is right.
+    if (await differs("ph_records", "namespace,key"))
+      await tx.exec(
+        `WITH held AS MATERIALIZED (SELECT ctid AS place,namespace,key FROM ${inTable("ph_records")})
+         DELETE FROM ph_records WHERE ctid=ANY(ARRAY(
+           SELECT place FROM held WHERE place<>ALL(ARRAY(
+             SELECT item.ctid FROM ph_records item
+             WHERE item.namespace=held.namespace AND item.key=held.key))));
+         DELETE FROM ph_records old USING ph_records item
+         WHERE item.namespace=old.namespace AND item.key=old.key
+           AND age(item.xmin)<age(old.xmin)`,
+      );
+    // An event goes only with its document. Any other difference is damage, and
+    // then the profile must not open without the event.
+    if (await differs("ph_events", "ordinal"))
+      await tx.exec(
+        `DELETE FROM ph_events WHERE ctid=ANY(ARRAY(
+           SELECT ctid FROM ${inTable("ph_events")}
+           WHERE document_id IN (SELECT document_id FROM ph_purged)))`,
+      );
+  });
 }
 export async function vacuum(db) {
   await db.exec("VACUUM " + cleaned);
