@@ -3,7 +3,7 @@ use crate::{
     quarantine::{Failure, UNSUPPORTED, temporary},
     received::{pack, unpack},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use futures::stream::{self, StreamExt};
 use ph_reactor::Reactor;
 use ph_store::Commit;
@@ -389,7 +389,9 @@ impl SyncManager {
                     Fault::PEER_PROTOCOL_UNSUPPORTED
                 );
                 ensure!(
-                    state.role != Role::Serve || self.access.read(&state.owner, &key.document_id),
+                    state.role != Role::Serve
+                        || self.access.read(&state.owner, &key.document_id)
+                        || self.reactor.store().is_purged(&key.document_id).await?,
                     crate::responder::hidden()
                 );
                 seen.high = seen.high.max(row.context.ordinal);
@@ -415,10 +417,18 @@ impl SyncManager {
                 seen.unrequested += 1;
                 continue;
             }
-            self.check_access(state, row).context(
-                Fault::FORBIDDEN
-                    .because("Forbidden: insufficient permissions to write to this document"),
-            )?;
+            if let Err(error) = self.check_access(state, row) {
+                // The permissions are gone with an erased document. These rows
+                // are refused later, without the rest of the page.
+                ensure!(
+                    self.reactor.store().is_purged(&key.document_id).await?,
+                    error.context(
+                        Fault::FORBIDDEN.because(
+                            "Forbidden: insufficient permissions to write to this document"
+                        )
+                    )
+                );
+            }
             seen.high = seen.high.max(row.context.ordinal);
             if check_created_protocol(row).is_err() {
                 seen.foreign.insert(key.clone());

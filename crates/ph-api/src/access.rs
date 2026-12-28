@@ -5,7 +5,8 @@ use ph_identity::{
     TokenRules,
 };
 use ph_reactor::{
-    Action, Admission, Document, DocumentKey, Reactor, Subject, View, Window, WriteHandle,
+    Action, Admission, Audience, Document, DocumentKey, PURGED, PurgeRecord, Reactor, Subject,
+    View, Window, WriteHandle,
 };
 use ph_rt::time::{SystemTime, UNIX_EPOCH};
 use ph_store::{Commit, StoreError};
@@ -152,6 +153,27 @@ impl Permissions {
         self.1.read().is_ok_and(|hidden| !hidden.contains(id))
     }
 }
+/// The rules, and the permissions and links of a document and its ancestors.
+fn part(auth: &Authorization, links: Option<&Links>, id: &str) -> (Authorization, Option<Links>) {
+    let (mut rules, mut above) = (auth.rules(), Links::new());
+    let (mut todo, mut done) = (vec![id], std::collections::BTreeSet::new());
+    while let Some(next) = todo.pop() {
+        if !done.insert(next) {
+            continue;
+        }
+        let row = auth.permissions(next);
+        rules.set_permissions(next, row.cloned());
+        let parents = match links {
+            Some(links) => links.get(next),
+            None => row.map(|row| &row.parents),
+        };
+        if let Some(parents) = parents {
+            above.insert(next.into(), parents.clone());
+            todo.extend(parents.iter().map(String::as_str));
+        }
+    }
+    (rules, links.map(|_| above))
+}
 impl Permissions {
     /// Replace everything after a read of the store or a change of the settings.
     fn install(&self, next: Authorization) -> Result<()> {
@@ -244,6 +266,29 @@ impl Permissions {
     fn shows(&self, actor: &Subject, id: &str) -> bool {
         self.5.is_public(id).is_none() && self.read(actor, id)
     }
+    /// Who may read this document. `None` if everybody may.
+    fn audience(&self, id: &str) -> Option<Audience> {
+        if self.shows(&Subject::default(), id) {
+            return None;
+        }
+        let mut kept = None;
+        if self.5.is_public(id).is_none() && self.knows(id) && self.ready(id) {
+            let judged = self.judge(id, None, |auth, links| {
+                kept = Some(part(auth, links, id));
+                true
+            });
+            if let Err(error) = judged {
+                tracing::error!("nobody can use {id} now: {error:#}");
+            }
+        }
+        let id = id.to_owned();
+        Some(Audience::new(move |actor| {
+            let user = actor.address.as_deref();
+            let read = PermissionLevel::Read;
+            kept.as_ref()
+                .is_some_and(|(auth, links)| auth.access_via(&id, user, read, links.as_ref()))
+        }))
+    }
     /// Whether this server can decide about the document, see
     /// [`ph_reactor::ParentIndex::knows`].
     fn knows(&self, id: &str) -> bool {
@@ -309,6 +354,8 @@ struct Callers {
     licensed: bool,
 }
 const CALLERS: &str = "callers";
+/// The permissions of the documents that an earlier version erased are gone.
+const ERASED: &str = "erased";
 
 /// Change the stored grants of a server that does not run. The settings of its
 /// last start stay, so that the next start notices when it opens documents.
@@ -329,6 +376,15 @@ pub async fn edit_stored_permissions(
     stored.save(store.as_ref(), &current, &mut commit).await?;
     store.commit(commit).await?;
     Ok(())
+}
+
+/// Let the erasures of this reactor also remove the stored permissions, for a
+/// program that writes to the store of a server that does not run. Like
+/// [`edit_stored_permissions`], this keeps the settings of the last start.
+pub async fn guard_stored_permissions(reactor: &Reactor, settings: Authorization) -> Result<()> {
+    let host = Host::new(reactor.clone(), settings, Credentials::default());
+    reactor.load_parents().await?;
+    host.reload_permissions().await
 }
 
 /// Where a host records the account that claimed it.
@@ -813,7 +869,71 @@ impl Host {
             let parents = self.reactor.load_parents();
             futures::try_join!(self.restore_permissions(), parents)?;
         }
-        Ok(())
+        self.forget_erased().await
+    }
+    /// Remove the permissions of a document that is no longer here. They have
+    /// the addresses of people.
+    pub async fn forget_permissions(&self, id: &str) -> Result<()> {
+        let store = self.reactor.store();
+        if !stored::is_key(id) || store.get(stored::DOCUMENTS, id).await?.value.is_none() {
+            return Ok(());
+        }
+        self.change_permissions(Reach::Document(id), |all| {
+            all.remove_document(id);
+            Ok(())
+        })
+        .await
+    }
+    /// An earlier version left the permissions of erased documents on the
+    /// servers that followed the erasure. Remove them once.
+    async fn forget_erased(&self) -> Result<()> {
+        const PAGE: u32 = 256;
+        let store = self.reactor.store();
+        if store.moved_to().is_some() || store.get(POLICY, ERASED).await?.value.is_some() {
+            return Ok(());
+        }
+        let mut after = None;
+        loop {
+            let _lock = self.policy_lock.lock().await;
+            let page = store.scan(PURGED, "", after.as_deref(), PAGE).await?;
+            let ids: Vec<_> = page.iter().map(|row| row.key.as_str()).collect();
+            let rows = store.lookup(stored::DOCUMENTS, &ids).await?;
+            let last = ids.len() < PAGE as usize;
+            let mut batch = Commit::default();
+            for row in &rows {
+                batch
+                    .guard(stored::DOCUMENTS, &row.key, row.revision)
+                    .delete(stored::DOCUMENTS, &row.key);
+            }
+            for mark in page.iter().filter(|mark| {
+                rows.iter().any(|row| row.key == mark.key)
+                    && self.permissions.audience(&mark.key).is_some()
+            }) {
+                let mut record: PurgeRecord = serde_json::from_value(mark.value.clone())?;
+                record.hidden = true;
+                batch
+                    .guard(PURGED, &mark.key, mark.revision)
+                    .put(PURGED, &mark.key, json!(record));
+            }
+            // A store without an erasure needs no note.
+            if last && (after.is_some() || !page.is_empty()) {
+                batch.put(POLICY, ERASED, json!(true));
+            }
+            if !batch.changes.is_empty() {
+                match follow::commit(store.as_ref(), batch).await {
+                    // Another server does the same.
+                    Err(StoreError::Conflict(_)) => continue,
+                    result => result?,
+                };
+            }
+            for row in rows {
+                self.permissions.set(&row.key, None)?;
+            }
+            if last {
+                return Ok(());
+            }
+            after = page.last().map(|row| row.key.clone());
+        }
     }
     /// Continue after an outage of the store. A commit without an answer can
     /// have reached it, so read what this process keeps in memory again.
@@ -1515,8 +1635,12 @@ impl RequestContext {
         id: &str,
         update: impl Fn(&mut Authorization, &str) -> Result<T>,
     ) -> Result<T> {
-        self.host
-            .change_permissions(Reach::Document(id), |p| {
+        // No change of an erased document, also if the erasure comes now.
+        let mut batch = Commit::default();
+        batch.guard(PURGED, id, 0);
+        let result = self
+            .host
+            .commit_permissions(batch, Reach::Document(id), |p| {
                 self.valid()?;
                 let actor = self
                     .subject
@@ -1526,7 +1650,11 @@ impl RequestContext {
                 ensure!(p.can_manage(id, Some(actor)), Fault::FORBIDDEN);
                 update(p, actor)
             })
-            .await
+            .await;
+        if result.is_err() && self.host.reactor.store().is_purged(id).await? {
+            anyhow::bail!(Fault::purged(id));
+        }
+        result
     }
     pub(crate) async fn admission(
         &self,

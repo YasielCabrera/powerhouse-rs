@@ -2,8 +2,8 @@ use crate::execution::Head;
 use crate::index::{ACCESS, Access};
 use crate::links::{Linked, Published, is_child};
 use crate::{
-    ConsistencyToken, Document, DocumentKey, Edge, Followed, Job, LinkPosition, MAX_TRIES, Reactor,
-    Row, Subject, Targets, VIEW, Window, event_row, over_limit,
+    Audience, ConsistencyToken, Document, DocumentKey, Edge, Followed, Job, LinkPosition,
+    MAX_TRIES, Reactor, Row, Subject, Targets, VIEW, Window, event_row, over_limit,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::grouped_targets;
@@ -217,6 +217,11 @@ impl View {
         self.permissions
             .as_ref()
             .is_none_or(|filter| filter(&self.subject, id))
+    }
+    /// Whether this caller hears about the erasure of a document that this
+    /// audience could read.
+    pub fn hears_of(&self, audience: Option<&Audience>) -> bool {
+        self.permissions.is_none() || audience.is_none_or(|one| one.includes(&self.subject))
     }
     async fn serves_roster(&self, group: &str) -> Result<bool> {
         let prefix = crate::execution::reference_key(group, "");

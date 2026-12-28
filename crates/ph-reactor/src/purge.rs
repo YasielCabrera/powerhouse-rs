@@ -7,7 +7,7 @@ use crate::{
     check_signature, conflict,
     execution::{DISPATCH, Dispatch},
     index::Index,
-    news::Told,
+    news::{Audience, Told},
     over_limit,
     unnamed::UNNAMED,
 };
@@ -66,6 +66,10 @@ pub struct PurgeRecord {
     /// count them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operations: Option<u64>,
+    /// Not everybody could read the document. Its permissions are gone, so
+    /// only a peer that had it hears about the erasure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 impl PurgeRecord {
     pub fn document_id(&self) -> &str {
@@ -197,17 +201,20 @@ impl Reactor {
             source_peer: Some(channel.to_owned()),
             collections: BTreeSet::from([drive.to_owned()]),
             operations: None,
+            hidden: false,
         };
         self.erase(id, &PurgeOptions::default(), Some(record)).await
     }
     /// Take a marker from a store that the operator moves here. The operator
     /// trusts that store, so no authority is pinned. `drives` are the ones that
-    /// listed the document, and their peers receive the marker.
+    /// listed the document, and their peers receive the marker. `hidden` is the
+    /// one of the record there.
     pub async fn import_marker(
         &self,
         id: &str,
         operation: &Operation,
         drives: BTreeSet<String>,
+        hidden: bool,
     ) -> Result<PurgeRecord> {
         validate_marker(id, operation)?;
         let record = PurgeRecord {
@@ -216,6 +223,7 @@ impl Reactor {
             source_peer: None,
             collections: drives,
             operations: None,
+            hidden,
         };
         let options = PurgeOptions::default();
         let record = self.erase(id, &options, Some(record)).await?;
@@ -243,12 +251,14 @@ impl Reactor {
     ) -> Result<PurgeRecord> {
         for _ in 0..MAX_TRIES {
             if let Some(stored) = self.marker(id).await? {
+                // The caller of the erasure can have gone right after its commit.
+                self.tell_erased(id).await;
                 return Ok(stored);
             }
             match self.erase_once(id, options, peer.clone()).await {
-                Err(e) if conflict(&e) => continue,
-                Err(err) => return Err(err),
-                Ok((record, applied_deletion)) => {
+                Err(e) if conflict(&e) => {}
+                Err(e) => return Err(e),
+                Ok((record, applied_deletion, audience)) => {
                     self.0.states.forget(id);
                     self.erased_held(id).await?;
                     if let Some(watcher) = self.0.erasure.get() {
@@ -258,7 +268,9 @@ impl Reactor {
                         id: id.to_owned(),
                         document_type: record.document_type().to_owned(),
                         applied_deletion,
+                        audience,
                     });
+                    self.tell_erased(id).await;
                     self.refresh_later().await;
                     return Ok(record);
                 }
@@ -266,12 +278,26 @@ impl Reactor {
         }
         Err(over_limit())
     }
+    /// The store has nothing more about the document. An error leaves its
+    /// permissions in the memory of this process until its next start, or until
+    /// somebody asks for the same erasure again.
+    async fn tell_erased(&self, id: &str) {
+        let guardians = self.guardians().clone();
+        for guardian in guardians {
+            if let Err(error) = guardian.erased(id).await {
+                tracing::warn!(
+                    document = id,
+                    "the permissions of an erased document stay in memory: {error:#}"
+                );
+            }
+        }
+    }
     async fn erase_once(
         &self,
         id: &str,
         options: &PurgeOptions,
         from_peer: Option<PurgeRecord>,
-    ) -> Result<(PurgeRecord, bool)> {
+    ) -> Result<(PurgeRecord, bool, Option<Audience>)> {
         let mut batch = Commit::default();
         let mut applied_deletion = false;
         let admission = self.store().get(ADMISSIONS, id).await?;
@@ -403,9 +429,21 @@ impl Reactor {
                 collections,
                 source_peer: None,
                 operations: None,
+                hidden: false,
             }
         };
         record.operations = Some(count);
+        let guardians = self.guardians().clone();
+        for guardian in guardians {
+            guardian.erase(id, &mut batch).await?;
+        }
+        if self.shares() {
+            // Another process can have protected the document a moment ago. A
+            // later change conflicts with this commit.
+            self.renew().await?;
+        }
+        let audience = self.audience(id);
+        record.hidden |= audience.is_some();
         if let Some(watcher) = self.0.erasure.get() {
             watcher.erase(id, &kept, &mut batch).await?;
         }
@@ -427,9 +465,9 @@ impl Reactor {
             .put(PURGED, id, json!(record))
             .delete(ADMISSIONS, id);
         let kind = record.document_type().to_owned();
-        let told = Told::Purged(id.to_owned(), kind, applied_deletion);
+        let told = Told::Purged(id.to_owned(), kind, applied_deletion, record.hidden);
         self.commit_heads(batch, &[told]).await?;
-        Ok((record, applied_deletion))
+        Ok((record, applied_deletion, audience))
     }
 
     fn searches(&self) -> MutexGuard<'_, BTreeMap<String, Search>> {

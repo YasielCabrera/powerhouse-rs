@@ -866,7 +866,7 @@ impl Home {
                         wanted.insert(id.clone());
                     }
                 } else if let (Some(Group::Erased(mark)), true) = (&group, copied) {
-                    let marked = reactor.import_marker(&id, mark, BTreeSet::new());
+                    let marked = reactor.import_marker(&id, mark, BTreeSet::new(), false);
                     marked.await?;
                 } else {
                     // The home can have an older store than this object.

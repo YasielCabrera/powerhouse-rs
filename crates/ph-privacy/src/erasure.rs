@@ -671,11 +671,7 @@ impl Privacy {
                 for ch in channels {
                     sync.remove(ch.role, &ch.id).await?;
                 }
-                self.host
-                    .edit_permissions(|p| {
-                        p.remove_document(id);
-                    })
-                    .await?;
+                self.host.forget_permissions(id).await?;
                 Ok(Some(Step {
                     told: Some(Told::default()),
                     ..Step::new(

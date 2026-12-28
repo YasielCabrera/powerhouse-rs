@@ -5,10 +5,13 @@ use anyhow::{Context, Result, bail, ensure};
 use async_graphql::Variables;
 use async_trait::async_trait;
 use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
-use ph_api::{Api, Host, Identity, Request, RequestContext, Right, Value, serve};
+use ph_api::{
+    Api, Host, Identity, Request, RequestContext, Right, Value, guard_stored_permissions, serve,
+};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use ph_sdk::{
-    Action, Admission, Change, Client, Creation, DOCUMENT, DocumentKey, JobStatus, Plan, Registry,
+    Action, Admission, Change, Client, Creation, DOCUMENT, DocumentKey, JobStatus, Plan,
+    Propagation, Registry,
     system_models::{self, DRIVE as REACTOR_DRIVE, document_drive},
 };
 use ph_store::{
@@ -32,6 +35,8 @@ use tungstenite::{Message, client::IntoClientRequest};
 
 const OWNER: &str = "0x000000000000000000000000000000000000aaaa";
 const HEADS: &str = "reactor.head";
+const RIGHTS: &str = "switchboard.permissions";
+const POLICY: &str = "switchboard.authorization";
 /// The last record that a start reads before it stores the settings.
 const CALLERS: &str = "callers";
 
@@ -939,5 +944,226 @@ async fn two_servers_register_the_same_peer_at_once() -> Result<()> {
     member.after_read("sync.channel", Box::pin(work));
     first.sync.register(&remote, None).await?;
     ensure!(member.after.lock().unwrap().is_none(), "nobody was faster");
+    Ok(())
+}
+
+/// The marker of another server removes a document that is still there. A
+/// subscriber hears of it after the permissions are gone.
+#[tokio::test]
+async fn whoever_could_read_an_erased_document_hears_of_its_end() -> Result<()> {
+    // What protects the document: the settings, the document or its drive.
+    for (alone, by) in [true, false]
+        .into_iter()
+        .flat_map(|alone| ["settings", "document", "drive"].map(|by| (alone, by)))
+    {
+        let store = Arc::new(MemoryStore::default());
+        let open = || {
+            let mut member = Member::of(&store);
+            Arc::get_mut(&mut member).context("shared")?.alone = alone;
+            host(member, by == "settings")
+        };
+        let mut hosts = vec![open()?];
+        if !alone {
+            hosts.push(open()?);
+        }
+        let app = AppKey::generate();
+        let doomed = Doomed::new(&hosts[0], &app).await?;
+        let (id, drive) = (&doomed.id, &doomed.drive);
+        hosts[0]
+            .edit_permissions(|all| {
+                all.set_owner(id, OWNER);
+                match by {
+                    "document" => all.set_protected(id, true),
+                    "drive" => all.set_protected(drive, true),
+                    _ => {}
+                }
+            })
+            .await?;
+        let mut feeds = vec![];
+        for host in &hosts {
+            host.reactor.renew().await?;
+            host.reactor.report_news(Some(store.head().await?)).await?;
+            assert!(!is_open(host, id).await?);
+            // Several servers keep nothing about the readers.
+            for (who, hears) in [(login(host, &app)?, alone), (Identity::default(), false)] {
+                feeds.push((host.request(who).changes(Default::default())?, hears));
+            }
+            // The news for these two begin here.
+            host.reactor.report_news(None).await?;
+        }
+
+        doomed.erase(&hosts[0]).await?;
+        let record = store.get(RIGHTS, id).await?;
+        assert!(record.value.is_none(), "the same commit removes them");
+        for host in &hosts {
+            host.reactor.renew().await?;
+            host.reactor.report_news(None).await?;
+            // The drive still names it.
+            let auth = host.authorization()?;
+            let row = auth.permissions(id).cloned().unwrap_or_default();
+            assert_eq!((row.owner, row.protected), (None, None));
+        }
+        for (n, (feed, hears)) in feeds.iter_mut().enumerate() {
+            let mut ends = 0;
+            while let Some(Some(change)) = feed.next().now_or_never() {
+                let change = change?;
+                let context = change.context.as_ref();
+                ends += usize::from(context.is_some_and(|c| c.purged && c.child_id == *id));
+            }
+            assert_eq!(ends, usize::from(*hears), "{by} alone={alone} feed {n}");
+        }
+    }
+    Ok(())
+}
+
+/// A document of a drive here that another server erased.
+struct Doomed {
+    id: String,
+    drive: String,
+    marker: ph_sdk::reactor::PurgeRecord,
+}
+impl Doomed {
+    async fn new(host: &Host, app: &AppKey) -> Result<Self> {
+        let owner = host.request(login(host, app)?);
+        let drive = owner.create(ph_examples::DRIVE, Creation::default());
+        let drive = drive.await?.header.id;
+        let (id, plan) = child_of(app, &drive)?;
+        let key = DocumentKey::main(&id);
+        let origin = Client::new(common::memory(ph_examples::registry()?)?);
+        let mut actions = plan.actions.clone();
+        actions.pop();
+        origin.reactor().execute(&key, actions).await?;
+        create(host, login(host, app)?, plan).await?;
+        origin.delete(&key, Propagation::Orphan).await?;
+        origin.reactor().purge(&id).await?;
+        let marker = origin.reactor().marker(&id).await?.context("marker")?;
+        Ok(Self { id, drive, marker })
+    }
+    async fn erase(&self, host: &Host) -> Result<bool> {
+        let marker = &self.marker.marker;
+        let key = marker.action.signer_key().context("signer")?;
+        let done = host
+            .reactor
+            .accept_marker(&self.id, marker, "a", &self.drive, &[key.to_owned()].into())
+            .await?;
+        Ok(done.hidden)
+    }
+}
+
+/// The erasure finds no record, and then an administrator grants a right.
+#[tokio::test]
+async fn a_right_that_comes_during_an_erasure_goes_with_it() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let member = Member::of(&store);
+    let (first, second) = (
+        host(member.clone(), false)?,
+        host(Member::of(&store), false)?,
+    );
+    let doomed = Doomed::new(&first, &AppKey::generate()).await?;
+    let id = doomed.id.clone();
+    first.forget_permissions(&id).await?;
+    first.reactor.renew().await?;
+    let row = store.get(RIGHTS, &id).await?;
+    let owner = row.value.as_ref().map(|row| row["owner"].is_string());
+    assert_ne!(owner, Some(true));
+    let granted = Arc::new(AtomicUsize::new(0));
+    let (grant, count) = (second.clone(), granted.clone());
+    let work = async move {
+        grant.reactor.renew().await?;
+        grant
+            .edit_permissions(|all| all.set_owner(&id, OWNER))
+            .await?;
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    member.after_read(RIGHTS, Box::pin(work));
+    doomed.erase(&first).await?;
+    assert_eq!(granted.load(Ordering::SeqCst), 1);
+    assert!(store.get(RIGHTS, &doomed.id).await?.value.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_erasure_sees_that_another_server_just_protected_the_document() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let (first, second) = (
+        host(Member::of(&store), false)?,
+        host(Member::of(&store), false)?,
+    );
+    let doomed = Doomed::new(&first, &AppKey::generate()).await?;
+    second.reactor.renew().await?;
+    assert!(is_open(&second, &doomed.id).await?);
+    protect(&first, &doomed.drive).await?;
+    assert!(doomed.erase(&second).await?);
+    Ok(())
+}
+
+/// The caller is gone after the commit, before the memory changes.
+#[tokio::test]
+async fn a_repeated_erasure_also_removes_the_permissions_from_memory() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let mut member = Member::of(&store);
+    Arc::get_mut(&mut member).context("shared")?.alone = true;
+    let host = host(member.clone(), false)?;
+    let doomed = Doomed::new(&host, &AppKey::generate()).await?;
+    host.edit_permissions(|all| all.set_owner(&doomed.id, OWNER))
+        .await?;
+    let owned = || {
+        let auth = host.authorization()?;
+        let row = auth.permissions(&doomed.id);
+        anyhow::Ok(row.is_some_and(|row| row.owner.is_some()))
+    };
+    let committed = Arc::new(Semaphore::new(0));
+    let (inner, id, done) = (store.clone(), doomed.id.clone(), committed.clone());
+    let look: Look = Arc::new(move || {
+        let (inner, id, done) = (inner.clone(), id.clone(), done.clone());
+        Box::pin(async move {
+            if inner.is_purged(&id).await? {
+                done.add_permits(1);
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
+    });
+    *member.each.lock().unwrap() = Some(look);
+    tokio::select! {
+        _ = doomed.erase(&host) => bail!("the commit has no answer"),
+        permit = committed.acquire() => permit?.forget(),
+    }
+    *member.each.lock().unwrap() = None;
+    assert!(owned()?);
+    doomed.erase(&host).await?;
+    assert!(!owned()?);
+    Ok(())
+}
+
+/// An import writes to the store of a server that does not run.
+#[tokio::test]
+async fn an_imported_erasure_also_removes_the_stored_permissions() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let mut member = Member::of(&store);
+    Arc::get_mut(&mut member).context("shared")?.alone = true;
+    let server = host(member.clone(), false)?;
+    server.recover().await?;
+    let doomed = Doomed::new(&server, &AppKey::generate()).await?;
+    let id = &doomed.id;
+    protect(&server, id).await?;
+    let policy = store.scan(POLICY, "", None, 9).await?;
+    drop(server);
+
+    let reactor = common::builder(ph_examples::registry()?).store(member);
+    let reactor = reactor.build()?;
+    // Other settings than those of the last start.
+    let settings = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true);
+    guard_stored_permissions(&reactor, settings).await?;
+    let drives = [doomed.drive.clone()].into();
+    let record = reactor
+        .import_marker(id, &doomed.marker.marker, drives, false)
+        .await?;
+    assert!(record.hidden);
+    assert!(store.get(RIGHTS, id).await?.value.is_none());
+    let after = store.scan(POLICY, "", None, 9).await?;
+    let revisions = |rows: &[Entry]| rows.iter().map(|row| row.revision).collect::<Vec<_>>();
+    assert_eq!(revisions(&after), revisions(&policy));
     Ok(())
 }

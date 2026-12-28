@@ -43,8 +43,8 @@ impl SyncManager {
     /// the user to a new key. True if the caller must save the channel. That
     /// commit is guarded by the revision of the channel, so only one of two
     /// users can adopt it, also with two servers.
-    fn authorize(&self, ch: &mut Channel, subject: &Subject) -> Result<bool> {
-        ensure!(self.access.read(subject, &ch.drive), hidden());
+    async fn authorize(&self, ch: &mut Channel, subject: &Subject) -> Result<bool> {
+        self.check_drive(subject, &ch.drive, Some(ch)).await?;
         // As in TypeScript, the first user takes a channel without one.
         let adopts = ch.owner == Subject::default() && subject.address.is_some();
         ensure!(
@@ -59,9 +59,27 @@ impl SyncManager {
         }
         Ok(changed)
     }
+    /// The permissions of a drive are gone after its erasure. A channel of the
+    /// same user stays open, because the peer still needs the marker.
+    async fn check_drive(
+        &self,
+        subject: &Subject,
+        drive: &str,
+        known: Option<&Channel>,
+    ) -> Result<()> {
+        if self.access.read(subject, drive) {
+            return Ok(());
+        }
+        let own = known.is_some_and(|ch| ch.drive == drive && ch.is_owned_by(subject));
+        ensure!(
+            own && self.reactor.store().is_purged(drive).await?,
+            hidden()
+        );
+        Ok(())
+    }
     pub(crate) async fn served(&self, id: &str, subject: &Subject) -> Result<Channel> {
         let mut channel = self.load(Role::Serve, id).await?;
-        if self.authorize(&mut channel, subject)? {
+        if self.authorize(&mut channel, subject).await? {
             self.save(&mut channel, Commit::default()).await?;
         }
         Ok(channel)
@@ -78,12 +96,13 @@ impl SyncManager {
     async fn touch_once(&self, subject: &Subject, input: Touch) -> Result<Touched> {
         let _guard = self.lock(&Role::Serve.key(&input.id)).await;
         let requested = Channel::new(Role::Serve, &input, subject.clone())?;
-        ensure!(self.access.read(subject, &requested.drive), hidden());
-        let _entering = self.reactor.enter([door(&requested.drive)])?;
         let (revision, mut existing) = self.maybe(Role::Serve, &input.id).await?;
+        self.check_drive(subject, &requested.drive, existing.as_ref())
+            .await?;
+        let _entering = self.reactor.enter([door(&requested.drive)])?;
         let before = existing.as_mut().map(Channel::lasting);
         if let Some(ch) = &mut existing {
-            self.authorize(ch, subject)?;
+            self.authorize(ch, subject).await?;
             ensure!(
                 ch.collection_id == requested.collection_id && ch.filter == requested.filter,
                 "ChannelBindingMismatchError"

@@ -151,13 +151,14 @@ pub async fn project_change(
             id,
             document_type,
             applied_deletion: true,
+            audience,
         } = event
             && search.matches_id(&id)
             && search
                 .document_type
                 .as_ref()
                 .is_none_or(|ty| ty == &document_type)
-            && view.permitted(&id)
+            && view.hears_of(audience.as_ref())
         {
             return Ok(Some(DocumentChange::removed(id, true)));
         }

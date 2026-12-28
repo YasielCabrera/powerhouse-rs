@@ -4,7 +4,7 @@
 //! while somebody here follows the events, one reader goes through the log and
 //! reports each job from its receipt. The jobs of this process come the same
 //! way, because they can be newer than one that nobody here has seen yet.
-use crate::{Change, DocumentKey, Event, JOB, Job, JobStatus, Reactor};
+use crate::{Change, DocumentKey, Event, JOB, Job, JobStatus, Reactor, Subject};
 use anyhow::Result;
 use ph_rt::time::Instant;
 use ph_store::{Commit, Receipt, changes};
@@ -46,6 +46,36 @@ pub trait Guardian: Send + Sync {
     /// Store the owner of a document that no request finishes, because the
     /// process that made it ended.
     async fn adopt(&self, document: &str) -> Result<()>;
+    /// Who may read this document now. `None` if everybody may.
+    fn audience(&self, _document: &str) -> Option<Audience> {
+        None
+    }
+    /// The document goes with this commit. Add what the host stored about it.
+    /// After a conflict the reactor calls this again.
+    async fn erase(&self, _document: &str, _batch: &mut Commit) -> Result<()> {
+        Ok(())
+    }
+    /// That commit is done.
+    async fn erased(&self, _document: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Who could read a document, for the time after its permissions are gone.
+#[derive(Clone)]
+pub struct Audience(Arc<dyn Fn(&Subject) -> bool + Send + Sync>);
+impl Audience {
+    pub fn new(includes: impl Fn(&Subject) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(includes))
+    }
+    pub fn includes(&self, subject: &Subject) -> bool {
+        self.0(subject)
+    }
+}
+impl std::fmt::Debug for Audience {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Audience")
+    }
 }
 
 /// The changes that wait, for each new document.
@@ -56,7 +86,8 @@ pub(crate) type Ownerless = BTreeMap<String, Vec<Event>>;
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Told {
     Document(DocumentKey, Change, Option<String>),
-    Purged(String, String, bool),
+    /// The last one tells whether not everybody could read the document.
+    Purged(String, String, bool, bool),
 }
 impl From<Told> for Event {
     fn from(told: Told) -> Self {
@@ -66,10 +97,13 @@ impl From<Told> for Event {
                 change,
                 related,
             },
-            Told::Purged(id, document_type, applied_deletion) => Self::Purged {
+            Told::Purged(id, document_type, applied_deletion, hidden) => Self::Purged {
                 id,
                 document_type,
                 applied_deletion,
+                // The permissions are gone, so nobody can decide who could read
+                // the document. Then nobody hears of it.
+                audience: hidden.then(|| Audience::new(|_| false)),
             },
         }
     }
@@ -232,7 +266,12 @@ impl Reactor {
                 .changes
                 .iter()
                 .filter(|(ns, _, _)| ns == crate::CREATED);
-            let created: Vec<_> = created.map(|(_, id, _)| id.clone()).collect();
+            // An erasure also removes the permissions.
+            let erased = told.iter().filter_map(|told| match told {
+                Told::Purged(id, ..) => Some(id),
+                Told::Document(..) => None,
+            });
+            let created: BTreeSet<_> = created.map(|(_, id, _)| id).chain(erased).collect();
             if !created.is_empty() {
                 topics.push((PERMISSIONS, json!(created)));
             }
@@ -288,13 +327,27 @@ impl Reactor {
             });
             match missed {
                 Some(items) => {
-                    let events = items.into_iter().flatten().map(Event::from);
-                    events.for_each(|event| self.report(event));
+                    for told in items.into_iter().flatten() {
+                        self.report(told.into());
+                    }
                 }
                 None => self.report(Event::Missed),
             }
         }
         Ok(())
+    }
+    /// Who hears about the erasure of the document. `None` for everybody.
+    pub(crate) fn audience(&self, document: &str) -> Option<Audience> {
+        let guardians = self.guardians().clone();
+        let mut found = guardians.iter().filter_map(|one| one.audience(document));
+        let first = found.next()?;
+        let rest: Vec<_> = found.collect();
+        Some(match rest.is_empty() {
+            true => first,
+            false => Audience::new(move |subject| {
+                first.includes(subject) && rest.iter().all(|one| one.includes(subject))
+            }),
+        })
     }
     fn report(&self, event: Event) {
         let _ = self.0.followed.send(event);

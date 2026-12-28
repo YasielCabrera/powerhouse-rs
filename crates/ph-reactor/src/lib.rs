@@ -55,7 +55,7 @@ pub use moves::{Entering, Part, Sent, Taken, moving};
 mod news;
 mod paging;
 mod takeover;
-pub use news::{Guardian, PARENTS, PERMISSIONS};
+pub use news::{Audience, Guardian, PARENTS, PERMISSIONS};
 pub use takeover::TakeOver;
 mod parents;
 pub use last_used::LastUsed;
@@ -257,6 +257,9 @@ pub enum Event {
         /// True if a remote marker removed a still-live document. A local
         /// purge after a soft delete must not emit a second delete.
         applied_deletion: bool,
+        /// Who could read it, because its permissions are gone. `None` if
+        /// everybody could.
+        audience: Option<Audience>,
     },
     /// Other processes changed more than this one could follow. Whoever keeps
     /// something reads it again, as after a lag of the channel.
