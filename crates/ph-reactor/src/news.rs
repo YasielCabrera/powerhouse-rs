@@ -105,8 +105,10 @@ impl Reactor {
     /// Learn what other processes changed about who may see a document. A host
     /// calls this at the start of each request, so a right that another process
     /// took away ends there. It is one small read, and nothing with a store
-    /// that only this process writes.
+    /// that only this process writes. A server that copies its groups also asks
+    /// for their changes here.
     pub async fn renew(&self) -> Result<()> {
+        self.renew_groups().await;
         if !self.shares() {
             return Ok(());
         }

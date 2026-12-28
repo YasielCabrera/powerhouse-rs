@@ -156,7 +156,7 @@ fn nul(value: &Value) -> Option<String> {
 
 /// The groups that a replay of this action reads, and their fields. The policy
 /// itself reports a group that is empty or no text.
-fn groups(action: &Action) -> Vec<(String, &str)> {
+pub(crate) fn groups(action: &Action) -> Vec<(String, &str)> {
     let input = &action.input;
     let mut grants = vec![];
     match action.scope.as_str() {

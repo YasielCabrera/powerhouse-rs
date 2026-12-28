@@ -81,7 +81,8 @@ impl SyncManager {
             Role::Serve => self.access.version(),
             Role::Request => Some(0),
         };
-        let Some(access) = access else {
+        // A member can have lost its rights in a group that nobody confirms.
+        let Some(access) = access.filter(|_| self.reactor.groups_are_fresh()) else {
             return Ok(None);
         };
         let rejected = ch.rejected.keys().filter(|id| ch.is_rejected(id));

@@ -449,6 +449,9 @@ impl SyncManager {
     }
     fn check_access(&self, state: &Channel, row: &Row) -> Result<()> {
         let key = row.context.key();
+        let copied = row.context.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+            && self.reactor.copies_groups();
+        ensure!(!copied, ph_reactor::group_elsewhere());
         ensure!(
             state.role != Role::Serve
                 || self

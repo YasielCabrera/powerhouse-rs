@@ -130,10 +130,42 @@ impl View {
             let ids = edges.into_iter().map(|edge| edge.target_id);
             (ids.collect(), more)
         } else if let Some(kind) = kind {
-            window.cut(self.latest(branch, kind, window).await?)
+            let (rows, more) = window.cut(self.latest(branch, kind, None, window).await?);
+            let ids = rows.iter().filter_map(|row| recent_id(row));
+            (ids.map(str::to_owned).collect(), more)
         } else {
             window.cut(self.oldest(branch, window).await?)
         })
+    }
+
+    /// The documents of a type like `find_page`, but after a place that an
+    /// earlier page gave. So a new document moves nothing from one page to the
+    /// next. One that changes meanwhile moves in front of all pages.
+    pub async fn find_after(
+        &self,
+        filter: &Filter,
+        after: Option<&str>,
+        limit: usize,
+        visible: &(dyn Fn(&str) -> bool + Send + Sync),
+    ) -> Result<(Vec<Document>, Option<String>)> {
+        let branch = filter.branch.as_deref().unwrap_or("main");
+        let kind = filter.document_type.as_deref();
+        let kind = kind.context("a search after a place needs a type")?;
+        let prefix = recent_prefix(branch, Some(kind));
+        let window = Window {
+            offset: 0,
+            limit,
+            visible,
+        };
+        let after = after.map(|place| format!("{prefix}{place}"));
+        let (rows, more) = window.cut(self.latest(branch, kind, after, &window).await?);
+        let ids = rows.iter().filter_map(|row| recent_id(row));
+        let ids: Vec<_> = ids.map(str::to_owned).collect();
+        let scopes = filter.scopes.as_deref();
+        let (documents, read) = self.documents(&ids, branch, scopes).await?;
+        let last = (more || read < ids.len()).then(|| rows.get(read.checked_sub(1)?));
+        let place = last.flatten().and_then(|row| row.strip_prefix(&prefix));
+        Ok((documents, place.map(str::to_owned)))
     }
 
     /// The next documents of a branch without their content, at most 512, in
@@ -329,30 +361,35 @@ impl View {
             .collect())
     }
 
+    /// The rows of the documents, whose keys have the order.
     async fn latest(
         &self,
         branch: &str,
         document_type: &str,
+        mut after: Option<String>,
         window: &Window<'_>,
     ) -> Result<Vec<String>> {
         self.reactor.verify_profile().await?;
         let prefix = recent_prefix(branch, Some(document_type));
-        let (mut found, mut after) = (vec![], None);
+        let mut found = vec![];
         while found.len() < window.end() {
             let count = window.next(found.len());
             let store = self.reactor.store();
             let rows = store.scan(RECENT, &prefix, after.as_deref(), count as u32);
             let rows = rows.await?;
             let done = rows.len() < count;
-            after = rows.last().map(|row| row.key.clone());
-            let ids = rows.iter().map(|row| recent_id(&row.key));
-            let ids = ids.map(|id| id.context("invalid order of a type"));
-            let ids = ids.collect::<Result<Vec<_>>>()?;
-            let ids = ids.into_iter().filter(|id| (window.visible)(id));
-            let keys: Vec<_> = ids.map(|id| DocumentKey::new(id, branch)).collect();
+            after = rows.last().map(|row| row.key.clone()).or(after);
+            let mut shown = vec![];
+            for row in rows {
+                let id = recent_id(&row.key).context("invalid order of a type")?;
+                if (window.visible)(id) {
+                    shown.push((DocumentKey::new(id, branch), row.key));
+                }
+            }
+            let keys: Vec<_> = shown.iter().map(|(key, _)| key.clone()).collect();
             let readable: BTreeSet<_> = self.may_read(&keys).await?.into_iter().collect();
-            let keys = keys.into_iter().filter(|key| readable.contains(key));
-            found.extend(keys.map(|key| key.document_id));
+            let shown = shown.into_iter().filter(|(key, _)| readable.contains(key));
+            found.extend(shown.map(|(_, row)| row));
             if done {
                 break;
             }

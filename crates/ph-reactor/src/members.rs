@@ -145,7 +145,9 @@ impl Reactor {
     pub async fn groups(&self, state: &Value) -> Result<Groups> {
         let mut groups = Groups::new();
         if self.config().replay.auth_groups {
-            for id in referenced_group_ids(&state[AUTH]) {
+            let named = referenced_group_ids(&state[AUTH]);
+            self.confirm_groups(named.iter().cloned().collect()).await?;
+            for id in named {
                 if let Some(state) = self.group_state(&id).await? {
                     groups.insert(id, state);
                 }
