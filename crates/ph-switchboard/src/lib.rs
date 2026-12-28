@@ -18,6 +18,7 @@ mod memory;
 pub use memory::Memory;
 mod metrics;
 pub mod moving;
+mod objects;
 mod package_http;
 mod packages;
 mod pieces;
@@ -43,6 +44,7 @@ pub use config::{
     Missing, PACKAGES_FOLDER, ServerConfig, WorkerSettings, project_catalog,
 };
 pub use metrics::Totals;
+pub use objects::Objects;
 pub use package_http::Scope;
 pub use packages::starts_live;
 pub use ph_ai as ai;

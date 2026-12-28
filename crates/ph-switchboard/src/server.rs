@@ -271,6 +271,7 @@ impl Builder {
         let place = Place {
             attachments: Some(cache.clone()),
             connects: false,
+            objects: None,
             ..Place::computer(runtime.config.role)
         };
         Box::pin(installation.embed(config, runtime, &plugins, place)).await

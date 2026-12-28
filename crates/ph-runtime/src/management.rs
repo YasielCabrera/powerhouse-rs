@@ -14,7 +14,7 @@ use ph_packages::{
 use ph_store::{Commit, StoreError};
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -51,6 +51,21 @@ pub(crate) async fn install(store: &dyn Store, mut installed: serde_json::Value)
             result => return Ok(result.map(drop)?),
         }
     }
+}
+/// Give a store that never had a package the ones of another server, before its
+/// first start. `records` comes from [`PackageManager::records`].
+pub async fn first_packages(store: &dyn Store, records: Value) -> Result<()> {
+    let before = store.get(STATE, KEY).await?;
+    if before.revision == 0 {
+        let mut batch = Commit::default();
+        batch.guard(STATE, KEY, 0).put(STATE, KEY, records);
+        store.commit(batch).await?;
+    }
+    Ok(())
+}
+/// Whether this store had its first start with packages.
+pub async fn knows_packages(store: &dyn Store) -> Result<bool> {
+    Ok(store.get(STATE, KEY).await?.revision > 0)
 }
 /// The most bytes of all installed packages on a server that keeps them only in
 /// its memory. A Worker has 128 MB for everything.
@@ -718,18 +733,44 @@ impl PackageManager {
         }
         let guard = self.gate.clone().lock_owned().await;
         let record = self.store.get(STATE, KEY).await?;
-        let own = self.state();
-        if record.revision == own.revision {
+        if record.revision == self.state().revision {
             return Ok(None);
         }
         let stored = record.value.map(serde_json::from_value::<Records>);
         let stored = stored.transpose()?.unwrap_or_default();
-        let gone = own.records.values().filter(|p| p.managed);
-        if let Some(gone) = gone.into_iter().find(|p| !stored.contains_key(&p.name)) {
-            let change = self.stage(guard, reactor, gone.clone(), None).await?;
+        if let Some(change) = self.towards(guard, reactor, &stored).await? {
             return Ok(Some(change.stored()));
         }
-        let news = stored.values().filter(|p| p.managed);
+        let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
+        current.revision = record.revision;
+        Ok(None)
+    }
+    /// What an administrator installed here, for [`Self::take`].
+    pub fn records(&self) -> Value {
+        let mut records = self.state().records;
+        records.retain(|_, package| package.managed);
+        json!(records)
+    }
+    /// The next change that leads to the installed packages of another server,
+    /// which has its own store. `records` comes from its [`Self::records`].
+    pub async fn take(&self, reactor: &Reactor, records: &Value) -> Result<Option<PackageChange>> {
+        let guard = self.gate.clone().lock_owned().await;
+        let records = Records::deserialize(records)?;
+        self.towards(guard, reactor, &records).await
+    }
+    async fn towards(
+        &self,
+        guard: OwnedMutexGuard<()>,
+        reactor: &Reactor,
+        wanted: &Records,
+    ) -> Result<Option<PackageChange>> {
+        let own = self.state();
+        let mut gone = own.records.values().filter(|p| p.managed);
+        if let Some(gone) = gone.find(|p| !wanted.contains_key(&p.name)) {
+            let change = self.stage(guard, reactor, gone.clone(), None);
+            return change.await.map(Some);
+        }
+        let news = wanted.values().filter(|p| p.managed);
         for package in news {
             let known = own.records.get(&package.name);
             // One that this server loads when it starts stays as it is.
@@ -746,13 +787,9 @@ impl PackageManager {
                     package.name
                 ),
             };
-            let change = self
-                .stage(guard, reactor, package.clone(), Some(new))
-                .await?;
-            return Ok(Some(change.stored()));
+            let change = self.stage(guard, reactor, package.clone(), Some(new));
+            return change.await.map(Some);
         }
-        let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
-        current.revision = record.revision;
         Ok(None)
     }
     /// Whether the store names these files for the package. The batch then only
