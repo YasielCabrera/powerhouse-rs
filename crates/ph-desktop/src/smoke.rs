@@ -27,6 +27,19 @@ pub fn drive_test_input(input: &mut RawInput, events: &mut Vec<Event>) {
     }
     input.events.append(events);
 }
+/// Undo or redo, in an editor of a package with the keys.
+fn step(doc: &ph_sdk::Document, queue: &Commands, editors: &crate::web::Editors, redo: bool) {
+    if editors.handles(ph_examples::SPRINT) {
+        // Without the editor, the test ends with its own message.
+        let _ = editors.press(redo);
+        return;
+    }
+    let scope = String::from("global");
+    queue.send(match redo {
+        true => Command::Redo(doc.key(), scope),
+        false => Command::Undo(doc.key(), scope),
+    });
+}
 const READER: &str = "0x621037EF96f424D93698209A8f1103212d4821BD";
 
 pub(crate) struct Smoke {
@@ -241,11 +254,11 @@ impl Smoke {
                 self.stage = 4;
             }
             4 if count == 5 && data.undo => {
-                queue.send(Command::Undo(doc.key(), "global".into()));
+                step(doc, queue, editors, false);
                 self.stage = 5;
             }
             5 if count == 4 && data.redo => {
-                queue.send(Command::Redo(doc.key(), "global".into()));
+                step(doc, queue, editors, true);
                 self.stage = 6;
             }
             6 if count == 5 && doc.state["global"]["tasks"][4]["title"] == TITLE => {

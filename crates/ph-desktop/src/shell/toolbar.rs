@@ -163,10 +163,16 @@ impl Shell {
         };
         self.serve(ui.ctx(), doc, request);
     }
-    /// Do what the person asked for in the toolbar of a package editor.
+    /// Do what the person asked for in a package editor.
     pub(super) fn answer(&mut self, ctx: &Context) {
         let data = self.data.clone();
+        let mut pressed = false;
         for request in self.web.requests() {
+            // One step for each frame, like the keys of the window. The next
+            // one needs to know what is left to undo.
+            if matches!(request, Request::Keys { .. }) && std::mem::replace(&mut pressed, true) {
+                continue;
+            }
             if let Some(doc) = &data.selected
                 && self.allows(&request)
             {
@@ -205,6 +211,7 @@ impl Shell {
             Request::Switchboard => self.send(Command::Switchboard(key)),
             Request::Upgrade => self.start_upgrade(ctx, doc),
             Request::Close => self.close_document(),
+            Request::Keys { redo } => self.step(redo),
             Request::Toast { text, error } => {
                 let text = text.chars().take(500).collect();
                 // It must not hide an error of the app.

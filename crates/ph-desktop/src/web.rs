@@ -9,8 +9,9 @@ pub(crate) struct Source {
     label: String,
     script: Arc<str>,
 }
-/// A button of the toolbar that a package editor draws itself. The app does
-/// the work, because the page has no files, no network and no other pages.
+/// What a page asks of the app, mostly with a button of the toolbar that a
+/// package editor draws itself. The app does the work, because the page has no
+/// files, no network and no other pages.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Request {
@@ -27,6 +28,10 @@ pub(crate) enum Request {
     Toast {
         text: String,
         error: bool,
+    },
+    /// The keys for undo or redo, when the editor does not use them itself.
+    Keys {
+        redo: bool,
     },
 }
 type Sources = BTreeMap<String, Vec<Source>>;
@@ -293,6 +298,13 @@ impl Editors {
     ) -> Result<()> {
         Ok(())
     }
+    #[cfg(not(all(
+        feature = "webview",
+        any(target_os = "macos", target_os = "windows", target_os = "linux")
+    )))]
+    pub(crate) fn press(&self, _: bool) -> Result<()> {
+        Ok(())
+    }
 }
 #[cfg(all(
     feature = "webview",
@@ -312,15 +324,16 @@ mod native {
         dpi::{LogicalPosition, LogicalSize},
     };
 
-    const BOOT: &str = r#"<!doctype html><html><head>
+    const BOOT: &str = concat!(
+        r#"<!doctype html><html><head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; connect-src 'none'">
 <style>body{margin:0;background:#fcfcfc;color:#404446;font:15px system-ui}*{box-sizing:border-box}input,button{font:inherit}</style>
 </head><body><div id="root"></div><script>
-window.addEventListener("error",e=>window.ipc.postMessage(JSON.stringify({type:"error",message:e.message})));
-window.addEventListener("unhandledrejection",e=>window.ipc.postMessage(JSON.stringify({type:"error",message:String(e.reason)})));
-window.ipc.postMessage(JSON.stringify({type:"boot"}));
-</script></body></html>"#;
+"#,
+        include_str!("../js/page.js"),
+        "</script></body></html>"
+    );
 
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
@@ -531,6 +544,13 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
         }
     }
     impl Editors {
+        /// Press the keys for undo or redo in the page, for a test of the app.
+        pub(crate) fn press(&self, redo: bool) -> Result<()> {
+            let child = self.current.as_ref().context("no editor is open")?;
+            child.run(&format!(
+                "let mac=navigator.userAgent.includes('Mac');document.body.dispatchEvent(new KeyboardEvent('keydown',{{key:'z',code:'KeyZ',metaKey:mac,ctrlKey:!mac,shiftKey:{redo},bubbles:true,cancelable:true}}))"
+            ))
+        }
         #[cfg(target_os = "macos")]
         pub(crate) fn capture_child(
             &self,
@@ -648,6 +668,13 @@ window.ipc.postMessage(JSON.stringify({type:"boot"}));
             ] {
                 assert!(!starts(url), "{url}");
             }
+        }
+        #[test]
+        fn the_page_and_the_app_agree_on_the_keys() {
+            let message = r#"{"type":"host","request":{"keys":{"redo":true}}}"#;
+            let request = Request::Keys { redo: true };
+            let read = serde_json::from_str(message);
+            assert!(matches!(read, Ok(Message::Host { request: r }) if r == request));
         }
         #[test]
         fn editor_cannot_send_ownership_or_signer() {
