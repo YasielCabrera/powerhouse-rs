@@ -1,6 +1,7 @@
 //! These tests consume real cdylib artifacts built separately for wasm32.
-use ph_model::{DomainError, ModelError, Value, json};
+use ph_model::{DomainError, ModelError, Registry, Value, json};
 use ph_model_wasm::{load, load_embedded};
+use ph_reactor::{Action, Reactor};
 use std::{env, fs, path::PathBuf};
 
 fn target(name: &str) -> PathBuf {
@@ -55,6 +56,30 @@ fn a_guest_refuses_another_text_as_the_native_model() {
         assert_eq!(result, native.reduce(state, &action, &Value::Null));
         assert_eq!(result.is_ok(), accepted, "{format}");
     }
+}
+
+/// The name of the error is in the definition of the guest.
+#[tokio::test]
+#[ignore = "build the examples of ph-system-models for wasm32-unknown-unknown --release first"]
+async fn a_refused_operation_has_the_name_of_its_error() -> anyhow::Result<()> {
+    let guest = "wasm32-unknown-unknown/release/examples/reactor_group_model.wasm";
+    let guest = load_embedded(&fs::read(target("PH_GUEST_TARGET").join(guest))?)?;
+    let mut registry = Registry::new();
+    registry.register_all([guest])?;
+    let reactor = Reactor::memory(registry)?;
+    let group = reactor.create("powerhouse/reactor-group", Default::default());
+    let group = group.await?.document().await?.key();
+    let action = Action::new("REMOVE_MEMBER", json!({"address":"0xAb"}));
+    let job = reactor.execute(&group, vec![action]).await?;
+    let outcomes = job.result.expect("a result").outcomes;
+    assert_eq!(
+        json!(outcomes.into_values().collect::<Vec<_>>()),
+        json!([{
+            "kind":"reducer-error", "code":"MEMBER_NOT_FOUND", "name":"MemberNotFound",
+            "message":"Address is not a member: 0xAb"
+        }])
+    );
+    Ok(())
 }
 
 /// Numbers whose decimal text a careless parser rounds two times.

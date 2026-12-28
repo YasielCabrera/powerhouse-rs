@@ -51,6 +51,7 @@ This page lists the known differences between this port and Powerhouse `6.3.0-de
 | The receipt of a finished job stays for [7 days](operations.md#storage-growth-and-cleanup), also after a restart. TypeScript keeps it until the process ends | `jobStatus` answers `Job not found` after that time | Set `node.jobRetentionDays` |
 | The `equals` of a field in a Rust model is one plain text. TypeScript accepts any regular expression | `ModelBuilder::build` refuses any other pattern. A TypeScript model with one works on a Rust server | Check the text in the reducer |
 | Jobs and models have [limits](operations.md#job-and-model-limits) for size, time and memory | A very large document or a slow reducer can fail | Raise `node.limits` or `node.modelLimits` |
+| An operation that a reducer refuses has the code and the name of its declared error, as `errorCode` and `errorName`. TypeScript has only the message for a document of base-reducer 3 | `ItemNotFound.is(error)` is true with an error from a Rust server | Nothing |
 
 [Drive cases](../interop/drive-cases.json), [workflow documents](../interop/workflow-documents.json), [reducer results](../interop/reducer-cases.json) and [signatures](../interop/signature-cases.mjs) are recorded from TypeScript and compared in the tests.
 

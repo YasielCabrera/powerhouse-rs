@@ -13,7 +13,10 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "portable-dispatch", "deterministic"] }
 
 [dev-dependencies]
+anyhow.workspace = true
+ph-reactor = { path = "../ph-reactor" }
 ph-sprint-example = { path = "../ph-sprint-example" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wat = "1"
 
 [[test]]

@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_drive::document_drive::{self, NodeChange};
-use ph_model::{ModelError, Registry};
+use ph_model::{Model, ModelError, Registry};
 use ph_policy::{Conditions, Groups, PolicyError, Request, Subject, apply_auth, evaluate};
 use ph_wire::Fault;
 use ph_wire::{
@@ -645,8 +645,8 @@ impl<'a> Replay<'a> {
         match reduced {
             Ok(applied) => Ok(applied),
             Err(ModelError::Domain(error)) => {
+                op.error_name = declared_error(model, &a.kind, &error.code);
                 op.error_code = Some(error.code);
-                op.error_name = Some(error.message.clone());
                 op.error = Some(error.message);
                 Ok(Applied::default())
             }
@@ -658,6 +658,13 @@ impl<'a> Replay<'a> {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// The name of the error that the operation declares with this code.
+fn declared_error(model: &Model, action_type: &str, code: &str) -> Option<String> {
+    let mut errors = model.operation(action_type)?["errors"].as_array()?.iter();
+    let error = errors.find(|error| error["code"] == code)?;
+    error["name"].as_str().map(str::to_owned)
 }
 
 /// A state between two edits of one job never reaches the store, which has a
