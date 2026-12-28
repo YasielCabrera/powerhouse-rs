@@ -633,7 +633,6 @@ async fn backup_predating_a_remote_ack_reboots_without_losing_either_edit() -> R
     Ok(())
 }
 
-/// The peer does not send again what the lost store had confirmed.
 /// A server that announces this key.
 struct WithKey(ph_sync::LocalPeer, Option<&'static str>);
 #[async_trait]
@@ -651,6 +650,25 @@ impl Transport for WithKey {
     }
 }
 
+/// A new store with this backup, as after `ph-rs restore`.
+async fn restored(backup: ph_store::Snapshot) -> Result<(Client, SyncManager)> {
+    let (restored, requester) = app()?;
+    let mut lines = backup.into_export()?;
+    let mut copy = restored.reactor().store().begin_import().await?;
+    let head = loop {
+        let mut page = lines.next().await?;
+        SyncManager::prepare_restore(&mut page.lines)?;
+        copy.add(page.lines).await?;
+        if let Some(head) = page.head {
+            break head;
+        }
+    };
+    copy.finish(head).await?;
+    requester.recover().await?;
+    Ok((restored, requester))
+}
+
+/// The peer does not send again what the lost store had confirmed.
 #[tokio::test]
 async fn a_backup_from_before_a_received_edit_gets_that_edit_again() -> Result<()> {
     // A TypeScript server without an identity has no key.
@@ -676,19 +694,7 @@ async fn restore_with(key: Option<&'static str>) -> Result<()> {
     previous.sync(&remote, &peer, TIME).await?;
     previous.sync(&remote, &peer, TIME).await?;
 
-    let (restored, requester) = app()?;
-    let mut lines = backup.into_export()?;
-    let mut copy = restored.reactor().store().begin_import().await?;
-    let head = loop {
-        let mut page = lines.next().await?;
-        SyncManager::prepare_restore(&mut page.lines)?;
-        copy.add(page.lines).await?;
-        if let Some(head) = page.head {
-            break head;
-        }
-    };
-    copy.finish(head).await?;
-    requester.recover().await?;
+    let (restored, requester) = restored(backup).await?;
     if key.is_some() {
         // It can be another server, so nothing changes until someone decides.
         let other = WithKey(server.peer(user()), Some("other"));
@@ -716,6 +722,38 @@ async fn restore_with(key: Option<&'static str>) -> Result<()> {
     assert_eq!((again.received, again.pushed), (0, 0));
     let second = restarted.load(Role::Request, &remote.id).await?.info();
     assert_eq!(second.replacement_id, first.replacement_id);
+    Ok(())
+}
+
+/// The server was away, so the channel in the backup had no answer yet.
+#[tokio::test]
+async fn a_backup_from_before_the_first_answer_gets_every_edit() -> Result<()> {
+    let (host, server) = app()?;
+    let (old, previous) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Backup").await?;
+    let doc = host
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Field trip", None)
+        .await?;
+    let remote = Remote::drive("laptop", &drive.header.id);
+    let peer = server.peer(user());
+    previous.register(&remote, None).await?;
+    let backup = old.reactor().store().export().await?;
+    previous.sync(&remote, &peer, TIME).await?;
+    let goal = |goal: &str| Action::new("SET_GOAL", json!({"goal":goal}));
+    old.apply(&doc.key(), goal("after the backup")).await?;
+    previous.sync(&remote, &peer, TIME).await?;
+
+    let (restored, requester) = restored(backup).await?;
+    requester
+        .sync_after_restore(&remote, &peer, TIME, &Budget::unlimited())
+        .await?;
+    let copy = restored.read().require(&doc.key()).await?;
+    assert_eq!(copy.state[GLOBAL]["goal"], "after the backup");
+    restored.apply(&doc.key(), goal("next")).await?;
+    requester.sync(&remote, &peer, TIME).await?;
+    let doc = host.read().require(&doc.key()).await?;
+    assert_eq!(doc.state[GLOBAL]["goal"], "next");
     Ok(())
 }
 

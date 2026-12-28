@@ -275,12 +275,13 @@ impl SyncManager {
         // itself can tell that.
         let announced = key(&reply.manifest);
         let replaced = known.is_some() && known != announced;
-        let ahead = reply.ack_ordinal > ch.progress.emitted && known.is_some() && !replaced;
-        if restored
-            && (ch.restored || ahead)
+        // A copy of a channel that never had an answer is no exception, because
+        // the peer can have answered the lost store.
+        let ahead = reply.ack_ordinal > ch.progress.emitted
+            && known.is_some()
             && ch.last_exchange_at.is_some()
-            && !ch.is_local_port()
-        {
+            && !replaced;
+        if restored && (ch.restored || ahead) && !ch.is_local_port() {
             // Not every server has a key.
             ensure!(
                 !replaced,
