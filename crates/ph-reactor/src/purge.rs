@@ -7,6 +7,7 @@ use crate::{
     check_signature, conflict,
     execution::{DISPATCH, Dispatch},
     index::Index,
+    links::is_child,
     news::{Audience, Told},
     over_limit,
     structure::Looked,
@@ -376,7 +377,8 @@ impl Reactor {
         let branches = self.branches().await?;
         for (_, head) in self.heads(&[&drive.to_owned()], &branches).await? {
             let links = self.outgoing(&head.document.key(), head.links).await?;
-            found.extend(links.into_iter().map(|(_, link)| link.target));
+            let children = links.into_iter().filter(|(_, link)| is_child(&link.kind));
+            found.extend(children.map(|(_, link)| link.target));
         }
         Ok(found)
     }
