@@ -48,8 +48,6 @@ pub struct Remote {
     bucket: Arc<Mutex<Option<Bucket>>>,
     base: Url,
     stall: Duration,
-    /// Of the files in both directions.
-    pub(crate) progress: Progress,
     credentials: Option<Credentials>,
 }
 impl Remote {
@@ -91,7 +89,6 @@ impl Remote {
             bucket: Default::default(),
             base,
             stall: Duration::from_secs(60),
-            progress: Default::default(),
             credentials: None,
         })
     }
@@ -284,7 +281,7 @@ impl Remote {
     ) -> Result<Header> {
         let reservation = service.reserve(subject, options).await?;
         let limit = self.stall;
-        let blocks = self.progress.follow(file.into_blocks());
+        let blocks = file.into_blocks();
         let stream = futures::stream::try_unfold(blocks, move |mut blocks| async move {
             let next = ph_rt::time::timeout(limit, blocks.try_next()).await;
             let next = next.ok().context(STALLED)??;
@@ -451,8 +448,7 @@ impl Remote {
     ) -> Result<Response> {
         let progress = Progress::default();
         let blocks = data.into_stream().map_err(Into::into);
-        let blocks = self.progress.follow(progress.follow(blocks));
-        request.body = Body::Stream(Box::pin(blocks), size);
+        request.body = Body::Stream(Box::pin(progress.follow(blocks)), size);
         let sent = progress.watch(self.stall, client.send(request)).await;
         Ok(sent.context(STALLED)??)
     }
