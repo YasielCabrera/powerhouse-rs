@@ -3,19 +3,25 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Path, RawQuery, State, rejection::JsonRejection},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use futures::TryStreamExt;
-use ph_api::{Host, Identity, RequestContext};
+use ph_api::{Host, Identity, RequestContext, gate::NO_LICENCE};
 use ph_sdk::{DocumentKey, Fault, Subject};
 use ph_store::StoreError;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 use url::Url;
+
+const MAX_DOCUMENT_ID: usize = 512;
+
+// The texts of TypeScript.
+const BODY: &str = "Body must be { mimeType: string (type/subtype), fileName: string (no control characters, max 255 chars), extension?: string|null, clientHash?: string (64 hex chars), sizeBytes?: number (required with clientHash) }";
+const DOCUMENT_ID: &str = "documentId is required exactly once as a non-empty query parameter";
+const EXPIRES_IN: &str = "expiresIn must be a single positive integer number of seconds";
 
 /// Leave public_url unset only for development on loopback, or behind a proxy
 /// whose forwarded headers the server trusts.
@@ -25,6 +31,7 @@ pub struct Routes {
     pub service: Service,
     pub signer: Option<DownloadSigner>,
     pub public_url: Option<Url>,
+    /// The longest time that a client can ask for.
     pub max_ttl_seconds: u32,
 }
 impl Routes {
@@ -51,64 +58,70 @@ impl Routes {
         self.signer = Some(signer);
         Ok(self)
     }
+    /// The seconds that a link works. `wanted` is what the client asks for.
+    pub(crate) fn lifetime(&self, wanted: Option<f64>) -> Result<u32> {
+        let most = self.max_ttl_seconds.max(1);
+        let Some(wanted) = wanted else {
+            return Ok(most.min(300));
+        };
+        ensure!(
+            wanted >= 1.0 && wanted.fract() == 0.0,
+            Error::Invalid(EXPIRES_IN)
+        );
+        Ok(wanted.min(most.into()) as u32)
+    }
     async fn identity(&self, headers: &HeaderMap) -> Result<Identity> {
         let mut auth = headers.get_all(header::AUTHORIZATION).iter();
         let header = auth
             .next()
             .map(|v| v.to_str())
             .transpose()
-            .map_err(|_| Error::Unauthenticated)?;
-        ensure!(auth.next().is_none(), Error::Unauthenticated);
-        let identity = self
-            .host
-            .authenticate_request(header)
-            .await
-            .map_err(refused)?;
-        self.host.admit(&identity).await.map_err(refused)?;
+            .map_err(|_| Error::Unverified)?;
+        ensure!(auth.next().is_none(), Error::Unverified);
+        let identity = self.host.authenticate_request(header).await;
+        let identity = identity.map_err(|error| refused(error, Error::Unverified))?;
+        let admitted = self.host.admit(&identity).await;
+        admitted.map_err(|error| {
+            let reason = match identity.claims() {
+                Some(_) => Error::Unverified,
+                None => Error::Unauthenticated,
+            };
+            refused(error, reason)
+        })?;
         Ok(identity)
     }
-    async fn writer(&self, headers: &HeaderMap) -> Result<Subject> {
-        let identity = self.identity(headers).await?;
-        ensure!(identity.claims().is_some(), Error::Unauthenticated);
-        Ok(identity.subject())
+    /// Somebody who can have a reservation.
+    async fn owner(&self, headers: &HeaderMap) -> Result<Subject> {
+        let ctx = self.host.request(self.identity(headers).await?);
+        require_account(&ctx)?;
+        Ok(ctx.subject.clone())
     }
     /// Only somebody who can add a reference to a document may store files.
     async fn contributor(&self, headers: &HeaderMap) -> Result<Subject> {
-        let identity = self.identity(headers).await?;
-        ensure!(identity.claims().is_some(), Error::Unauthenticated);
-        let subject = identity.subject();
-        require_contributor(&self.host.request(identity))?;
-        Ok(subject)
+        let ctx = self.host.request(self.identity(headers).await?);
+        require_contributor(&ctx)?;
+        Ok(ctx.subject.clone())
     }
     async fn grant(
         &self,
-        headers: &HeaderMap,
+        identity: Identity,
         hash: &str,
-        params: Params,
+        params: &Params,
         allow_signed: bool,
     ) -> Result<String> {
-        validate_hash(hash)?;
-        let id = params
-            .document_id
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(if allow_signed {
-                Error::Missing
-            } else {
-                Error::Invalid
-            })?;
-        let identity = self.identity(headers).await?;
-        self.host.settled(&id).await?;
-        let key = DocumentKey::main(&id);
-        let signed = allow_signed && (params.expires.is_some() || params.signature.is_some());
+        let id = params.document_id().ok_or(Error::Missing)?;
+        self.host.settled(id).await?;
+        let key = DocumentKey::main(id);
+        let signed = allow_signed && (params.has("expires") || params.has("signature"));
         let reactor = &self.host.reactor;
         let (key, allowed) = if signed {
             let signer = self.signer.as_ref().ok_or(Error::Missing)?;
             ensure!(
                 signer.verify(
                     hash,
-                    &id,
-                    params.expires.as_deref().unwrap_or(""),
-                    params.signature.as_deref().unwrap_or(""),
+                    id,
+                    params.one("expires").unwrap_or_default(),
+                    params.one("signature").unwrap_or_default(),
                     reactor.store().now_ms().await?
                 ),
                 Error::Missing
@@ -117,7 +130,7 @@ impl Routes {
         } else {
             let doc = self
                 .host
-                .request(identity.clone())
+                .request(identity)
                 .get(&key)
                 .await?
                 .ok_or(Error::Missing)?;
@@ -153,12 +166,17 @@ impl Routes {
         ensure!(
             trust.trusts_forwarded_headers()
                 || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-            Error::Invalid
+            Error::Invalid("This server needs a public address before it can sign links")
         );
         Ok(url)
     }
 }
+pub(crate) fn require_account(ctx: &RequestContext) -> Result<()> {
+    ensure!(ctx.user().is_some(), Error::Unauthenticated);
+    Ok(())
+}
 pub(crate) fn require_contributor(ctx: &RequestContext) -> Result<()> {
+    require_account(ctx)?;
     ensure!(
         ctx.can_contribute()?,
         Fault::FORBIDDEN.because("this account cannot create or change a document")
@@ -178,10 +196,17 @@ pub fn router(config: Routes) -> Router {
 }
 /// Without the store and the sign-in service, nobody can tell whether the
 /// caller is valid.
-fn refused(error: anyhow::Error) -> anyhow::Error {
-    match ph_api::undecided(&error) {
-        Some(_) => error,
-        None => Error::Unauthenticated.into(),
+fn refused(error: anyhow::Error, reason: Error) -> anyhow::Error {
+    if ph_api::undecided(&error).is_some() || error.to_string() == NO_LICENCE {
+        return error;
+    }
+    reason.into()
+}
+/// What a request to the address of a reservation can miss.
+fn without_reservation(error: anyhow::Error, id: &str) -> anyhow::Error {
+    match error.downcast_ref() {
+        Some(Error::Missing) => Error::NoReservation(id.to_owned()).into(),
+        _ => error,
     }
 }
 type Reply = std::result::Result<Response, Failure>;
@@ -210,11 +235,16 @@ impl IntoResponse for Failure {
                 422,
                 json!({"error":"size_mismatch","declared":declared,"actual":actual}),
             ),
-            Some(Error::Unauthenticated) => (401, json!({"error":"Unauthenticated"})),
+            Some(reason @ (Error::Unauthenticated | Error::Unverified)) => (
+                401,
+                json!({"error":reason.to_string(),"code":"UNAUTHENTICATED"}),
+            ),
             Some(Error::Missing | Error::Forbidden) => {
                 (404, json!({"error":"Attachment not found"}))
             }
-            Some(Error::Invalid) => (400, json!({"error":"Invalid attachment request"})),
+            Some(reason @ Error::NoReservation(_)) => (404, json!({"error":reason.to_string()})),
+            Some(Error::Invalid(reason)) => (400, json!({"error":reason})),
+            Some(reason @ Error::NoTarget) => (502, json!({"error":reason.to_string()})),
             Some(Error::TooManyReservations(limit)) => (
                 429,
                 json!({"error":"Too many open reservations","limit":limit}),
@@ -225,6 +255,7 @@ impl IntoResponse for Failure {
                 (507, json!({"error":error,"limit":limit,"of":whose}))
             }
             Some(Error::TooLarge) => (413, json!({"error":"Upload too large"})),
+            None if self.0.to_string() == NO_LICENCE => (403, json!({"error":NO_LICENCE})),
             None if Fault::FORBIDDEN.caused(&self.0) => (
                 403,
                 json!({"error":Fault::of(&self.0).and_then(Fault::detail)}),
@@ -255,13 +286,27 @@ impl IntoResponse for Failure {
 async fn reserve(
     State(c): State<Routes>,
     headers: HeaderMap,
-    body: std::result::Result<Json<Options>, axum::extract::rejection::JsonRejection>,
+    body: std::result::Result<Json<Options>, JsonRejection>,
 ) -> Reply {
     let subject = c.contributor(&headers).await?;
-    let Json(mut opts) = body.map_err(|_| Error::Invalid)?;
-    if let Some(claim) = &mut opts.client_hash {
-        claim.make_ascii_lowercase()
+    let mut opts = match body {
+        Ok(Json(options)) => options,
+        Err(JsonRejection::JsonDataError(_)) => return Err(Error::Invalid(BODY).into()),
+        Err(JsonRejection::JsonSyntaxError(_)) => {
+            return Err(Error::Invalid("Invalid JSON body").into());
+        }
+        Err(JsonRejection::MissingJsonContentType(_)) => {
+            return Err(Error::Invalid("The Content-Type must be application/json").into());
+        }
+        // The body is too large, or it did not arrive.
+        Err(other) => return Ok(other.into_response()),
+    };
+    match &mut opts.client_hash {
+        Some(claim) => claim.make_ascii_lowercase(),
+        // A size alone announces nothing, as in TypeScript.
+        None => opts.size_bytes = None,
     }
+    opts.validate().map_err(|_| Error::Invalid(BODY))?;
     // The host in front can remember an earlier object of the document.
     let drive = headers.get("drive-id").and_then(|id| id.to_str().ok());
     let document = opts.document_id.as_deref().or(drive);
@@ -303,20 +348,22 @@ async fn upload(
     report: Option<Extension<Report>>,
     body: Body,
 ) -> Reply {
-    if let Some(Extension(report)) = report {
-        return reported(&c, &id, &headers, report).await;
-    }
-    let user = c.contributor(&headers).await?;
-    let result = c
-        .service
-        .upload(&user, &id, body.into_data_stream().map_err(Into::into))
-        .await?;
-    Ok(Json(result).into_response())
+    let answer = async {
+        if let Some(Extension(report)) = report {
+            return reported(&c, &id, &headers, report).await;
+        }
+        let user = c.contributor(&headers).await?;
+        let body = body.into_data_stream().map_err(Into::into);
+        let result = c.service.upload(&user, &id, body).await?;
+        anyhow::Ok(Json(result).into_response())
+    };
+    let answer = answer.await;
+    answer.map_err(|e| Failure(without_reservation(e, &id)))
 }
 /// An upload whose bytes stay with the host in front. Only its first report
 /// needs the account, which can lose its credential before the last byte. The
 /// others have the name of the order.
-async fn reported(c: &Routes, id: &str, headers: &HeaderMap, report: Report) -> Reply {
+async fn reported(c: &Routes, id: &str, headers: &HeaderMap, report: Report) -> Result<Response> {
     match report {
         Report::Ask { length } => {
             let user = c.contributor(headers).await?;
@@ -344,27 +391,45 @@ async fn reported(c: &Routes, id: &str, headers: &HeaderMap, report: Report) -> 
     }
 }
 async fn reservation(State(c): State<Routes>, Path(id): Path<String>, headers: HeaderMap) -> Reply {
-    Ok(Json(
-        c.service
-            .reservation(&c.writer(&headers).await?, &id)
-            .await?,
-    )
-    .into_response())
+    let owner = c.owner(&headers).await?;
+    let found = c.service.reservation(&owner, &id).await;
+    let found = found.map_err(|e| without_reservation(e, &id))?;
+    Ok(Json(found).into_response())
 }
 async fn cancel(State(c): State<Routes>, Path(id): Path<String>, headers: HeaderMap) -> Reply {
-    c.service.cancel(&c.writer(&headers).await?, &id).await?;
+    let owner = c.owner(&headers).await?;
+    let cancelled = c.service.cancel(&owner, &id).await;
+    cancelled.map_err(|e| without_reservation(e, &id))?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Params {
-    document_id: Option<String>,
-    signature: Option<String>,
-    expires: Option<String>,
-    expires_in: Option<String>,
+/// The query of a request for a file. A name that comes twice has no value.
+struct Params(Vec<(String, String)>);
+impl Params {
+    fn new(query: Option<String>) -> Self {
+        let query = query.unwrap_or_default();
+        let pairs = url::form_urlencoded::parse(query.as_bytes());
+        Self(pairs.into_owned().collect())
+    }
+    fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|(key, _)| key == name)
+    }
+    fn one(&self, name: &str) -> Option<&str> {
+        let mut found = self.0.iter().filter(|(key, _)| key == name);
+        let (_, value) = found.next()?;
+        found.next().is_none().then_some(value.as_str())
+    }
+    fn document_id(&self) -> Option<&str> {
+        let id = self.one("documentId")?;
+        let fits = id.encode_utf16().count() <= MAX_DOCUMENT_ID;
+        (fits && !id.trim().is_empty()).then_some(id)
+    }
+    /// The time for a link, if the client asks for one. 0 is never valid.
+    fn expires_in(&self) -> Option<f64> {
+        let wanted = || self.one("expiresIn")?.trim().parse::<f64>().ok();
+        self.has("expiresIn").then(|| wanted().unwrap_or(0.0))
+    }
 }
-type Parameters = std::result::Result<Query<Params>, axum::extract::rejection::QueryRejection>;
 fn ascii_json(value: Value) -> String {
     use std::fmt::Write;
     let mut ascii = String::new();
@@ -395,13 +460,14 @@ async fn download(
     State(c): State<Routes>,
     Path(hash): Path<String>,
     headers: HeaderMap,
-    params: Parameters,
+    RawQuery(query): RawQuery,
     method: Method,
     report: Option<Extension<Report>>,
 ) -> Reply {
     let hash = hash.to_ascii_lowercase();
-    c.grant(&headers, &hash, params.map_err(|_| Error::Missing)?.0, true)
-        .await?;
+    let identity = c.identity(&headers).await?;
+    validate_hash(&hash)?;
+    c.grant(identity, &hash, &Params::new(query), true).await?;
     let meta = c.service.stat(&hash).await?;
     let builder = Response::builder()
         .header(header::CACHE_CONTROL, "private")
@@ -449,20 +515,17 @@ async fn target(
     State(c): State<Routes>,
     Path(hash): Path<String>,
     headers: HeaderMap,
-    params: Parameters,
+    RawQuery(query): RawQuery,
 ) -> Reply {
     let hash = hash.to_ascii_lowercase();
-    let Query(params) = params.map_err(|_| Error::Invalid)?;
-    let cap = c.max_ttl_seconds.max(1);
-    let ttl = if let Some(s) = &params.expires_in {
-        if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Error::Invalid.into());
-        }
-        s.parse::<u32>().map_err(|_| Error::Invalid)?.min(cap)
-    } else {
-        cap.min(300)
-    };
-    let id = c.grant(&headers, &hash, params, false).await?;
+    let identity = c.identity(&headers).await?;
+    validate_hash(&hash)?;
+    let params = Params::new(query);
+    if params.document_id().is_none() {
+        return Err(Error::Invalid(DOCUMENT_ID).into());
+    }
+    let ttl = c.lifetime(params.expires_in())?;
+    let id = c.grant(identity, &hash, &params, false).await?;
     if c.service.stat(&hash).await?.status != Status::Available {
         return Err(Error::Missing.into());
     }

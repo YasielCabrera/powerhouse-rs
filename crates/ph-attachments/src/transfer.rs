@@ -189,7 +189,7 @@ impl Remote {
         hash: &str,
     ) -> Result<Fetch> {
         validate_hash(hash)?;
-        ensure!(!document_id.is_empty(), Error::Invalid);
+        ensure!(!document_id.is_empty(), "a download needs a document");
         if let Ok(h) = service.stat(hash).await
             && h.status == Status::Available
         {
@@ -232,7 +232,7 @@ impl Remote {
         )?;
         ensure!(
             r.content_length().is_none_or(|n| n == meta.size_bytes),
-            Error::Invalid
+            "the server announced two sizes for one file"
         );
         ph_wire::parse_millis(&meta.created_at_utc)?;
         let mut opts =
@@ -348,11 +348,11 @@ impl Remote {
                 && id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            Error::Invalid
+            "the server sent an invalid reservation id"
         );
         let mut url = root;
         url.path_segments_mut()
-            .map_err(|_| Error::Invalid)?
+            .map_err(|_| anyhow::anyhow!("the address of the server has no path"))?
             .push(id);
         let reservation = url.clone();
         let target = &response["uploadTarget"];
@@ -382,7 +382,7 @@ impl Remote {
         } else {
             ensure!(
                 target.is_null() || target["kind"] == "switchboard",
-                Error::Invalid
+                "the server sent an unknown upload target"
             );
         }
         let request = Request::new(Method::PUT, url)
@@ -429,10 +429,11 @@ impl Remote {
                         | "transfer-encoding"
                         | "content-length"
                 ),
-                Error::Invalid
+                "the upload target sets a header that it may not set"
             );
             let name = HeaderName::from_bytes(name.as_bytes())?;
-            request = request.header(name, value.as_str().ok_or(Error::Invalid)?)?;
+            let value = value.as_str().context("invalid upload header")?;
+            request = request.header(name, value)?;
         }
         Ok(request)
     }

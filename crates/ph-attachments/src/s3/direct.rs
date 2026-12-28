@@ -141,7 +141,11 @@ impl Direct {
             .store
             .signed_url(Method::GET, &self.key(path), Duration::from_secs(ttl))
             .await
-            .map_err(|_| anyhow::anyhow!("could not sign S3 download"))?;
+            .map_err(|_| {
+                // The reason can name the address and the credentials.
+                tracing::warn!("could not sign a download from S3");
+                Error::NoTarget
+            })?;
         Ok(
             json!({"kind":"presigned-get","method":"GET","headers":{},"url":url.as_str(),"expiresAtUtc":expires}),
         )
@@ -183,8 +187,8 @@ impl Service {
     ) -> Result<Option<Header>> {
         let r = &pending.reservation;
         let kind = &r.options;
-        let hash = kind.client_hash.as_deref().ok_or(Error::Invalid)?;
-        let size = kind.size_bytes.ok_or(Error::Invalid)?;
+        let hash = kind.client_hash.as_deref().context("missing S3 checksum")?;
+        let size = kind.size_bytes.context("missing S3 upload size")?;
         ensure!(size <= self.max_bytes, Error::TooLarge);
         let id = &r.reservation_id;
         let path = incoming(id);
@@ -254,7 +258,7 @@ impl Service {
         let page = store.scan(CLEANUP, "", after.as_deref(), rows).await?;
         let mut result = Page::of(&page, rows);
         for record in page {
-            let expiry = parse_millis(record.value.as_str().ok_or(Error::Invalid)?)?;
+            let expiry = parse_millis(record.value.as_str().context("invalid S3 cleanup")?)?;
             let due = expiry.saturating_add(60_000);
             if now < due {
                 result.soonest = earlier(result.soonest, Some(due));
@@ -286,7 +290,7 @@ impl Service {
 mod tests {
     use super::*;
     use crate::Options;
-    use object_store::signer::SignedUrlOptions;
+    use object_store::{CredentialProvider, aws::AwsCredential, signer::SignedUrlOptions};
 
     fn direct(endpoint: &str) -> Result<Direct> {
         let store = AmazonS3Builder::new()
@@ -363,6 +367,62 @@ mod tests {
             .await?;
         assert_eq!(remote.push(&own, &hash).await?, crate::reference(&hash)?);
         assert_eq!(service.stat(&hash).await?.status, Status::Available);
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct NoCredentials;
+    #[async_trait::async_trait]
+    impl CredentialProvider for NoCredentials {
+        type Credential = AwsCredential;
+        async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
+            Err(object_store::Error::Generic {
+                store: "S3",
+                source: "secret-reason at https://s3.example.org".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_the_bucket_has_a_status_without_its_reason() -> Result<()> {
+        let mut models = ph_sdk::Registry::new();
+        models.register(ph_examples::files::model()?)?;
+        let reactor = ph_sdk::Reactor::memory(models)?;
+        let host = ph_api::Host::open(reactor.clone());
+        let mut service = Service::memory(reactor.clone());
+        let nobody = ph_sdk::Subject::default();
+        let options = Options::new("a.txt", "text/plain");
+        let id = service.reserve(&nobody, options).await?.reservation_id;
+        let bytes = bytes::Bytes::from_static(b"abc");
+        let hash = service.put(&nobody, &id, bytes).await?.hash;
+        let client = ph_sdk::Client::new(reactor);
+        let document = client.create_named(ph_examples::files::ID, "Notes").await?;
+        let input = json!({"name":"Note","attachment":crate::reference(&hash)?});
+        let add = ph_sdk::Action::new("ADD_FILE", input);
+        client.apply(&document.key(), add).await?;
+
+        let store = AmazonS3Builder::new()
+            .with_region("us-east-1")
+            .with_bucket_name("files")
+            .with_endpoint("https://s3.example.org")
+            .with_credentials(Arc::new(NoCredentials))
+            .build()?;
+        service.direct = Some(Direct {
+            store,
+            prefix: "tenant".into(),
+        });
+        let routes = crate::router(crate::Routes::new(host, service));
+        let server = ph_api::serve_router(routes, "127.0.0.1:0".parse()?).await?;
+        let answer = reqwest::get(format!(
+            "http://{}/attachments/{hash}/download-target?documentId={}",
+            server.address, document.header.id
+        ))
+        .await?;
+        assert_eq!(answer.status(), 502);
+        assert_eq!(
+            answer.json::<Value>().await?,
+            json!({"error":"Attachment download target unavailable"})
+        );
         Ok(())
     }
 

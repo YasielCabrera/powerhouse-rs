@@ -178,7 +178,10 @@ impl Service {
         drive: Option<String>,
     ) -> Result<Reservation> {
         options.validate()?;
-        ensure!(!direct || options.client_hash.is_some(), Error::Invalid);
+        ensure!(
+            !direct || options.client_hash.is_some(),
+            Error::Invalid("An upload to S3 needs clientHash and sizeBytes in its reservation")
+        );
         ensure!(
             options.size_bytes.is_none_or(|n| n <= self.max_bytes),
             Error::TooLarge
