@@ -184,6 +184,49 @@ fn a_batch_that_is_too_large_has_no_answer() {
     assert_eq!(model.reduce_batch(&states, &actions[..10]).len(), 10);
 }
 
+/// An answer has only the change, but its state has the limit of a single call.
+#[test]
+fn a_batch_refuses_the_states_that_a_single_call_refuses() {
+    let folder = tempfile::tempdir_in(".").unwrap();
+    let source = fs::read_to_string(FIXTURE).unwrap();
+    let growing = source.replace(
+        "state.count += 1;",
+        "state.count += 1; state.title += 'é'.repeat(state.title!.length);",
+    );
+    assert_ne!(source, growing);
+    fs::write(folder.path().join("reducers.ts"), growing).unwrap();
+    let options = NodeOptions {
+        max_frame_bytes: 64 * 1024,
+        project_root: folder.path().to_owned(),
+        ..Default::default()
+    };
+    let model = options.load("./reducers.ts", "Reducers").unwrap().remove(0);
+    let mut state = model.initial("global").clone();
+    state["title"] = json!("x".repeat(1000));
+    let short = action("SET_TITLE", json!({"title":"short"}));
+    let mut actions = vec![action("BUMP", json!({})); 8];
+    actions.extend([short, action("BUMP", json!({}))]);
+    let (_, results) = in_batches(&model, &state, &actions);
+    let mut refused = 0;
+    for (action, (batch, error)) in actions.iter().zip(results) {
+        match model.reduce(&state, action, &Value::Null) {
+            Ok(next) => {
+                assert!(error.is_none(), "{error:?}");
+                state = next.state;
+            }
+            Err(single) => {
+                refused += 1;
+                let error = error.unwrap().to_string();
+                for text in [single.to_string(), error] {
+                    assert!(text.contains("maxMessageBytes is 65536"), "{text}");
+                }
+            }
+        }
+        assert_eq!(batch, state);
+    }
+    assert_eq!(refused, 3);
+}
+
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
 impl Write for Log {
