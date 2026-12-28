@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -136,22 +136,27 @@ impl Records {
         Ok(Some(r))
     }
     pub fn list(&self) -> Result<BTreeMap<String, Value>> {
-        let mut entries = BTreeMap::new();
+        let records = self.all()?.into_iter().map(|record| {
+            let status = record.status(&self.project);
+            let host = record.host.clone();
+            (host, json!({"status":status,"record":record}))
+        });
+        Ok(records.collect())
+    }
+    fn all(&self) -> Result<Vec<Record>> {
+        let mut records = vec![];
         if !self.dir.try_exists()? {
-            return Ok(entries);
+            return Ok(records);
         }
         for entry in fs::read_dir(&self.dir)? {
             let name = entry?.file_name();
             if let Some(host) = name.to_str().and_then(|s| s.strip_suffix(".json"))
-                && let Ok(Some(r)) = self.get(host)
+                && let Ok(Some(record)) = self.get(host)
             {
-                entries.insert(
-                    host.to_owned(),
-                    json!({"status":r.status(&self.project),"record":r}),
-                );
+                records.push(record);
             }
         }
-        Ok(entries)
+        Ok(records)
     }
     /// Take a process lock before preparing the server or running seeders.
     pub fn claim(&self, name: &str) -> Result<Lease> {
@@ -206,6 +211,125 @@ impl Records {
         }
     }
 }
+
+/// Where a host looks for the running hosts whose outputs it reads.
+pub struct Producers {
+    own: Records,
+    /// The records of launchers that give each host its own folder.
+    others: Vec<Records>,
+}
+impl Producers {
+    /// Each folder is the parent of a `.ph` tree, as for [`Records::new`].
+    pub fn new(
+        own: &Path,
+        project: &str,
+        others: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<Self> {
+        let own = std::path::absolute(own)?;
+        let mut folders = BTreeSet::new();
+        for folder in others {
+            folders.insert(std::path::absolute(folder)?);
+        }
+        folders.remove(&own);
+        let others = folders.iter().map(|folder| Records::new(folder, project));
+        Ok(Self {
+            others: others.collect(),
+            own: Records::new(&own, project),
+        })
+    }
+    /// The outputs of the only running host from the folder `host`. `name` is
+    /// the name inside its host file.
+    pub fn find(
+        &self,
+        host: &str,
+        name: &str,
+        member: Option<&str>,
+    ) -> Result<serde_json::Map<String, Value>> {
+        let mut found = vec![];
+        let mut reason = Absent::NoRecord;
+        let all = || std::iter::once(&self.own).chain(&self.others);
+        if member.is_none() {
+            for (i, records) in all().enumerate() {
+                // Like `list`, this ignores a file that is not a record.
+                let Ok(Some(record)) = records.get(name) else {
+                    continue;
+                };
+                let Some(outputs) = &record.outputs else {
+                    continue;
+                };
+                match record.status(&records.project) {
+                    "live" if i == 0 => return Ok(outputs.clone()),
+                    "live" => {
+                        let label = format!("{name:?} (process {})", record.pid);
+                        found.push((label, outputs.clone()));
+                    }
+                    "foreign" => reason = Absent::Foreign(record.project_name),
+                    _ => reason = Absent::Ended,
+                }
+            }
+        }
+        for records in all() {
+            for record in records.all()? {
+                let members = record.members.iter().flatten();
+                let mut members = members
+                    .filter(|(key, m)| m.host == host && member.is_none_or(|name| *key == name))
+                    .peekable();
+                if members.peek().is_none() || record.status(&records.project) != "live" {
+                    continue;
+                }
+                for (key, member) in members {
+                    let label = format!("the member {key:?} of {:?}", record.host);
+                    found.push((label, member.outputs.clone()));
+                }
+            }
+        }
+        let host = host.to_owned();
+        match found.len() {
+            0 => Err(NoOutputs::NotRunning { host, reason }.into()),
+            1 => Ok(found.remove(0).1),
+            _ => {
+                let labels: Vec<_> = found.into_iter().map(|(label, _)| label).collect();
+                let labels = labels.join(" and ");
+                Err(NoOutputs::Several { host, labels }.into())
+            }
+        }
+    }
+}
+
+/// A host needs the outputs of another one, and there is no single answer.
+#[derive(Debug, thiserror::Error)]
+pub enum NoOutputs {
+    #[error(
+        "this host needs the outputs of the host {host:?}, which is not running{reason}. Start it first: ph-rs run {host}. You can also start a compound host that includes it, or use --outputs"
+    )]
+    NotRunning { host: String, reason: Absent },
+    #[error(
+        "this host needs the outputs of the host {host:?}, which runs as {labels}. Stop all but one, or start it on its own: ph-rs run {host}"
+    )]
+    Several { host: String, labels: String },
+}
+/// Why a host does not count as running.
+#[derive(Debug)]
+pub enum Absent {
+    NoRecord,
+    /// The process of its record is gone.
+    Ended,
+    /// The record belongs to this other project.
+    Foreign(String),
+}
+impl std::fmt::Display for Absent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRecord => Ok(()),
+            Self::Ended => f.write_str(" any more"),
+            Self::Foreign(project) => write!(
+                f,
+                " for this project. The one that runs with this name belongs to the project {project:?}, so stop that one or use another --user-data"
+            ),
+        }
+    }
+}
+
 /// A running program, and not a later one with the same PID.
 pub struct Program {
     pid: Pid,

@@ -21,7 +21,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-pub use tokens::{Hidden, Sources};
+pub use tokens::{Hidden, Running, Sources};
 pub use verb::Verb;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +217,8 @@ impl Export {
         let compound = self.host.children.is_some();
         let (_, verb) = self.verbs(sources.verb);
         if compound {
+            // As in TypeScript, a member reads only the other members.
+            sources.running = None;
             self.wiring(&sources, &mut notices)?;
         }
         for (key, folder, host) in self.members()? {

@@ -259,6 +259,8 @@ The start logs a warning for each one that is set.
 | --- | --- | --- |
 | `PH_DATA_DIR` | Commands with `--data-dir` | The folder of the store and the keys |
 | `PH_SWITCHBOARD_CONFIG` | `switchboard` and maintenance | As `--switchboard-config` |
+| `PH_USER_DATA_DIR` | `run`, `dev`, `ps`, `stop` | As `--user-data` |
+| `PH_OUTPUT_DATA_DIRS` | `run`, `dev` | The data folders of other hosts whose [outputs](operations.md#outputs-and-escapes-of-a-host-file) a host can read, separated as in `PATH` |
 | `PORT` | `run`, `dev` | `0` takes a free port and keeps it when the app starts again |
 | `PH_CONNECT_RENOWN_URL` | `login` | The Renown site to sign in with |
 | `BROWSER` | `login` | The program that opens the sign-in page |

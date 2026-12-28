@@ -2,7 +2,7 @@
 //! Keep project control files separate from the Reactor storage profile.
 use super::*;
 use crate::watch::Watch;
-use ph_host::runs::{Lease, Records};
+use ph_host::runs::{Lease, Producers, Records};
 use ph_sdk::CancellationToken;
 use ph_switchboard::{Builder, Connect, Switchboard, shutdown_signal, unless_stopped};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -154,7 +154,8 @@ impl Run {
     pub fn project(&self) -> &Path {
         &self.control.project
     }
-    fn load(&self, verb: Verb) -> Result<(Export, Deployment, Hidden)> {
+    /// With `running`, the host can read the outputs of the hosts that run now.
+    fn load(&self, verb: Verb, running: bool) -> Result<(Export, Deployment, Hidden)> {
         let root = self.control.root()?;
         let host = self.host.as_deref().context("missing host")?;
         let export = if host.ends_with(".json") {
@@ -167,13 +168,39 @@ impl Run {
         }
         let input = Input {
             file: PathBuf::from(host),
-            project_root: Some(root),
+            project_root: Some(root.clone()),
             user_data: self.control.user_data.clone(),
             variables: self.variables.clone(),
             outputs: self.outputs.clone(),
         };
-        let (deployment, hidden) = input.deploy(&export, verb)?;
+        let running = running.then(|| self.running(&export, root)).transpose()?;
+        let (deployment, hidden) = input.deploy(&export, verb, running)?;
         Ok((export, deployment, hidden))
+    }
+
+    /// Finds the hosts of this project that run now. A token names a host by its
+    /// folder, and a record has the name inside the host file.
+    fn running(&self, export: &Export, root: PathBuf) -> Result<Running> {
+        let others = std::env::var_os("PH_OUTPUT_DATA_DIRS").unwrap_or_default();
+        let others = std::env::split_paths(&others).filter(|path| !path.as_os_str().is_empty());
+        let producers = Producers::new(&self.control.place()?, &export.project.name, others)?;
+        let source = self.source.clone();
+        let folder = self
+            .host
+            .as_ref()
+            .is_some_and(|host| !host.ends_with(".json"));
+        Ok(Box::new(move |host, member| {
+            let name = if folder && member.is_none() {
+                let export = export_host(host, &root, source.as_deref());
+                export
+                    .with_context(|| format!("this host reads the outputs of the host {host:?}"))?
+                    .host
+                    .name
+            } else {
+                host.to_owned()
+            };
+            Ok(producers.find(host, &name, member)?.into())
+        }))
     }
 
     /// A server without the models of its project looks healthy, and then does
@@ -248,7 +275,7 @@ impl Run {
         verb: Verb,
         dev: Option<&Dev>,
     ) -> Result<()> {
-        let (export, deployment, hidden) = self.load(verb)?;
+        let (export, deployment, hidden) = self.load(verb, true)?;
         let launch = Box::pin(self.launch(options, verb, dev, export, deployment, &hidden));
         launch.await.map_err(|error| hidden.error(error))
     }
