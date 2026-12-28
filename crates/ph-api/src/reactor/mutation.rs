@@ -1,4 +1,5 @@
 use super::*;
+use crate::access::New;
 use anyhow::bail;
 use ph_reactor::{Action, Admission, Creation, Job, Plan};
 use ph_sdk::{Relationship, WriteHandle};
@@ -165,12 +166,21 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
             ),
             "missing CREATE_DOCUMENT"
         );
-        let link = placement(ctx, parent.as_ref(), header).await?;
-        let job = ctx.submit(&key, actions).await?.readable().await?;
-        job.ensure_applied()?;
-        if let Some((parent, changes)) = link {
-            let job = ctx.submit(&parent, changes).await?.readable().await?;
-            job.ensure_applied()?;
+        match placement(ctx, parent.as_ref(), header).await? {
+            Some((parent, changes)) => {
+                let admission = ctx.admission(&key, &actions).await?;
+                let new = New {
+                    key: key.clone(),
+                    actions,
+                    admission,
+                };
+                let (link, _) = ctx.create_linked(parent, changes, vec![new]).await?;
+                link.readable().await?.ensure_applied()?;
+            }
+            None => {
+                let job = ctx.submit(&key, actions).await?.readable().await?;
+                job.ensure_applied()?;
+            }
         }
         ctx.require_bare(&key).await?
     } else {

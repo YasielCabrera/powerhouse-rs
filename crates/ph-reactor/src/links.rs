@@ -427,6 +427,11 @@ impl Reactor {
             .map(|row| Ok(serde_json::from_value(row.value)?));
         rows.collect()
     }
+    /// Whether the source has a relationship of any kind to the target.
+    pub async fn is_linked(&self, source: &DocumentKey, target: &DocumentKey) -> Result<bool> {
+        let mut links = self.incoming(target).await?.into_iter();
+        Ok(links.any(|link| link.edge.is_some() && link.source == *source))
+    }
     /// The relationships of every document, for an inventory.
     pub(crate) async fn all_incoming(&self) -> Result<Vec<(String, Incoming)>> {
         let rows = self.entries(INCOMING).await?;
