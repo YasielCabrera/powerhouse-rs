@@ -12,7 +12,7 @@ mod verb;
 pub mod window;
 use anyhow::{Context, Result, bail, ensure};
 pub use browser::{WORKFLOWS, open_workflows};
-pub use native::Server;
+pub use native::{Live, Server};
 use ph_runtime::{Config, DriveDeclaration, Protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -240,7 +240,7 @@ impl Export {
                     let verb = verb(&host);
                     let member = Member::read(label, verb, &sources.host(&host)?)?;
                     let settings = Server::project(&member, &sources, &mut notices)?;
-                    sources.outputs.insert((folder, key), settings.outputs()?);
+                    sources.members.insert((folder, key), settings.outputs()?);
                     server = Some(settings);
                 }
                 CONNECT => {

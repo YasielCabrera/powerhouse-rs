@@ -69,14 +69,7 @@ pub struct Input {
 // Match Node's path.resolve for projectDriveId. Resolving a symlink changes
 // the string used in the slug hash even when it names the same directory.
 fn project_path(path: &Path) -> Result<PathBuf> {
-    let mut absolute = PathBuf::new();
-    for component in std::path::absolute(path)?.components() {
-        if component == std::path::Component::ParentDir {
-            absolute.pop();
-        } else {
-            absolute.push(component.as_os_str());
-        }
-    }
+    let absolute = ph_host::runs::absolute(path)?;
     ensure!(absolute.is_dir(), "expected a project directory");
     Ok(absolute)
 }
@@ -120,9 +113,7 @@ impl Input {
         }
         if let Some(file) = &self.outputs {
             let entries: serde_json::Map<String, Value> = serde_json::from_slice(&fs::read(file)?)?;
-            for (name, value) in entries {
-                sources.outputs.insert((name.clone(), name), value);
-            }
+            sources.outputs.extend(entries);
         }
         Ok(sources)
     }

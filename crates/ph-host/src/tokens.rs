@@ -20,10 +20,13 @@ pub struct Sources {
     pub shell: Option<fn(&str) -> Option<String>>,
     /// The values that the tokens of this host used.
     pub hidden: Hidden,
-    /// Producer folder and member key → actual output document.
-    pub outputs: BTreeMap<(String, String), Value>,
-    /// Finds the outputs of a running host that `outputs` does not have, by
-    /// its folder and the member key of the token.
+    /// The outputs that the operator lists, by the folder of the host. They
+    /// also answer a token with a member.
+    pub outputs: BTreeMap<String, Value>,
+    /// The outputs of the other members, by the folder and the member key.
+    pub members: BTreeMap<(String, String), Value>,
+    /// Finds the outputs of a running host that is in neither, by its folder
+    /// and the member key of the token.
     pub running: Option<Running>,
 }
 pub type Running = Box<dyn Fn(&str, Option<&str>) -> Result<Value>>;
@@ -199,15 +202,18 @@ impl Resolver<'_> {
     /// What the host in this folder tells to others.
     fn outputs(&mut self, host: &str, member: Option<&str>) -> Result<&Value> {
         let sources = self.sources;
-        let mut given = sources
-            .outputs
+        let mut members = sources
+            .members
             .iter()
             .filter(|((folder, key), _)| folder == host && member.is_none_or(|m| key == m));
-        if let Some((_, outputs)) = given.next() {
+        if let Some((_, outputs)) = members.next() {
             ensure!(
-                given.next().is_none(),
+                members.next().is_none(),
                 "ambiguous output from {host}, select a member"
             );
+            return Ok(outputs);
+        }
+        if let Some(outputs) = sources.outputs.get(host) {
             return Ok(outputs);
         }
         let running = sources.running.as_ref().with_context(|| {

@@ -90,19 +90,20 @@ A host without members reads the outputs of another host that runs. Start the pr
 
 ```sh
 ph-rs run api
-ph-rs run web --connect site.zip   # in a second terminal
+ph-rs run web --shell connect-shell.zip   # in a second terminal
 ```
 
 - `ph-rs run` and `ph-rs dev` look in the run records of the project. `{ host: "api" }` finds the host from the folder `hosts/api`, or a member from this folder in a compound host. With `member`, it finds only that member.
-- A JSON export has no folders, so the host must have the same name as its folder.
+- A site gets the outputs when it is built. This example builds it from a [reusable shell](connect.md#reuse-the-connect-shell) at each start. A finished site of `--connect` keeps the outputs of its own build. The start fails when the host needs an address that this site does not have.
+- With a JSON export, `api` is the name inside the host file of the producer.
 - The start fails when no such host runs, or when more than one does. The error names them and the command to use.
 - With a data folder for each host, list the folders of the others in `PH_OUTPUT_DATA_DIRS`, separated as in `PATH`.
-- `--outputs producers.json` is an object of host names and outputs, and it wins over a running host. An installer needs it, because `ph-rs run HOST build` does not read running hosts.
+- `--outputs producers.json` is an object of host names and outputs, and it wins over a running host, also for a token with a `member`. An installer needs it, because `ph-rs run HOST build` does not read running hosts.
 - A page on another port also needs [`server.origins`](#addresses-browsers-and-proxies) on the server.
 
-`endpoints.mcp` exists only with the MCP plugin. Without it, a property that reads this output is left out. Every other output that does not exist is an error.
+`endpoints.mcp` exists only when MCP is on. Without it, a property that reads this output is left out. Every other output that does not exist is an error.
 
-The outputs of a running server have the drives that its packages declare. A member of the same compound host cannot read these, because Rust resolves all members before the start. Declare such a drive in `reactor.drives` too. The declaration of the host wins.
+The outputs of a running server have the drives that its packages declare. A member of the same compound host cannot read these, because Rust resolves all members before the start. A `$map` over all drives leaves them out without a message. Copy the declaration of such a drive to `reactor.drives`, with the same `projectHash`. The host then has the drive once.
 
 `{ $$: VALUE }` protects a value that looks like a token. The settings get `VALUE` as it is.
 

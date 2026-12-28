@@ -2,10 +2,12 @@
 //! Keep project control files separate from the Reactor storage profile.
 use super::*;
 use crate::watch::Watch;
+use ph_host::Live;
 use ph_host::runs::{Lease, Producers, Records};
 use ph_sdk::CancellationToken;
 use ph_switchboard::{Builder, Connect, Switchboard, shutdown_signal, unless_stopped};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tempfile::TempDir;
 mod desktop;
 use desktop::Package;
@@ -266,6 +268,9 @@ impl Run {
                 "Connect bundle does not match the host at {field}"
             );
         }
+        if self.connect.is_some() {
+            same_servers(&public, settings)?;
+        }
         Ok((bundle, site))
     }
 
@@ -462,6 +467,34 @@ impl Run {
     }
 }
 
+/// A finished site has the addresses of its own build. The host can read others
+/// from a server that runs now, and the site would not use them.
+fn same_servers(site: &Value, host: &Value) -> Result<()> {
+    let addresses = |settings: &Value| -> BTreeSet<String> {
+        let drives = settings.pointer("/connect/drives/defaultDrives");
+        let drives = drives.and_then(Value::as_array).into_iter().flatten();
+        let renown = settings.pointer("/connect/renown/switchboardUrl");
+        let all = drives.map(|drive| &drive["url"]).chain(renown);
+        all.filter_map(Value::as_str).map(String::from).collect()
+    };
+    let site = addresses(site);
+    let missing: Vec<_> = addresses(host).difference(&site).cloned().collect();
+    ensure!(
+        missing.is_empty(),
+        "the site of --connect was built for other addresses. This host needs {}. Build the site again with these settings, or use --shell to build it at each start",
+        missing.join(", ")
+    );
+    Ok(())
+}
+/// No program can connect to the address that stands for all interfaces.
+fn reachable(mut address: SocketAddr) -> SocketAddr {
+    address.set_ip(match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    });
+    address
+}
 pub(crate) fn connect_outputs(origin: &str, base: &str) -> Value {
     json!({"origin":origin,"endpoints":{"connect":format!("{origin}{base}")}})
 }
@@ -483,19 +516,23 @@ struct Session<'a> {
 impl Session<'_> {
     /// Tell other programs where the server is. Returns the page to open.
     fn publish(&self, lease: &mut Lease, server: &Switchboard) -> Result<String> {
-        let origin = server.url();
+        let (runtime, config) = (&server.app.runtime, &server.app.config);
+        let prefix = config.server.prefix.as_str();
+        let origin = format!("http://{}", reachable(server.address()));
         let outputs = self
             .deployment
             .switchboard
             .as_ref()
             .context("missing Switchboard")?
-            .live_outputs(
-                &origin,
-                &server.app.config.node,
-                &server.app.runtime.drives.ids,
-            )?;
-        let base = self.base.as_deref();
-        let browser = base.map(|base| connect_outputs(&origin, base));
+            .live_outputs(&Live {
+                origin: &origin,
+                prefix,
+                node: &config.node,
+                ids: &runtime.drives.ids,
+                mcp: config.mcp.is_some(),
+            })?;
+        let base = self.base.as_ref().map(|base| format!("{prefix}{base}"));
+        let browser = base.as_ref().map(|base| connect_outputs(&origin, base));
         let window = self.window.is_some();
         let record = lease.publish_host(
             self.export,
@@ -505,9 +542,10 @@ impl Session<'_> {
             window,
         )?;
         ready(
-            json!({"url":origin,"record":self.hidden.json(&json!(record)),"status":self.hidden.json(&server.app.status()),"notices":self.hidden.json(&json!(self.deployment.notices))}),
+            json!({"url":server.url(),"record":self.hidden.json(&json!(record)),"status":self.hidden.json(&server.app.status()),"notices":self.hidden.json(&json!(self.deployment.notices))}),
         )?;
-        Ok(format!("{origin}{}", base.unwrap_or("/")))
+        let page = base.unwrap_or_else(|| format!("{prefix}/"));
+        Ok(format!("{origin}{page}"))
     }
 }
 /// Start the server, with the package that somebody edits if there is one.
@@ -542,4 +580,21 @@ async fn attend<F: Future<Output = Result<()>>>(
     let (session, followed) = tokio::join!(session, follow);
     // A server that did not start again is the reason of a lost session.
     followed.and(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_outputs_have_an_address_to_connect_to() {
+        for (listening, reached) in [
+            ("0.0.0.0:80", "127.0.0.1:80"),
+            ("[::]:80", "[::1]:80"),
+            ("192.0.2.1:80", "192.0.2.1:80"),
+        ] {
+            let address = reachable(listening.parse().unwrap());
+            assert_eq!(address.to_string(), reached);
+        }
+    }
 }
