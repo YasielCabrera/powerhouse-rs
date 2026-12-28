@@ -6,7 +6,12 @@ use async_graphql_parser::{
     types::{BaseType, Type, TypeKind, TypeSystemDefinition},
 };
 use ph_api::parse_schema;
-use std::sync::LazyLock;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+    sync::LazyLock,
+};
 
 const DEPTH: usize = 6;
 /// What the core blocks give, as TypeScript describes it.
@@ -133,9 +138,38 @@ fn document(fields: Vec<Value>) -> Vec<Value> {
         json!({"name":"state","type":"object","children":[global]}),
     ]
 }
+/// The nodes of a document type, and their size.
+type Shape = Rc<(Vec<Value>, usize)>;
+/// The documents of one answer. A sample can name many of them, so each type
+/// is read once, and those above the limit stay references.
+pub(super) struct Shapes<'a> {
+    /// The fields in the state of a document type.
+    fields: &'a dyn Fn(&str) -> Vec<Value>,
+    known: RefCell<BTreeMap<String, Shape>>,
+    left: Cell<usize>,
+}
+impl<'a> Shapes<'a> {
+    pub fn new(fields: &'a dyn Fn(&str) -> Vec<Value>, bytes: usize) -> Self {
+        Self {
+            fields,
+            known: Default::default(),
+            left: Cell::new(bytes),
+        }
+    }
+    fn of(&self, kind: &str) -> Option<Shape> {
+        let mut known = self.known.borrow_mut();
+        let shape = known.entry(kind.to_owned()).or_insert_with(|| {
+            let nodes = document((self.fields)(kind));
+            let size = serde_json::to_vec(&nodes).map_or(usize::MAX, |bytes| bytes.len());
+            Rc::new((nodes, size))
+        });
+        self.left.set(self.left.get().checked_sub(shape.1)?);
+        Some(shape.clone())
+    }
+}
 /// The sample of a test, with the types of the fields in place of a document
-/// that it names. `fields` gives those of a document type.
-pub(super) fn shape(mut sample: Value, fields: &dyn Fn(&str) -> Vec<Value>) -> Value {
+/// that it names.
+pub(super) fn shape(mut sample: Value, shapes: &Shapes) -> Value {
     fn values(nodes: &[Value]) -> Value {
         let nodes = nodes.iter().map(|node| {
             let value = match node["children"].as_array() {
@@ -148,7 +182,10 @@ pub(super) fn shape(mut sample: Value, fields: &dyn Fn(&str) -> Vec<Value>) -> V
     }
     references::expand(&mut sample, |reference| {
         let kind = reference["documentType"].as_str().unwrap_or_default();
-        let mut shape = values(&document(fields(kind)));
+        let Some(shape) = shapes.of(kind) else {
+            return json!({references::KEY:reference});
+        };
+        let mut shape = values(&shape.0);
         shape["header"]["id"] = reference["documentId"].clone();
         for name in ["documentType", "branch", "revision"] {
             shape["header"][name] = reference[name].clone();
@@ -159,14 +196,10 @@ pub(super) fn shape(mut sample: Value, fields: &dyn Fn(&str) -> Vec<Value>) -> V
 }
 /// What is in this value.
 pub(super) fn nodes(v: &Value, depth: usize) -> Vec<Value> {
-    with_documents(v, depth, &|_| vec![])
+    with_documents(v, depth, &Shapes::new(&|_| vec![], usize::MAX))
 }
 /// The same. A reference to a document has the fields of the document.
-pub(super) fn with_documents(
-    v: &Value,
-    depth: usize,
-    fields: &dyn Fn(&str) -> Vec<Value>,
-) -> Vec<Value> {
+pub(super) fn with_documents(v: &Value, depth: usize, shapes: &Shapes) -> Vec<Value> {
     if depth > DEPTH {
         return vec![];
     }
@@ -180,7 +213,7 @@ pub(super) fn with_documents(
             Value::Null => "null",
         };
         let mut node = json!({"name":k,"type":kind});
-        let children = with_documents(v, depth + 1, fields);
+        let children = with_documents(v, depth + 1, shapes);
         if !children.is_empty() {
             node["children"] = json!(children);
         }
@@ -191,10 +224,13 @@ pub(super) fn with_documents(
         Value::Object(v) => {
             let reference = references::marked(v);
             let kind = reference.and_then(|r| r["documentType"].as_str());
-            let mut found = kind.map_or_else(Vec::new, |kind| document(fields(kind)));
+            let shape = kind.and_then(|kind| shapes.of(kind));
+            let mut found = shape
+                .as_ref()
+                .map_or_else(Vec::new, |shape| shape.0.clone());
             let rest = v
                 .iter()
-                .filter(|(k, _)| kind.is_none() || *k != references::KEY);
+                .filter(|(k, _)| shape.is_none() || *k != references::KEY);
             found.extend(rest.map(|(k, v)| one(k, v)));
             found
         }
@@ -252,6 +288,31 @@ fn merged(nodes: impl IntoIterator<Item = Value>) -> Vec<Value> {
         }
     }
     all
+}
+
+#[test]
+fn a_document_type_is_read_once_for_an_answer() {
+    let reads = Cell::new(0);
+    let fields = |_: &str| {
+        reads.set(reads.get() + 1);
+        vec![json!({"name":"goal","type":"String"})]
+    };
+    let reference = |n: usize| json!({references::KEY:{"documentId":n.to_string(),"documentType":"lab/sprint","branch":"main","revision":{}}});
+    let sample: Value = (0..1000).map(reference).collect();
+    let all = Shapes::new(&fields, usize::MAX);
+    let nodes = with_documents(&sample, 0, &all);
+    assert_eq!(nodes[0]["children"][0]["name"], "header");
+    let full = shape(sample.clone(), &all);
+    assert_eq!(full[999]["state"]["global"]["goal"], "String");
+    assert_eq!(full[999]["header"]["id"], "999");
+    assert_eq!(reads.get(), 1);
+    // What does not fit stays as the history has it.
+    let limit = 10_000;
+    let part = shape(sample.clone(), &Shapes::new(&fields, limit));
+    let size = |value: &Value| value.to_string().len();
+    assert!(size(&part) < size(&sample) + limit, "{}", size(&part));
+    assert_eq!(part[0], full[0]);
+    assert_eq!(part[999], sample[999]);
 }
 
 #[test]

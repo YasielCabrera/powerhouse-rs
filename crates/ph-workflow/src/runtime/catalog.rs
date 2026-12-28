@@ -527,9 +527,11 @@ impl RuntimeGraph {
                         Ok(mut tested) => {
                             tested["source"] = json!("test");
                             let fields = |kind: &str| self.state_fields(kind);
+                            let limit = self.engine.limits.output_bytes;
+                            let shapes = outputs::Shapes::new(&fields, limit);
                             let sample = tested["sample"].take();
-                            tested["nodes"] = json!(outputs::with_documents(&sample, 0, &fields));
-                            tested["sample"] = outputs::shape(sample, &fields);
+                            tested["nodes"] = json!(outputs::with_documents(&sample, 0, &shapes));
+                            tested["sample"] = outputs::shape(sample, &shapes);
                             Ok(tested)
                         }
                         Err(block) => self.output_tree(&block, &block["config"]),
