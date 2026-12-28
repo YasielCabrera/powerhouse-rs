@@ -225,6 +225,15 @@ struct Bucket {
     jurisdiction: Option<String>,
 }
 impl Worker {
+    /// How many objects are the server.
+    fn objects(&self) -> u32 {
+        let number = self.vars.get("PH_SWITCHBOARD_OBJECTS").map(|value| {
+            let text = value.as_str().map(str::to_owned);
+            text.unwrap_or_else(|| value.to_string())
+        });
+        // The server refuses to start with anything else.
+        number.and_then(|text| text.parse().ok()).unwrap_or(1)
+    }
     fn bucket(&self) -> Option<&Bucket> {
         let mut all = self.r2_buckets.iter();
         let own = all.find(|bucket| bucket.binding == "PH_ATTACHMENTS")?;

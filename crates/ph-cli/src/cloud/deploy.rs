@@ -311,7 +311,7 @@ impl Deploy {
         }
         // A secret makes a version too, so this comes after them.
         let over = wrangler.running().await?;
-        history.begin(&server.version, form, over.as_ref())?;
+        history.begin(&server.version, form, worker.objects(), over.as_ref())?;
         let uploaded = wrangler.upload(&plan.upload()).await;
         // Without an answer, the next command asks again.
         let running = wrangler.running().await;
