@@ -251,7 +251,9 @@ pub trait Action: Send + Sync + 'static {
     }
     /// What the editor of TypeScript reads about this action, without runtime
     /// credentials: `displayName`, `description`, `requireAuth`, `ports` and
-    /// `props`, a list of fields with a `name` and a `type`.
+    /// `props`, a list of fields with a `name` and a `type`. An action that leaves
+    /// on other ports than `next` and `error` names all its ports here, or a run
+    /// warns about their edges.
     fn descriptor(&self) -> Value {
         json!({})
     }

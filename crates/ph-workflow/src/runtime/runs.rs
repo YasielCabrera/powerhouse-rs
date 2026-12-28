@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    CORE, Resolution, StepRecord, VersionMatch, WaitKind,
+    CORE, Definition, Resolution, StepRecord, VersionMatch, WaitKind,
     blocks::iso,
     history::{ANSWER, Detail, View},
     index::{Feed, List, Place},
@@ -25,8 +25,26 @@ fn step_record(s: &StepRecord, path: Option<&str>) -> Result<Value> {
         "startedAt":iso(s.started_at)?,"endedAt":s.ended_at.map(iso).transpose()?
     }))
 }
+/// Whether a router with these settings has this port. An expression gives the
+/// branches only in a run, so there each number can be one.
+fn routes(config: &Value, port: &str) -> bool {
+    let Some(number) = port.strip_prefix("branch_") else {
+        return matches!(port, "otherwise" | "error");
+    };
+    if !number.starts_with(|c: char| matches!(c, '1'..='9'))
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    match &config["branches"] {
+        Value::Null => false,
+        Value::Array(branches) => number.parse::<usize>().is_ok_and(|n| n <= branches.len()),
+        _ => true,
+    }
+}
 impl View {
-    fn runtime_record(&self) -> Result<Value> {
+    /// `unused` has the edges that this run can never take.
+    fn runtime_record(&self, unused: &[String]) -> Result<Value> {
         let run = &self.run;
         let mut steps = vec![];
         for step in &run.steps {
@@ -55,12 +73,13 @@ impl View {
         };
         let shown = run.steps.iter().chain(&self.latest);
         let fallbacks = shown.filter(|s| s.version_match == Some(VersionMatch::Fallback));
-        let warnings: BTreeSet<_> = fallbacks
+        let fallbacks: BTreeSet<_> = fallbacks
             .map(|s| {
                 let (key, version) = (&s.key, &s.piece_version);
                 format!("Step \"{key}\" ran {version}, a fallback for the version it pins")
             })
             .collect();
+        let warnings: Vec<_> = fallbacks.iter().chain(unused).collect();
         let error_name = run.error_name.as_ref().or(self.error_name.as_ref());
         Ok(json!({
             "id":run.id,"runId":run.id,"workflowId":run.workflow_id,"workflowName":name,
@@ -74,9 +93,10 @@ impl View {
     }
 }
 impl Run {
-    /// The answer of the runtime schema, with all steps that this value has.
+    /// The answer of the runtime schema, with all steps that this value has. It
+    /// has no warnings about the edges of the workflow.
     pub fn runtime_record(&self) -> Result<Value> {
-        View::of(self.clone()).runtime_record()
+        View::of(self.clone()).runtime_record(&[])
     }
     fn cursor(&self) -> Result<String> {
         Ok(B64.encode(serde_json::to_vec(&(iso(self.fired_at)?, &self.id))?))
@@ -95,6 +115,8 @@ fn decode(s: &str) -> Result<(u64, String)> {
 
 /// Which documents the caller can read, for the time of one request.
 pub(super) type Known = BTreeMap<String, bool>;
+/// The edges that no run can take, by the ID and the revision of the workflow.
+type Unused = BTreeMap<(String, String), Vec<String>>;
 async fn opens(ctx: &RequestContext, id: &str, known: &mut Known) -> Result<bool> {
     if let Some(answer) = known.get(id) {
         return Ok(*answer);
@@ -151,6 +173,68 @@ impl RuntimeGraph {
     }
     async fn may_see(&self, ctx: &RequestContext, run: &Run, known: &mut Known) -> Result<bool> {
         Ok(self.reads(ctx, &run.workflow_id).await? && self.sees_data(ctx, run, known).await?)
+    }
+    /// A sentence of TypeScript for each edge on a port that its block never
+    /// takes. The steps behind such an edge do not run, and the run can succeed.
+    fn unused_edges(&self, flow: &Definition) -> Vec<String> {
+        let mut notes = vec![];
+        for edge in &flow.edges {
+            let trigger = flow.trigger.as_ref().filter(|t| t.id == edge.from);
+            let step = |id: &str| flow.steps.iter().find(|step| step.id == id);
+            let (key, block, config) = if let Some(t) = trigger {
+                let block = [&*t.piece_name, &*t.piece_version, &*t.trigger_name];
+                ("trigger", block, &Value::Null)
+            } else if let Some(s) = step(&edge.from) {
+                let block = [&*s.piece_name, &*s.piece_version, &*s.action_name];
+                (&*s.key, block, &s.config)
+            } else {
+                continue;
+            };
+            let [piece, version, name] = block;
+            let kind = if trigger.is_some() {
+                "trigger"
+            } else {
+                "action"
+            };
+            let port = &edge.port;
+            let takes = match (piece, name, kind) {
+                (CORE, "router", "action") => Some(routes(config, port)),
+                _ => {
+                    let ports = self.ports([piece, version, name, kind]);
+                    ports.map(|ports| ports.contains(port))
+                }
+            };
+            if takes == Some(false) {
+                let target = step(&edge.to).map_or("trigger", |step| step.key.as_str());
+                let note = format!(
+                    "Edge from \"{key}\" to \"{target}\" leaves on port \"{port}\", which {piece}@{version} {kind} \"{name}\" never takes"
+                );
+                // Two edges can differ only in their conditions.
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+        }
+        notes
+    }
+    /// The answer of the runtime schema for a run that the caller may see. As in
+    /// TypeScript, only a run that waits or ended has warnings about its edges.
+    /// A run whose definition the store no longer has gets none.
+    async fn record(&self, view: &View, unused: &mut Unused) -> Result<Value> {
+        let run = &view.run;
+        if run.test_step.is_some() || !(run.status.terminal() || run.paused()) {
+            return view.runtime_record(&[]);
+        }
+        let key = (run.workflow_id.clone(), run.revision.clone());
+        if let Some(notes) = unused.get(&key) {
+            return view.runtime_record(notes);
+        }
+        let flow = self.engine.pinned(run).await?;
+        let notes = flow.map(|flow| self.unused_edges(&flow.definition));
+        let notes = notes.unwrap_or_default();
+        let record = view.runtime_record(&notes);
+        unused.insert(key, notes);
+        record
     }
     /// A run, if the caller may see it.
     async fn visible(
@@ -215,9 +299,11 @@ impl RuntimeGraph {
             run.error_name = None;
             view.error_name = None;
             view.iterations = None;
+            view.shrink_run(&mut budget)?;
+            return view.runtime_record(&[]);
         }
         view.shrink_run(&mut budget)?;
-        view.runtime_record()
+        self.record(&view, &mut Unused::new()).await
     }
     /// Whether the caller can read the workflow of a run, and it is in the
     /// requested drive. A document can have moved since the run.
@@ -272,11 +358,14 @@ impl RuntimeGraph {
         // One answer for each document of this request.
         let mut known = Known::new();
         let mut budget = ANSWER;
+        let mut unused = Unused::new();
         if field == "run" {
             let (id, detail) = (text(a, "id")?, Detail::Iterations);
             let view = self.visible(ctx, id, detail, &mut budget, &mut known);
-            let view = view.await?;
-            return view.map_or(Ok(Value::Null), |view| view.runtime_record());
+            return match view.await? {
+                Some(view) => self.record(&view, &mut unused).await,
+                None => Ok(Value::Null),
+            };
         }
         if let Some(id) = a["workflowId"].as_str() {
             ensure!(self.reads(ctx, id).await?, super::hidden());
@@ -322,10 +411,10 @@ impl RuntimeGraph {
         let more = page.len() > size;
         page.truncate(size);
         let next = page.last().map(|view| view.run.cursor()).transpose()?;
-        let rows = page
-            .iter()
-            .map(View::runtime_record)
-            .collect::<Result<Vec<_>>>()?;
+        let mut rows = vec![];
+        for view in &page {
+            rows.push(self.record(view, &mut unused).await?);
+        }
         if paging {
             Ok(json!({"items":rows,"hasPreviousPage":paged,"hasNextPage":more,"cursor":next}))
         } else {

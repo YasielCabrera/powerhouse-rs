@@ -291,6 +291,31 @@ impl RuntimeGraph {
         });
         Fit::installed(piece, (kind, name), version, has.then_some(core), core)
     }
+    /// The ports that an edge can leave this block on. None for a block that is
+    /// not installed.
+    pub(super) fn ports(&self, block: [&str; 4]) -> Option<Vec<String>> {
+        let [piece, _, name, kind] = block;
+        let own = |entry: &Value| {
+            let ports = list(&entry["ports"]).iter().filter_map(Value::as_str);
+            ports.map(str::to_owned).collect::<Vec<_>>()
+        };
+        if piece == CORE {
+            let (_, key) = LISTS.iter().find(|(name, _)| *name == kind)?;
+            return named(&CORE_PIECE[*key], name).map(own);
+        }
+        let version = self.resolution(block).version?;
+        if kind == "trigger" {
+            return Some(vec!["next".into()]);
+        }
+        let known = self.known();
+        let piece = known.get(&(piece.to_owned(), version))?;
+        let ports = own(named(&piece["actions"], name)?);
+        // The descriptor of a piece can leave out the usual ones.
+        Some(match ports.is_empty() {
+            true => vec!["next".into(), "error".into()],
+            false => ports,
+        })
+    }
     /// A block and the version of its piece that runs it.
     fn block<'a>(&self, known: &'a Pieces, b: &Value) -> Result<Option<(Listed<'a>, &'a Value)>> {
         let (piece, version) = (text(b, "pieceName")?, text(b, "pieceVersion")?);
