@@ -449,6 +449,7 @@ impl SyncManager {
         // announces an older one, which the channel ignores.
         let mut announced = self.handshake(&mut ch, remote, transport, restored).await?;
         ch.offer_due()?;
+        ch.drop_stale_refusals();
         // The revision that the peer holds of this side. It stays behind when
         // the clock here was ahead at an earlier start.
         let mut held: Option<String> = None;

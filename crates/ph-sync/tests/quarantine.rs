@@ -1,5 +1,5 @@
 //! One document that a peer cannot accept never stops the other documents.
-use crate::closed::close;
+use crate::{closed::close, watched::Watched};
 use anyhow::Result;
 use ph_sdk::{Action, Client, Document, DocumentKey, GLOBAL, Reactor, Subject};
 use ph_sync::{Access, LocalPeer, Remedy, Remote, Repair, Role, SyncManager, SyncStatus};
@@ -732,9 +732,26 @@ async fn a_document_of_an_unsupported_protocol_is_held_by_its_sender() -> Result
 /// again. Its earlier refusal must not hold them back once more.
 #[tokio::test]
 async fn an_upgrade_that_adds_a_protocol_ends_the_hold() -> Result<()> {
-    /// The rows that waited have the protocol that this version supports.
+    /// The waiting document has protocols that this version supports. The
+    /// request to hold it was not sent yet.
     async fn upgraded(client: &Client, sync: &SyncManager) -> Result<SyncManager> {
         let store = client.reactor().store();
+        for entry in store.scan("sync.channel", "", None, 10).await? {
+            let mut channel = entry.value;
+            let waiting = channel["quarantined"].as_object_mut().unwrap();
+            let refusal = |id| json!({"documentId":id,"branch":"main"});
+            let refusals: Vec<_> = waiting.keys().map(refusal).collect();
+            for entry in waiting.values_mut() {
+                assert!(entry["protocols"].is_object());
+                entry["protocols"] = ph_wire::protocols();
+            }
+            if channel["role"] == "request" {
+                channel["refusals"] = json!(refusals);
+            }
+            let mut batch = ph_store::Commit::default();
+            batch.put("sync.channel", entry.key, channel);
+            store.commit(batch).await?;
+        }
         for part in store.scan("sync.quarantine", "", None, 10).await? {
             let rows = part.value.to_string();
             let rows = rows.replace("\"base-reducer\":2", "\"base-reducer\":3");
@@ -748,7 +765,11 @@ async fn an_upgrade_that_adds_a_protocol_ends_the_hold() -> Result<()> {
         manifest.refresh();
         SyncManager::new(client.reactor().clone()).with_manifest(manifest)
     }
-    let (host, server) = app()?;
+    let store = Watched::new(Arc::new(ph_store::MemoryStore::default()));
+    let reactor = Reactor::builder(ph_examples::registry()?)
+        .store(store.clone())
+        .build()?;
+    let (host, server) = (Client::from(reactor.clone()), SyncManager::new(reactor));
     let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
     let (client, sync) = app()?;
     let remote = Remote::drive(NAME, &hub.document_id);
@@ -761,14 +782,22 @@ async fn an_upgrade_that_adds_a_protocol_ends_the_hold() -> Result<()> {
     }
     assert_eq!(held(&server, Role::Serve).await?, [&*theirs.document_id]);
     assert_eq!(held(&sync, Role::Request).await?, [&*ours.document_id]);
+    store.take_namespaces();
+    sync.sync(&remote, &network, TIME).await?;
+    let read = store.take_namespaces();
+    assert_eq!(read.get("sync.quarantine"), None, "no rows of the letter");
 
-    let server = upgraded(&host, &server).await?;
-    let sync = upgraded(&client, &sync).await?;
+    let (mut server, mut sync) = (server, sync);
+    // The second time the server sends the document when it hears the request.
     for _ in 0..2 {
-        sync.sync(&remote, &peer(&server), TIME).await?;
+        server = upgraded(&host, &server).await?;
+        sync = upgraded(&client, &sync).await?;
+        for _ in 0..2 {
+            sync.sync(&remote, &peer(&server), TIME).await?;
+        }
+        assert_eq!(held(&server, Role::Serve).await?, [""; 0]);
+        assert_eq!(held(&sync, Role::Request).await?, [""; 0]);
     }
-    assert_eq!(held(&server, Role::Serve).await?, [""; 0]);
-    assert_eq!(held(&sync, Role::Request).await?, [""; 0]);
     server.recover().await?;
     sync.recover().await?;
     host.apply(&theirs, task("theirs")).await?;
