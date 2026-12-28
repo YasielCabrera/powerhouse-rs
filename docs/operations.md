@@ -2469,6 +2469,12 @@ So stop the earlier servers soon. A return to the earlier version has the same e
 - A list reads up to about two index rows for each workflow, drive and kind of trigger that has runs, and then the runs of the page. It also reads the runs in between that the caller must not see, because their data comes from a document that the caller cannot read.
 - If you return to an earlier version and it starts runs, the next start of this version builds the index again. If the earlier version only deletes runs, `retentionDays` removes their index rows later.
 
+**Loops and schedules.** Compare the workflows in your settings with these rules before the upgrade. The server does not start with a workflow that it refuses, and the error names the workflow.
+
+- A loop is refused if a step of its body can also be reached from outside the body, or leads back to the loop. Earlier versions ran such steps at the wrong time or never. See [loops](#conditions-dates-and-loops). A published document with such a loop does not run, and the log has the reason.
+- A schedule with a day of the month and a weekday now runs only on the days that match both, so on fewer days than before. `0 9 1-7 * 1` was each day from the 1st to the 7th and each Monday, and is now the first Monday of the month. For the old days, use two workflows, with `0 9 1-7 * *` and `0 9 * * 1`. Both run on a day that matches both.
+- A schedule needs a `mode`. One with a `cron` and no `mode` still runs, with a warning in the log. A field that TypeScript does not take, such as `5#2`, is refused. See [schedules](#workflows-with-a-schedule).
+
 **The texts of failed runs.** The error of a new run names its step, as in TypeScript: `Step "send" failed: 503` and not only `503`. The error of the step is the same as before, and so are the runs that ended. A program that compares the whole error of a run must use the error of the step instead. A text with a number or an object in it can also change, because `5.0` is now `5`.
 
 ### Wait for a workflow run

@@ -214,6 +214,37 @@ async fn a_cron_without_a_mode_still_starts_its_workflow() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_workflow_that_stops_the_start_is_named() -> Result<()> {
+    let refused = |flow: Workflow, reason: &str| -> Result<()> {
+        let built = Builder::new(Arc::new(MemoryStore::default())).workflow(flow)?;
+        let error = built.build().err().context("started")?.to_string();
+        let named = error.contains("\"example\"") && error.contains(reason);
+        anyhow::ensure!(named, "{error}");
+        Ok(())
+    };
+    refused(
+        scheduled(json!({"every":5,"unit":"minutes"}))?,
+        "Schedule: \"mode\" is required",
+    )?;
+    let mut flow =
+        make(json!({"id":"start","triggerName":"manual","pieceName":CORE,"pieceVersion":"1"}))?;
+    let mut steps = json!(flow.definition.steps);
+    steps[0]["config"] = json!({"value":1});
+    let each = json!({"id":"each","key":"each","pieceName":CORE,"pieceVersion":"1","actionName":"loop","config":{"items":[1]}});
+    steps.as_array_mut().context("steps")?.push(each);
+    flow.definition.steps = serde_json::from_value(steps)?;
+    flow.definition.edges = serde_json::from_value(json!([
+        {"id":"a","from":"start","port":"next","to":"each"},
+        {"id":"b","from":"each","port":"each","to":"job"},
+        {"id":"c","from":"start","port":"next","to":"job"},
+    ]))?;
+    refused(
+        flow,
+        "Step \"job\" in the body of loop \"each\" is also reached from \"start\" outside it",
+    )
+}
+
 /// Earlier versions ran on each day that matched one of the two fields.
 #[tokio::test]
 async fn a_stored_day_counts_only_if_both_fields_match() -> Result<()> {
