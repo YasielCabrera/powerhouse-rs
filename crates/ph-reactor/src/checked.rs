@@ -30,8 +30,9 @@ const CHUNK: usize = 16;
 /// The person of a valid delegation, or why the signature is refused.
 type Answer = Result<Option<String>, SignatureError>;
 type Question = [u8; 32];
-/// The same in little space.
-type Kept = Result<Option<Box<str>>, Box<SignatureError>>;
+/// The person of a valid delegation, in little space. The answer for a refused
+/// signature is not kept, because no job follows that asks again.
+type Kept = Option<Box<str>>;
 
 fn question(key: &DocumentKey, action: &Action) -> Option<Question> {
     let content = serde_json::to_vec(&(&key.document_id, &key.branch, action)).ok()?;
@@ -51,18 +52,19 @@ impl Checked {
         self.made.fetch_add(1, Relaxed);
         check_signature(key, action, None)
     }
-    fn keep(&self, question: Question, answer: Answer) {
+    fn keep(&self, question: Question, answer: &Answer) {
+        let Ok(person) = answer else {
+            return;
+        };
         let mut answers = self.answers();
         if answers.len() >= LIMIT {
             answers.clear();
         }
-        let answer = answer.map(|person| person.map(Into::into));
-        answers.insert(question, answer.map_err(Box::new));
+        answers.insert(question, person.as_deref().map(Into::into));
     }
 }
 fn answer(kept: Kept) -> Answer {
-    kept.map(|person| person.map(Into::into))
-        .map_err(|error| *error)
+    Ok(kept.map(Into::into))
 }
 
 impl Reactor {
@@ -76,19 +78,10 @@ impl Reactor {
         let Some(question) = question(key, action) else {
             return self.0.checked.ask(key, action);
         };
-        let known = {
-            let mut answers = self.0.checked.answers();
-            match answers.get(&question) {
-                // No job follows, so this was its last use.
-                Some(Err(_)) => answers.remove(&question),
-                known => known.cloned(),
-            }
-        };
+        let known = self.0.checked.answers().get(&question).cloned();
         known.map(answer).unwrap_or_else(|| {
             let answer = self.0.checked.ask(key, action);
-            if answer.is_ok() {
-                self.0.checked.keep(question, answer.clone());
-            }
+            self.0.checked.keep(question, &answer);
             answer
         })
     }
@@ -127,7 +120,7 @@ impl Reactor {
                         for (key, action) in &chunk {
                             if let Some(question) = question(key, action) {
                                 let answer = reactor.0.checked.ask(key, action);
-                                reactor.0.checked.keep(question, answer);
+                                reactor.0.checked.keep(question, &answer);
                             }
                         }
                         Ok(())
@@ -150,7 +143,7 @@ mod tests {
 
     #[test]
     fn the_answers_of_the_largest_push_stay() {
-        assert!(size_of::<(Question, Kept)>() <= 56);
+        assert!(size_of::<(Question, Kept)>() <= 48);
         let checked = Checked::default();
         let question = |n: usize| {
             let mut question = [0; 32];
@@ -158,13 +151,17 @@ mod tests {
             question
         };
         for n in 0..100_000 {
-            checked.keep(question(n), Ok(None));
+            checked.keep(question(n), &Ok(None));
         }
         assert_eq!(checked.answers().len(), 100_000);
         for n in 100_000..200_000 {
-            checked.keep(question(n), Ok(Some("person".into())));
+            checked.keep(question(n), &Ok(Some("person".into())));
             assert!(checked.answers().len() <= LIMIT);
         }
+        let code = ph_signing::RefusalCode::KeyMismatch;
+        let refused = SignatureError::new("document", "action", code, "another key");
+        checked.keep(question(7), &Err(refused));
+        assert!(!checked.answers().contains_key(&question(7)));
         let last = checked.answers().remove(&question(199_999)).map(answer);
         assert_eq!(last, Some(Ok(Some("person".into()))));
     }
