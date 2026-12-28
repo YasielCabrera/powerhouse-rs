@@ -1,8 +1,9 @@
 //! Who names a file, without a replay of the document.
 use crate::watched::Watched;
 use anyhow::{Context, Result};
+use ph_api::{Host, serve_router};
 use ph_attachment_core::Files;
-use ph_attachments::{Service, hash, reference};
+use ph_attachments::{Options, Routes, Service, hash, reference, router};
 use ph_examples::files;
 use ph_rt::duty::Budget;
 use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Propagation, Reactor, Registry};
@@ -216,4 +217,48 @@ async fn an_erased_document_leaves_no_record() -> Result<()> {
     let named = files.is_named(&key.document_id, &hash, None, false);
     assert!(!named.await?);
     Ok(())
+}
+
+#[tokio::test]
+async fn many_reads_of_a_file_read_the_log_once() -> Result<()> {
+    const BLOCK: usize = 256 * 1024;
+    let (store, client) = started()?;
+    let service = Service::memory(client.reactor().clone());
+    let key = document(&client, "Notes").await?;
+    let data = vec![7; 10 * BLOCK];
+    let user = client.reactor().subject();
+    let options = Options::new("a.bin", "application/octet-stream");
+    let id = service.reserve(&user, options).await?.reservation_id;
+    let hash = service.put(&user, &id, data.clone().into()).await?.hash;
+    let host = Host::open(client.reactor().clone());
+    let routes = router(Routes::new(host, service.clone()));
+    let server = serve_router(routes, "127.0.0.1:0".parse()?).await?;
+    let id = &key.document_id;
+    let url = format!("http://{}/attachments/{hash}", server.address);
+    let get = async || {
+        anyhow::Ok(
+            reqwest::get(format!("{url}?documentId={id}"))
+                .await?
+                .status(),
+        )
+    };
+    assert_eq!(get().await?, 404);
+
+    attach(&client, &key, &data).await?;
+    let document = client.read().require(&key).await?;
+    store.take_logs();
+    for block in 0..10 {
+        let input = json!({"offset":block * BLOCK});
+        let part = service.read_reference(&document, &hash, "download", &input);
+        assert!(!part.await?.as_str().context("no block")?.is_empty());
+    }
+    assert!(store.take_logs().len() <= 1);
+    client.undo(&key, GLOBAL).await?;
+    store.take_logs();
+    let all = futures::future::try_join_all((0..30).map(|_| get())).await?;
+    assert!(all.iter().all(|status| *status == 200), "{all:?}");
+    assert!(store.take_logs().len() <= 1);
+    client.delete(&key, Propagation::Orphan).await?;
+    assert_eq!(get().await?, 404);
+    server.stop().await
 }

@@ -1916,6 +1916,16 @@ A transfer between two servers ends when nothing moves for 60 seconds. If it tak
 
 **With direct S3 uploads the byte limits are less exact.** The server counts the announced sizes of the open uploads of an account. It sees the bytes only after the upload, so an upload can succeed and the server can still remove the file, when other uploads used the last bytes meanwhile.
 
+### Who can download an attachment
+
+A caller can download a file if a stored operation of a document names it, and the caller can read the document in its `global` scope and in the scope of this operation. This is the rule of the TypeScript server:
+
+- **An undo does not take the file away.** The operation stays in the history, and so does the right to the file. A deletion of the document ends the downloads.
+- The operation must have the file in a field with the type `AttachmentRef`. A file that is only named in a text gives no right.
+- To take a file away from everybody, [erase every document](#erase-documents) that names it.
+
+The server keeps a list of the files of each document in its store, so a download does not read the history of the document again. After an update, it fills the list from the history in small steps, and goes on after a restart. Until then, the first download of a file of an old document takes longer.
+
 ### Remove unused attachments
 
 The server keeps every attachment by default, also when no document uses it. This is the behavior of the TypeScript server. To limit the disk, set `attachments.unusedDays` or `PH_ATTACHMENT_UNUSED_DAYS` to a number of days. **This deletes data of your users**, so make a [backup](#backup-and-recovery-drill) first.

@@ -7,7 +7,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ph_api::{PackageService, RequestContext, Value, async_trait};
 use ph_rt::{JoinHandle, time::timeout};
 use ph_sdk::DocumentKey;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use tokio::sync::{Mutex, mpsc};
 
 const BLOCK: usize = 256 * 1024;
@@ -218,8 +221,16 @@ impl Streams {
     }
 }
 
+/// The scopes whose operations give this caller a file. As in TypeScript, there
+/// are none for a caller who cannot read the global scope.
+pub(crate) fn scopes_of(document: &ph_sdk::Document) -> Result<BTreeSet<String>> {
+    let state = document.state.as_object().context("missing scopes")?;
+    ensure!(state.contains_key(ph_sdk::GLOBAL), Error::Missing);
+    Ok(state.keys().cloned().collect())
+}
+
 impl Service {
-    /// Resolve an applied, typed reference using only scopes in a host-supplied
+    /// Resolve a typed reference of a stored operation using only scopes in a host-supplied
     /// authorized document. The host refreshes that document for every request.
     pub async fn read_reference(
         &self,
@@ -229,17 +240,11 @@ impl Service {
         input: &Value,
     ) -> Result<Value> {
         validate_hash(hash)?;
-        let scopes = document
-            .state
-            .as_object()
-            .context("missing scopes")?
-            .keys()
-            .cloned()
-            .collect();
-        let refs = self
-            .applied_references(&document.key(), Some(&scopes))
-            .await?;
-        ensure!(refs.contains_key(hash), Error::Missing);
+        let scopes = scopes_of(document)?;
+        ensure!(document.header.branch == ph_wire::MAIN, Error::Missing);
+        let id = &document.header.id;
+        let is_named = self.files.is_named(id, hash, Some(&scopes), false);
+        ensure!(is_named.await?, Error::Missing);
         let header = self.stat(hash).await?;
         if method == "stat" {
             return Ok(json!(header));

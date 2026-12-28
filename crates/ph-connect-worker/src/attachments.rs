@@ -2,7 +2,7 @@
 //! PGlite outside the JSON journal so opening the Reactor never loads files.
 use super::*;
 use ph_attachment_core::{
-    Header, Options, Reservation, Status, Upload, applied_references, hash, parse_ref, reference,
+    Files, Header, Options, Reservation, Status, Upload, hash, parse_ref, reference,
 };
 use ph_wire::{millis_iso, parse_millis};
 
@@ -94,8 +94,9 @@ impl Service {
                     .keys()
                     .cloned()
                     .collect();
-                let allowed = applied_references(reactor, &doc.key(), Some(&scopes)).await?;
-                ensure!(allowed.contains_key(&digest), "AttachmentNotFound");
+                let files = Files::new(reactor.clone());
+                let is_named = files.is_named(&doc.header.id, &digest, Some(&scopes), false);
+                ensure!(is_named.await?, "AttachmentNotFound");
                 requested = Some(digest);
             }
             "reserve" => {

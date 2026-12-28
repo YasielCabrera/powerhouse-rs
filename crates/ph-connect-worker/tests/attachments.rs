@@ -69,8 +69,6 @@ async fn binary_requests_observe_port_ownership_checksums_and_retractions() -> R
             .is_err()
     );
     c.undo(&f, GLOBAL).await?;
-    assert!(service.attachment("a", "read", &query, &[]).await.is_err());
-    c.redo(&f, GLOBAL).await?;
     service.attachment("a", "read", &query, &[]).await?;
     let r = service.attachment("a", "reserve", &opts, &[]).await?;
     service.forget("a");
