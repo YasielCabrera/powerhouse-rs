@@ -104,7 +104,7 @@ fn answer(
             obj.insert("@context".into(), context);
             let issued = directory.issue(proof, now.timestamp());
             Value::String(issued.map_err(|error| match error {
-                IdentityError::TooManyCredentials => {
+                IdentityError::TooManyCredentials | IdentityError::TooManyRevoked => {
                     anyhow::Error::from(Fault::FORBIDDEN.because(error.to_string()))
                 }
                 IdentityError::DirectoryFull => {

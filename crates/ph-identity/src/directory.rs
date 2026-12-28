@@ -172,9 +172,10 @@ impl Credentials {
     /// for the credential id, including across server restarts.
     ///
     /// This also removes ended credentials that nobody needs. An account with
-    /// too many others gets [`IdentityError::TooManyCredentials`], and all of
-    /// them stay valid. A registry in a file has a limited size, so it can also
-    /// be [`IdentityError::DirectoryFull`].
+    /// too many others gets [`IdentityError::TooManyCredentials`] or
+    /// [`IdentityError::TooManyRevoked`], and all of them stay valid. A registry
+    /// in a file has a limited size, so it can also be
+    /// [`IdentityError::DirectoryFull`].
     pub fn issue(&self, credential: Value, now_seconds: i64) -> Result<String> {
         let policy = self.policy()?;
         if credential.to_string().len() > 16 * 1024 {
@@ -348,7 +349,7 @@ impl Credentials {
                 // Without enough space, the file refuses the change.
                 let space = registry.space()?;
                 let records = &mut registry.directory.records;
-                records.make_room(None, 0, space, now_ms / 1000);
+                records.trim(None, 0, space, now_ms / 1000);
             }
             Ok(document_id)
         })?
