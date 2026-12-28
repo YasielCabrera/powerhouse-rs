@@ -41,7 +41,8 @@ async fn a_processor_writes_on_a_server_with_permissions_and_nobody_else_reads()
         written.map_err(|error| error.context(server.log()))?;
     }
     // A subgraph has no caller to read for. Its process goes on.
-    let refused = || server.log().contains("A listener failed: Error: Forbidden");
+    let failed = "Work that no request waits for failed: Error: Forbidden";
+    let refused = || server.log().contains(failed);
     let end = until("a listener could read", refused).await;
     end.map_err(|error| error.context(server.log()))?;
     ensure!(!server.log().contains("process of the package ended"));
