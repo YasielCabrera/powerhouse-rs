@@ -402,9 +402,10 @@ impl Channel {
             self.offer_again();
             self.memo.markers = None;
         }
+        let took = self.takes_markers();
         self.peer = manifest;
         if changed {
-            self.offer_markers_again();
+            self.offer_markers_again(took);
         }
         self.peer_received_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
         Ok(())

@@ -280,9 +280,7 @@ impl SyncManager {
                 }
             }
             current.outbox.retain(|p| p.id != id || p.marker);
-            current
-                .dead_letters
-                .retain(|d| d.document_id != id || d.error_type == "MARKER_REFUSED");
+            current.drop_letters_of(id);
             current.catch_up.remove(id);
             current.quarantined.remove(id);
             current.rejected.remove(id);

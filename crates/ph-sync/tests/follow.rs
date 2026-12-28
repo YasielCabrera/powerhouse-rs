@@ -390,6 +390,82 @@ async fn a_hold_ends_when_its_server_erases_the_document_too() -> Result<()> {
     is_settled(&sync, "two").await
 }
 
+#[tokio::test]
+async fn a_refusal_ends_when_that_server_erases_the_document_too() -> Result<()> {
+    let (server, hub) = node()?;
+    let (second, other) = node()?;
+    let (client, sync) = node()?;
+    let sync = sync.follow_erasures();
+    // It takes erasures, but not those of the first server.
+    let key = second.reactor().identity().did().to_owned();
+    let other = other.with_purge_authorities([key])?;
+    let (peer, others) = (hub.peer(Subject::default()), other.peer(Subject::default()));
+    let drive = server.create_named(ph_examples::DRIVE, "Team").await?.key();
+    let gone = sprint(&server, &drive, "Gone").await?;
+    let copy = Remote::drive("copy", &drive.document_id);
+    other.sync(&copy, &peer, LIMIT).await?;
+    let [one, two] = ["one", "two"].map(|id| Remote::drive(id, &drive.document_id));
+    sync.sync(&one, &peer, LIMIT).await?;
+    sync.sync(&two, &others, LIMIT).await?;
+
+    erase(&server, &gone).await?;
+    sync.sync(&one, &peer, LIMIT).await?;
+    for _ in 0..2 {
+        sync.sync(&two, &others, LIMIT).await?;
+        let state = sync.load(Role::Request, "two").await?;
+        assert_eq!(state.held(), 1);
+        assert_eq!(state.dead_letters[0].error_type, "MARKER_REFUSED");
+    }
+    assert!(!is_erased(&second, &gone).await?);
+
+    erase(&second, &gone).await?;
+    for _ in 0..3 {
+        sync.sync(&two, &others, LIMIT).await?;
+        is_settled(&sync, "two").await?;
+    }
+    let state = other.load(Role::Serve, "two").await?;
+    assert_eq!(state.dead_letters, []);
+    assert!(is_erased(&client, &gone).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_that_begins_to_take_erasures_hears_of_the_earlier_ones() -> Result<()> {
+    let (server, hub) = node()?;
+    let (second, other) = node()?;
+    let (_, sync) = node()?;
+    let sync = sync.follow_erasures();
+    let peer = hub.peer(Subject::default());
+    let drive = server.create_named(ph_examples::DRIVE, "Team").await?.key();
+    let copy = Remote::drive("copy", &drive.document_id);
+    other.sync(&copy, &peer, LIMIT).await?;
+    let [one, two] = ["one", "two"].map(|id| Remote::drive(id, &drive.document_id));
+    sync.sync(&two, &other.peer(Subject::default()), LIMIT)
+        .await?;
+    let gone = sprint(&server, &drive, "Gone").await?;
+    let history = server.read().operations(&gone, &Default::default()).await?;
+    sync.sync(&one, &peer, LIMIT).await?;
+    erase(&server, &gone).await?;
+    sync.sync(&one, &peer, LIMIT).await?;
+
+    // The second server never had the document, so nothing waits for it.
+    sync.sync(&two, &other.peer(Subject::default()), LIMIT)
+        .await?;
+    is_settled(&sync, "two").await?;
+    // Then it gets the document from somebody else, and later a list of keys.
+    let job = second.reactor().ingest("backup", &history).await?;
+    job.ensure_success()?;
+    assert!(second.read().get(&gone).await?.is_some());
+    let key = server.reactor().identity().did().to_owned();
+    let other = other.with_purge_authorities([key])?;
+    for _ in 0..2 {
+        sync.sync(&two, &other.peer(Subject::default()), LIMIT)
+            .await?;
+    }
+    assert!(is_erased(&second, &gone).await?);
+    is_settled(&sync, "two").await
+}
+
 /// The permissions of the erased documents are gone.
 struct Only(String);
 impl Access for Only {
