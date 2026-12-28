@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use ph_model::{Model, ModelError, Registry};
 use ph_reactor::{
     Action, Admission, Config, Creation, DocumentKey, Job, JobStatus, Reactor, Subject,
+    UnknownSigner,
 };
 use ph_signing::Identity;
 use ph_store::MemoryStore;
@@ -303,6 +304,47 @@ async fn a_trust_service_gets_a_short_time_to_answer() -> Result<()> {
         let state = reactor.local().require(&key).await?.state;
         assert_ne!(state["global"]["goal"], "c");
     }
+    Ok(())
+}
+
+/// The channel of a peer tries again by itself.
+#[tokio::test]
+async fn one_question_is_enough_for_the_documents_of_a_peer() -> Result<()> {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let trust = move |_: &Action| -> Result<Option<String>> {
+        count.fetch_add(1, SeqCst);
+        Err(ph_identity::IdentityError::Unavailable.into())
+    };
+    let reactor = Reactor::builder(ph_examples::registry()?)
+        .trust(Arc::new(trust))
+        .config(Config {
+            trust_retry: Duration::from_secs(3600),
+            ..Config::default()
+        })
+        .build()?;
+    let author = Reactor::memory(ph_examples::registry()?)?;
+    let mut signers = vec![];
+    for _ in 0..3 {
+        let key = sprint(&author).await?;
+        let rows = author.local().operations(&key, &Default::default()).await?;
+        let error = reactor.ingest("peer", &rows).await.err();
+        let error = error.context("nobody checked the signer")?;
+        assert!(Fault::TRUST_UNAVAILABLE.caused(&error), "{error:#}");
+        let signer = error.downcast_ref::<UnknownSigner>();
+        signers.push(signer.context("the signer is missing")?.clone());
+    }
+    assert_eq!(asked.load(SeqCst), 1);
+    assert!(signers.iter().all(|signer| *signer == signers[0]));
+
+    // Another signer has a question of its own.
+    let other = Reactor::memory(ph_examples::registry()?)?;
+    let key = sprint(&other).await?;
+    let rows = other.local().operations(&key, &Default::default()).await?;
+    let error = reactor.ingest("peer", &rows).await.err();
+    let error = error.context("nobody checked the signer")?;
+    assert_ne!(error.downcast_ref::<UnknownSigner>(), signers.first());
+    assert_eq!(asked.load(SeqCst), 2);
     Ok(())
 }
 

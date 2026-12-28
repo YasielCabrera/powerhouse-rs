@@ -974,6 +974,8 @@ impl Installation {
             };
             tasks.push(Arc::new(Duties::one(silent, changes)));
         }
+        let unchecked = background::Unchecked(host.sync.clone());
+        tasks.push(Arc::new(Duties::one(unchecked, changes)));
         // A desktop app has its own way to connect a drive.
         let remotes = if place.connects {
             let peers = config.peers.iter().chain(&declared);

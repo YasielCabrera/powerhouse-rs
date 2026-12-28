@@ -1,6 +1,6 @@
 //! Host configuration for live and historical Renown checks.
 use anyhow::Result;
-use ph_identity::{Authority, IssuedCredentials, RenownClient};
+use ph_identity::{Authority, IdentityError, IssuedCredentials, RenownClient};
 use ph_sdk::{Action, reactor::SignerTrust};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -56,6 +56,8 @@ pub(super) struct Trust {
     pub historical: IssuedCredentials,
     pub remote: Option<Authority>,
     pub strict: bool,
+    /// Whether the permissions in a document decide about its edits.
+    pub enforced: bool,
 }
 #[async_trait::async_trait]
 impl SignerTrust for Trust {
@@ -72,7 +74,117 @@ impl SignerTrust for Trust {
         match claims {
             Ok(c) => Ok(Some(c.address)),
             Err(error) if self.strict => Err(error.into()),
+            // A service that is away did not say that the key has no account.
+            // Nobody asks again for a stored edit, so its grant would never count.
+            Err(IdentityError::Unavailable) if self.enforced => {
+                Err(IdentityError::Unavailable.into())
+            }
             Err(_) => Ok(None),
         }
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+    use ph_identity::{AppKey, Wallet};
+    use ph_signing::{Identity, User};
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+    };
+
+    /// What the service says about each key. `None` while it is away.
+    type Answer = Arc<Mutex<Option<Value>>>;
+
+    fn serve(answer: Answer) -> Result<Renown> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let url = format!("http://{}", listener.local_addr()?);
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { continue };
+                let mut lines = BufReader::new(&socket).lines();
+                while lines
+                    .next()
+                    .is_some_and(|line| line.is_ok_and(|line| !line.is_empty()))
+                {}
+                let Some(credential) = answer.lock().unwrap().clone() else {
+                    continue;
+                };
+                let body = json!({ "credential": credential }).to_string();
+                let size = body.len();
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}"
+                );
+            }
+        });
+        Ok(Renown::new(Source::Rest, url))
+    }
+    fn edit(key: &AppKey, address: &str) -> Result<Action> {
+        let user = User {
+            address: address.into(),
+            network_id: "eip155".into(),
+            chain_id: 1,
+        };
+        let mut action = Action::new("SET_GOAL", json!({"goal":"a"}));
+        Identity::from_key(key.signing_key(), "test", user).sign_for(
+            "a",
+            "main",
+            &mut action,
+            "",
+        )?;
+        Ok(action)
+    }
+
+    #[tokio::test]
+    async fn an_edit_waits_for_a_service_that_is_away() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let wallet = Wallet::create(folder.path().join("wallet.json"), "password")?;
+        let key = AppKey::generate();
+        let answer = Answer::default();
+        let service = serve(answer.clone())?;
+        let trust = |strict, enforced| {
+            anyhow::Ok(Trust {
+                local: None,
+                historical: Default::default(),
+                remote: Some(service.authority()?),
+                strict,
+                enforced,
+            })
+        };
+        let (open, strict, off) = (
+            trust(false, true)?,
+            trust(true, true)?,
+            trust(false, false)?,
+        );
+        let named = edit(&key, &wallet.address())?;
+        let unnamed = edit(&key, "")?;
+
+        for waits in [&open, &strict] {
+            let error = waits.authorize(&named).await.unwrap_err();
+            let error = error.downcast_ref();
+            assert!(matches!(error, Some(IdentityError::Unavailable)));
+        }
+        // Without permissions nobody needs the account.
+        assert_eq!(off.authorize(&named).await?, None);
+        // An edit that names no account has nothing to wait for.
+        assert_eq!(open.authorize(&unnamed).await?, None);
+        assert!(strict.authorize(&unnamed).await.is_err());
+
+        // The service knows no credential of the key.
+        *answer.lock().unwrap() = Some(Value::Null);
+        assert_eq!(open.authorize(&named).await?, None);
+        assert!(strict.authorize(&named).await.is_err());
+
+        let credential = wallet.delegate(key.did(), "test", 1, 1)?;
+        *answer.lock().unwrap() = Some(credential);
+        for trust in [&open, &strict, &off] {
+            let account = trust.authorize(&named).await?;
+            assert!(account.is_some_and(|a| a.eq_ignore_ascii_case(&wallet.address())));
+        }
+        Ok(())
     }
 }

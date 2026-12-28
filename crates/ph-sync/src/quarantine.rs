@@ -4,8 +4,10 @@
 use crate::{
     Channel, DeadLetter, HASH_MISMATCH, ProgressReceipt, Role, Row, STATE, SyncManager,
     received::{pack, unpack},
+    unchecked::Unchecked,
 };
 use anyhow::{Context, Result};
+use ph_reactor::UnknownSigner;
 use ph_store::{Commit, Entry, Space};
 use ph_wire::{Fault, Refusal, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,10 @@ pub(crate) struct Quarantine {
     /// version can support them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     protocols: Option<Value>,
+    /// Nobody could check the signer of the first row. The later rows wait
+    /// behind it, and none of them asks again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchecked: Option<Unchecked>,
 }
 
 /// The protocols of the document that these rows create.
@@ -190,13 +196,17 @@ fn cause(letter: &DeadLetter) -> Option<Cause> {
 }
 /// The failure is not about the rows. The same page can succeed later.
 pub(crate) fn temporary(error: &anyhow::Error) -> bool {
+    // This is about one signer, so only the documents of that one wait.
+    if error.downcast_ref::<UnknownSigner>().is_some() {
+        return false;
+    }
     ph_reactor::is_outage(error)
         || [
             Fault::REACTOR_BUSY,
             Fault::SERVER_BUSY,
             Fault::JOB_TIMEOUT,
             Fault::CONSISTENCY_TIMEOUT,
-            // The credentials of any signer, not of this document.
+            // Another part of this server does not answer.
             Fault::TRUST_UNAVAILABLE,
             Fault::DRIVE_MOVING,
         ]
@@ -243,9 +253,12 @@ impl Channel {
     /// No operation waits for a repair here. A TypeScript client would stop the
     /// document, so only the operator of this side sees the report.
     pub(crate) fn is_local_report(&self, letter: &DeadLetter) -> bool {
-        let waiting = self.quarantined.get(&letter.document_id).map(|q| &q.job);
+        let entry = self.quarantined.get(&letter.document_id);
+        let waiting = entry.filter(|entry| entry.job == letter.job_id);
         letter.error_type == HASH_MISMATCH
-            || letter.error_type == SIGNATURE && Some(&letter.job_id) != waiting
+            || letter.error_type == SIGNATURE && waiting.is_none()
+            // It goes on by itself.
+            || waiting.is_some_and(|entry| entry.unchecked.is_some())
     }
     pub(crate) fn report(&mut self, letter: DeadLetter) {
         self.forget_letters(&letter.document_id);
@@ -314,13 +327,17 @@ impl SyncManager {
         batch: &mut Commit,
     ) -> Result<()> {
         let letter = letter(&failure.rows, &failure.error)?;
-        tracing::error!(
-            channel = ch.name,
-            document = letter.document_id,
-            operations = letter.operation_count,
-            "received operations wait for a retry: {}",
-            ph_wire::redact(&letter.error)
-        );
+        let unchecked = Unchecked::after(&failure.error, None)?;
+        // The reactor has told of the signer, once for all of its documents.
+        if unchecked.is_none() {
+            tracing::error!(
+                channel = ch.name,
+                document = letter.document_id,
+                operations = letter.operation_count,
+                "received operations wait for a retry: {}",
+                ph_wire::redact(&letter.error)
+            );
+        }
         let id = letter.document_id.clone();
         let entry = Quarantine {
             job: letter.job_id.clone(),
@@ -328,6 +345,7 @@ impl SyncManager {
             retry: retries(&letter),
             full: Fault::STORE_FULL.caused(&failure.error),
             protocols: unsupported(&letter, &failure.rows),
+            unchecked,
         };
         batch.put(QUARANTINE, ch.quarantine_key(&id, 0), pack(&failure.rows)?);
         ch.report(letter);
@@ -406,6 +424,8 @@ impl SyncManager {
         let mut failed: Option<DeadLetter> = None;
         let mut full = false;
         let mut protocols = None;
+        let mut unchecked = None;
+        let last_try = ch.quarantined.get(id).and_then(|q| q.unchecked.clone());
         let mut progress = false;
         'parts: loop {
             let parts = self.parts(ch, Some(id), after.as_deref()).await?;
@@ -415,6 +435,7 @@ impl SyncManager {
                     break;
                 }
                 (after, failed, progress) = (None, None, false);
+                unchecked = None;
                 continue;
             };
             after = Some(last.key.clone());
@@ -435,6 +456,9 @@ impl SyncManager {
                         }
                         let letter = letter(&failure.rows, &failure.error)?;
                         stop = !repairable(&letter.error_type);
+                        if unchecked.is_none() {
+                            unchecked = Unchecked::after(&failure.error, last_try.as_ref())?;
+                        }
                         if failed.is_none() {
                             full = Fault::STORE_FULL.caused(&failure.error);
                             protocols = unsupported(&letter, &failure.rows);
@@ -459,6 +483,7 @@ impl SyncManager {
                     entry.retry = retries(&letter);
                     entry.full = full;
                     entry.protocols = protocols;
+                    entry.unchecked = unchecked;
                     entry.job = letter.job_id;
                 }
             }
@@ -489,13 +514,9 @@ impl SyncManager {
         wanted: impl Fn(&Quarantine) -> bool,
     ) -> Result<usize> {
         ch.offer_again();
-        let mut count = 0;
         let waiting = ch.quarantined.iter().filter(|(_, entry)| wanted(entry));
         let waiting: Vec<_> = waiting.map(|(id, _)| id.clone()).collect();
-        for id in waiting {
-            let done = self.release(ch, &id, &mut Default::default()).await?;
-            count += usize::from(done);
-        }
+        let count = self.retry_each(ch, waiting).await?;
         self.save(ch, Commit::default()).await?;
         Ok(count)
     }

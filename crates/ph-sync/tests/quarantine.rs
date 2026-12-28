@@ -2,12 +2,12 @@
 use crate::{closed::close, watched::Watched};
 use anyhow::Result;
 use ph_sdk::{Action, Client, Document, DocumentKey, GLOBAL, Reactor, Subject};
-use ph_sync::{Access, LocalPeer, Remedy, Remote, Repair, Role, SyncManager, SyncStatus};
+use ph_sync::{Access, Envelope, LocalPeer, Remedy, Remote, Repair, Role, SyncManager, SyncStatus};
 use serde_json::json;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -1158,5 +1158,179 @@ async fn a_closed_group_does_not_lose_a_deletion() -> Result<()> {
         team.exchange().await?;
         assert!(team.server.delete_pending(&id).await?.is_empty());
     }
+    Ok(())
+}
+
+/// A laptop with a drive that another server has, and two documents in it with
+/// an edit of an author whom only the sign-in service knows.
+struct Outage {
+    laptop: (Client, SyncManager),
+    hub: DocumentKey,
+    ours: DocumentKey,
+    theirs: [DocumentKey; 2],
+    /// Whether the service is away, and the number of questions about the author.
+    away: Arc<AtomicBool>,
+    asked: Arc<AtomicUsize>,
+    store: Arc<Watched>,
+    trust: Reactor,
+}
+impl Outage {
+    async fn new() -> Result<Self> {
+        let laptop = app()?;
+        let (client, sync) = &laptop;
+        let hub = client.create_named(ph_examples::DRIVE, "Hub").await?.key();
+        let ours = add(client, &hub, ph_examples::SPRINT, "Ours").await?;
+        let theirs = [
+            add(client, &hub, ph_examples::SPRINT, "First").await?,
+            add(client, &hub, ph_examples::SPRINT, "Second").await?,
+        ];
+        let (author, writer) = app()?;
+        let remote = Remote::drive("author", &hub.document_id);
+        writer.sync(&remote, &peer(sync), TIME).await?;
+        for key in &theirs {
+            author.apply(key, task("one")).await?;
+        }
+        writer.sync(&remote, &peer(sync), TIME).await?;
+
+        let away = Arc::new(AtomicBool::new(true));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (silent, questions) = (away.clone(), asked.clone());
+        let unknown = author.reactor().identity().did().to_owned();
+        let trust = move |action: &Action| {
+            if action.signer_key() == Some(&unknown) {
+                questions.fetch_add(1, Ordering::SeqCst);
+                if silent.load(Ordering::SeqCst) {
+                    return Err(ph_identity::IdentityError::Unavailable.into());
+                }
+            }
+            Ok(None)
+        };
+        let config = ph_reactor::Config {
+            // The next document asks at once.
+            trust_retry: Duration::ZERO,
+            ..Default::default()
+        };
+        let store = Watched::new(Arc::new(ph_store::MemoryStore::default()));
+        let trust = Reactor::builder(ph_examples::registry()?)
+            .store(store.clone())
+            .trust(Arc::new(trust))
+            .config(config)
+            .build()?;
+        Ok(Self {
+            laptop,
+            hub,
+            ours,
+            theirs,
+            away,
+            asked,
+            store,
+            trust,
+        })
+    }
+    /// The tasks in the documents of the author here, or nothing if they wait.
+    async fn arrived(&self) -> Result<Vec<Vec<String>>> {
+        let mut found = vec![];
+        for key in &self.theirs {
+            if let Some(doc) = self.trust.local().get(key).await? {
+                found.push(tasks(&doc).into_iter().map(str::to_owned).collect());
+            }
+        }
+        Ok(found)
+    }
+}
+
+#[tokio::test]
+async fn an_outage_of_the_sign_in_service_holds_back_only_its_documents() -> Result<()> {
+    let outage = Outage::new().await?;
+    let (client, sync) = &outage.laptop;
+    let host = Client::from(outage.trust.clone());
+    let server = SyncManager::new(outage.trust.clone());
+    let drive = client
+        .read()
+        .operations(&outage.hub, &Default::default())
+        .await?;
+    outage.trust.ingest("test", &drive).await?;
+
+    let remote = Remote::drive(NAME, &outage.hub.document_id);
+    client.apply(&outage.ours, task("other")).await?;
+    let pushed = sync.sync(&remote, &peer(&server), TIME).await?;
+    assert_eq!(pushed.pending, 0);
+    let ours = host.read().require(&outage.ours).await?;
+    assert_eq!(tasks(&ours), ["other"]);
+    assert_eq!(outage.arrived().await?.len(), 0);
+    // Only the operator of the server hears of it. A client would stop them.
+    assert_eq!(errors(sync, Role::Request).await?, [""; 0]);
+    let letters = server.load(Role::Serve, NAME).await?.dead_letters;
+    assert_eq!(letters.len(), 2, "{letters:?}");
+    let about_it = |letter: &ph_sync::DeadLetter| letter.error.contains("TRUST_UNAVAILABLE");
+    assert!(letters.iter().all(about_it), "{letters:?}");
+
+    // The same client goes on. Its edit of a waiting document waits as well.
+    client.apply(&outage.ours, task("later")).await?;
+    client.apply(&outage.theirs[0], task("two")).await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    let ours = host.read().require(&outage.ours).await?;
+    assert_eq!(tasks(&ours), ["other", "later"]);
+    assert_eq!(outage.arrived().await?.len(), 0);
+
+    // The server stops after it stored the next edit, and before its turn.
+    client.apply(&outage.theirs[0], task("three")).await?;
+    let read = client.read();
+    let rows = read
+        .operations(&outage.theirs[0], &Default::default())
+        .await?;
+    let push = vec![Envelope::operations(NAME, "a".into(), vec![], rows)];
+    outage.store.commits.store(1, Ordering::SeqCst);
+    server.push(&Subject::default(), push, None).await?;
+    outage.store.commits.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(server.load(Role::Serve, NAME).await?.staged, 1);
+
+    // The next one asks once for both documents, and they still wait.
+    outage.asked.store(0, Ordering::SeqCst);
+    let server = SyncManager::new(outage.trust.clone());
+    assert_eq!(server.recover_channels().await?, 1);
+    assert_eq!(server.load(Role::Serve, NAME).await?.staged, 0);
+    assert_eq!(outage.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(outage.arrived().await?.len(), 0);
+    assert_eq!(errors(&server, Role::Serve).await?.len(), 2);
+
+    outage.away.store(false, Ordering::SeqCst);
+    while server.next_retry().is_some() {
+        server.retry_step().await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let all = [vec!["one", "two", "three"], vec!["one"]];
+    assert_eq!(outage.arrived().await?, all);
+    assert_eq!(errors(&server, Role::Serve).await?, [""; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_follower_goes_on_in_both_directions_during_an_outage() -> Result<()> {
+    let outage = Outage::new().await?;
+    let (host, server) = &outage.laptop;
+    let client = Client::from(outage.trust.clone());
+    let sync = SyncManager::new(outage.trust.clone());
+    let remote = Remote::drive(NAME, &outage.hub.document_id);
+    sync.sync(&remote, &peer(server), TIME).await?;
+    assert_eq!(outage.arrived().await?.len(), 0);
+
+    host.apply(&outage.ours, task("theirs")).await?;
+    sync.sync(&remote, &peer(server), TIME).await?;
+    client.apply(&outage.ours, task("mine")).await?;
+    sync.sync(&remote, &peer(server), TIME).await?;
+    for side in [host, &client] {
+        let ours = side.read().require(&outage.ours).await?;
+        assert_eq!(tasks(&ours), ["theirs", "mine"]);
+    }
+
+    // Its next exchanges ask again.
+    outage.away.store(false, Ordering::SeqCst);
+    while sync.next_retry().is_some() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sync.sync(&remote, &peer(server), TIME).await?;
+    }
+    assert_eq!(outage.arrived().await?, [["one"], ["one"]]);
+    assert_eq!(errors(&sync, Role::Request).await?, [""; 0]);
     Ok(())
 }

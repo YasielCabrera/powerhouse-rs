@@ -37,7 +37,13 @@ struct Slot {
     version: AtomicU64,
     answer: Mutex<Option<Answer>>,
     live: AsyncMutex<()>,
-    issued: AsyncMutex<Option<Claims>>,
+    issued: AsyncMutex<Issued>,
+}
+#[derive(Default)]
+struct Issued {
+    proof: Option<Claims>,
+    /// When the last question ended without an answer.
+    silent: Option<Instant>,
 }
 #[derive(Clone)]
 struct Answer {
@@ -303,12 +309,21 @@ impl Authority {
     pub async fn issued(&self, action: &Value) -> Result<Claims> {
         let claims = Claims::ordinary(action)?;
         let slot = self.slot(&Binding::from(&claims))?;
+        let arrived = Instant::now();
         let mut record = slot.issued.lock().await;
-        if let Some(found) = &*record {
+        if let Some(found) = &record.proof {
             return Ok(found.clone());
         }
-        let proof = self.0.client.authorize_issued_action(action).await?;
-        *record = Some(proof.clone());
+        // The requests that waited for this question share its result.
+        if record.silent.is_some_and(|silent| silent >= arrived) {
+            return Err(IdentityError::Unavailable);
+        }
+        let answer = self.0.client.authorize_issued_action(action).await;
+        if matches!(answer, Err(IdentityError::Unavailable)) {
+            record.silent = Some(Instant::now());
+        }
+        let proof = answer?;
+        record.proof = Some(proof.clone());
         Ok(proof)
     }
 
