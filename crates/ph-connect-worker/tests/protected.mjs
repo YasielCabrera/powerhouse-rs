@@ -143,12 +143,17 @@ async function clearsAccounts() {
     await page.waitForFunction(() => reloads.includes("storage cleared"));
     return page.evaluate(() => kept);
   };
-  const stores = () =>
-    page.evaluate(async () =>
-      (await indexedDB.databases())
-        .map(({ name }) => /^\/pglite\/ph-rust-v1-(.+)$/.exec(name)?.[1])
-        .filter(Boolean),
-    );
+  const stores = async () => {
+    const [found, files] = await page.evaluate(async () => {
+      const all = await indexedDB.databases();
+      return [/^\/pglite\/ph-rust-v1-(.+)$/, /^ph-files-v1-(.+)$/].map(
+        (store) => all.map(({ name }) => store.exec(name)?.[1]).filter(Boolean),
+      );
+    });
+    // The attached files of a store come and go with it.
+    assert.deepEqual(files.toSorted(), found.toSorted());
+    return found;
+  };
   // Another tab keeps a store, as a second worker does.
   const hold = async (name) => {
     const other = await context.newPage();

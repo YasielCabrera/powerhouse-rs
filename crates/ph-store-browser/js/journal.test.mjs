@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PGlite } from "@electric-sql/pglite";
+import { memoryBytes } from "./bytes.mjs";
 import { attachJournal, openJournal } from "./pglite.mjs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -15,9 +16,11 @@ const load = async (session) => {
 test("PGlite commits are atomic, fenced and durable on reopen", async () => {
   const temp = await mkdtemp(join(tmpdir(), "ph-pglite-"));
   const directory = join(temp, "db");
+  // The browser keeps these in a database of its own.
+  const bytes = memoryBytes();
   let session;
   try {
-    session = await openJournal({ directory, lock: false });
+    session = await openJournal({ directory, lock: false, bytes });
     const base = await session.load();
     assert.equal(base.position, "0");
     const body = '{"id":"d","n":1234567890123456789}';
@@ -51,7 +54,7 @@ test("PGlite commits are atomic, fenced and durable on reopen", async () => {
     await session.binary(binary);
     await assert.rejects(
       session.binary({ ...binary, hash: "corrupt" }),
-      /check constraint/,
+      /InvalidAttachment/,
     );
     const controller = new AbortController();
     controller.abort();
@@ -63,8 +66,9 @@ test("PGlite commits are atomic, fenced and durable on reopen", async () => {
       session.binary({ ...binary, validUntil: 1 }),
       /SessionExpired/,
     );
+    assert.deepEqual(await bytes.keys(), ["test"]);
     await session.close();
-    session = await openJournal({ directory, lock: false });
+    session = await openJournal({ directory, lock: false, bytes });
     assert.deepEqual(await load(session), saved);
     assert.deepEqual(await session.binary({ method: "info" }), {
       held: 1,
@@ -92,6 +96,105 @@ test("PGlite commits are atomic, fenced and durable on reopen", async () => {
     replacement.detach();
   } finally {
     if (session && !session.db.closed) await session.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+test("the files of an earlier release move to their own store", async () => {
+  const file = (n) => ({
+    hash: "file-" + n,
+    header: { hash: "file-" + n, sizeBytes: 2000 },
+    content: new Uint8Array(randomBytes(2000)),
+  });
+  const earlier = [file(1), file(2), file(3)];
+  const temp = await mkdtemp(join(tmpdir(), "ph-pglite-"));
+  const directory = join(temp, "db");
+  const bytes = memoryBytes();
+  const open = () => openJournal({ directory, lock: false, bytes });
+  const has = async (session, file) => {
+    const found = await session.binary({ method: "get", hash: file.hash });
+    assert.deepEqual([...found.content], [...file.content]);
+    assert.deepEqual(found.header, file.header);
+  };
+  let session;
+  try {
+    session = await open();
+    await session.db.exec(
+      "CREATE TABLE ph_binary(hash text PRIMARY KEY, header jsonb NOT NULL, content bytea NOT NULL)",
+    );
+    for (const { hash, header, content } of earlier)
+      await session.db.query("INSERT INTO ph_binary VALUES ($1,$2,$3)", [
+        hash,
+        JSON.stringify(header),
+        content,
+      ]);
+    await session.close();
+    // The browser has space for one file.
+    const { put } = bytes;
+    let space = 1;
+    const full = new Error("AttachmentStorageFull");
+    bytes.put = async (...entry) => {
+      if (space-- <= 0) throw full;
+      return put(...entry);
+    };
+    const refused = Promise.withResolvers();
+    const { warn } = console;
+    console.warn = (text, error) => refused.resolve(error);
+    session = await open();
+    assert.equal(await refused.promise, full);
+    console.warn = warn;
+    assert.equal((await bytes.keys()).length, 1);
+    for (const each of earlier) await has(session, each);
+    assert.deepEqual(await session.binary({ method: "info" }), {
+      held: 3,
+      bytesHeld: 6000,
+    });
+    await assert.rejects(
+      session.binary({ method: "store", ...file(4) }),
+      /AttachmentStorageFull/,
+    );
+    await session.close();
+    // The next worker continues, and then the table is gone.
+    bytes.put = put;
+    session = await open();
+    await session.moved;
+    await session.close();
+    session = await open();
+    const { rows } = await session.db.query(
+      "SELECT to_regclass('ph_binary') AS earlier",
+    );
+    assert.equal(rows[0].earlier, null);
+    for (const each of earlier) await has(session, each);
+  } finally {
+    await session?.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+test("a file has its bytes and its header, or none of them", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "ph-pglite-"));
+  const directory = join(temp, "db");
+  const bytes = memoryBytes();
+  const open = () => openJournal({ directory, lock: false, bytes });
+  const file = (hash) => ({
+    method: "store",
+    hash,
+    header: { hash, sizeBytes: 3 },
+    content: new Uint8Array(3),
+  });
+  let session;
+  try {
+    session = await open();
+    await session.binary(file("complete"));
+    await session.binary(file("without bytes"));
+    await bytes.remove(["without bytes"]);
+    await bytes.put("without header", new Uint8Array(3));
+    await session.close();
+    session = await open();
+    assert.deepEqual(await bytes.keys(), ["complete"]);
+    assert.equal((await session.binary({ method: "info" })).held, 1);
+    const hash = "without bytes";
+    assert.equal(await session.binary({ method: "stat", hash }), undefined);
+  } finally {
+    await session?.close();
     await rm(temp, { recursive: true, force: true });
   }
 });

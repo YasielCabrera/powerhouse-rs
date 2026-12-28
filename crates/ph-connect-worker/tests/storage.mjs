@@ -94,3 +94,19 @@ export const asEarlierRelease = (page, namespace) =>
     },
     namespace,
   );
+
+/** The hashes of the attached files whose bytes are here, if any are. */
+export const storedFiles = (page, namespace) =>
+  page.evaluate(
+    `(async (request, name) => {
+      const all = await indexedDB.databases();
+      if (!all.some((database) => database.name === name)) return;
+      const db = await request(indexedDB.open(name));
+      try {
+        const files = db.transaction("bytes").objectStore("bytes");
+        return await request(files.getAllKeys());
+      } finally {
+        db.close();
+      }
+    })(${request}, ${JSON.stringify("ph-files-v1-" + namespace)})`,
+  );
