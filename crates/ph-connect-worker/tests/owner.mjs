@@ -213,10 +213,15 @@ IDBObjectStore.prototype.put = function (value, ...key) {
 };
 async function measure() {
   const { FS, HEAPU8 } = host.journal.db.Module;
-  const size = ({ mode, contents }) =>
-    FS.isDir(mode)
-      ? Object.values(contents).reduce((sum, node) => sum + size(node), 0)
-      : (contents?.buffer?.byteLength ?? 0);
+  // Several files can be parts of one buffer.
+  const buffers = new Set([HEAPU8.buffer]);
+  const collect = ({ mode, contents, mounted }) => {
+    if (mounted) collect(mounted.root);
+    else if (FS.isDir(mode)) Object.values(contents ?? {}).forEach(collect);
+    else if (contents?.buffer) buffers.add(contents.buffer);
+  };
+  collect(FS.lookupPath("/").node);
+  const database = [...buffers].reduce((sum, b) => sum + b.byteLength, 0);
   const { memory } = await ready;
   const { rows } = await host.journal.db.query(
     `SELECT to_regclass('ph_binary') IS NOT NULL AS moving,
@@ -225,7 +230,7 @@ async function measure() {
   const numbers = {
     ...rows[0],
     reactor: memory.buffer.byteLength,
-    database: HEAPU8.byteLength + size(FS.lookupPath("/pglite").node),
+    database,
     written,
   };
   written = 0;
@@ -254,15 +259,28 @@ async function asEarlier({ files }) {
   }
   await journal.db.exec("CHECKPOINT");
 }
-// The rows of a processor table of this size.
-async function projection({ mib }) {
+// The rows of a processor table of this size. With `refuse`, the browser refuses
+// one write in the middle of a change, and the next change comes after it.
+async function projection({ mib, refuse }) {
   const { db } = host.processors;
+  if (refuse) {
+    const change = (rows) =>
+      db.exec(
+        `UPDATE large SET text='changed' WHERE ctid=ANY(ARRAY(SELECT ctid FROM large WHERE text<>'changed' LIMIT ${rows})); CHECKPOINT`,
+      );
+    const { put } = IDBObjectStore.prototype;
+    limitSpace(3);
+    const error = await change(5000).then(() => undefined, String);
+    IDBObjectStore.prototype.put = put;
+    await change(1);
+    return { error };
+  }
   await db.query(
     `CREATE TABLE IF NOT EXISTS large AS
      SELECT repeat(md5(n::text),45) AS text FROM generate_series(1,${mib * 640}) n`,
   );
   const { rows } = await db.query(
-    "SELECT count(*)::int AS rows, pg_relation_size('large')::float8 AS size FROM large",
+    "SELECT count(*)::int AS rows, count(*) FILTER (WHERE text='changed')::int AS changed, pg_relation_size('large')::float8 AS size FROM large",
   );
   return rows[0];
 }
