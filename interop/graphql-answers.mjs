@@ -2,6 +2,7 @@
 // the typed model endpoints store and answer.
 import assert from "node:assert/strict";
 import { reactorDriveDocumentModelModule } from "@powerhousedao/reactor-drive";
+import { initializeAuth } from "document-model";
 import { Intake } from "./intake.ts";
 import { rust, until } from "./mesh-peer.mjs";
 import { startServer } from "./server.ts";
@@ -305,6 +306,34 @@ try {
     ["OPERATION_REJECTED", "FORBIDDEN: a second same"],
   ]);
   console.log("PASS  failed requests have the codes and texts of TypeScript");
+
+  // The protocol versions of a new document depend on its parent.
+  const type = "lab/sprint";
+  const secret = await ts.write.create(await ts.read.newDocument(type));
+  const { documentId: hidden } = await secret.readable;
+  const owner = {
+    id: "owner",
+    effect: "allow",
+    description: "owner",
+    principal: { address: "0x0000000000000000000000000000000000000011" },
+    capability: { can: "execute" },
+  };
+  const protect = initializeAuth({ version: 1, grants: [owner] });
+  await (
+    await ts.write.execute(hidden, "main", [protect])
+  ).readable;
+  const own = { type, name: "Hidden", protected: true };
+  const parents = [hidden, await rs.call("create", own)];
+  const defaults =
+    "query($id: String) { createDefaults(parentIdOrSlug: $id) { signaturePolicy } }";
+  await both(async (peer, i) => {
+    await ask(peer, "r", defaults, { id: intake[i] });
+    for (const id of [parents[i], "no-such"]) {
+      const { errors } = await failure(peer, "r", defaults, { id });
+      assert.equal(errors[0]?.[0], "FORBIDDEN", id);
+    }
+  });
+  console.log("PASS  the defaults for a document need a readable parent");
 
   // The browser client recognizes a deleted document by the text of the error.
   // The TypeScript server would still answer with the state at the deletion.

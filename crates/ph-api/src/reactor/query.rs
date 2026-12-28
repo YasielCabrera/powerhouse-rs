@@ -2,7 +2,7 @@ use super::*;
 use anyhow::bail;
 use ph_drive::Kind;
 use ph_reactor::{Job, OperationFilter};
-use ph_sync::{Poll, Role};
+use ph_sync::{Channel, Poll, Role};
 use ph_wire::Fault;
 use std::collections::BTreeSet;
 
@@ -124,11 +124,19 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             Ok(json!(ctx.is_served(&k, scopes.as_deref()).await?))
         }
         "createDefaults" => {
+            let parent = args["parentIdOrSlug"].as_str();
+            if let Some(parent) = parent {
+                let found = ctx.get_outline(&DocumentKey::main(parent)).await?;
+                // Without it, the versions would be those for another place.
+                ensure!(
+                    found.is_some(),
+                    Fault::FORBIDDEN.because(format!(
+                        "Forbidden: you may not read the parent {parent}, or it does not exist. Pass the ID of a document that you can read"
+                    ))
+                );
+            }
             let versions = ctx
-                .creation_protocols(
-                    args["documentType"].as_str(),
-                    args["parentIdOrSlug"].as_str(),
-                )
+                .creation_protocols(args["documentType"].as_str(), parent)
                 .await?;
             Ok(json!({"signaturePolicy":"v2-required","protocolVersions":versions}))
         }
@@ -166,19 +174,34 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
         }
         "syncHolds" => {
             let sync = &ctx.host.sync;
-            let channels = sync.states_where(|ch| !ch.holds.is_empty()).await?;
+            let name = args["remoteName"].as_str();
+            let channels = if ctx.is_admin()? {
+                let named = |ch: &Channel| name.is_none_or(|name| ch.name == name);
+                sync.states_where(|ch| !ch.holds.is_empty() && named(ch))
+                    .await?
+            } else {
+                let own = |ch: &Channel| {
+                    name == Some(ch.name.as_str())
+                        && ch.role == Role::Serve
+                        && ch.is_owned_by(&ctx.subject)
+                };
+                let known = name.is_some() && ctx.subject != Default::default();
+                let own = match known {
+                    true => sync.states_where(own).await?,
+                    false => vec![],
+                };
+                ensure!(
+                    !own.is_empty(),
+                    Fault::FORBIDDEN.because(
+                        "Forbidden: only an administrator lists all sync holds. Pass the name of a channel of your own as remoteName"
+                    )
+                );
+                own
+            };
             let readable = ctx.reader();
-            let admin = ctx.is_admin()?;
             let mut result = Vec::new();
             for channel in channels {
-                if args["remoteName"]
-                    .as_str()
-                    .is_some_and(|n| n != channel.name)
-                    || !readable(&channel.drive)
-                {
-                    continue;
-                }
-                if !admin && (channel.role != Role::Serve || !channel.is_owned_by(&ctx.subject)) {
+                if !readable(&channel.drive) {
                     continue;
                 }
                 for hold in channel.holds.into_values() {
