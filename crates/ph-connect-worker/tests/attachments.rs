@@ -1,7 +1,7 @@
 use anyhow::Result;
 use ph_attachment_core::{Options, hash, reference};
 use ph_connect_worker::{Service, attachments::MAX_BYTES};
-use ph_sdk::{Action, Client, GLOBAL, Reactor, Registry};
+use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Propagation, Reactor, Registry};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -73,6 +73,50 @@ async fn binary_requests_observe_port_ownership_checksums_and_retractions() -> R
     let r = service.attachment("a", "reserve", &opts, &[]).await?;
     service.forget("a");
     assert!(service.attachment("a", "send", &r, data).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_erasure_names_the_files_that_no_other_document_uses() -> Result<()> {
+    let mut registry = Registry::new();
+    registry.register(ph_examples::files::model()?)?;
+    let client = Client::new(Reactor::memory(registry)?);
+    let service = Service::new(client.clone());
+    let own = hash(b"own");
+    let shared = hash(b"shared");
+    let mut documents = vec![];
+    for (name, files) in [("First", vec![&own, &shared]), ("Second", vec![&shared])] {
+        let key = client
+            .create_named(ph_examples::files::ID, name)
+            .await?
+            .key();
+        for file in files {
+            let input = json!({"name":"film","attachment":reference(file)?});
+            client.apply(&key, Action::new("ADD_FILE", input)).await?;
+        }
+        documents.push(key);
+    }
+    let erase = async |key: &DocumentKey| {
+        client.delete(key, Propagation::Orphan).await?;
+        client.reactor().purge(&key.document_id).await
+    };
+    assert_eq!(service.erased_files().await?, [""; 0]);
+    erase(&documents[0]).await?;
+    // The next worker finds it too, until the bytes are gone.
+    assert_eq!(service.erased_files().await?, [own.clone()]);
+    let service = Service::new(client.clone());
+    assert_eq!(service.erased_files().await?, [own.clone()]);
+
+    // Somebody attaches the file again.
+    let options = json!(Options::new("film.raw", "video/raw").hash_first(&own, 3));
+    let reserved = service.attachment("a", "reserve", &options, &[]).await?;
+    service.attachment("a", "send", &reserved, b"own").await?;
+    assert_eq!(service.erased_files().await?, [""; 0]);
+
+    erase(&documents[1]).await?;
+    assert_eq!(service.erased_files().await?, [shared.clone()]);
+    service.forget_erased(&[shared]).await?;
+    assert_eq!(service.erased_files().await?, [""; 0]);
     Ok(())
 }
 

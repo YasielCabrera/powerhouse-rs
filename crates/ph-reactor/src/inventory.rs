@@ -240,6 +240,10 @@ impl Reactor {
         }
         Ok(found)
     }
+    /// Whether this store has the document in any branch.
+    pub(crate) async fn has_document(&self, id: &str, branches: &[String]) -> Result<bool> {
+        Ok(!self.heads(&[&id.to_owned()], branches).await?.is_empty())
+    }
     /// The other documents whose policy names this group, or just one of them.
     pub(crate) async fn referencers(&self, group: &str, one: bool) -> Result<BTreeSet<String>> {
         let prefix = reference_key(group, "");

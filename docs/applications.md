@@ -324,7 +324,8 @@ server.close().await?;
 Implement [`ph_attachments::Blobs`](../crates/ph-attachments/src/blobs.rs) and give it to `Service::over`. The service gives each upload a new name, keeps the names in the store of the Reactor, and never writes a name twice. So the storage needs no way to rename a file. `ph_attachments::Memory` is a complete example.
 
 - Set `kept_days` if somebody can take the database back to an earlier time. The bytes of a removed file then stay for this many days.
-- Call `follow_erasures` to delete the files of an erased document at once.
+- Call `Service::follow_erasures` before the first erasure to delete the files of an erased document. Without a server, call `Service::remove_unused` after each exchange.
+- An app of a person also calls `SyncManager::follow_erasures`, so that it takes the erasures of the servers that it connects to. A server uses `with_purge_authorities` with the keys that it trusts.
 - **A program in front of the server can move the bytes itself**, as the [Worker](worker.md#attachments) does. It adds `Report::Ask` to a request for a file as an extension. If the request is allowed, the answer has the extension `Order`, with the name and the size, and for an upload also the digest and the limits. After an upload, send the same request again with `Report::Done`, or with `Report::Failed`. **The server believes the size and the digest of a report.** So take a `Report` only from your own code, and never let a caller of the server write one.
 
 ### Run the code of packages

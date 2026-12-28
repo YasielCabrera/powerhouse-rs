@@ -534,9 +534,10 @@ impl Service {
         Ok(header)
     }
     /// Delete the files of a document together with it, unless somebody else
-    /// uses them. The reactor keeps this service for as long as it lives.
+    /// uses them. Call this before the first erasure. The next pass of the
+    /// duties or of [`Service::remove_unused`] then deletes the files.
     pub fn follow_erasures(&self) {
-        let watcher = places::Erasures(self.clone());
+        let watcher = places::Erasures::new(self);
         self.reactor.watch_erasures(Arc::new(watcher));
     }
     pub async fn evict(&self, hash: &str) -> Result<()> {

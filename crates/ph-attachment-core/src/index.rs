@@ -16,7 +16,7 @@ use ph_sdk::{
         files::{BY_DOCUMENT, BY_FILE, FEED, POSITION, TURN, by_document, by_file},
     },
 };
-use ph_store::{Commit, Event, Keys, Store};
+use ph_store::{Commit, Entry, Event, Keys, Store};
 use ph_wire::MAIN;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,6 +40,31 @@ const TRIES: usize = 64;
 const PLACES: usize = 64;
 /// The step into a list.
 const ELEMENT: &str = "[]";
+
+/// Accepted or received operations that are not in the history yet, and what
+/// workflow runs can still read. A name in one of them keeps the file.
+const WAITING: &[&str] = &[
+    "reactor.input",
+    "reactor.dispatch",
+    "sync.inbox",
+    "sync.quarantine",
+    "workflow.runs",
+    "workflow.progress",
+    "workflow.steps",
+    "workflow.waits",
+    "workflow.definitions",
+    "workflow.links",
+    "workflow.callbacks",
+    // Sealed, with the names of the files next to it.
+    "workflow.run.values.v1",
+    "workflow.call.values.v1",
+    "workflow.samples",
+    "workflow.test.samples",
+    "workflow.piece.values",
+    "workflow.piece.files",
+    "workflow.sources.inbox",
+    "workflow.sources.calls",
+];
 
 /// An operation that names a file.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -522,6 +547,88 @@ impl Files {
             }
         }
         Ok(files)
+    }
+}
+
+impl Files {
+    /// The files that an operation names which is not in the index yet.
+    pub async fn waiting(&self) -> Result<BTreeSet<String>> {
+        let mut waiting = BTreeSet::new();
+        for namespace in WAITING {
+            let add = |row: Entry| waiting.extend(names(&row.value));
+            scan_all(self.reactor.store().as_ref(), namespace, add).await?;
+        }
+        Ok(waiting)
+    }
+    /// The documents for [`Files::is_used`] whose use is over.
+    pub async fn erased(&self) -> Result<BTreeSet<String>> {
+        let mut erased = BTreeSet::new();
+        let add = |row: Entry| {
+            erased.insert(row.key);
+        };
+        scan_all(self.reactor.store().as_ref(), PURGED, add).await?;
+        Ok(erased)
+    }
+    /// Whether another document than these names the file, as far as the index
+    /// has read the log.
+    pub async fn is_used(&self, hash: &str, erased: &BTreeSet<String>) -> Result<bool> {
+        let store = self.reactor.store();
+        let prefix = format!("{hash}/");
+        let mut after = None::<String>;
+        loop {
+            let page = store.scan(BY_FILE, &prefix, after.as_deref(), 512).await?;
+            if page
+                .iter()
+                .any(|row| !erased.contains(&row.key[prefix.len()..]))
+            {
+                return Ok(true);
+            }
+            if page.len() < 512 {
+                return Ok(false);
+            }
+            after = page.last().map(|row| row.key.clone());
+        }
+    }
+}
+
+/// The files that the history of a document names in these branches.
+pub async fn named_by(
+    store: &dyn Store,
+    id: &str,
+    branches: &[String],
+) -> Result<BTreeSet<String>> {
+    let mut hashes = BTreeSet::new();
+    for branch in branches {
+        let mut after = 0;
+        loop {
+            let page = store.document(id, branch, after, PAGE).await?;
+            for event in &page {
+                hashes.extend(names(&event.payload));
+            }
+            if page.len() < PAGE as usize {
+                break;
+            }
+            after = page.last().map_or(after, |event| event.ordinal);
+        }
+    }
+    Ok(hashes)
+}
+
+/// Every record of a namespace.
+pub async fn scan_all(
+    store: &dyn Store,
+    namespace: &str,
+    mut each: impl FnMut(Entry),
+) -> Result<()> {
+    let mut after = None::<String>;
+    loop {
+        let page = store.scan(namespace, "", after.as_deref(), 64).await?;
+        let done = page.len() < 64;
+        after = page.last().map(|row| row.key.clone());
+        page.into_iter().for_each(&mut each);
+        if done {
+            return Ok(());
+        }
     }
 }
 

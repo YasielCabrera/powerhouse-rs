@@ -210,6 +210,73 @@ test("a file has its bytes and its header, or none of them", async () => {
     await rm(temp, { recursive: true, force: true });
   }
 });
+test("a removed file leaves no header and no bytes", async () => {
+  const db = new PGlite();
+  const bytes = keptBytes();
+  const count = async (table) =>
+    (await db.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n;
+  const file = (hash) => ({
+    method: "store",
+    hash,
+    header: { hash, sizeBytes: 3 },
+    content: new Uint8Array(3),
+  });
+  // An earlier release kept the bytes in the database.
+  await db.exec(
+    "CREATE TABLE ph_binary(hash text PRIMARY KEY, header jsonb NOT NULL, content bytea NOT NULL)",
+  );
+  for (const hash of ["earlier", "earlier and kept"])
+    await db.query("INSERT INTO ph_binary VALUES ($1,$2,$3)", [
+      hash,
+      JSON.stringify(file(hash).header),
+      new Uint8Array(3),
+    ]);
+  const session = await attachJournal(db, undefined, bytes);
+  try {
+    for (const hash of ["gone", "again", "kept"])
+      await session.binary(file(hash));
+    const removed = ["gone", "again", "earlier", "never here"];
+    const searching = Promise.withResolvers();
+    const found = Promise.withResolvers();
+    const removal = session.removeFiles(() => {
+      searching.resolve();
+      return found.promise;
+    });
+    await searching.promise;
+    // Somebody attaches a file again during the search. It comes after it.
+    const stored = session.binary(file("again"));
+    found.resolve(removed);
+    assert.deepEqual(await removal, removed);
+    await stored;
+    assert.deepEqual((await bytes.keys()).sort(), ["again", "kept"]);
+    assert.equal(await count("ph_files"), 2);
+    assert.equal(await count("ph_binary"), 1);
+    for (const hash of ["gone", "earlier"])
+      assert.equal(await session.binary({ method: "get", hash }), undefined);
+    // A search that finds nothing or fails changes nothing.
+    assert.deepEqual(await session.removeFiles(async () => []), []);
+    const failure = new Error("StorageClosed");
+    await assert.rejects(
+      session.removeFiles(async () => {
+        throw failure;
+      }),
+      failure,
+    );
+    await session.binary(file("after"));
+    assert.equal(await count("ph_files"), 3);
+    // A worker that lost the store removes nothing.
+    const next = await attachJournal(db, undefined, bytes);
+    await assert.rejects(
+      session.removeFiles(async () => ["kept"]),
+      /StorageFenceLost/,
+    );
+    assert.equal((await bytes.keys()).length, 3);
+    next.detach();
+  } finally {
+    session.detach();
+    await db.close();
+  }
+});
 test("another copy of a file repairs one that nobody can read", async () => {
   const db = new PGlite();
   const bytes = keptBytes();

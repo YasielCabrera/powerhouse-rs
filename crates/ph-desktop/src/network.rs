@@ -2,6 +2,7 @@
 //! neither the others nor the task that applies edits.
 use crate::Workspace;
 use anyhow::Result;
+use ph_attachments::Service;
 use ph_runtime::{Peer, PeerSession, SyncReport};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -170,7 +171,14 @@ impl Servers {
             };
             let task = match peer.session(&ws.runtime, &ws.sync, Some(&ws.attachments)) {
                 Ok(session) => {
-                    let work = exchange(session.clone(), interval(peer), wake.clone(), results);
+                    let files = ws.attachments.clone();
+                    let work = exchange(
+                        session.clone(),
+                        files,
+                        interval(peer),
+                        wake.clone(),
+                        results,
+                    );
                     Some((tokio::spawn(work), session))
                 }
                 Err(error) => {
@@ -285,7 +293,13 @@ impl Results {
         });
     }
 }
-async fn exchange(session: PeerSession, interval: Duration, wake: Arc<Notify>, results: Results) {
+async fn exchange(
+    session: PeerSession,
+    files: Service,
+    interval: Duration,
+    wake: Arc<Notify>,
+    results: Results,
+) {
     let mut failures = 0;
     loop {
         // The network can change while a request still waits in the old one.
@@ -293,6 +307,10 @@ async fn exchange(session: PeerSession, interval: Duration, wake: Arc<Notify>, r
         let result = session.sync_beside_files(EXCHANGE, FILES).await;
         failures = if result.is_ok() { 0 } else { failures + 1 };
         results.send(result);
+        // Only the files of erased documents.
+        if let Err(error) = files.remove_unused().await {
+            tracing::warn!("the files of an erased document stay until later: {error:#}");
+        }
         let wait = pause(interval, failures);
         tokio::select! {
             () = tokio::time::sleep(wait) => (),

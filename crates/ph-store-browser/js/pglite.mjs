@@ -276,6 +276,21 @@ export async function attachJournal(
     files.get(hash).catch((error) => {
       console.warn("The browser cannot read an attached file", error);
     });
+  // A file comes in while no other one goes, because both can have the same
+  // content.
+  let turn = Promise.resolve();
+  const alone = (change) => {
+    const done = turn.then(change);
+    turn = done.catch(() => {});
+    return done;
+  };
+  const owns = async (tx) => {
+    const held = await tx.query(
+      "SELECT 1 FROM ph_owner WHERE id AND owner=$1 FOR UPDATE",
+      [owner],
+    );
+    assert(held.rows.length === 1, "StorageFenceLost");
+  };
   let detached = false;
   const handle = ++next;
   const session = {
@@ -308,13 +323,16 @@ export async function attachJournal(
       );
       for (const { hash } of rows) {
         if (detached) return;
-        const { header, content } = (
-          await db.query("SELECT header,content FROM ph_binary WHERE hash=$1", [
-            hash,
-          ])
-        ).rows[0];
-        await files.put(hash, content);
-        await transaction((tx) => keep(tx, hash, header));
+        await alone(async () => {
+          const { rows } = await db.query(
+            "SELECT header,content FROM ph_binary WHERE hash=$1",
+            [hash],
+          );
+          // An erasure can have removed it.
+          if (!rows.length) return;
+          await files.put(hash, rows[0].content);
+          await transaction((tx) => keep(tx, hash, rows[0].header));
+        });
       }
       await transaction(async (tx) => {
         await tx.exec("DROP TABLE ph_binary");
@@ -336,11 +354,7 @@ export async function attachJournal(
       const owned = (use, writes = false) =>
         transaction(async (tx) => {
           check();
-          const held = await tx.query(
-            "SELECT 1 FROM ph_owner WHERE id AND owner=$1 FOR UPDATE",
-            [owner],
-          );
-          assert(held.rows.length === 1, "StorageFenceLost");
+          await owns(tx);
           const result = await use(tx);
           check();
           return result;
@@ -368,19 +382,39 @@ export async function attachJournal(
         header.hash === hash && header.sizeBytes === content.byteLength,
         "InvalidAttachment",
       );
-      const held = await owned((tx) => found(tx, hash, "header"));
-      if (
-        held &&
-        ((await owned((tx) => foundEarlier(tx, hash, "header"))) ||
-          (await read(hash)))
-      )
-        return held;
-      await files.put(hash, content);
-      return owned(async (tx) => {
-        await keep(tx, hash, header);
-        return found(tx, hash, "header");
-      }, true);
+      return alone(async () => {
+        const held = await owned((tx) => found(tx, hash, "header"));
+        if (
+          held &&
+          ((await owned((tx) => foundEarlier(tx, hash, "header"))) ||
+            (await read(hash)))
+        )
+          return held;
+        await files.put(hash, content);
+        return owned(async (tx) => {
+          await keep(tx, hash, header);
+          return found(tx, hash, "header");
+        }, true);
+      });
     },
+    // Removes the files that `find` names. After a stop between a header and
+    // its bytes, the next worker removes the bytes, see `pairFiles`.
+    removeFiles: (find) =>
+      alone(async () => {
+        const hashes = await find();
+        if (!hashes.length) return hashes;
+        await transaction(async (tx) => {
+          await owns(tx);
+          for (const table of earlier
+            ? ["ph_files", "ph_binary"]
+            : ["ph_files"])
+            await tx.query(`DELETE FROM ${table} WHERE hash=ANY($1::text[])`, [
+              hashes,
+            ]);
+        });
+        await files.remove(hashes);
+        return hashes;
+      }),
     async settings(name, initial) {
       return transaction(async (tx) => {
         if (initial !== undefined)

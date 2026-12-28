@@ -131,6 +131,78 @@ async fn shared_drive_survives_offline_edit_restart_and_slug_reassignment() -> R
     server.stop().await
 }
 
+/// How many files below this folder have exactly this content.
+fn copies(folder: &std::path::Path, content: &str) -> Result<usize> {
+    let mut found = 0;
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            found += copies(&entry.path(), content)?;
+        } else if entry.metadata()?.len() == content.len() as u64 {
+            found += usize::from(std::fs::read(entry.path())? == content.as_bytes());
+        }
+    }
+    Ok(found)
+}
+
+#[tokio::test]
+async fn an_erasure_at_the_server_closes_the_document_and_removes_its_file() -> Result<()> {
+    use ph_api::{Api, Host, serve};
+    use ph_runtime::{Peer, TransferMode};
+    use ph_sdk::{Client, Propagation, Reactor};
+    let mut registry = ph_examples::registry()?;
+    registry.register(ph_examples::files::model()?)?;
+    let reactor = Reactor::memory(registry)?;
+    let client = Client::new(reactor.clone());
+    let drive = client.create_named(ph_examples::DRIVE, "Team").await?;
+    let space = client.drive(&drive.key());
+    let gone = space
+        .create(ph_examples::files::ID, "Gone", None)
+        .await?
+        .key();
+    let kept = space
+        .create(ph_examples::files::ID, "Kept", None)
+        .await?
+        .key();
+    let server = serve(Api::new(Host::open(reactor))?, "127.0.0.1:0".parse()?).await?;
+    let (data, own) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let config = Config::at(data.path());
+    let mut ws = Workspace::open(Runtime::open(config.clone()).await?).await?;
+    let url = format!("http://{}/d/{}", server.address, drive.header.id);
+    let mut peer = Peer::new("team", &url, "");
+    peer.attachments = TransferMode::Off;
+    ws.apply(Command::Connect(peer)).await?;
+    ws.exchange().await?;
+    for (document, name, content) in [
+        (&gone, "one.txt", "only here"),
+        (&gone, "two.txt", "in two documents"),
+        (&kept, "two.txt", "in two documents"),
+    ] {
+        let file = own.path().join(name);
+        std::fs::write(&file, content)?;
+        ws.apply(Command::Attach(document.clone(), file)).await?;
+    }
+    ws.apply(Command::Select(gone.clone())).await?;
+    assert!(ws.snapshot().await?.selected.is_some());
+    assert_eq!(copies(data.path(), "only here")?, 1);
+
+    ws.apply(Command::Offline(true)).await?;
+    client.delete(&gone, Propagation::Orphan).await?;
+    client.reactor().purge(&gone.document_id).await?;
+    ws.close().await?;
+    let mut ws = Workspace::open(Runtime::open(config).await?).await?;
+    ws.apply(Command::Offline(false)).await?;
+    ws.exchange().await?;
+    assert!(ws.runtime.store().is_purged(&gone.document_id).await?);
+    assert!(ws.snapshot().await?.selected.is_none());
+    assert!(ws.runtime.client.read().get(&gone).await?.is_none());
+    assert!(ws.runtime.client.read().get(&kept).await?.is_some());
+    assert_eq!(copies(data.path(), "only here")?, 0);
+    assert_eq!(copies(data.path(), "in two documents")?, 1);
+    ws.close().await?;
+    server.stop().await
+}
+
 #[tokio::test]
 async fn failed_unlock_retains_the_session_and_successful_changes_pause_sync() -> Result<()> {
     use ph_desktop::account::{Change, Password};

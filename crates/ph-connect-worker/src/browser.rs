@@ -472,6 +472,17 @@ impl WorkerReactor {
             .map(|v| v.to_string())
             .map_err(error)
     }
+    /// See [`Service::erased_files`].
+    #[wasm_bindgen(js_name=erasedFiles)]
+    pub async fn erased_files(&self) -> std::result::Result<String, JsValue> {
+        let files = self.service.erased_files().await.map_err(error)?;
+        Ok(json!(files).to_string())
+    }
+    #[wasm_bindgen(js_name=forgetErased)]
+    pub async fn forget_erased(&self, hashes: String) -> std::result::Result<(), JsValue> {
+        let hashes: Vec<String> = serde_json::from_str(&hashes).map_err(error)?;
+        self.service.forget_erased(&hashes).await.map_err(error)
+    }
     pub fn forget(&self, session: &str) {
         self.service.forget(session);
     }

@@ -8,10 +8,10 @@
 //! erasure of the document ends the use.
 use crate::{HEADER, Header, OWNERS, Service, Status};
 use anyhow::{Context, Result, ensure};
-use ph_attachment_core::{UNUSED, names};
+use ph_attachment_core::{UNUSED, scan_all};
 use ph_rt::duty::Budget;
 use ph_sdk::reactor::files::BY_FILE;
-use ph_store::{Commit, Entry, Lease};
+use ph_store::{Commit, Entry, Lease, Store};
 use ph_wire::parse_millis;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -22,31 +22,6 @@ const LEASE_MS: u64 = 10 * 60_000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const PAGE: u32 = 512;
 const REMOVALS: u32 = 64;
-
-/// Accepted or received operations that are not in the history yet, and what
-/// workflow runs can still read. A name in one of them keeps the file.
-const WAITING: &[&str] = &[
-    "reactor.input",
-    "reactor.dispatch",
-    "sync.inbox",
-    "sync.quarantine",
-    "workflow.runs",
-    "workflow.progress",
-    "workflow.steps",
-    "workflow.waits",
-    "workflow.definitions",
-    "workflow.links",
-    "workflow.callbacks",
-    // Sealed, with the names of the files next to it.
-    "workflow.run.values.v1",
-    "workflow.call.values.v1",
-    "workflow.samples",
-    "workflow.test.samples",
-    "workflow.piece.values",
-    "workflow.piece.files",
-    "workflow.sources.inbox",
-    "workflow.sources.calls",
-];
 
 #[derive(Serialize, Deserialize)]
 struct Unused {
@@ -85,6 +60,24 @@ pub(crate) enum Start {
     /// Another server does it, or stopped in the middle of it.
     Elsewhere,
     Begun(Removal),
+}
+
+/// A document that names this file is about to go.
+pub(crate) async fn note_erased(store: &dyn Store, batch: &mut Commit, hash: &str) -> Result<()> {
+    let note = store.get(UNUSED, hash).await?;
+    let mut unused = match note.value {
+        Some(value) => serde_json::from_value(value)?,
+        None => Unused {
+            since: store.now_ms().await?,
+            removing: false,
+            erased: true,
+        },
+    };
+    unused.erased = true;
+    batch
+        .guard(UNUSED, hash, note.revision)
+        .put(UNUSED, hash, json!(unused));
+    Ok(())
 }
 
 impl Service {
@@ -158,9 +151,9 @@ impl Service {
                 let rows = budget.page(256);
                 budget.rows(rows as usize);
                 if !self.read_page(lease, rows).await? {
-                    let erased = self.erased().await?;
+                    let erased = self.files.erased().await?;
                     for (hash, revision) in std::mem::take(&mut removal.erased) {
-                        if self.is_used(&hash, &erased).await? {
+                        if self.files.is_used(&hash, &erased).await? {
                             self.forget_erased(&hash, revision, lease).await?;
                         } else {
                             removal.due.push(hash);
@@ -211,24 +204,6 @@ impl Service {
         .await?;
         Ok((closed, erased))
     }
-    /// A document that names this file is about to go.
-    pub(crate) async fn note_erased(&self, batch: &mut Commit, hash: &str) -> Result<()> {
-        let store = self.reactor.store();
-        let note = store.get(UNUSED, hash).await?;
-        let mut unused = match note.value {
-            Some(value) => serde_json::from_value(value)?,
-            None => Unused {
-                since: store.now_ms().await?,
-                removing: false,
-                erased: true,
-            },
-        };
-        unused.erased = true;
-        batch
-            .guard(UNUSED, hash, note.revision)
-            .put(UNUSED, hash, json!(unused));
-        Ok(())
-    }
     /// Another document uses the file too. A newer note is about the erasure of
     /// one more document, so it stays for the next pass.
     async fn forget_erased(&self, hash: &str, revision: u64, lease: &Lease) -> Result<()> {
@@ -259,30 +234,8 @@ impl Service {
         self.renew(lease).await?;
         self.files.advance(rows).await
     }
-    async fn erased(&self) -> Result<BTreeSet<String>> {
-        let mut erased = BTreeSet::new();
-        self.scan_all(ph_sdk::reactor::PURGED, |row| {
-            erased.insert(row.key);
-        })
-        .await?;
-        Ok(erased)
-    }
-    pub(crate) async fn scan_all(
-        &self,
-        namespace: &str,
-        mut each: impl FnMut(Entry),
-    ) -> Result<()> {
-        let mut after = None::<String>;
-        loop {
-            let store = self.reactor.store();
-            let page = store.scan(namespace, "", after.as_deref(), 64).await?;
-            let done = page.len() < 64;
-            after = page.last().map(|row| row.key.clone());
-            page.into_iter().for_each(&mut each);
-            if done {
-                return Ok(());
-            }
-        }
+    pub(crate) async fn scan_all(&self, namespace: &str, each: impl FnMut(Entry)) -> Result<()> {
+        scan_all(self.reactor.store().as_ref(), namespace, each).await
     }
     /// Note since when each file of a page has no use, and collect those whose
     /// time is over. Returns where the next page begins.
@@ -383,39 +336,13 @@ impl Service {
             position = page.last().map(|row| row.key.clone());
         }
     }
-    async fn is_used(&self, hash: &str, erased: &BTreeSet<String>) -> Result<bool> {
-        let store = self.reactor.store();
-        let prefix = format!("{hash}/");
-        let mut after = None::<String>;
-        loop {
-            let page = store.scan(BY_FILE, &prefix, after.as_deref(), PAGE).await?;
-            if page
-                .iter()
-                .any(|row| !erased.contains(&row.key[prefix.len()..]))
-            {
-                return Ok(true);
-            }
-            if page.len() < PAGE as usize {
-                return Ok(false);
-            }
-            after = page.last().map(|row| row.key.clone());
-        }
-    }
-    async fn waiting(&self) -> Result<BTreeSet<String>> {
-        let mut waiting = BTreeSet::new();
-        for namespace in WAITING {
-            self.scan_all(namespace, |row| waiting.extend(names(&row.value)))
-                .await?;
-        }
-        Ok(waiting)
-    }
     /// First end the use of a file, so that a new upload stores its own bytes.
     /// Then look again for a document that started to use it, and only then
     /// remove the bytes.
     async fn remove_files(&self, hashes: &[String], lease: &mut Lease) -> Result<usize> {
         let store = self.reactor.store();
         self.renew(lease).await?;
-        let waiting = self.waiting().await?;
+        let waiting = self.files.waiting().await?;
         let mut closed = vec![];
         for hash in hashes {
             let current = store.get(HEADER, hash).await?;
@@ -462,7 +389,7 @@ impl Service {
         }
         // An operation goes from the first of these to the second.
         let off = self.unused_days == 0;
-        let waiting = self.waiting().await?;
+        let waiting = self.files.waiting().await?;
         if !off || closed.iter().any(|(_, note)| note.erased) {
             self.read_names(lease).await?;
         }
@@ -470,11 +397,11 @@ impl Service {
         let hashes: Vec<_> = closed.iter().map(|(hash, _)| hash.as_str()).collect();
         let notes = store.lookup(UNUSED, &hashes).await?;
         let notes: BTreeMap<_, _> = notes.iter().map(|n| (&n.key, n.revision)).collect();
-        let erased = self.erased().await?;
+        let erased = self.files.erased().await?;
         let mut removed = 0;
         for (hash, note) in closed {
             let keep = off && !note.erased;
-            let used = keep || waiting.contains(hash) || self.is_used(hash, &erased).await?;
+            let used = keep || waiting.contains(hash) || self.files.is_used(hash, &erased).await?;
             let bytes = self.settle(hash, used, note.erased, lease).await?;
             if let Some(revision) = notes.get(hash) {
                 self.forget_erased(hash, *revision, lease).await?;
