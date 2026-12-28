@@ -351,6 +351,7 @@ impl Engine {
     }
     /// Whether this server has every block of a workflow.
     pub(crate) fn check(&self, f: &Workflow) -> Result<()> {
+        crate::dag::check_loops(&f.definition)?;
         self.check_references(&f.definition)?;
         crate::triggers::validate(&f.definition.trigger)?;
         if let Some(t) = &f.definition.trigger {
