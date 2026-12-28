@@ -30,6 +30,7 @@ mod administration;
 mod arguments;
 mod behind;
 mod clients;
+mod codes;
 mod discovery;
 mod drives;
 mod engine;

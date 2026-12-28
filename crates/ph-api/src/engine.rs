@@ -5,6 +5,7 @@ use crate::http::{
 use crate::{
     Host, Identity, OperationKind, ReactorGraph, RequestContext, Scalars, Unconfirmed,
     arguments::Inputs,
+    codes::SERVER_CODES,
     info::{self, Types},
     scalars::{Checks, Owners},
     unconfirmed,
@@ -776,37 +777,6 @@ fn context(
         },
     ))
 }
-
-/// The codes that only the server itself gives. Clients and peers decide with
-/// them, so package code cannot use them: a sync client continues after some,
-/// and others say that a request never ran.
-const SERVER_CODES: [&str; 25] = [
-    "AUTH_EVALUATION_UNSUPPORTED",
-    "ActionDeniedError",
-    "ChannelOwnerMismatchError",
-    "HOST_NOT_ALLOWED",
-    "InvalidSignatureError",
-    "MALFORMED_STORED_OPERATION",
-    crate::objects::OBJECT_UNAVAILABLE,
-    "PAYLOAD_TOO_LARGE",
-    "PEER_PROTOCOL_UNSUPPORTED",
-    "QUERY_TOO_COMPLEX",
-    "RATE_LIMITED",
-    "REFUSAL_NOT_RECORDED",
-    "REQUEST_TIMEOUT",
-    "SERVER_BUSY",
-    "SERVER_SHUTDOWN",
-    "SIGNED_ACTION_REQUIRED",
-    STORE_UNAVAILABLE,
-    "SUBGRAPH_NOT_FOUND",
-    "SUBGRAPH_RETIRED",
-    "TIMEOUT",
-    "TOO_MANY_STREAMS",
-    "TOO_MANY_SUBSCRIPTIONS",
-    "TRUST_UNAVAILABLE",
-    "WORKFLOW_SYNCING",
-    WRITE_UNCONFIRMED,
-];
 
 const INTERNAL: &str = "INTERNAL_SERVER_ERROR";
 /// The server has no lease of its store now. HTTP answers have the status 503.
