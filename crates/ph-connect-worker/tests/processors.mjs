@@ -226,16 +226,25 @@ try {
   assert.ok((await rows()).length > 0);
   console.log("PASS a purged document leaves no projected rows");
   // Chromium refuses a value of this size, so the file must be in parts.
-  const project = () =>
-    page.evaluate(() => ask("test-projection", "test-projected", { mib: 135 }));
+  const project = (more) =>
+    page.evaluate(
+      (more) => ask("test-projection", "test-projected", { mib: 135, ...more }),
+      more,
+    );
+  await project();
+  const { error } = await project({ refuse: true });
+  assert.match(error, /StorageWriteFailed: QuotaExceededError/);
   const large = await project();
+  assert.equal(large.changed, 5001);
   assert.ok(large.size > 130 * 1024 * 1024, `Only ${large.size} bytes`);
   await leave("restart");
   await open();
   await pause();
   assert.deepEqual(await project(), large);
   assert.ok((await rows()).length > 0);
-  console.log("PASS a processor table of 135 MiB is kept");
+  console.log(
+    "PASS a processor table of 135 MiB is kept, also after a write that the browser refused",
+  );
   await leave("clearStorage");
   await open();
   await pause();

@@ -211,7 +211,20 @@ One document in one browser profile got edits of 2 MB until the browser refused 
 | Firefox 162 | 65 to 110 ms each | 0.72 s each | 0.90 s each | 9 to 14 s | 420 edits, 1.8 GiB, no failure |
 | WebKit 27.2 | 128 to 161 ms each | 0.51 s each | 0.59 s each | 6 to 10 s | 600 edits, 2.6 GiB, no failure |
 
-Before the files had parts, Chrome accepted no more edits when the history reached about 120 MiB, and an edit took longer as the file grew: from 124 ms at 26 MiB to 239 ms at 70 MiB. 4,000 small edits open in 0.7 to 1.3 seconds. A profile of 300,000 small edits was not measured. [The test](../crates/ph-connect-worker/tests/history.mjs) covers the change of an existing profile, a page that closes in the middle of it, and 480 MiB of attachments.
+Before the files had parts, Chrome accepted no more edits when the history reached about 120 MiB, and an edit took longer as the file grew: from 124 ms at 26 MiB to 239 ms at 70 MiB. 4,000 small edits open in 0.7 to 1.3 seconds. [The test](../crates/ph-connect-worker/tests/history.mjs) covers the change of an existing profile and a page that closes in the middle of it.
+
+A profile with many small edits of one document, in Chrome 159 on a Windows computer with 8 threads and 16 GB of memory:
+
+| Small edits | Text of the history | Memory of the Reactor | Memory of the database | Opening |
+| --- | --- | --- | --- | --- |
+| 100,000 | 107 MiB | 151 MiB | 357 MiB | 8 to 11 s |
+| 300,000 | 323 MiB | 441 MiB | 639 MiB | 25 to 32 s |
+
+The Reactor needed 537 MiB for 100,000 edits when it read the complete text before it decoded the first edit. An empty profile has 2 MiB in the Reactor and about 206 MiB in the database, most of it for PGlite itself. To repeat this, run the test with `--small`.
+
+One small edit writes 2.2 MiB on average and at most 3.5 MiB, with the largest table at 1, 4, 8, 15 and 32 MiB. The time of an edit does not grow with the table either. [This test](../crates/ph-connect-worker/tests/growth.mjs) counts the bytes.
+
+408 MiB of attached files add 1 MiB to the memory of the database and nothing to that of the Reactor. The profile opens in 1.5 to 1.7 seconds with and without them. [The test of the files](../crates/ph-connect-worker/tests/stored-files.mjs) also covers a full browser, a page that closes between the two writes, and the files of an earlier release.
 
 ### Load test
 
@@ -393,7 +406,7 @@ The browser tests use the engines that Playwright brings, and on a computer with
 | Safari on a real iPhone | Never | **Not run** | **Not run** | **Not run** | **Not run** | **Not run** |
 | Edge, browsers on Android, Windows and Linux | Never | **Not run** | **Not run** | **Not run** | **Not run** | **Not run** |
 
-Chrome for Testing is the build of the stable Chrome without its updates. The sign-in used a test key instead of a wallet, and the accounts of the local server instead of the Renown service. To repeat the runs, unpack a browser into a temporary folder:
+Chrome for Testing is the build of the stable Chrome without its updates. The sign-in used a test key instead of a wallet, and the accounts of the local server instead of the Renown service. The last column was measured before attached files had a database of their own. To repeat the runs, unpack a browser into a temporary folder:
 
 ```sh
 export PH_BROWSER=firefox FIREFOX_PATH=/path/to/Firefox.app/Contents/MacOS/firefox

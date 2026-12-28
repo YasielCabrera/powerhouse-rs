@@ -257,11 +257,19 @@ export async function reclaim(db) {
      FROM pg_class WHERE oid='ph_records'::regclass`,
   );
   const [{ size, live }] = rows;
+  await shortenLog(db);
   // VACUUM makes the space available again but keeps the file. Only a copy
   // of the live rows makes a large file small.
   if (size > 32 * MIB && size > 2 * live)
     await db.exec("VACUUM FULL ph_records");
   await vacuum(db);
+}
+// PostgreSQL keeps old files of its log for later writes. Here they would fill
+// the memory: as much as the largest change since the last checkpoint. PGlite
+// reads no settings from its files, so every session needs this. The recovery at
+// a start comes before it and can keep up to 80 MiB until later writes use them.
+export async function shortenLog(db) {
+  await db.exec("SET wal_recycle=off");
 }
 export async function vacuum(db) {
   await db.exec("VACUUM " + cleaned);
