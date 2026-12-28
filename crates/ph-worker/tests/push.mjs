@@ -58,7 +58,7 @@ async function shared(host) {
   );
   return created.createEmptyDocument.id;
 }
-/** Edits a new document offline. The peer sends everything after `ready`. */
+/** Edits a new document offline. The peer sends everything after `start`. */
 async function edit(peer, parent) {
   const has = () => peer.read.get(parent).then(Boolean, () => false);
   await until("the drive", has);
@@ -82,6 +82,22 @@ async function edit(peer, parent) {
   return documentId;
 }
 const BUSY = [503, "{}"];
+/** Whether a push had to wait for the start. It waits instead of failing at
+ * once, because a peer waits longer after each failure, up to minutes. */
+function gate() {
+  let open = false;
+  const opened = Promise.withResolvers();
+  const ready = async () => {
+    if (open) return false;
+    await opened.promise;
+    return true;
+  };
+  const start = () => {
+    open = true;
+    opened.resolve();
+  };
+  return [ready, start];
+}
 const highest = async (host, seen) => {
   const { memory } = await host.usage();
   seen.memory = Math.max(seen.memory ?? 0, memory);
@@ -107,9 +123,9 @@ let recorded;
 await check("A large push of a TypeScript peer", OPEN, async (host) => {
   const parent = await shared(host);
   const seen = {};
-  let ready = false;
+  const [ready, start] = gate();
   const push = async (body, send) => {
-    if (!ready) return BUSY;
+    if (await ready()) return BUSY;
     if (seen.size) return send(body);
     seen.size = body.length;
     recorded = body;
@@ -125,7 +141,7 @@ await check("A large push of a TypeScript peer", OPEN, async (host) => {
     const peer = await startConnect(url, parent);
     try {
       const id = await edit(peer, parent);
-      ready = true;
+      start();
       const before = await host.usage();
       const began = performance.now();
       await complete(host, id);
@@ -145,10 +161,10 @@ await check("A large push of a TypeScript peer", OPEN, async (host) => {
 
 await check("The object ends during a large push", OPEN, async (host) => {
   const parent = await shared(host);
-  let ready = false;
+  const [ready, start] = gate();
   const ends = [];
   const push = async (body, send) => {
-    if (!ready) return BUSY;
+    if (await ready()) return BUSY;
     if (ends.length === 3) return send(body);
     ends.push(body.length);
     // In the middle of the body, of the checks, and of the edits.
@@ -183,7 +199,7 @@ await check("The object ends during a large push", OPEN, async (host) => {
     const peer = await startConnect(url, parent);
     try {
       const id = await edit(peer, parent);
-      ready = true;
+      start();
       await complete(host, id);
     } finally {
       await peer.close();
