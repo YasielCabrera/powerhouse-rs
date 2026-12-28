@@ -468,6 +468,8 @@ impl Reactor {
     ) -> Result<Vec<WriteHandle>> {
         self.settle_held().await?;
         let _admission = self.0.model_gate.read().await;
+        let keys = inputs.iter().flat_map(Input::queues);
+        let _entering = self.enter(keys.map(|key| key.document_id))?;
         let ahead = self.ahead();
         let handles = ahead.reserve(inputs, ids).await?;
         // The queue is free again. Later jobs can be in the same write.

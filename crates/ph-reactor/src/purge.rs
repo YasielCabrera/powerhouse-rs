@@ -279,6 +279,7 @@ impl Reactor {
         peer: Option<PurgeRecord>,
     ) -> Result<PurgeRecord> {
         validate_name(id)?;
+        let _entering = self.enter([id.to_owned()])?;
         for _ in 0..MAX_TRIES {
             if let Some(stored) = self.marker(id).await? {
                 return Ok(stored);

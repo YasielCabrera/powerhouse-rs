@@ -97,6 +97,9 @@ impl Delta {
                 let event = event_row(row.as_ref(), row.ordinal, &row.stream)?;
                 delta.events.push(event);
             }
+            if !change.removed.is_empty() {
+                return Err(backend("no document can leave a store in a browser"));
+            }
             delta.purged.extend(change.purged.iter().cloned());
             delta.head = change.head.to_string();
         }

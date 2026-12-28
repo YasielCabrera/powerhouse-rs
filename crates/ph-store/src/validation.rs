@@ -177,6 +177,11 @@ pub(crate) struct Inputs<'a> {
 }
 
 impl Commit {
+    /// The names that this commit adds to the list of the purged documents.
+    pub(crate) fn fenced(&self) -> Vec<String> {
+        let removed = (!self.removals.is_empty()).then(|| crate::REMOVED.to_owned());
+        self.purges.iter().cloned().chain(removed).collect()
+    }
     pub(crate) fn requires_time(&self) -> bool {
         !self.fences.is_empty() || self.changes.iter().any(|(ns, _, _)| ns == NAMESPACE)
     }
@@ -230,7 +235,7 @@ impl Commit {
             input.streams.insert(stream, 0);
         }
         let mut purged = BTreeSet::new();
-        for id in &self.purges {
+        for id in self.purges.iter().chain(&self.removals) {
             document(id)?;
             purged.insert(id);
         }
@@ -244,7 +249,7 @@ impl Commit {
             )?;
             input.streams.insert(&row.stream, 0);
             if purged.contains(&row.stream.document_id) {
-                return Err(invalid("cannot append to a document being purged"));
+                return Err(invalid("cannot append to a document that goes away"));
             }
         }
         Ok(input)

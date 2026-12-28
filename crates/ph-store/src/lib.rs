@@ -223,6 +223,11 @@ pub struct Receipt {
     pub revisions: Vec<u64>,
 }
 
+/// The log has gaps after a purge, and the list of the purged documents says
+/// so. A removal leaves this name there. No document can have it, because an ID
+/// has no control characters.
+pub(crate) const REMOVED: &str = "removed\u{1}";
+
 #[derive(Debug, Clone, Default)]
 pub struct Commit {
     /// Optional database position reserved by a single purge marker.
@@ -235,6 +240,8 @@ pub struct Commit {
     pub forgotten: Vec<(String, String)>,
     pub appends: Vec<Append>,
     pub purges: Vec<String>,
+    /// Documents that leave this store, see [`Commit::remove`].
+    pub removals: Vec<String>,
     pub fences: Vec<Lease>,
 }
 
@@ -285,6 +292,14 @@ impl Commit {
     /// [`Store::purge_rest`].
     pub fn purge(&mut self, document_id: impl Into<String>) -> &mut Self {
         self.purges.push(document_id.into());
+        self
+    }
+    /// Remove history across all branches, like [`Commit::purge`], but the ID
+    /// can come back: the document lives in another store now. Then call
+    /// [`Store::purge_rest`]. Only when [`Store::is_purge_done`] says so, this
+    /// store can take operations of the document again.
+    pub fn remove(&mut self, document_id: impl Into<String>) -> &mut Self {
+        self.removals.push(document_id.into());
         self
     }
     /// There is no retained payload event at this position. The signed

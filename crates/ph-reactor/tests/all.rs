@@ -14,6 +14,7 @@ mod imports;
 mod keyframes;
 mod late;
 mod links;
+mod moves;
 mod pages;
 mod protocol;
 mod reactor;

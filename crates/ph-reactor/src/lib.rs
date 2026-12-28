@@ -47,6 +47,8 @@ mod members;
 mod pages;
 pub use pages::Window;
 mod last_used;
+mod moves;
+pub use moves::{Entering, Part, Sent, Taken, moving};
 mod news;
 mod paging;
 mod takeover;
@@ -333,6 +335,8 @@ struct Inner {
     group_home: std::sync::OnceLock<Arc<dyn GroupHome>>,
     /// The servers that have the other documents.
     reserve: std::sync::OnceLock<Arc<dyn Reserve>>,
+    /// The documents that move to one of them.
+    doors: Arc<moves::Doors>,
     /// One at a time applies what other processes did to the parents.
     following: tokio::sync::Mutex<()>,
     read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
@@ -427,6 +431,7 @@ impl Builder {
                 ownerless: Default::default(),
                 group_home: Default::default(),
                 reserve: Default::default(),
+                doors: Default::default(),
                 following: Default::default(),
                 parents: Default::default(),
                 read_only: Default::default(),

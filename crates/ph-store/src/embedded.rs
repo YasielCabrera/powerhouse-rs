@@ -285,7 +285,7 @@ impl<S: Sql> EmbeddedStore<S> {
             let Some(export) = export.upgrade() else {
                 return false;
             };
-            lock(&export).note(&names, &batch.purges);
+            lock(&export).note(&names, &batch.fenced());
             true
         });
     }
@@ -549,7 +549,7 @@ impl<S: Sql> Store for EmbeddedStore<S> {
         self.note(&batch);
         let moved = batch.moves()?;
         let receipt = self.transaction(|| {
-            if !batch.purges.is_empty() {
+            if !(batch.purges.is_empty() && batch.removals.is_empty()) {
                 self.old.forget();
             }
             at_once(async {

@@ -22,6 +22,7 @@ ph-history = { path = "../ph-history" }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
+serde_json_canonicalizer.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 ph-rt = { path = "../ph-rt" }

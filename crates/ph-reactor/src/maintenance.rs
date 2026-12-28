@@ -25,9 +25,9 @@ use std::collections::BTreeSet;
 
 /// A read view that a commit replaces. Both documents come without links.
 pub(crate) struct Publication {
-    previous: Option<Document>,
-    document: Document,
-    edges: ChangedEdges,
+    pub previous: Option<Document>,
+    pub document: Document,
+    pub edges: ChangedEdges,
 }
 impl Publication {
     /// The events for the subscribers. `edges` says which links started and
