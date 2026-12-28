@@ -1,8 +1,8 @@
 //! Permanent erasure is a privileged operation. A signed main/document
 //! marker replaces the log on every branch, including on a cold replica.
 use crate::{
-    ACCOUNTS, ADMISSIONS, Action, DocumentKey, Event, HEAD, HELD, INPUT, JOB, Job, MAX_TRIES,
-    Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW,
+    ACCOUNTS, ADMISSIONS, Action, DocumentKey, Event, HEAD, HELD, INPUT, JOB, Job, JobStatus,
+    MAX_TRIES, Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW,
     admission::Input,
     check_signature, conflict,
     execution::{DISPATCH, Dispatch},
@@ -288,11 +288,23 @@ impl Reactor {
         // on ADMISSIONS and new jobs cannot appear after a successful erase.
         self.settle_held().await?;
         let doomed = self.held_dependents(id).await?;
-        while self.search_page(id, admission.revision).await? {}
-        let mut jobs = self.found_receipts(id);
-        jobs.extend(doomed.iter().cloned());
-        self.check_waiting(id, &jobs, &doomed).await?;
-        let mut receipts = self.receipts(&jobs, &doomed).await?;
+        let Search {
+            mut found,
+            mut open,
+            ..
+        } = loop {
+            if let Some(search) = self.search_page(id, admission.revision).await? {
+                break search;
+            }
+        };
+        found.extend(doomed.iter().cloned());
+        self.ended(id, &mut found, &mut open).await?;
+        self.check_waiting(id, &found, &doomed).await?;
+        // What ended during the check was not among them.
+        if self.ended(id, &mut found, &mut open).await? {
+            self.check_waiting(id, &found, &doomed).await?;
+        }
+        let (mut receipts, last) = self.receipts(&found, &doomed).await?;
         let local = from_peer.is_none();
         let mut kind = None;
         let mut count = 0u64;
@@ -405,6 +417,7 @@ impl Reactor {
             self.forget_receipts(some, &mut batch).await?;
             self.store().commit(batch).await?;
         }
+        receipts.extend(last);
         self.forget_receipts(receipts, &mut batch).await?;
         let head = self.store().head().await?;
         record.ordinal = head.checked_add(1).context("ordinal overflow")?;
@@ -427,44 +440,68 @@ impl Reactor {
     /// too, so this is for a host whose passes are short. False if none are left.
     pub async fn search_receipts(&self, id: &str) -> Result<bool> {
         if self.store().is_purged(id).await? {
+            self.searches().remove(id);
             return Ok(false);
         }
         let admission = self.store().get(ADMISSIONS, id).await?.revision;
-        self.search_page(id, admission).await
+        Ok(self.search_page(id, admission).await?.is_none())
     }
-    async fn search_page(&self, id: &str, admission: u64) -> Result<bool> {
+    /// The complete search, or nothing if a page is left. Two erasures of one
+    /// document can share a search, and each page counts once.
+    async fn search_page(&self, id: &str, admission: u64) -> Result<Option<Search>> {
         let from = {
             let mut searches = self.searches();
             let search = searches
                 .entry(id.to_owned())
                 .or_insert_with(|| Search::new(admission));
             search.follow(admission);
-            search.after.clone()
+            match &search.after {
+                Some(from) => from.clone(),
+                None => return Ok(Some(search.clone())),
+            }
         };
-        let Some(from) = from else { return Ok(false) };
         let page = self.store().scan(JOB, "", Some(&from), RECEIPTS);
         let page = page.await?;
         let last = page.last().map(|row| row.key.clone());
         let next = last.clone().filter(|_| page.len() == RECEIPTS as usize);
-        let mine = page.into_iter().filter(|row| concerns(&row.value, id));
-        let mine: Vec<_> = mine.map(|row| row.key).collect();
-        let more = next.is_some();
         let mut searches = self.searches();
-        // Another call can have looked at the same page.
         if let Some(search) = searches.get_mut(id)
-            && search.admission == admission
             && search.after.as_ref() == Some(&from)
         {
-            search.found.extend(mine);
+            for row in page {
+                if concerns(&row.value, id) {
+                    search.found.insert(row.key);
+                } else if !finished(&row.value) {
+                    search.open.insert(row.key);
+                }
+            }
             search.last = last.unwrap_or(from);
             search.after = next;
         }
-        Ok(more)
+        Ok(None)
     }
-    fn found_receipts(&self, id: &str) -> BTreeSet<String> {
-        let searches = self.searches();
-        let found = searches.get(id).map(|search| search.found.clone());
-        found.unwrap_or_default()
+    /// A job names the other documents that it wrote to only at its end. Look
+    /// again at those that were not finished. True if one was for the document.
+    async fn ended(
+        &self,
+        id: &str,
+        found: &mut BTreeSet<String>,
+        open: &mut BTreeSet<String>,
+    ) -> Result<bool> {
+        let before = found.len();
+        let ids: Vec<_> = open.iter().cloned().collect();
+        for ids in ids.chunks(RECEIPTS as usize) {
+            let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+            for row in self.store().lookup(JOB, &ids).await? {
+                if finished(&row.value) {
+                    open.remove(&row.key);
+                    if concerns(&row.value, id) {
+                        found.insert(row.key);
+                    }
+                }
+            }
+        }
+        Ok(found.len() > before)
     }
     /// Refuse an erasure while a write waits that needs the document or one of
     /// these jobs.
@@ -497,12 +534,14 @@ impl Reactor {
             }
         }
     }
+    /// The receipts that nobody needs any more, and those that must go together
+    /// with the document: of a held job, and of a write that is not visible yet.
     async fn receipts(
         &self,
         jobs: &BTreeSet<String>,
         doomed: &BTreeSet<String>,
-    ) -> Result<Vec<Receipt>> {
-        let mut receipts = vec![];
+    ) -> Result<(Vec<Receipt>, Vec<Receipt>)> {
+        let (mut done, mut last) = (vec![], vec![]);
         let ids: Vec<_> = jobs.iter().map(String::as_str).collect();
         for ids in ids.chunks(RECEIPTS as usize) {
             for row in self.store().lookup(JOB, ids).await? {
@@ -513,6 +552,12 @@ impl Reactor {
                     "PurgeBusyError: pending writes"
                 );
                 let shared = job.meta.batch_job_ids.is_empty();
+                let settled = matches!(job.status, JobStatus::ReadReady | JobStatus::Failed);
+                let receipts = if settled && !held {
+                    &mut done
+                } else {
+                    &mut last
+                };
                 receipts.push(Receipt {
                     id: row.key,
                     revision: row.revision,
@@ -521,7 +566,7 @@ impl Reactor {
                 });
             }
         }
-        Ok(receipts)
+        Ok((done, last))
     }
     async fn forget_receipts(&self, receipts: Vec<Receipt>, batch: &mut Commit) -> Result<()> {
         let mut releases = BTreeMap::<String, usize>::new();
@@ -569,9 +614,14 @@ fn concerns(job: &Value, id: &str) -> bool {
     job["documentId"] == id || places.any(|place| place["documentId"] == id)
 }
 
+fn finished(job: &Value) -> bool {
+    JobStatus::deserialize(&job["status"]).is_ok_and(JobStatus::finished)
+}
+
 /// How far an erasure looked for the receipts of its document. Nothing names
 /// them by document, because each edit would pay for that with one more row. So
 /// the erasure looks at all of them and keeps only the IDs of its own.
+#[derive(Clone)]
 pub(crate) struct Search {
     /// The revision of the document's record in `ADMISSIONS`, which each new job
     /// changes. Zero means that it never had a job.
@@ -580,6 +630,8 @@ pub(crate) struct Search {
     after: Option<String>,
     last: String,
     found: BTreeSet<String>,
+    /// The jobs of other documents that were not finished.
+    open: BTreeSet<String>,
 }
 impl Search {
     fn new(admission: u64) -> Self {
@@ -588,12 +640,14 @@ impl Search {
             after: (admission > 0).then(String::new),
             last: String::new(),
             found: BTreeSet::new(),
+            open: BTreeSet::new(),
         }
     }
     /// The document had a new job since. Job IDs sort by admission, so look
     /// again only at the last hour, in case that the clocks differ.
     fn follow(&mut self, admission: u64) {
-        if self.admission == admission {
+        // Another erasure of the document can know of a later one.
+        if self.admission >= admission {
             return;
         }
         self.admission = admission;
