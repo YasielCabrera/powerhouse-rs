@@ -17,8 +17,18 @@ const MAX_TOKENS: usize = 1_000_000;
 
 /// Parse a query once for all its readers.
 pub(crate) fn parse(request: &mut Request) -> ServerResult<&ExecutableDocument> {
+    if has_only_hash(request) {
+        // Apollo clients know these words, and send the text from then on.
+        let code = "PERSISTED_QUERY_NOT_SUPPORTED";
+        return Err(refusal("PersistedQueryNotSupported", code, None));
+    }
     admit(&request.query)?;
     aside(|| request.parsed_query()).map_err(|error| coded(error, PARSE_FAILED))
+}
+/// Whether the client sent the hash of a persisted query without its text. The
+/// server keeps no queries.
+pub(crate) fn has_only_hash(request: &Request) -> bool {
+    request.query.is_empty() && request.extensions.contains_key("persistedQuery")
 }
 /// Parse a query that is not a request of a client yet.
 pub fn parse_query(query: &str) -> ServerResult<ExecutableDocument> {

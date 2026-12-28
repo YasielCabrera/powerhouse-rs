@@ -489,7 +489,8 @@ async fn query(
             v.split(',')
                 .any(|part| part.trim().starts_with("text/html"))
         });
-    if server.is_none() && (browser || !raw.split('&').any(|p| p.starts_with("query="))) {
+    let asks = |part: &str| part.starts_with("query=") || part.starts_with("extensions=");
+    if server.is_none() && (browser || !raw.split('&').any(asks)) {
         if route.is_empty() {
             return render(&api.host.prefix, "");
         }
@@ -501,6 +502,12 @@ async fn query(
     let Ok(mut request) = async_graphql::http::parse_query_string(&raw) else {
         return no_query();
     };
+    if has_only_hash(&request) {
+        return match server {
+            Some(server) => stream(api, route, client, server, headers, None, request).await,
+            None => execute(api, route, client, headers, None, request).await,
+        };
+    }
     if request.query.is_empty() {
         return no_query();
     }
