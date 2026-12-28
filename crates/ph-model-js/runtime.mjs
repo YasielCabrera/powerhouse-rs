@@ -280,8 +280,6 @@ export function codeFirstRuntime(runtime, modelPackageScalars) {
     const action = actionOf(request.action);
     const document = {
       ...template,
-      header: { ...template.header, ...context?.header },
-      initialState: { ...template.initialState, ...context?.initialState },
       state: {
         ...template.state,
         ...context?.state,
@@ -299,7 +297,6 @@ export function codeFirstRuntime(runtime, modelPackageScalars) {
       index: 0,
       hash: "",
       skip: 0,
-      ...context?.operation,
       action,
     };
     const dispatches = [];

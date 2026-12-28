@@ -98,9 +98,8 @@ impl Driver {
                     .ok_or_else(|| invalid("missing action scope"))?;
                 let i = self.index;
                 self.index = i.checked_add(1).ok_or_else(|| invalid("too many cases"))?;
-                let context = json!({"header":{"id":"case","documentType":id,"branch":"main"},
-                    "state":{"global":self.global,"local":self.local,"document":{"version":self.version}},
-                    "initialState":self.initial,"operation":{"index":i}});
+                let context = json!({"state":{"global":self.global,"local":self.local,
+                    "document":{"version":self.version}}});
                 let draft = match scope {
                     "global" => &mut self.global,
                     "local" => &mut self.local,

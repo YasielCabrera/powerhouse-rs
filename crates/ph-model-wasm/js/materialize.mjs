@@ -232,7 +232,6 @@ export function materializeHostModels(
                       index,
                       state,
                       action: { ...ctx.action, input },
-                      context: {},
                     },
                     errors,
                   );

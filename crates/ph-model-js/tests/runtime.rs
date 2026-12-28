@@ -41,7 +41,7 @@ fn a_call_has_the_state_once() {
             "local":{},"document":{"version":1},"auth":{}})
     };
     let state = state(&"x".repeat(600 * 1024));
-    let context = json!({"header":{"id":"doc","name":"Plan"},"state":state,"initialState":{}});
+    let context = json!({"state":state});
     let action = json!({"id":"op","scope":"global","type":"RENAME_SPRINT","input":{"name":"Next"}});
     // The answer has the state too, so a call with two copies is the largest.
     let options = NodeOptions {

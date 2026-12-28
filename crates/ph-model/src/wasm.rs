@@ -77,7 +77,7 @@ fn invoke(models: &[Model], request: &Value) -> Result<Value> {
             Ok(Value::Bool(model.accepts_scalar(name, &request["value"])?))
         }
         Some("reduce") => {
-            let next = model.reduce(&request["state"], &request["action"], &request["context"])?;
+            let next = model.reduce(&request["state"], &request["action"], &Value::Null)?;
             Ok(json!(next))
         }
         Some("upgrade") => {

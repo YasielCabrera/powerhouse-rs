@@ -188,18 +188,12 @@ function compareText(next, base) {
 }
 
 /** Rebuild what a server on the same computer sends for one action. */
-function requestOf(step, actions, header, find) {
-  const { method, index, rest, operation, state } = step;
+function requestOf(step, actions, find) {
+  const { method, index, state, scopes } = step;
   if (method !== "reduce") return step;
-  const context = { ...rest };
-  if (header) context.header = { ...header };
-  if (operation) context.operation = operation;
-  if (step.scopes) {
-    context.state = {};
-    for (const [scope, place] of Object.entries(step.scopes))
-      set(context.state, scope, find(place));
-  }
-  if (step.initial !== undefined) context.initialState = find(step.initial);
+  const context = { state: {} };
+  for (const [scope, place] of Object.entries(scopes))
+    set(context.state, scope, find(place));
   // The reducer can put a part of it into the state.
   const action = structuredClone(actions[step.action]);
   return { method, index, action, state: find(state), context };
@@ -215,7 +209,6 @@ export function chain(
   // Zero and more is a value of the message, and less is the state after a step.
   const find = (place) => (place < 0 ? results[-1 - place] : values[place]);
   const until = performance.now() + milliseconds;
-  let header;
   const answer = (n, make) => {
     let line;
     try {
@@ -228,14 +221,9 @@ export function chain(
   };
   for (const [n, step] of steps.entries()) {
     if (n && performance.now() > until) break;
-    if (step.header) {
-      header = { ...header, ...step.header };
-      for (const name of step.gone ?? []) delete header[name];
-      header = sorted(header);
-    }
     if (step.method === "reduce") results[n] = find(step.state);
     answer(n, () => {
-      const request = requestOf(step, actions, step.header && header, find);
+      const request = requestOf(step, actions, find);
       const value = call(request);
       if (step.method !== "reduce") return { value };
       const { state, dispatches } = value;

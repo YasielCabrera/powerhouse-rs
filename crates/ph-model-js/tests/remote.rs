@@ -110,11 +110,7 @@ fn job(model: &Model, first: &Value, rows: &[(String, Value)]) -> Result<Vec<Val
         let id = format!("op-{at}");
         let action =
             json!({"id":id,"scope":"global","type":kind,"input":input,"timestampUtcMs":"0"});
-        let header = json!({"id":"d","lastModifiedAtUtcIso":at,"name":if at % 5 == 0 {json!("n")} else {json!(null)}});
-        let context = json!({
-            "header":header,"state":state,"initialState":{"global":first},
-            "operation":{"index":at,"action":action}
-        });
+        let context = json!({"state":state});
         let error = match model.reduce(&state["global"], &action, &context) {
             Ok(next) => {
                 state["global"] = next.state;
