@@ -4,6 +4,7 @@ mod drives;
 #[path = "common/every.rs"]
 mod every;
 mod idle;
+mod moves;
 mod revisions;
 mod upgrade;
 #[path = "../../ph-store/tests/common/watched.rs"]

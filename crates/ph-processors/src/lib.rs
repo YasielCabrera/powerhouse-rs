@@ -14,6 +14,8 @@ mod handover;
 pub use handover::{Handover, Installation, Succession};
 mod inspection;
 pub use inspection::inspect_processors;
+mod moves;
+pub use moves::{Arrival, DrivePlace};
 mod priority;
 mod processor;
 mod projection;
