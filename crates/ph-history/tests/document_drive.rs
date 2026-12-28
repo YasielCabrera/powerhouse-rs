@@ -1,6 +1,6 @@
 //! The rows, states and errors of a real TypeScript Reactor. Record them again
 //! with `node interop/drive-cases.mjs --record`.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ph_drive::document_drive;
 use ph_history::{Checkpoint, Creation, Evidence, History, Projection, Replay};
 use ph_model::{Model, ModelError, Registry, Value, json};
@@ -258,6 +258,53 @@ fn nodes_apart_from_the_state_give_the_same_drive() -> Result<()> {
     }
     println!("{appended} appended, {undone} undone, {errors} errors, {refused} refused");
     assert!(appended > 150 && undone > 25 && errors > 100 && refused > 10);
+    Ok(())
+}
+
+/// A write needs the hash of the state, which covers all nodes. Everything
+/// else that it hashes is as small as in an empty drive.
+#[cfg(debug_assertions)]
+#[test]
+fn a_write_to_a_large_drive_hashes_its_nodes_once() -> Result<()> {
+    let models = registry(document_drive::model()?)?;
+    let hashed = |files: usize| {
+        let creator = Identity::ephemeral();
+        let model = document_drive::model()?;
+        let mut state = Creation::shared_snapshot(&model);
+        state[LOCAL] = model.initial(LOCAL).clone();
+        let file = |n| {
+            let id = format!("file-{n:05}");
+            json!({"id":id,"name":id,"kind":"file","documentType":"lab/sprint","parentFolder":null})
+        };
+        state[GLOBAL]["nodes"] = (0..files).map(file).collect();
+        let options = Creation {
+            initial_state: Some(state),
+            ..Default::default()
+        };
+        let created = options.prepare(&model, &creator)?;
+        let start = parse_millis(&created.actions[0].timestamp_utc_ms)?;
+        let (mut history, evidence) = (History::default(), Evidence::default());
+        for row in history.plan(&created.key, created.actions, 128)?.rows {
+            history.push(row)?;
+        }
+        let replay = Replay::new(&models);
+        let drive = replay.derive_apart(&created.key, &history, &evidence)?;
+        let known = Checkpoint::from_projection(&drive, Default::default(), evidence.marks())?;
+        let known = known.context("no checkpoint")?;
+        let mut add = Action::new("ADD_FILE", file(files));
+        add.timestamp_utc_ms = millis_iso(start + 1000)?;
+        ph_wire::take_hashed();
+        let next = replay.append_new(&known, &drive.document, &drive.targets, &[add], &evidence)?;
+        let hashed = ph_wire::take_hashed();
+        let document = next.context("no append")?.projection.document.joined()?;
+        let state = &document.state[GLOBAL];
+        assert_eq!(state["nodes"].as_array().map(Vec::len), Some(files + 1));
+        anyhow::Ok((hashed, state.to_string().len()))
+    };
+    let ((few, small), (many, large)) = (hashed(0)?, hashed(1000)?);
+    let more = (many - few).abs_diff(large - small);
+    // Only the digits of a revision can differ.
+    assert!(more < 100, "{few} to {many} bytes for {small} to {large}");
     Ok(())
 }
 
