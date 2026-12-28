@@ -2437,6 +2437,8 @@ Pieces, and the token requests of [connection documents](#sign-in-with-oauth2), 
 A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph, which needs `WRITE` for the workflow. It stays the same across restarts.
 
 ### Workflows with a schedule
+As in TypeScript, a piece also cannot listen for connections, use UDP or call the resolver functions of `node:dns`, such as `resolve4`. It gets an `EgressDeniedError`. `fetch`, `node:http` and `dns.lookup` work.
+
 
 A `schedule` trigger needs a `mode`. Everything that TypeScript refuses is refused with the same text, with one exception: a `cron` without a `mode` still runs, as in earlier versions, and the log has a warning.
 

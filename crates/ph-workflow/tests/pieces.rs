@@ -1,7 +1,7 @@
 //! The host side of the piece context, with a fixture piece in a real worker.
 use crate::{places::on_each_host, support};
 use anyhow::{Context, Result};
-use ph_extensions::{NodeOptions, PackageEntry};
+use ph_extensions::{Node, NodeOptions, PackageEntry, PieceCall};
 use ph_store::Store;
 use ph_workflow::{pieces::Access, *};
 use std::{
@@ -333,17 +333,20 @@ async fn files_stay_with_their_run(place: Place) -> Result<()> {
     assert!(run.error.context("read")?.contains("may not read"));
     Ok(())
 }
-/// The test of the Worker does this for an isolate.
-#[tokio::test]
-async fn a_private_address_is_refused() -> Result<()> {
-    // Fetch refuses some ports up to 10080 by itself. Windows can assign them.
-    let (listener, address) = loop {
+/// Fetch refuses some ports up to 10080 by itself. Windows can assign them.
+async fn listener() -> Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+    loop {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         if address.port() > 10080 {
-            break (listener, address);
+            return Ok((listener, address));
         }
-    };
+    }
+}
+/// The test of the Worker does this for an isolate.
+#[tokio::test]
+async fn a_private_address_is_refused() -> Result<()> {
+    let (listener, address) = listener().await?;
     let engine = builder(Place::Node, memory())
         .await?
         .workflow(flow(
@@ -369,6 +372,36 @@ async fn a_private_address_is_refused() -> Result<()> {
 }
 
 async fn polled_items_start_once_and_a_failed_poll_keeps_its_place(place: Place) -> Result<()> {
+/// The answer of the DNS server in the piece says that a query left it.
+#[tokio::test]
+async fn a_piece_has_only_the_network_of_its_requests() -> Result<()> {
+    let (listener, address) = listener().await?;
+    let site = axum::Router::new().route("/", axum::routing::get(|| async { "here" }));
+    let site = tokio::spawn(async move { axum::serve(listener, site).await });
+    let package = json!({"name":PIECE,"version":"1","allowAddresses":["127.0.0.1"]});
+    for (guard, others) in [(true, "EgressDeniedError"), (false, "works")] {
+        let (entry, options, _) = entry(Place::Node, "piece.mjs", package.clone())?;
+        // The server turns it off only where the platform has its own.
+        let entry = entry.option("guardNetwork", json!(guard));
+        let node = Node::open(entry, options).await?;
+        let input = json!({"url":format!("http://{address}")});
+        let call = PieceCall {
+            arguments: json!({"task":"run","kind":"action","name":"network",
+                "context":{"version":"1","propsValue":input}}),
+            ..Default::default()
+        };
+        let reply = node.piece(call).await?;
+        node.close().await?;
+        assert_eq!(
+            reply["value"],
+            json!({"named":true,"fetch":200,"listen":others,"bind":others,"send":others,
+                "resolve4":others,"reverse":others,"resolver":others,"promised":others}),
+            "guard: {guard}, {reply}"
+        );
+    }
+    site.abort();
+    Ok(())
+}
     let store = memory();
     let build = |crash: Value| {
         let store = store.clone();
