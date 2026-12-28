@@ -289,6 +289,13 @@ The [threat model](threat-model.md) says what each caller, peer and package can 
 
 For a self-hosted development authority, set `node.renownDirectory` to an object such as `{"chainId":1,"accounts":["<wallet address>"]}`. Choose a concrete list of accounts allowed to enroll with wallet proofs. A remote Renown authority and this local mode are mutually exclusive. When requiring a caller for all other routes, an enrollment client without an existing credential needs the exact exemption `authorization.requireAuthenticatedCallerExemptPaths: ["/graphql/renown"]`. Issuance and revocation still require proof. Inspect [the directory](../crates/ph-identity/src/directory.rs) and [the SDK rehearsal](../interop/renown-directory.mjs) before deploying. Never use a development seed or example wallet for a live account.
 
+The directory cleans itself up with each sign-in, so expired credentials do not fill it:
+
+- An expired credential goes when its app key gets a new one, or when space is needed. The last credential of a key stays as long as there is space. It proves the account of operations that the key signed and that arrive later.
+- A revoked credential stays until it expires, and for 30 days more unless space is needed. The same credential cannot be stored again.
+- The active credentials of one account can use 2 MiB, which is enough for about 800. After that a new sign-in of this account gets the error `FORBIDDEN` until one of them expires or is revoked. All apps that are signed in stay signed in. A script that runs often can keep its app key and its credential, or sign in for a shorter time. Revoked credentials that are not expired can use another 2 MiB.
+- With the identity in a file, the credentials, the profiles and the grants share 16 MiB. An account can use at most half of what the profiles, the grants and the other accounts leave. If that is not enough, a new sign-in fails with `StoreFullError`, and all apps that are signed in stay signed in. Then [move the identity into the store](#keep-the-identity-in-the-store), which has no such limit. A profile image can have 256 KiB, so do this early for more than about 30 accounts with images.
+
 ### Run a private server on your own computer
 
 Two settings of the `authorization` section help a server that only you can reach. **Both are off by default, and the server refuses to start with one of them unless it listens on a loopback address.**

@@ -80,6 +80,16 @@ pub enum IdentityError {
     Audience,
     #[error("no active credential for this identity")]
     NotAdmitted,
+    /// An account has too many credentials in the directory of the server.
+    #[error(
+        "this account has too many credentials that are not expired. The apps that are signed in stay signed in. Revoke a credential that you do not need or wait until one expires, and sign in less often or for a shorter time"
+    )]
+    TooManyCredentials,
+    /// The file of the directory has no space for one more credential.
+    #[error(
+        "this server has no space for another sign-in, because the credentials and profiles of its users fill their file. The apps that are signed in stay signed in. The operator of the server can set node.identityStore to store, or ask the users for smaller profile images"
+    )]
+    DirectoryFull,
     #[error("credential proof does not bind this app to this account")]
     Proof,
     #[error("invalid delegated action")]

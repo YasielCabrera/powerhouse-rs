@@ -162,6 +162,71 @@ pub(crate) mod store {
     };
     use zeroize::Zeroizing;
 
+    /// What tells one state of a file from another: which file it is, its size
+    /// and its times.
+    pub(crate) type Version = [u64; 7];
+    /// How many seconds a file must be unchanged before its version counts.
+    #[cfg(any(unix, windows))]
+    const STILL: i64 = 2;
+
+    /// A file before its content is read.
+    pub(crate) struct Found {
+        file: File,
+        /// Any later change gives another version. There is none for a file
+        /// that changed just now, because the next change could have the same
+        /// time and even the same number of the file. There is also none where
+        /// the file system does not say enough.
+        pub version: Option<Version>,
+    }
+    impl Found {
+        pub fn read(self, max_bytes: u64) -> Result<Zeroizing<Vec<u8>>> {
+            let size = self.file.metadata()?.len();
+            if size > max_bytes {
+                return Err(IdentityError::Unavailable);
+            }
+            let mut bytes = Zeroizing::new(Vec::with_capacity(size as usize + 1));
+            self.file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(IdentityError::Unavailable);
+            }
+            Ok(bytes)
+        }
+    }
+
+    /// `changed` is the time of the last change in seconds since 1970.
+    #[cfg(any(unix, windows))]
+    fn is_still(changed: i64) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        // Both are whole seconds, so a difference of 3 is more than 2 seconds.
+        now.is_ok_and(|now| now.as_secs() as i64 - changed > STILL)
+    }
+    #[cfg(unix)]
+    fn version(file: &File) -> Option<Version> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().ok()?;
+        // Unlike the time of the content, a program cannot set this one.
+        is_still(meta.ctime()).then(|| {
+            [
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.mtime() as u64,
+                meta.mtime_nsec() as u64,
+                meta.ctime() as u64,
+                meta.ctime_nsec() as u64,
+            ]
+        })
+    }
+    #[cfg(windows)]
+    fn version(file: &File) -> Option<Version> {
+        let (version, changed) = crate::acl::version(file)?;
+        is_still(changed).then_some(version)
+    }
+    #[cfg(not(any(unix, windows)))]
+    fn version(_: &File) -> Option<Version> {
+        None
+    }
+
     /// Serialize read-modify-write cycles using a stable sibling lock. Replacing
     /// the contents atomically leaves the lock inode untouched.
     pub struct LockedFile<'a> {
@@ -182,21 +247,19 @@ pub(crate) mod store {
         }
 
         pub fn read(&self, max_bytes: u64) -> Result<Option<Zeroizing<Vec<u8>>>> {
-            let file = match open(self.path, false) {
-                Ok(file) => file,
-                Err(IdentityError::Io(e)) if e.kind() == ErrorKind::NotFound => return Ok(None),
-                Err(other) => return Err(other),
-            };
-            let size = file.metadata()?.len();
-            if size > max_bytes {
-                return Err(IdentityError::Unavailable);
+            self.find()?.map(|found| found.read(max_bytes)).transpose()
+        }
+        /// The file, if it exists. On Windows nobody can replace it before this
+        /// value is gone.
+        pub(crate) fn find(&self) -> Result<Option<Found>> {
+            match open(self.path, false) {
+                Ok(file) => Ok(Some(Found {
+                    version: version(&file),
+                    file,
+                })),
+                Err(IdentityError::Io(e)) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(other) => Err(other),
             }
-            let mut bytes = Zeroizing::new(Vec::with_capacity(size as usize + 1));
-            file.take(max_bytes + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > max_bytes {
-                return Err(IdentityError::Unavailable);
-            }
-            Ok(Some(bytes))
         }
 
         /// Delete the file and keep its lock.

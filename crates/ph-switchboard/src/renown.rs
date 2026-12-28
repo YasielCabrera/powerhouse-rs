@@ -2,7 +2,8 @@
 //! any extra permissions on documents. Those remain with the Reactor.
 use anyhow::{Context, Result, bail, ensure};
 use ph_api::{FieldRequest, RequestContext, Subgraph, async_trait};
-use ph_identity::{Claims, Credentials, ProfileUpdate, RenownAuth, RenownRecord};
+use ph_identity::{Claims, Credentials, IdentityError, ProfileUpdate, RenownAuth, RenownRecord};
+use ph_wire::Fault;
 use serde_json::{Value, json};
 
 pub(crate) struct Directory(pub(crate) Credentials);
@@ -101,7 +102,16 @@ fn answer(
             let obj = proof.as_object_mut().context("invalid credential")?;
             let context = obj.remove("context").context("missing issuer context")?;
             obj.insert("@context".into(), context);
-            Value::String(directory.issue(proof, now.timestamp())?)
+            let issued = directory.issue(proof, now.timestamp());
+            Value::String(issued.map_err(|error| match error {
+                IdentityError::TooManyCredentials => {
+                    anyhow::Error::from(Fault::FORBIDDEN.because(error.to_string()))
+                }
+                IdentityError::DirectoryFull => {
+                    anyhow::Error::from(Fault::STORE_FULL.because(error.to_string()))
+                }
+                error => anyhow::Error::from(error),
+            })?)
         }
         "renown_upsertProfile" => {
             let update = ProfileUpdate {
