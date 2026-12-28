@@ -176,15 +176,15 @@ impl Service {
             "undo" | "redo" => {
                 let key = key(&a[0], &a[2])?;
                 let scope = a[1].as_str().unwrap_or("global");
-                let targets = c.read().undo_group(&key, scope, name == "redo").await?;
-                ensure!(!targets.is_empty(), "NoUndoRedoTargetError");
-                (
-                    key,
-                    targets
-                        .into_iter()
-                        .map(|target| Action::scoped(scope, "RETRACT", json!({"target":target})))
-                        .collect(),
-                )
+                let targets = c.read().targets(&key, scope).await?;
+                // One edit, also of a group. An editor plans the undo of a group.
+                let target = match name {
+                    "undo" => targets.undo_target,
+                    _ => targets.redo_target,
+                };
+                let target = target.context("NoUndoRedoTargetError")?;
+                let retract = Action::scoped(scope, "RETRACT", json!({"target":target}));
+                (key, vec![retract])
             }
             "addRelationship" | "updateRelationship" | "removeRelationship" => {
                 let branch = if name == "removeRelationship" {
