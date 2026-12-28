@@ -337,7 +337,7 @@ impl ph_sdk::reactor::Erasure for Erasures {
     /// and they go with this commit.
     async fn erase(&self, id: &str, branches: &[String], batch: &mut Commit) -> Result<()> {
         let store = self.store.as_ref();
-        for hash in &named_by(store, id, branches).await? {
+        for hash in &named_by(store, id, branches, 0).await? {
             hurry(store, batch, hash).await?;
             let header = store.get(HEADER, hash).await?.value;
             let available = json!(Status::Available);

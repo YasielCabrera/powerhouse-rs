@@ -147,6 +147,60 @@ async fn an_erasure_names_the_files_that_no_other_document_uses() -> Result<()> 
     Ok(())
 }
 
+#[tokio::test]
+async fn an_erasure_keeps_a_file_that_somebody_attaches_now() -> Result<()> {
+    let mut registry = Registry::new();
+    registry.register(ph_examples::files::model()?)?;
+    let client = Client::new(Reactor::memory(registry)?);
+    let service = Service::new(client.clone());
+    let film = hash(b"film");
+    let options = json!(Options::new("film.raw", "video/raw").hash_first(&film, 4));
+    let document = async |name: &str| -> Result<DocumentKey> {
+        let document = client.create_named(ph_examples::files::ID, name).await?;
+        Ok(document.key())
+    };
+    let attach = async |key: &DocumentKey| {
+        let input = json!({"name":"film","attachment":reference(&film)?});
+        client.apply(key, Action::new("ADD_FILE", input)).await?;
+        anyhow::Ok(())
+    };
+    let erase = async |key: &DocumentKey| {
+        client.delete(key, Propagation::Orphan).await?;
+        client.reactor().purge(&key.document_id).await
+    };
+    // The reservation can come before the edit, and the bytes after it.
+    let first = document("First").await?;
+    let reserved = service.attachment("a", "reserve", &options, &[]).await?;
+    attach(&first).await?;
+    service.attachment("a", "send", &reserved, b"film").await?;
+    service.attachment("a", "finish", &reserved, &[]).await?;
+
+    // The worker has the file, so nobody sends it for the second document.
+    let reserved = service.attachment("a", "reserve", &options, &[]).await?;
+    erase(&first).await?;
+    let found = service.erased_files().await?;
+    assert!(found.waits && found.unused.is_empty());
+    service.attachment("a", "finish", &reserved, &[]).await?;
+    // This erasure has no note any more, and a later one does not count either.
+    assert_eq!(service.erased_files().await?, Default::default());
+    let other = document("Other").await?;
+    attach(&other).await?;
+    service.attachment("b", "reserve", &options, &[]).await?;
+    erase(&other).await?;
+    let found = service.erased_files().await?;
+    assert!(found.waits && found.unused.is_empty());
+
+    let second = document("Second").await?;
+    attach(&second).await?;
+    assert_eq!(service.erased_files().await?, Default::default());
+    // The edit came, so the file goes with its last document at once.
+    erase(&second).await?;
+    let found = service.erased_files().await?;
+    assert!(!found.waits);
+    assert_eq!(found.unused, [film]);
+    Ok(())
+}
+
 /// Opens a port on both sides and carries messages until neither has any more.
 async fn link(left: &Service, right: &Service, config: &Value) -> Result<()> {
     let id = &config["id"];

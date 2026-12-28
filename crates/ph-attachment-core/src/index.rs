@@ -591,15 +591,17 @@ impl Files {
     }
 }
 
-/// The files that the history of a document names in these branches.
+/// The files that the history of a document names in these branches, after this
+/// position of the log.
 pub async fn named_by(
     store: &dyn Store,
     id: &str,
     branches: &[String],
+    after: u64,
 ) -> Result<BTreeSet<String>> {
     let mut hashes = BTreeSet::new();
     for branch in branches {
-        let mut after = 0;
+        let mut after = after;
         loop {
             let page = store.document(id, branch, after, PAGE).await?;
             for event in &page {

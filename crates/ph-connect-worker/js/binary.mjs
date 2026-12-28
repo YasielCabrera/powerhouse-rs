@@ -52,7 +52,9 @@ export async function binary(owner, session, msg, signal) {
         () => false,
       ))
     ) {
-      if (await files("stat", item.clientHash)) {
+      // The reservation keeps the file from now on. A search from before it can
+      // still remove the file, so the answer waits for that.
+      if (await files("stat", item.clientHash, { settled: true })) {
         await verify("finish", { reservationId: item.reservationId });
         return {
           error: "AttachmentAlreadyExists",

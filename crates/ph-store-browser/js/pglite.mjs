@@ -343,7 +343,8 @@ export async function attachJournal(
     },
     // The owner fully verifies bytes before insertion. Reads (including
     // metadata) must be made through its document authorization boundary.
-    // `permit` tells whether a file is still wanted when its turn comes.
+    // `permit` tells whether a file is still wanted when its turn comes. With
+    // `settled`, a removal that runs ends before the answer.
     async binary({
       method,
       hash,
@@ -352,6 +353,7 @@ export async function attachJournal(
       signal,
       validUntil,
       permit,
+      settled,
     }) {
       const check = () => {
         signal?.throwIfAborted();
@@ -377,7 +379,10 @@ export async function attachJournal(
         );
         return { held: rows[0].held, bytesHeld: Number(rows[0].bytes) };
       }
-      if (method === "stat") return owned((tx) => found(tx, hash, "header"));
+      if (method === "stat") {
+        const look = () => owned((tx) => found(tx, hash, "header"));
+        return settled ? alone(look) : look();
+      }
       if (method === "get") {
         const file = await owned((tx) => found(tx, hash, "header,content"));
         if (!file || file.content) return file;
