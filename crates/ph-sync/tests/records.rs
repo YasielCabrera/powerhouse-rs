@@ -313,3 +313,58 @@ async fn the_documents_that_a_client_made_stay_out_of_the_record() -> Result<()>
     }
     Ok(())
 }
+
+/// The question comes with the menu for a new document.
+#[tokio::test]
+async fn the_protocols_of_a_new_document_need_only_the_channels_of_its_drive() -> Result<()> {
+    let mut reads = vec![];
+    for others in [10, 1000] {
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let (host, server) = node(store.clone())?;
+        let peer = server.peer(Subject::default());
+        let mut drives = vec![];
+        for name in ["Own", "Other"] {
+            drives.push(host.create_named(ph_examples::DRIVE, name).await?.key());
+        }
+        let file = add(&host, &drives[0], "File").await?;
+        let touch = |id: &str, drive: &DocumentKey, manifest: Value| -> Result<Touch> {
+            Ok(serde_json::from_value(json!({
+                "id": id, "name": id, "collectionId": format!("drive.main.{}", drive.document_id),
+                "filter": {"documentId": [], "scope": [], "branch": "main"},
+                "sinceTimestampUtcMs": "0", "manifest": manifest,
+            }))?)
+        };
+        for n in 0..others {
+            peer.touch(touch(&format!("other-{n}"), &drives[1], Value::Null)?)
+                .await?;
+        }
+        peer.touch(touch("own", &drives[0], json!(server.manifest()))?)
+            .await?;
+        // Channels of an earlier version are not in the list of their drive.
+        let mut batch = Commit::default();
+        for mut entry in store.scan(CHANNEL, "", None, 2000).await? {
+            batch.delete(
+                "sync.drive",
+                format!("{}\n{}", entry.value["drive"].as_str().unwrap(), entry.key),
+            );
+            entry.value.as_object_mut().unwrap().remove("listed");
+            batch.put(CHANNEL, entry.key, entry.value);
+        }
+        store.commit(batch).await?;
+        let view = host.reactor().view(Subject::default());
+        let doc = host.read().require(&file).await?;
+        let ask = async || server.creation_protocols(&view, true, Some(&doc)).await;
+        assert_eq!(ask().await?["base-reducer"], 3);
+        server.recover().await?;
+        assert_eq!(ask().await?["base-reducer"], 3);
+        store.take();
+        assert_eq!(ask().await?["base-reducer"], 3);
+        reads.push(store.take().read);
+        peer.touch(touch("old", &drives[0], Value::Null)?).await?;
+        assert_eq!(ask().await?["base-reducer"], 2);
+        server.remove(ph_sync::Role::Serve, "old").await?;
+        assert_eq!(ask().await?["base-reducer"], 3);
+    }
+    assert_eq!(reads[0], reads[1]);
+    Ok(())
+}

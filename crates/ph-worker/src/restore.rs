@@ -52,6 +52,7 @@ const START: &[&str] = &[
     "runtime.packages",
     "runtime.segments",
     "switchboard.authorization",
+    "sync.drive",
     "sync.manifest",
 ];
 

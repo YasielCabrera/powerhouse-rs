@@ -1,5 +1,6 @@
 use crate::{
     CREATED, Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch, VISIBLE,
+    drives::DRIVES,
     quarantine::{Quarantine, Rejection},
     queue::Queue,
     unconfirmed::Unconfirmed,
@@ -185,6 +186,10 @@ pub struct Channel {
     pub(crate) created: BTreeSet<String>,
     #[serde(default)]
     pub(crate) source: Option<String>,
+    /// The list of the channels of the drive has it. An earlier version leaves
+    /// this out, and then the next save adds the channel again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) listed: bool,
     #[serde(skip)]
     pub(crate) revision: u64,
 }
@@ -342,6 +347,7 @@ impl Channel {
             was_held: BTreeSet::new(),
             created: BTreeSet::new(),
             source: None,
+            listed: false,
             revision: 0,
         })
     }
@@ -482,6 +488,10 @@ impl SyncManager {
         let key = state.storage_key();
         self.save_visible(state, &mut batch)?;
         let created = self.save_created(state, &mut batch);
+        let listed = std::mem::replace(&mut state.listed, true);
+        if !listed {
+            batch.put(DRIVES, state.drive_key(), json!(true));
+        }
         batch
             .guard(STATE, &key, state.revision)
             .put(STATE, &key, state.state());
@@ -490,6 +500,7 @@ impl SyncManager {
             Ok(receipt) => receipt,
             Err(error) => {
                 state.created.extend(created);
+                state.listed = listed;
                 return Err(error.into());
             }
         };
@@ -599,12 +610,13 @@ impl SyncManager {
         channel: Option<&Channel>,
     ) -> Result<()> {
         let key = role.key(id);
+        let mut batch = Commit::default();
         if let Some(channel) = channel {
             self.discard(channel, None).await?;
             self.clear(INBOX, &channel.inbox_prefix(), 8).await?;
             self.clear(CREATED, &channel.created_key(""), 512).await?;
+            batch.delete(DRIVES, channel.drive_key());
         }
-        let mut batch = Commit::default();
         batch
             .guard(STATE, &key, revision)
             .delete(STATE, &key)
@@ -635,17 +647,22 @@ impl SyncManager {
                         .is_some_and(|v| v.contains(&3))
                 })
             };
-            let channels = self.states_where(earlier).await?;
-            if !channels.is_empty() {
-                let mut ids = BTreeSet::from([doc.header.id.clone()]);
+            let id = &doc.header.id;
+            let mut found = self.any_of_drive(id, earlier).await?;
+            if !found {
+                let mut parents = BTreeSet::new();
                 for rel in view.edges(&doc.key(), true, None).await? {
-                    if matches!(rel.relationship_type.as_str(), "child" | ph_drive::CHILD) {
-                        ids.insert(rel.source_id);
+                    let kind = rel.relationship_type.as_str();
+                    if matches!(kind, "child" | ph_drive::CHILD) && rel.source_id != *id {
+                        parents.insert(rel.source_id);
                     }
                 }
-                if channels.iter().any(|ch| ids.contains(&ch.drive)) {
-                    base = 2;
+                for parent in parents {
+                    found = found || self.any_of_drive(&parent, earlier).await?;
                 }
+            }
+            if found {
+                base = 2;
             }
         }
         Ok(json!({"base-reducer":base}))
