@@ -1,6 +1,7 @@
 //! Recoverable bidirectional channels. Outgoing mail references immutable
 //! local events. An incoming page is durably staged before invoking Reactor.
 //! Acknowledgements are advanced only after durable job completion.
+mod drives;
 mod health;
 pub use health::{Health, connection};
 mod inbox;
@@ -38,7 +39,7 @@ pub use state::{Channel, ChannelInfo, DeadLetter, Hold, Progress, Role};
 pub use status::SyncStatus;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak, atomic::AtomicBool};
 pub use tally::Totals;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -136,6 +137,8 @@ pub struct SyncManager {
     locks: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
     known: Arc<std::sync::Mutex<visible::Memory>>,
     tally: Arc<tally::Tally>,
+    /// The store has the list of the channels by their drives.
+    drives: Arc<AtomicBool>,
     forget_after: std::time::Duration,
     health: Arc<std::sync::Mutex<BTreeMap<String, Health>>>,
     sessions: Arc<std::sync::Mutex<BTreeMap<String, requester::Session>>>,
@@ -175,6 +178,7 @@ impl SyncManager {
             locks: Arc::default(),
             known: Arc::default(),
             tally: Arc::default(),
+            drives: Arc::default(),
             forget_after: std::time::Duration::from_secs(600),
             health: Arc::default(),
             sessions: Arc::default(),
@@ -378,8 +382,10 @@ impl SyncManager {
             self.forget_staging().await?;
         }
         let Some(channels) = self.states_page(&mut next, limit).await? else {
+            self.list_drives(None).await?;
             return Ok(None);
         };
+        self.list_drives(Some(&channels)).await?;
         let channels: Vec<_> = channels
             .iter()
             .map(|ch| (ch.storage_key(), ch.role, ch.id.clone(), ch.waits()))

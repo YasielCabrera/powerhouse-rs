@@ -36,6 +36,7 @@ const PROGRAM: &[&str] = &[
     "runtime.objects",
     "runtime.used-models",
     "runtime.workers",
+    "sync.drive",
     "sync.manifest",
 ];
 

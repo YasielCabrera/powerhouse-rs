@@ -143,6 +143,7 @@ const OWN = [
   "runtime.duties",
   "runtime.segments",
   "runtime.used-models",
+  "sync.drive",
   "sync.manifest",
 ];
 /** Everything in an archive that a move must keep. */
