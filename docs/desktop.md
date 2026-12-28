@@ -241,6 +241,8 @@ A document opens with the toolbar of Connect above its editor. An editor of the 
 | The Switchboard sign | Open the document on its server, in the system browser. Like in Connect, it does nothing for a document that is on no server. The address signs you in for ten minutes, so do not share it. A server without `https` works too |
 | The cross            | Go back to the folder, or to the settings if you opened the document from there                                                                                                                                                |
 
+On a Mac, Command+Z undoes and Shift+Command+Z repeats. On Windows and Linux, Ctrl+Z undoes, and Ctrl+Y or Ctrl+Shift+Z repeats. A field for text and an editor of a package get these keys themselves while they have the focus.
+
 The toolbar that an editor of a package brings, `DocumentToolbar` of the design system, does the same things in this window. Its change of the name reaches the drive only if the recipe of the editor has `readDrive: true`. An editor can download only the open document, and it can open a dialog or the browser once in two seconds.
 
 #### Read the revision history

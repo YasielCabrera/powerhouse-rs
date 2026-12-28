@@ -90,6 +90,7 @@ impl Window {
         let shell = &mut self.shell;
         let mut output = self.ctx.run_ui(input, |ui| {
             shell.updates();
+            shell.shortcuts(ui.ctx());
             shell.window(ui);
             shell.above(ui.ctx());
         });
@@ -131,12 +132,15 @@ impl Window {
         widgets
     }
     fn press(&mut self, key: Key) -> Vec<Widget> {
+        self.press_with(Modifiers::NONE, key)
+    }
+    fn press_with(&mut self, modifiers: Modifiers, key: Key) -> Vec<Widget> {
         let event = |pressed| Event::Key {
             key,
             physical_key: None,
             pressed,
             repeat: false,
-            modifiers: Modifiers::NONE,
+            modifiers,
         };
         self.frame(vec![event(true), event(false)]);
         self.frame(vec![])
