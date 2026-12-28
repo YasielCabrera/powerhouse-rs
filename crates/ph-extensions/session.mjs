@@ -7,6 +7,7 @@
 // - `transmit(packet, line)` sends one message to the server.
 // - `platform.opened()` and `platform.settled()` run after the start of a part,
 //   and before the answer of each request.
+// - `platform.heap()` gives the bytes that the code uses, if the place knows.
 import { AsyncLocalStorage } from "node:async_hooks";
 const local = new AsyncLocalStorage();
 const pending = new Map();
@@ -98,7 +99,9 @@ async function drain(id) {
 /** Answer a request once. Its code can use no host service after that. */
 function finish(scope, answer) {
   if (!scope.active) return;
-  send({ id: scope.id, ...answer });
+  // The server ends a process of a piece that keeps too much.
+  const heap = scope.kind === "piece" ? platform.heap?.() : undefined;
+  send({ id: scope.id, heap, ...answer });
   scope.active = false;
   active.delete(scope.id);
   for (const [seq, pc] of pending) if (pc.id === scope.id) pending.delete(seq);

@@ -100,7 +100,7 @@ impl Piece {
 }
 
 /// An isolate for one call. It goes back if the call was answered, and gets no
-/// other call otherwise.
+/// other call otherwise, or when it is worn.
 struct Reserved {
     pool: Arc<Pool>,
     slot: usize,
@@ -111,12 +111,15 @@ impl Drop for Reserved {
     fn drop(&mut self) {
         let running = &self.pool.slots[self.slot];
         let mut state = self.pool.state();
-        if let Some((connection, _)) = &self.held
-            && !connection.idle()
-        {
-            running.renew();
-            connection.end();
-            state.ends = Some(Instant::now() + ENDS);
+        if let Some((connection, _)) = &self.held {
+            let answered = connection.idle();
+            if !answered || connection.worn(&running.options) {
+                running.renew();
+                connection.end();
+            }
+            if !answered {
+                state.ends = Some(Instant::now() + ENDS);
+            }
         }
         state.free.push(self.slot);
     }

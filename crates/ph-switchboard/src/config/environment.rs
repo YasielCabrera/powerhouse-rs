@@ -73,9 +73,8 @@ pub(super) const IGNORED: &[(&[&str], &str)] = &[
             "PH_WORKFLOWS_TRIGGER_SLOTS",
             "PH_WORKFLOWS_ADMIT_MAX_ELU",
             "PH_WORKFLOWS_WORKER_MIN",
-            "PH_WORKFLOWS_WORKER_MAX_REQUESTS",
         ],
-        "each piece package has one worker that serves its calls concurrently. Limit runs with PH_WORKFLOWS_RUNS_IN_FLIGHT",
+        "a piece has a worker for each call that runs. Limit runs with PH_WORKFLOWS_RUNS_IN_FLIGHT",
     ),
     (
         &["PH_WORKFLOWS_SINGLETON_OWNER"],
@@ -281,6 +280,9 @@ fn workflow_limits(limits: &mut ph_workflow::Limits, read: Read<'_>) -> Result<(
     }
     if let Some(mb) = positive(read, "PH_WORKFLOWS_WORKER_MEMORY_MB")? {
         limits.worker_memory_mb = Some(mb.try_into()?);
+    }
+    if let Some(count) = positive(read, "PH_WORKFLOWS_WORKER_MAX_REQUESTS")? {
+        limits.worker_max_requests = count.try_into()?;
     }
     if let Some(list) = read("PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES") {
         limits.allow_addresses = items(&list);

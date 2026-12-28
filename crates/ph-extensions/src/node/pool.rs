@@ -134,7 +134,7 @@ pub(super) fn watch(worker: &Arc<Worker>) {
 }
 
 /// A process of a piece for one call. It goes back if the call was answered,
-/// and ends otherwise.
+/// and ends otherwise. It also ends when it is worn.
 pub(super) struct Reserved {
     worker: Arc<Worker>,
     connection: Arc<Connection>,
@@ -150,6 +150,10 @@ impl Drop for Reserved {
         let mut processes = pool.lock();
         if self.worker.closing.is_cancelled() || !self.connection.idle() {
             processes.ending.push(self.connection.end());
+            return;
+        }
+        // Without its last handle, a process ends.
+        if self.connection.worn(&self.worker.options) {
             return;
         }
         processes.idle.push(Resting {

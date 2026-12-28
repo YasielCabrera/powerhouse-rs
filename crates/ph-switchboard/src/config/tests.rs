@@ -438,6 +438,7 @@ fn every_typescript_variable_is_mapped_refused_or_reported() {
         ("PH_WORKFLOWS_RUN_RETENTION_DAYS", "5", vec![]),
         ("PH_WORKFLOWS_WEBHOOK_RECONCILE_MS", "5000", vec![]),
         ("PH_WORKFLOWS_WEBHOOK_TIMEOUT_MS", "5000", vec![]),
+        ("PH_WORKFLOWS_WORKER_MAX_REQUESTS", "500", vec![]),
         ("PH_WORKFLOWS_WORKER_MEMORY_MB", "500", vec![]),
         ("PORT", "5", vec![]),
         ("PUBLIC_URL", "a.example.test", vec![]),

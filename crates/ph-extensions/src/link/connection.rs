@@ -12,6 +12,7 @@ use ph_rt::time::Instant;
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
 /// The requests of open subscriptions. The server limits the subscriptions,
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 /// and they must not take the places of other calls while they wait.
 const STREAM_METHODS: [&str; 7] = [
     "subscribe",
@@ -51,6 +52,10 @@ pub(crate) struct Connection {
 }
 struct Reply<'a> {
     transport: &'a Connection,
+    /// The bytes that its code used after its last answer, if the place knows.
+    heap: AtomicU64,
+    /// How often it was given back to the pool of its piece.
+    served: AtomicU32,
     id: u64,
     rx: mpsc::UnboundedReceiver<Packet>,
 }
@@ -147,6 +152,8 @@ impl Connection {
             place,
         })
     }
+            heap: AtomicU64::new(0),
+            served: AtomicU32::new(0),
 
     pub(super) fn wire(&self) -> &Wire {
         self.place.wire()
@@ -191,6 +198,14 @@ impl Connection {
     /// End the process now. The token says when it has ended.
     pub(crate) fn end(&self) -> CancellationToken {
         self.wire().stop.cancel();
+    /// Count a call of a piece. Returns whether another process should get the
+    /// next one, as in TypeScript: this one can keep something of each call,
+    /// and would end in the middle of one when its heap is full.
+    pub(crate) fn worn(&self, options: &NodeOptions) -> bool {
+        let served = self.served.fetch_add(1, Ordering::Relaxed) + 1;
+        let heap = u64::from(options.heap_mb) << 20;
+        served >= options.max_requests || self.heap.load(Ordering::Relaxed) > heap / 5 * 4
+    }
         self.wire().ended.clone()
     }
     /// Let the code of this part clean up. The last part ends the process.
@@ -534,6 +549,9 @@ impl Connection {
                         // Trying again would ask for the same answer.
                         return Err(HandlerFailed(e).into());
                     }
+                if let Some(heap) = result["heap"].as_u64() {
+                    self.heap.store(heap, Ordering::Relaxed);
+                }
                     if result["server"] == true {
                         return Err(anyhow::anyhow!(e));
                     }
