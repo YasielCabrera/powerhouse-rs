@@ -32,7 +32,7 @@ pub struct Compaction {
 /// a place in the list of recent documents. All other deleted records keep their
 /// keys, because a guard can still ask for the revision.
 const FORGOTTEN: [&str; 5] = [INPUT, PROJECT, JOB, RECENT, BATCH];
-/// Set when the keys that an earlier version left there are gone.
+/// In how many of them the keys that an earlier version left are gone.
 const SWEPT: &str = "swept";
 
 /// Where [`Reactor::compact_page`] goes on.
@@ -270,9 +270,7 @@ impl Reactor {
     /// call goes on. This is done once for each store.
     pub async fn sweep_page(&self, place: &mut Sweep, rows: u32) -> Result<usize> {
         if !place.started {
-            if self.swept().await? {
-                place.namespace = FORGOTTEN.len();
-            }
+            place.namespace = self.swept().await?;
             place.started = true;
         }
         let Some(&namespace) = FORGOTTEN.get(place.namespace) else {
@@ -290,9 +288,9 @@ impl Reactor {
                     .forget(namespace, key);
             }
             let last = page.next.is_none() && place.namespace + 1 == FORGOTTEN.len();
-            let mark = last && !self.swept().await?;
+            let mark = last && self.swept().await? < FORGOTTEN.len();
             if mark {
-                batch.put(SETTINGS, SWEPT, json!(true));
+                batch.put(SETTINGS, SWEPT, json!(FORGOTTEN.len()));
             }
             if count > 0 || mark {
                 match self.store().commit(batch).await {
@@ -309,8 +307,13 @@ impl Reactor {
         Err(over_limit())
     }
 
-    async fn swept(&self) -> Result<bool> {
-        Ok(self.store().get(SETTINGS, SWEPT).await?.value.is_some())
+    async fn swept(&self) -> Result<usize> {
+        let swept = self.store().get(SETTINGS, SWEPT).await?.value;
+        Ok(swept.map_or(0, |count| {
+            // An earlier version stored `true`, and did not know the last one.
+            let count = count.as_u64().and_then(|count| usize::try_from(count).ok());
+            count.unwrap_or(FORGOTTEN.len() - 1)
+        }))
     }
 
     async fn unfinished_batches(&self) -> Result<BTreeSet<String>> {
