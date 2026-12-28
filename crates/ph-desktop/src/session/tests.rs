@@ -544,6 +544,45 @@ async fn a_result_goes_only_to_the_place_that_it_belongs_to() -> Result<()> {
     ws.close().await
 }
 
+/// A drop puts each of its files into the drive on its own.
+#[tokio::test]
+async fn a_dropped_file_costs_the_same_in_a_large_drive() -> Result<()> {
+    use ph_sdk::{Relationship, system_models::DRIVE};
+    let store = crate::watched::Watched::new(Arc::new(ph_store::MemoryStore::default()));
+    let builder = ph_runtime::Builder::new(Config::in_memory()).store(store.clone());
+    let ws = Workspace::open(builder.open().await?).await?;
+    let client = &ws.runtime.client;
+    let mut work = vec![];
+    for files in [0, 5000] {
+        let drive = client.create_named(DRIVE, "Drive").await?.key();
+        let link = |n: usize| {
+            let id = format!("file-{n}");
+            let link = Relationship::new(&drive, &id, ph_drive::CHILD);
+            let link = link.metadata(ph_drive::metadata(ph_examples::SPRINT, Some(&id)));
+            link.action("ADD_RELATIONSHIP")
+        };
+        let links: Vec<_> = (0..files).map(link).collect();
+        for links in links.chunks(500) {
+            let job = client.reactor().submit(&drive, links.to_vec()).await?;
+            job.readable().await?.ensure_applied()?;
+        }
+        let mut dropped = vec![];
+        for n in 0..100 {
+            let name = format!("Plan {n}");
+            dropped.push(client.create_named(ph_examples::SPRINT, &name).await?);
+        }
+        store.take();
+        for document in &dropped {
+            crate::work::place(client, document, &drive, None).await?;
+        }
+        work.push(store.take().read);
+    }
+    // A background task can read a record more or less.
+    let more = work[1].saturating_sub(work[0]);
+    assert!(more < 100, "{work:?} records for 100 files");
+    ws.close().await
+}
+
 /// Another person can delete the drive that is open here.
 #[test]
 fn an_import_works_after_the_open_drive_is_gone() -> Result<()> {
