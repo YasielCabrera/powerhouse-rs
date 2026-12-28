@@ -81,8 +81,8 @@ type Named = BTreeMap<String, usize>;
 
 /// Add an older operation. The hours are in the order from the newest one.
 fn count(hours: &mut Vec<Hour>, named: &mut Named, op: &Operation) {
-    let time = DateTime::parse_from_rfc3339(&op.timestamp_utc_ms);
-    let Ok(time) = time.map(|time| time.with_timezone(&Utc)) else {
+    let time = ph_wire::parse_millis(&op.timestamp_utc_ms).ok();
+    let Some(time) = time.and_then(DateTime::<Utc>::from_timestamp_millis) else {
         return;
     };
     let hour = time.with_minute(0).and_then(|time| time.with_second(0));

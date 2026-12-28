@@ -277,11 +277,11 @@ fn rows_of(key: &DocumentKey, operations: Vec<Operation>) -> Vec<Row> {
     let mut rows = vec![];
     let mut days = BTreeSet::new();
     for op in operations {
-        let time = DateTime::parse_from_rfc3339(&op.timestamp_utc_ms);
-        let time = time.map(|time| time.with_timezone(&Utc));
+        let time = ph_wire::parse_millis(&op.timestamp_utc_ms).ok();
+        let time = time.and_then(DateTime::<Utc>::from_timestamp_millis);
         let format = |to: &str| match &time {
-            Ok(time) => time.format(to).to_string(),
-            Err(_) => op.timestamp_utc_ms.clone(),
+            Some(time) => time.format(to).to_string(),
+            None => op.timestamp_utc_ms.clone(),
         };
         let day = format("%b %d, %Y");
         if days.insert(day.clone()) {
