@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_drive::document_drive::{self, NodeChange};
-use ph_model::{Model, ModelError, Registry};
+use ph_model::{Edit, Model, ModelError, Registry};
 use ph_policy::{Conditions, Groups, PolicyError, Request, Subject, apply_auth, evaluate};
 use ph_wire::Fault;
 use ph_wire::{
@@ -12,7 +12,7 @@ use ph_wire::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// The reason of an operation after the deletion of its document.
 pub const DOCUMENT_DELETED: &str = "document deleted";
@@ -181,22 +181,80 @@ struct Edits<'a> {
     /// Retraction targets, also those that did not arrive yet.
     named: HashSet<(String, String)>,
     decided: Option<&'a Decisions>,
-    checked: Checked,
+    reduction: Reduction,
 }
 
-/// The version of the model that accepted the present state of each scope, so
-/// that no reducer checks it again. It is the result of an upgrade or of the
-/// last reducer. A state of a store or of a snapshot is not in here.
-#[derive(Default)]
-struct Checked(BTreeMap<String, u32>);
-impl Checked {
+/// What the reduction of one row leaves for the next one.
+struct Reduction {
+    /// The version of the model that accepted the present state of each scope,
+    /// so that no reducer checks it again. It is the result of an upgrade or of
+    /// the last reducer. A state of a store or of a snapshot is not in here.
+    checked: BTreeMap<String, u32>,
+    /// The answers of the model to the next rows, by the ID of each. They
+    /// belong to the present state.
+    ahead: VecDeque<(String, ph_model::Result<Edit>)>,
+    /// The most rows for one call of the model.
+    most: usize,
+}
+impl Default for Reduction {
+    fn default() -> Self {
+        Self {
+            checked: BTreeMap::new(),
+            ahead: VecDeque::new(),
+            most: 256,
+        }
+    }
+}
+impl Reduction {
     /// An upgrade checks both states.
     fn upgraded(document: &Document) -> Self {
         let scopes = [GLOBAL, LOCAL].map(|scope| (scope.to_owned(), document.version()));
-        Self(match document.is_apart() {
-            true => BTreeMap::new(),
-            false => scopes.into(),
-        })
+        Self {
+            checked: match document.is_apart() {
+                true => BTreeMap::new(),
+                false => scopes.into(),
+            },
+            ..Self::default()
+        }
+    }
+    /// The answer to this row, if the model reduces several rows at once. The
+    /// other rows are the ones that probably change the document next.
+    fn answer<'r, N: Iterator<Item = &'r Operation>>(
+        &mut self,
+        model: &Model,
+        op: &Operation,
+        state: &Value,
+        next: impl FnOnce() -> N,
+    ) -> Result<Option<ph_model::Result<Edit>>> {
+        let takes = |a: &Action| model.takes_batch(&a.scope, &a.kind);
+        if !takes(&op.action) {
+            self.ahead.clear();
+            return Ok(None);
+        }
+        if self.ahead.front().is_some_and(|(id, _)| *id != op.id) {
+            // A row before this one was denied unexpectedly.
+            self.ahead.clear();
+            self.most /= 2;
+        }
+        if self.ahead.is_empty() && self.most > 1 {
+            let next = next()
+                .filter(|row| !is_header(&row.action.kind) && row.action.kind != "NOOP")
+                .take_while(|row| takes(&row.action));
+            let mut ids = vec![op.id.clone()];
+            let mut actions = vec![serde_json::to_value(&op.action)?];
+            for row in next.take(self.most - 1) {
+                ids.push(row.id.clone());
+                actions.push(serde_json::to_value(&row.action)?);
+            }
+            if actions.len() > 1 {
+                let answers = model.reduce_batch(state, &actions);
+                if answers.is_empty() {
+                    self.most = 1;
+                }
+                self.ahead = ids.into_iter().zip(answers).collect();
+            }
+        }
+        Ok(self.ahead.pop_front().map(|(_, answer)| answer))
     }
 }
 
@@ -268,13 +326,11 @@ impl<'a> Replay<'a> {
         };
         let mut p = Projection::new(document, BTreeMap::new(), 0);
         let mut edits = Edits::new(None);
-        for row in rows {
+        for (n, row) in rows.iter().enumerate() {
             let a = &row.action;
             let content = matches!(a.scope.as_str(), GLOBAL | LOCAL);
             let mut op = fresh(row);
-            if genesis_rank(row) >= 2 {
-                op.denied_reason = self.denied(&p.document, row, evidence);
-            }
+            op.denied_reason = self.refusal(&p.document, row, evidence, None);
             if let Some(reason) = &op.denied_reason {
                 decisions.denied.insert(op.id.clone(), reason.clone());
             } else if a.scope == AUTH {
@@ -285,14 +341,14 @@ impl<'a> Replay<'a> {
                 p.document.adopt_policy(a);
             } else if a.kind == "UPGRADE_DOCUMENT" {
                 if self.upgrade(&mut p.document, a)? {
-                    edits.checked = Checked::upgraded(&p.document);
+                    edits.reduction = Reduction::upgraded(&p.document);
                 }
                 edits.seed.get_or_insert_with(|| p.document.clone());
             } else if a.kind == "DELETE_DOCUMENT" {
                 p.document.delete(a)?;
             } else if content && decisions.reads_content {
                 ensure!(p.document.ready(), "missing genesis upgrade");
-                self.edit(&mut p, &mut edits, &mut op)?;
+                self.edit(&mut p, &mut edits, &mut op, &rows[n + 1..], evidence)?;
             }
             if content && decisions.reads_content {
                 p.rows.push(op);
@@ -322,7 +378,7 @@ impl<'a> Replay<'a> {
         };
         let mut p = Projection::new(document, previous, rows.len());
         let mut edits = Edits::new(decided);
-        for row in rows {
+        for (n, row) in rows.iter().enumerate() {
             let mut op = fresh(row);
             let a = &op.action;
             let scope = &a.scope;
@@ -335,12 +391,7 @@ impl<'a> Replay<'a> {
                     "missing genesis upgrade"
                 );
             }
-            if genesis_rank(&op) >= 2 {
-                op.denied_reason = match decided {
-                    Some(decisions) => decisions.denied.get(&op.id).cloned(),
-                    None => self.denied(&p.document, &op, evidence),
-                };
-            }
+            op.denied_reason = self.refusal(&p.document, &op, evidence, decided);
             if op.denied_reason.is_none() {
                 match scope.as_str() {
                     DOCUMENT => match kind {
@@ -350,7 +401,7 @@ impl<'a> Replay<'a> {
                         "UPGRADE_DOCUMENT" => {
                             let again = p.document.ready();
                             if self.upgrade(&mut p.document, a)? {
-                                edits.checked = Checked::upgraded(&p.document);
+                                edits.reduction = Reduction::upgraded(&p.document);
                                 p.hashed.clear();
                                 p.links.extend(p.document.listed_nodes(again));
                             }
@@ -377,9 +428,11 @@ impl<'a> Replay<'a> {
                         ) =>
                         {
                             let version = p.document.version();
-                            let checked = &mut edits.checked;
+                            let reduction = &mut edits.reduction;
+                            let none = |_: &Document, _| std::iter::empty();
+                            let document = &mut p.document;
                             let applied =
-                                self.apply_row(&mut p.document, checked, &mut op, version)?;
+                                self.apply_row(document, reduction, &mut op, version, none)?;
                             dispatched = applied.dispatches;
                             if op.error.is_none() {
                                 let row = p.document.place(&op.action)?;
@@ -409,7 +462,10 @@ impl<'a> Replay<'a> {
                             op.error = Some(error.to_string());
                         }
                     },
-                    GLOBAL | LOCAL => dispatched = self.edit(&mut p, &mut edits, &mut op)?,
+                    GLOBAL | LOCAL => {
+                        let later = &rows[n + 1..];
+                        dispatched = self.edit(&mut p, &mut edits, &mut op, later, evidence)?;
+                    }
                     _ => bail!("unsupported operation scope {scope}"),
                 }
             }
@@ -473,6 +529,8 @@ impl<'a> Replay<'a> {
         p: &mut Projection,
         edits: &mut Edits,
         op: &mut Operation,
+        later: &[&Operation],
+        evidence: &Evidence,
     ) -> Result<Vec<Value>> {
         let a = &op.action;
         let mut rewritten = edits.named.contains(&(a.scope.clone(), a.id.clone()));
@@ -484,11 +542,35 @@ impl<'a> Replay<'a> {
         }
         if rewritten {
             self.rebuild_scope(p, edits, op)?;
-            edits.checked.0.remove(&op.action.scope);
+            edits.reduction.checked.remove(&op.action.scope);
             return Ok(Vec::new());
         }
-        let version = edits.version(op, &p.document);
-        let applied = self.apply_row(&mut p.document, &mut edits.checked, op, version)?;
+        let Edits {
+            named,
+            decided,
+            reduction,
+            ..
+        } = edits;
+        let decided = *decided;
+        let version = version_of(op, &p.document, decided);
+        // The rows that change the content next, if the permissions stay so.
+        let next = |document: &Document, most| {
+            let plain = |row: &&Operation| {
+                let a = &row.action;
+                a.scope == ph_wire::HEADER
+                    || matches!(a.scope.as_str(), GLOBAL | LOCAL)
+                        && a.kind != "RETRACT"
+                        && !named.contains(&(a.scope.clone(), a.id.clone()))
+                        && version_of(row, document, decided) == version
+            };
+            let later = later.iter().copied().take_while(plain);
+            let accepted = later.filter(|row| {
+                row.action.scope != ph_wire::HEADER
+                    && self.refusal(document, row, evidence, decided).is_none()
+            });
+            accepted.take(most).collect::<Vec<_>>().into_iter()
+        };
+        let applied = self.apply_row(&mut p.document, reduction, op, version, next)?;
         if applied.changed {
             p.hashed.remove(&op.action.scope);
         }
@@ -517,6 +599,24 @@ impl<'a> Replay<'a> {
         document.upgrade(action, self.registry)?;
         document.split(self.registry)?;
         Ok(version == 0 || document.version() != version)
+    }
+
+    /// Why a policy refuses this row. The rows that create the document need no
+    /// permission.
+    fn refusal(
+        &self,
+        doc: &Document,
+        op: &Operation,
+        evidence: &Evidence,
+        decided: Option<&Decisions>,
+    ) -> Option<String> {
+        if genesis_rank(op) < 2 {
+            return None;
+        }
+        match decided {
+            Some(decisions) => decisions.denied.get(&op.id).cloned(),
+            None => self.denied(doc, op, evidence),
+        }
     }
 
     fn denied(&self, doc: &Document, op: &Operation, evidence: &Evidence) -> Option<String> {
@@ -558,36 +658,47 @@ impl<'a> Replay<'a> {
             .collect();
         let resolved = Retractions::resolve(&rows);
         let mut last_error = None;
-        let mut checked = Checked::upgraded(&document);
-        for row in p.rows.iter().chain(std::iter::once(&*op)) {
-            if upgrades::is_migration(&row.action) && row.denied_reason.is_none() {
-                if self.upgrade(&mut document, &row.action)? {
-                    checked = Checked::upgraded(&document);
-                }
+        let mut reduction = Reduction::upgraded(&document);
+        let stays = |row: &Operation| {
+            row.action.kind != "RETRACT"
+                && row.denied_reason.is_none()
+                && !resolved.suppressed.contains(row.action.id.as_str())
+        };
+        let moves =
+            |row: &Operation| upgrades::is_migration(&row.action) && row.denied_reason.is_none();
+        let all: Vec<_> = p.rows.iter().chain(std::iter::once(&*op)).collect();
+        for (n, row) in all.iter().enumerate() {
+            if moves(row) && self.upgrade(&mut document, &row.action)? {
+                reduction = Reduction::upgraded(&document);
             }
             if row.action.scope != scope {
                 continue;
             }
             p.applied.remove(&row.action.id);
-            if row.action.kind == "RETRACT"
-                || row.denied_reason.is_some()
-                || resolved.suppressed.contains(row.action.id.as_str())
-            {
+            if !stays(row) {
                 continue;
             }
             // Its reducer gets nothing that the first time found out.
-            let mut next = row.clone();
-            next.hash.clear();
-            next.error = None;
-            next.error_code = None;
-            next.error_name = None;
-            let version = edits.version(&next, &document);
-            self.apply_row(&mut document, &mut checked, &mut next, version)?;
-            if next.error.is_none() {
-                p.applied.insert(next.action.id.clone());
+            let mut again = (*row).clone();
+            again.hash.clear();
+            again.error = None;
+            again.error_code = None;
+            again.error_name = None;
+            let version = version_of(&again, &document, edits.decided);
+            let next = |document: &Document, most| {
+                let same = |row: &&Operation| {
+                    !moves(row) && version_of(row, document, edits.decided) == version
+                };
+                let later = all[n + 1..].iter().copied().take_while(same);
+                let rows = later.filter(|row| row.action.scope == scope && stays(row));
+                rows.take(most).collect::<Vec<_>>().into_iter()
+            };
+            self.apply_row(&mut document, &mut reduction, &mut again, version, next)?;
+            if again.error.is_none() {
+                p.applied.insert(again.action.id.clone());
             }
             if row.id == op.id {
-                last_error = next.error;
+                last_error = again.error;
             }
         }
         op.error = last_error;
@@ -604,12 +715,15 @@ impl<'a> Replay<'a> {
         Ok(())
     }
 
-    fn apply_row(
+    /// `next` has the rows that probably come after this one. Only a model that
+    /// reduces several at once asks for them.
+    fn apply_row<'r, N: Iterator<Item = &'r Operation>>(
         &self,
         doc: &mut Document,
-        checked: &mut Checked,
+        reduction: &mut Reduction,
         op: &mut Operation,
         version: u32,
+        next: impl FnOnce(&Document, usize) -> N,
     ) -> Result<Applied> {
         let a = &op.action;
         if is_header(&a.kind) {
@@ -648,10 +762,26 @@ impl<'a> Replay<'a> {
                 "the nodes of drive {} are missing",
                 doc.header.id
             );
+            let most = reduction.most;
+            let answer = reduction.answer(model, op, &doc.state, || next(doc, most))?;
             // The reducer of a document-drive reads only its own scope.
-            let mut known = checked.0.get(&a.scope) == Some(&version);
-            let reduced = if runs_apart(self.registry, &doc.header.document_type) {
-                model.reduce_checked(&doc.state[&a.scope], &mut known, &action, &Value::Null)
+            let mut known = reduction.checked.get(&a.scope) == Some(&version);
+            let reduced = if let Some(answer) = answer {
+                let good = answer.is_ok();
+                let state = &mut doc.state[&a.scope];
+                let applied = model.apply(state, &mut known, &action, answer);
+                if good && applied.is_err() {
+                    // The next answers belong to the state after this one.
+                    reduction.ahead.clear();
+                }
+                applied
+            } else if runs_apart(self.registry, &doc.header.document_type) {
+                let state = &doc.state[&a.scope];
+                let reduced = model.reduce_checked(state, &mut known, &action, &Value::Null);
+                reduced.map(|transition| {
+                    doc.state[&a.scope] = transition.state;
+                    transition.dispatches
+                })
             } else {
                 // A state can be large, so the context borrows it.
                 let mut context = json!({});
@@ -659,23 +789,23 @@ impl<'a> Replay<'a> {
                 let state = &context["state"][&a.scope];
                 let reduced = model.reduce_checked(state, &mut known, &action, &context);
                 doc.state = context["state"].take();
-                reduced
+                reduced.map(|transition| {
+                    doc.state[&a.scope] = transition.state;
+                    transition.dispatches
+                })
             };
             if known {
-                checked.0.insert(a.scope.clone(), version);
+                reduction.checked.insert(a.scope.clone(), version);
             }
-            match reduced {
-                Ok(transition) => {
-                    ensure!(has_levels(&transition.state, MAX_STATE_LEVELS), too_deep());
-                    doc.state[&a.scope] = transition.state;
-                    Ok(Applied {
-                        dispatches: transition.dispatches,
-                        changed: true,
-                        nodes: None,
-                    })
-                }
-                Err(error) => Err(error),
+            if reduced.is_ok() {
+                let state = &doc.state[&a.scope];
+                ensure!(has_levels(state, MAX_STATE_LEVELS), too_deep());
             }
+            reduced.map(|dispatches| Applied {
+                dispatches,
+                changed: true,
+                nodes: None,
+            })
         };
         match reduced {
             Ok(applied) => Ok(applied),
@@ -721,13 +851,15 @@ impl<'a> Edits<'a> {
             seed: None,
             named: HashSet::new(),
             decided,
-            checked: Checked::default(),
+            reduction: Reduction::default(),
         }
     }
-    fn version(&self, op: &Operation, doc: &Document) -> u32 {
-        let version = self.decided.and_then(|all| all.versions.get(&op.id));
-        version.copied().unwrap_or_else(|| doc.version())
-    }
+}
+
+/// The version of the model that reduces this row.
+fn version_of(op: &Operation, doc: &Document, decided: Option<&Decisions>) -> u32 {
+    let version = decided.and_then(|all| all.versions.get(&op.id));
+    version.copied().unwrap_or_else(|| doc.version())
 }
 
 /// The row without the results of an earlier replay.

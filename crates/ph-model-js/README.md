@@ -29,7 +29,11 @@ Requests and responses default to 16 MiB. The default deadline is two minutes fo
 
 A state is stored as `JSON.stringify` writes it: a member that is `undefined` disappears, and `NaN` becomes `null`. The state is not checked against the model's schema, because TypeScript does not check it either.
 
-Every restart logs one line with the model and the cause. A call that finds a process that ended while it was idle restarts it and succeeds. A restarted process must list the same definitions, and an approved package must still match its digests. After a failed restart the host waits 1 second, then twice as long each time, up to 60 seconds. After three failed restarts `Model::unavailable` returns the reason and a server's `/ready` answers 503. That check also makes the next attempt when it is due.
+Every restart logs one line with the model and the cause. A call that finds a process that ended while it was idle restarts it and succeeds. A restarted process must list the same definitions, and an approved package must still match its digests. After a failed restart the host waits 1 second, then twice as long each time, up to 60 seconds. A process that ends in the middle of a [batch](#batches) keeps the answers before that. After three failed restarts `Model::unavailable` returns the reason and a server's `/ready` answers 503. That check also makes the next attempt when it is due.
+
+## Batches
+
+A replay asks `Model::reduce_batch` for many operations at once. The Node host sends the states and the actions in one message, and [chain.mjs](chain.mjs) answers each action with only what it changed. The states, hashes and errors are the same as with one call for each operation. A message ends after 1 second or 4 MiB of answers, and the next one has the rest. A single edit, QuickJS and WebAssembly use one call for each operation. The [remote host](src/remote.rs) has the same program on its other side.
 
 ## Optional QuickJS bundles
 

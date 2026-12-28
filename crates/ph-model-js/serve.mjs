@@ -1,11 +1,12 @@
 for await (const line of lines(process.stdin)) {
+  const send = (text) => output(text + "\n");
   let id = 0;
   try {
     const request = JSON.parse(line);
     id = request.id;
-    const value = await handle(request);
-    output(encode({ id, value }) + "\n");
+    if (request.steps) chain(request, bridge.call, send);
+    else send(encode({ id, value: await handle(request) }));
   } catch (e) {
-    output(encodeError(e, { id }) + "\n");
+    send(encodeError(e, { id }));
   }
 }

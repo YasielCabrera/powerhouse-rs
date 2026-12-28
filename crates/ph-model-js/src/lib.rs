@@ -3,8 +3,8 @@
 //! A worker runs with the invoking user's permissions. Resource limits bound
 //! the RPC channel and V8 heap; they do not sandbox a package's filesystem,
 //! network, subprocesses or environment.
+mod batch;
 mod bundler;
-mod change;
 mod host;
 mod output;
 #[cfg(feature = "quickjs")]
@@ -20,8 +20,9 @@ pub use quickjs::{QuickJsAnswer, QuickJsInstance, QuickJsModule, QuickJsOptions,
 pub use remote::{REMOTE_HOST, Remote, RemoteChain, Replies, bind_remote, check_initial};
 pub use secrets::Secrets;
 
+use batch::Chain;
 use host::{Engine, Host};
-use ph_model::{Model, ModelError, Registry, Result, Transition, Value, json};
+use ph_model::{Edit, Model, ModelError, Registry, Result, Transition, Value, json};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -30,7 +31,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use worker::Worker;
+use worker::{SCRIPT, Worker};
 
 #[derive(Clone)]
 pub struct NodeOptions {
@@ -222,7 +223,12 @@ impl NodeOptions {
 /// Bind the models of a host that replaces its engine after a fault.
 fn host_models<E: Engine + 'static>(host: Arc<Host<E>>) -> Result<Vec<Model>> {
     let calls = host.clone();
-    let models = bind(host.models().clone(), move |request| calls.call(request))?;
+    let chains = host.clone();
+    let calls = Direct {
+        call: move |request| calls.call(request),
+        chain: E::CHAINS.then(|| Box::new(move |chain: &Chain| chains.chain(chain)) as _),
+    };
+    let models = bind_calls(host.models().clone(), Arc::new(calls))?;
     Ok(models
         .into_iter()
         .map(|model| {
@@ -258,10 +264,22 @@ trait Calls: Send + Sync + 'static {
     fn validate_input(&self, index: usize, creator: &Value, input: &Value) -> Result<()>;
     fn validate_scalars(&self, index: usize, checks: &[(&str, &Value)]) -> Result<bool>;
     fn upgrade(&self, index: usize, document: &Value, action: &Value) -> Result<Value>;
+    /// Whether `reduce_batch` has answers.
+    fn takes_batch(&self) -> bool {
+        false
+    }
+    /// See [`Model::with_batch`].
+    fn reduce_batch(&self, _index: usize, _: &Value, _: &[Value]) -> Vec<Result<Edit>> {
+        vec![]
+    }
 }
 
+type RunChain = dyn Fn(&Chain) -> Vec<Result<Edit>> + Send + Sync;
 /// Each call is one message, and its answer comes at once.
-struct Direct<F>(F);
+struct Direct<F> {
+    call: F,
+    chain: Option<Box<RunChain>>,
+}
 impl<F: Fn(Value) -> Result<Value> + Send + Sync + 'static> Calls for Direct<F> {
     fn reduce(
         &self,
@@ -272,7 +290,7 @@ impl<F: Fn(Value) -> Result<Value> + Send + Sync + 'static> Calls for Direct<F> 
     ) -> Result<Transition> {
         let scopes = other_scopes(context, action);
         let scopes = scopes.map(|(name, state)| (name.clone(), state.clone()));
-        let response = (self.0)(json!({
+        let response = (self.call)(json!({
             "method": "reduce", "index": index, "state": state, "action": action,
             "context": {"state": Value::Object(scopes.collect())}
         }))?;
@@ -280,19 +298,28 @@ impl<F: Fn(Value) -> Result<Value> + Send + Sync + 'static> Calls for Direct<F> 
             .map_err(|e| ModelError::Host(format!("invalid reducer response: {e}")))
     }
     fn validate_input(&self, index: usize, creator: &Value, input: &Value) -> Result<()> {
-        valid_input((self.0)(json!({
+        valid_input((self.call)(json!({
             "method":"validateInput", "index":index, "creator":creator, "input":input
         }))?)
     }
     fn validate_scalars(&self, index: usize, checks: &[(&str, &Value)]) -> Result<bool> {
-        valid_scalars((self.0)(json!({
+        valid_scalars((self.call)(json!({
             "method":"validateScalars", "index":index, "checks":checks
         }))?)
     }
     fn upgrade(&self, index: usize, document: &Value, action: &Value) -> Result<Value> {
-        (self.0)(json!({
+        (self.call)(json!({
             "method": "upgrade", "index": index, "document": document, "action": action
         }))
+    }
+    fn takes_batch(&self) -> bool {
+        self.chain.is_some()
+    }
+    fn reduce_batch(&self, index: usize, states: &Value, actions: &[Value]) -> Vec<Result<Edit>> {
+        let Some(run) = &self.chain else {
+            return vec![];
+        };
+        Chain::new(index, states, actions).map_or_else(Vec::new, |chain| run(&chain))
     }
 }
 fn valid_input(answer: Value) -> Result<()> {
@@ -312,7 +339,8 @@ pub fn bind(
     descriptions: Value,
     call: impl Fn(Value) -> Result<Value> + Send + Sync + 'static,
 ) -> Result<Vec<Model>> {
-    bind_calls(descriptions, Arc::new(Direct(call)))
+    let chain = None;
+    bind_calls(descriptions, Arc::new(Direct { call, chain }))
 }
 
 fn bind_calls(descriptions: Value, calls: Arc<impl Calls>) -> Result<Vec<Model>> {
@@ -338,6 +366,11 @@ fn bind_calls(descriptions: Value, calls: Arc<impl Calls>) -> Result<Vec<Model>>
             validation.validate_input(index, &operation["creatorKey"], input)
         })
         .with_package_validator(move |checks| scalars.validate_scalars(index, checks))?;
+        if calls.takes_batch() {
+            let batch = calls.clone();
+            model =
+                model.with_batch(move |states, actions| batch.reduce_batch(index, states, actions));
+        }
         if let Some(previous) = item.from {
             let migration = calls.clone();
             model = model.with_upgrade(previous, move |document, action| {
