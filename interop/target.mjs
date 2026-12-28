@@ -96,7 +96,19 @@ export class Target {
     return this.server.url;
   }
   async start() {
-    this.server = await this.launch();
+    const end = performance.now() + 20_000;
+    while (true)
+      try {
+        this.server = await this.launch();
+        return;
+      } catch (error) {
+        // A server that starts again keeps its port. In between, the system can
+        // give this port to a connection of another program for a moment.
+        const taken = /address already in use|one usage of each socket/i;
+        if (!this.port || !taken.test(error.message) || performance.now() > end)
+          throw error;
+        await delay(200);
+      }
   }
   /** Starts again so that the links in its answers lead to this server. */
   async publish() {
