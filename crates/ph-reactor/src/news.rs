@@ -34,7 +34,12 @@ const PAGE: u32 = 256;
 #[async_trait::async_trait]
 pub trait Guardian: Send + Sync {
     /// Learn what every process did, up to this revision of [`PERMISSIONS`].
+    /// The documents that got their owner stay hidden until
+    /// [`Guardian::show`].
     async fn follow(&self, revision: u64) -> Result<()>;
+    /// This process knows the parents of every document that has its owner at
+    /// this revision.
+    fn show(&self, revision: u64) -> Result<()>;
     /// A stored write makes this document now. Nobody may see it before
     /// [`Guardian::adopt`].
     fn hide(&self, document: &str) -> Result<()>;
@@ -115,7 +120,10 @@ impl Reactor {
         let [parents, permissions] = self.news_of_rights().await?;
         // A new document is hidden before this process knows it.
         self.ask_guardians(permissions).await?;
-        self.follow_parents(parents).await
+        self.follow_parents(parents).await?;
+        // The store has the link of a document before its owner.
+        let guardians = self.guardians().clone();
+        guardians.iter().try_for_each(|one| one.show(permissions))
     }
     /// The revisions of the topics for parents and permissions.
     pub(crate) async fn news_of_rights(&self) -> Result<[u64; 2]> {
@@ -188,10 +196,10 @@ impl Reactor {
             }
         }
     }
-    /// The new documents of these jobs that have no owner yet.
+    /// The documents of these jobs that are new and have no owner yet.
     async fn without_owner(&self, jobs: impl Iterator<Item = &Job>) -> Result<BTreeSet<String>> {
-        let ids = jobs.filter(|job| job.creates()).map(|job| &job.document_id);
-        let ids: Vec<_> = ids.map(String::as_str).collect();
+        let ids: BTreeSet<_> = jobs.flat_map(Job::may_wait_for).collect();
+        let ids: Vec<_> = ids.into_iter().collect();
         if ids.is_empty() {
             return Ok(BTreeSet::new());
         }
@@ -314,7 +322,8 @@ impl Reactor {
             }
             // Before the page, which can have the next change of the document.
             for job in std::mem::take(&mut at.ownerless) {
-                match ownerless.contains(&job.document_id) {
+                let waits = job.may_wait_for().any(|id| ownerless.contains(id));
+                match waits {
                     true => at.ownerless.push(job),
                     false => self.report_job(job),
                 }
@@ -330,7 +339,8 @@ impl Reactor {
                         if job.status != JobStatus::ReadReady && at.waits_for(&job.id) {
                             return Ok(false);
                         }
-                        match job.creates() && ownerless.contains(&job.document_id) {
+                        let waits = job.may_wait_for().any(|id| ownerless.contains(id));
+                        match waits {
                             true => at.ownerless.push(job),
                             false => self.report_job(job),
                         }
@@ -370,10 +380,14 @@ impl Reactor {
     }
 }
 impl Job {
-    /// Whether subscribers hear about a new document.
-    fn creates(&self) -> bool {
-        let created = |told: &Told| matches!(told, Told::Document(_, Change::Created, _));
-        self.told.iter().any(created)
+    /// The new documents, and those that a relationship names. A subscriber
+    /// drops the change of a drive if it cannot see the document in it.
+    fn may_wait_for(&self) -> impl Iterator<Item = &str> {
+        self.told.iter().filter_map(|told| match told {
+            Told::Document(_, _, Some(related)) => Some(related.as_str()),
+            Told::Document(key, Change::Created, None) => Some(key.document_id.as_str()),
+            _ => None,
+        })
     }
 }
 impl At {

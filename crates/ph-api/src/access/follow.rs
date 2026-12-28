@@ -10,7 +10,10 @@ use anyhow::Result;
 use ph_reactor::{CREATED, Guardian, PERMISSIONS, WeakReactor};
 use ph_store::{Commit, Receipt, Store, changes};
 use serde_json::json;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tokio::sync::Mutex;
 
 /// Commit a change of the permissions, and name its documents for the others.
@@ -43,6 +46,9 @@ struct Follower {
     /// The last revision of the topic that `permissions` has. None before the
     /// first read.
     known: std::sync::Mutex<Option<u64>>,
+    /// The documents that got their owner, with the revision of the topic. They
+    /// are hidden until this server knows their parents too.
+    owned: std::sync::Mutex<BTreeMap<String, u64>>,
 }
 impl Host {
     /// Hear from the reactor about the work of other processes, and of those
@@ -53,12 +59,21 @@ impl Host {
             permissions: self.permissions.clone(),
             lock: self.policy_lock.clone(),
             known: Default::default(),
+            owned: Default::default(),
         }));
     }
 }
 impl Follower {
     fn known(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
         self.known.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn owned(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
+        self.owned.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Keep the documents of `waiting` hidden until they are also `created`.
+    fn await_parents(&self, waiting: BTreeSet<String>, revision: u64) {
+        let waiting = waiting.into_iter().map(|id| (id, revision));
+        self.owned().extend(waiting);
     }
     fn host(&self) -> Option<Host> {
         let reactor = self.reactor.upgrade()?;
@@ -95,7 +110,9 @@ impl Follower {
                 .extend(elsewhere.iter().cloned());
             let current = host.stored_permissions(Reach::All).await?.1;
             self.permissions.install(current)?;
-            self.permissions.hidden()?.elsewhere = elsewhere;
+            let mut owned = self.permissions.hidden()?.elsewhere.clone();
+            owned.retain(|id| !elsewhere.contains(id));
+            self.await_parents(owned, revision);
             return Ok(());
         };
         // Several commits can have changed the same document.
@@ -116,10 +133,9 @@ impl Follower {
             }
             drop(live);
             // Each of the others has its owner now.
-            let mut hidden = self.permissions.hidden()?;
-            for id in ids.iter().filter(|id| !created.contains(**id)) {
-                hidden.elsewhere.remove(*id);
-            }
+            let mut owned = self.permissions.hidden()?.elsewhere.clone();
+            owned.retain(|id| ids.contains(&id.as_str()) && !created.contains(id));
+            self.await_parents(owned, revision);
         }
         Ok(())
     }
@@ -139,6 +155,21 @@ impl Guardian for Follower {
             self.read(&host, known, revision).await?;
             *self.known() = Some(revision);
         }
+        Ok(())
+    }
+    fn show(&self, revision: u64) -> Result<()> {
+        let mut owned = self.owned();
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let mut hidden = self.permissions.hidden()?;
+        owned.retain(|id, since| {
+            let waits = *since > revision;
+            if !waits {
+                hidden.elsewhere.remove(id);
+            }
+            waits
+        });
         Ok(())
     }
     fn hide(&self, document: &str) -> Result<()> {

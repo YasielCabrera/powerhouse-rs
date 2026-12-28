@@ -363,6 +363,9 @@ impl Guardian for Early {
     async fn follow(&self, _: u64) -> Result<()> {
         Ok(())
     }
+    fn show(&self, _: u64) -> Result<()> {
+        Ok(())
+    }
     fn hide(&self, _: &str) -> Result<()> {
         Ok(())
     }

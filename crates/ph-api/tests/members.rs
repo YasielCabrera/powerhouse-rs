@@ -1,12 +1,16 @@
 //! What two servers with one store show of the documents of each other. The
 //! second one works at an exact moment of a read of the first one.
 use crate::common;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use async_graphql::Variables;
 use async_trait::async_trait;
 use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
-use ph_api::{Api, Host, Identity, Right, serve};
+use ph_api::{Api, Host, Identity, Request, RequestContext, Right, Value, serve};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::{Action, Admission, Client, Creation, DOCUMENT, DocumentKey, JobStatus, Plan};
+use ph_sdk::{
+    Action, Admission, Change, Client, Creation, DOCUMENT, DocumentKey, JobStatus, Plan, Registry,
+    system_models::{self, DRIVE as REACTOR_DRIVE, document_drive},
+};
 use ph_store::{
     Commit, Entry, Event, Keys, MemoryStore, Receipt, Record, Snapshot, Store, Stream, Visitor,
 };
@@ -32,6 +36,7 @@ const HEADS: &str = "reactor.head";
 const CALLERS: &str = "callers";
 
 type Work = BoxFuture<'static, Result<()>>;
+type Look = Arc<dyn Fn() -> Work + Send + Sync>;
 
 /// The store of one server. The other server has the same `inner`.
 struct Member {
@@ -42,6 +47,10 @@ struct Member {
     before_document: Mutex<Option<Work>>,
     /// What happens before the store gets its owner.
     before_owner: Mutex<Option<Work>>,
+    /// What happens before and after each commit.
+    each: Mutex<Option<Look>>,
+    /// What happens after each read of a namespace.
+    each_read: Mutex<Option<Look>>,
     /// No other server has the same store.
     alone: bool,
     /// The only connection, if the test counts them. A read has it until its
@@ -57,6 +66,8 @@ impl Member {
             after: Mutex::default(),
             before_document: Mutex::default(),
             before_owner: Mutex::default(),
+            each: Mutex::default(),
+            each_read: Mutex::default(),
             alone: false,
             connection: None,
             checks: Arc::default(),
@@ -81,6 +92,10 @@ impl Member {
         };
         if let Some((_, work)) = work {
             work.await.unwrap();
+        }
+        let look = self.each_read.lock().unwrap().clone();
+        if let Some(look) = look {
+            look().await.unwrap();
         }
     }
 }
@@ -146,7 +161,15 @@ impl Store for Member {
                 work.await.unwrap();
             }
         }
-        self.inner.commit(batch).await
+        let each = self.each.lock().unwrap().clone();
+        if let Some(look) = &each {
+            look().await.unwrap();
+        }
+        let receipt = self.inner.commit(batch).await;
+        if let Some(look) = &each {
+            look().await.unwrap();
+        }
+        receipt
     }
     async fn export(&self) -> ph_store::Result<Snapshot> {
         self.inner.export().await
@@ -160,9 +183,25 @@ impl Store for Member {
 }
 
 fn host(store: Arc<Member>, protected: bool) -> Result<Host> {
-    let reactor = common::builder(ph_examples::registry()?).store(store);
+    host_with(ph_examples::registry()?, store, protected)
+}
+fn host_with(models: Registry, store: Arc<Member>, protected: bool) -> Result<Host> {
+    let reactor = common::builder(models).store(store);
     let auth = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], protected);
     Ok(Host::new(reactor.build()?, auth, Credentials::default()))
+}
+/// The models of a server that has this kind of drive.
+fn models(drive: &str) -> Result<Registry> {
+    let mut models = if drive == ph_examples::DRIVE {
+        ph_examples::registry()?
+    } else {
+        // An example has a type with the name of one of these drives.
+        let mut models = Registry::new();
+        models.register_all([ph_examples::sprint()?, document_drive::model()?])?;
+        models
+    };
+    system_models::register(&mut models)?;
+    Ok(models)
 }
 fn login(host: &Host, app: &AppKey) -> Result<Identity> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
@@ -249,6 +288,201 @@ async fn a_new_document_is_hidden_until_the_other_server_knows_its_parent() -> R
     let owner = second.request(there);
     assert!(owner.authorize(&child, Right::Read).await?);
     Ok(())
+}
+
+/// A draft of the server, or one that its author signed.
+fn draft_of(ctx: &RequestContext, app: &AppKey, signed: bool) -> Result<(String, Value)> {
+    let mut draft = ctx.draft(ph_examples::SPRINT, None, Creation::default())?;
+    if signed {
+        let made = Creation::default().prepare(&ph_examples::sprint()?, &signer(app))?;
+        let actions = made
+            .actions
+            .iter()
+            .map(|action| json!({ "action": action }));
+        draft["operations"] = json!({ "document": actions.collect::<Vec<_>>() });
+        draft["header"]["id"] = json!(made.key.document_id);
+    }
+    let id = draft["header"]["id"].as_str().context("no ID")?;
+    Ok((id.to_owned(), draft))
+}
+/// Whether the document is there for everybody, and whether the drive has it.
+async fn appears(host: &Host, drive: &DocumentKey, id: &str) -> Result<(bool, bool)> {
+    let anyone = host.request(Identity::default());
+    let open = anyone.require(&DocumentKey::main(id)).await.is_ok();
+    let links = Client::new(host.reactor.clone());
+    let links = links.reactor().local().edges(drive, false, None).await?;
+    Ok((open, links.iter().any(|edge| edge.target_id == id)))
+}
+
+const CREATE: &str = "mutation($document:JSONObject!,$drive:String!){createDocument(document:$document,parentIdOrSlug:$drive){id}}";
+fn create_in(drive: &DocumentKey, draft: Value) -> Request {
+    let variables = json!({"document":draft,"drive":drive.document_id});
+    Request::new(CREATE).variables(Variables::from_json(variables))
+}
+
+/// The document and its link are two writes, and the server can end after each
+/// one.
+#[tokio::test]
+async fn a_new_document_appears_together_with_its_place_in_the_drive() -> Result<()> {
+    let kinds = [ph_examples::DRIVE, REACTOR_DRIVE, document_drive::ID];
+    // Each bit is one choice.
+    let cases = kinds.map(|kind| (0..8).map(move |n| (kind, n & 1 == 0, n & 2 == 0, n & 4 == 0)));
+    for (kind, alone, signed, protected) in cases.into_iter().flatten() {
+        let case = format!("{kind}, alone: {alone}, signed: {signed}, protected: {protected}");
+        // The links of the other drives do not pass on the protection.
+        let protects = protected && kind == ph_examples::DRIVE;
+        let mut member = Member::of(&Arc::default());
+        Arc::get_mut(&mut member).context("shared")?.alone = alone;
+        let host = host_with(models(kind)?, member.clone(), false)?;
+        host.recover().await?;
+        let app = AppKey::generate();
+        let owner = login(&host, &app)?;
+        let ctx = host.request(owner.clone());
+        let drive = ctx.create(kind, Creation::default());
+        let drive = drive.await?.key();
+        if protected {
+            protect(&host, &drive.document_id).await?;
+        }
+        let (id, draft) = draft_of(&ctx, &app, signed)?;
+        let looks = Arc::new(AtomicUsize::new(0));
+        let look = {
+            let (host, drive, id) = (host.clone(), drive.clone(), id.clone());
+            let (inner, looks, case) = (member.inner.clone(), looks.clone(), case.clone());
+            move || {
+                let (host, drive, id) = (host.clone(), drive.clone(), id.clone());
+                let (inner, looks, case) = (inner.clone(), looks.clone(), case.clone());
+                async move {
+                    let (open, placed) = appears(&host, &drive, &id).await?;
+                    ensure!(!open || placed && !protects, "{case}");
+                    // The next start, if the server ends now.
+                    let left = Arc::new(MemoryStore::default());
+                    left.restore(inner.export().await?).await?;
+                    let mut next = Member::of(&left);
+                    Arc::get_mut(&mut next).context("shared")?.alone = true;
+                    let next = host_with(models(kind)?, next, false)?;
+                    next.recover().await?;
+                    let (open, placed) = appears(&next, &drive, &id).await?;
+                    let may = !protected || placed && !protects;
+                    ensure!(!open || may, "{case}, after a start");
+                    looks.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+                .boxed()
+            }
+        };
+        *member.each.lock().unwrap() = Some(Arc::new(look));
+        let api = Api::new(host.clone())?;
+        let answer = api.execute("", owner, create_in(&drive, draft)).await?;
+        ensure!(answer.errors.is_empty(), "{case}: {:?}", answer.errors);
+        *member.each.lock().unwrap() = None;
+        // The document, the link and the owner, each before and after.
+        ensure!(looks.load(Ordering::SeqCst) >= 6, "{case}");
+        assert_eq!(
+            appears(&host, &drive, &id).await?,
+            (!protects, true),
+            "{case}"
+        );
+        let row = host.authorization()?;
+        let row = row.permissions(&id).context("no permissions")?;
+        assert_eq!(row.owner.as_deref(), Some(OWNER), "{case}");
+        assert_eq!(row.protected, Some(false), "{case}");
+        let left = member.inner.get(ph_reactor::CREATED, &id).await?;
+        ensure!(left.value.is_none(), "{case}");
+    }
+    Ok(())
+}
+
+/// The creator loses the right to the drive after the document is stored.
+#[tokio::test]
+async fn a_document_without_its_place_stays_with_its_creator() -> Result<()> {
+    for kind in [ph_examples::DRIVE, REACTOR_DRIVE] {
+        let member = Member::of(&Arc::default());
+        let host = host_with(models(kind)?, member.clone(), false)?;
+        host.recover().await?;
+        let app = AppKey::generate();
+        let user = login(&host, &app)?;
+        let owner = host.request(user.clone());
+        let drive = owner.create(kind, Creation::default());
+        let drive = drive.await?.key();
+        protect(&host, &drive.document_id).await?;
+        let (id, draft) = draft_of(&owner, &app, false)?;
+        let (other, place) = (host.clone(), drive.document_id.clone());
+        let taken = async move {
+            let taken = other.edit_permissions(|all| {
+                all.set_owner(&place, "0xbbbb");
+                all.revoke(&place, OWNER);
+            });
+            taken.await
+        };
+        *member.before_document.lock().unwrap() = Some(taken.boxed());
+        let api = Api::new(host.clone())?;
+        let answer = api.execute("", user, create_in(&drive, draft)).await?;
+        assert_eq!(answer.errors.len(), 1, "{kind}: {:?}", answer.errors);
+        assert_eq!(appears(&host, &drive, &id).await?, (false, false), "{kind}");
+        assert!(owner.require(&DocumentKey::main(&id)).await.is_ok());
+    }
+    Ok(())
+}
+
+/// The other server learns of the document, its link and its owner one after
+/// the other.
+#[tokio::test]
+async fn another_server_shows_a_new_document_with_its_place() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let (one, two) = (Member::of(&store), Member::of(&store));
+    let (first, second) = (host(one.clone(), false)?, host(two.clone(), false)?);
+    first.recover().await?;
+    second.recover().await?;
+    let app = AppKey::generate();
+    let (here, there) = (login(&first, &app)?, login(&second, &app)?);
+    let owner = first.request(here.clone());
+    let drive = owner.create(ph_examples::DRIVE, Creation::default());
+    let drive = drive.await?.key();
+    protect(&first, &drive.document_id).await?;
+    second.reactor.renew().await?;
+    second
+        .reactor
+        .report_news(Some(store.head().await?))
+        .await?;
+    let mut feed = second.request(there).changes(Default::default())?;
+
+    let (id, draft) = draft_of(&owner, &app, false)?;
+    let news = second.clone();
+    *one.before_owner.lock().unwrap() =
+        Some(async move { news.reactor.report_news(None).await }.boxed());
+    let api = Api::new(first)?;
+    let answer = api.execute("", here, create_in(&drive, draft)).await?;
+    ensure!(answer.errors.is_empty(), "{:?}", answer.errors);
+    let looks = Arc::new(AtomicUsize::new(0));
+    let look: Look = {
+        let (second, id, looks) = (second.clone(), id.clone(), looks.clone());
+        Arc::new(move || {
+            let open = second.request(Identity::default()).can_read(&id);
+            looks.fetch_add(1, Ordering::SeqCst);
+            async move {
+                ensure!(!open, "the other server shows it");
+                Ok(())
+            }
+            .boxed()
+        })
+    };
+    *two.each_read.lock().unwrap() = Some(look);
+    second.reactor.renew().await?;
+    *two.each_read.lock().unwrap() = None;
+    ensure!(looks.load(Ordering::SeqCst) > 1, "it read nothing");
+    assert_eq!(appears(&second, &drive, &id).await?, (false, true));
+
+    second.reactor.report_news(None).await?;
+    let added = async {
+        while let Some(change) = feed.next().await {
+            if change?.kind == Change::ChildAdded {
+                return Ok(());
+            }
+        }
+        bail!("no more changes")
+    };
+    // Without the change, the feed only waits.
+    timeout(Duration::from_secs(60), added).await?
 }
 
 /// The write of a new document is news before the store has its owner.

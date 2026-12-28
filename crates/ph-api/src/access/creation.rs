@@ -14,6 +14,16 @@ use std::collections::BTreeSet;
 struct Protection {
     creator: String,
     parents: BTreeSet<String>,
+    /// The parent that gets a link to the document in a write of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    place: Option<DocumentKey>,
+}
+
+/// A document that nobody has stored yet.
+pub(crate) struct New {
+    pub key: DocumentKey,
+    pub actions: Vec<Action>,
+    pub admission: Admission,
 }
 
 impl RequestContext {
@@ -68,8 +78,9 @@ impl RequestContext {
     }
 
     /// Preflight folder and file changes before creating the children. The
-    /// new IDs have no local grants yet. Only ignore those specific target
-    /// lookups during preflight. Actual publication rechecks every endpoint.
+    /// new IDs have no local grants yet, so the caller may link them although
+    /// it cannot use them. Each new document appears together with its place
+    /// in the parent.
     pub async fn link_drafts(
         &self,
         parent: &DocumentKey,
@@ -80,7 +91,8 @@ impl RequestContext {
         handle.readable().await?.ensure_applied()?;
         Ok((handle, children))
     }
-    /// Like `link_drafts`, but returns when the parent accepted the change.
+    /// Like `link_drafts`, but the caller looks at the change of the parent
+    /// itself. The parent can have refused it.
     pub async fn submit_drafts(
         &self,
         parent: &DocumentKey,
@@ -88,51 +100,100 @@ impl RequestContext {
         drafts: &[serde_json::Value],
     ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
         let key = self.outline(parent).await?.key();
-        let mut pending = BTreeSet::new();
+        let mut children: Vec<New> = Vec::with_capacity(drafts.len());
         for draft in drafts {
-            let (child, _) = self.prepare_draft(draft)?;
+            let (child, actions) = self.prepare_draft(draft)?;
+            let new = child != key && children.iter().all(|other| other.key != child);
+            let reactor = &self.host.reactor;
             ensure!(
-                child.branch == key.branch
-                    && child != key
-                    && pending.insert(child.document_id.clone())
-                    && !self
-                        .host
-                        .reactor
-                        .is_document_id_taken(&child.document_id)
-                        .await?,
+                new && !reactor.is_document_id_taken(&child.document_id).await?,
                 "invalid or existing child"
             );
+            children.push(New {
+                key: child,
+                actions,
+                admission: Admission::Local,
+            });
         }
-        let linked = changes
-            .iter()
-            .filter_map(|a| a.link_target().map(|(id, _)| id.to_owned()))
-            .collect::<BTreeSet<_>>();
-        ensure!(pending.is_subset(&linked), "draft without a relationship");
-        self.admission_with_drafts(&key, &changes, &pending).await?;
-        let mut children = Vec::with_capacity(drafts.len());
-        // The new server has what this one accepted before its store moved, and
-        // nothing else. So the client must neither send all again nor nothing.
-        let partly = |some: bool, error: anyhow::Error| {
-            let store = self.host.reactor.store();
-            let accepted = some || is_timeout(&error);
-            let Some(to) = store.moved_to().filter(|_| accepted) else {
-                return error;
-            };
-            let ids = pending.iter().cloned().collect::<Vec<_>>().join(", ");
-            Fault::JOB_TIMEOUT
-                .because(format!(
-                    "the store of this server moved to {to} before the end of this request. The server there can have some of the new documents {ids}, but not the change of {} that names them. Look there first, and send only what is missing",
-                    key.document_id
-                ))
-                .into()
+        self.create_linked(key, changes, children).await
+    }
+    pub(crate) async fn create_linked(
+        &self,
+        parent: DocumentKey,
+        changes: Vec<Action>,
+        children: Vec<New>,
+    ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
+        let linked: BTreeSet<_> = changes.iter().filter_map(Action::link_target).collect();
+        let mut pending = BTreeSet::new();
+        for New { key, .. } in &children {
+            let id = key.document_id.as_str();
+            ensure!(key.branch == parent.branch, "invalid or existing child");
+            ensure!(
+                linked.iter().any(|(target, _)| *target == id),
+                "draft without a relationship"
+            );
+            pending.insert(id.to_owned());
+        }
+        self.admission_with_drafts(&parent, &changes, &pending)
+            .await?;
+        let ctx = self.clone();
+        // The documents are hidden until the end, so this survives the loss of
+        // the request.
+        let work = async move {
+            let mut made = Vec::with_capacity(children.len());
+            let written = ctx.write_linked(&parent, changes, children, &pending, &mut made);
+            let written = written.await;
+            let mut shown = Ok(());
+            for child in &made {
+                shown = shown.and(ctx.host.show_creation(child).await);
+            }
+            let written = written.and_then(|link| shown.map(|()| link));
+            // The new server has what this one accepted before its store moved,
+            // and nothing else. So the client must neither send all again nor
+            // nothing.
+            let link = written.map_err(|error| {
+                let accepted = !made.is_empty() || is_timeout(&error);
+                let store = ctx.host.reactor.store();
+                let Some(to) = store.moved_to().filter(|_| accepted) else {
+                    return error;
+                };
+                let ids = pending.into_iter().collect::<Vec<_>>().join(", ");
+                Fault::JOB_TIMEOUT
+                    .because(format!(
+                        "the store of this server moved to {to} before the end of this request. The server there can have some of the new documents {ids}, but not the change of {} that names them. Look there first, and send only what is missing",
+                        parent.document_id
+                    ))
+                    .into()
+            })?;
+            Ok((link, made))
         };
-        for draft in drafts {
-            let child = self.create_draft(draft).await;
-            children.push(child.map_err(|error| partly(!children.is_empty(), error))?);
+        ph_rt::spawn(work.with_current_context())
+            .await
+            .context("creation task interrupted")?
+    }
+    /// Store the documents and then the change of their parent. `made` gets
+    /// each document that is stored and still hidden.
+    async fn write_linked(
+        &self,
+        parent: &DocumentKey,
+        changes: Vec<Action>,
+        children: Vec<New>,
+        pending: &BTreeSet<String>,
+        made: &mut Vec<WriteHandle>,
+    ) -> Result<WriteHandle> {
+        for new in children {
+            let child = self.store_creation(new, Some(parent.clone())).await?;
+            made.push(child.clone());
+            child.readable().await?.ensure_applied()?;
         }
-        let handle = self.submit(&key, changes).await;
-        let handle = handle.map_err(|error| partly(!children.is_empty(), error))?;
-        Ok((handle, children))
+        let admission = self
+            .admission_with_drafts(parent, &changes, pending)
+            .await?;
+        let reactor = &self.host.reactor;
+        let link = reactor.submit_as(parent, changes, admission).await?;
+        // The caller reads the result. Whatever it is, the documents appear now.
+        let _ = link.readable().await;
+        Ok(link)
     }
 
     // Match the TS batch creation grammar. Signed arbitrary histories are
@@ -192,7 +253,22 @@ impl RequestContext {
         actions: Vec<Action>,
         admission: Admission,
     ) -> Result<WriteHandle> {
+        let new = New {
+            key,
+            actions,
+            admission,
+        };
+        self.store_creation(new, None).await
+    }
+    /// With a `place`, the document stays hidden until
+    /// [`Host::show_creation`].
+    async fn store_creation(&self, new: New, place: Option<DocumentKey>) -> Result<WriteHandle> {
         self.valid()?;
+        let New {
+            key,
+            actions,
+            admission,
+        } = new;
         let id = &key.document_id;
         let reactor = &self.host.reactor;
         ensure!(
@@ -204,6 +280,7 @@ impl RequestContext {
             let restricted = auth.policy() == AuthorizationPolicy::DocumentPermissions;
             (restricted, auth.permissions(id).is_some())
         })?;
+        let placed = place.is_some();
         let receipt = if restricted {
             let linked = reactor.parent_index().has_parents(id)?;
             ensure!(!known && !linked, Fault::DOCUMENT_ALREADY_EXISTS);
@@ -222,7 +299,11 @@ impl RequestContext {
                 })
                 .map(|a| a.write_key(&key).document_id)
                 .collect();
-            Some(json!(Protection { creator, parents }))
+            Some(json!(Protection {
+                creator,
+                parents,
+                place
+            }))
         } else {
             None
         };
@@ -254,42 +335,16 @@ impl RequestContext {
                     host.reactor.run(&key).await.map_err(moved)?;
                     return Ok(handle);
                 }
-                let done = host.finish_creation(&handle).await;
-                if done.as_ref().is_err_and(is_outage) {
-                    // Nobody can see the document before this is done, so
-                    // continue after an outage of the store.
-                    let handle = handle.clone();
-                    ph_rt::spawn(async move {
-                        let pause = std::time::Duration::from_secs(1);
-                        while let Some(()) = host
-                            .shutdown
-                            .run_until_cancelled(ph_rt::time::sleep(pause))
-                            .await
-                        {
-                            // The owner can be stored already, and readers
-                            // must not see the document without it.
-                            let done = match host.reload_permissions().await {
-                                Ok(()) => host.finish_creation(&handle).await,
-                                failed => failed,
-                            };
-                            match done {
-                                Err(error) if is_outage(&error) => {}
-                                Err(error) => {
-                                    tracing::error!(document = %handle.key.document_id, "the document stays hidden: {error:#}");
-                                    host.leave_creation(&handle).await;
-                                    return;
-                                }
-                                Ok(()) => return,
-                            }
-                        }
-                    });
-                } else if done.is_err() {
-                    host.leave_creation(&handle).await;
-                }
-                match done {
-                    Ok(()) => Ok(handle),
-                    Err(error) => Err(handle.moved().unwrap_or(error)),
-                }
+                let done = match placed {
+                    // The caller shows it, unless its request ends here.
+                    true => match host.run_creation(&handle).await {
+                        Ok(_) => return Ok(handle),
+                        Err(error) => Err(error),
+                    },
+                    false => host.finish_creation(&handle).await,
+                };
+                host.end_creation(&handle, done).await?;
+                Ok(handle)
             }
             .with_current_context(),
         )
@@ -299,11 +354,60 @@ impl RequestContext {
 }
 
 impl Host {
-    /// Run the creation, record the owner, and only then show the document.
-    async fn finish_creation(&self, handle: &ph_sdk::WriteHandle) -> Result<()> {
+    /// Finish a creation with a place, after the write of the link.
+    async fn show_creation(&self, handle: &WriteHandle) -> Result<()> {
+        let id = &handle.key.document_id;
+        let hidden = self.permissions.1.read();
+        // The other policies hide nothing.
+        if !hidden.is_ok_and(|hidden| hidden.here.contains(id)) {
+            return Ok(());
+        }
+        let done = self.finish_creation(handle).await;
+        self.end_creation(handle, done).await
+    }
+    /// Nobody can see the document before its creation is done, so continue
+    /// after an outage of the store.
+    async fn end_creation(&self, handle: &WriteHandle, done: Result<()>) -> Result<()> {
+        if done.as_ref().is_err_and(is_outage) {
+            let (host, handle) = (self.clone(), handle.clone());
+            ph_rt::spawn(async move {
+                let pause = std::time::Duration::from_secs(1);
+                while let Some(()) = host
+                    .shutdown
+                    .run_until_cancelled(ph_rt::time::sleep(pause))
+                    .await
+                {
+                    // The owner can be stored already, and readers
+                    // must not see the document without it.
+                    let done = match host.reload_permissions().await {
+                        Ok(()) => host.finish_creation(&handle).await,
+                        failed => failed,
+                    };
+                    match done {
+                        Err(error) if is_outage(&error) => {}
+                        Err(error) => {
+                            tracing::error!(document = %handle.key.document_id, "the document stays hidden: {error:#}");
+                            host.leave_creation(&handle).await;
+                            return;
+                        }
+                        Ok(()) => return,
+                    }
+                }
+            });
+        } else if done.is_err() {
+            self.leave_creation(handle).await;
+        }
+        // The archive of a move has the job already.
+        done.map_err(|error| handle.moved().unwrap_or(error))
+    }
+    /// Run the creation, and tell whether the store has the document.
+    async fn run_creation(&self, handle: &WriteHandle) -> Result<bool> {
         self.reactor.run(&handle.key).await?;
-        let job = handle.wait_status(false).await?;
-        if job.status.written() {
+        Ok(handle.wait_status(false).await?.status.written())
+    }
+    /// Run the creation, record the owner, and only then show the document.
+    async fn finish_creation(&self, handle: &WriteHandle) -> Result<()> {
+        if self.run_creation(handle).await? {
             self.apply_creation(&handle.key.document_id).await?;
             self.reactor.renew().await?;
         }
@@ -311,7 +415,7 @@ impl Host {
     }
     /// No request waits for this creation any more, for example after a timeout.
     /// Whoever ends its job stores the owner.
-    async fn leave_creation(&self, handle: &ph_sdk::WriteHandle) {
+    async fn leave_creation(&self, handle: &WriteHandle) {
         let id = &handle.key.document_id;
         // Several servers find it in the store.
         let alone = self.reactor.store().shared().is_none();
@@ -331,7 +435,7 @@ impl Host {
     /// A job stores the owner at its end, unless a request still waits for it.
     /// So do that for one that ended before the request gave up. A document
     /// whose job goes on has to stay hidden until then.
-    async fn adopt_ended(&self, handle: &ph_sdk::WriteHandle) -> Result<()> {
+    async fn adopt_ended(&self, handle: &WriteHandle) -> Result<()> {
         if !handle.info().await?.status.finished() {
             return Ok(());
         }
@@ -374,6 +478,10 @@ impl Host {
             return Ok(());
         };
         let request: Protection = serde_json::from_value(value)?;
+        let placed = match &request.place {
+            Some(place) => self.is_placed(id, place).await?,
+            None => true,
+        };
         let mut batch = Commit::default();
         batch.guard(CREATED, id, row.revision).delete(CREATED, id);
         self.commit_permissions(batch, Reach::Document(id), |auth| {
@@ -383,13 +491,25 @@ impl Host {
             );
             // The other policies do not use the default protection, so its value
             // is no choice for a document that was created under this one.
-            let protected =
-                (auth.policy() != AuthorizationPolicy::DocumentPermissions).then_some(true);
+            // Nor for one without the place that its creator asked for.
+            let chosen = placed && auth.policy() == AuthorizationPolicy::DocumentPermissions;
+            let protected = (!chosen).then_some(true);
             auth.initialize(id, &request.creator, protected);
             auth.set_parents(id, request.parents.clone());
             Ok(())
         })
         .await
+    }
+    /// Whether the new document has its link, or a parent that everybody can
+    /// read. The write of the link can have failed, or its process ended.
+    async fn is_placed(&self, id: &str, place: &DocumentKey) -> Result<bool> {
+        self.reactor.renew().await?;
+        let everybody = Subject::default();
+        if self.permissions.shows(&everybody, &place.document_id) {
+            return Ok(true);
+        }
+        let document = DocumentKey::new(id, &place.branch);
+        self.reactor.is_linked(place, &document).await
     }
     /// The owner of an interrupted creation is recorded under every policy, so
     /// that a later change back finds it.
