@@ -35,6 +35,7 @@ import {
   rename,
   renown,
   runs,
+  serve,
   step,
   until,
 } from "./harness.mjs";
@@ -378,16 +379,20 @@ await renown(async (url, address, _, { first, second }) => {
             await worker.server.stop();
             const [waits, ...others] = runs(worker);
             assert.deepEqual([waits.status, others.length], ["WAITING", 0]);
-            Object.assign(worker.secrets, clock(1, 3_600_000));
-            await worker.start();
-            await worker.fetch("/ready");
-            await until("the end of the run", () => worker.count("run ended"));
-            await worker.server.stop();
-            assert.deepEqual(
-              runs(worker).map((run) => run.status),
-              ["SUCCEEDED"],
-            );
-            delete worker.secrets.TEST_CLOCK;
+            // Only the entry of the tests has another clock.
+            if (!serve) {
+              Object.assign(worker.secrets, clock(1, 3_600_000));
+              await worker.start();
+              await worker.fetch("/ready");
+              const ended = () => worker.count("run ended");
+              await until("the end of the run", ended);
+              await worker.server.stop();
+              assert.deepEqual(
+                runs(worker).map((run) => run.status),
+                ["SUCCEEDED"],
+              );
+              delete worker.secrets.TEST_CLOCK;
+            }
             await worker.start();
 
             // And back, into the folder of a new server.

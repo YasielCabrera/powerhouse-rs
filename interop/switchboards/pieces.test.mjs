@@ -123,7 +123,7 @@ const CLIENT_SECRET = "of-the-app";
 export const tests = [
   [
     "The answers and the errors of an action",
-    { own: true },
+    { own: true, internet: true },
     (context) => {
       const flows = (mail) => [
         ["get", { url: `${mail("http")}/item` }],
@@ -161,7 +161,7 @@ export const tests = [
   ],
   [
     "A sign-in with OAuth, and one renewal for two steps",
-    { own: true },
+    { own: true, internet: true },
     async (context) => {
       const client = JSON.stringify({
         web: { client_id: "team", client_secret: CLIENT_SECRET },

@@ -694,7 +694,7 @@ if (cell || profiles.has("programs") || profiles.has("browser")) {
 // first, so that the short ones fill the gaps. Some build what they need when
 // they run alone, and take this option.
 const builders = ["companion", "models", "node-models", "objects", "uploads"];
-for (const [name, file] of [
+for (const [name, file, ...args] of [
   ...(alone
     ? [
         ["Models in the Worker", "models"],
@@ -732,6 +732,8 @@ for (const [name, file] of [
         ["Models that need Node", "node-models"],
         ["Archives of the Worker", "archive"],
         ["Static files of the Worker", "site"],
+        ["Worker on a private server", "serve", "--serve"],
+        ["Crashes of a private server", "crash", "5", "--serve"],
       ]
     : []),
 ]) {
@@ -740,11 +742,18 @@ for (const [name, file] of [
     name,
     `crates/ph-worker/tests/${file}.mjs`,
     ...(builders.includes(file) ? ["--no-build"] : []),
+    ...args,
   );
 }
 if (native) {
   lane = "worker switchboards";
   play("Behavior of the Worker", "switchboards.mjs", "--kind", "worker");
+  // After the one before: three at once are too much for a small computer.
+  play(
+    "Behavior of the Worker on a private server",
+    "switchboards.mjs",
+    ...["--kind", "serve"],
+  );
   lane = "worker switchboards with objects";
   play(
     "Behavior of a Worker with two objects",

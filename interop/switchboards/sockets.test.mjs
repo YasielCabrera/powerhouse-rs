@@ -46,7 +46,12 @@ class Client {
       type: "connection_init",
       payload: { authorization: this.token },
     });
-    await until("the acknowledgement", () => this.heard.length);
+    // Without an answer, the reason of the server says more than the time.
+    const ended = this.closed.then((reason) => {
+      if (!this.heard.length) throw Error(`the socket ended: ${reason}`);
+    });
+    const heard = until("the acknowledgement", () => this.heard.length);
+    await Promise.race([heard, ended]);
     assert.equal(this.heard[0].type, "connection_ack");
     return this;
   }

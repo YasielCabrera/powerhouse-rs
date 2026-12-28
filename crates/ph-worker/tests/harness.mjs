@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { archive } from "../../../interop/archive.mjs";
-import { Worker } from "../../../interop/target.mjs";
+import { Served, Worker } from "../../../interop/target.mjs";
 import { entries } from "../../../interop/workerd.mjs";
 import { bundle, folder } from "../js/build.mjs";
 
@@ -30,11 +30,35 @@ await bundle(
   "test.js",
 );
 
+/** With --serve, the tests use the server of `ph-rs cloud serve`. It has the
+ * entry of the package, so a check that needs entry.mjs is left out. */
+export const serve = process.argv.includes("--serve");
+if (serve) process.argv.splice(process.argv.indexOf("--serve"), 1);
+
 /** A Worker that also shows its inside. */
-export class Host extends Worker {
+export class Host extends (serve ? Served : Worker) {
   entry = "test.js";
+  /** Why this check cannot run against the server of `cloud serve`. */
+  lacks;
+  /** Only the entry of the tests has this. */
+  #own(what) {
+    if (!serve) return;
+    this.lacks = what;
+    throw Error(`${what} needs the entry of the tests`);
+  }
+  async launch() {
+    const own = Object.keys(this.secrets).find((n) => n.startsWith("TEST_"));
+    if (own) this.#own(own);
+    const server = await super.launch();
+    const host = this;
+    if (!serve) return server;
+    return Object.defineProperty(server, "bucket", {
+      get: () => host.#own("the bucket"),
+    });
+  }
   /** Starts again with these packages. */
   async supply(packages) {
+    this.#own("a package without an upload");
     const file = this.file + ".packages.json";
     writeFileSync(join(out, file), JSON.stringify(packages));
     this.bindings = [
@@ -44,6 +68,7 @@ export class Host extends Worker {
   }
   /** A request to the object with this name, or to the one of the settings. */
   fetch(path, { object, headers, ...init } = {}) {
+    if (object || path.startsWith("/test/")) this.#own(object ?? path);
     const named = object ? { "x-test-object": object } : {};
     return super.fetch(path, { ...init, headers: { ...headers, ...named } });
   }
@@ -130,6 +155,10 @@ export async function check(name, settings, run, secrets = {}) {
     const time = Math.round(performance.now() - started);
     console.log(`ok   ${name} (${time} ms)${note ? ": " + note : ""}`);
   } catch (error) {
+    if (host.lacks) {
+      console.log(`skip ${name}: ${host.lacks} needs the entry of the tests`);
+      return;
+    }
     failures.push(name);
     // Without the requests that went well, the end of the log says more.
     const lines = host.server?.log().split("\n") ?? [];

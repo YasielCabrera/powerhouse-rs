@@ -104,7 +104,7 @@ export const tests = [
         input: { name: "a", attachment: "attachment://v1:${hash}" }
       ) { id } } }`);
       const files = () =>
-        globSync("**/{attachments,objects}/**", {
+        globSync("**/{attachments,objects,blobs}/**", {
           cwd: server.disk,
           withFileTypes: true,
         }).filter(
