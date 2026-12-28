@@ -339,6 +339,7 @@ The callable returns `7`. Omit `--check` to serve the package. Replace `--memory
 | --- | --- | --- |
 | Model | Validation, one-row reduction, errors, upgrades and ordered dispatches in the original code | [Family](../crates/ph-model-js/tests/fixtures/family.ts) |
 | Subgraph | Resolver calls carry the authenticated request, scoped Reactor operations, cancellation and a deadline | [Graph and services](../interop/extensions.ts) |
+| Scalars | GraphQL scalars with their checks, for the subgraphs of every package. [See below](#export-a-scalar) | [Scalars](../interop/package-answers/scalars.ts) |
 | Processor | Registered factory, filters, committed events, correction and recovery | [Processor](../interop/processor.ts) |
 | Host plugin | Ordered transforms, contributions, lifecycle hooks, HTTP handlers and late graphs | [Plugin](../interop/plugin.ts) |
 | Browser package | Connect models, editors, drive apps, tools and opt-in processor factories | [Field Notes](../examples/field-notes) |
@@ -365,7 +366,7 @@ For a model factory use a `models` entry such as `{"entry":"src/index.ts","expor
 
 ### Discover conventional exports
 
-`--discover` opts into importing conventional subgraphs, processor factories, editor arrays and other declared extensions. `--connect` additionally prepares browser entries. The following imports [Field Notes](../examples/field-notes) with its TypeScript model, two editors, browser processor and assistant tool declarations. It leaves dependencies in the SDK checkout.
+`--discover` opts into importing conventional subgraphs, scalars, processor factories, editor arrays and other declared extensions. `--connect` additionally prepares browser entries. The following imports [Field Notes](../examples/field-notes) with its TypeScript model, two editors, browser processor and assistant tool declarations. It leaves dependencies in the SDK checkout.
 
 ```sh
 ph-rs package import ./examples/field-notes target/journal-web --discover --connect
@@ -451,7 +452,6 @@ The host computes the readable documents again for each query that uses a filter
 - Routes of a package get the same headers. Only a route with `auth: "custom"` and a webhook also get `authorization`, `cookie` and other credentials of the caller, because they authenticate the caller themselves. They do not get the tokens of known identity proxies.
 - A client can send any value. Do not decide rights by a header, unless a proxy in front of the server sets it.
 
-#### Receive webhooks once
 #### Name the path of a route
 
 A path of `ctx.http` or `http` has these parts. Each one is a complete segment between two `/`, except in the second row:
@@ -465,6 +465,7 @@ A path of `ctx.http` or `http` has these parts. Each one is a complete segment b
 
 A path can have four optional parameters. If one of several has no value, the first ones get the values. Text after a parameter, such as `:name.json`, two parameters in one segment, or an optional parameter directly before `*path` are not possible, so check the end of the text in the handler. For such a path, the subgraph or the plugin is refused, and the error names the route.
 
+#### Receive webhooks once
 
 With `dedupe`, a webhook gets an event once, and a repeated delivery gets status 200. The host forgets the event if `onRequest` returns `unprocessed: true`, if the process of the package ends, or if the call takes too long. The sender gets an error then, and its retry reaches the package. A retry that arrives while the first call still works gets status 200, as in TypeScript, even if that call fails later. So answer fast, before the sender gives up. After a call that took too long, the work can therefore happen twice. An `onRequest` that throws keeps the event, as in TypeScript, so return `unprocessed: true` if a retry can help. A sender that hangs up does not stop the call.
 
@@ -529,19 +530,44 @@ Throw a `GraphQLError` to give the client a code and more fields. The client rec
 
 A package schema can name the types that TypeScript adds to every subgraph, without defining them:
 
-- the scalars, such as `DateTime` and `JSONObject`
+- the scalars, such as `DateTime` and `JSONObject`, and the scalars that [installed packages export](#export-a-scalar)
 - `IDocument`, `GqlDocument`, `DriveDocument`, `Operation` and the types of its signer
 - for each installed model, the document type and the state types, for example `Sprint` and `Sprint_SprintState`
 
-The server adds only the types that a schema names. [A comparison](../interop/model-schema.mjs) checks the names and definitions against TypeScript. The server does not check the values of a scalar, so a `JSONObject` argument can be a number, which TypeScript refuses. A scalar that another package exports is not shared. Declare it in the schema. Two packages may define the same type [if the definitions are equal](operations.md#packages-that-fail-at-startup).
+The server adds only the types that a schema names. [A comparison](../interop/model-schema.mjs) checks the names and definitions against TypeScript. As in TypeScript, `JSONObject` refuses everything that is not an object, and the other shared scalars accept each value. So check an `EthereumAddress`, a `URL` or a `DateTime` in the resolver. Two packages may define the same type [if the definitions are equal](operations.md#packages-that-fail-at-startup).
 
 A value of an interface or union needs a type. The server asks the resolver `__resolveType` of the interface or union, which `schema.resolveType(...)` also makes. Without one, it reads `__typename` from the value, and then asks `__isTypeOf` of the possible types. This works for a single value, in a list and at each depth of a result.
 
 The server refuses these subgraphs, and the error names the subgraph and the type:
 
-- The schema names a type that neither the package nor an installed model defines. For the same reason, a model package cannot be uninstalled while another package uses its types.
+- The schema names a type that neither the package nor an installed model or package defines. For the same reason, a package cannot be uninstalled while another package uses its types or scalars.
 - The schema defines one of these types itself. It may repeat a scalar.
 - The package has a resolver for a field of one of these types. Use `extend type` to add a field.
+
+#### Export a scalar
+
+The entry `./scalars` of a package exports scalars. Each one has the name of its export:
+
+```ts
+import { defineScalar } from "document-model/scalars";
+import { z } from "zod";
+
+export const Sku = defineScalar({
+  name: "Sku",
+  description: "Two letters and a number",
+  schema: z.string().trim().toUpperCase().regex(/^[A-Z]{2}-\d+$/),
+});
+```
+
+Each subgraph of the server can then name the scalar without a definition, also one of another package. As in TypeScript:
+
+- The server checks every value of a request before a resolver runs, also in a list or an input object. One wrong value refuses the whole request.
+- A resolver receives the value that the schema returned, here `AB-1` for `" ab-1 "`. The schema must return it unchanged if it gets it again.
+- The server does not check what a resolver returns, nor a default in the text of the schema.
+- A subgraph with a resolver for the scalar uses its own code, and only for its own fields.
+- A scalar with the name of a shared one is not used, and the log says so.
+
+`install` and `package add` find the entry. In a [recipe](#mount-a-package-with-several-roles) it is `{"kind":"scalars","entry":"scalars/index.ts","export":"*"}`. If two packages export the same name, the package whose name comes first in the alphabet has it, on every server.
 
 #### GraphQL federation
 

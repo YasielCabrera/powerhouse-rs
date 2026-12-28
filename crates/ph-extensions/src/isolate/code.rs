@@ -115,7 +115,7 @@ impl IsolateCode {
         };
         // A plugin lives as long as its server, and an isolate does not.
         let plugin = kind == "plugin";
-        if !plugin && !matches!(kind, "subgraph" | "processor" | "job" | "piece") {
+        if !plugin && !matches!(kind, "subgraph" | "scalars" | "processor" | "job" | "piece") {
             return refuse(&format!("a process, like each {kind}"));
         }
         if entry.options["database"] == "memory" {

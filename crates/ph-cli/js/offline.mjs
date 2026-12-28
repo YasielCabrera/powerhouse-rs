@@ -120,7 +120,9 @@ function installOffline(result, candidates) {
   );
   if (
     result.models.length ||
-    ["job", "subgraph", "processor", "piece"].some((k) => roles.has(k))
+    ["job", "subgraph", "scalars", "processor", "piece"].some((k) =>
+      roles.has(k),
+    )
   ) {
     external.add("document-model");
     external.add("zod");

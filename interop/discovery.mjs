@@ -108,7 +108,10 @@ export async function negativeCases(root, exec) {
     JSON.stringify({ documentModels: [] }),
   );
   const pkg = JSON.parse(await readFile(join(root, "package.json")));
-  pkg.exports = { "./pieces": "./pieces.ts" };
+  pkg.exports = {
+    "./pieces": "./pieces.ts",
+    "./scalars": "./scalars.ts",
+  };
   await writeFile(join(root, "package.json"), JSON.stringify(pkg));
   await writeFile(
     join(root, "pieces.ts"),
@@ -118,6 +121,8 @@ export async function negativeCases(root, exec) {
     join(root, "format.ts"),
     "export default {actions(){return {}},triggers(){return {}}};",
   );
+  // A new project has the entry before it has a scalar.
+  await writeFile(join(root, "scalars.ts"), "export {};");
   const release = await exec("import", root, "pieces", "--discover");
   assert.deepEqual(
     release.extensions.map((e) => e.kind),
@@ -128,6 +133,18 @@ export async function negativeCases(root, exec) {
     version: pkg.version,
   });
   await writeFile(
+    join(root, "scalars.ts"),
+    'import {defineScalar} from "document-model/scalars"; import {z} from "zod"; export const Sku=defineScalar({name:"Sku",schema:z.string()});',
+  );
+  const shared = await exec("import", root, "scalars", "--discover");
+  assert.deepEqual(
+    shared.extensions.map((e) => [e.kind, e.export]),
+    [
+      ["piece", "default"],
+      ["scalars", "*"],
+    ],
+  );
+  await writeFile(
     join(root, "pieces.ts"),
     'export const pieces=[{name:"@sample/outside",entry:"../outside.ts"}];',
   );
@@ -137,6 +154,6 @@ export async function negativeCases(root, exec) {
     /Entry escapes/,
   );
   console.log(
-    "PASS rejected a missing promised graph and an escaped piece entry, discovered a versioned piece",
+    "PASS rejected a missing promised graph and an escaped piece entry, discovered a versioned piece and the scalars of a package",
   );
 }

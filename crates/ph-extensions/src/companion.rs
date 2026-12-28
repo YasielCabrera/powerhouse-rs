@@ -50,7 +50,7 @@ use tokio::{
 };
 
 /// The version of the messages, as the subprotocol of the WebSocket.
-pub const PROTOCOL: &str = "ph-extension-host.3";
+pub const PROTOCOL: &str = "ph-extension-host.4";
 /// A message has a file or a line, and these have limits of their own.
 const MESSAGE: usize = 32 * 1024 * 1024;
 /// A server that is gone without a word loses its processes after three of

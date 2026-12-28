@@ -592,7 +592,7 @@ const tokens = companion(async ({ direct, token }) => {
       return new Response("only the headers matter here", { status: 500 });
     },
   };
-  const prove = async (token, version = "ph-extension-host.3") => {
+  const prove = async (token, version = "ph-extension-host.4") => {
     await assert.rejects(dialer(fetcher, token)(version));
     return [{ authorization: proof.authorization }, version];
   };

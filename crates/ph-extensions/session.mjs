@@ -22,7 +22,7 @@ class RequestEnded extends Error {
 /** The most text that the extensions of one error may have. */
 const MAX_EXTENSIONS = 16384;
 /** The kinds of parts that run several requests of clients at once. */
-const SHARED = ["subgraph", "plugin"];
+const SHARED = ["subgraph", "scalars", "plugin"];
 /** Errors that the code may ignore. They do not end the process then. */
 const inBackground = new WeakSet();
 /** The errors of the services of the server, with their text and code. */

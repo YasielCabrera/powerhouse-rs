@@ -3,9 +3,10 @@ use crate::http::{
     room::{Answer, Held, NoAnswer, Ticket},
 };
 use crate::{
-    Host, Identity, OperationKind, ReactorGraph, RequestContext,
+    Host, Identity, OperationKind, ReactorGraph, RequestContext, Scalars,
     arguments::Inputs,
     info::{self, Types},
+    scalars::{Checks, Owners},
 };
 use anyhow::{Context, Result, ensure};
 use async_graphql::{
@@ -89,6 +90,12 @@ pub trait Subgraph: Send + Sync + 'static {
     /// then cannot begin again after the host slept.
     fn holds_state(&self) -> bool {
         false
+    }
+    /// The code behind the scalars of its schema. Such a subgraph has nothing
+    /// else, and no route. The other subgraphs can name its scalars without a
+    /// definition.
+    fn scalars(&self) -> Option<&dyn Scalars> {
+        None
     }
     async fn resolve(&self, ctx: &RequestContext, request: FieldRequest) -> Result<Value>;
     async fn subscribe(&self, _ctx: RequestContext, request: FieldRequest) -> Result<Events> {
@@ -197,7 +204,10 @@ impl ApiBuilder {
             Ok(compiled) => compiled,
             Err(_) => {
                 let mut compiled = checked(self.graphs.clone())?;
-                for (index, graph) in optional.iter().enumerate() {
+                // The others can name the scalars of these.
+                let mut optional: Vec<_> = optional.iter().enumerate().collect();
+                optional.sort_by_key(|(_, graph)| graph.scalars().is_none());
+                for (index, graph) in optional {
                     match with(&compiled.graphs, std::slice::from_ref(graph)) {
                         Ok(next) => compiled = next,
                         Err(error) => refused.push((index, error)),
@@ -280,13 +290,20 @@ fn add(graphs: &Graphs, more: &[Arc<dyn Subgraph>]) -> Result<Graphs> {
 }
 fn mount(graphs: &mut Graphs, graph: Arc<dyn Subgraph>) -> Result<()> {
     let name = graph.name();
-    validate_route(name)?;
+    if graph.scalars().is_none() {
+        validate_route(name)?;
+    }
     if let Some(other) = graphs.get(name) {
         let (graph, other) = (label(graph.as_ref()), label(other.as_ref()));
         anyhow::bail!("{graph} has the name of the mounted {other}");
     }
     graphs.insert(name.to_owned(), graph);
     Ok(())
+}
+/// The subgraphs that a client can ask on their own.
+fn routes(graphs: &Graphs) -> impl Iterator<Item = &String> {
+    let served = graphs.iter().filter(|(_, graph)| graph.scalars().is_none());
+    served.map(|(route, _)| route)
 }
 fn validate_route(name: &str) -> Result<()> {
     ensure!(
@@ -310,7 +327,7 @@ impl Api {
     pub fn routes(&self) -> Vec<String> {
         self.compiled
             .read()
-            .map(|c| c.graphs.keys().cloned().collect())
+            .map(|c| routes(&c.graphs).cloned().collect())
             .unwrap_or_default()
     }
     /// Whether this request may subscribe to a graph that
@@ -366,7 +383,10 @@ impl Api {
         let graph = schemas.graphs.get(route);
         let graph = graph.context("SubgraphNotFoundError")?;
         Ok(match schemas.shared()?.routes.get(route) {
-            Some(shared) => format!("{}\n{}", graph.sdl(), shared.sdl()),
+            Some(shared) => {
+                let shared = crate::shared::missing(shared.sdl(), graph.sdl())?;
+                format!("{}\n{shared}", graph.sdl())
+            }
             None => graph.sdl().to_owned(),
         })
     }
@@ -465,12 +485,16 @@ impl Api {
             Ok(())
         };
         for name in remove {
-            validate(name)?;
-            ensure!(graphs.remove(name).is_some(), "SubgraphNotFoundError");
+            let old = graphs.remove(name).context("SubgraphNotFoundError")?;
+            if old.scalars().is_none() {
+                validate(name)?;
+            }
         }
         for graph in add {
             let name = graph.name().to_owned();
-            validate(&name)?;
+            if graph.scalars().is_none() {
+                validate(&name)?;
+            }
             if !replace {
                 mount(&mut graphs, graph)?;
                 lifetimes.remove(&name);
@@ -507,7 +531,7 @@ impl Compiled {
         for route in graphs.keys() {
             lifetimes.entry(route.clone()).or_default();
         }
-        let routes = graphs.keys().cloned().chain([String::new()]);
+        let routes = routes(&graphs).cloned().chain([String::new()]);
         let schemas = Arc::new(Schemas {
             built: routes.map(|route| (route, OnceLock::new())).collect(),
             graphs: graphs.clone(),
@@ -542,11 +566,12 @@ struct Schemas {
 struct SharedTypes {
     routes: BTreeMap<String, Arc<dyn Subgraph>>,
     common: Option<Arc<dyn Subgraph>>,
+    scalars: Owners,
 }
 impl Schemas {
     /// Build all of them, to find the ones that do not fit together.
     fn check(&self) -> Result<()> {
-        let routes = self.graphs.keys().map(String::as_str);
+        let routes = routes(&self.graphs).map(String::as_str);
         for route in routes.chain([""]) {
             self.get(route)?;
         }
@@ -569,8 +594,11 @@ impl Schemas {
     /// definition of each type. A model graph already defines the types of its
     /// own model.
     fn parts(&self) -> (Subgraphs, Subgraphs) {
-        let graphs = self.graphs.values().cloned();
-        graphs.partition(|graph| graph.shared_types())
+        let graphs = self
+            .graphs
+            .values()
+            .filter(|graph| graph.scalars().is_none());
+        graphs.cloned().partition(|graph| graph.shared_types())
     }
     fn shared(&self) -> Result<&SharedTypes> {
         if let Some(shared) = self.shared.get() {
@@ -582,8 +610,12 @@ impl Schemas {
         }
         let mut shared = SharedTypes::default();
         let (packages, hosted) = self.parts();
-        if !packages.is_empty() {
-            let types = crate::shared::Shared::new(&self.registry)?;
+        let scalars: Subgraphs = self.graphs.values().cloned().collect();
+        let scalars = scalars.into_iter().filter(|g| g.scalars().is_some());
+        let scalars: Subgraphs = scalars.collect();
+        if !packages.is_empty() || !scalars.is_empty() {
+            let mut types = crate::shared::Shared::new(&self.registry)?;
+            shared.scalars = types.admit(&scalars)?;
             let mut all = BTreeSet::new();
             for graph in &packages {
                 let names = types.needed(graph.as_ref())?;
@@ -600,14 +632,15 @@ impl Schemas {
         let Some(graph) = self.graphs.get(route) else {
             let (packages, hosted) = self.parts();
             let all = hosted.into_iter().chain(shared.common.clone());
-            return compile(all.chain(packages), &self.lifetimes, None, self.cost);
+            let all = all.chain(packages);
+            return compile(all, &self.lifetimes, None, self.cost, &shared.scalars);
         };
         let discovery = graph
             .document_catalog()
             .then(|| crate::discovery::Discovery::new(graph.as_ref(), &self.registry))
             .transpose()?;
         let own = shared.routes.get(route).into_iter().chain([graph]).cloned();
-        compile(own, &self.lifetimes, discovery, self.cost)
+        compile(own, &self.lifetimes, discovery, self.cost, &shared.scalars)
             .with_context(|| format!("{} has an invalid schema", label(graph.as_ref())))
     }
 }
@@ -707,15 +740,14 @@ fn context(
     }
     let (selection, info) = match catalog.types.as_ref().filter(|_| owner.graph.needs_info()) {
         Some(types) => {
-            let (selection, types) = types.selection(ctx, &field.ty, &catalog.inputs, &|leaf| {
-                owner.graph.converts(leaf)
-            });
+            let graph = owner.graph.as_ref();
+            let (selection, types) = types.selection(ctx, &field.ty, &catalog.inputs, graph);
             let info = info::describe(ctx, &context.operation, &field.ty, types, &owner.inputs);
             (selection, info)
         }
         None => (selection(ctx.field()), Value::Null),
     };
-    let arguments = catalog.inputs.resolve(ctx, &field.arguments)?;
+    let arguments = (catalog.inputs).resolve(ctx, &field.arguments, owner.graph.as_ref())?;
     Ok((
         context,
         FieldRequest {
@@ -930,6 +962,15 @@ impl Refusal {
     pub fn timeout(message: String) -> Self {
         Self::new("TIMEOUT", message)
     }
+    /// The caller may ask again after this time, and `retryAfterMs` has it.
+    pub fn too_many_requests(message: String, after: std::time::Duration) -> Self {
+        let mut refusal = Self::new("TOO_MANY_REQUESTS", message);
+        let millis = after.as_micros().div_ceil(1000) as u64;
+        refusal
+            .extensions
+            .insert("retryAfterMs".into(), json!(millis));
+        refusal
+    }
     pub(crate) fn too_many_subscriptions(message: String) -> Self {
         Self::new("TOO_MANY_SUBSCRIPTIONS", message)
     }
@@ -957,15 +998,6 @@ impl std::error::Error for Consequence {}
 
 /// Where a resolver error happened, in the names of the schema.
 struct Place<'a> {
-    /// The caller may ask again after this time, and `retryAfterMs` has it.
-    pub fn too_many_requests(message: String, after: std::time::Duration) -> Self {
-        let mut refusal = Self::new("TOO_MANY_REQUESTS", message);
-        let millis = after.as_micros().div_ceil(1000) as u64;
-        refusal
-            .extensions
-            .insert("retryAfterMs".into(), json!(millis));
-        refusal
-    }
     graph: &'a dyn Subgraph,
     parent: &'a str,
     field: &'a str,
@@ -1585,6 +1617,7 @@ fn compile(
     lifetimes: &Lifetimes,
     discovery: Option<crate::discovery::Discovery>,
     max_cost: u64,
+    scalars: &Owners,
 ) -> Result<gql::Schema> {
     let mut definitions: BTreeMap<String, Vec<Definition>> = BTreeMap::new();
     let mut catalog = Catalog::default();
@@ -1593,7 +1626,10 @@ fn compile(
     if graphs.iter().any(|graph| graph.needs_info()) {
         catalog.types = Some(Types::default());
     }
+    let mut checks = Checks::new(scalars.clone());
     for graph in graphs {
+        // A package can bring its own code for a scalar.
+        let own = checks.own(graph.as_ref());
         let parsed = crate::text::parse_schema(graph.sdl())
             .with_context(|| format!("invalid schema of {}", label(graph.as_ref())))?;
         for item in parsed.definitions {
@@ -1601,6 +1637,7 @@ fn compile(
                 continue;
             };
             let def = ty.node;
+            checks.insert(&def, &own);
             let name = def.name.node.to_string();
             if let Some(types) = &mut catalog.types {
                 types.insert(&def, graph.as_ref());
@@ -1635,7 +1672,10 @@ fn compile(
             .contains_key("Subscription")
             .then_some("Subscription"),
     )
-    .extension(crate::weight::QueryWeight { max_cost })
+    .extension(crate::weight::QueryWeight {
+        max_cost,
+        checks: Arc::new(checks),
+    })
     .extension(crate::pace::Pace)
     .extension(crate::paths::Paths)
     .extension(crate::unions::UnionFragments)
@@ -1658,7 +1698,14 @@ fn compile(
         match &def.kind {
             TypeKind::Scalar => {
                 if !matches!(name.as_str(), "String" | "Int" | "ID" | "Float" | "Boolean") {
-                    schema = schema.register(gql::Scalar::new(name));
+                    let mut scalar = gql::Scalar::new(name);
+                    let mut texts = entries
+                        .iter()
+                        .filter_map(|(def, _)| def.description.as_ref());
+                    if let Some(description) = texts.next() {
+                        scalar = scalar.description(&description.node);
+                    }
+                    schema = schema.register(scalar);
                 }
             }
             TypeKind::Enum(items) => {

@@ -258,7 +258,9 @@ impl Packages {
         for export in started {
             match export {
                 Export::Graph(_, Ok(graph)) => running.graphs.push(graph),
-                Export::Graph(export, Err(e)) => failures.leave_out(&package.name, &export, e)?,
+                Export::Graph(part, Err(e)) => {
+                    failures.leave_out(&package.name, (&part.kind, &part.export), e)?;
+                }
                 Export::Processor(processor, timeout) => {
                     running.nodes.push(processor.node());
                     let mut runner = Runner::new(self.0.reactor.clone(), *processor)?
@@ -379,7 +381,13 @@ impl Packages {
     }
     /// The work that starts the packages of [`Packages::restore`] which wait.
     pub fn late(&self) -> Result<Vec<Arc<dyn Task>>> {
-        let waiting = std::mem::take(&mut *self.waiting());
+        let mut waiting = std::mem::take(&mut *self.waiting());
+        // Other packages can name the scalars of these.
+        let has = |package: &VerifiedPackage| {
+            let mut parts = package.extensions.iter();
+            parts.any(|part| part.kind == "scalars")
+        };
+        waiting.sort_by_key(|package| !has(package));
         let late = waiting.into_iter().map(|package| {
             let late = Late::new(self.clone(), package)?;
             Ok(Arc::new(late) as Arc<dyn Task>)
@@ -425,7 +433,10 @@ impl Packages {
         let mut running = self.mount(package.clone(), started, &failures).await?;
         let api = self.api()?;
         let mut fits = vec![];
-        for graph in std::mem::take(&mut running.graphs) {
+        // The others can name the scalars of these.
+        let mut graphs = std::mem::take(&mut running.graphs);
+        graphs.sort_by_key(|graph| graph.scalars().is_none());
+        for graph in graphs {
             match api.stage(&[], vec![Arc::new(graph.clone())]) {
                 Ok(schema) => {
                     schema.publish();

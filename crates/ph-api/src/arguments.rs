@@ -2,10 +2,13 @@
 //! the defaults of arguments, but not those of input fields, and it turns a
 //! variable without a value into `null`. In GraphQL such a variable counts as
 //! absent, so that the default applies. An explicit `null` stays `null`.
+use crate::{
+    Subgraph,
+    scalars::{Given, substitute},
+};
 use anyhow::{Result, ensure};
 use async_graphql::{Context, Error, Name, Positioned, Value, indexmap::IndexMap};
 use async_graphql_parser::types::{BaseType, InputValueDefinition, Type};
-use async_graphql_value::Value as Literal;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The name of a type without its lists.
@@ -31,13 +34,17 @@ impl Inputs {
         &self,
         ctx: &Context<'_>,
         declared: &[InputValueDefinition],
+        graph: &dyn Subgraph,
     ) -> async_graphql::Result<serde_json::Map<String, serde_json::Value>> {
         let given = &ctx.item.node.arguments;
+        let env = ctx.query_env;
+        let read = |value| substitute(&env.operation.node, &env.variables, value);
         let given = given
             .iter()
-            .filter_map(|(name, value)| Some((name.node.clone(), substitute(ctx, &value.node)?)))
+            .filter_map(|(name, value)| Some((name.node.clone(), read(&value.node)?)))
             .collect();
-        self.object(declared, given)
+        let parsed = ctx.data_opt().map(|parsed| Given { parsed, graph });
+        self.object(declared, given, parsed.as_ref())
             .map_err(|(name, reason)| Error::new(format!("Argument \"{name}\" {reason}")))?
             .into_iter()
             .map(|(name, value)| Ok((name.to_string(), value.into_json()?)))
@@ -49,6 +56,7 @@ impl Inputs {
         &self,
         declared: &[InputValueDefinition],
         mut given: IndexMap<Name, Value>,
+        parsed: Option<&Given<'_>>,
     ) -> Result<IndexMap<Name, Value>, (Name, String)> {
         let mut result = IndexMap::with_capacity(declared.len());
         for field in declared {
@@ -56,7 +64,9 @@ impl Inputs {
             let default = || Some(field.default_value.as_ref()?.node.clone());
             match given.shift_remove(name).or_else(default) {
                 Some(value) => {
-                    let value = self.value(ty, value).map_err(|e| (name.clone(), e))?;
+                    let value = self
+                        .value(ty, value, parsed)
+                        .map_err(|e| (name.clone(), e))?;
                     result.insert(name.clone(), value);
                 }
                 None if ty.nullable => {}
@@ -69,7 +79,7 @@ impl Inputs {
         Ok(result)
     }
 
-    fn value(&self, ty: &Type, value: Value) -> Result<Value, String> {
+    fn value(&self, ty: &Type, value: Value, parsed: Option<&Given<'_>>) -> Result<Value, String> {
         if value == Value::Null {
             return if ty.nullable {
                 Ok(value)
@@ -77,22 +87,28 @@ impl Inputs {
                 Err(format!("of non-null type \"{ty}\" must not be null."))
             };
         }
+        if let (BaseType::Named(name), Some(parsed)) = (&ty.base, parsed)
+            && let Some(value) = parsed.get(name, &value)
+        {
+            return Ok(value);
+        }
         match (&ty.base, value) {
             (BaseType::List(item), Value::List(values)) => values
                 .into_iter()
-                .map(|value| self.value(item, value))
+                .map(|value| self.value(item, value, parsed))
                 .collect::<Result<_, _>>()
                 .map(Value::List),
             // One value stands for a list of one.
-            (BaseType::List(item), value) => Ok(Value::List(vec![self.value(item, value)?])),
+            (BaseType::List(item), value) => {
+                Ok(Value::List(vec![self.value(item, value, parsed)?]))
+            }
             (BaseType::Named(name), Value::Object(given)) => match self.0.get(name.as_str()) {
-                Some(fields) => {
-                    self.object(fields, given)
-                        .map(Value::Object)
-                        .map_err(|(field, reason)| {
-                            format!("has an invalid value: field \"{name}.{field}\" {reason}")
-                        })
-                }
+                Some(fields) => self
+                    .object(fields, given, parsed)
+                    .map(Value::Object)
+                    .map_err(|(field, reason)| {
+                        format!("has an invalid value: field \"{name}.{field}\" {reason}")
+                    }),
                 None => Ok(Value::Object(given)),
             },
             (BaseType::Named(name), Value::Number(number)) if name == "ID" => {
@@ -195,32 +211,4 @@ impl Inputs {
             _ => Ok(()),
         }
     }
-}
-
-/// The value of an argument, or `None` if it is a variable without a value.
-pub(crate) fn substitute(ctx: &Context<'_>, value: &Literal) -> Option<Value> {
-    Some(match value {
-        Literal::Variable(name) => {
-            let env = ctx.query_env;
-            let definitions = &env.operation.node.variable_definitions;
-            let default = || {
-                let definition = definitions.iter().find(|v| v.node.name.node == *name)?;
-                Some(&definition.node.default_value.as_ref()?.node)
-            };
-            env.variables.get(name).or_else(default)?.clone()
-        }
-        Literal::List(values) => Value::List(
-            values
-                .iter()
-                .map(|value| substitute(ctx, value).unwrap_or_default())
-                .collect(),
-        ),
-        Literal::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .filter_map(|(name, value)| Some((name.clone(), substitute(ctx, value)?)))
-                .collect(),
-        ),
-        value => value.clone().into_const()?,
-    })
 }

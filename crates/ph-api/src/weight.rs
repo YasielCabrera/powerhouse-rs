@@ -1,7 +1,11 @@
 //! Bound the work in a query before async-graphql sees it. The library
 //! follows every copy of a fragment when it checks its own limits, so a
 //! short query can ask for 2^30 visits. Measure each fragment once instead.
-use crate::{http::large::Handover, text::parse};
+use crate::{
+    http::large::Handover,
+    scalars::{Checks, Found, Literals, Parsed, Uses},
+    text::parse,
+};
 use async_graphql::{
     ErrorExtensionValues, Pos, Positioned, Request, Response, ServerError, ServerResult,
     ValidationResult, Value, Variables,
@@ -47,12 +51,16 @@ pub(crate) const RESOLUTION_FAILED: &str = "OPERATION_RESOLUTION_FAILURE";
 
 pub(crate) struct QueryWeight {
     pub max_cost: u64,
+    pub checks: Arc<Checks>,
 }
 impl ExtensionFactory for QueryWeight {
     fn create(&self) -> Arc<dyn Extension> {
         Arc::new(Admission {
             max_cost: self.max_cost,
             unusable: OnceLock::new(),
+            checks: self.checks.clone(),
+            scalars: OnceLock::new(),
+            parsed: Parsed::default(),
         })
     }
 }
@@ -61,6 +69,11 @@ struct Admission {
     /// Why a valid document cannot run: it has no operation of the requested
     /// name, or the variables do not fit.
     unusable: OnceLock<Vec<ServerError>>,
+    checks: Arc<Checks>,
+    /// The values of package scalars, and what is wrong in the text of the
+    /// others.
+    scalars: OnceLock<(Vec<Found>, Vec<ServerError>)>,
+    parsed: Parsed,
 }
 #[async_trait]
 impl Extension for Admission {
@@ -83,13 +96,45 @@ impl Extension for Admission {
             let result = check(doc, registry, &variables, self.max_cost);
             let _ = self.unusable.set(match operation(doc, name.as_deref()) {
                 Ok(operation) => {
-                    crate::variables::check(operation, &variables, registry, handover.as_deref())
+                    let mut literals = Literals {
+                        registry,
+                        operation,
+                        variables: &variables,
+                        checks: &self.checks,
+                        uses: Uses::new(),
+                        runs: true,
+                        found: vec![],
+                        errors: vec![],
+                    };
+                    // A document that is too large never runs.
+                    if result.is_ok() {
+                        literals.read(doc);
+                    }
+                    let mut found = literals.found;
+                    let unusable = crate::variables::check(
+                        operation,
+                        &variables,
+                        registry,
+                        handover.as_deref(),
+                        &self.checks.owners,
+                        &literals.uses,
+                        &mut found,
+                    );
+                    let _ = self.scalars.set((found, literals.errors));
+                    unusable
                 }
                 Err(error) => vec![error],
             });
             result
         })?;
         request.variables = variables;
+        if self
+            .scalars
+            .get()
+            .is_some_and(|(found, _)| !found.is_empty())
+        {
+            request = request.data(self.parsed.clone());
+        }
         Ok(request)
     }
     async fn parse_query(
@@ -111,7 +156,20 @@ impl Extension for Admission {
         let unusable = self.unusable.get().cloned().unwrap_or_default();
         match aside(|| futures::executor::block_on(next.run(ctx))) {
             Ok(_) if !unusable.is_empty() => Err(unusable),
-            Ok(result) => Ok(result),
+            Ok(result) => {
+                let Some((found, errors)) = self.scalars.get() else {
+                    return Ok(result);
+                };
+                let mut errors = errors.clone();
+                if errors.is_empty() && !found.is_empty() {
+                    errors = self.parsed.fill(found, &self.checks.owners).await;
+                }
+                errors.truncate(crate::variables::MAX_ERRORS);
+                match errors.is_empty() {
+                    true => Ok(result),
+                    false => Err(errors),
+                }
+            }
             // The library reports the value of a variable here, at the
             // argument that uses it.
             Err(errors)

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use futures::{StreamExt, TryStreamExt};
 use ph_api::Host;
 use ph_extensions::{NodeGraph, NodeProcessor, NodeTask, isolate::StartsLater};
-use ph_packages::VerifiedPackage;
+use ph_packages::{Extension, VerifiedPackage};
 use ph_workflow::Piece;
 use std::{sync::Arc, time::Duration};
 
@@ -13,7 +13,7 @@ const PACKAGES: usize = 4;
 
 pub(crate) enum Export {
     /// A server can run without a subgraph that does not load.
-    Graph(String, Result<NodeGraph>),
+    Graph(Extension, Result<NodeGraph>),
     /// With the time for one operation.
     Processor(Box<NodeProcessor>, Duration),
     Job(NodeTask),
@@ -39,7 +39,10 @@ pub(crate) async fn start(
     package: &Arc<VerifiedPackage>,
 ) -> Result<Vec<Export>> {
     provision.check_analytics(package);
-    let runs = |kind: &str| matches!(kind, "subgraph" | "processor" | "job" | "piece" | "plugin");
+    let runs = |kind: &str| {
+        let kinds = ["subgraph", "scalars", "processor", "job", "piece", "plugin"];
+        kinds.contains(&kind)
+    };
     if !provision.runs_code() {
         if package.extensions.iter().any(|e| runs(&e.kind)) {
             tracing::warn!(
@@ -54,14 +57,14 @@ pub(crate) async fn start(
         let (entry, options) = provision.entry(package, index)?;
         let part = failures::part(&package.name, extension);
         started.push(match entry.kind() {
-            "subgraph" => {
+            "subgraph" | "scalars" => {
                 let graph = NodeGraph::open_with(entry, options, Some(host.clone())).await;
                 if let Err(error) = &graph
                     && error.is::<StartsLater>()
                 {
                     return graph.map(|_| vec![]);
                 }
-                Export::Graph(extension.export.clone(), graph)
+                Export::Graph(extension.clone(), graph)
             }
             "processor" => {
                 let timeout = options.timeout;

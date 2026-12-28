@@ -138,7 +138,7 @@ impl Connection {
             // For the others the host ends the process, because the old call
             // could still work while its next try runs.
             grace: match entry.kind() {
-                "subgraph" | "plugin" => Duration::from_secs(3),
+                "subgraph" | "scalars" | "plugin" => Duration::from_secs(3),
                 _ => Duration::from_millis(750),
             },
             checked: Mutex::new(None),

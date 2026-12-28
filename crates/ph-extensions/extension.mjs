@@ -389,7 +389,7 @@ async function initialize(req) {
   const entry = resolveEntry(req.specifier, false);
   modelRuntime = prepareSources(entry, req.approvedSources);
   const module = await import(entry);
-  component = select(module, req.export);
+  component = req.kind === "scalars" ? module : select(module, req.export);
   kind = req.kind;
   background.id = req.background;
   background.part = local.getStore().part;
@@ -404,6 +404,8 @@ async function initialize(req) {
     return describePiece(component, config);
   }
   if (req.kind === "plugin") return openPlugin(req);
+  if (req.kind === "scalars")
+    return openScalars(module, req.package ?? req.export);
   httpScope = createScope(req);
   await openServices(req);
   if (req.kind === "subgraph") {
@@ -517,6 +519,8 @@ async function dispatch({ request: q, user, write }) {
       const fn = typeof component === "function" ? component : component.run;
       return fn.call(component, config);
     }
+    case "scalars":
+      return parseScalars(q.values);
     case "unsubscribe":
       await closeSubscription(q.stream);
       return true;

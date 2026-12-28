@@ -29,7 +29,7 @@ const REST_TIME: Duration = Duration::from_secs(5);
 /// because the code of a subgraph waits for its answer without giving up the
 /// thread. A plugin never starts again, and a piece may work for hours.
 pub fn shares(kind: &str) -> bool {
-    matches!(kind, "subgraph" | "processor" | "job")
+    matches!(kind, "subgraph" | "scalars" | "processor" | "job")
 }
 
 /// The last process, and whether it has ended.
@@ -174,7 +174,8 @@ impl Process {
             number,
             Part {
                 export: entry.export.clone(),
-                stays: entry.kind != "subgraph" || entry.options["database"] == "memory",
+                stays: !matches!(&*entry.kind, "subgraph" | "scalars")
+                    || entry.options["database"] == "memory",
                 leaving: false,
                 watched,
                 database: entry.database.clone(),
@@ -239,7 +240,7 @@ impl Process {
         });
         if let Some(idle) = options
             .idle
-            .filter(|_| entry.kind == "subgraph" || shared.is_some())
+            .filter(|_| matches!(&*entry.kind, "subgraph" | "scalars") || shared.is_some())
         {
             tokio::spawn(rest(Arc::downgrade(&process), idle));
         }

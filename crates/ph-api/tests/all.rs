@@ -24,6 +24,7 @@ mod polls;
 mod query_limits;
 mod readiness;
 mod room;
+mod scalars;
 mod shared;
 mod sockets;
 mod streams;

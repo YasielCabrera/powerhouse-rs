@@ -1,5 +1,9 @@
 // Appended to the importer. Discovery is deliberately opt-in because the server
 // entries of a trusted package may run code while their exports are read.
+/** The name of all parts of a kind in a message. */
+function parts(kind) {
+  return kind.replace(/s?$/, "s");
+}
 async function discoverEntries() {
   if (single) throw Error("--discover expects a package directory or npm name");
   const selected = new Set(recipe.extensions.map((e) => e.kind));
@@ -7,7 +11,7 @@ async function discoverEntries() {
   const dedicated = (role) => choose(role, undefined, { dedicated: true });
   const add = async (kind, path, required) => {
     if (!path) return;
-    await optional(kind + "s", async () => {
+    await optional(parts(kind), async () => {
       candidates.push({ kind, path: await nodeBundle(path), required });
     });
   };
@@ -25,6 +29,7 @@ async function discoverEntries() {
       dedicated("subgraph") ?? (graphs ? choose("subgraph") : undefined),
       graphs,
     );
+  if (!selected.has("scalars")) await add("scalars", dedicated("scalars"));
   if (!selected.has("processor")) {
     const required = inventory("processors")?.length;
     const path =
@@ -158,7 +163,7 @@ async function resolveCandidates(candidates) {
   // Use the same predicate as the Vite, registry and filesystem loaders.
   // This also handles aliases, duplicate reexports and abstract bases.
   // An SDK without it is not a defect of the package.
-  const { extractSubgraphs } = candidates.some((c) => c.kind !== "processor")
+  const { extractSubgraphs } = candidates.some((c) => c.kind === "subgraph")
     ? await import(
         import.meta.resolve(
           "@powerhousedao/reactor-api",
@@ -167,12 +172,19 @@ async function resolveCandidates(candidates) {
       )
     : {};
   for (const candidate of candidates)
-    await optional(candidate.kind + "s", () =>
+    await optional(parts(candidate.kind), () =>
       resolveCandidate(candidate, extractSubgraphs),
     );
 }
 async function resolveCandidate({ kind, path, required }, extractSubgraphs) {
   const namespace = await import(pathToFileURL(join(dir, path)).href);
+  if (kind === "scalars") {
+    // As in TypeScript, `ph init` writes the entry before there is a scalar.
+    const brand = Symbol.for("powerhouse.scalar-definition");
+    if (Object.values(namespace).some((v) => Object(v) === v && brand in v))
+      extensions.push({ kind, path, export: "*", options: {} });
+    return;
+  }
   if (kind === "processor") {
     const key =
       typeof namespace.processorFactory === "function"
@@ -249,7 +261,7 @@ function leaveOutUndeclared(candidates) {
       }
   };
   keep(models, () => undefined);
-  keep(candidates, ({ kind }) => kind + "s");
+  keep(candidates, ({ kind }) => parts(kind));
   keep(extensions, (item) => found.get(item));
 }
 async function keepIf(extension, part, load) {
