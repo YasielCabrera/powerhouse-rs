@@ -19,7 +19,7 @@ use ph_packages::{
 };
 use ph_rt::duty::{Budget, CancellationToken, Duty, Next};
 use ph_runtime::{AppKey, Approved, Aside, Claims, Models, Runtime, VerifiedPackage, now};
-use ph_store::MemoryStore;
+use ph_store::{MemoryStore, Store};
 use ph_switchboard::{
     AccessMode, Config, Embedded, Number, Parts, Reports, Route, Services, Switchboard, Variables,
 };
@@ -37,6 +37,7 @@ use tokio::sync::Notify;
 use tower::ServiceExt;
 
 const ADMIN: &str = "0x00000000000000000000000000000000000000aa";
+const INSTALL: &str = r#"mutation{Packages{installPackage(name:"notes"){package{name}}}}"#;
 
 fn config() -> Config {
     let mut config = Config::default();
@@ -327,13 +328,12 @@ async fn a_package_change_without_an_answer_is_looked_up() -> Result<()> {
     parts.packages = Some(Arc::new(Hosted(Default::default())));
     let services = Services::build(parts).await?;
     let token = sign_in(&services).await?;
-    let install = r#"mutation{Packages{installPackage(name:"notes"){package{name}}}}"#;
     let remove = r#"mutation{Packages{uninstallPackage(name:"notes")}}"#;
     let runs = async || graphql(&services, &token, "{notes}").await.is_ok();
 
     // The store still answers other questions, so the caller learns the end.
     store.lose(PACKAGES);
-    graphql(&services, &token, install).await?;
+    graphql(&services, &token, INSTALL).await?;
     ensure!(runs().await);
     store.lose(PACKAGES);
     graphql(&services, &token, remove).await?;
@@ -342,9 +342,9 @@ async fn a_package_change_without_an_answer_is_looked_up() -> Result<()> {
     // It is away for a while. The same request works then, and so does another.
     store.leaves.store(true, SeqCst);
     store.lose(PACKAGES);
-    ensure!(graphql(&services, &token, install).await.is_err());
+    ensure!(graphql(&services, &token, INSTALL).await.is_err());
     store.heal();
-    graphql(&services, &token, install).await?;
+    graphql(&services, &token, INSTALL).await?;
     ensure!(runs().await);
     store.lose(PACKAGES);
     ensure!(graphql(&services, &token, remove).await.is_err());
@@ -352,21 +352,21 @@ async fn a_package_change_without_an_answer_is_looked_up() -> Result<()> {
     graphql(&services, &token, remove).await?;
     ensure!(!runs().await);
     store.lose(PACKAGES);
-    ensure!(graphql(&services, &token, install).await.is_err());
+    ensure!(graphql(&services, &token, INSTALL).await.is_err());
     store.heal();
     graphql(&services, &token, remove).await?;
     ensure!(!runs().await);
     // This one arrives only after the server has looked for it.
     *store.late.lock().unwrap() = Some(PACKAGES);
-    ensure!(graphql(&services, &token, install).await.is_err());
+    ensure!(graphql(&services, &token, INSTALL).await.is_err());
     *store.overtaken.lock().unwrap() = Some(PACKAGES);
     graphql(&services, &token, remove).await?;
     ensure!(!runs().await);
     // It never got this one.
     *store.unwritten.lock().unwrap() = (PACKAGES, 1);
-    ensure!(graphql(&services, &token, install).await.is_err());
+    ensure!(graphql(&services, &token, INSTALL).await.is_err());
     ensure!(!runs().await);
-    graphql(&services, &token, install).await?;
+    graphql(&services, &token, INSTALL).await?;
     ensure!(runs().await);
     services.close().await?;
     runtime.close().await
@@ -388,8 +388,7 @@ async fn the_host_learns_about_the_work_of_an_installed_package() -> Result<()> 
     let mut news = services.news().listen();
     ensure!(!news.has_changed()?);
 
-    let install = r#"mutation{Packages{installPackage(name:"notes"){package{name}}}}"#;
-    graphql(&services, &token, install).await?;
+    graphql(&services, &token, INSTALL).await?;
     ensure!(news.has_changed()?);
     news.mark_unchanged();
     let gained: Vec<_> = names(&services).difference(&before).cloned().collect();
@@ -804,13 +803,13 @@ impl PackageFiles for Storage {
 }
 /// The next start of a server that takes uploads.
 async fn start_with(
-    store: &Arc<MemoryStore>,
+    store: &Arc<impl Store + 'static>,
     storage: Option<&Arc<Storage>>,
 ) -> Result<(Runtime, Embedded)> {
     start_code(store, storage, Default::default()).await
 }
 async fn start_code(
-    store: &Arc<MemoryStore>,
+    store: &Arc<impl Store + 'static>,
     storage: Option<&Arc<Storage>>,
     code: Arc<InProcess>,
 ) -> Result<(Runtime, Embedded)> {
@@ -853,6 +852,35 @@ async fn upload(
 }
 
 #[tokio::test]
+async fn an_update_that_fails_after_a_lost_answer_is_an_error() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let storage = Arc::new(Storage {
+        folder: Folder::new(folder.path().join("packages")),
+        away: AtomicBool::new(false),
+    });
+    let store = Outage::new();
+    let (runtime, services) = start_with(&store, Some(&storage)).await?;
+    let token = sign_in(&services).await?;
+    let (first, archive) = packed("notes", &["subgraph"])?;
+    let (status, text) = upload(&services, Some(&token), &first, &archive).await?;
+    assert_eq!(status, 200, "{text}");
+    store.leaves.store(true, SeqCst);
+    store.lose("runtime.packages");
+    ensure!(graphql(&services, &token, INSTALL).await.is_err());
+    store.heal();
+    graphql(&services, &token, INSTALL).await?;
+
+    let (second, archive) = packed("notes", &["subgraph", "job"])?;
+    let (status, text) = upload(&services, Some(&token), &second, &archive).await?;
+    assert_eq!(status, 200, "{text}");
+    storage.remove(&second).await?;
+    let answer = graphql(&services, &token, INSTALL).await;
+    ensure!(answer.is_err(), "the first version again: {answer:?}");
+    services.close().await?;
+    runtime.close().await
+}
+
+#[tokio::test]
 async fn a_start_that_fails_too_late_changes_nothing() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let storage = Arc::new(Storage {
@@ -865,8 +893,7 @@ async fn a_start_that_fails_too_late_changes_nothing() -> Result<()> {
     let (digest, archive) = packed("notes", &["job"])?;
     let (status, text) = upload(&services, Some(&token), &digest, &archive).await?;
     assert_eq!(status, 200, "{text}");
-    let install = r#"mutation{Packages{installPackage(name:"notes"){package{name}}}}"#;
-    graphql(&services, &token, install).await?;
+    graphql(&services, &token, INSTALL).await?;
     services.close().await?;
     runtime.close().await?;
 
@@ -896,7 +923,6 @@ async fn a_start_that_fails_too_late_changes_nothing() -> Result<()> {
 
 #[tokio::test]
 async fn an_administrator_uploads_a_package() -> Result<()> {
-    const INSTALL: &str = r#"mutation{Packages{installPackage(name:"notes"){package{name}}}}"#;
     let folder = tempfile::tempdir()?;
     let storage = Arc::new(Storage {
         folder: Folder::new(folder.path().join("packages")),
