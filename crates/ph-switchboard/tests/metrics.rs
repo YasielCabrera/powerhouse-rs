@@ -1,5 +1,5 @@
 //! A scraper reads the metrics of a protected server, and nothing else.
-use crate::{probe, watched};
+use crate::{every, probe, watched};
 use anyhow::{Context, Result, ensure};
 use axum::{
     body::{Body, to_bytes},
@@ -195,4 +195,54 @@ async fn a_scrape_reads_the_same_with_one_and_with_many_channels() -> Result<()>
     }
     assert_eq!(work[0], work[1]);
     Ok(())
+}
+
+/// A processor has a record for each drive, and a collector asks all the time.
+#[tokio::test(start_paused = true)]
+async fn scrapes_do_not_read_many_records_of_processors_each_time() -> Result<()> {
+    const DRIVES: &str = "processor.drives";
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let mut config = Config::default();
+    config.node.memory = true;
+    config.node.examples = true;
+    let (key, node) = (AppKey::generate(), config.node.clone());
+    let parts = Parts::in_store(store.clone(), key, None, Default::default(), node);
+    let runtime = Runtime::assemble(parts.await?).await?;
+    let files = Service::memory(runtime.reactor().clone());
+    let every = every::every("every", &every::Log::default(), json!({}))?;
+    let builder = Builder::new(config).processor(every);
+    let server = builder.mount(&runtime, &files).await?;
+    let drive = ph_sdk::system_models::DRIVE;
+    runtime.client.create_named(drive, "Hub").await?;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // The records that ten scrapes read.
+    let scrapes = async || {
+        store.take_namespaces();
+        for _ in 0..10 {
+            let text = page(&server, "/metrics").await?;
+            ensure!(text.contains("powerhouse_processor_lag "), "{text}");
+        }
+        anyhow::Ok(store.take_namespaces().remove(DRIVES).unwrap_or_default())
+    };
+    let stored = store.scan(DRIVES, "", None, 100).await?;
+    let few = stored.len();
+    let stored = stored.first().context("no record")?;
+    assert_eq!(scrapes().await?, 10 * few);
+
+    let (factory, _) = stored.key.split_once('/').context("no factory")?;
+    let mut batch = Commit::default();
+    for n in 0..300 {
+        let mut value = stored.value.clone();
+        value["id"] = json!(format!("copy-{n:04}"));
+        batch.put(DRIVES, format!("{factory}/copy-{n:04}"), value);
+    }
+    store.commit(batch).await?;
+    assert_eq!(scrapes().await?, few + 300);
+    assert_eq!(scrapes().await?, 0);
+    page(&server, "/operations").await?;
+    assert_eq!(store.take_namespaces().get(DRIVES), Some(&(few + 300)));
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(scrapes().await?, few + 300);
+    server.close().await?;
+    runtime.close().await
 }

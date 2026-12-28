@@ -1472,7 +1472,7 @@ A [Worker](worker.md#logs-metrics-traces-and-error-reports) has no other address
 | `powerhouse_jobs_completed_total`, `powerhouse_jobs_failed_total` | Jobs since the start. An application that embeds the server counts them, and workflow runs, with its own observer |
 | `powerhouse_executors`, `powerhouse_executors_active` | Size and use of the execution pool |
 | `powerhouse_db_pool_size`, `powerhouse_db_pool_idle`, `powerhouse_db_pool_waiting` | Database connections, and requests that wait for one |
-| `powerhouse_log_head`, `powerhouse_processor_lag` | Last stored operation, and how far the slowest processor is behind it |
+| `powerhouse_log_head`, `powerhouse_processor_lag` | Last stored operation, and how far the slowest processor is behind it. With more than 256 records of processors, one for each drive and processor, the lag can be a minute old. `/operations` always reads it |
 | `powerhouse_sync_holds` | Operations that a channel holds back |
 | `powerhouse_workflow_runs_total` | Runs that ended or paused, with the labels `status` and `trigger` |
 | `powerhouse_workflow_runs_in_flight`, `powerhouse_workflow_runs_waiting`, `powerhouse_workflow_runs_suspended` | Runs that work, that wait for a free place, and that wait for an answer or a time. Only with workflows |
