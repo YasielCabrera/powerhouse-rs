@@ -733,6 +733,24 @@ async fn only_a_request_that_is_safe_to_repeat_is_sent_again() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_step_says_that_its_process_ended() -> Result<()> {
+    let quit = step("a", "quit", json!({"name":"Ada"}));
+    let engine = builder(Place::Node, memory())
+        .await?
+        .workflow(flow("quit", Value::Null, vec![quit])?)?
+        .build()?;
+    let run = engine.run("quit", "1", json!({})).await?;
+    assert_eq!(run.status, Status::Failed);
+    let step = &run.steps[0];
+    assert_eq!(step.status, StepStatus::Indeterminate);
+    assert_eq!(step.error_name.as_deref(), Some("WorkerError"));
+    let reason = "@test/piece: the process of the package ended: exit code 3";
+    assert_eq!(step.error.as_deref(), Some(reason));
+    assert!(run.error.context("error")?.contains(reason));
+    Ok(())
+}
+
 async fn a_call_that_times_out_ends_alone(place: Place) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let file = directory.path().join("trace");

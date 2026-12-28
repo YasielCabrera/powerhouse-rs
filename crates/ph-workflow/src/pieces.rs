@@ -175,6 +175,8 @@ enum Runner {
 #[derive(Clone)]
 pub(crate) struct Block {
     runner: Runner,
+    /// Whose code it is, in an error.
+    package: String,
     piece: Arc<Value>,
     pub(crate) descriptor: Value,
     /// The hooks that the author of the trigger wrote.
@@ -386,10 +388,17 @@ impl Block {
                     None if error.is::<ph_extensions::Crowded>() => {
                         Failure::new(CROWDED, error.to_string())
                     }
-                    None => Failure {
-                        indeterminate: true,
-                        ..Failure::new("WorkerError", error.to_string())
-                    },
+                    None => {
+                        // The log of the server names the package too.
+                        let message = match error.is::<ph_api::Consequence>() {
+                            true => format!("{}: {error}", self.package),
+                            false => error.to_string(),
+                        };
+                        Failure {
+                            indeterminate: true,
+                            ..Failure::new("WorkerError", message)
+                        }
+                    }
                 }
             })?;
         if reply["ok"] == false {
@@ -675,6 +684,7 @@ impl Builder {
         }
         let block = Block {
             runner: Runner::Rust(Arc::new(trigger)),
+            package: piece.into(),
             piece: Default::default(),
             descriptor,
             hooks: vec!["onDisable".into()],
@@ -762,6 +772,7 @@ impl Piece {
                     });
                 let block = Block {
                     runner: Runner::Node(node.clone()),
+                    package: node.package().unwrap_or(&cfg.name).into(),
                     piece: piece.clone(),
                     descriptor: item.clone(),
                     hooks: serde_json::from_value(node.description()["hooks"][name].clone())
