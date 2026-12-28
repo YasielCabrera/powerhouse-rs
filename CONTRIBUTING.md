@@ -29,7 +29,7 @@ Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml).
 | Rust tests (servers) | `npm run verify -- servers`, for `ph-cli` and `ph-switchboard` |
 | Rust tests (apps crates) | `npm run verify -- apps crates`, for all other crates |
 | Model hosts and contracts | `npm run verify -- hosts` |
-| Switchboard in a Durable Object | `npm run verify -- cell` |
+| Switchboard in a Durable Object (alone, native programs) | `npm run verify -- cell` for both, or `cell-alone` and `cell-native`, each on its own machine |
 | Size and adapters of the Worker | `npm run verify -- bundle adapters` |
 | Build and test on Windows x64 | `npm run verify -- ph-cli`, `ph-switchboard`, `apps` and `crates`, each on its own machine |
 

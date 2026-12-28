@@ -103,7 +103,8 @@ jobs:
 
   # workerd is the runtime of Cloudflare Workers. It needs no account. The
   # program for the platform, which has a size limit, takes long to build, and
-  # the tests use another one. The adapters to the platform need neither.
+  # the tests use another one. The adapters to the platform need neither. The
+  # tests are two jobs, so that each stays below 10 minutes.
   worker:
     name: ${{ matrix.name }}
     runs-on: ubuntu-26.04
@@ -112,12 +113,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Switchboard in a Durable Object
-            profile: cell
+          - name: Switchboard in a Durable Object (alone)
+            profile: cell-alone
             cache: worker
+          - name: Switchboard in a Durable Object (native programs)
+            profile: cell-native
+            cache: worker
+            save: true
           - name: Size and adapters of the Worker
             profile: bundle adapters
             cache: bundle
+            save: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,7 +131,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: ${{ matrix.cache }}
-          save-cache: true
+          save-cache: ${{ matrix.save || false }}
       - name: wasm-bindgen version
         id: bindgen
         run: |
