@@ -5,7 +5,7 @@
 use crate::{
     CORE, Definition, Engine, Failure, Parent, Result, Schedule, Services, Trigger, Value,
     Workflow,
-    calls::Waiting,
+    calls::{UNREADABLE, Waiting},
     digest,
     duty::Serving,
     journal::Job,
@@ -275,6 +275,9 @@ impl Engine {
     fn runs(&self, t: &Trigger) -> Option<String> {
         self.trigger_version(t)?.version
     }
+    pub(crate) async fn has_source(&self, flow: &str) -> Result<bool> {
+        Ok(self.store.get(SOURCES, flow).await?.value.is_some())
+    }
     pub(crate) async fn source(&self, flow: &str) -> Result<Option<Source>> {
         Ok(self.source_row(flow).await?.1)
     }
@@ -446,7 +449,6 @@ impl Engine {
     pub(crate) async fn serving(&self) -> Result<Serving> {
         // Before the rows are read: a source without a workflow is released.
         self.follow().await?;
-        self.adopt_calls().await?;
         let flows = self.flows().into_iter();
         let flows = flows.filter(|flow| self.piece_trigger_of(&flow.definition).is_some());
         let mut rows: BTreeMap<_, _> = flows.map(|flow| (flow.id.clone(), None)).collect();
@@ -463,7 +465,9 @@ impl Engine {
                 break;
             }
         }
-        let calls = self.called().await?;
+        let former = self.called_before().await?;
+        let mut calls = self.called().await?;
+        calls.extend(former.iter().cloned());
         for flow in calls.iter().filter(|flow| !rows.contains_key(*flow)) {
             // The server ended between the release of the trigger and this.
             self.clear_calls(flow).await?;
@@ -481,8 +485,16 @@ impl Engine {
                 if self.is_full(&pool, &flow) {
                     serving.due = Some(0);
                 } else {
-                    let call = self.first_call(&flow).await?.map(|call| call.due);
-                    times.other = call.into_iter().chain(times.other).min();
+                    let first = self.first_call(&flow).await?;
+                    let old = former.contains(&flow);
+                    // What cannot be read stays, and is told only once.
+                    let at_once = match row.is_some_and(|row| row.error.is_some()) {
+                        true => old && self.adoptable(&flow).await?,
+                        false => first.unreadable || old,
+                    };
+                    let due = first.call.map(|call| call.due);
+                    let due = due.into_iter().chain(at_once.then_some(0));
+                    times.other = due.chain(times.other).min();
                 }
             }
             match times.first() {
@@ -536,7 +548,7 @@ impl Engine {
         let row = self.source(flow).await?;
         let times = self.times(flow, row.as_ref(), parked)?;
         let call = match times.takes_calls {
-            true => self.first_call(flow).await?.map(|call| call.due),
+            true => self.first_call(flow).await?.call.map(|call| call.due),
             false => None,
         };
         Ok(call.into_iter().chain(times.first()).min())
@@ -1298,6 +1310,7 @@ impl Engine {
         source: &mut Source,
         lease: &mut Lease,
     ) -> Result<bool> {
+        let mut unreadable = self.adopt_calls(flow, lease).await?;
         for _ in 0..DELIVERIES {
             // A run of an earlier delivery can have parked the workflow.
             if source.batch.is_some()
@@ -1306,7 +1319,14 @@ impl Engine {
             {
                 return Ok(false);
             }
-            let Some(call) = self.first_call(flow).await? else {
+            let first = self.first_call(flow).await?;
+            unreadable |= first.unreadable;
+            if unreadable && source.error.is_none() {
+                tracing::warn!(workflow = flow, "{UNREADABLE}");
+                source.error = Some(UNREADABLE.into());
+                self.put_source(flow, source, lease).await?;
+            }
+            let Some(call) = first.call else {
                 return Ok(false);
             };
             let now = self.store.now_ms().await?;
@@ -1327,7 +1347,7 @@ impl Engine {
             match ran {
                 Ok((batch, values)) => {
                     source.last = Some(now);
-                    source.error = None;
+                    source.error = unreadable.then(|| UNREADABLE.into());
                     source.batch = Some(batch);
                     self.commit_batch(flow, source, values, Some(&call), lease)
                         .await?;

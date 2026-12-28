@@ -244,10 +244,22 @@ async fn a_remembered_schedule_is_on_time() -> Result<()> {
     for _ in 0..2 {
         engine.unpark("many").await?;
         runs.woken().await;
+        let start = store.now_ms().await?;
         let next = rested(&*runs).await?.at().context("no time")?;
         let next = next.duration_since(SystemTime::UNIX_EPOCH)?.as_millis() as u64;
-        assert!(next.abs_diff(due) < 500, "{next} is not {due}");
-        assert!(engine.list(None, 9).await?.is_empty());
+        let started = engine.list(None, 9).await?.len();
+        let now = store.now_ms().await?;
+        if now >= due {
+            // A slow computer is late already.
+            break;
+        }
+        // The pass took the time between the two clocks.
+        let late = now - start + 2;
+        assert!(
+            (due - 2..=due + late).contains(&next),
+            "{next} is not {due}"
+        );
+        assert_eq!(started, 0);
     }
     while store.now_ms().await? <= due {
         tokio::time::sleep(Duration::from_millis(50)).await;

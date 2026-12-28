@@ -2371,7 +2371,7 @@ A `NUMBER`, `BOOLEAN` or `JSON` variable gets its type when the server loads the
 
 The rules are those of TypeScript. The user name of a `BASIC_AUTH` connection is no secret, and neither is a URL in the settings of a connection. Values shorter than four characters are not searched for. A token that a step fetched is recognized only by its name or its form. If you copy it into a field with another name, such as `value`, the history shows it. The text of an error is always the copy, also for a step that reads `{{steps.key.error}}`.
 
-A webhook delivery for a piece trigger waits in the database until the trigger has processed it or has failed several times. A waiting delivery is sealed like the values of a run.
+A webhook delivery for a piece trigger waits in the database until the trigger has processed it or has failed several times. A waiting delivery is sealed like the values of a run. Without a secrets key, the server stores it without encryption, so the database then has the credentials in its headers in clear text.
 
 **A document in an output is only a reference in the history.** A step such as `document-get` returns a whole document, and the next steps can read all of it. The copies above have this in its place, as in TypeScript:
 
