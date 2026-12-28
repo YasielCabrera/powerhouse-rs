@@ -35,7 +35,7 @@ pub(crate) enum Webhook {
 struct Listener {
     token: Uuid,
     hook: Webhook,
-    answer: oneshot::Sender<std::result::Result<Value, &'static str>>,
+    answer: oneshot::Sender<std::result::Result<Value, String>>,
 }
 #[derive(Default, Clone)]
 pub(crate) struct Previews(Arc<Mutex<BTreeMap<String, Listener>>>);
@@ -50,9 +50,20 @@ impl Drop for Pending<'_> {
 }
 impl Previews {
     pub(crate) fn deliver(&self, flow: &str, payload: Value) {
-        if let Some(listener) = self.0.lock().unwrap().remove(flow) {
-            let _ = listener.answer.send(Ok(payload));
+        self.answer(flow, Ok(payload));
+    }
+    /// Something arrived that starts no run.
+    pub(crate) fn refuse(&self, flow: &str, reason: &str) {
+        self.answer(flow, Err(format!("failed: {reason}")));
+    }
+    /// Whether a test waited for it.
+    fn answer(&self, flow: &str, answer: std::result::Result<Value, String>) -> bool {
+        let listener = self.0.lock().unwrap().remove(flow);
+        let waited = listener.is_some();
+        if let Some(listener) = listener {
+            let _ = listener.answer.send(answer);
         }
+        waited
     }
     /// The configuration of the webhook that a test of a draft waits for.
     pub(crate) fn webhook(&self, flow: &str) -> Option<Value> {
@@ -62,12 +73,7 @@ impl Previews {
         }
     }
     pub(crate) fn cancel(&self, flow: &str) -> bool {
-        let listener = self.0.lock().unwrap().remove(flow);
-        let waited = listener.is_some();
-        if let Some(listener) = listener {
-            let _ = listener.answer.send(Err("cancelled"));
-        }
-        waited
+        self.answer(flow, Err("cancelled".into()))
     }
     pub(super) async fn receive(&self, id: &str, hook: Webhook, limit: Duration) -> Result<Value> {
         let (answer, result) = oneshot::channel();
@@ -80,13 +86,13 @@ impl Previews {
         };
         let before = self.0.lock().unwrap().insert(id.to_owned(), listener);
         if let Some(before) = before {
-            let _ = before.answer.send(Err("superseded by a newer test"));
+            let _ = before.answer.send(Err("superseded by a newer test".into()));
         }
         let seconds = limit.as_secs();
         ph_rt::time::timeout(limit, result)
             .await
             .with_context(|| format!("No webhook delivery arrived within {seconds}s"))?
-            .unwrap_or(Err("cancelled"))
+            .unwrap_or_else(|_| Err("cancelled".into()))
             .map_err(|reason| anyhow::anyhow!("Trigger test {reason}"))
     }
 }

@@ -451,10 +451,7 @@ impl Engine {
             let parked = pool.parked.contains(id) && automatic(kind);
             let refused = if let Some(size) = given.too_large {
                 // It never gets a place, so it holds up no other run.
-                lost = format!(
-                    "The trigger gave an item of {size} bytes. A run can have {} (inputBytes), so this item is lost",
-                    self.limits.input_bytes
-                );
+                lost = self.loss(size);
                 Some(lost.as_str())
             } else if parked {
                 if let Known::Item = known {

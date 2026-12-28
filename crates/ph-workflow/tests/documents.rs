@@ -727,6 +727,40 @@ async fn an_event_that_is_too_large_is_a_failed_run() -> Result<()> {
     s.stop().await
 }
 
+/// Nobody has to wait until the time of the test ends.
+#[tokio::test]
+async fn a_test_of_a_trigger_tells_that_the_event_is_too_large() -> Result<()> {
+    let w = World::new().await?;
+    let start = json!({"id":"start","pieceName":REACTOR,"pieceVersion":"1.0.0",
+        "triggerName":"document-event","config":{"actionType":"SET_GOAL"}});
+    let s = w.serve(vec![flow("daily", start, vec![])?], true).await?;
+    let sprint = s.create(&w.editor, "lab/sprint", "Sprint").await?;
+    s.feed().await?;
+    let query = r#"mutation{workflowRuntime{testTrigger(workflowId:"daily",timeoutSeconds:300)}}"#;
+    let mut test = Box::pin(s.call(&w.admin, query));
+    let answer = loop {
+        // The test listens a moment after the request.
+        let event = async {
+            let goal = json!({"goal":"x".repeat(2 * 1024 * 1024)});
+            let goal = vec![Edit::new("SET_GOAL", goal)];
+            s.edit(&w.editor, &sprint, goal).await?;
+            s.feed().await
+        };
+        tokio::select! {
+            answer = &mut test => break answer,
+            sent = event => sent?,
+        }
+    };
+    drop(test);
+    let error = answer.err().context("the test worked")?.to_string();
+    let reason = "Trigger test failed: The trigger gave an item of";
+    ensure!(
+        error.contains(reason) && error.contains("inputBytes"),
+        "{error}"
+    );
+    s.stop().await
+}
+
 /// The log repeats the events after an outage, but nothing repeats the pieces.
 #[tokio::test]
 async fn a_piece_that_changed_during_an_outage_counts_after_it() -> Result<()> {
