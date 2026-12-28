@@ -336,6 +336,8 @@ impl Package {
             None
         };
         let (site, bundle) = run.site(&config, &work, &options.shared.package)?;
+        // An installed app has no settings of a deployment.
+        run.same_servers(&bundle, Some(&config), &Value::Null)?;
         if let Some(shell) = &shell {
             shell.check_site(&bundle)?;
         }

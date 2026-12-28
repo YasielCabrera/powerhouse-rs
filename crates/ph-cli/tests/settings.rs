@@ -786,6 +786,14 @@ fn a_site_uses_the_outputs_of_a_running_server() {
     let (_, error) = check(&[], "data");
     assert!(error.contains("built for other addresses"), "{error}");
     assert!(error.contains("/d/powerhouse"), "{error}");
+    // The settings of one deployment can choose another address.
+    let run = ["run", "web.json", "--connect", "site.zip", "--check"];
+    let mut chosen = command(folder, &[&run[..], &["--user-data", "data"]].concat());
+    let settings =
+        r#"{"connect":{"drives":{"defaultDrives":[{"url":"https://example.org/d/x"}]}}}"#;
+    chosen.env("PH_CONNECT_CONFIG_JSON", settings);
+    let (output, error) = outcome(chosen);
+    assert!(!output.is_empty(), "{error}");
 
     // A token names the folder of a host, and the record its name.
     let core = folder.join("node_modules/@powerhousedao/host-core");

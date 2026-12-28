@@ -268,10 +268,22 @@ impl Run {
                 "Connect bundle does not match the host at {field}"
             );
         }
-        if self.connect.is_some() {
-            same_servers(&public, settings)?;
-        }
         Ok((bundle, site))
+    }
+
+    /// Compare a finished site with the host. `changes` are the settings of this
+    /// deployment, which both get.
+    fn same_servers(
+        &self,
+        site: &ph_connect::Bundle,
+        host: Option<&Value>,
+        changes: &Value,
+    ) -> Result<()> {
+        if self.connect.is_none() {
+            return Ok(());
+        }
+        let site = site.configuration().unwrap_or_default();
+        same_servers(site, host.cloned().unwrap_or_default(), changes)
     }
 
     async fn start_mode(
@@ -371,6 +383,9 @@ impl Run {
                     .select_site(path.clone(), Some(bundle.inventory.sha256.clone())),
                 None => cfg.server.connect = None,
             }
+            if let (Some((_, bundle)), Some(connect)) = (&site, &cfg.server.connect) {
+                self.same_servers(bundle, deployment.connect.as_ref(), &connect.settings)?;
+            }
             // Before the check of a standalone server, which offers a variable
             // that does not change this.
             signed_in(&cfg, " or AUTH_ENABLED=true")?;
@@ -399,6 +414,7 @@ impl Run {
                     ..Default::default()
                 };
                 connect.environment(&ph_switchboard::dotenv::variable)?;
+                self.same_servers(found, deployment.connect.as_ref(), &connect.settings)?;
                 Some(connect.open()?.with_drives(&Default::default())?)
             }
             _ => None,
@@ -469,12 +485,17 @@ impl Run {
 
 /// A finished site has the addresses of its own build. The host can read others
 /// from a server that runs now, and the site would not use them.
-fn same_servers(site: &Value, host: &Value) -> Result<()> {
-    let addresses = |settings: &Value| -> BTreeSet<String> {
-        let drives = settings.pointer("/connect/drives/defaultDrives");
-        let drives = drives.and_then(Value::as_array).into_iter().flatten();
-        let renown = settings.pointer("/connect/renown/switchboardUrl");
-        let all = drives.map(|drive| &drive["url"]).chain(renown);
+fn same_servers(site: Value, host: Value, changes: &Value) -> Result<()> {
+    let addresses = |mut settings: Value| -> BTreeSet<String> {
+        ph_connect::merge(&mut settings, changes);
+        let connect = &settings["connect"];
+        let lists = [
+            &connect["drives"]["defaultDrives"],
+            &connect["instance"]["remoteBackends"],
+        ];
+        let entries = lists.into_iter().filter_map(Value::as_array).flatten();
+        let renown = &connect["renown"]["switchboardUrl"];
+        let all = entries.map(|entry| &entry["url"]).chain([renown]);
         all.filter_map(Value::as_str).map(String::from).collect()
     };
     let site = addresses(site);
@@ -596,5 +617,25 @@ mod tests {
             let address = reachable(listening.parse().unwrap());
             assert_eq!(address.to_string(), reached);
         }
+    }
+
+    #[test]
+    fn a_finished_site_has_every_address_of_its_host() {
+        let drives = |url: &str| json!({"connect": {"drives": {"defaultDrives": [{"url": url}]}}});
+        let backends =
+            |url: &str| json!({"connect": {"instance": {"remoteBackends": [{"url": url}]}}});
+        let renown = |url: &str| json!({"connect": {"renown": {"switchboardUrl": url}}});
+        let settings: [&dyn Fn(&str) -> Value; 3] = [&drives, &backends, &renown];
+        let (old, new) = ("http://localhost:1/d/team", "http://localhost:2/d/team");
+        for of in settings {
+            let none = Value::Null;
+            same_servers(of(old), of(old), &none).unwrap();
+            let error = same_servers(of(old), of(new), &none).unwrap_err();
+            assert!(error.to_string().contains(new), "{error}");
+            // The operator chose an address for this deployment.
+            same_servers(of(old), of(new), &of("https://example.org/d/team")).unwrap();
+        }
+        // Settings for something else do not hide an old address.
+        same_servers(drives(old), drives(new), &renown("https://example.org")).unwrap_err();
     }
 }
