@@ -3,7 +3,7 @@ use crate::watched::Watched;
 use anyhow::{Context, Result};
 use ph_api::{Host, serve_router};
 use ph_attachment_core::Files;
-use ph_attachments::{Options, Routes, Service, hash, reference, router};
+use ph_attachments::{FilePlace, Named, Options, Routes, Service, hash, reference, router};
 use ph_examples::files;
 use ph_identity::AppKey;
 use ph_rt::duty::Budget;
@@ -177,6 +177,47 @@ async fn a_server_reads_the_log_before_somebody_asks() -> Result<()> {
     let named = files.is_named(&key.document_id, &hash, None, false);
     assert!(named.await?);
     assert_eq!(store.take_logs(), [""; 0]);
+    Ok(())
+}
+
+/// A drive that moves takes no writes during the last search.
+#[tokio::test]
+async fn another_search_for_the_files_of_a_drive_reads_only_new_operations() -> Result<()> {
+    const HEADER: &str = "attachments.metadata";
+    let (store, client) = started()?;
+    let service = Service::memory(client.reactor().clone());
+    let user = client.reactor().subject();
+    let key = document(&client, "Notes").await?;
+    let upload = async |data: &'static [u8]| {
+        let options = Options::new("a.txt", "text/plain");
+        let id = service.reserve(&user, options).await?.reservation_id;
+        let hash = service.put(&user, &id, data.into()).await?.hash;
+        attach(&client, &key, data).await?;
+        // A file that came a moment ago moves in any case.
+        let header = store.get(HEADER, &hash).await?.value;
+        let mut header = header.context("no file")?;
+        header["lastAccessedAtUtc"] = json!("2026-01-01T00:00:00.000Z");
+        let mut batch = Commit::default();
+        batch.put(HEADER, &hash, header);
+        store.commit(batch).await?;
+        anyhow::Ok(hash)
+    };
+    let (keys, mut named) = ([key.clone()], Named::default());
+    let first = upload(b"first").await?;
+    let found = service.files_of(&keys, &mut named).await?;
+    let found: Vec<_> = found.iter().map(FilePlace::hash).collect();
+    assert_eq!(found, [first.as_str()]);
+    store.take_logs();
+    assert_eq!(service.files_of(&keys, &mut named).await?.len(), 1);
+    // It only asks for what came later.
+    assert_eq!(store.take_logs(), [key.document_id.as_str()]);
+
+    let second = upload(b"second").await?;
+    let found = service.files_of(&keys, &mut named).await?;
+    let found: BTreeSet<_> = found.iter().map(FilePlace::hash).collect();
+    assert_eq!(found, [first.as_str(), second.as_str()].into());
+    // The document left the drive.
+    assert!(service.files_of(&[], &mut named).await?.is_empty());
     Ok(())
 }
 

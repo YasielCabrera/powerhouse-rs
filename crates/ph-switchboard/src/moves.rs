@@ -19,7 +19,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ph_api::{FieldRequest, Host, Moving, RequestContext, Subgraph};
-use ph_attachments::{FilePlace, Service, UPLOADS};
+use ph_attachments::{FilePlace, Named, Service, UPLOADS};
 use ph_extensions::{Arrival, DrivePlace, Runner};
 use ph_rt::{
     duty::{Budget, Duty, Next, Place},
@@ -100,6 +100,10 @@ struct Order {
     /// What the other object still lacks, once somebody looked.
     #[serde(skip)]
     files: Option<Vec<FilePlace>>,
+    /// What the search for files read, so that it is short while the drive
+    /// takes no writes. After a restart it reads everything again.
+    #[serde(skip)]
+    named: Arc<tokio::sync::Mutex<Named>>,
 }
 /// What the new object knows about a drive on its way.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -625,6 +629,7 @@ impl Moves {
             places: vec![],
             error: None,
             files: None,
+            named: Default::default(),
         })
         .await?;
         self.cancelled().remove(&drive);
@@ -798,7 +803,9 @@ impl Moves {
         let Some(files) = &self.0.files else {
             return Ok(vec![]);
         };
-        let mut found = files.files_of(&order.documents).await?;
+        let mut named = order.named.lock().await;
+        let mut found = files.files_of(&order.documents, &mut named).await?;
+        drop(named);
         if found.is_empty() {
             return Ok(found);
         }
@@ -1008,6 +1015,7 @@ impl Moves {
     async fn undo(&self, order: &mut Order) -> Result<()> {
         let fenced = order.stage == Stage::Copying;
         order.stage = Stage::Undoing;
+        order.named = Default::default();
         self.save(order).await?;
         if fenced {
             self.open_again(&order.drive, &ids(&order.documents));
