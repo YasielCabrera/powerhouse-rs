@@ -144,6 +144,12 @@ test("a processor and its tables move together", async () => {
   // A database that is away is no fault of the processor.
   fault = () => new Error("not available");
   await assert.rejects(deliver(17, 17), /not available/);
+  // Neither is another transaction, and the host then does not wait.
+  fault = () => ({ error: new Error("in the way"), conflict: true });
+  assert.deepEqual(await deliver(17, 17), {
+    error: "in the way",
+    conflict: true,
+  });
   fault = undefined;
   const { error } = await deliver(9, 10, { check: true, head: 10 });
   assert.match(error, /Clear and replay the processor/);

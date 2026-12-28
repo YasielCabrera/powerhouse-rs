@@ -83,6 +83,19 @@ impl FactoryHost for Guest<'_> {
             }
             return Ok(json!({"records":[self.0.record]}));
         }
+        let conflicts = {
+            let mut log = self.0.log.lock().unwrap();
+            let line = json!({"method":"conflict","rows":[]});
+            let before = log.iter().filter(|call| **call == line).count() as u64;
+            let more = self.0.record["conflicts"].as_u64().unwrap_or(0) > before;
+            if more {
+                log.push(line);
+            }
+            more
+        };
+        if conflicts {
+            return Ok(json!({"error":"could not serialize","conflict":true}));
+        }
         let calls = self.0.log.lock().unwrap().len() as u64;
         anyhow::ensure!(self.0.record["stopAt"] != calls, "the host stopped");
         let rows = payload["rows"].as_array().into_iter().flatten();
@@ -110,6 +123,7 @@ pub fn runner(name: &'static str, reactor: &Reactor, log: &Log) -> Result<Runner
 /// `stopAt`, the host is gone after so many calls. With `onDemand`, the
 /// identity of its code, it should start only for work, and the log also tells
 /// when the factory ran. The factory throws for the drive in `failsFor`. With `positions`, it keeps them with its rows.
+/// The first `conflicts` calls end with a conflict in its tables.
 /// `revision` and `succession` are those of the processor, and the log then
 /// also tells about a `clear`.
 pub fn runner_with(

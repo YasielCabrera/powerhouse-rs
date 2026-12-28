@@ -2,7 +2,7 @@
 //! feed for all drives. A record that throws is parked with its own position,
 //! so the other records and drives go on.
 use crate::{
-    DriveFactory, FactoryHost, HandlerFailed, Result, Runner, Value,
+    DriveFactory, FactoryHost, HandlerFailed, Result, Runner, TablesConflict, Value,
     earlier::{self, is_link},
     json,
     processor::{Checkpoint, LAYOUT},
@@ -1236,7 +1236,10 @@ impl<'a> Pass<'a> {
             Some(Err(error)) => Err(error),
             Some(Ok(answer)) => {
                 let error = answer["error"].as_str().map(str::to_owned);
-                Ok((answer, error))
+                match error {
+                    Some(error) if answer["conflict"] == true => Err(TablesConflict(error).into()),
+                    error => Ok((answer, error)),
+                }
             }
         };
         match failure {

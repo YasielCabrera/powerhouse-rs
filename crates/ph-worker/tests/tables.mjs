@@ -318,7 +318,9 @@ const idle = (host, name) =>
       let commits = 0;
       let cuts = 0;
       let kills = 0;
+      let waits = 0;
       const seen = () => {
+        waits += host.count(/another transaction was in the way/);
         commits += host.count("tables commit");
         cuts += host.count("cut");
       };
@@ -361,6 +363,7 @@ const idle = (host, name) =>
         assert.equal(count, wanted.length);
       }
       seen();
+      assert.equal(waits, 0, "the first conflict ends no pass");
       assert.ok(cuts >= 15 && kills >= 3, `${cuts} cuts and ${kills} kills`);
       return `${commits} batches, ${cuts} cuts and ${kills} kills`;
     },

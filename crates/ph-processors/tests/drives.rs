@@ -77,6 +77,27 @@ async fn a_processor_that_starts_now_begins_with_its_drive() -> Result<()> {
     Ok(())
 }
 
+/// The host waits after an error, and longer each time.
+#[tokio::test]
+async fn only_the_first_conflict_in_the_tables_is_tried_again_at_once() -> Result<()> {
+    for conflicts in [1, 2] {
+        let client = client(Arc::new(MemoryStore::default()))?;
+        let drive = client.create_named(DRIVE, "Drive").await?.key();
+        let (log, plain) = (Log::default(), Log::default());
+        let options = json!({"positions":true,"conflicts":conflicts});
+        let runner = runner_with("tables", client.reactor(), &log, options)?;
+        assert_eq!(runner.step().await.is_ok(), conflicts == 1);
+        let calls = log.lock().unwrap().clone();
+        let tries = calls.iter().filter(|call| call["method"] == "conflict");
+        assert_eq!(tries.count(), conflicts);
+        runner.catch_up().await?;
+        let other = every::runner("plain", client.reactor(), &plain)?;
+        other.catch_up().await?;
+        assert_eq!(received(&log, &drive), received(&plain, &drive));
+    }
+    Ok(())
+}
+
 /// A factory keeps what it knows about the drives between two events. It must
 /// deliver the same as one that reads every drive again for each event.
 /// The floor is the installation, and not the last start of the server.

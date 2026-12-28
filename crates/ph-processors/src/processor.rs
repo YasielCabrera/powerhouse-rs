@@ -1,5 +1,5 @@
 use crate::{
-    CancellationToken, FactoryHost, Installation, Priority, Succession, Value,
+    CancellationToken, FactoryHost, Installation, Priority, Succession, TablesConflict, Value,
     drives::{Pass, RUN, Sessions, known},
     json,
     records::{Drive, Drives, new_run, prefix, put_drive},
@@ -736,6 +736,7 @@ impl Runner {
         }
         let mut lease = self.acquire().await?;
         let mut conflicts = 0;
+        let mut tables_conflicted = false;
         let mut m = Measurement::new(replay, wait);
         let result = loop {
             match self.drain(&mut lease, &mut m, budget).await {
@@ -746,6 +747,11 @@ impl Runner {
                             .is_some_and(ph_store::StoreError::is_conflict) =>
                 {
                     conflicts += 1;
+                    ph_rt::yield_now().await;
+                }
+                // A second one waits like each other error.
+                Err(error) if !tables_conflicted && error.is::<TablesConflict>() => {
+                    tables_conflicted = true;
                     ph_rt::yield_now().await;
                 }
                 result => break result,
