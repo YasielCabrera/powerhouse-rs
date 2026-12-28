@@ -4,6 +4,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
+use zeroize::Zeroizing;
 
 /// Deployment-only client registrations. Client secrets live in files and in
 /// the local encrypted vault. They never enter a workflow definition.
@@ -113,6 +114,22 @@ pub struct Connection {
     pub issuer: Option<String>,
 }
 
+impl Relay {
+    /// What is wrong with these settings.
+    fn problem(&self) -> Option<&'static str> {
+        let secure = |text: &str| endpoint(text).is_ok_and(|url| url.scheme() == "https");
+        if self.client_id.is_empty() {
+            Some("it has no clientId")
+        } else if !secure(&self.redirect_uri) {
+            Some("its redirectUri is not an address with HTTPS")
+        } else if !secure(&self.token_url) {
+            Some("its tokenUrl is not an address with HTTPS")
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) fn loopback(url: &Url) -> bool {
     matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
@@ -193,14 +210,6 @@ impl Settings {
                     app.id
                 );
             }
-            if let Some(r) = &app.relay {
-                ensure!(
-                    !r.client_id.is_empty()
-                        && endpoint(&r.redirect_uri)?.scheme() == "https"
-                        && endpoint(&r.token_url)?.scheme() == "https",
-                    "invalid OAuth relay"
-                );
-            }
         }
         let mut connections = std::collections::BTreeSet::new();
         for c in &self.connections {
@@ -270,7 +279,91 @@ pub(super) struct Publisher {
     desktop: Option<Client>,
     web: Option<Client>,
     relay: Option<Relay>,
+    /// Why the server started without some of them. The callers see this, so it
+    /// has no path.
+    left_out: BTreeMap<&'static str, String>,
     token_hosts: Vec<String>,
+}
+/// What the file of a client has.
+struct Registered {
+    client_id: String,
+    secret: Option<Zeroizing<String>>,
+}
+impl Registered {
+    /// The error says what is wrong, and never quotes the file.
+    fn parse(bytes: Vec<u8>, kind: &str) -> std::result::Result<Self, &'static str> {
+        let bytes = Zeroizing::new(bytes);
+        if bytes.len() > 1024 * 1024 {
+            return Err("it is larger than 1 MiB");
+        }
+        let file: Value = serde_json::from_slice(&bytes).map_err(|_| "it is not valid JSON")?;
+        // A provider can give out a file of the other kind.
+        let keys = match kind {
+            "desktop" => ["installed", "web"],
+            _ => ["web", "installed"],
+        };
+        let found = keys.iter().find_map(|key| file.get(key));
+        let client = found.unwrap_or(&file);
+        let field = |name: &str| client[name].as_str().filter(|text| !text.is_empty());
+        let client_id = field("client_id").ok_or("it has no client_id")?;
+        let secret = field("client_secret");
+        if secret.is_none() && kind != "desktop" {
+            return Err("it has no client_secret");
+        }
+        Ok(Self {
+            client_id: client_id.to_owned(),
+            secret: secret.map(|secret| Zeroizing::new(secret.to_owned())),
+        })
+    }
+    /// Store the secret, and with `kept` also the ID. None if the store moved.
+    async fn keep(
+        self,
+        key: &str,
+        vault: &Vault,
+        kept: Option<&dyn Store>,
+    ) -> Result<Option<Client>> {
+        let label = format!("oauth-app:{key}");
+        let secret = self.secret.as_ref().map(|secret| secret.as_str());
+        let client = Client {
+            client_id: self.client_id,
+            label: secret.map(|_| label.clone()),
+        };
+        let store = async {
+            match secret {
+                Some(secret) => {
+                    let stored = vault.setting(&label).await?;
+                    if stored.is_none_or(|(_, stored)| stored.expose() != secret) {
+                        vault.set(&label, Some(secret), None).await?;
+                    }
+                }
+                None => {
+                    vault.set(&label, None, None).await?;
+                }
+            }
+            if let Some(store) = kept {
+                let (found, client) = (store.get(KEPT, key).await?.value, json!(client));
+                if found.as_ref() != Some(&client) {
+                    let mut commit = Commit::default();
+                    commit.put(KEPT, key, client);
+                    store.commit(commit).await?;
+                }
+            }
+            anyhow::Ok(())
+        };
+        let stored = store.await;
+        match stored {
+            Ok(()) => Ok(Some(client)),
+            // The store moved, so it takes no secret, and nobody connects
+            // here. The start after a way back does this again.
+            Err(error) if matches!(error.downcast_ref(), Some(StoreError::Moved(_))) => {
+                tracing::warn!(
+                    "the OAuth client {key} is not stored, because the store of this server moved"
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 impl Publisher {
     pub fn has(&self, label: &str) -> bool {
@@ -291,100 +384,80 @@ impl Publisher {
         );
         Ok(())
     }
-    /// With `kept`, a client whose file is gone comes from this store.
+    /// With `kept`, a client whose file is gone comes from this store. As in
+    /// TypeScript, one that cannot be used is left out, and does not stop the
+    /// start.
     pub async fn load(
         app: App,
         source: Option<&ClientSource>,
         vault: &Vault,
         kept: Option<&dyn Store>,
     ) -> Result<Self> {
-        async fn load_client(
-            path: Option<PathBuf>,
-            source: Option<&ClientSource>,
-            id: &str,
-            kind: &str,
-            vault: &Vault,
-            kept: Option<&dyn Store>,
-        ) -> Result<Option<Client>> {
-            let Some(path) = path else { return Ok(None) };
-            let key = format!("{id}:{kind}");
-            let bytes = match read(&path, source).await {
-                Err(error) if error.kind() == ErrorKind::NotFound && kept.is_some() => {
-                    let kept = kept.expect("checked").get(KEPT, &key).await?.value;
-                    let kept = kept.context("there is no OAuth client file, and the store has no client of an earlier start")?;
-                    return Ok(Some(serde_json::from_value(kept)?));
-                }
-                read => {
-                    zeroize::Zeroizing::new(read.with_context(|| {
-                        format!("cannot read the OAuth client {}", path.display())
-                    })?)
-                }
-            };
-            ensure!(bytes.len() <= 1024 * 1024, "OAuth client file too large");
-            let v: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| anyhow::anyhow!("invalid OAuth client file"))?;
-            let client = v
-                .get(if kind == "desktop" {
-                    "installed"
-                } else {
-                    "web"
-                })
-                .unwrap_or(&v);
-            let client_id = client["client_id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .context("OAuth client file missing client_id")?
-                .to_owned();
-            let secret = client["client_secret"].as_str().filter(|s| !s.is_empty());
-            let label = format!("oauth-app:{id}:{kind}");
-            let client = Client {
-                client_id,
-                label: secret.map(|_| label.clone()),
-            };
-            let store = async {
-                if let Some(secret) = secret {
-                    if vault
-                        .setting(&label)
-                        .await?
-                        .as_ref()
-                        .is_none_or(|(_, s)| s.expose() != secret)
-                    {
-                        vault.set(&label, Some(secret), None).await?;
-                    }
-                } else {
-                    ensure!(kind == "desktop", "web OAuth client requires a secret");
-                    vault.set(&label, None, None).await?;
-                }
-                if let Some(store) = kept {
-                    let (found, client) = (store.get(KEPT, &key).await?.value, json!(client));
-                    if found.as_ref() != Some(&client) {
-                        let mut commit = Commit::default();
-                        commit.put(KEPT, &key, client);
-                        store.commit(commit).await?;
+        let mut left_out = BTreeMap::new();
+        let mut clients = [None, None];
+        let files = [("desktop", app.clients.desktop), ("web", app.clients.web)];
+        for (client, (kind, path)) in clients.iter_mut().zip(files) {
+            let Some(path) = path else { continue };
+            let key = format!("{}:{kind}", app.id);
+            let found = match (read(&path, source).await, kept) {
+                (Ok(bytes), _) => match Registered::parse(bytes, kind) {
+                    Ok(registered) => Ok(registered.keep(&key, vault, kept).await?),
+                    Err(problem) => Err(problem.to_owned()),
+                },
+                (Err(error), Some(store)) if error.kind() == ErrorKind::NotFound => {
+                    match store.get(KEPT, &key).await?.value {
+                        Some(client) => Ok(Some(serde_json::from_value(client)?)),
+                        None => Err(
+                            "it does not exist, and the store has no client of an earlier start"
+                                .to_owned(),
+                        ),
                     }
                 }
-                anyhow::Ok(())
+                (Err(error), _) if error.kind() == ErrorKind::NotFound => {
+                    Err("it does not exist".to_owned())
+                }
+                (Err(error), _) => Err(format!("it cannot be read ({})", error.kind())),
             };
-            match store.await {
-                // The store moved, so it takes no secret, and nobody connects
-                // here. The start after a way back does this again.
-                Err(error) if matches!(error.downcast_ref(), Some(StoreError::Moved(_))) => {
+            match found {
+                Ok(found) => *client = found,
+                Err(problem) => {
                     tracing::warn!(
-                        "the OAuth client {key} is not stored, because the store of this server moved"
+                        "the OAuth app \"{}\" has no {kind} client, because of the file {}: {problem}. Correct it and start the server again",
+                        app.id,
+                        path.display()
                     );
-                    return Ok(None);
+                    left_out.insert(kind, format!("its client file is not usable: {problem}"));
                 }
-                stored => stored?,
             }
-            Ok(Some(client))
         }
+        let relay = app.relay.filter(|relay| {
+            let Some(problem) = relay.problem() else {
+                return true;
+            };
+            tracing::warn!(
+                "the OAuth app \"{}\" has no relay, because its settings are not usable: {problem}. Correct them and start the server again",
+                app.id
+            );
+            left_out.insert("relay", format!("its relay is not usable: {problem}"));
+            false
+        });
+        let [desktop, web] = clients;
         Ok(Self {
-            desktop: load_client(app.clients.desktop, source, &app.id, "desktop", vault, kept)
-                .await?,
-            web: load_client(app.clients.web, source, &app.id, "web", vault, kept).await?,
-            relay: app.relay,
+            desktop,
+            web,
+            relay,
+            left_out,
             token_hosts: app.token_hosts,
         })
+    }
+    /// Why there is no client for this callback, if the settings have one.
+    pub fn problem(&self, callback: &Url) -> Option<&str> {
+        let kinds: &[&str] = match loopback(callback) {
+            true => &["desktop"],
+            false => &["web", "relay"],
+        };
+        let found = kinds.iter().find_map(|kind| self.left_out.get(kind));
+        found.map(String::as_str)
     }
     pub fn registration(&self, callback: &Url, token_url: &str) -> Option<Registration> {
         let desktop = loopback(callback);
@@ -465,13 +538,22 @@ mod tests {
             let kept = keep.then_some(store.as_ref());
             Publisher::load(serde_json::from_value(app)?, None, &vault, kept).await
         };
-        assert!(load(true).await.is_err(), "there is no client yet");
+        let callback = Url::parse("https://app.example/callback")?;
+        let without = async |keep: bool, reason: &str| {
+            let publisher = load(keep).await?;
+            let address = "https://mail.example/token";
+            assert!(publisher.registration(&callback, address).is_none());
+            let problem = publisher.problem(&callback).context("no reason")?;
+            assert!(problem.contains(reason), "{problem}");
+            anyhow::Ok(())
+        };
+        without(true, "has no client of an earlier start").await?;
         let client = json!({"web":{"client_id":"one","client_secret":"hidden-value"}});
         std::fs::write(&file, client.to_string())?;
         load(true).await?;
         std::fs::remove_file(&file)?;
-        assert!(load(false).await.is_err(), "a file is still needed");
-        let callback = Url::parse("https://app.example/callback")?;
+        // Without an identity in the store, the file is still needed.
+        without(false, "it does not exist").await?;
         let publisher = load(true).await?;
         let found = publisher.registration(&callback, "https://mail.example/token");
         let found = found.context("no client")?;

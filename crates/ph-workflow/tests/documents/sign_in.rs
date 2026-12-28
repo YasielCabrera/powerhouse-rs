@@ -532,6 +532,82 @@ fn shop_tokens(name: &str, refresh: &str, seconds: u32) -> Value {
         "scope":"read","team":{"id":"T42"}})
 }
 
+/// One bad app does not take the server and the other apps down.
+#[tokio::test]
+async fn an_app_without_a_usable_client_only_fails_its_own_sign_in() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let file = |name: &str| folder.path().join(name);
+    let client = json!({"installed":{"client_id":"app-client","client_secret":"app-secret"}});
+    std::fs::write(file("good.json"), client.to_string())?;
+    std::fs::write(file("broken.json"), r#"{"client_secret":"broken-secret""#)?;
+    let mut w = World::new().await?;
+    let provider = Provider::default();
+    let port = provider.listen().await?;
+    let app = |id: &str, name: &str| {
+        json!({"id":id,"clients":{"desktop":file(name)},
+            "tokenHosts":[format!("127.0.0.1:{port}")]})
+    };
+    let relay = json!({"clientId":"relay-client","redirectUri":"http://relay.example.test/back",
+        "tokenUrl":"https://relay.example.test/token"});
+    let apps = [
+        app("team", "good.json"),
+        app("gone", "gone.json"),
+        app("broken", "broken.json"),
+        json!({"id":"relayed","relay":relay}),
+    ];
+    w.sign_ins = Some(SignIns {
+        settings: serde_json::from_value(json!({"apps":apps,"connections":[]}))?,
+        ..local_only()
+    });
+    let log = support::Log::of(tracing::Level::WARN);
+    let guard = tracing::subscriber::set_default(log.clone());
+    let mut d = Desk::open(&w).await?;
+    drop(guard);
+    let text = log.text();
+    for name in [
+        "gone",
+        "gone.json",
+        "broken",
+        "broken.json",
+        "relayed",
+        "redirectUri",
+    ] {
+        assert!(text.contains(name), "{name}: {text}");
+    }
+    for name in ["good.json", "app-secret", "broken-secret", "relay.example"] {
+        assert!(!text.contains(name), "{name}: {text}");
+    }
+
+    (d.provider, d.port) = (provider, port);
+    let me = &w.editor;
+    let key = d.connection(me).await?;
+    for (name, reason) in [
+        ("gone", "its client file is not usable: it does not exist"),
+        (
+            "broken",
+            "its client file is not usable: it is not valid JSON",
+        ),
+        ("relayed", "has no desktop client on this host"),
+    ] {
+        let value = json!({"name":"oauth_app","value":name});
+        d.s.edit(me, &key, vec![Edit::new("SET_CONFIG_VALUE", value)])
+            .await?;
+        let started = d.start(me, &key).await.map(|_| json!({}));
+        let error = started.as_ref().err().context("started")?.to_string();
+        let folder = folder.path().to_str().context("path")?;
+        assert!(!error.contains(folder), "{error}");
+        says_why(started, reason)?;
+    }
+    let value = json!({"name":"oauth_app","value":"team"});
+    d.s.edit(me, &key, vec![Edit::new("SET_CONFIG_VALUE", value)])
+        .await?;
+    let (state, asked) = d.start(me, &key).await?;
+    assert_eq!(asked["client_id"], "app-client");
+    d.provider.says(tokens("access-first", 3600));
+    assert_eq!(d.back(&state).await?, 200);
+    d.stop().await
+}
+
 /// The connections of the settings and those in documents do the same.
 #[tokio::test]
 async fn a_failed_refresh_matters_when_the_token_ends() -> Result<()> {

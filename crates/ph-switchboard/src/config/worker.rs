@@ -337,8 +337,9 @@ impl Config {
         let all = named.chain(&self.extension_database);
         all.map(String::as_str).collect()
     }
-    /// The variables that must have a value, or the server does not start. The
-    /// signing key is not one of the settings.
+    /// The variables that must have a value. Without one, the server does not
+    /// start, or an OAuth app has no client. The signing key is not one of the
+    /// settings.
     pub fn needed_variables(&self) -> Vec<&str> {
         let access = &self.authorization.access;
         let gate = (access.mode == AccessMode::Licensed).then_some(&access.gate_token_env);

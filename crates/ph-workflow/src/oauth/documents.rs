@@ -283,7 +283,7 @@ impl Manager {
         };
         let mut apps = self.0.issuers.iter();
         let app = apps.find(|(_, app)| app.has(label));
-        let (id, app) = app.context("missing OAuth client registration")?;
+        let (id, app) = app.context("The app of this connection has no client on this host. The log of the last start has the reason")?;
         app.may_send(id, url)
     }
     async fn now(&self) -> Result<f64> {
@@ -342,18 +342,7 @@ impl Engine {
 
         let (app, client);
         if let Some(name) = filled(&config[APP]) {
-            let known = manager.0.issuers.get(name);
-            app = match known.and_then(|known| known.registration(&callback, "")) {
-                Some(app) => app,
-                None => {
-                    let kind = if loopback(&callback) {
-                        "desktop"
-                    } else {
-                        "web"
-                    };
-                    bail!("The app \"{name}\" has no {kind} client on this host");
-                }
-            };
+            app = manager.registration_of(name, &callback, "")?;
             client = client_of(&app);
         } else {
             let client_id = filled(&config[CLIENT_ID]);

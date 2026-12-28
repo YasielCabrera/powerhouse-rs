@@ -8,7 +8,7 @@ mod documents;
 mod session;
 mod token;
 use crate::{Result, Secret, Secrets, Value, async_trait, digest, json};
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 pub use apps::{App, ClientSource, Clients, Connection, Relay, Settings};
 use apps::{Publisher, Registration, endpoint, loopback};
 pub use callback::router;
@@ -111,11 +111,21 @@ impl Manager {
     }
     fn registration(&self, connection: &Connection, callback: &Url) -> Result<Registration> {
         let token_url = connection.token_address()?;
-        self.0
-            .issuers
-            .get(&connection.app_id)
-            .and_then(|app| app.registration(callback, &token_url))
-            .context("no matching OAuth client for this host")
+        self.registration_of(&connection.app_id, callback, &token_url)
+    }
+    /// The client of an app for this callback. The error says why there is none.
+    fn registration_of(&self, id: &str, callback: &Url, token_url: &str) -> Result<Registration> {
+        let app = self.0.issuers.get(id);
+        if let Some(found) = app.and_then(|app| app.registration(callback, token_url)) {
+            return Ok(found);
+        }
+        let kind = if loopback(callback) { "desktop" } else { "web" };
+        match app.and_then(|app| app.problem(callback)) {
+            Some(problem) => bail!(
+                "The app \"{id}\" has no {kind} client on this host, because {problem}. An administrator can correct it and start the server again"
+            ),
+            None => bail!("The app \"{id}\" has no {kind} client on this host"),
+        }
     }
     fn open_record<T: DeserializeOwned>(
         &self,
