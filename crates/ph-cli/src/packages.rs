@@ -209,7 +209,10 @@ impl Package {
             }
             Self::Verify { manifest } => {
                 let package = ph_packages::verify(manifest)?;
-                json!({"name":package.name,"verified":true,"digest":package.digest()?,"nodeTree":package.node_tree(),"versions":package.models().collect::<Vec<_>>(),"artifacts":package.approved_paths(),"extensions":package.extensions.iter().map(|e|json!({"kind":e.kind,"export":e.export})).collect::<Vec<_>>()})
+                let files = package.approved_paths();
+                // Windows puts a prefix before a resolved path that few programs read.
+                let files: Vec<_> = files.iter().map(|path| dunce::simplified(path)).collect();
+                json!({"name":package.name,"verified":true,"digest":package.digest()?,"nodeTree":package.node_tree(),"versions":package.models().collect::<Vec<_>>(),"artifacts":files,"extensions":package.extensions.iter().map(|e|json!({"kind":e.kind,"export":e.export})).collect::<Vec<_>>()})
             }
             Self::Invoke {
                 module,
@@ -537,4 +540,33 @@ fn bundle(module: &str, export: &str, output: &Path, cases: &[PathBuf]) -> Resul
     }
     std::fs::write(output, &source).with_context(|| format!("write {}", output.display()))?;
     Ok(json!({"bundle":output,"bytes":source.len(),"models":models,"cases":results}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ph_packages::{Artifact, ExtensionEntry, PackageManifest};
+
+    #[tokio::test]
+    async fn a_verified_package_has_paths_that_other_programs_read() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("src").join("index.js");
+        std::fs::create_dir(folder.path().join("src"))?;
+        std::fs::write(&file, "export const first = 1;\n")?;
+        let mut package = PackageManifest::new("@team/boards");
+        package
+            .artifacts
+            .push(Artifact::capture(folder.path(), "src/index.js")?);
+        package.extensions.push(ExtensionEntry {
+            kind: "function".into(),
+            path: "src/index.js".into(),
+            export: "first".into(),
+            options: Value::Null,
+        });
+        let manifest = folder.path().join("powerhouse.json");
+        std::fs::write(&manifest, serde_json::to_vec(&package)?)?;
+        let report = Package::Verify { manifest }.run().await?;
+        assert_eq!(report["artifacts"], json!([dunce::canonicalize(&file)?]));
+        Ok(())
+    }
 }

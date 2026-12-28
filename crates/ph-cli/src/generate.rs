@@ -373,7 +373,7 @@ impl Generate {
                 ensure!(
                     !created[0].0.try_exists()?,
                     "{} already exists",
-                    created[0].0.display()
+                    project::shown(&root, &created[0].0)
                 );
                 created[0].0 = root.join(PIECES).join(&module).join("mod.rs");
                 next.push(format!(
@@ -405,20 +405,21 @@ impl Generate {
         };
         // Check every destination first, so a refusal leaves no partial module.
         for (path, _) in &created {
-            ensure!(!path.try_exists()?, "{} already exists", path.display());
+            let shown = project::shown(&root, path);
+            ensure!(!path.try_exists()?, "{shown} already exists");
         }
         let mut pending = Vec::new();
         for directory in directories(&root, piece.as_deref())? {
             let dir = root.join(&*directory.path);
             let used = created.iter().any(|(path, _)| path.starts_with(&dir));
             if dir.is_dir() || used {
-                check(&dir.join("mod.rs"))?;
+                check(&root, &dir.join("mod.rs"))?;
                 let library = directory.library(&root);
                 if created.iter().any(|(path, _)| *path == library) {
                     pending.push((directory, None));
                     continue;
                 }
-                let shown = library.strip_prefix(&root).unwrap_or(&library).display();
+                let shown = project::shown(&root, &library);
                 let source = fs::read_to_string(&library)
                     .with_context(|| format!("ph-rs generate needs a library in {shown}"))?;
                 // A crate can export its editors only once.
@@ -453,7 +454,7 @@ impl Generate {
         }
         let created = created
             .iter()
-            .map(|(path, _)| path.strip_prefix(&root).unwrap_or(path))
+            .map(|(path, _)| project::shown(&root, path))
             .collect::<Vec<_>>();
         Ok(json!({"project":root,"created":created,"next":next}))
     }
@@ -548,12 +549,12 @@ fn select(root: &Path, owner: &Owner, requested: Option<&str>) -> Result<String>
 }
 
 /// An index someone wrote by hand is theirs. Leave it alone.
-fn check(path: &Path) -> Result<()> {
+fn check(root: &Path, path: &Path) -> Result<()> {
     if path.try_exists()? {
         ensure!(
             fs::read_to_string(path)?.starts_with(MARKER),
             "{} has no ph-rs generate marker. Register the module there yourself",
-            path.display()
+            project::shown(root, path)
         );
     }
     Ok(())

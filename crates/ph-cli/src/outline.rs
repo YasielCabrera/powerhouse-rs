@@ -159,9 +159,7 @@ fn entry(root: &Path, project: &str, file: &Path) -> Value {
         "mod" => file.parent().map(stem).unwrap_or_default(),
         name => name.to_owned(),
     };
-    let path = file.strip_prefix(root).unwrap_or(file).iter();
-    let path: Vec<_> = path.map(|part| part.to_string_lossy()).collect();
-    json!({"name": name, "path": path.join("/")})
+    json!({"name": name, "path": project::shown(root, file)})
 }
 
 fn put(entry: &mut Value, key: &str, value: Option<String>) {
@@ -231,6 +229,7 @@ mod tests {
             #[command(flatten)]
             generate: crate::generate::Generate,
         }
+        let mut created = Vec::new();
         for line in [
             "document-model task",
             "editor task-list --model task",
@@ -245,7 +244,8 @@ mod tests {
             let folder = project.to_str().context("the path is not UTF-8")?;
             let words = ["generate"].into_iter().chain(line.split(' '));
             let words = words.chain(["--project", folder]);
-            Line::try_parse_from(words)?.generate.run()?;
+            let made = Line::try_parse_from(words)?.generate.run()?;
+            created.push(made["created"][0].clone());
         }
         // A module that is not finished, and one that is made elsewhere.
         fs::write(project.join("src/editors/draft.rs"), "pub fn editor(")?;
@@ -290,6 +290,11 @@ impl Subgraph for Own {}
             }, {"name": "step", "path": "src/step.rs"}],
         });
         assert_eq!(report, expected);
+        // Both commands name a file with the same text.
+        let text = report.to_string();
+        for path in created {
+            assert!(text.contains(&format!("\"path\":{path}")), "{path}");
+        }
         Ok(())
     }
 
