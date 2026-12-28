@@ -558,6 +558,15 @@ async fn package_code_finds_documents_by_name_in_all_objects() -> Result<()> {
         let page = ctx.find_in_objects(&filter, "", 10).await?;
         assert_eq!((page.0.len(), page.1), (6, None));
     }
+    // Many unknown names make no more questions, and no page has too many.
+    let mut names: Vec<_> = (0..100).map(|n| format!("nobody-{n}")).collect();
+    names.extend(ids.iter().rev().cloned());
+    let ctx = pair.host(HOME).request(Default::default());
+    let asked = pair.questions();
+    let (found, next) = ctx.find_named(&filter, &names, false, 0..1).await?;
+    assert_eq!((found.len(), next), (1, Some(101)));
+    assert_eq!(found[0].header.id, ids[5]);
+    assert_eq!(pair.questions() - asked, 1);
     // It never says that a document of a silent object is missing.
     pair.down(1, true);
     let host = pair.host(HOME);
@@ -630,13 +639,18 @@ async fn a_page_from_several_objects_has_a_limit_for_its_size() -> Result<()> {
         ..Default::default()
     };
     let ctx = pair.host(HOME).request(Default::default());
+    // Each page asks the other object once, also if the first name is unknown.
+    ids.insert(0, "nobody".into());
     let (mut found, mut place) = (vec![], Some(0));
     while let Some(from) = place {
+        let asked = pair.questions();
         let page = ctx.find_named(&filter, &ids, false, from..from + 9).await?;
         assert!((1..6).contains(&page.0.len()), "{}", page.0.len());
+        assert!(pair.questions() - asked <= 1);
         found.extend(page.0.into_iter().map(|doc| doc.header.id));
         place = page.1;
     }
+    ids.remove(0);
     assert_eq!(found, ids);
     let (mut listed, mut cursor) = (BTreeSet::new(), Some(String::new()));
     while let Some(from) = cursor {

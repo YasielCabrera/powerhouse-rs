@@ -50,6 +50,8 @@ const COMING: Duration = Duration::from_secs(60);
 const COMING_SLUG: Duration = Duration::from_secs(5);
 /// The bytes of the documents that one object gives for a page.
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
+/// The most names in one question.
+const MOST_NAMES: usize = 1000;
 
 /// The way to the other objects, by their numbers.
 #[async_trait]
@@ -86,6 +88,9 @@ enum Question {
         filter: Filter,
         names: Vec<String>,
         by_slug: bool,
+        /// The most documents of the answer. An earlier version has no limit.
+        #[serde(default)]
+        limit: Option<usize>,
     },
     /// What changed since the object asked the home last.
     Shared {
@@ -153,7 +158,7 @@ struct Found {
 #[derive(Default, Serialize, Deserialize)]
 struct Named {
     documents: BTreeMap<String, Document>,
-    /// The names of those that did not fit into the answer.
+    /// The names of the others that it has.
     left: BTreeSet<String>,
 }
 #[derive(Serialize, Deserialize)]
@@ -470,9 +475,11 @@ impl Host {
                 filter,
                 names,
                 by_slug,
+                limit,
             } => {
                 let ctx = self.asker(authorization, work).await?;
-                let mut found = ctx.named_here(&filter, &names, by_slug).await?;
+                let limit = limit.unwrap_or(names.len());
+                let mut found = ctx.named_here(&filter, &names, by_slug, limit).await?;
                 let order = names
                     .iter()
                     .filter(|name| found.documents.contains_key(*name));
@@ -826,12 +833,19 @@ impl crate::RequestContext {
         });
         (None, work)
     }
-    async fn named_here(&self, filter: &Filter, names: &[String], by_slug: bool) -> Result<Named> {
+    async fn named_here(
+        &self,
+        filter: &Filter,
+        names: &[String],
+        by_slug: bool,
+        limit: usize,
+    ) -> Result<Named> {
         self.valid()?;
         let work = async {
             let readable = self.reader();
             let mut found = self.view.named(names, by_slug, filter, &readable).await?;
-            let ids: Vec<_> = found.iter().map(|(_, id)| id.clone()).collect();
+            let ids = found.iter().take(limit).map(|(_, id)| id.clone());
+            let ids: Vec<_> = ids.collect();
             let branch = filter.branch.as_deref().unwrap_or("main");
             let scopes = filter.scopes.as_deref();
             let (documents, read) = self.view.documents(&ids, branch, scopes).await?;
@@ -863,23 +877,30 @@ impl crate::RequestContext {
         let objects = self.host.objects.as_ref();
         let objects = objects.filter(|_| self.identity.names_no_drive());
         let (mut place, mut page) = (range.start.min(names.len()), vec![]);
-        let (mut bytes, mut alone) = (0, false);
-        while place < names.len() && page.len() < range.len() && bytes < PAGE_BYTES {
-            let most = if alone { 1 } else { range.len() - page.len() };
-            let end = names.len().min(place + most);
-            let part = &names[place..end];
-            let mut found = self.named_here(filter, part, by_slug).await?;
+        let mut bytes = 0;
+        // Each object learns all names at once, because many can be unknown.
+        'page: while place < names.len() && page.len() < range.len() && bytes < PAGE_BYTES {
+            let limit = range.len() - page.len();
+            let part = &names[place..names.len().min(place + MOST_NAMES)];
+            let mut found = self.named_here(filter, part, by_slug, limit).await?;
             bytes += weigh(found.documents.values())?;
             for object in objects.into_iter().flat_map(|objects| objects.others()) {
+                if bytes >= PAGE_BYTES {
+                    // The page ends before the next document that it does not
+                    // have. Only what comes before the first one counts still.
+                    let first = part
+                        .iter()
+                        .position(|name| found.documents.contains_key(name));
+                    let later = part.iter().skip(first.unwrap_or(part.len()));
+                    let later = later.filter(|name| !found.documents.contains_key(*name));
+                    let later: Vec<_> = later.cloned().collect();
+                    found.left.extend(later);
+                }
                 let known = |name: &&String| {
                     found.documents.contains_key(*name) || found.left.contains(*name)
                 };
                 let names: Vec<_> = part.iter().filter(|name| !known(name)).cloned().collect();
                 if names.is_empty() {
-                    break;
-                }
-                if bytes >= PAGE_BYTES {
-                    found.left.extend(names);
                     break;
                 }
                 let (authorization, work) = self.asks_as();
@@ -889,6 +910,7 @@ impl crate::RequestContext {
                     filter: filter.clone(),
                     names,
                     by_slug,
+                    limit: Some(limit),
                 };
                 let objects = self.host.objects.as_ref().context("this is one object")?;
                 let more: Named = objects.ask(object, &question).await?;
@@ -896,15 +918,9 @@ impl crate::RequestContext {
                 found.documents.extend(more.documents);
                 found.left.extend(more.left);
             }
-            alone = page.is_empty() && found.left.contains(&part[0]);
-            if alone {
-                // The others had no room for it.
-                bytes = 0;
-                continue;
-            }
             for name in part {
-                if found.left.contains(name) {
-                    return Ok((page, Some(place)));
+                if page.len() == range.len() || found.left.contains(name) {
+                    break 'page;
                 }
                 page.extend(found.documents.remove(name));
                 place += 1;

@@ -80,7 +80,7 @@ const version = (number) =>
 export const tests = [
   [
     "Its graph, routes, job and processor until it is removed",
-    { own: true, one: "only with the documents of its own object" },
+    { own: true, one: "with the documents of its own object" },
     async ({ start }) => {
       const server = await start({ node: { examples: true } });
       const pack = version(1);
