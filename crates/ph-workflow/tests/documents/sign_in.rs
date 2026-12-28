@@ -608,6 +608,53 @@ async fn an_app_without_a_usable_client_only_fails_its_own_sign_in() -> Result<(
     d.stop().await
 }
 
+/// A client that is not usable for a while ends no sign-in.
+#[tokio::test]
+async fn a_sign_in_outlives_a_start_without_its_client() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let provider = Provider::default();
+    let port = provider.listen().await?;
+    let client = folder.path().join("client.json");
+    let mut w = World::new().await?;
+    w.sign_ins = Some(shop(port, &client, json!({}))?);
+    let start =
+        async |w: &World| Desk::run_flows(w, vec![orders("orders")?], provider.clone(), port).await;
+    let status = async |d: &Desk| {
+        let mut list = d.s.ask(&w.admin, "connections{id status}").await?;
+        let list = list.as_array_mut().context("connections")?;
+        let found = list.iter_mut().find(|c| c["id"] == "shop");
+        anyhow::Ok(found.context("shop")?["status"].take())
+    };
+    let d = start(&w).await?;
+    let (state, _) = d.start_id(&w.admin, "shop").await?;
+    provider.says(shop_tokens("access-first", "for-later", 3600));
+    assert_eq!(d.back(&state).await?, 200);
+    assert_eq!(status(&d).await?, "ACTIVE");
+    d.stop().await?;
+    provider.heard();
+
+    let usable = std::fs::read(&client)?;
+    std::fs::write(&client, "{")?;
+    let d = start(&w).await?;
+    let run = d.run(&w.admin, &named("orders")).await?;
+    assert_eq!(run["status"], "FAILED", "{run}");
+    assert_eq!(run["error"], "connection unavailable", "{run}");
+    let again = d.start_id(&w.admin, "shop").await.map(|_| json!({}));
+    says_why(again, "it is not valid JSON")?;
+    // Not `ERROR`, which asks for a new sign-in.
+    assert_eq!(status(&d).await?, "MISSING");
+    d.stop().await?;
+
+    std::fs::write(&client, usable)?;
+    let d = start(&w).await?;
+    assert_eq!(status(&d).await?, "ACTIVE");
+    let run = d.run(&w.admin, &named("orders")).await?;
+    assert_eq!(run["status"], "SUCCEEDED", "{run}");
+    // Nobody signed in again.
+    assert!(provider.heard().is_empty());
+    d.stop().await
+}
+
 /// The connections of the settings and those in documents do the same.
 #[tokio::test]
 async fn a_failed_refresh_matters_when_the_token_ends() -> Result<()> {

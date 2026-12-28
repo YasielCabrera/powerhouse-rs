@@ -247,9 +247,10 @@ impl Engine {
             .is_some_and(|docs| docs.covers(flow))
         {
             let secret = self.secrets.resolve(flow, piece, id).await;
-            return secret
-                .map(Some)
-                .map_err(|_| unavailable("connection unavailable".into()));
+            return secret.map(Some).map_err(|error| {
+                tracing::warn!(connection = id, "a connection is unavailable: {error}");
+                unavailable("connection unavailable".into())
+            });
         }
         let found = self.document_credential(id, piece, publisher).await;
         found.map_err(|error| unavailable(error.to_string()))
