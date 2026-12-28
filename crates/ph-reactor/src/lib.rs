@@ -83,7 +83,7 @@ pub use unnamed::Unnamed;
 mod upgrades;
 pub use telemetry::{Failure, Observation, Observer, notify};
 mod view;
-pub use admission::{Admission, SignerTrust, check_signature};
+pub use admission::{Admission, SignerTrust, UnknownSigner, check_signature};
 use anyhow::{Result, ensure};
 pub use batch::{Batch, LoadPlan, Plan};
 pub use execution::{Dispatch, event_row, is_replay};
@@ -165,7 +165,8 @@ pub struct Config {
     pub max_retries: usize,
     /// The pause before the first retry. Each later one is four times longer.
     pub retry_delay: Duration,
-    /// How long one request asks again for the trust of its signers.
+    /// How long one request asks again for the trust of its signers. For
+    /// [`Reactor::ingest`], how long nobody asks again about a signer.
     pub trust_retry: Duration,
     pub executors: usize,
     /// Publish committed snapshots on a separate serial work queue.
@@ -324,6 +325,7 @@ struct Inner {
     registry: std::sync::RwLock<Arc<Registry>>,
     model_gate: tokio::sync::RwLock<()>,
     trust: Option<Arc<dyn SignerTrust>>,
+    silent: admission::Silent,
     config: Config,
     /// What this process did, at once.
     events: broadcast::Sender<Event>,
@@ -438,6 +440,7 @@ impl Builder {
                 registry: std::sync::RwLock::new(Arc::new(self.registry)),
                 model_gate: Default::default(),
                 trust: self.trust,
+                silent: Default::default(),
 
                 events: broadcast::channel(1024).0,
                 followed: broadcast::channel(1024).0,

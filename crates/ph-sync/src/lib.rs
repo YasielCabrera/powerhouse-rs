@@ -27,6 +27,7 @@ pub use retention::{Round, Silence, Swept};
 mod state;
 mod status;
 mod tally;
+mod unchecked;
 mod unconfirmed;
 mod visible;
 use anyhow::{Result, ensure};
@@ -151,6 +152,7 @@ pub struct SyncManager {
     max_request: Option<usize>,
     /// Present if somebody calls `apply_step`.
     waiting: Option<intake::Waiting>,
+    timers: unchecked::Timers,
 }
 /// A 50 MiB request, the default limit of a server, holds fewer operations.
 pub const MAX_PUSH_OPERATIONS: usize = 100_000;
@@ -191,6 +193,7 @@ impl SyncManager {
             max_answer: PAGE_BYTES,
             max_request: None,
             waiting: None,
+            timers: Default::default(),
         }
     }
     /// The most operations that one received page can hold.
@@ -405,6 +408,7 @@ impl SyncManager {
         for (key, role, id) in waiting {
             let _guard = self.lock(key).await;
             let mut state = self.load(role, id).await?;
+            self.timers.note(&state);
             let result = match self.settle(&mut state, false).await {
                 Ok(resumed) => self
                     .retry_at_start(&mut state)

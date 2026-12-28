@@ -537,6 +537,7 @@ impl SyncManager {
         state.saved_exchange_at = state.last_exchange_at;
         state.scanned_events = false;
         self.remember(state);
+        self.timers.note(state);
         self.tally.saved(&key, state);
         Ok(())
     }
@@ -640,6 +641,7 @@ impl SyncManager {
         self.tally.watch(commit).await?;
         self.forget(&key);
         self.end_session(id);
+        self.timers.forget(&key);
         self.tally.removed(&key);
         match channel {
             Some(_) => self.finish_removal(&key).await,

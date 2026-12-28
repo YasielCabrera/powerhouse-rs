@@ -4,7 +4,7 @@ use ph_api::Lagging;
 use ph_attachments::Service;
 use ph_extensions::{CancellationToken, Duties, Runner, Task};
 use ph_rt::{
-    duty::{Budget, Changes, Duty, Next},
+    duty::{self, Budget, Changes, Duty, Next},
     time::SystemTime,
 };
 use ph_runtime::{DriveLink, Peer, PeerSession};
@@ -131,6 +131,32 @@ impl Duty for Silent {
                 return Ok(Next::Now);
             }
         }
+    }
+}
+
+/// Asks again about the signers that the sign-in service could not name. Each
+/// process does this for the channels that it wrote.
+pub(crate) struct Unchecked(pub SyncManager);
+#[ph_rt::async_trait]
+impl Duty for Unchecked {
+    fn name(&self) -> &str {
+        "powerhouse/unchecked-signers"
+    }
+    fn place(&self) -> duty::Place {
+        duty::Place::Process
+    }
+    async fn woken(&self) {
+        self.0.retry_waits().await;
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        while let Some(documents) = self.0.retry_step().await? {
+            budget.item();
+            budget.rows(documents);
+            if budget.spent() {
+                return Ok(Next::Now);
+            }
+        }
+        Ok(Next::Change(self.0.next_retry()))
     }
 }
 

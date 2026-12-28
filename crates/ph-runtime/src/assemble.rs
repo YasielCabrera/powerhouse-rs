@@ -253,17 +253,19 @@ async fn assemble(parts: Parts) -> Result<Runtime> {
     for aside in &catalog.aside {
         tracing::error!("{aside}");
     }
+    let settings = cfg.reactor(reactor)?;
     let trust = trust.unwrap_or_else(|| {
         Arc::new(authority::Trust {
             local: cfg.renown_directory.as_ref().map(|_| credentials.clone()),
             strict: cfg.require_credentials,
+            enforced: settings.replay.auth_enforcement,
             historical,
             remote: authority.clone(),
         })
     });
     let mut builder = Reactor::builder(catalog.registry)
         .identity(cfg.signing_identity(&key, &claims))
-        .config(cfg.reactor(reactor)?)
+        .config(settings)
         .trust(trust)
         .store(store);
     if let Some(host) = restarts {

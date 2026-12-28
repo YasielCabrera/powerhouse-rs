@@ -322,7 +322,7 @@ Two settings of the `authorization` section help a server that only you can reac
 - When the service says that a credential is not active, the server deletes the kept copy at once, and a later outage does not bring it back. A server error, a timeout or the page of a proxy does not count as an answer.
 - **A revocation during an outage has no effect until the service answers again.** The last contact counts for each credential separately. The server asks again after `cacheTtlMs`, 60 seconds by default. To withdraw access without the service, for example after a key leaked, stop the server and delete the file.
 - If the file cannot be written, the server logs an error and deletes it, so that a revoked credential does not come back after a restart. If the file cannot be deleted either, the log asks you to do it.
-- With `node.requireCredentials`, a write also needs a proof for its signer. During an outage the server has it only for signers that it checked since its start and for those in `node.issuedCredentials`. Other writes fail with `TRUST_UNAVAILABLE` until the service answers. Reads work.
+- The server also asks for a proof of each signer who is not the caller, for example when a peer sends the edits of several people. During an outage it has the proof only for signers that it checked since its start and for those in `node.issuedCredentials`. Until the service answers, [other writes fail, and other edits of a sync peer wait](#an-outage-of-the-sign-in-service). Reads work.
 - If you turn the setting off, the next start deletes the file. Another Renown address starts with an empty file.
 
 ### An outage of the sign-in service
@@ -337,6 +337,8 @@ A server with a Renown service asks it about each new token, and again after `ca
 | A WebSocket that opens or is open | The close code 1013 with the reason `trust-unavailable` |
 | An event stream that is open | An error with the code `TRUST_UNAVAILABLE`, and then the end |
 
+- An edit of a signer that the server cannot check now gets `TRUST_UNAVAILABLE` too, and the server stores nothing of the request. Send it again later. Without this, the server could not apply a grant for the account of the signer, also after the outage. With `authEnforcement` off in `node.protocol` and without `node.requireCredentials`, the server stores the edit, because no permission needs the account.
+- **In a sync channel, only the documents of that signer wait.** The server keeps the operations that arrived, and tells the peer that it has them. All other documents go on in both directions. The server asks again after a second, and then less and less often, but at least every 5 minutes. One question is enough for all documents of a signer. After the answer, the operations run in their order. You need no command. Until then, the channel lists [a dead letter](#repair-one-document-of-a-channel) with `TRUST_UNAVAILABLE` in its message for each document. The peer does not see it. TypeScript also stops only the document, but until a person tries it again.
 - A server error, a timeout and the page of a proxy count as no answer. The same happens while the server has no place for the answer about another account. See [the limit for Renown](#what-holds-memory).
 - Status 401 and the close code 4403 mean that the service has no active credential for the token, or that the token is wrong in itself. The client then needs a new one.
 - The log has a line with the reason, such as `the Renown service gives no usable answer: no connection to https://…`. It names no token and no account.
@@ -1638,7 +1640,7 @@ One host at a time does this work. It renews its lease during a long purge, and 
 
 ### Repair one document of a channel
 
-A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, or for a [closed group](#open-a-group-again), it is also tried again with each new operation. A new document that failed with `StoreFullError` waits until the [database has room](worker.md#a-database-that-is-nearly-full).
+A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, or for a [closed group](#open-a-group-again), it is also tried again with each new operation. If it waits for [an answer about a signer](#an-outage-of-the-sign-in-service), the server asks again by itself. A new document that failed with `StoreFullError` waits until the [database has room](worker.md#a-database-that-is-nearly-full).
 
 Two failures have their own rule:
 
@@ -1909,7 +1911,7 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 - The log has a warning for each failed attempt. `{ inspection { queueState { pendingJobs { retryCount } } } }` on `/graphql/inspection` shows the count. A restart of the server keeps it. A start and a stop do not wait for the next attempt.
 - After the last attempt the job fails, and its error lists the reason of each attempt.
 
-**A write needs an answer from the service that knows its signer.** When that service does not answer, the request asks again for 2 seconds. One question can take up to 5 seconds. Then the request fails with status 503 and the code `TRUST_UNAVAILABLE`. The server stored nothing, and sync clients of Rust and TypeScript send the operations again.
+**A write needs an answer from the service that knows its signer.** When that service does not answer, the request asks again for 2 seconds. One question can take up to 5 seconds. Then the request fails with status 503 and the code `TRUST_UNAVAILABLE`. The server stored nothing, so the caller can send the request again. The operations of a sync peer [wait on the server](#an-outage-of-the-sign-in-service) instead.
 
 ### Writes that the store refuses
 

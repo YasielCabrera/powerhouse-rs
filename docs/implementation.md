@@ -92,6 +92,7 @@ The rules are the same code for both. [Generated trees and changes](../crates/ph
 | `powerhouse/models` | The rest of the log, to find missing models. The record `runtime.used-models` has the position | [registry.rs](../crates/ph-sdk/src/registry.rs) |
 | `powerhouse/silent-channels` | The channels of clients that did not synchronize for 90 days | [background.rs](../crates/ph-switchboard/src/background.rs) |
 | `powerhouse/channels` | The channels that stopped inside a page. The first use of a channel does this for itself | [background.rs](../crates/ph-switchboard/src/background.rs) |
+| `powerhouse/unchecked-signers` | The received edits whose signer the sign-in service could not name. [unchecked.rs](../crates/ph-sync/src/unchecked.rs) decides when to ask again | [background.rs](../crates/ph-switchboard/src/background.rs) |
 | Each processor | Its part of the log | [processor.rs](../crates/ph-processors/src/processor.rs) |
 
 [The test](../crates/ph-switchboard/tests/start.rs) counts what a start reads, with 100 and with 2,000 documents.
