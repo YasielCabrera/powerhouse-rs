@@ -415,7 +415,7 @@ impl Server {
     /// Build-time templates keep their origin symbolic. Only the live
     /// server knows the final ID of a drive minted from signed genesis, so
     /// it replaces `${drive:SLUG}` in the public configuration of its site.
-    pub fn outputs(&self) -> Value {
+    pub fn outputs(&self) -> Result<Value> {
         let mut drives = json!({});
         let prefix = self.environment.get("BASE_PATH");
         let prefix = prefix.map_or("", |path| path.trim_end_matches('/'));
@@ -425,44 +425,50 @@ impl Server {
         if self.mcp {
             endpoints["mcp"] = json!(format!("{base}/mcp"));
         }
-        for (alias, slug) in &self.declared {
-            let Some(d) = self.node.drives.iter().find(|d| &d.slug == slug) else {
-                continue;
-            };
-            let url = d
-                .remote
-                .as_ref()
-                .map(|r| r.url.clone())
-                .unwrap_or_else(|| format!("{base}{}", Self::path(slug)));
-            drives[alias] = json!({"name":d.name,"slug":slug,"url":url});
-            // As in TypeScript, the server has no id for a drive elsewhere.
-            if d.remote.is_none() {
-                drives[alias]["id"] = json!(format!("${{drive:{slug}}}"));
-            }
+        for (alias, drive) in self.served(&self.node)? {
+            let slug = drive.slug;
+            drives[alias] = json!({"id":format!("${{drive:{slug}}}"),"name":drive.name,"slug":slug,"url":format!("{base}{}", Self::path(&slug))});
         }
-        json!({"drives":drives,"port":self.port,"url":"${origin}","origin":"${origin}","endpoints":endpoints,"graphqlUrl":graphql})
+        Ok(
+            json!({"drives":drives,"port":self.port,"url":"${origin}","origin":"${origin}","endpoints":endpoints,"graphqlUrl":graphql}),
+        )
     }
 
-    /// Output compatible with the Switchboard runner's strict schema.
-    pub fn live_outputs(&self, origin: &str, ids: &BTreeMap<String, String>) -> Result<Value> {
+    /// The drives of a server with these settings, by the slug of their
+    /// declaration. As in TypeScript, a drive on another server is not an
+    /// output, and a drive of this host wins over one of a plugin.
+    fn served(&self, node: &Config) -> Result<BTreeMap<String, DriveDeclaration>> {
+        let mut served = BTreeMap::new();
+        for (declared, drive) in node.drives.iter().zip(node.resolve_drives()?) {
+            if drive.remote.is_some() {
+                continue;
+            }
+            // The drives of this host are resolved already.
+            let own = self.declared.iter().find(|(_, slug)| **slug == drive.slug);
+            let alias = own.map_or(&declared.slug, |(alias, _)| alias);
+            served.entry(alias.clone()).or_insert(drive);
+        }
+        Ok(served)
+    }
+
+    /// Output compatible with the Switchboard runner's strict schema. `node`
+    /// has the settings of the running server, with the drives of its plugins.
+    pub fn live_outputs(
+        &self,
+        origin: &str,
+        node: &Config,
+        ids: &BTreeMap<String, String>,
+    ) -> Result<Value> {
         let mut endpoints = json!({"graphql":format!("{origin}/graphql")});
         if self.mcp {
             endpoints["mcp"] = json!(format!("{origin}/mcp"));
         }
         let mut drives = json!({});
-        for (alias, slug) in &self.declared {
-            if self
-                .node
-                .drives
-                .iter()
-                .any(|d| &d.slug == slug && d.remote.is_some())
-            {
-                continue;
-            }
+        for (alias, DriveDeclaration { slug, .. }) in self.served(node)? {
             let id = ids
-                .get(slug)
+                .get(&slug)
                 .with_context(|| format!("declared drive {alias} is not available"))?;
-            drives[alias] = json!({"id":id,"url":format!("{}{}",origin,Self::path(slug))});
+            drives[alias] = json!({"id":id,"url":format!("{origin}{}",Self::path(&slug))});
         }
         Ok(json!({"origin":origin,"endpoints":endpoints,"drives":drives}))
     }

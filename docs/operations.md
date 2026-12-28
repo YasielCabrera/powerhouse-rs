@@ -84,7 +84,9 @@ An entry in `runner.plugins` with a `verbs` list works only for those verbs, and
 
 ### Outputs and escapes of a host file
 
-A member can use the outputs of the Switchboard of its host with `$output`, such as `drives.SLUG.url` and `drives.SLUG.id`. A server creates its drives, so nobody knows their ids before the first start. `host inspect` and the files of `host import` have `${drive:SLUG}` instead. The server replaces it when it serves the site, and refuses to start with a site that needs a drive of another server. A drive with a `remote` has no id, as in TypeScript.
+A member can use the outputs of the Switchboard of its host with `$output`, such as `drives.SLUG.url` and `drives.SLUG.id`. A server creates its drives, so nobody knows their ids before the first start. `host inspect` and the files of `host import` have `${drive:SLUG}` instead. The server replaces it when it serves the site, and refuses to start with a site that needs a drive of another server. As in TypeScript, a drive with a `remote` has no outputs.
+
+The outputs of a running server have the drives that its packages declare. A member of the same compound host cannot read these, because Rust resolves all members before the start. Declare such a drive in `reactor.drives` too. The declaration of the host wins.
 
 `{ $$: VALUE }` protects a value that looks like a token. The settings get `VALUE` as it is.
 

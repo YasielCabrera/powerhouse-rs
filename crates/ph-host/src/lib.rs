@@ -238,7 +238,7 @@ impl Export {
                     let verb = verb(&host);
                     let member = Member::read(label, verb, &sources.host(&host)?)?;
                     let settings = Server::project(&member, &sources, &mut notices)?;
-                    sources.outputs.insert((folder, key), settings.outputs());
+                    sources.outputs.insert((folder, key), settings.outputs()?);
                     server = Some(settings);
                 }
                 CONNECT => {
