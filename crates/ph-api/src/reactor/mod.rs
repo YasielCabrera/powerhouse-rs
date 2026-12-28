@@ -31,6 +31,11 @@ impl Subgraph for ReactorGraph {
         match req.parent_type.as_str() {
             "Query" => query::resolve(ctx, &req.field, &req.arguments).await,
             "Mutation" => mutation::resolve(ctx, &req.field, &req.arguments, &req.selection).await,
+            "PHDocument" if ctx.identity.asks_everywhere() && !ctx.has(&req.parent).await? => {
+                Err(Fault::BAD_USER_INPUT
+                    .because("Another object of this server has a document of this list. Ask for its operations with documentOperations.")
+                    .into())
+            }
             "PHDocument" => query::operations(ctx, &req.arguments, Some(&req.parent)).await,
             _ => anyhow::bail!("unsupported Reactor field"),
         }

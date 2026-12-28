@@ -496,7 +496,7 @@ impl Pushed {
         };
         let large = api.host.large.as_ref();
         let room = large.map(|large| large.room.clone()).unwrap_or_default();
-        Ok(Self {
+        let push = Self {
             api,
             room,
             route: route.into(),
@@ -507,7 +507,30 @@ impl Pushed {
             text,
             list,
             around,
-        })
+        };
+        if !push.is_elsewhere().await {
+            return Ok(push);
+        }
+        // The usual way gives the whole request to the other object.
+        if push.text.length() > limits.usual {
+            return Err(refused(crate::objects::ELSEWHERE.answer()));
+        }
+        Err(Unusual::Other(push.text))
+    }
+    /// Whether another object of this server can have the channel.
+    async fn is_elsewhere(&self) -> bool {
+        if self.api.host.objects.is_none() {
+            return false;
+        }
+        let first = self.pieces().swap_remove(0);
+        let Ok((_, taken)) = self.read(place(&first), &first).await else {
+            return false;
+        };
+        let Some(envelope) = taken.first() else {
+            return false;
+        };
+        let serves = self.api.host.sync.serves(&envelope.channel_meta.id);
+        !serves.await.unwrap_or(true)
     }
 
     async fn run(self) -> Response {

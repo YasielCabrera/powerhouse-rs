@@ -15,6 +15,7 @@ mod holding;
 mod large;
 mod licensed;
 mod members;
+mod objects;
 #[path = "../../ph-runtime/tests/common/outage.rs"]
 mod outage;
 mod outages;

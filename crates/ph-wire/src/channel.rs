@@ -270,6 +270,16 @@ pub struct Page {
     pub dead_letters: Vec<Value>,
 }
 
+/// The place of a drive that nobody has yet, among this many. Each router of
+/// Powerhouse selects the same one. JavaScript's charCodeAt walks UTF-16 units, including surrogate pairs.
+pub fn bucket(key: &str, size: usize) -> Result<usize> {
+    ensure!(size > 0, "empty placement pool");
+    let hash = key.encode_utf16().fold(0x811c9dc5_u32, |h, c| {
+        (h ^ u32::from(c)).wrapping_mul(0x01000193)
+    });
+    Ok(hash as usize % size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

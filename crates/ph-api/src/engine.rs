@@ -690,13 +690,14 @@ fn context(
 /// The codes that only the server itself gives. Clients and peers decide with
 /// them, so package code cannot use them: a sync client continues after some,
 /// and others say that a request never ran.
-const SERVER_CODES: [&str; 23] = [
+const SERVER_CODES: [&str; 24] = [
     "AUTH_EVALUATION_UNSUPPORTED",
     "ActionDeniedError",
     "ChannelOwnerMismatchError",
     "HOST_NOT_ALLOWED",
     "InvalidSignatureError",
     "MALFORMED_STORED_OPERATION",
+    crate::objects::OBJECT_UNAVAILABLE,
     "PAYLOAD_TOO_LARGE",
     "PEER_PROTOCOL_UNSUPPORTED",
     "QUERY_TOO_COMPLEX",

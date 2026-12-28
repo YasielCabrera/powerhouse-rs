@@ -1,0 +1,509 @@
+//! Several objects that are one server. Here each one is a host in memory, and
+//! the test carries the questions between them.
+use crate::common;
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::Request,
+    http::{StatusCode, header},
+    response::Response,
+};
+use ph_api::{Api, ApiBuilder, HOME, Host, ModelGraph, Peers, async_trait};
+use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
+use ph_sdk::{Action, Client, Creation, DocumentKey, GLOBAL, Grant, Principal};
+use ph_store::MemoryStore;
+use ph_system_models::DRIVE;
+use ph_wire::Fault;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::time::{Instant, sleep};
+use tower::ServiceExt;
+
+const MEMBER: &str = "0x000000000000000000000000000000000000aaaa";
+const CREATE: &str = r#"mutation($type:String!,$parent:String){
+    createEmptyDocument(documentType:$type,parentIdOrSlug:$parent){id}}"#;
+const READ: &str = "query($id:String!){document(idOrSlug:$id){document{id}}}";
+const FIND: &str = r#"query($cursor:String,$limit:Int){findDocuments(search:{type:"lab/sprint"},
+    paging:{cursor:$cursor,limit:$limit}){items{id} hasNextPage cursor}}"#;
+
+#[derive(Default)]
+struct Wire {
+    apis: OnceLock<Vec<Api>>,
+    down: [AtomicBool; 2],
+    questions: AtomicUsize,
+}
+impl Wire {
+    fn api(&self, object: usize) -> Result<&Api> {
+        ensure!(!self.down[object].load(Ordering::SeqCst), "it is down");
+        self.apis
+            .get()
+            .context("not open yet")?
+            .get(object)
+            .context("no such object")
+    }
+}
+#[async_trait]
+impl Peers for Wire {
+    async fn ask(&self, object: usize, question: String) -> Result<String> {
+        self.questions.fetch_add(1, Ordering::SeqCst);
+        self.api(object)?.host.answer_object(&question).await
+    }
+    async fn send(&self, object: usize, request: Request) -> Result<Response> {
+        Ok(ph_api::router(self.api(object)?.clone())
+            .oneshot(request)
+            .await?)
+    }
+}
+
+struct Pair {
+    wire: Arc<Wire>,
+    routers: Vec<Router>,
+    app: AppKey,
+}
+impl Pair {
+    async fn open() -> Result<Self> {
+        Self::with(2).await
+    }
+    async fn with(count: usize) -> Result<Self> {
+        let wire = Arc::new(Wire::default());
+        let mut apis = vec![];
+        // All of them have the key of the server.
+        let user = ph_signing::User {
+            address: "0xowner".into(),
+            network_id: "eip155".into(),
+            chain_id: 1,
+        };
+        let key = AppKey::generate();
+        let identity = ph_signing::Identity::from_key(key.signing_key(), "test", user);
+        for own in 0..count {
+            let store = Arc::new(MemoryStore::default());
+            let mut registry = ph_examples::registry()?;
+            ph_system_models::register(&mut registry)?;
+            let reactor = common::builder(registry)
+                .identity(identity.clone())
+                .store(store.clone())
+                .build()?;
+            let auth = Authorization::new(AuthorizationPolicy::Open, [], false);
+            let credentials = Credentials::in_store(store).await?;
+            let mut host = Host::new(reactor.clone(), auth, credentials);
+            if count > 1 {
+                host.join_objects(own, count, wire.clone()).await?;
+            }
+            let mut builder = ApiBuilder::new(host);
+            for model in reactor.registry().iter() {
+                builder.mount(Arc::new(ModelGraph::new(model)?))?;
+            }
+            apis.push(builder.build()?);
+        }
+        let routers = apis.iter().cloned().map(ph_api::router).collect();
+        ensure!(wire.apis.set(apis).is_ok());
+        let app = AppKey::generate();
+        Ok(Self { wire, routers, app })
+    }
+    fn host(&self, object: usize) -> &Host {
+        &self.wire.apis.get().expect("open")[object].host
+    }
+    fn client(&self, object: usize) -> Client {
+        Client::new(self.host(object).reactor.clone())
+    }
+    fn questions(&self) -> usize {
+        self.wire.questions.load(Ordering::SeqCst)
+    }
+    fn down(&self, object: usize, down: bool) {
+        self.wire.down[object].store(down, Ordering::SeqCst);
+    }
+    fn claims(&self) -> Claims {
+        Claims {
+            address: MEMBER.into(),
+            app_key: self.app.did().into(),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            expires_at: None,
+        }
+    }
+    async fn login(&self) -> Result<()> {
+        let credentials = &self.host(HOME).credentials;
+        Ok(credentials
+            .change(|all| all.grant(&self.claims(), None))
+            .await?)
+    }
+    /// The status and the answer of a request to this object. `drive` is the
+    /// address, as the host in front needs it.
+    async fn call(
+        &self,
+        object: usize,
+        drive: Option<&str>,
+        signed: bool,
+        query: &str,
+        variables: Value,
+    ) -> Result<(StatusCode, Value)> {
+        let body = json!({"query":query,"variables":variables}).to_string();
+        let mut request =
+            Request::post("/graphql").header(header::CONTENT_TYPE, "application/json");
+        if let Some(drive) = drive {
+            request = request.header("Drive-Id", drive);
+        }
+        if signed {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+            let bearer = self.app.bearer(MEMBER, "eip155", 1, now, 120, None)?;
+            request = request.header(header::AUTHORIZATION, bearer);
+        }
+        let router = self.routers[object].clone();
+        let answer = router.oneshot(request.body(Body::from(body))?).await?;
+        let status = answer.status();
+        let body = to_bytes(answer.into_body(), usize::MAX).await?;
+        Ok((status, serde_json::from_slice(&body)?))
+    }
+    async fn data(&self, object: usize, query: &str, variables: Value) -> Result<Value> {
+        let (status, answer) = self.call(object, None, false, query, variables).await?;
+        ensure!(
+            status == 200 && answer["errors"].is_null(),
+            "{status} {answer}"
+        );
+        Ok(answer["data"].clone())
+    }
+    /// The code of a refusal.
+    async fn code(
+        &self,
+        object: usize,
+        drive: Option<&str>,
+        query: &str,
+        id: &str,
+    ) -> Result<String> {
+        let (_, answer) = self
+            .call(object, drive, false, query, json!({"id":id}))
+            .await?;
+        let code = answer["errors"][0]["extensions"]["code"].as_str();
+        Ok(code.with_context(|| answer.to_string())?.to_owned())
+    }
+    /// Whether the member can read this document.
+    async fn reads(&self, object: usize, id: &str) -> Result<bool> {
+        let (_, answer) = self
+            .call(object, None, true, READ, json!({"id":id}))
+            .await?;
+        Ok(answer["data"]["document"]["document"]["id"] == id)
+    }
+    async fn has(&self, object: usize, id: &str) -> Result<bool> {
+        self.host(object).reactor.is_document_id_taken(id).await
+    }
+    /// A sprint in the object that only the members of this group read.
+    async fn guarded(&self, object: usize, group: &DocumentKey) -> Result<DocumentKey> {
+        let client = self.client(object);
+        let doc = client.create_named(ph_examples::SPRINT, "Guarded").await?;
+        let members = || Principal::Group(group.document_id.clone());
+        let grants = vec![
+            client.owner_grant(),
+            Grant::read("content", members(), GLOBAL),
+            Grant::read("document", members(), "document"),
+        ];
+        client.sharing(&doc.key()).initialize(grants).await?;
+        Ok(doc.key())
+    }
+    async fn group(&self) -> Result<DocumentKey> {
+        let home = self.client(HOME);
+        let group = home
+            .create_named(ph_system_models::GROUP, "Editors")
+            .await?;
+        home.roster(&group.key()).add(MEMBER).await?;
+        Ok(group.key())
+    }
+}
+
+#[tokio::test]
+async fn each_document_lives_in_the_object_of_its_drive() -> Result<()> {
+    let pair = Pair::open().await?;
+    // The home gives new drives to all objects.
+    let mut drives = [None, None];
+    for _ in 0..200 {
+        let made = pair.data(HOME, CREATE, json!({"type":DRIVE})).await?;
+        let id = made["createEmptyDocument"]["id"]
+            .as_str()
+            .context("no drive")?
+            .to_owned();
+        let object = usize::from(!pair.has(0, &id).await?);
+        assert!(pair.has(object, &id).await? && !pair.has(1 - object, &id).await?);
+        drives[object] = Some(id);
+        if drives.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    let [Some(near), Some(far)] = &drives else {
+        anyhow::bail!("one object got no drive")
+    };
+    // The home finds the object of a request that names no drive.
+    let child = json!({"type":ph_examples::SPRINT,"parent":far});
+    let made = pair.data(HOME, CREATE, child.clone()).await?;
+    let sprint = made["createEmptyDocument"]["id"]
+        .as_str()
+        .context("no sprint")?;
+    assert!(pair.has(1, sprint).await? && !pair.has(0, sprint).await?);
+    let read = pair.data(HOME, READ, json!({"id":sprint})).await?;
+    assert_eq!(read["document"]["document"]["id"], *sprint);
+    // With a drive, a request stays where it is.
+    for (object, drive) in [(0, far), (1, near)] {
+        let read = pair.call(object, Some(drive), false, READ, json!({"id":drive}));
+        assert_eq!(read.await?.0, 421);
+    }
+    assert_eq!(
+        pair.code(0, Some(near), READ, sprint).await?,
+        "WRONG_OBJECT"
+    );
+    let (status, _) = pair.call(1, Some(far), false, CREATE, child).await?;
+    assert_eq!(status, 200);
+    let both = "query($id:String!,$other:String!){
+        a:document(idOrSlug:$id){document{id}} b:document(idOrSlug:$other){document{id}}}";
+    let names = json!({"id":near,"other":far});
+    let (status, answer) = pair.call(HOME, None, false, both, names).await?;
+    assert_eq!(status, 400);
+    assert_eq!(answer["errors"][0]["extensions"]["code"], "DRIVES_APART");
+    // Nobody has it, which is an ordinary answer.
+    let absent = pair.data(HOME, READ, json!({"id":"absent"})).await;
+    assert!(!format!("{absent:?}").contains("OBJECT"), "{absent:?}");
+    // While an object is away, nobody can say whether it has the document.
+    pair.down(1, true);
+    assert_eq!(
+        pair.code(HOME, None, READ, "absent").await?,
+        "OBJECT_UNAVAILABLE"
+    );
+    assert_eq!(
+        pair.code(HOME, None, READ, sprint).await?,
+        "OBJECT_UNAVAILABLE"
+    );
+    pair.data(HOME, READ, json!({"id":near})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_chosen_id_is_never_in_two_objects() -> Result<()> {
+    let pair = Pair::open().await?;
+    let client = pair.client(HOME);
+    let create = "mutation($document:JSONObject!){createDocument(document:$document){id}}";
+    let mut used = BTreeSet::new();
+    while used.len() < 2 {
+        let draft = client.new_document(DRIVE, None, Creation::default())?;
+        let id = draft["header"]["id"].as_str().context("no ID")?.to_owned();
+        let document = json!({ "document": draft });
+        pair.data(HOME, create, document.clone()).await?;
+        let object = usize::from(!pair.has(0, &id).await?);
+        assert!(pair.has(object, &id).await?);
+        used.insert(object);
+        let (_, again) = pair.call(HOME, None, false, create, document).await?;
+        ensure!(!again["errors"].is_null(), "the ID is taken: {again}");
+        assert!(!pair.has(1 - object, &id).await?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_name_of_another_object_is_taken_on_each_way() -> Result<()> {
+    let pair = Pair::open().await?;
+    let (home, far) = (pair.client(HOME), pair.client(1));
+    let drive = far.create_named(DRIVE, "Far").await?.key();
+    let id = &drive.document_id;
+
+    // A slug would lead the requests for the drive to another document.
+    let note = home.create_named(ph_examples::SPRINT, "Note").await?.key();
+    far.slug(&drive, "team").await?;
+    for slug in [id, "team"] {
+        let error = home.slug(&note, slug).await.map(drop);
+        let error = format!("{:#}", error.expect_err("the name is taken"));
+        assert!(error.contains("DocumentSlugAlreadyExistsError"), "{error}");
+    }
+
+    // No route sees the documents that sync, batches and packages make.
+    let draft = || home.new_document(ph_examples::SPRINT, None, Creation::default());
+    let create = async |client: &Client, draft: &Value| {
+        let made = client.create_document(draft).await?;
+        made.written().await?.ensure_success()
+    };
+    let first = draft()?;
+    create(&far, &first).await?;
+    let error = create(&home, &first).await.expect_err("the ID is taken");
+    assert!(Fault::DOCUMENT_ALREADY_EXISTS.caused(&error), "{error:#}");
+    // At the same time, one of them can be made, and never both.
+    for _ in 0..10 {
+        let draft = draft()?;
+        let made = tokio::join!(create(&home, &draft), create(&far, &draft));
+        assert!(made.0.is_err() || made.1.is_err(), "it is there twice");
+    }
+    // Without an answer, the other object could have it.
+    let second = draft()?;
+    pair.down(1, true);
+    let error = create(&home, &second).await.expect_err("nobody knows");
+    assert!(Fault::TRUST_UNAVAILABLE.caused(&error), "{error:#}");
+    pair.down(1, false);
+    create(&home, &second).await
+}
+#[tokio::test]
+async fn the_graph_of_a_drive_spreads_new_drives() -> Result<()> {
+    let pair = Pair::open().await?;
+    let create = r#"mutation { ReactorDrive { createDocument(name: "a") { id } } }"#;
+    let mut used = BTreeSet::new();
+    for _ in 0..200 {
+        let made = pair.data(HOME, create, Value::Null).await?;
+        let id = made["ReactorDrive"]["createDocument"]["id"].as_str();
+        used.insert(pair.has(1, id.context("no drive")?).await?);
+        if used.len() == 2 {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("one object got no drive")
+}
+
+#[tokio::test]
+async fn a_removed_member_loses_access_in_all_objects() -> Result<()> {
+    let pair = Pair::open().await?;
+    pair.login().await?;
+    let group = pair.group().await?;
+    let docs = [
+        pair.guarded(0, &group).await?,
+        pair.guarded(1, &group).await?,
+    ];
+    for (object, doc) in docs.iter().enumerate() {
+        assert!(pair.reads(object, &doc.document_id).await?);
+        let (_, stranger) = pair
+            .call(object, None, false, READ, json!({"id":doc.document_id}))
+            .await?;
+        assert!(stranger["data"]["document"].is_null());
+    }
+    // Nobody sees the copy, and nobody can change the group there.
+    let id = &group.document_id;
+    assert_eq!(pair.code(1, None, READ, id).await?, "WRONG_OBJECT");
+    let edit = Action::new("ADD_MEMBER", json!({"address":"0xother"}));
+    let edit = pair.host(1).reactor.execute(&group, vec![edit]).await;
+    let edit = match edit {
+        Ok(job) => job.ensure_applied(),
+        Err(error) => Err(error),
+    };
+    assert!(edit.is_err());
+    // Nobody asks while nothing happens.
+    let before = pair.questions();
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(pair.questions(), before);
+
+    pair.client(HOME).roster(&group).remove(MEMBER).await?;
+    let removed = Instant::now();
+    assert!(!pair.reads(0, &docs[0].document_id).await?);
+    while pair.reads(1, &docs[1].document_id).await? {
+        ensure!(removed.elapsed() < Duration::from_secs(5), "still a member");
+        sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_object_that_cannot_ask_the_home_refuses_the_members() -> Result<()> {
+    let pair = Pair::open().await?;
+    pair.login().await?;
+    let group = pair.group().await?;
+    let doc = pair.guarded(1, &group).await?;
+    let open = pair
+        .client(1)
+        .create_named(ph_examples::SPRINT, "Open")
+        .await?;
+    assert!(pair.reads(1, &doc.document_id).await?);
+    pair.down(HOME, true);
+    sleep(Duration::from_millis(2100)).await;
+    let query = json!({"id":doc.document_id});
+    let (_, answer) = pair.call(1, None, true, READ, query).await?;
+    assert!(answer["data"]["document"].is_null(), "{answer}");
+    assert!(!answer["errors"].is_null());
+    // The rest goes on without the home.
+    let query = json!({"id":open.key().document_id});
+    let (_, answer) = pair.call(1, None, false, READ, query).await?;
+    assert!(answer["errors"].is_null(), "{answer}");
+    pair.down(HOME, false);
+    assert!(pair.reads(1, &doc.document_id).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_revoked_credential_ends_in_all_objects() -> Result<()> {
+    let pair = Pair::open().await?;
+    let doc = pair
+        .client(1)
+        .create_named(ph_examples::SPRINT, "Open")
+        .await?;
+    let id = doc.key().document_id;
+    let read = async || pair.call(1, None, true, READ, json!({"id":id})).await;
+    assert_eq!(read().await?.0, 401);
+    pair.login().await?;
+    sleep(Duration::from_millis(2100)).await;
+    assert_eq!(read().await?.0, 200);
+    let credentials = &pair.host(HOME).credentials;
+    credentials.change(|all| all.revoke(&pair.claims())).await?;
+    sleep(Duration::from_millis(2100)).await;
+    assert_eq!(read().await?.0, 401);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_search_over_all_objects_has_each_document_once() -> Result<()> {
+    let pair = Pair::open().await?;
+    let mut expected = BTreeSet::new();
+    for object in [0, 1] {
+        let client = pair.client(object);
+        for _ in 0..250 {
+            let doc = client.create_named(ph_examples::SPRINT, "Old").await?;
+            expected.insert(doc.key().document_id);
+        }
+    }
+    let (mut found, mut cursor, mut pages) = (vec![], Value::Null, 0);
+    loop {
+        let page = pair
+            .data(HOME, FIND, json!({"cursor":cursor,"limit":100}))
+            .await?;
+        let page = &page["findDocuments"];
+        let items = page["items"].as_array().context("no items")?;
+        ensure!(items.len() <= 100, "the page is too large");
+        found.extend(
+            items
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_owned()),
+        );
+        pages += 1;
+        // Somebody creates more between two pages.
+        for object in [0, 1] {
+            pair.client(object)
+                .create_named(ph_examples::SPRINT, "Later")
+                .await?;
+        }
+        if page["hasNextPage"] == false {
+            break;
+        }
+        cursor = page["cursor"].clone();
+    }
+    let once: BTreeSet<_> = found.iter().cloned().collect();
+    assert_eq!(once.len(), found.len(), "a document came twice");
+    assert!(expected.is_subset(&once), "a document is missing");
+    assert!(pages <= 8);
+    pair.down(1, true);
+    let (_, answer) = pair
+        .call(HOME, None, false, FIND, json!({"cursor":"1.","limit":100}))
+        .await?;
+    assert_eq!(
+        answer["errors"][0]["extensions"]["code"],
+        "TRUST_UNAVAILABLE"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_object_asks_nobody() -> Result<()> {
+    let pair = Pair::with(1).await?;
+    pair.login().await?;
+    let group = pair.group().await?;
+    let doc = pair.guarded(HOME, &group).await?;
+    assert!(pair.reads(HOME, &doc.document_id).await?);
+    pair.data(HOME, FIND, json!({"limit":100})).await?;
+    assert_eq!(pair.questions(), 0);
+    Ok(())
+}

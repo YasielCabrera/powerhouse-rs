@@ -239,6 +239,11 @@ impl Service {
         );
         Ok((record.revision, stored))
     }
+    /// Whether an upload with this reservation is open here, whoever may use it.
+    pub async fn has_reservation(&self, id: &str) -> Result<bool> {
+        let record = self.reactor.store().get(RESERVATION, id).await?;
+        Ok(record.value.is_some())
+    }
     pub async fn reservation(&self, user: &Subject, id: &str) -> Result<Reservation> {
         Ok(self.pending(user, id).await?.1.reservation)
     }

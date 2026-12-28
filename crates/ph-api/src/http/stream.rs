@@ -80,8 +80,10 @@ fn problem(message: &'static str) -> Payload {
 }
 /// Why the caller of a running operation gets no more events.
 fn ended(error: &anyhow::Error) -> Payload {
+    let unknown = ph_wire::Fault::TRUST_UNAVAILABLE;
     problem(match crate::store_unavailable(error) {
         Some(_) => crate::STORE_UNAVAILABLE,
+        None if unknown.caused(error) => unknown.name(),
         None => "UNAUTHENTICATED",
     })
 }
@@ -127,6 +129,8 @@ enum Mode {
     Client {
         client: Arc<Client>,
         by_host: bool,
+        /// The client named a drive when it connected.
+        addressed: bool,
         /// It runs again after the host slept. A check that asks another server
         /// must not hold it up, so it listens first.
         again: Option<Listening>,
@@ -143,6 +147,7 @@ pub(super) fn operation(
     let mode = Mode::Client {
         client: connection.client.clone(),
         by_host: connection.by_host,
+        addressed: connection.headers.contains_key("drive-id"),
         again,
     };
     let request = request.data(connection.headers.clone());
@@ -177,13 +182,14 @@ fn run(
     mode: Mode,
 ) -> BoxStream<'static, Payload> {
     let signed = identity.claims().is_some();
-    let (client, by_host, again) = match mode {
-        Mode::Inside => (None, false, None),
+    let (client, by_host, again, addressed) = match mode {
+        Mode::Inside => (None, false, None, None),
         Mode::Client {
             client,
             by_host,
             again,
-        } => (Some(client), by_host, again),
+            addressed,
+        } => (Some(client), by_host, again, Some(addressed)),
     };
     let caller = client.as_ref().map(|client| client.caller(&identity));
     let mut check = Check::new(&api.host, by_host);
@@ -197,6 +203,14 @@ fn run(
             (None,false)=>ctx.host.renew().await,
         };
         if let Err(error)=admitted{yield ended(&error);return;}
+        // One that ran before the host slept had this check at its begin.
+        if let (Some(addressed),None)=(addressed,&again){
+            match ctx.host.stays(&mut request,addressed).await{
+                Ok(None)=>{}
+                Ok(Some(lost))=>{yield lost.payload();return;}
+                Err(_)=>{yield problem(crate::objects::OBJECT_UNAVAILABLE);return;}
+            }
+        }
         // A subscription holds its connection's place. Only other operations
         // count as running queries.
         let once=!subscribes(&mut request);

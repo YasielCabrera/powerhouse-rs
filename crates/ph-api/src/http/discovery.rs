@@ -24,6 +24,7 @@ pub(super) async fn drive(
     let Some(address) = api.host.trust.address(&headers) else {
         return deny(StatusCode::BAD_REQUEST, "Invalid host");
     };
+    let query = api.host.drive_query(&document.header.id);
     let own = format!(
         "{}{}{}/graphql/r",
         address.origin(),
@@ -32,6 +33,7 @@ pub(super) async fn drive(
     );
     let sync = api.host.sync_url.as_ref();
     let url = sync.map_or_else(|| own.clone(), |base| format!("{base}/graphql/r"));
+    let url = format!("{url}{query}");
     let global = &document.state["global"];
     let name = global["name"]
         .as_str()
@@ -39,9 +41,9 @@ pub(super) async fn drive(
         .unwrap_or(&document.header.name);
     let mut data = json!({"id":document.header.id,"slug":document.header.slug,"meta":document.header.meta,
         "name":name,"graphqlEndpoint":url});
-    if url != own {
+    if url != own || !query.is_empty() {
         // A Rust client sends its token only to the origin of the link, and it
-        // keeps to the limits of this address.
+        // keeps to the limits of this address. It takes no query.
         data["ownEndpoint"] = own.into();
     }
     if !global["icon"].is_null() {

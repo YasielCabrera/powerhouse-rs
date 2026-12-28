@@ -114,11 +114,18 @@ impl Endpoint {
                 false => refuse(StatusCode::BAD_REQUEST, "the request body did not arrive"),
             }
         })?;
-        let message = Message::read(&bytes);
-        drop(bytes);
-        let message =
-            message.map_err(|error| (StatusCode::BAD_REQUEST, Json(error)).into_response())?;
+        let message = Message::read(&bytes)
+            .map_err(|error| (StatusCode::BAD_REQUEST, Json(error)).into_response())?;
         agree(&head.headers, &message)?;
+        let path = head.uri.path();
+        if let Some(answer) = self
+            .elsewhere(path, &head.headers, &bytes, &message)
+            .await?
+        {
+            return Ok(answer);
+        }
+        drop(bytes);
+        let identity = identity.for_request(&head.headers);
         if message.id.is_none() {
             return Ok(StatusCode::ACCEPTED.into_response());
         }
@@ -128,6 +135,28 @@ impl Endpoint {
             status(error, &message, &message.meta())
         });
         Ok((status, Json(envelope(message.id.clone(), result))).into_response())
+    }
+    /// The answer of another object of this server, if it has the documents that
+    /// a tool names.
+    async fn elsewhere(
+        &self,
+        path: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+        message: &Message,
+    ) -> Result<Option<Response>, Response> {
+        if message.method != "tools/call" {
+            return Ok(None);
+        }
+        let (args, name) = (&message.params["arguments"], &message.params["name"]);
+        let named = ["documentId", "driveId", "id", "parentId", "workflowId"];
+        let named = named.iter().filter_map(|key| args[key].as_str());
+        let named = named.map(str::to_owned).collect::<Vec<_>>();
+        let answer = self
+            .host
+            .send_tool(path, headers, body, named, name == "addDrive")
+            .await;
+        answer.map_err(|(status, code, message)| rpc_failure(status, code, message))
     }
     /// Admit the callers that GraphQL admits, also without a token when the
     /// server takes one from nobody. The tools then apply the permissions.
