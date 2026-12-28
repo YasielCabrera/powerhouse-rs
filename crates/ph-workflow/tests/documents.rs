@@ -7,6 +7,7 @@ use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
 use ph_sdk::{Action as Edit, Creation, DocumentKey, Reactor, system_models};
+use ph_rt::duty::Budget;
 use ph_secrets::{MasterKey, Vault};
 use ph_store::{MemoryStore, Store};
 use ph_workflow::{pieces::Access, *};
@@ -556,6 +557,53 @@ async fn a_run_keeps_the_access_of_the_publisher_of_its_version() -> Result<()> 
     assert_eq!(late.status, Status::Cancelled);
     let reason = late.error.unwrap_or_default();
     assert!(reason.contains("was re-published"), "{reason}");
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_schedule_that_another_server_changed_counts_at_once() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let every = |every: u64, unit: &str| {
+        trigger(
+            CORE,
+            "schedule",
+            json!({"mode":"interval","every":every,"unit":unit}),
+        )
+    };
+    let key = s.create(me, WORKFLOW, "Timed").await?;
+    let mut edits = vec![every(5, "hours")];
+    edits.extend(add(step("done", CORE, "stop", json!({}))));
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(me, &key, edits).await?;
+    s.stop.cancel();
+    until("the scheduler", async || {
+        Ok(s.task.is_finished().then_some(()))
+    })
+    .await?;
+
+    let mut duties = s.engine.duties().into_iter();
+    let runs = duties.find(|duty| duty.name() == "workflows");
+    let runs = runs.context("no scheduler")?;
+    let next = async || -> Result<u64> {
+        // Changes of documents only count once each second.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let next = runs.pass(&Budget::unlimited()).await?;
+        let wait = next
+            .at()
+            .context("no time")?
+            .duration_since(SystemTime::now());
+        Ok(wait.unwrap_or_default().as_secs())
+    };
+    assert!(next().await? > 3600);
+    let other = w.serve(vec![], false).await?;
+    other
+        .edit(me, &key, vec![every(30, "minutes"), publish()])
+        .await?;
+    assert!(next().await? <= 1800);
+    runs.close().await?;
+    other.stop().await?;
     s.stop().await
 }
 

@@ -1175,22 +1175,19 @@ async fn a_damaged_schedule_or_callback_does_not_hold_up_the_others() -> Result<
 
     let log = Log::of(tracing::Level::WARN);
     let guard = tracing::subscriber::set_default(log.clone());
-    let scheduler = Scheduler::start(&engine);
-    until("the failures", async || {
-        Ok(log.text().contains("schedule").then_some(()))
-    })
-    .await?;
-    // The scheduler goes on at its usual pace, and tries the damaged ones less.
     for expected in 2..=3 {
+        // A scheduler that runs already knows when each schedule is due.
         due(expected).await?;
+        let scheduler = Scheduler::start(&engine);
         until("the next run", async || {
             let runs = engine.list(None, 10).await?;
             let done = runs.iter().filter(|run| run.status.terminal()).count();
             Ok((done == expected && reported().await?).then_some(()))
         })
         .await?;
+        scheduler.stop().await?;
     }
-    scheduler.stop().await?;
+    assert!(log.text().contains("schedule"));
     drop(guard);
     Ok(())
 }

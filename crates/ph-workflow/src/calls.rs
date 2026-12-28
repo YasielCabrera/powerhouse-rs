@@ -6,6 +6,7 @@ use anyhow::{Context, bail, ensure};
 use ph_secrets::CALL_VALUES;
 use ph_store::{Commit, Entry};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// `<workflow>/<due>/<id>`, so that the first row is due first.
@@ -106,6 +107,20 @@ impl Engine {
             call.row.payload = Some(payload);
         }
         Ok((call, commit))
+    }
+    /// The workflows that have a waiting call.
+    pub(crate) async fn called(&self) -> Result<BTreeSet<String>> {
+        let mut flows = BTreeSet::new();
+        let mut after: Option<String> = None;
+        loop {
+            let rows = self.store.scan(COUNTS, "", after.as_deref(), 256).await?;
+            let last = rows.len() < 256;
+            after = rows.last().map(|row| row.key.clone());
+            flows.extend(rows.into_iter().map(|row| row.key));
+            if last {
+                return Ok(flows);
+            }
+        }
     }
     /// The call of this workflow that is due first, maybe later than now.
     pub(crate) async fn first_call(&self, flow: &str) -> Result<Option<Waiting>> {

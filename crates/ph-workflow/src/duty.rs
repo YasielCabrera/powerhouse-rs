@@ -1,7 +1,9 @@
 //! The background work of the engine: the runs with their schedules, the
 //! triggers of pieces, and the clean-up. The store has everything that a pass
 //! needs, so a server can end between any two of them.
-use crate::{Drive, Engine, Result, Status, documents::RECHECK, index::Indexing, journal::Expiry};
+use crate::{
+    Drive, Engine, Result, Status, Workflow, documents::RECHECK, index::Indexing, journal::Expiry,
+};
 use futures::FutureExt;
 use ph_extensions::Task;
 use ph_rt::{
@@ -112,6 +114,31 @@ fn wait(due: u64, now: u64) -> Duration {
     }
 }
 
+/// Several servers can share a store. The news of a change can get lost between
+/// them, so a duty then looks at everything again after this time.
+const CHECK: Duration = Duration::from_secs(60);
+/// When a duty last read everything that it otherwise remembers.
+#[derive(Default)]
+struct Checked(Option<Instant>);
+impl Checked {
+    /// Whether this look has to read everything.
+    fn is_over(&mut self, engine: &Engine) -> bool {
+        let shared = engine.store.shared().is_some();
+        let fresh = |at: Instant| !shared || at.elapsed() < CHECK;
+        let over = !self.0.is_some_and(fresh);
+        if over {
+            self.0 = Some(Instant::now());
+        }
+        over
+    }
+    /// The time until the next look, with the one that reads everything.
+    fn limits(&self, engine: &Engine, wait: Option<Duration>) -> Option<Duration> {
+        let at = self.0.filter(|_| engine.store.shared().is_some());
+        let left = at.map(|at| CHECK.saturating_sub(at.elapsed()));
+        wait.into_iter().chain(left).min()
+    }
+}
+
 /// Starts the runs that are due, and executes them in tasks of their own. A
 /// long step in one never holds up another.
 struct Runs {
@@ -133,6 +160,21 @@ struct State {
     active: Active,
     round: Option<Round>,
     pace: Pace,
+    slots: Slots,
+}
+/// When each schedule is due, so that a look does not read the others. Only a
+/// new version of its workflow makes one due earlier.
+#[derive(Default)]
+struct Slots {
+    known: BTreeMap<String, (Arc<Workflow>, u64)>,
+    checked: Checked,
+}
+impl Slots {
+    fn of(&self, flow: &str, engine: &Engine) -> Option<u64> {
+        let (version, due) = self.known.get(flow)?;
+        let now = engine.flow(flow)?;
+        Arc::ptr_eq(version, &now).then_some(*due)
+    }
 }
 /// The runs that ended since the last pass.
 #[derive(Default)]
@@ -185,13 +227,13 @@ impl Runs {
     /// Begin what is due. None if the budget ended first.
     async fn look(&self, state: &mut State, budget: &Budget) -> Result<Option<Option<Duration>>> {
         let engine = &self.engine;
-        let active = &mut state.active;
+        let (active, slots) = (&mut state.active, &mut state.slots);
         let round = match &mut state.round {
             Some(round) => round,
             none => {
                 engine.follow().await?;
                 let mut round = Round {
-                    schedules: engine.scheduled().into(),
+                    schedules: VecDeque::new(),
                     parked: engine.parked().await?,
                     callbacks: Some(None),
                     began: Instant::now(),
@@ -200,6 +242,20 @@ impl Runs {
                 let docs = engine.documents.as_ref();
                 let denied = docs.filter(|docs| !docs.denied().is_empty());
                 round.again_after(denied.map(|_| RECHECK));
+                if slots.checked.is_over(engine) {
+                    slots.known.clear();
+                }
+                let flows = engine.scheduled();
+                slots.known.retain(|flow, _| flows.contains(flow));
+                let now = engine.store.now_ms().await?;
+                for flow in flows {
+                    match slots.of(&flow, engine).filter(|due| *due > now) {
+                        // Who releases the workflow also wakes the runs.
+                        Some(_) if round.parked.contains(&flow) => {}
+                        Some(due) => round.again_after(Some(wait(due, now))),
+                        None => round.schedules.push_back(flow),
+                    }
+                }
                 none.insert(round)
             }
         };
@@ -207,7 +263,11 @@ impl Runs {
         // not hold up the others or a cancellation that would make room.
         while let Some(flow) = round.schedules.pop_front() {
             let rests = |name: &str| active.rests(name);
+            let version = engine.flow(&flow);
             if let Some(outcome) = engine.schedule_of(&flow, &round.parked, rests).await {
+                if let (Some(version), Ok(Some(due))) = (version, &outcome.1) {
+                    slots.known.insert(flow, (version, *due));
+                }
                 budget.item();
                 budget.rows(1);
                 let now = engine.store.now_ms().await?;
@@ -274,7 +334,7 @@ impl Runs {
             let lease = Duration::from_millis(engine.limits.lease_ms);
             wait = wait.into_iter().chain([lease]).min();
         }
-        Ok(Some(wait))
+        Ok(Some(slots.checked.limits(engine, wait)))
     }
     fn start(&self, id: String, stop: CancellationToken) {
         let (engine, ended) = (self.engine.clone(), self.ended.clone());
@@ -465,6 +525,7 @@ struct Triggers {
 /// One look at all triggers.
 #[derive(Default)]
 pub(crate) struct Serving {
+    /// Those that have something to do now.
     pub flows: VecDeque<String>,
     /// When the first of them is due again, by the clock of the store.
     pub due: Option<u64>,
@@ -494,10 +555,12 @@ impl Triggers {
         if serving.more {
             return Ok(Some(Some(Duration::ZERO)));
         }
-        let Some(due) = serving.due else {
-            return Ok(Some(None));
+        let wait = match serving.due {
+            Some(due) => Some(wait(due, engine.store.now_ms().await?)),
+            None => None,
         };
-        Ok(Some(Some(wait(due, engine.store.now_ms().await?))))
+        let check = engine.store.shared().map(|_| CHECK);
+        Ok(Some(wait.into_iter().chain(check).min()))
     }
 }
 #[ph_rt::async_trait]
