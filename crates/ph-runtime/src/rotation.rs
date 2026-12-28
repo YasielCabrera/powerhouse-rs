@@ -100,7 +100,7 @@ impl Config {
             "the identity of this server is in its store, so this command cannot replace its key. Put the new key into {KEY_ENV}. Read \"Replace a leaked key\" in docs/operations.md"
         );
         ensure!(
-            std::env::var_os(KEY_ENV).is_none_or(|v| v.is_empty()),
+            self.own_keys || std::env::var_os(KEY_ENV).is_none_or(|v| v.is_empty()),
             "{KEY_ENV} holds the signing key, so this command cannot replace it. Read \"Replace a leaked key\" in docs/operations.md"
         );
         Ok(())

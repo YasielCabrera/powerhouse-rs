@@ -101,6 +101,11 @@ pub struct Config {
     /// sign-in stay in `data_dir`.
     #[serde(skip)]
     pub documents: Option<PathBuf>,
+    /// The keys and the account are only those in `data_dir`. An app of a
+    /// person sets this, so that it never signs with the key of a server whose
+    /// variables are on the same computer.
+    #[serde(skip)]
+    pub own_keys: bool,
     #[serde(skip)]
     pub project_root: Option<PathBuf>,
     /// Drives that the first start creates.
@@ -228,6 +233,7 @@ impl Default for Config {
         Self {
             data_dir: ".powerhouse".into(),
             documents: None,
+            own_keys: false,
             project_root: None,
             drives: vec![],
             postgres_env: None,

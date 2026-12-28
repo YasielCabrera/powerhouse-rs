@@ -552,7 +552,11 @@ An app with `signIn` reads `settings.json` in its data folder at each start. The
 
 `memory.mainMb`, `memory.pgliteWorkerMb`, `concurrency.workflowRuns`, `registryUrl` and `telemetry.diagnostics` tune the TypeScript service. The log names each of them that the file contains, because they have no effect here.
 
-The service also reads the [variables of the server](operations.md#execution-and-service-settings) from the environment. Some settings stay as the publisher built them, whatever the environment contains: the address and port, the data folder and database, the form in which the account is stored, the site, the replay rules, the permissions and the administrators. An app is also always the only server of its data, so the variables for [several servers](operations.md#several-servers-with-one-store) do nothing. The log names each variable that has no effect. `PH_RENOWN_PRIVATE_KEY` and `PH_ACCOUNT_CREDENTIAL` do have an effect: they replace the signing key and the account of the app. The sign-in page alone selects the administrator.
+The service also reads the [variables of the server](operations.md#execution-and-service-settings) from the environment. Some settings stay as the publisher built them, whatever the environment contains: the address and port, the data folder and database, the form in which the account is stored, the site, the replay rules, the permissions and the administrators. An app is also always the only server of its data, so the variables for [several servers](operations.md#several-servers-with-one-store) do nothing. The log names each variable that has no effect. The sign-in page alone selects the administrator.
+
+Each app uses only the keys in its own data folder, also an app from `ph-rs bundle`. The keys and tokens of a server on the same computer do nothing in it: `PH_RENOWN_PRIVATE_KEY`, `PH_ACCOUNT_CREDENTIAL`, `PH_WORKFLOWS_SECRETS_MASTER_KEY`, `PH_ATTACHMENT_URL_SIGNING_SECRET`, `PH_METRICS_TOKEN` and `PH_RUN_DUE_TOKEN`.
+
+`PH_PRIVACY_ENABLED=true` does have an effect. It stops the start of an app without an administrator or without `PH_PRIVACY_DEPLOYMENT_SECRET`, so that nobody believes that the app can erase documents.
 
 ### Limits of the published shell
 

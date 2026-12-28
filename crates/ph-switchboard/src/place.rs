@@ -7,9 +7,26 @@ use ph_connect::Bundle;
 use ph_connect::{Catalog, Published};
 use ph_extensions::{Background, Output, PackageHost};
 use ph_runtime::{Handover, Runtime};
+#[cfg(feature = "native")]
+use ph_secrets::HostKeys;
 use ph_secrets::{MASTER_ENV, MasterKey, NEW_MASTER_ENV, Value, Vault};
 use ph_workflow::oauth::ClientSource;
 use std::{collections::BTreeMap, env::VarError, ffi::OsString, sync::Arc, time::Duration};
+
+/// The variables with the keys and tokens of one server. An app with
+/// [`own_keys`](ph_runtime::Config::own_keys) does not read them.
+pub const SERVER_KEYS: &[&str] = &[
+    ph_runtime::KEY_ENV,
+    ph_runtime::NEXT_KEY_ENV,
+    "PH_ACCOUNT_CREDENTIAL",
+    MASTER_ENV,
+    NEW_MASTER_ENV,
+    // The earlier name of the key of the vault. It stops the start of a server.
+    "PH_SECRETS_MASTER_KEY",
+    "PH_ATTACHMENT_URL_SIGNING_SECRET",
+    "PH_METRICS_TOKEN",
+    "PH_RUN_DUE_TOKEN",
+];
 
 /// The variables of the host, which have the secrets of the server.
 #[derive(Clone)]
@@ -20,9 +37,13 @@ impl Variables {
     pub fn new(read: impl Fn(&str) -> Option<OsString> + Send + Sync + 'static) -> Self {
         Self(Arc::new(read))
     }
-    /// The environment of this program.
-    pub(crate) fn environment() -> Self {
-        Self::new(|name| std::env::var_os(name))
+    /// The environment of this program, as far as these settings use it.
+    pub(crate) fn environment(node: &ph_runtime::Config) -> Self {
+        let own_keys = node.own_keys;
+        Self::new(move |name| {
+            let hidden = own_keys && SERVER_KEYS.contains(&name);
+            if hidden { None } else { std::env::var_os(name) }
+        })
     }
     pub(crate) fn raw(&self, name: &str) -> Option<OsString> {
         (self.0)(name)
@@ -206,14 +227,14 @@ pub(crate) struct Place {
 impl Place {
     /// A server in a program.
     #[cfg(feature = "native")]
-    pub fn computer(role: ph_runtime::Role) -> Self {
+    pub fn computer(node: &ph_runtime::Config) -> Self {
         Self {
-            variables: Variables::environment(),
+            variables: Variables::environment(node),
             attachments: None,
             site: None,
             code: Code::Processes,
             databases: None,
-            background: match role {
+            background: match node.role {
                 // Another server does the background work, or `run-due`.
                 ph_runtime::Role::Requests => Background::Host(Default::default()),
                 _ => Background::Program,
@@ -272,6 +293,10 @@ impl Place {
         let variables = self.variables.clone();
         Some(ClientSource(Arc::new(move |name| variables.text(name))))
     }
+    #[cfg(feature = "native")]
+    fn host_keys(&self) -> Result<HostKeys> {
+        HostKeys::read(|name| self.variables.raw(name))
+    }
     /// The change of the signing key, if this server has two of them.
     pub fn handover(&self, runtime: &Runtime) -> Option<Handover> {
         let other = self.other_key.as_ref()?;
@@ -281,7 +306,9 @@ impl Place {
         #[cfg(feature = "native")]
         if self.files {
             let node = &runtime.config;
-            return MasterKey::load(node.local_keys(), node.memory).is_ok();
+            let key = self.host_keys();
+            let key = key.and_then(|keys| MasterKey::load(node.local_keys(), node.memory, &keys));
+            return key.is_ok();
         }
         #[cfg(not(feature = "native"))]
         let _ = runtime;
@@ -294,7 +321,8 @@ impl Place {
         #[cfg(feature = "native")]
         if self.files {
             let node = &runtime.config;
-            return Vault::load(store, node.local_keys(), node.memory).await;
+            let keys = self.host_keys()?;
+            return Vault::load(store, node.local_keys(), node.memory, keys).await;
         }
         let next = self.variables.text(NEW_MASTER_ENV).map(Value::new);
         let next = next.map(|key| MasterKey::from_hex(key.expose()).context(NEW_MASTER_ENV));

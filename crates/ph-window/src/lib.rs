@@ -42,6 +42,7 @@ impl Service {
             config.server.port = port;
             config.server.select_site(path, digest);
             config.node.data_dir = node.data_dir.join("switchboard");
+            config.node.own_keys = true;
             config.node.examples &= node.examples;
             config.node.node_binary = node.node_binary.clone();
             // The user sees no window during a wait, so report another

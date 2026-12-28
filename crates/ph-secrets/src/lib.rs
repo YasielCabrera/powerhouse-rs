@@ -4,6 +4,8 @@
 mod files;
 mod key;
 mod rotation;
+#[cfg(not(target_arch = "wasm32"))]
+pub use files::HostKeys;
 pub use key::{MasterKey, Value};
 pub use rotation::Rotation;
 

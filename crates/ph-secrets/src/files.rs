@@ -8,11 +8,44 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use ph_identity::LockedFile;
 use ph_store::Store;
-use std::{path::Path, sync::Arc};
-use zeroize::Zeroizing;
+use std::{
+    env::{VarError, var_os},
+    ffi::OsString,
+    path::Path,
+    sync::Arc,
+};
 
 const FILE: &str = "secrets.key";
 const NEXT: &str = "secrets.key.next";
+
+/// The keys in the variables of a host, which win over its key file. The
+/// default has none.
+#[derive(Default)]
+pub struct HostKeys {
+    current: Option<Value>,
+    next: Option<Value>,
+}
+impl HostKeys {
+    /// `read` gives a variable of the host.
+    pub fn read(read: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
+        let value = |name: &str| -> Result<Option<Value>> {
+            let text = read(name).map(|text| text.into_string().map_err(VarError::NotUnicode));
+            let text = text.transpose().with_context(|| format!("read {name}"))?;
+            Ok(text.map(Value::new))
+        };
+        let current = value(MASTER_ENV)?;
+        // Nothing uses the next key without the current one.
+        let next = match current {
+            Some(_) => value(NEW_MASTER_ENV)?,
+            None => None,
+        };
+        Ok(Self { current, next })
+    }
+    /// Those in the environment of this program.
+    pub fn environment() -> Result<Self> {
+        Self::read(|name| var_os(name))
+    }
+}
 
 impl MasterKey {
     pub fn file(path: impl AsRef<Path>) -> Result<Self> {
@@ -37,14 +70,14 @@ impl MasterKey {
     }
     /// A database shared between hosts requires an explicit key. A local
     /// profile uses the same owner-only hex key file as the TS host.
-    pub fn load(local: Option<&Path>, memory: bool) -> Result<Self> {
-        match std::env::var(MASTER_ENV) {
-            Ok(text) => Self::from_hex(&Zeroizing::new(text)),
-            Err(std::env::VarError::NotPresent) if memory => Ok(Self::generate()),
-            Err(std::env::VarError::NotPresent) if local.is_some() => {
-                Self::file(local.unwrap().join(FILE))
+    pub fn load(local: Option<&Path>, memory: bool, keys: &HostKeys) -> Result<Self> {
+        match (&keys.current, local) {
+            (Some(key), _) => Self::from_hex(key.expose()),
+            (None, _) if memory => Ok(Self::generate()),
+            (None, Some(folder)) => Self::file(folder.join(FILE)),
+            (None, None) => {
+                bail!("set {MASTER_ENV} for durable workflow secrets on this host")
             }
-            _ => anyhow::bail!("set {MASTER_ENV} for durable workflow secrets on this host"),
         }
     }
 }
@@ -77,33 +110,35 @@ async fn recover(store: &dyn Store, folder: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn variable(name: &str) -> Result<Option<Value>> {
-    match std::env::var(name) {
-        Ok(text) => Ok(Some(Value::new(text))),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("read {name}")),
-    }
-}
-
 impl Vault {
     /// Open with the key of this host, and finish an interrupted rotation.
-    pub async fn load(store: Arc<dyn Store>, local: Option<&Path>, memory: bool) -> Result<Self> {
-        let mut next = None;
-        if variable(MASTER_ENV)?.is_some() {
-            // A template of a container can set it to nothing.
-            next = variable(NEW_MASTER_ENV)?.filter(|key| !key.expose().is_empty());
-        } else if let Some(folder) = local.filter(|_| !memory) {
+    pub async fn load(
+        store: Arc<dyn Store>,
+        local: Option<&Path>,
+        memory: bool,
+        keys: HostKeys,
+    ) -> Result<Self> {
+        if keys.current.is_none()
+            && let Some(folder) = local.filter(|_| !memory)
+        {
             recover(store.as_ref(), folder).await?;
         }
+        // A template of a container can set it to nothing.
+        let next = keys.next.as_ref().filter(|key| !key.expose().is_empty());
         let next = next.map(|key| MasterKey::from_hex(key.expose()).context(NEW_MASTER_ENV));
-        Self::open_with(store, MasterKey::load(local, memory)?, next.transpose()?).await
+        let current = MasterKey::load(local, memory, &keys)?;
+        Self::open_with(store, current, next.transpose()?).await
     }
 
     /// Replace the key of this host. The caller keeps every server away.
     /// `local` is the folder of the key file, as in `MasterKey::load`.
-    pub async fn rotate(store: Arc<dyn Store>, local: Option<&Path>) -> Result<Rotation> {
-        if let Some(current) = variable(MASTER_ENV)? {
-            let next = variable(NEW_MASTER_ENV)?.with_context(|| {
+    pub async fn rotate(
+        store: Arc<dyn Store>,
+        local: Option<&Path>,
+        keys: HostKeys,
+    ) -> Result<Rotation> {
+        if let Some(current) = keys.current {
+            let next = keys.next.with_context(|| {
                 format!("{MASTER_ENV} holds the current key. Set {NEW_MASTER_ENV} to the new one")
             })?;
             return Self::rotate_to(
@@ -203,7 +238,7 @@ mod tests {
         let path = folder.path().join(FILE);
         let old = std::fs::read_to_string(&path)?;
         let before = encrypted(store.as_ref()).await?;
-        let result = Vault::rotate(store.clone(), Some(folder.path())).await?;
+        let result = Vault::rotate(store.clone(), Some(folder.path()), HostKeys::default()).await?;
         assert_eq!((result.values, result.resumed), (301 + SEALED.len(), false));
         assert_ne!(old, std::fs::read_to_string(&path)?);
         assert!(!folder.path().join(NEXT).exists());
@@ -214,7 +249,13 @@ mod tests {
         );
         assert!(after.iter().all(|text| !before.contains(text)));
 
-        let vault = Vault::load(store.clone(), Some(folder.path()), false).await?;
+        let vault = Vault::load(
+            store.clone(),
+            Some(folder.path()),
+            false,
+            HostKeys::default(),
+        )
+        .await?;
         readable(&vault, &references).await?;
         let error = Vault::open(store, MasterKey::from_hex(old.trim())?).await;
         assert!(error.err().unwrap().to_string().contains("does not match"));
@@ -234,7 +275,13 @@ mod tests {
             if committed {
                 Vault::rotate_to(store.clone(), MasterKey::file(&path)?, &next).await?;
             }
-            let vault = Vault::load(store.clone(), Some(folder.path()), false).await?;
+            let vault = Vault::load(
+                store.clone(),
+                Some(folder.path()),
+                false,
+                HostKeys::default(),
+            )
+            .await?;
             readable(&vault, &references).await?;
             let expected = if committed { &new } else { &old };
             assert_eq!(&std::fs::read_to_string(&path)?, expected);
@@ -251,7 +298,7 @@ mod tests {
         let current = MasterKey::file(folder.path().join(FILE))?;
         Vault::rotate_to(store.clone(), current, &next).await?;
         assert_eq!(
-            Vault::rotate(store.clone(), Some(folder.path())).await?,
+            Vault::rotate(store.clone(), Some(folder.path()), HostKeys::default()).await?,
             RESUMED
         );
         let current = MasterKey::file(folder.path().join(FILE))?;
@@ -274,18 +321,24 @@ mod tests {
         broken.put(OAUTH_GRANTS, "row", json!({"sealed": "AAAA"}));
         store.commit(broken).await?;
         let before = encrypted(store.as_ref()).await?;
-        let result = Vault::rotate(store.clone(), Some(folder.path())).await;
+        let result = Vault::rotate(store.clone(), Some(folder.path()), HostKeys::default()).await;
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains("workflow.oauth.grant.v1/row"), "{error}");
         assert_eq!(before, encrypted(store.as_ref()).await?);
-        Vault::load(store.clone(), Some(folder.path()), false).await?;
+        Vault::load(
+            store.clone(),
+            Some(folder.path()),
+            false,
+            HostKeys::default(),
+        )
+        .await?;
         assert_eq!(old, std::fs::read_to_string(&path)?);
 
         // Neither file belongs to this store, so both stay.
         MasterKey::file(folder.path().join(NEXT))?;
         std::fs::remove_file(&path)?;
         MasterKey::file(&path)?;
-        let result = Vault::load(store, Some(folder.path()), false).await;
+        let result = Vault::load(store, Some(folder.path()), false, HostKeys::default()).await;
         assert!(result.err().unwrap().to_string().contains("neither"));
         assert!(path.exists() && folder.path().join(NEXT).exists());
         Ok(())

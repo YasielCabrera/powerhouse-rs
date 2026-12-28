@@ -1,11 +1,11 @@
 //! The service of an installed app, with the environment that the published
 //! shell prepares from the `settings.json` of a person.
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ph_packages::archive::{Application, file_digest};
-use ph_switchboard::Config;
+use ph_switchboard::{Config, SERVER_KEYS};
 use ph_window::{Service, Stack, environment};
 use serde_json::{Value, json};
-use std::{fs, net::TcpListener, path::Path};
+use std::{env, fs, net::TcpListener, path::Path, process::Command};
 use tempfile::TempDir;
 
 const PUBLISHER: &str = "0x1111111111111111111111111111111111111111";
@@ -122,6 +122,36 @@ async fn an_environment_cannot_move_or_open_the_app() -> Result<()> {
     assert!(app.root().join(".ph/switchboard/reactor.sqlite3").is_file());
     assert!(!Path::new(elsewhere).exists());
     service.stop().await?;
+    Ok(())
+}
+
+/// The test starts itself again, because only a new process can have other
+/// variables. Each value here would stop a server.
+#[tokio::test]
+async fn an_app_beside_a_server_uses_its_own_keys() -> Result<()> {
+    let keys = SERVER_KEYS.iter().map(|name| (*name, "broken"));
+    if env::var_os("PH_RENOWN_PRIVATE_KEY").is_none() {
+        let output = Command::new(env::current_exe()?)
+            .args(["--exact", "an_app_beside_a_server_uses_its_own_keys"])
+            .envs(keys)
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{text}{errors}");
+        ensure!(text.contains("1 passed"), "{text}");
+        return Ok(());
+    }
+    let app = Installed::new(services(), false)?;
+    let keys: Vec<_> = keys.collect();
+    let Service::Node(service) = app.start(&keys).await? else {
+        bail!("expected local services")
+    };
+    assert_eq!(service.app.status()["workflowRuntime"], "active");
+    service.stop().await?;
+    for name in ["app-key.der", "secrets.key"] {
+        let file = app.root().join(".ph/switchboard").join(name);
+        assert!(file.is_file(), "missing {name}");
+    }
     Ok(())
 }
 

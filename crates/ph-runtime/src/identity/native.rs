@@ -16,21 +16,23 @@ pub(crate) use crate::handover::KEY_ENV;
 const ACCOUNT_ENV: &str = "PH_ACCOUNT_CREDENTIAL";
 const IN_STORE: &str = "the identity of this server is in its store. Set node.identityStore or PH_IDENTITY_STORE to \"store\", or see \"Keep the identity in the store\" in docs/operations.md for the way back to files";
 
-fn variable(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-/// The credential in the variable. An error never repeats its text.
-fn given_account() -> Result<Option<Value>> {
-    let Some(text) = variable(ACCOUNT_ENV) else {
-        return Ok(None);
-    };
-    let read = || format!("{ACCOUNT_ENV} must hold a signed credential as JSON");
-    let proof: Value = serde_json::from_str(&text).ok().with_context(read)?;
-    verify_issued_credential(&proof).with_context(read)?;
-    Ok(Some(proof))
-}
-
 impl Config {
+    fn variable(&self, name: &str) -> Option<String> {
+        if self.own_keys {
+            return None;
+        }
+        std::env::var(name).ok().filter(|v| !v.is_empty())
+    }
+    /// The credential in the variable. An error never repeats its text.
+    fn given_account(&self) -> Result<Option<Value>> {
+        let Some(text) = self.variable(ACCOUNT_ENV) else {
+            return Ok(None);
+        };
+        let read = || format!("{ACCOUNT_ENV} must hold a signed credential as JSON");
+        let proof: Value = serde_json::from_str(&text).ok().with_context(read)?;
+        verify_issued_credential(&proof).with_context(read)?;
+        Ok(Some(proof))
+    }
     pub(crate) fn in_files(&self) -> Result<()> {
         ensure!(
             !self.stores_identity(),
@@ -66,7 +68,7 @@ impl Config {
     pub fn signing_key(&self) -> Result<AppKey> {
         self.validate()?;
         self.directory()?;
-        if let Some(json) = variable(KEY_ENV) {
+        if let Some(json) = self.variable(KEY_ENV) {
             return AppKey::from_key_pair(&json)
                 .with_context(|| format!("{KEY_ENV} must hold a P-256 key pair as JSON"));
         }
@@ -92,7 +94,7 @@ impl Config {
     }
     /// The account in the variable or in the file.
     pub(crate) fn account(&self, key: &AppKey) -> Result<Claims> {
-        let proof = match given_account()? {
+        let proof = match self.given_account()? {
             None if !self.memory => self.profile().read()?,
             given => given,
         };
@@ -124,7 +126,7 @@ impl Config {
         store: Arc<dyn Store>,
     ) -> Result<(Claims, Credentials)> {
         self.move_files(store.as_ref()).await?;
-        self.identity_in(key, store, given_account()?).await
+        self.identity_in(key, store, self.given_account()?).await
     }
     async fn move_files(&self, store: &dyn Store) -> Result<()> {
         let moved = take_over(&self.data_dir, store).await?;
@@ -145,7 +147,7 @@ impl Config {
     /// The signed credential of the account, wherever it is. It works beside a
     /// running server.
     pub async fn account_proof(&self) -> Result<Option<Value>> {
-        if let Some(given) = given_account()? {
+        if let Some(given) = self.given_account()? {
             return Ok(Some(given));
         }
         if self.profile_path().is_file() {
@@ -165,7 +167,7 @@ impl Config {
     pub async fn current_identity(&self) -> Result<(AppKey, Claims)> {
         let key = self.signing_key()?;
         let proof = match self.memory {
-            true => given_account()?,
+            true => self.given_account()?,
             false => self.account_proof().await?,
         };
         let account = self.account_of(&key, proof.as_ref())?;
@@ -243,7 +245,7 @@ impl Config {
     /// The variable replaces the stored account, so a change would do nothing.
     pub(crate) fn owns_account(&self) -> Result<()> {
         ensure!(
-            variable(ACCOUNT_ENV).is_none(),
+            self.variable(ACCOUNT_ENV).is_none(),
             "{ACCOUNT_ENV} holds the account of this server, so this cannot change it. Change the variable and start again"
         );
         Ok(())
@@ -261,12 +263,12 @@ impl Config {
     /// server that cannot start.
     pub(crate) fn frees_account(&self) -> Result<()> {
         ensure!(
-            variable(ACCOUNT_ENV).is_none(),
+            self.variable(ACCOUNT_ENV).is_none(),
             "{ACCOUNT_ENV} holds a credential for the current key. Remove the variable before you replace the key"
         );
         Ok(())
     }
     pub(crate) fn watches_account(&self) -> bool {
-        !self.memory && !self.stores_identity() && variable(ACCOUNT_ENV).is_none()
+        !self.memory && !self.stores_identity() && self.variable(ACCOUNT_ENV).is_none()
     }
 }

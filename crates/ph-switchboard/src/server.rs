@@ -180,7 +180,7 @@ impl Builder {
         result
     }
     async fn prepare_reported(mut self: Box<Self>, reporter: Option<Reporter>) -> Result<Box<App>> {
-        let place = Place::computer(self.config.node.role);
+        let place = Place::computer(&self.config.node);
         let provision = Provision::new(&self.config, self.javascript.clone(), &place)?;
         let pipeline =
             Pipeline::prepare(&mut self.config, &provision, &self.plugins, None, &place).await?;
@@ -273,7 +273,7 @@ impl Builder {
             attachments: Some(cache.clone()),
             connects: false,
             objects: None,
-            ..Place::computer(runtime.config.role)
+            ..Place::computer(&runtime.config)
         };
         Box::pin(installation.embed(config, runtime, &plugins, place)).await
     }
