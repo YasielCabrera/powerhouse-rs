@@ -27,6 +27,15 @@ impl Unconfirmed {
     fn known(self) -> Option<Self> {
         (self != Self::default()).then_some(self)
     }
+    /// The writes of both. An error knows better which job is the last one.
+    fn add(&mut self, other: Self) {
+        self.job_id = other.job_id.or(self.job_id.take());
+        for id in other.document_ids {
+            if !self.document_ids.contains(&id) {
+                self.document_ids.push(id);
+            }
+        }
+    }
     /// The fields of an error that names it.
     pub fn fields(&self) -> Map<String, Value> {
         let mut fields = Map::new();
@@ -70,17 +79,20 @@ pub fn unconfirmed(error: &Error) -> Option<Unconfirmed> {
         let own = refusal.code() == WRITE_UNCONFIRMED;
         return Unconfirmed::read(&json!(refusal.extensions())).filter(|_| own);
     }
-    let unanswered = error.downcast_ref::<Unanswered>();
-    if unanswered.is_none() {
+    if !error.is::<Unanswered>() {
         store_unavailable(error)?;
     }
+    named(error).known()
+}
+/// What the server noted in its own error, whatever the reason of the error is.
+fn named(error: &Error) -> Unconfirmed {
     let kept = error.downcast_ref::<Kept>();
-    let job = unanswered.map(|unanswered| &unanswered.job);
-    let known = Unconfirmed {
+    let job = error.downcast_ref::<Unanswered>();
+    let job = job.map(|unanswered| &unanswered.job);
+    Unconfirmed {
         job_id: job.or(kept.and_then(|kept| kept.job.as_ref())).cloned(),
         document_ids: kept.map(|kept| kept.created.clone()).unwrap_or_default(),
-    };
-    known.known()
+    }
 }
 
 /// What the store took for one request until now. Empty outside of a request,
@@ -91,6 +103,11 @@ impl Accepted {
     fn get(&self) -> Option<MutexGuard<'_, Unconfirmed>> {
         let known = self.0.as_ref()?;
         Some(known.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    fn add(&self, known: Unconfirmed) {
+        if let Some(mut all) = self.get() {
+            all.add(known);
+        }
     }
     pub fn job(&self, id: &str) {
         if let Some(mut known) = self.get() {
@@ -135,35 +152,32 @@ impl RequestContext {
     /// The error that ends the request, or a part of it. If the server lost its
     /// store after the store took something for this request, the error names
     /// it. Then no resolver and no tool has to do that for its own reads after
-    /// a write.
+    /// a write. Code that catches the error can fail later, so the request also
+    /// notes what the error names itself.
     pub fn with_accepted(&self, error: Error) -> Error {
         let known = unconfirmed(&error);
         let refusal = error.downcast_ref::<Refusal>();
+        // The names in a `Refusal` come from here.
+        if refusal.is_none() {
+            self.accepted.add(named(&error));
+        }
         let lost = known.is_some()
             || store_unavailable(&error).is_some()
             || refusal.is_some_and(|refusal| refusal.code() == STORE_UNAVAILABLE);
         let accepted = self.accepted.get().map(|accepted| accepted.clone());
-        let Some(accepted) = accepted.filter(|_| lost) else {
+        let Some(mut all) = accepted.filter(|_| lost) else {
             return error;
         };
-        let known = known.unwrap_or_default();
-        // The code that waited for a job knows better which one it is.
-        let job = accepted.job_id.filter(|_| known.job_id.is_none());
         if refusal.is_none() {
-            let error = Kept::with_created(error, &accepted.document_ids);
-            return match job {
+            let error = Kept::with_created(error, &all.document_ids);
+            return match all.job_id {
                 Some(job) => Kept::with_job(error, &job),
                 None => error,
             };
         }
         // Its text is ready, so it needs a new one.
-        let mut all = known.clone();
-        all.job_id = all.job_id.or(job);
-        for id in accepted.document_ids {
-            if !all.document_ids.contains(&id) {
-                all.document_ids.push(id);
-            }
-        }
+        let known = known.unwrap_or_default();
+        all.add(known.clone());
         match all == known {
             true => error,
             false => Refusal::unconfirmed(&all).into(),
@@ -214,8 +228,13 @@ mod tests {
         one.accepted.job("b");
         let both = known(Some("b"), &["new"]);
         assert_eq!(named(&one), Some(both.clone()));
-        let error = one.with_accepted(Kept::with_lost(outage(), "a"));
+        // An error knows its job better, also after the code caught it.
+        let other = ctx.one_request();
+        other.accepted.document("new", "a");
+        other.accepted.job("b");
+        let error = other.with_accepted(Kept::with_lost(outage(), "a"));
         assert_eq!(unconfirmed(&error), Some(known(Some("a"), &["new"])));
+        assert_eq!(named(&other), Some(known(Some("a"), &["new"])));
         // The end of this write is known.
         let error = one.with_accepted(anyhow::anyhow!("MissingTask"));
         assert_eq!(unconfirmed(&error), None);
