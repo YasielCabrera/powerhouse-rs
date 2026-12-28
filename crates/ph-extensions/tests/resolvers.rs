@@ -1,6 +1,7 @@
 //! What the resolvers of a package get, and what they may return.
 use crate::support::{Place, on_each_host, root};
 use anyhow::{Result, ensure};
+use async_graphql::Variables;
 use futures::StreamExt;
 use ph_api::{Api, ApiBuilder, Host, Identity, Request, RequestContext};
 use ph_extensions::*;
@@ -10,6 +11,8 @@ on_each_host! {
     a_nested_mutation_field_can_write_and_a_query_cannot,
     the_fields_of_one_operation_share_their_context,
     a_result_can_have_promises_methods_and_iterables,
+    each_answer_of_a_method_has_its_own_arguments,
+    a_failed_value_or_call_does_not_end_the_process,
     a_type_resolver_names_the_type_of_a_value,
     the_info_tells_about_the_operation_and_the_field,
     enums_and_scalars_have_the_values_of_the_package,
@@ -130,6 +133,43 @@ async fn a_result_can_have_promises_methods_and_iterables(place: Place) -> Resul
     let (data, errors) = fixture.answer("{ failing { promised } count }").await?;
     assert_eq!(data, json!({"failing": null, "count": 1}));
     assert_eq!(errors, ["\"INTERNAL_SERVER_ERROR\" broken"]);
+    fixture.graph.close().await
+}
+
+async fn each_answer_of_a_method_has_its_own_arguments(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    // Each part of the tree knows its parent, so the whole is no JSON.
+    let query = "query ($size: Size!) { tree {
+        a: first { name inches(size: SMALL) } b: first { inches(size: $size) }
+        ... on Named { name ... on Cat { n: lives } ... on Tree { n: inches(size: LARGE) } }
+        ...One ...Two
+    } }
+    fragment One on Tree { calls children { name } }
+    fragment Two on Tree { calls children { calls } }";
+    let variables = Variables::from_json(json!({"size": "LARGE"}));
+    let request = Request::new(query).variables(variables);
+    let answer = fixture.api.execute("", Identity::default(), request);
+    let answer = answer.await?;
+    ensure!(answer.errors.is_empty(), "{:?}", answer.errors);
+    let expected = json!({"tree": {
+        "a": {"name": "leaf", "inches": 1}, "b": {"inches": 40},
+        "name": "root", "n": 40, "calls": 1, "children": [{"name": "leaf", "calls": 1}],
+    }});
+    assert_eq!(answer.data.into_json()?, expected);
+    fixture.graph.close().await
+}
+
+async fn a_failed_value_or_call_does_not_end_the_process(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    assert_eq!(fixture.data("{ calls }").await?, json!({"calls": 1}));
+    let broken = fixture.error("{ tree { late broken } }").await?;
+    assert_eq!(broken, "\"INTERNAL_SERVER_ERROR\" broken");
+    let refused = fixture.data("mutation { refused }").await?;
+    assert_eq!(refused, json!({"refused": true}));
+    // The rejection of `late` comes after its answer.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Another process would count from one again.
+    assert_eq!(fixture.data("{ calls }").await?, json!({"calls": 2}));
     fixture.graph.close().await
 }
 

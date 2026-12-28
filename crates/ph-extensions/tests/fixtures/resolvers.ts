@@ -26,6 +26,10 @@ const typeDefs = `
     argument: String! variables: String! schema: String!
   }
   type Notes { create(name: String!): String! operation: String! again: Notes! }
+  type Tree implements Named {
+    name: String! children: [Tree!]! first: Tree inches(size: Size!): Int!
+    calls: Int! late: String broken: String
+  }
   type Tick { n: Int! context: Int! }
   type Query {
     count: Int!
@@ -45,14 +49,41 @@ const typeDefs = `
     sizes: [Size!]!
     unawaited: Int!
     remembered: Int!
+    calls: Int!
     spread: [String!]!
     names: [String!]!
+    tree: Tree!
   }
   type Later { count: Int! signal: Boolean! }
-  type Mutation { notes: Notes! forget(name: String!): Boolean! }
+  type Mutation { notes: Notes! forget(name: String!): Boolean! refused: Boolean! }
   type Subscription { empty: Int tick: Tick! plain: Tick! }
 `;
 
+class Tree {
+  children: Tree[] = [];
+  count = 0;
+  constructor(
+    readonly name: string,
+    readonly parent?: Tree,
+  ) {
+    parent?.children.push(this);
+  }
+  get first() {
+    return this.children[0];
+  }
+  inches({ size }: { size: unknown }) {
+    return size === large ? large.inches : size;
+  }
+  calls() {
+    return ++this.count;
+  }
+  get late() {
+    return new Promise((_, fail) => setTimeout(fail, 20, new Error("late")));
+  }
+  get broken(): string {
+    throw new Error("broken");
+  }
+}
 class Lazy {
   promised = Promise.resolve("kept");
   set = new Set([1, 2]);
@@ -89,6 +120,7 @@ const notes = {
 };
 const large = { inches: 40 };
 let kept = 0;
+let calls = 0;
 
 export const Resolvers = {
   name: "resolvers",
@@ -163,6 +195,12 @@ export const Resolvers = {
         return 1;
       },
       remembered: () => kept,
+      calls: () => ++calls,
+      tree() {
+        const root = new Tree("root");
+        new Tree("leaf", root);
+        return root;
+      },
       names: async (_: unknown, _args: unknown, ctx: Context) => {
         const found = await ctx.clients.read.find({ type: sprint });
         return found.results.map((doc: any) => doc.header.name).sort();
@@ -174,6 +212,11 @@ export const Resolvers = {
       notes: () => ({}),
       forget(_: unknown, { name }: { name: string }, ctx: Context) {
         void ctx.clients.write.createEmpty(sprint, { name });
+        return true;
+      },
+      refused(_: unknown, _args: unknown, ctx: Context) {
+        void ctx.clients.write.createEmpty("lab/unknown", {});
+        void ctx.clients.read.get("nothing");
         return true;
       },
     },
