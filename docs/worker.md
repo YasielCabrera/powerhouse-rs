@@ -124,6 +124,62 @@ A maintainer publishes it in these steps:
    [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=ADDRESS_OF_THE_REPOSITORY)
    ```
 
+## Run it on a private server
+
+`ph-rs cloud serve` runs the project of a deployment on your own computer, in [`workerd`](https://github.com/cloudflare/workerd), without an account and without the platform.
+
+**This is an experiment. For a private computer, the [native server](deployment.md) is the better choice today.** `workerd` lists Durable Objects as supported, but [its configuration](https://github.com/cloudflare/workerd/blob/main/src/workerd/server/workerd.capnp) marks their storage on a local disk as experimental: a newer version may not read the files of an older one. The bucket, the static files and the loader for package code are [experimental](https://github.com/cloudflare/workerd#supported-services) as a whole. So make [backups](#back-up-and-move-a-store) with `ph-rs backup`, and not only copies of the folder. You can [move to a native server](operations.md#move-a-server-to-a-worker-or-back) at any time.
+
+```sh
+ph-rs cloud init --server ph-worker.tgz --url https://docs.example.org --admin 0x… notes
+npm ci --prefix notes
+ph-rs cloud serve notes --data-dir ./notes-data
+```
+
+The server answers at `http://127.0.0.1:4001`, only on this computer. The command prints one line of JSON when `/ready` answers with 200, and then runs until you stop it.
+
+| Option | Meaning |
+| --- | --- |
+| `--data-dir DIR` | The folder for everything that the server stores. It must be new, or the one of an earlier start |
+| `--port NUMBER` | The default is 4001 |
+| `--public-url URL` | The address for the clients, in place of `PH_SWITCHBOARD_PUBLIC_URL` in `wrangler.jsonc` |
+| `--workerd FILE` | The program, in place of the one in `node_modules` of the project |
+| `--client-address-header NAME` | The header in which your proxy writes the address of a client |
+| `--allow-private-network` | The server can reach private addresses and this computer, for example a database or another server. The code of packages [cannot](#the-network-of-a-package) |
+| `--companion HOST:PORT` | A running `ph-extension-host` for [code that needs Node](#code-that-needs-node) |
+
+- **The command downloads nothing.** `npm ci` installs `workerd` together with `wrangler`. The command needs version 2026-12-17 or later, and one that is not older than the `compatibility_date` in `wrangler.jsonc`. It says so before it writes a file.
+- **Other computers need a proxy with TLS**, as for a [native server](deployment.md#serve-https). It must run on the same computer and keep the `Host` header. Name the header that it writes with `--client-address-header`, such as `X-Forwarded-For`. The last address in it counts. Cloudflare Tunnel writes `CF-Connecting-IP`. Without this option, all clients share the limits for one address.
+- An `OPEN` server with a public address does not start. `PH_ALLOW_PUBLIC_OPEN=true` or `server.allowPublicOpen` accepts it.
+- If the server cannot start, the command ends, and the log has the reason.
+- The secrets come from `.prod.vars` of the project or from the environment, as for [a deployment](#settings-and-secrets). `workerd` gets them in its environment and not in a file. The first start creates the signing key in `.prod.vars`. **Keep a copy of this file.** The command refuses a folder with documents without the key.
+- When `workerd` ends by itself, it starts again after a second. The pause doubles up to a minute if this repeats. Ctrl+C and `SIGTERM` let the running requests finish first, for at most 5 seconds. An open WebSocket, as each Connect has one, uses this time up. On Windows, `workerd` ends at once. An edit that got its answer is stored in each case.
+- One folder has one server. A second start with the same folder is refused.
+- To update, install the newer npm package in the project, and start the command again.
+- The log goes to stderr.
+
+The folder has these parts:
+
+| Part | Contents |
+| --- | --- |
+| `objects/` | The database of the object |
+| `files/` | The bucket: attachments, packages and [old operations](#old-operations) |
+| `server/` | The program, the static files and the configuration. Each start writes them again |
+| `serve.lock` | Shows that a server uses the folder |
+| `workerd.version` | The version that used the folder last. The command refuses an older one |
+
+To copy the folder, stop the server first, and copy `objects/` and `files/` together.
+
+What is different from the platform:
+
+- **There are no earlier moments of the database.** `ph-rs cloud rollback` does not work here, and only your backups help after a mistake. After an erasure, the answer still names the 30 days of the platform, although nothing can bring the document back from this folder. Your copies of the folder can still have it.
+- **A power failure can cost an attachment that somebody uploaded just before**, because the bucket of `workerd` does not wait for the disk. The end of a process costs nothing.
+- `workerd` has no [Hyperdrive](#tables-of-packages). Write the binding for the tables of packages into `.prod.vars`, with the URL of the database as its value. A database on this computer or in a private network needs `--allow-private-network`.
+- There are no containers. For the companion, start `ph-extension-host` with a token in `PH_EXTENSION_HOST_TOKEN` and an address in `PH_EXTENSION_HOST_LISTEN`. Give the same token to the server as `PH_COMPANION_TOKEN`.
+- Code of your own, in `src/worker.js` or another `main`, does not run, because `wrangler` would have to bundle it. The command refuses such a project.
+- The limits of the platform for the time and the memory of a request are not here.
+- [`workerd` is not a hardened sandbox](https://github.com/cloudflare/workerd#security). Install only packages that you trust, or run the server in a virtual machine.
+
 ## Settings and secrets
 
 The Worker reads these bindings:

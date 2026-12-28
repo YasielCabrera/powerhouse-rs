@@ -7,7 +7,7 @@ use ph_runtime::{PackageLoader, Registry, load_packages};
 const PLACE: &str = ".wrangler/site";
 /// `assets.mjs` of the npm package puts all static files here. A path of
 /// `__ph` is for the Worker and not for clients.
-const FILES: &str = ".wrangler/assets";
+pub const FILES: &str = ".wrangler/assets";
 const HIDDEN: &str = "/__ph/*";
 /// The ZIP that the site comes from. `assets.mjs` compares its digest.
 const SOURCE: &str = ".wrangler/site.json";
@@ -45,7 +45,7 @@ pub struct Assets {
     directory: Option<String>,
     binding: Option<String>,
     #[serde(default)]
-    run_worker_first: Value,
+    pub run_worker_first: Value,
 }
 #[derive(Default, Deserialize)]
 pub struct Build {

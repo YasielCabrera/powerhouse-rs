@@ -9,6 +9,7 @@ mod history;
 mod jsonc;
 mod moving;
 mod rollback;
+mod serve;
 mod site;
 
 use crate::{
@@ -22,7 +23,7 @@ use ph_switchboard::{Config, dotenv};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     io::{IsTerminal, Write},
@@ -51,6 +52,14 @@ pub enum Command {
     /// Run the server on this computer, without an account. Only this computer
     /// reaches it. Its data is in the folder `.wrangler` of the project.
     Dev(Dev),
+    /// Run the server on this computer for other people, without an account. This
+    /// is an experiment: use `ph-rs switchboard` for documents that matter.
+    ///
+    /// The documents and files are in the folder of --data-dir. The server only
+    /// answers on 127.0.0.1, so other people need a proxy with TLS. It starts
+    /// again when it ends by itself. The secrets are in `.prod.vars` of the
+    /// project or in the environment.
+    Serve(serve::Serve),
     /// Check the settings, and deploy the server to your account.
     ///
     /// The command shows what it will do and asks before it creates something
@@ -85,6 +94,7 @@ impl Command {
         match self {
             Self::Init(init) => init.run(),
             Self::Dev(dev) => dev.run().await,
+            Self::Serve(serve) => serve.run(options).await,
             Self::Deploy(deploy) => deploy.run().await,
             Self::Rollback(rollback) => rollback.run().await,
             Self::Site(site) => site.run(),
@@ -163,6 +173,12 @@ impl Package {
 #[derive(Deserialize)]
 struct Worker {
     name: String,
+    #[serde(default)]
+    main: String,
+    #[serde(default)]
+    compatibility_date: String,
+    #[serde(default)]
+    compatibility_flags: Vec<String>,
     #[serde(default)]
     vars: BTreeMap<String, Value>,
     #[serde(default)]
@@ -345,13 +361,68 @@ impl Project {
         );
         Ok(settings.config)
     }
+    /// The variables that need a value, with the signing key.
+    fn needed(&self, settings: &Config) -> BTreeSet<String> {
+        let needed = settings.needed_variables().into_iter();
+        needed.chain([KEY]).map(str::to_owned).collect()
+    }
+    /// The secrets that somebody gave, with the place of each. The file wins: it
+    /// is the copy that somebody keeps.
+    fn secrets<'a>(
+        &self,
+        needed: impl Iterator<Item = &'a str>,
+        settings: &'a Config,
+    ) -> Result<BTreeMap<String, (String, &'static str)>> {
+        let vars = &self.worker.vars;
+        ensure!(
+            !vars.contains_key(KEY),
+            "{CONFIG} has the signing key in `vars`, where everybody who sees the deployment can read it. Remove it there, and use a new key as a secret"
+        );
+        let mut values: BTreeMap<_, _> = secrets(&self.folder.join(SECRETS))?
+            .into_iter()
+            .map(|(name, value)| (name, (value, SECRETS)))
+            .collect();
+        for name in needed.filter(|name| !vars.contains_key(*name)) {
+            if !values.contains_key(name)
+                && let Some(value) = dotenv::variable(name)
+            {
+                values.insert(name.into(), (value, "the environment"));
+            }
+        }
+        for name in settings.database_bindings() {
+            if !values.contains_key(name)
+                && let Some(value) = dotenv::variable(name)
+            {
+                values.insert(name.into(), (value, "the environment"));
+            }
+        }
+        Ok(values)
+    }
+    /// The package of the server in the project: its folder and its manifest.
+    fn installed(&self) -> Result<(PathBuf, Value)> {
+        let folder = self.folder.join("node_modules").join(Package::read()?.name);
+        let manifest = fs::read(folder.join("package.json")).with_context(|| {
+            format!(
+                "the project does not have its server in {}. Run `npm ci` in the project",
+                folder.display()
+            )
+        })?;
+        let installed: Value = serde_json::from_slice(&manifest)?;
+        if installed["version"] != Package::VERSION {
+            eprintln!(
+                "warning: the project has the server {}, and this program checks its settings as {}",
+                installed["version"].as_str().unwrap_or("without a version"),
+                Package::VERSION
+            );
+        }
+        Ok((folder, installed))
+    }
     /// The tool of the platform. The first call installs the packages of the
     /// project, in the versions of its lock file.
     async fn wrangler(&self) -> Result<Wrangler> {
-        let package = Package::read()?;
         let modules = self.folder.join("node_modules");
-        let manifest = modules.join(&package.name).join("package.json");
-        if !manifest.is_file() {
+        let package = Package::read()?;
+        if !modules.join(&package.name).join("package.json").is_file() {
             eprintln!("Installing the packages of the project");
             let mut npm = npm::plain();
             npm.args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
@@ -364,14 +435,7 @@ impl Project {
                 self.folder.display()
             );
         }
-        let installed: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
-        if installed["version"] != Package::VERSION {
-            eprintln!(
-                "warning: the project has the server {}, and this program checks its settings as {}",
-                installed["version"].as_str().unwrap_or("without a version"),
-                Package::VERSION
-            );
-        }
+        let (_, installed) = self.installed()?;
         let name = if cfg!(windows) {
             "wrangler.cmd"
         } else {

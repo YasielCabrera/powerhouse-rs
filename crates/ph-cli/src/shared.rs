@@ -58,6 +58,8 @@ const CONNECTION: Names = &["server_url", "server_token_env"];
 
 /// The app key and the credentials, without documents.
 pub const IDENTITY: &[Names] = &[SETTINGS, &["data_dir"]];
+/// Only the folder of the data.
+pub const FOLDER: &[Names] = &[&["data_dir"]];
 /// The account that administers a running server.
 pub const ADMIN: &[Names] = &[SETTINGS, &["data_dir"], CONNECTION];
 /// A database that is not in the data folder.

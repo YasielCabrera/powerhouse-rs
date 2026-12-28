@@ -17,10 +17,18 @@ use tokio::process::Child;
 pub struct Guard(ChildStdin);
 impl Guard {
     pub fn start() -> Result<Self> {
+        Self::with(GRACE)
+    }
+    /// For an app that needs no time for its end. Its data are always complete.
+    pub fn strict() -> Result<Self> {
+        Self::with(Duration::ZERO)
+    }
+    fn with(grace: Duration) -> Result<Self> {
         let program = std::env::current_exe()?;
         let mut command = Command::new(&program);
         command
             .arg("guard-app")
+            .arg(grace.as_secs().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -76,7 +84,8 @@ impl Guard {
 }
 
 /// The work of the second process.
-pub fn run() {
+pub fn run(grace: u64) {
+    let grace = Duration::from_secs(grace);
     let mut app = None;
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -87,7 +96,7 @@ pub fn run() {
     let Some(app) = app else { return };
     let started = Instant::now();
     let mut asked = false;
-    while app.runs() && started.elapsed() < GRACE {
+    while app.runs() && started.elapsed() < grace {
         asked = asked || interrupt(app.pid());
         std::thread::sleep(Duration::from_millis(100));
     }

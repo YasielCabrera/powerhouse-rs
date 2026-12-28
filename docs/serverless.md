@@ -105,6 +105,7 @@ CI runs the steps 1 to 3 with the commands of this page, in [a test](../crates/p
 | Make a backup | [`ph-rs backup --url …`](worker.md#back-up-and-move-a-store), one for each object. Save the two keys apart. [The files](worker.md#the-attachments-of-a-moved-store) and [the tables of packages](operations.md#back-up-the-tables-of-packages) are not in it |
 | Restore a backup | [`ph-rs restore --url …`](worker.md#restore-into-a-worker), into a new and empty server |
 | Move a native server into a Worker, or back | [`ph-rs cloud move`](operations.md#move-a-server-to-a-worker-or-back) |
+| Run the same project without the platform | [`ph-rs cloud serve`](worker.md#run-it-on-a-private-server), an experiment. The [native server](deployment.md) is the better choice for a private computer |
 | Get more space or speed | Add [objects](worker.md#several-objects), and [move a drive](worker.md#move-a-drive) from one to another. The number of objects can only grow, and `ph-rs cloud move` and going back to an earlier store do not work with several |
 | Watch the server | [The log and the metrics](worker.md#logs-metrics-traces-and-error-reports), and `/ready` |
 
