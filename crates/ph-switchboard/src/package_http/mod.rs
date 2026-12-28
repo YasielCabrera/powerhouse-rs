@@ -107,30 +107,92 @@ fn valid_namespace(name: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         })
 }
-fn template(value: &str) -> Result<String> {
-    let mut out = String::new();
-    for part in value.split('/').filter(|s| !s.is_empty()) {
-        out.push('/');
-        if let Some(name) = part.strip_prefix(':').or_else(|| part.strip_prefix('*')) {
-            ensure!(
-                name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !name.is_empty(),
-                "invalid route parameter"
-            );
-            out.push('{');
-            if part.starts_with('*') {
-                out.push('*');
-            }
-            out.push_str(name);
-            out.push('}');
-        } else {
-            ensure!(
-                !matches!(part, "." | "..") && !part.contains(['?', '#', '\\', '%', '{', '}']),
-                "invalid route path"
-            );
-            out.push_str(part);
+/// The most optional parameters of a route. Each one doubles its templates.
+const MAX_OPTIONAL: usize = 4;
+
+/// What a route with `prefix` matches below its path. The handler reads it from
+/// the address, as in TypeScript.
+const REST: &str = "__path";
+
+/// The templates for the router. A route with an optional parameter has one
+/// with it and one without it. If two of them match the same paths, the first
+/// parameter gets the value, as in TypeScript.
+fn templates(route: &str, prefix: bool) -> Result<Vec<String>> {
+    let named = |name: &str| {
+        ensure!(
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "a parameter is a name of letters, digits and _ at the end of its segment, such as items/:id or docs/v:major"
+        );
+        Ok(())
+    };
+    let mut all = vec![String::new()];
+    let mut optional = 0;
+    for part in route.split('/').filter(|part| !part.is_empty()) {
+        if let Some(name) = part.strip_prefix('*') {
+            named(name)?;
+            all.iter_mut().for_each(|t| *t += &format!("/{{*{name}}}"));
+            continue;
         }
+        let (text, name) = match part.split_once(':') {
+            Some((text, name)) => (text, Some(name)),
+            None => (part, None),
+        };
+        ensure!(
+            !matches!(part, "." | "..")
+                && !text.contains([
+                    '?', '#', '\\', '%', '{', '}', '(', ')', '[', ']', '+', '!', '*'
+                ]),
+            "the segment {part:?} has a character that a route cannot have. Only a complete parameter can be optional, such as items/:id?"
+        );
+        let Some(name) = name else {
+            all.iter_mut().for_each(|t| *t += &format!("/{part}"));
+            continue;
+        };
+        let required = name.strip_suffix('?').filter(|_| text.is_empty());
+        let name = required.unwrap_or(name);
+        named(name)?;
+        optional += usize::from(required.is_some());
+        ensure!(
+            optional <= MAX_OPTIONAL,
+            "a route can have {MAX_OPTIONAL} optional parameters"
+        );
+        let with = all.into_iter().flat_map(|before| {
+            let after = format!("{before}/{text}{{{name}}}");
+            [Some(after), required.map(|_| before)]
+        });
+        all = with.flatten().collect();
     }
-    Ok(out)
+    // Without the names of the parameters.
+    let shape = |template: &str| {
+        let parts = template.split('/').map(|part| match part.split_once('{') {
+            Some((text, name)) if name.starts_with('*') => format!("{text}{{*"),
+            Some((text, _)) => format!("{text}{{"),
+            None => part.to_owned(),
+        });
+        parts.collect::<Vec<_>>().join("/")
+    };
+    let mut known = BTreeSet::new();
+    all.retain(|template| known.insert(shape(template)));
+    if prefix {
+        // A parameter takes the first segment of the rest.
+        let open = |t: &&String| !t.contains("{*") && !known.contains(&(shape(t) + "/{"));
+        let rest = all.iter().filter(open);
+        let rest: Vec<_> = rest.map(|t| format!("{t}/{{*{REST}}}")).collect();
+        all.extend(rest);
+    }
+    Ok(all)
+}
+/// The parameters of the route that matches this path. A parameter always has
+/// a text.
+fn find<'a, T>(
+    router: &'a matchit::Router<T>,
+    path: &'a str,
+) -> Option<(&'a T, Vec<(&'a str, &'a str)>)> {
+    let found = router.at(path).ok()?;
+    let params: Vec<_> = found.params.iter().collect();
+    let full = params.iter().all(|(_, value)| !value.is_empty());
+    let own = params.into_iter().filter(|(name, _)| *name != REST);
+    full.then(|| (found.value, own.collect()))
 }
 
 impl Catalog {
@@ -191,33 +253,36 @@ impl Catalog {
                     route.path,
                     route.max_body_bytes
                 );
-                let path = format!("/{name}{}", template(&route.path)?);
+                let refused = || format!("the route {:?} of {name} is not possible", route.path);
+                let templates = templates(&route.path, route.prefix).with_context(refused)?;
                 let endpoint = Endpoint {
                     node: node.clone(),
                     spec: Arc::new(route),
                 };
-                for method in &endpoint.spec.methods {
+                for (method, path) in endpoint
+                    .spec
+                    .methods
+                    .iter()
+                    .flat_map(|method| templates.iter().map(move |path| (method, path)))
+                {
                     let table = catalog.routes.entry(method.clone()).or_default();
-                    table
-                        .insert(path.clone(), endpoint.clone())
-                        .context("conflicting package routes")?;
-                    if endpoint.spec.prefix {
-                        table
-                            .insert(format!("{path}/{{*__path}}"), endpoint.clone())
-                            .context("conflicting package prefix")?;
-                    }
+                    let path = format!("/{name}{path}");
+                    table.insert(path, endpoint.clone()).with_context(|| {
+                        let route = &endpoint.spec.path;
+                        format!("conflicting package route {route:?} of {name}")
+                    })?;
                 }
             }
         }
         Ok(catalog)
     }
     fn lookup(&self, method: &str, path: &str) -> Option<(Endpoint, Value)> {
-        let found = self.routes.get(method)?.at(path).ok()?;
+        let (endpoint, found) = find(self.routes.get(method)?, path)?;
         let mut params = json!({});
-        for (k, v) in found.params.iter() {
+        for (k, v) in found {
             params[k] = json!(percent_encoding::percent_decode_str(v).decode_utf8().ok()?);
         }
-        Some((found.value.clone(), params))
+        Some((endpoint.clone(), params))
     }
 }
 
@@ -470,4 +535,84 @@ fn reply(v: &Value, head: bool) -> Result<Response> {
     };
     ensure!(bytes.len() <= MAX_REPLY, "response too large");
     Ok(response.body(Body::from(bytes))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find, templates};
+    use std::collections::BTreeSet;
+
+    /// The routes of a package that match a path, each with its parameters.
+    fn matches(route: &str, path: &str) -> Option<BTreeSet<(String, String)>> {
+        look(route, path, false)
+    }
+    fn look(route: &str, path: &str, prefix: bool) -> Option<BTreeSet<(String, String)>> {
+        let mut router = matchit::Router::new();
+        for template in templates(route, prefix).unwrap() {
+            router.insert(format!("/own{template}"), ()).unwrap();
+        }
+        let path = format!("/own{path}");
+        let (_, params) = find(&router, &path)?;
+        Some(
+            params
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        )
+    }
+    fn params<const N: usize>(items: [(&str, &str); N]) -> Option<BTreeSet<(String, String)>> {
+        Some(items.map(|(k, v)| (k.into(), v.into())).into())
+    }
+
+    #[test]
+    fn a_route_means_the_same_as_in_typescript() {
+        assert_eq!(matches("/items/:id?", "/items"), params([]));
+        assert_eq!(matches("/items/:id?", "/items/7"), params([("id", "7")]));
+        assert_eq!(matches("/items/:id?", "/items/7/8"), None);
+        assert_eq!(matches("//items//:id", "/items/7"), params([("id", "7")]));
+        assert_eq!(matches("/:a?/list/:b?", "/list"), params([]));
+        assert_eq!(
+            matches("/:a?/list/:b?", "/x/list/y"),
+            params([("a", "x"), ("b", "y")])
+        );
+        assert_eq!(matches("/v:major/x", "/v2/x"), params([("major", "2")]));
+        assert_eq!(
+            matches("/v:major/x", "/v:major/x"),
+            params([("major", ":major")])
+        );
+        assert_eq!(matches("/v:major/x", "/v/x"), None);
+        assert_eq!(
+            matches("/files/*path", "/files/a/b"),
+            params([("path", "a/b")])
+        );
+        assert_eq!(matches("", ""), params([]));
+        // The first parameter gets a single value.
+        let two = "/items/:a?/:b?";
+        assert_eq!(matches(two, "/items"), params([]));
+        assert_eq!(matches(two, "/items/7"), params([("a", "7")]));
+        assert_eq!(matches(two, "/items/7/8"), params([("a", "7"), ("b", "8")]));
+        let rest = |route, path| look(route, path, true);
+        assert_eq!(rest("/files/:b?", "/files"), params([]));
+        assert_eq!(rest("/files/:b?", "/files/x"), params([("b", "x")]));
+        let below = params([("b", "x")]);
+        assert_eq!(rest("/files/:b?", "/files/x/y/z"), below);
+        assert_eq!(rest("/files", "/files/x"), params([]));
+    }
+
+    #[test]
+    fn a_route_that_cannot_be_served_is_refused() {
+        for route in [
+            "/files/:name.json",
+            "/:a-:b",
+            "/v:id?",
+            "/a?",
+            "/:",
+            "/a/../b",
+            "/(a)",
+            "/{a}",
+        ] {
+            assert!(templates(route, false).is_err(), "{route}");
+        }
+        assert!(templates("/:a?/:b?/:c?/:d?/:e?", false).is_err());
+    }
 }

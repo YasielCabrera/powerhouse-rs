@@ -452,6 +452,19 @@ The host computes the readable documents again for each query that uses a filter
 - A client can send any value. Do not decide rights by a header, unless a proxy in front of the server sets it.
 
 #### Receive webhooks once
+#### Name the path of a route
+
+A path of `ctx.http` or `http` has these parts. Each one is a complete segment between two `/`, except in the second row:
+
+| Path | Matches | `params` |
+| --- | --- | --- |
+| `items/:id` | `items/7` | `{ id: "7" }` |
+| `docs/v:major` | `docs/v2` | `{ major: "2" }`. Not in the first segment, as in TypeScript |
+| `items/:id?` | `items` and `items/7` | `{}` and `{ id: "7" }` |
+| `files/*path` | `files/a/b` | `{ path: "a/b" }` |
+
+A path can have four optional parameters. If one of several has no value, the first ones get the values. Text after a parameter, such as `:name.json`, two parameters in one segment, or an optional parameter directly before `*path` are not possible, so check the end of the text in the handler. For such a path, the subgraph or the plugin is refused, and the error names the route.
+
 
 With `dedupe`, a webhook gets an event once, and a repeated delivery gets status 200. The host forgets the event if `onRequest` returns `unprocessed: true`, if the process of the package ends, or if the call takes too long. The sender gets an error then, and its retry reaches the package. A retry that arrives while the first call still works gets status 200, as in TypeScript, even if that call fails later. So answer fast, before the sender gives up. After a call that took too long, the work can therefore happen twice. An `onRequest` that throws keeps the event, as in TypeScript, so return `unprocessed: true` if a retry can help. A sender that hangs up does not stop the call.
 

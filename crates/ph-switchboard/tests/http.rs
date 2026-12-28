@@ -71,7 +71,7 @@ async fn conflicting_routes_do_not_bind() -> Result<()> {
     let app = Builder::new(cfg).prepare().await?;
     let omitted = app.status()["omittedSubgraphs"].to_string();
     app.close().await?;
-    ensure!(omitted.contains("conflicting package routes"), "{omitted}");
+    ensure!(omitted.contains("conflicting package route"), "{omitted}");
     let mut cfg = Config::default();
     cfg.node.data_dir = tmp.path().join("other");
     assert!(
