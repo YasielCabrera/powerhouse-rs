@@ -84,7 +84,7 @@ impl RequestContext {
                 ph_reactor::Admission::LocalFor(self.subject.clone()),
             )
             .await?;
-        let job = crate::access::creation_job(&handle).await?;
+        let job = self.creation_job(&handle).await?;
         let id = std::slice::from_ref(&handle.key.document_id);
         job.ensure_applied()
             .map_err(|error| Kept::with_created(error, id))?;

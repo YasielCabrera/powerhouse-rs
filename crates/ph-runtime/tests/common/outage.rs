@@ -21,6 +21,16 @@ pub enum Ended {
     Missing,
 }
 
+/// What becomes of the commit of a new job.
+#[allow(dead_code, reason = "each test file uses its own part")]
+#[derive(Clone, Copy)]
+pub enum Fate {
+    /// The database refuses it, and says so.
+    Refused,
+    /// The database answers, and goes away after that.
+    Last,
+}
+
 /// A database that this process can lose. Another process reads and writes
 /// `inner` directly.
 #[derive(Default)]
@@ -56,6 +66,8 @@ pub struct Outage<S = MemoryStore> {
     /// So many commits to the namespace find that another one was first.
     pub raced: Mutex<(&'static str, usize)>,
     pub ended: Mutex<Ended>,
+    /// The commits of jobs that have this text in their actions.
+    pub fate: Mutex<Option<(&'static str, Fate)>>,
     /// Milliseconds that a commit to the namespace `slow` needs to get there.
     pub delay: AtomicU64,
     /// How many commits this process sent.
@@ -92,6 +104,7 @@ impl<S: Store> Outage<S> {
             refused: Default::default(),
             raced: Default::default(),
             ended: Default::default(),
+            fate: Default::default(),
             delay: Default::default(),
             commits: Default::default(),
             reads: Default::default(),
@@ -101,6 +114,29 @@ impl<S: Store> Outage<S> {
     /// Lose the answer of the next commit to this namespace.
     pub fn lose(&self, namespace: &'static str) {
         *self.silent.lock().unwrap() = Some(namespace);
+    }
+    /// Decide about the jobs whose actions have this text.
+    pub fn judge(&self, text: &'static str, fate: Fate) {
+        *self.fate.lock().unwrap() = Some((text, fate));
+    }
+    /// The database works again.
+    pub fn heal(&self) {
+        *self.fate.lock().unwrap() = None;
+        self.down.store(false, SeqCst);
+        self.fenced.store(false, SeqCst);
+    }
+    fn fate_of(&self, batch: &Commit) -> Option<Fate> {
+        let (text, fate) = (*self.fate.lock().unwrap())?;
+        let mut names = batch.changes.iter().map(|(name, ..)| name);
+        if !names.any(|name| name == "reactor.job") {
+            return None;
+        }
+        let mut values = batch
+            .changes
+            .iter()
+            .filter_map(|(.., value)| value.as_ref());
+        let named = values.any(|value| value.to_string().contains(text));
+        named.then_some(fate)
     }
     pub fn is_silent(&self, namespace: Option<&str>) -> bool {
         *self.silent.lock().unwrap() == namespace
@@ -249,6 +285,10 @@ impl<S: Store> Store for Outage<S> {
             let delay = self.delay.load(SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
+        let fate = self.fate_of(&batch);
+        if let Some(Fate::Refused) = fate {
+            return Err(StoreError::Unwritten("connection reset".into()));
+        }
         self.arrive().await?;
         let late = self.late.lock().unwrap().take_if(|late| {
             let mut names = batch.changes.iter().map(|(name, ..)| name);
@@ -273,6 +313,9 @@ impl<S: Store> Store for Outage<S> {
                 self.down.store(true, SeqCst);
             }
             return Err(StoreError::Backend("connection closed".into()));
+        }
+        if let Some(Fate::Last) = fate {
+            self.down.store(true, SeqCst);
         }
         Ok(receipt)
     }

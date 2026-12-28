@@ -655,11 +655,12 @@ One process at a time writes to a store, unless [several servers share it](#seve
 
 **A server survives an outage of its database.** A GraphQL request that needs the database then gets status 503 and the code `STORE_UNAVAILABLE`, so that sync clients of Rust and TypeScript try again. When the lease ends during the outage, the server refuses every read and write of documents at once in the same way. An MCP tool reports the reason as a tool error. A request that finds a closed connection uses another one. If the database fails for a moment while an accepted write runs, the server tries it again after 0.1 seconds, and then after longer pauses of up to 5 seconds. After the database returns, the server takes the lease again and finishes the jobs that it had accepted. If another process had the lease in between, the server stops with an error and never writes again.
 
-**A write that was running when the connection broke can be done already.** Its answer has the code `WRITE_UNCONFIRMED`, and `jobId` in `extensions` has the ID of its job. If the write had several jobs, this is the first of them. The answer has status 200, because some clients repeat each request that gets 503. An MCP tool has the same code and `jobId` in `_meta.error`. Do not simply send the write again, because the server gives new IDs to actions without an ID, and then the document has the change twice:
+**A write that was running when the connection broke can be done already.** Its answer has the code `WRITE_UNCONFIRMED`. In `extensions`, `jobId` has the ID of its job, and `documentIds` has the new documents that the store has already. An answer has at least one of them. They belong to the whole request: to all fields of a GraphQL operation, and to all calls that one resolver, HTTP route or MCP tool makes. So a read that fails after a finished write has this code too. A request with several jobs names only the last one that the store took, and a batch names its first job. If one field of a mutation has this code, look also for what the other fields write. The answer has status 200, because some clients repeat each request that gets 503. An MCP tool has the same code, `jobId` and `documentIds` in `_meta.error`. An HTTP route of a package answers with status 500 and the same fields, if its code does not catch the error. Do not simply send the write again, because the server gives new IDs to new documents and to actions without an ID. Then there are two documents, or the document has the change twice:
 
-1. When the server answers again, ask for `jobStatus(jobId: "…")`. Through MCP, read the document.
-2. If the job is there, wait for its end. The server finishes it without another request.
-3. If there is no such job or if it failed, send the write again.
+1. When the server answers again, read each document in `documentIds`. If the request had to give it a place in a parent or a drive, look for it there too. Send only what is missing.
+2. Ask for `jobStatus(jobId: "…")`. Through MCP, read the document.
+3. If the job is there, wait for its end. The server finishes it without another request. If the request had more parts, such as the move of a relationship, read the document and send only what is missing.
+4. If there is no such job or if it failed, send the write again.
 
 A write whose actions have an ID and a time of their own can be sent again without a look, because the server recognizes them. Sync clients do this, so their requests get status 503 here too.
 
@@ -2050,7 +2051,7 @@ A failed call reports a code of TypeScript in `_meta.error`. It has no `structur
 | `FORBIDDEN` | The caller has no permission, or the tool or action type is turned off. A caller who is not an administrator also gets this for a document that does not exist |
 | `INVALID_ACTION` | An argument or an action is wrong. `failures` lists each rejected action of the batch |
 | `REDUCER_ERROR` | The document model refused the change, or the server failed |
-| `WRITE_UNCONFIRMED` | Only in Rust. The server lost its store, and the change can be done already. Read the document before you send it again. `jobId` names the [job](#one-writer-for-each-store) |
+| `WRITE_UNCONFIRMED` | Only in Rust. The server lost its store, and the change can be done already. Read the document before you send it again. `jobId` names the [job](#one-writer-for-each-store), and `documentIds` the new documents |
 | `CONFLICT` | Another change came first, or another server refused the connection |
 
 `addActions` checks the whole batch first. It then returns a result for each action, and `success` is false if the model or the permissions refused one. Some answers [differ from TypeScript](qualification.md#mcp-tools-that-differ).

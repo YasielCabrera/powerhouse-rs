@@ -1,5 +1,6 @@
 //! What a failed tool call reports. The codes are those of TypeScript, so a
 //! client can decide without reading the text.
+use ph_api::Unconfirmed;
 use ph_sdk::Fault;
 use rmcp::model::{CallToolResult, ContentBlock, MetaObject};
 use serde_json::{Value, json};
@@ -42,8 +43,8 @@ pub struct ToolError {
     pub code: Code,
     pub message: String,
     pub failures: Vec<Failure>,
-    /// The job to look for before the write is sent again.
-    pub job: Option<String>,
+    /// What to look for before the write is sent again.
+    pub unconfirmed: Option<Unconfirmed>,
 }
 impl fmt::Display for ToolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -58,7 +59,7 @@ impl ToolError {
             code,
             message: message.into(),
             failures: vec![],
-            job: None,
+            unconfirmed: None,
         }
     }
     pub fn not_found(message: impl Into<String>) -> Self {
@@ -93,7 +94,7 @@ impl ToolError {
             },
             message,
             failures,
-            job: None,
+            unconfirmed: None,
         }
     }
     /// The code of any error. The text is what GraphQL would show.
@@ -105,9 +106,9 @@ impl ToolError {
             e.downcast_ref()
                 .is_some_and(ph_store::StoreError::is_conflict)
         });
-        let job = ph_api::unconfirmed(error).map(str::to_owned);
+        let unconfirmed = ph_api::unconfirmed(error);
         let code = match Fault::of(error) {
-            _ if job.is_some() => Code::WriteUnconfirmed,
+            _ if unconfirmed.is_some() => Code::WriteUnconfirmed,
             None if conflict => Code::Conflict,
             None => Code::ReducerError,
             Some(fault) => {
@@ -141,7 +142,7 @@ impl ToolError {
             }
         };
         Self {
-            job,
+            unconfirmed,
             ..Self::new(code, ph_api::Refusal::of(error).to_string())
         }
     }
@@ -153,8 +154,8 @@ impl ToolError {
             let failure = |f: &Failure| json!({"index":f.index,"type":f.kind,"code":f.code.name(),"errors":[f.error]});
             error["failures"] = self.failures.iter().map(failure).collect();
         }
-        if let Some(job) = &self.job {
-            error["jobId"] = json!(job);
+        for (name, value) in self.unconfirmed.iter().flat_map(Unconfirmed::fields) {
+            error[name] = value;
         }
         error
     }

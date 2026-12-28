@@ -328,7 +328,9 @@ impl RequestContext {
             self.host.reactor.require_relationship(&edge).await?;
         }
         let h = self.submit(&source.key(), vec![action]).await?;
-        h.readable().await?.ensure_applied()?;
+        let job = h.readable().await;
+        let job = job.map_err(|error| Kept::with_lost(error, &h.id))?;
+        job.ensure_applied()?;
         Ok(h)
     }
     /// Preflight removal before attaching a second parent. The two parent
@@ -517,7 +519,11 @@ impl RequestContext {
         } else {
             Admission::LocalFor(caller)
         };
-        ctx.host.reactor.submit_batch(plans, admission).await
+        let batch = ctx.host.reactor.submit_batch(plans, admission).await?;
+        if let Some((_, first)) = batch.jobs.first() {
+            ctx.accepted.job(&first.id);
+        }
+        Ok(batch)
     }
 }
 

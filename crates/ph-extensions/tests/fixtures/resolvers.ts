@@ -25,7 +25,10 @@ const typeDefs = `
     operation: String! path: [String!]! returnType: String! alias: String
     argument: String! variables: String! schema: String!
   }
-  type Notes { create(name: String!): String! operation: String! again: Notes! }
+  type Notes {
+    create(name: String!): String! operation: String! again: Notes!
+    replace(name: String!, strict: Boolean!): String!
+  }
   type Tree implements Named {
     name: String! children: [Tree!]! first: Tree inches(size: Size!): Int!
     calls: Int! late: String broken: String
@@ -114,6 +117,17 @@ const next = (ctx: Context) => (ctx.count = (ctx.count ?? 0) + 1);
 const notes = {
   create: async (_: unknown, { name }: { name: string }, ctx: Context) =>
     (await ctx.clients.write.createEmpty(sprint, { name })).documentId,
+  replace: async (_: unknown, { name, strict }: any, ctx: Context) => {
+    const { read, write } = ctx.clients;
+    const { documentId } = await write.createEmpty(sprint, { name });
+    const goal = { type: "SET_GOAL", scope: "global", input: { goal: name } };
+    try {
+      await write.execute(documentId, "main", [goal]);
+    } catch (error) {
+      if (strict) throw error;
+    }
+    return (await read.get(documentId)).header.name;
+  },
   operation: (_: unknown, _args: unknown, _ctx: Context, info: Info) =>
     info.operation.operation,
   again: () => ({}),

@@ -461,10 +461,20 @@ async fn route(
     let input = json!({"index":spec.index,"params":params,"verb":method.as_str(),"url":format!("{outside}{full}"),
         "path":full,"headers":*headers,"body":body,"authEnabled":enabled,"transport":{"host":address.authority,"proto":address.scheme,
             "prefix":format!("{}{mount}", address.prefix),"baseUrl":format!("{outside}{mount}")}});
-    match endpoint
+    // All calls of the route belong to its request.
+    let ctx = ctx.one_request();
+    let mut answer = match endpoint
         .node
-        .stream_http(ctx, input, write, upload)
+        .stream_http(ctx.clone(), input, write, upload)
         .await
+        .map_err(|error| {
+            let error = ctx.with_accepted(error);
+            // Without the lease the route ends before its code gets an error.
+            match ph_api::unconfirmed(&error) {
+                Some(_) => anyhow::Error::from(ph_api::Refusal::of(&error)),
+                None => error,
+            }
+        })
         .and_then(|reply| {
             let (builder, empty) = response_head(&reply.head, method == Method::HEAD)?;
             let body = if empty {
@@ -482,9 +492,10 @@ async fn route(
             }
             // The client must not simply send its write again.
             Some(unsure) if unsure.code() == ph_api::WRITE_UNCONFIRMED => {
-                let job = unsure.extensions().get("jobId");
-                let body = json!({"error":unsure.to_string(),"code":unsure.code(),"jobId":job});
-                (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(body)).into_response()
+                let mut body = unsure.extensions().clone();
+                body.insert("error".into(), json!(unsure.to_string()));
+                let status = StatusCode::INTERNAL_SERVER_ERROR;
+                (status, axum::Extension(Wrote), axum::Json(body)).into_response()
             }
             _ => {
                 let lost = ph_api::undecided(&error).is_some();
@@ -498,8 +509,17 @@ async fn route(
                 (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(body)).into_response()
             }
         },
+    };
+    if ctx.has_accepted() {
+        answer.extensions_mut().insert(Wrote);
     }
+    answer
 }
+/// In the extensions of an answer: the store took a write of the request, or it
+/// can have it. The answer then stays as it is without the lease, because one
+/// with the status 503 lets some clients repeat the write.
+#[derive(Clone, Copy)]
+pub(crate) struct Wrote;
 
 fn too_large() -> Response {
     let body = json!({"error":"Payload too large","code":"PAYLOAD_TOO_LARGE"});

@@ -1,5 +1,5 @@
 //! What a tool says about a write after the server lost its store.
-use crate::outage::{Ended, Outage};
+use crate::outage::{Ended, Fate, Outage};
 use anyhow::{Context, Result};
 use ph_api::{Host, Identity};
 use ph_mcp::{Options, Tools};
@@ -49,6 +49,48 @@ async fn a_write_whose_end_nobody_knows_names_its_job() -> Result<()> {
         let key = DocumentKey::main(&id);
         let document = client.read().require(&key).await?;
         assert_eq!(document.revision("global"), 1);
+    }
+    Ok(())
+}
+
+/// A model that creates the document again has two of them.
+#[tokio::test]
+async fn a_new_document_is_named_after_an_outage() -> Result<()> {
+    let store = Outage::new();
+    let mut registry = ph_sdk::system_models::registry()?;
+    registry.register(ph_examples::sprint()?)?;
+    let reactor = Reactor::builder(registry).store(store.clone());
+    let client: Client = reactor.build()?.into();
+    let options = Options {
+        allow_writes: Some(true),
+        ..Options::default()
+    };
+    let host = Host::open(client.reactor().clone());
+    let tools = Tools::local(host, Identity::default(), options);
+    let drive = ph_sdk::system_models::DRIVE;
+    let drive = client.create_named(drive, "Drive").await?.header.id;
+    let plain = json!({"documentType":ph_examples::SPRINT,"name":"Team"});
+    let filed = json!({"documentType":ph_examples::SPRINT,"name":"Team","driveId":drive});
+    // Whether the error names a job, and how many new documents.
+    for (args, text, fate, named) in [
+        (&plain, "CREATE_DOCUMENT", Fate::Last, (true, 0)),
+        (&filed, "ADD_RELATIONSHIP", Fate::Refused, (false, 1)),
+        (&filed, "ADD_RELATIONSHIP", Fate::Last, (true, 1)),
+    ] {
+        store.judge(text, fate);
+        let answer = tools.call(Identity::default(), "createDocument", args.clone());
+        let answer = answer.await;
+        store.heal();
+        let error = answer.err().context("an answer without a store")?;
+        let answer = json!(error.result());
+        let known = &answer["_meta"]["error"];
+        assert_eq!(known["code"], "WRITE_UNCONFIRMED", "{error}");
+        let new = known["documentIds"].as_array().map_or(0, Vec::len);
+        assert_eq!((known["jobId"].is_string(), new), named, "{known}");
+        if let Some(id) = known["documentIds"][0].as_str() {
+            assert!(error.message.contains(id), "{error}");
+            client.read().require(&DocumentKey::main(id)).await?;
+        }
     }
     Ok(())
 }

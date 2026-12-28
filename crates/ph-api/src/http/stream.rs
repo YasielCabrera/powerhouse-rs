@@ -189,7 +189,7 @@ fn run(
     let addressed = client.is_some().then_some(drive.is_some());
     let caller = client.as_ref().map(|client| client.caller(&identity));
     let mut check = Check::new(&api.host, by_host);
-    let mut ctx = api.host.request(identity);
+    let mut ctx = api.host.request(identity).one_request();
     ctx.caller = caller;
     let shutdown = api.host.shutdown.clone();
     async_stream::stream!{

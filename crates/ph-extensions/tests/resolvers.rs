@@ -1,14 +1,18 @@
 //! What the resolvers of a package get, and what they may return.
+use crate::outage::{Fate, Outage};
 use crate::support::{Place, on_each_host, root};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use async_graphql::Variables;
 use futures::StreamExt;
 use ph_api::{Api, ApiBuilder, Host, Identity, Request, RequestContext};
 use ph_extensions::*;
-use ph_sdk::Reactor;
+use ph_sdk::{DocumentKey, Reactor};
+use std::sync::Arc;
 
 on_each_host! {
     a_nested_mutation_field_can_write_and_a_query_cannot,
+    an_error_of_the_code_names_the_write_that_the_store_took,
+    a_failed_call_names_what_an_earlier_call_wrote,
     the_fields_of_one_operation_share_their_context,
     a_result_can_have_promises_methods_and_iterables,
     each_answer_of_a_method_has_its_own_arguments,
@@ -24,6 +28,7 @@ on_each_host! {
 struct Fixture {
     api: Api,
     graph: NodeGraph,
+    store: Arc<Outage>,
 }
 impl Fixture {
     async fn open(place: Place, file: &str, export: &str) -> Result<Self> {
@@ -39,9 +44,11 @@ impl Fixture {
             ..Default::default()
         };
         let graph = NodeGraph::open(entry, options).await?;
-        let host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+        let store = Outage::new();
+        let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+        let host = Host::open(reactor.build()?);
         let api = ApiBuilder::new(host).graph(graph.clone())?.build()?;
-        Ok(Self { api, graph })
+        Ok(Self { api, graph, store })
     }
     async fn answer(&self, query: &str) -> Result<(Value, Vec<String>)> {
         let answer = self.api.execute("", Identity::default(), query).await?;
@@ -94,6 +101,48 @@ async fn a_nested_mutation_field_can_write_and_a_query_cannot(place: Place) -> R
     let query = "{ notes { operation } spread }";
     let expected = json!({"notes":{"operation":"query"},"spread":["read"]});
     assert_eq!(fixture.data(query).await?, expected);
+    fixture.graph.close().await
+}
+
+/// The code of the package does not catch the error of its client.
+async fn an_error_of_the_code_names_the_write_that_the_store_took(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    let query = r#"mutation { notes { create(name: "One") } }"#;
+    fixture.store.judge("CREATE_DOCUMENT", Fate::Last);
+    let answer = fixture.api.execute("", Identity::default(), query).await?;
+    fixture.store.heal();
+    let error = answer.errors.first().context("a write without a store")?;
+    let error = serde_json::to_value(error)?;
+    let extensions = &error["extensions"];
+    assert_eq!(extensions["code"], "WRITE_UNCONFIRMED", "{error}");
+    let job = extensions["jobId"].as_str().context("no job")?;
+    fixture.api.host.reactor.handle(job).await?;
+    fixture.graph.close().await
+}
+
+/// All calls of a resolver belong to one request of the client: a second write
+/// that the store refuses, and a read.
+async fn a_failed_call_names_what_an_earlier_call_wrote(place: Place) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    for (fate, strict) in [(Fate::Refused, true), (Fate::Last, false)] {
+        let query = format!(r#"mutation {{ notes {{ replace(name: "One", strict: {strict}) }} }}"#);
+        fixture.store.judge("SET_GOAL", fate);
+        let answer = fixture.api.execute("", Identity::default(), query.as_str());
+        let answer = answer.await?;
+        fixture.store.heal();
+        let error = answer.errors.first().context("a call without a store")?;
+        let error = serde_json::to_value(error)?;
+        let extensions = &error["extensions"];
+        assert_eq!(extensions["code"], "WRITE_UNCONFIRMED", "{error}");
+        let ids = extensions["documentIds"].as_array();
+        let [id] = &ids.context("no document")?[..] else {
+            anyhow::bail!("{error}")
+        };
+        let id = id.as_str().context("no ID")?;
+        fixture.context().require(&DocumentKey::main(id)).await?;
+        // The store took only one of the two other writes.
+        assert_eq!(extensions["jobId"].is_string(), !strict, "{error}");
+    }
     fixture.graph.close().await
 }
 

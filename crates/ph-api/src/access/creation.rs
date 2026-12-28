@@ -98,8 +98,11 @@ impl RequestContext {
         drafts: &[serde_json::Value],
     ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
         let (handle, children) = self.submit_drafts(parent, changes, drafts).await?;
-        let job = handle.readable().await;
-        let job = job.map_err(|error| Kept::with_lost(error, &handle.id))?;
+        let job = handle.readable().await.map_err(|error| {
+            let ids = children.iter().map(|child| child.key.document_id.clone());
+            let error = Kept::with_created(error, &ids.collect::<Vec<_>>());
+            Kept::with_lost(error, &handle.id)
+        })?;
         job.ensure_applied()?;
         Ok((handle, children))
     }
@@ -198,7 +201,7 @@ impl RequestContext {
         for new in children {
             let child = self.store_creation(new, Some(parent.clone())).await?;
             made.hidden.push(child.clone());
-            let job = creation_job(&child).await?;
+            let job = self.creation_job(&child).await?;
             made.created.push(child.key.document_id.clone());
             job.ensure_applied()?;
         }
@@ -207,6 +210,7 @@ impl RequestContext {
             .await?;
         let reactor = &self.host.reactor;
         let link = reactor.submit_as(parent, changes, admission).await?;
+        self.accepted.job(&link.id);
         // The caller reads the result. Whatever it is, the documents appear now.
         let _ = link.readable().await;
         Ok(link)
@@ -364,7 +368,7 @@ impl RequestContext {
         let host = self.host.clone();
         // Admission and local permission finalization survive loss of the HTTP
         // request. The ID stays hidden from readers until both commits finish.
-        ph_rt::spawn(
+        let stored: Result<WriteHandle> = ph_rt::spawn(
             async move {
                 if restricted {
                     ensure!(
@@ -408,7 +412,18 @@ impl RequestContext {
             .with_current_context(),
         )
         .await
-        .context("creation task interrupted")?
+        .context("creation task interrupted")?;
+        let handle = stored?;
+        self.accepted.job(&handle.id);
+        Ok(handle)
+    }
+    /// The job of a new document that the store has now.
+    pub(crate) async fn creation_job(&self, handle: &WriteHandle) -> Result<ph_reactor::Job> {
+        let job = handle.wait_status(true).await;
+        let job = job.map_err(|error| Kept::with_job(error, &handle.id))?;
+        job.ensure_success()?;
+        self.accepted.document(&handle.key.document_id, &handle.id);
+        Ok(job)
     }
 }
 
@@ -620,13 +635,6 @@ impl Host {
         }
         Ok(())
     }
-}
-/// The job of a new document that the store has now.
-pub(crate) async fn creation_job(handle: &WriteHandle) -> Result<ph_reactor::Job> {
-    let job = handle.wait_status(true).await;
-    let job = job.map_err(|error| Kept::with_job(error, &handle.id))?;
-    job.ensure_success()?;
-    Ok(job)
 }
 fn is_timeout(error: &anyhow::Error) -> bool {
     let fault = error.downcast_ref::<Fault>();

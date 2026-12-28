@@ -11,6 +11,8 @@ mod isolates;
 mod listeners;
 #[cfg(not(windows))]
 mod models;
+#[path = "../../ph-runtime/tests/common/outage.rs"]
+mod outage;
 mod packages;
 mod processors;
 mod resolvers;

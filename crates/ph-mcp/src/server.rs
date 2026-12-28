@@ -4,7 +4,7 @@ use crate::{
     workflows,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ph_api::{Host, Identity};
+use ph_api::{Host, Identity, RequestContext};
 use ph_sdk::{
     Document, DocumentKey, Fault, Filter,
     system_models::{DRIVE, document_drive},
@@ -98,12 +98,12 @@ fn validate(tool: &Tool, args: &Value) -> Result<()> {
 
 /// Like TypeScript, tell only an administrator that a document is missing.
 /// Everybody else cannot tell it from one that they may not read.
-pub(crate) async fn read(ctx: &ph_api::RequestContext, key: &DocumentKey) -> Result<Document> {
+pub(crate) async fn read(ctx: &RequestContext, key: &DocumentKey) -> Result<Document> {
     let document = ctx.require(key).await;
     document.map_err(|error| refused(ctx, key, error))
 }
 pub(crate) fn refused(
-    ctx: &ph_api::RequestContext,
+    ctx: &RequestContext,
     key: &DocumentKey,
     error: anyhow::Error,
 ) -> anyhow::Error {
@@ -201,7 +201,11 @@ impl Tools {
             .find(|t| t.name == name)
             .ok_or_else(|| self.missing(name))?;
         validate(tool, &args)?;
-        let ctx = self.host.request(identity);
+        let ctx = self.host.request(identity).one_request();
+        let answer = self.dispatch(&ctx, name, args).await;
+        answer.map_err(|error| ctx.with_accepted(error))
+    }
+    async fn dispatch(&self, ctx: &RequestContext, name: &str, args: Value) -> Result<Value> {
         ctx.valid()?;
         let result = match name {
             "getDocumentModels" => schema::list(ctx.models()),
@@ -213,7 +217,7 @@ impl Tools {
                 } else {
                     let parent = target(&args)?;
                     let found = ctx.outline(&parent).await;
-                    let found = found.map_err(|error| refused(&ctx, &parent, error))?;
+                    let found = found.map_err(|error| refused(ctx, &parent, error))?;
                     Some(found.header.id)
                 };
                 let types = if drives {
@@ -263,7 +267,7 @@ impl Tools {
                 list
             }
             "getDocument" | "getDrive" => {
-                let doc = read(&ctx, &target(&args)?).await?;
+                let doc = read(ctx, &target(&args)?).await?;
                 let value = views::document(&doc, &args)?;
                 if name == "getDrive" {
                     json!({"drive":value})
@@ -271,22 +275,22 @@ impl Tools {
                     json!({"document":value})
                 }
             }
-            "createDocument" => actions::create(&ctx, &args).await?,
+            "createDocument" => actions::create(ctx, &args).await?,
             "deleteDocument" => {
-                let id = read(&ctx, &target(&args)?).await?.header.id;
+                let id = read(ctx, &target(&args)?).await?.header.id;
                 ctx.delete(vec![id.clone()], false).await?;
                 json!({"documentId":id})
             }
-            "addActions" => actions::add(&ctx, &target(&args)?, &args, &self.options).await?,
-            "addDrive" => drives::add(&ctx, args).await?,
-            "deleteDrive" => drives::delete(&ctx, &args).await?,
+            "addActions" => actions::add(ctx, &target(&args)?, &args, &self.options).await?,
+            "addDrive" => drives::add(ctx, args).await?,
+            "deleteDrive" => drives::delete(ctx, &args).await?,
             "addRemoteDrive" => {
                 let remotes = self.remotes.as_ref().context("no remote drives")?;
-                drives::connect(&ctx, remotes, &args).await?
+                drives::connect(ctx, remotes, &args).await?
             }
             name if workflows::NAMES.contains(&name) => {
                 let workflows = self.workflows.as_ref().context("no workflows")?;
-                workflows.call(&ctx, name, &args).await?
+                workflows.call(ctx, name, &args).await?
             }
             _ => bail!("unknown tool"),
         };
