@@ -1,8 +1,9 @@
 use super::*;
 use futures::StreamExt;
-use ph_reactor::Event;
+use ph_reactor::{Event, Job, JobStatus};
 use ph_sdk::{ChangeFeed, ChangeSearch};
-use tokio::sync::broadcast::error::RecvError;
+use std::time::Duration;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 impl RequestContext {
     /// Open an event-only read subscription for this principal. A package
@@ -20,51 +21,71 @@ impl RequestContext {
     }
 }
 
-/// Another server can run the job, and it tells nobody about a job that waits
-/// or fails. So this looks at the receipt.
-fn job_elsewhere(ctx: RequestContext, id: String) -> Events {
-    const LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+/// A client reads what the job made when its status is final. The status
+/// `WRITE_READY` is not: queries can still have the state before.
+fn is_final(status: JobStatus) -> bool {
+    matches!(status, JobStatus::ReadReady | JobStatus::Failed)
+}
+fn job_change(job: &Job, status: JobStatus) -> Value {
+    json!({"jobId":job.id,"status":status,"error":job.error,"result":job.result})
+}
+/// The status of the job now, and then each later one until the final one.
+/// A caller who may not read the document gets nothing.
+fn job_changes(ctx: RequestContext, job_id: String) -> Events {
+    // Another server can run the job, and it tells nobody about a job that
+    // waits or fails. So this looks at the receipt.
+    const LOOK: Duration = Duration::from_millis(250);
+    // A new document can become readable after the last event of its job.
+    const UNSEEN: Duration = Duration::from_secs(1);
+    let shared = ctx.host.reactor.store().shared().is_some();
+    // Before the job is read, so that no change between both is lost.
+    let mut changes = ctx.host.reactor.subscribe();
     Box::pin(async_stream::try_stream! {
-        let mut last = None;
+        let mut last: Option<JobStatus> = None;
+        let mut change = None;
         loop {
             ctx.valid()?;
-            let job = ctx.view.job(&id).await?;
-            let news = job.filter(|job| ctx.can_read(&job.document_id) && last != Some(job.status));
-            if let Some(job) = news {
-                last = Some(job.status);
-                yield json!({"jobId":id,"status":job.status,"error":job.error,"result":job.result});
-                if job.status.finished() {
-                    // The stream stays open, as without other servers.
-                    std::future::pending::<()>().await;
+            let job = ctx.view.job(&job_id).await?;
+            if let Some(job) = job.filter(|job| ctx.can_read(&job.document_id)) {
+                let status = change.unwrap_or(job.status);
+                // The read can be ahead of the changes that wait here, and a
+                // job that is tried again waits a second time.
+                if last.is_none_or(|last| (last as u8) < status as u8) {
+                    last = Some(status);
+                    yield job_change(&job, status);
+                    if is_final(status) {
+                        break;
+                    }
                 }
             }
-            ph_rt::time::sleep(LOOK).await;
+            if shared {
+                ph_rt::time::sleep(LOOK).await;
+                continue;
+            }
+            let next = next_status(&mut changes, &job_id);
+            change = match last {
+                Some(_) => next.await?,
+                None => ph_rt::time::timeout(UNSEEN, next).await.unwrap_or(Ok(None))?,
+            };
         }
     })
+}
+async fn next_status(changes: &mut Receiver<Event>, job_id: &str) -> Result<Option<JobStatus>> {
+    loop {
+        match changes.recv().await {
+            Ok(Event::Job { id, status, .. }) if id == job_id => return Ok(Some(status)),
+            Ok(_) => {}
+            // The caller keeps the sender alive.
+            Err(RecvError::Closed) => std::future::pending().await,
+            Err(RecvError::Lagged(_)) => return Err(Fault::lagged().into()),
+        }
+    }
 }
 
 pub(super) async fn subscribe(ctx: RequestContext, req: FieldRequest) -> Result<Events> {
     if req.field == "jobChanges" {
         let job_id = id(&req.arguments, &["jobId"])?.to_owned();
-        if ctx.host.reactor.store().shared().is_some() {
-            return Ok(job_elsewhere(ctx, job_id));
-        }
-        let mut rx = ctx.host.reactor.subscribe();
-        return Ok(Box::pin(async_stream::try_stream! {
-            loop {
-                let next = match rx.recv().await {
-                    Ok(event) => event,
-                    Err(RecvError::Closed) => break,
-                    Err(RecvError::Lagged(_)) => Err(Fault::lagged())?,
-                };
-                ctx.valid()?;
-                let Event::Job { id, key, status } = next else { continue };
-                if id != job_id || !ctx.can_read(&key.document_id) { continue }
-                if let Some(job) = ctx.view.job(&id).await? {
-                    yield json!({"jobId":id,"status":status,"error":job.error,"result":job.result});
-                }
-            }
-        }));
+        return Ok(job_changes(ctx, job_id));
     }
     let filter = search(&req.arguments)?;
     let mut changes = ctx.changes(ChangeSearch {
