@@ -92,8 +92,11 @@ pub struct ReplicationBasis {
     pub protocols: Value,
     pub deleted: bool,
     pub members: BTreeSet<String>,
+    /// Empty only for a group that the caller cannot read, or if it is closed.
     pub scopes: BTreeSet<String>,
     pub transferable: bool,
+    /// Another document can change who reads a group, by naming it.
+    pub group: bool,
     /// Nobody knows now who can read it, because it names a closed group. The
     /// other fields say nothing.
     pub closed: bool,
@@ -488,8 +491,12 @@ impl View {
                 ..Default::default()
             }));
         };
+        let group = doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
         if scopes.is_empty() {
-            return Ok(None);
+            return Ok(group.then(|| ReplicationBasis {
+                group,
+                ..Default::default()
+            }));
         }
         let mut members = BTreeSet::new();
         if scopes.contains(ph_wire::DOCUMENT) {
@@ -511,6 +518,7 @@ impl View {
             members,
             transferable: self.transferable(key, &scopes, head).await?,
             scopes,
+            group,
             closed: false,
         }))
     }

@@ -2,7 +2,9 @@
 //! from the committed main branch, never from a caller's filtered projection.
 //! Registration is optional. A local-only Reactor pays no indexing cost.
 mod limited;
-use crate::{DocumentKey, HEAD, MAX_TRIES, PARENTS, Reactor, execution::Head, links, news::Told};
+use crate::{
+    Changed, DocumentKey, HEAD, MAX_TRIES, PARENTS, Reactor, execution::Head, links, news::Told,
+};
 use ph_store::{Commit, Receipt, Store, StoreError, changes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,6 +21,10 @@ const PARTS: [&str; 5] = ["bWFpbg:M", "bWFpbg:N", "bWFpbg:O", "bWFpbg:Y", "bWFpb
 
 /// How often a server asks for the changes of the others while it loads.
 const FOLLOW: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How many documents below a changed one a reader looks at. With more of them
+/// it is as fast to ask about its own documents again.
+const BELOW: usize = 1024;
 
 /// Only a live document on the main branch passes grants on.
 fn is_live(document: &Value) -> bool {
@@ -73,8 +79,9 @@ struct State {
     branched: BTreeSet<String>,
     links: Links,
     pending: BTreeMap<String, usize>,
-    /// Moves with `links` and `pending`. Most commits change neither.
-    version: u64,
+    /// The documents whose `links` or `pending` changed. Most commits change
+    /// neither.
+    changed: Changed,
     /// The revision of the topic up to which this has the commits of every
     /// process. Only with a shared store.
     followed: Option<u64>,
@@ -89,23 +96,27 @@ impl State {
             return;
         }
         let known = self.sources.remove(&key);
+        let document = DocumentKey::from_storage_key(&key);
         if known.is_none() && self.followed.is_some() {
             // Nobody could see it here before, see `ParentIndex::knows`.
-            self.version += 1;
+            match &document {
+                Ok(document) => self.changed.note(&document.document_id),
+                Err(_) => self.changed.doubt(),
+            }
         }
         let old = known.unwrap_or_default();
         if !old.children().eq(next.children()) || (old.id != next.id && !next.targets.is_empty()) {
-            self.version += 1;
             for child in old.children() {
+                self.changed.note(child);
                 self.unlink(child, &old.id);
             }
             for child in next.children() {
+                self.changed.note(child);
                 let parents = self.links.entry(child.clone()).or_default();
                 parents.insert(next.id.clone());
             }
         }
         next.revision = revision;
-        let document = DocumentKey::from_storage_key(&key);
         if let Ok(document) = document
             && document.branch != "main"
         {
@@ -138,7 +149,7 @@ impl State {
                     image.targets.remove(child);
                     self.unlink(child, &image.id);
                 }
-                self.version += 1;
+                self.changed.note(child);
             }
             image.revision = revision;
         }
@@ -161,6 +172,33 @@ impl State {
         }
         // The commits between the two changed nothing here.
         known.is_some_and(|known| self.extend(&step.key, known, from + 1, &step))
+    }
+    /// Whether one of these documents, or an ancestor of it, changed.
+    fn touches(&self, since: u64, rights: &[String], has: &dyn Fn(&str) -> bool) -> bool {
+        let Some(changed) = self.changed.since(since) else {
+            return true;
+        };
+        let mut todo: Vec<_> = changed.chain(rights.iter().map(String::as_str)).collect();
+        let mut done = BTreeSet::new();
+        let mut below = 0;
+        while let Some(next) = todo.pop() {
+            if !done.insert(next) {
+                continue;
+            }
+            if has(next) {
+                return true;
+            }
+            let key = DocumentKey::main(next).storage_key();
+            let children = self.sources.get(&key).map(|image| image.children());
+            for child in children.into_iter().flatten() {
+                below += 1;
+                if below > BELOW {
+                    return true;
+                }
+                todo.push(child);
+            }
+        }
+        false
     }
     fn blocked(&self, id: &str) -> bool {
         if self.pending.is_empty() {
@@ -197,7 +235,7 @@ impl ParentIndex {
     fn release(&self, touched: &BTreeSet<String>) -> ph_store::Result<()> {
         let mut state = self.edit()?;
         for child in touched {
-            state.version += 1;
+            state.changed.note(child);
             if let Some(count) = state.pending.get_mut(child) {
                 *count -= 1;
                 if *count == 0 {
@@ -212,7 +250,21 @@ impl ParentIndex {
         if let Some(limited) = &self.1 {
             return Ok(limited.version()?);
         }
-        Ok(self.0.read().map_err(|_| unavailable())?.version)
+        Ok(self.0.read().map_err(|_| unavailable())?.changed.now())
+    }
+    /// Whether a decision about one of these documents can have changed since
+    /// this version. `rights` are the documents whose own rights changed.
+    pub fn touches(
+        &self,
+        since: u64,
+        rights: &[String],
+        has: &dyn Fn(&str) -> bool,
+    ) -> anyhow::Result<bool> {
+        if let Some(limited) = &self.1 {
+            return Ok(limited.touches(since, rights, has)?);
+        }
+        let state = self.0.read().map_err(|_| unavailable())?;
+        Ok(state.touches(since, rights, has))
     }
     /// Decisions fail closed for a target or ancestor changing parents until
     /// storage reports whether its transaction was durable.
@@ -372,7 +424,7 @@ impl Reactor {
                 let mut next = std::mem::take(&mut *next.edit()?);
                 let mut state = index.edit()?;
                 next.pending = std::mem::take(&mut state.pending);
-                next.version = state.version + 1;
+                next.changed.doubt_at(state.changed.now() + 1);
                 *state = next;
                 return Ok(());
             }
@@ -612,7 +664,7 @@ impl Reactor {
                     }
                 }
                 for child in &touched {
-                    state.version += 1;
+                    state.changed.note(child);
                     *state.pending.entry(child.clone()).or_default() += 1;
                 }
                 touched

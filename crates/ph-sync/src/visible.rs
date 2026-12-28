@@ -1,8 +1,9 @@
 //! The documents that a channel exchanges. Finding them reads every document
 //! of the collection, so a channel keeps the answer together with all that it
 //! depends on. Anything uncertain finds them again.
-use crate::{Channel, Role, STATE, SyncManager, VISIBLE};
+use crate::{AccessVersion, Channel, Role, STATE, SyncManager, VISIBLE};
 use anyhow::{Context, Result};
+use ph_reactor::Looked;
 use ph_rt::time::Instant;
 use ph_store::Commit;
 use ph_wire::Manifest;
@@ -26,17 +27,34 @@ struct Stored {
 /// Everything that decides which documents a channel exchanges, apart from
 /// its filter and its owner, whose change clears it. Read it before the
 /// documents.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Basis {
-    /// The last event that can change the answer, see `Reactor::structure`.
-    structure: u64,
+    /// The end of the log and the last event that can change any answer, see
+    /// `Reactor::structure`.
+    structure: Looked,
     /// A group can change what another document accepts without an event.
     rebuilds: u64,
     /// The rules of the host, including the parents that pass on a grant.
-    access: u64,
+    access: AccessVersion,
     peer: Option<Manifest>,
     refused: BTreeSet<String>,
     rejected: BTreeSet<String>,
+}
+
+/// Where the search for the documents of a channel led.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Walk {
+    /// The documents that it asked for and that the channel does not exchange.
+    pub others: BTreeSet<String>,
+    /// It met a group, or a document whose group nobody can decide about now.
+    /// Any document can change who reads a group, by naming it.
+    pub groups: bool,
+}
+
+/// What the last exchange found out, for as long as nothing changes it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Memo {
+    pub documents: Option<(Basis, Arc<Walk>)>,
 }
 
 /// What this process knows about the stored state of a channel.
@@ -44,7 +62,7 @@ pub(crate) struct Known {
     revision: u64,
     set: String,
     visible: Arc<Visible>,
-    basis: Option<Basis>,
+    memo: Memo,
     last_exchange_at: Option<i64>,
     used: Instant,
 }
@@ -78,8 +96,8 @@ impl Channel {
 impl SyncManager {
     pub(crate) async fn basis(&self, ch: &Channel) -> Result<Option<Basis>> {
         let access = match ch.role {
-            Role::Serve => self.access.version(),
-            Role::Request => Some(0),
+            Role::Serve => self.access.versions(),
+            Role::Request => Some(AccessVersion::default()),
         };
         // A member can have lost its rights in a group that nobody confirms.
         let Some(access) = access.filter(|_| self.reactor.groups_are_fresh()) else {
@@ -94,6 +112,24 @@ impl SyncManager {
             refused: ch.refused.clone(),
             rejected: rejected.cloned().collect(),
         }))
+    }
+    /// Whether the documents of the channel are still the same at this basis.
+    pub(crate) fn holds(&self, ch: &Channel, now: &Basis) -> bool {
+        let Some((then, walk)) = &ch.memo.documents else {
+            return false;
+        };
+        // The search saw everything up to there.
+        let through = then.structure.through;
+        let same = then.rebuilds == now.rebuilds
+            && then.peer == now.peer
+            && then.refused == now.refused
+            && then.rejected == now.rejected;
+        if walk.groups {
+            return same && now.structure.changed <= through && then.access == now.access;
+        }
+        let has = |id: &str| ch.visible.contains_key(id) || walk.others.contains(id);
+        same && !self.reactor.restructured(through, has)
+            && (then.access == now.access || !self.access.changed(then.access, &has))
     }
     /// Add the documents to a channel that was read from the store. False if
     /// another process changed them meanwhile.
@@ -110,7 +146,7 @@ impl SyncManager {
             if let Some(known) = known.channels.get(&key).filter(|known| known.set == set) {
                 ch.visible = known.visible.clone();
                 if known.revision == ch.revision {
-                    ch.basis = known.basis.clone();
+                    ch.memo = known.memo.clone();
                     ch.last_exchange_at = ch.last_exchange_at.max(known.last_exchange_at);
                 }
                 return Ok(true);
@@ -157,7 +193,7 @@ impl SyncManager {
                 revision: ch.revision,
                 set: set.clone(),
                 visible: ch.visible.clone(),
-                basis: ch.basis.clone(),
+                memo: ch.memo.clone(),
                 last_exchange_at: ch.last_exchange_at,
                 used: now,
             };
@@ -184,7 +220,7 @@ mod tests {
                 revision: 1,
                 set: "set".into(),
                 visible: Arc::default(),
-                basis: None,
+                memo: Memo::default(),
                 last_exchange_at: None,
                 used: at,
             };

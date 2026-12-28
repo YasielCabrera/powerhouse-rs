@@ -2,7 +2,7 @@ use crate::{
     Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch, VISIBLE,
     quarantine::{Quarantine, Rejection},
     unconfirmed::Unconfirmed,
-    visible::{Basis, Visible},
+    visible::{Memo, Visible},
 };
 use anyhow::{Context, Result, ensure};
 use ph_store::{Commit, Entry};
@@ -166,7 +166,7 @@ pub struct Channel {
     #[serde(skip)]
     pub(crate) set_changed: bool,
     #[serde(skip)]
-    pub(crate) basis: Option<Basis>,
+    pub(crate) memo: Memo,
     #[serde(default)]
     pub(crate) refused: BTreeSet<String>,
     /// Documents whose received rows wait for a retry.
@@ -324,7 +324,7 @@ impl Channel {
             visible: Arc::default(),
             set: None,
             set_changed: false,
-            basis: None,
+            memo: Memo::default(),
             holds: BTreeMap::new(),
             dead_letters: vec![],
             tracked_letters: Default::default(),

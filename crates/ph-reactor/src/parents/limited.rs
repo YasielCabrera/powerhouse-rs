@@ -7,7 +7,7 @@
 //! [`Reactor::access_cache`]: crate::Reactor::access_cache
 use super::{Links, unavailable};
 use crate::{
-    DocumentKey, HEAD, LastUsed,
+    Changed, DocumentKey, HEAD, LastUsed,
     links::{INCOMING, Incoming},
 };
 use ph_store::{AtOnce, Commit, Result, Store, StoreError};
@@ -60,7 +60,17 @@ struct State {
     pending: BTreeMap<String, usize>,
     /// The documents that a commit deletes, brings back or replays now.
     changing: BTreeMap<String, usize>,
-    version: u64,
+    /// The documents whose parents changed.
+    changed: Changed,
+}
+impl State {
+    fn moved(&mut self, children: &BTreeSet<String>, changing: &BTreeSet<String>) {
+        children.iter().for_each(|id| self.changed.note(id));
+        if !changing.is_empty() {
+            // Each of their children, which this does not know.
+            self.changed.doubt();
+        }
+    }
 }
 pub(super) struct Limited {
     store: Arc<dyn Store>,
@@ -104,7 +114,7 @@ impl Limited {
                 parents: LastUsed::new(limit),
                 pending: BTreeMap::new(),
                 changing: BTreeMap::new(),
-                version: 0,
+                changed: Changed::default(),
             }),
         }
     }
@@ -116,14 +126,34 @@ impl Limited {
         store.ok_or_else(|| StoreError::Backend("the store does not answer at once".into()))
     }
     pub fn version(&self) -> Result<u64> {
-        Ok(self.state()?.version)
+        Ok(self.state()?.changed.now())
+    }
+    /// See `ParentIndex::touches`. This does not know the children of a document,
+    /// so one that can have some counts as a change of all documents.
+    pub fn touches(
+        &self,
+        since: u64,
+        rights: &[String],
+        has: &dyn Fn(&str) -> bool,
+    ) -> Result<bool> {
+        let mut state = self.state()?;
+        let Some(changed) = state.changed.since(since) else {
+            return Ok(true);
+        };
+        let changed: Vec<_> = changed.map(str::to_owned).collect();
+        for id in changed.iter().chain(rights) {
+            if has(id) || self.parent(&mut state, id)?.linked {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     /// Forget everything, for example after an outage of the store.
     pub fn clear(&self) -> Result<()> {
         let mut state = self.state()?;
         state.named.clear();
         state.parents.clear();
-        state.version += 1;
+        state.changed.doubt();
         Ok(())
     }
     /// The parents of a document and of each of its ancestors. `None` while a
@@ -206,20 +236,19 @@ impl Limited {
         }
         let mut live = BTreeSet::new();
         for id in named {
-            let known = state.parents.get(&id).copied();
-            let parent = match known {
-                Some(parent) => parent,
-                None => {
-                    let parent = self.read(&id)?;
-                    state.parents.insert(&id, parent, 1);
-                    parent
-                }
-            };
-            if parent.live {
+            if self.parent(state, &id)?.live {
                 live.insert(id);
             }
         }
         Ok(Some(live))
+    }
+    fn parent(&self, state: &mut State, id: &str) -> Result<Parent> {
+        if let Some(known) = state.parents.get(id) {
+            return Ok(*known);
+        }
+        let parent = self.read(id)?;
+        state.parents.insert(id, parent, 1);
+        Ok(parent)
     }
     fn read(&self, id: &str) -> Result<Parent> {
         let key = DocumentKey::main(id).storage_key();
@@ -291,9 +320,7 @@ impl Limited {
         }
         count(&mut state.pending, &children);
         count(&mut state.changing, &changing);
-        if !children.is_empty() || !changing.is_empty() {
-            state.version += 1;
-        }
+        state.moved(&children, &changing);
         Ok(Marked {
             children,
             parents,
@@ -315,9 +342,7 @@ impl Limited {
         }
         uncount(&mut state.pending, &marked.children);
         uncount(&mut state.changing, &marked.changing);
-        if !marked.children.is_empty() || !marked.changing.is_empty() {
-            state.version += 1;
-        }
+        state.moved(&marked.children, &marked.changing);
         Ok(())
     }
 }
