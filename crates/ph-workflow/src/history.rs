@@ -340,10 +340,15 @@ impl Job {
         known.record(&mut progress["run"]["waiting"]);
         if let Some(samples) = progress.get_mut("samples") {
             // They can have documents, and only a step that still runs reads them.
-            *samples = match goes_on {
+            let copy = match goes_on {
                 true => known.value(samples),
                 false => Value::Null,
             };
+            // A state has `auth`, and its other fields can be sensitive, too.
+            if real && self.state.is_null() && copy != *samples {
+                keeper.put(&mut rows, format!("{id}/samples"), samples)?;
+            }
+            *samples = copy;
         }
         if let Some(resume) = &self.entry.resume {
             let copy = known.value(resume);

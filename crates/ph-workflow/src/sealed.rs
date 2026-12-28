@@ -296,6 +296,9 @@ impl Journal {
             let id = self.answer.as_deref().unwrap_or_default();
             real(resume, kept.remove(&format!("resume/{id}")), what);
         }
+        if let Some(samples) = kept.remove("samples") {
+            self.samples = samples;
+        }
         if let (Some(tested), Some(samples)) = (&run.test_step, self.samples.as_object_mut()) {
             // The tests of other steps keep only the copy without secrets.
             for (key, sample) in samples {
