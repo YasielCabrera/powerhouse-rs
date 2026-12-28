@@ -1121,7 +1121,7 @@ No request failed, and no subscriber missed a change. In the second half of the 
 - **A replica that opens** gets the whole history of its drive. 100 clients that open 50 documents each at the same moment wait 4 to 5 seconds.
 - **Memory** follows the number of connections and of requests at the same time, and the documents in use. See the next section.
 
-The server writes the time of the last exchange of an idle client once per minute. After a restart, the inspector and `disclose` can show a time that is up to one minute old.
+The server writes the time of the last exchange of an idle client once per minute, and so does a server that follows another one. After a restart, the inspector and `disclose` can show a time that is up to one minute old.
 
 **What was not tested:** a run of 24 hours with this version, more than 100 clients at once, documents with a large state, packages with their own code, S3, a slow network, several servers behind a balancer, and other systems than Linux x64.
 

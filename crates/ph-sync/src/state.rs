@@ -572,6 +572,7 @@ impl SyncManager {
         let commit = self.reactor.store().commit(batch);
         self.tally.watch(commit).await?;
         self.forget(&key);
+        self.end_session(id);
         self.tally.removed(&key);
         Ok(())
     }

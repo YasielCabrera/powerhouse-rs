@@ -8,7 +8,8 @@ use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::protocols;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use serde_json::Value;
+use std::{sync::PoisonError, time::Duration};
 
 #[async_trait]
 pub trait Transport: Send + Sync {
@@ -123,6 +124,28 @@ impl Exchange {
     }
 }
 
+/// What both peers announced in the last exchange, if it succeeded. The next one
+/// goes on without another touch, as in TypeScript.
+#[derive(Clone)]
+pub(crate) struct Session {
+    announced: Option<String>,
+    /// The revision that the peer holds of this side. It stays behind when the
+    /// clock here was ahead at an earlier start.
+    held: Option<String>,
+}
+
+/// What the store has of a channel. Another save moves its revision.
+struct Stored {
+    revision: u64,
+    state: Value,
+}
+impl Stored {
+    fn of(ch: &mut Channel) -> Self {
+        let (revision, state) = (ch.revision, ch.lasting());
+        Self { revision, state }
+    }
+}
+
 const TOO_LARGE: &str = "GraphQL HTTP 413";
 
 /// The peer will refuse these operations each time. Other errors, such as an
@@ -145,6 +168,11 @@ fn is_refusal(error: &anyhow::Error) -> bool {
     ]
     .iter()
     .any(|reason| message.contains(reason))
+}
+
+/// TypeScript finds the error by the same text.
+fn is_unknown_channel(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("Channel not found")
 }
 
 /// How long a peer can take to apply what it received, before the channel looks
@@ -433,6 +461,24 @@ impl SyncManager {
             .await
     }
 
+    pub(crate) fn end_session(&self, id: &str) -> Option<Session> {
+        let sessions = self.sessions.lock();
+        let mut sessions = sessions.unwrap_or_else(PoisonError::into_inner);
+        sessions.remove(id)
+    }
+    fn keep_session(&self, id: &str, announced: Option<String>, held: Option<String>) {
+        let sessions = self.sessions.lock();
+        let mut sessions = sessions.unwrap_or_else(PoisonError::into_inner);
+        sessions.insert(id.to_owned(), Session { announced, held });
+    }
+    /// Save the channel if anything changed.
+    async fn keep(&self, ch: &mut Channel, stored: &mut Stored) -> Result<()> {
+        let known = (stored.revision == ch.revision).then_some(&stored.state);
+        self.save_request(ch, known).await?;
+        *stored = Stored::of(ch);
+        Ok(())
+    }
+
     async fn exchange(
         &self,
         remote: &Remote,
@@ -443,16 +489,25 @@ impl SyncManager {
     ) -> Result<Exchange> {
         let _guard = self.lock(&Role::Request.key(&remote.id)).await;
         let mut ch = self.register_unlocked(remote, transport.source()).await?;
+        let mut stored = Stored::of(&mut ch);
         let started = Instant::now();
         self.settle(&mut ch, false).await?;
+        // An error below leaves no session, so the next exchange begins with a
+        // touch.
+        let mut session = self.end_session(&remote.id).filter(|_| !restored);
         // Usually the revision of the held manifest. A server with a slow clock
         // announces an older one, which the channel ignores.
-        let mut announced = self.handshake(&mut ch, remote, transport, restored).await?;
+        let mut announced = match &session {
+            Some(session) => session.announced.clone(),
+            None => {
+                let announced = self.handshake(&mut ch, remote, transport, restored).await?;
+                stored = Stored::of(&mut ch);
+                announced
+            }
+        };
         ch.offer_due()?;
         ch.drop_stale_refusals();
-        // The revision that the peer holds of this side. It stays behind when
-        // the clock here was ahead at an earlier start.
-        let mut held: Option<String> = None;
+        let mut held = session.as_ref().and_then(|session| session.held.clone());
         let mut result = Exchange::default();
         let mut awaiting = 0;
         let (mut idle, mut rounds) = (0, 0);
@@ -469,9 +524,10 @@ impl SyncManager {
             let waits = awaiting > ch.progress.acknowledged;
             if heard && !waits && budget.spent() {
                 result.note_change(&mut ch)?;
-                self.save(&mut ch, Commit::default()).await?;
+                self.keep(&mut ch, &mut stored).await?;
                 result.paused = true;
                 result.describe(&ch);
+                self.keep_session(&remote.id, announced, held);
                 return Ok(result);
             }
             let poll = Poll {
@@ -487,7 +543,16 @@ impl SyncManager {
                         .collect(),
                 ),
             };
-            let page = transport.poll(poll).await?;
+            let page = match transport.poll(poll).await {
+                // The server removed the channel while nobody used it.
+                Err(error) if session.take().is_some() && is_unknown_channel(&error) => {
+                    announced = self.handshake(&mut ch, remote, transport, false).await?;
+                    held = None;
+                    continue;
+                }
+                page => page?,
+            };
+            session = None;
             result.polls += 1;
             budget.item();
             let current = page.peer_manifest_revision.as_deref() == Some(&self.manifest().revision);
@@ -554,7 +619,7 @@ impl SyncManager {
                 result.duplicates += receipt.duplicates;
             }
             if page.has_more {
-                self.save(&mut ch, Commit::default()).await?;
+                self.keep(&mut ch, &mut stored).await?;
                 if count == 0 {
                     delay(15).await;
                 }
@@ -569,12 +634,12 @@ impl SyncManager {
                     self.reject_letter(&mut ch, letter, Cause::Unconfirmed, false)
                         .await?;
                 }
-                self.save(&mut ch, Commit::default()).await?;
+                self.keep(&mut ch, &mut stored).await?;
                 awaiting = 0;
                 continue;
             }
             if awaiting > ch.progress.acknowledged {
-                self.save(&mut ch, Commit::default()).await?;
+                self.keep(&mut ch, &mut stored).await?;
                 if before == ch.progress.acknowledged && count == 0 {
                     idle += 1;
                     delay((10 << idle.min(4)).min(160)).await;
@@ -583,7 +648,7 @@ impl SyncManager {
             }
             idle = 0;
             let (envelopes, more) = self.outgoing(&mut ch).await?;
-            self.save(&mut ch, Commit::default()).await?;
+            self.keep(&mut ch, &mut stored).await?;
             if !envelopes.is_empty() {
                 ensure!(
                     ch.peer
@@ -652,8 +717,9 @@ impl SyncManager {
             }
             ch.settle_offers();
             result.note_change(&mut ch)?;
-            self.save(&mut ch, Commit::default()).await?;
+            self.keep(&mut ch, &mut stored).await?;
             result.describe(&ch);
+            self.keep_session(&remote.id, announced, held);
             return Ok(result);
         }
     }
