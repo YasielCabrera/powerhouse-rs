@@ -176,6 +176,16 @@ pub(crate) struct Editors {
     folder: PathBuf,
 }
 impl Editors {
+    /// A package with an editor for this type, for a window without a display.
+    #[cfg(test)]
+    pub(crate) fn add_for_test(&mut self, ty: &str) {
+        let source = Source {
+            id: "test".into(),
+            label: "Test".into(),
+            script: "0".into(),
+        };
+        self.sources.insert(ty.into(), vec![source]);
+    }
     /// WebView2 writes to FOLDER, an absolute path. Its own choice is a folder
     /// next to the program, where a user of an app for all users cannot write.
     /// Otherwise, that folder also stays there after a removal of the app.

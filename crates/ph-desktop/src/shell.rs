@@ -637,6 +637,7 @@ fn rows(ui: &mut Ui, count: usize, height: f32, line: f32, mut add: impl FnMut(&
 }
 impl Shell {
     fn window(&mut self, ui: &mut Ui) {
+        self.web.rect = None;
         self.missing_banner(ui);
         self.connection_banner(ui.ctx());
         self.rail(ui);
@@ -703,7 +704,6 @@ impl Shell {
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.updates();
-        self.web.rect = None;
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
         let dropped = ctx.input(|i| {

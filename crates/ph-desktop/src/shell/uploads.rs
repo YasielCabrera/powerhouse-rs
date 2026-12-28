@@ -20,6 +20,23 @@ pub(super) struct List {
     asks: Option<u64>,
 }
 impl List {
+    /// The list in the corner of the window. A web view gets shorter by it, so
+    /// beside one it takes at most about a third of the window.
+    fn place(&self, window: Rect, heights: &[f32], web: bool) -> Rect {
+        let most = if web {
+            window.height() / 3. - 74.
+        } else {
+            MOST
+        };
+        let room = (window.height() - 2. * SPACE - 74.).min(most);
+        let body = match self.collapsed {
+            true => 0.,
+            false => SPACE + all(heights).min(room.clamp(0., MOST)),
+        };
+        let size = vec2(WIDTH, 24. + body + 34.);
+        let corner = window.right_bottom() - vec2(SPACE, SPACE);
+        Rect::from_min_max(corner - size, corner)
+    }
     /// Whether the question about a file is in front of the page.
     pub(super) fn asks(&self) -> bool {
         self.asks.is_some()
@@ -51,6 +68,10 @@ fn height(ui: &Ui, upload: &Upload) -> f32 {
         _ => 0.,
     };
     76. + more
+}
+/// The height of the files, with the space between and around them.
+fn all(heights: &[f32]) -> f32 {
+    heights.iter().map(|height| height + SPACE).sum::<f32>() - SPACE + 16.
 }
 /// A small text that works as a button.
 fn link(ui: &mut Ui, right: Pos2, id: Id, name: &str) -> bool {
@@ -128,24 +149,27 @@ impl Shell {
         }
         self.exists(ctx, &uploads);
     }
+    /// The part of the window above the list, for a web view. That covers
+    /// everything that egui draws.
+    pub(super) fn above_uploads(&self, ui: &Ui) -> Option<f32> {
+        let drive = self.target()?;
+        let own = self.uploads.iter().filter(|upload| upload.drive == *drive);
+        let heights: Vec<_> = own.map(|upload| height(ui, upload)).collect();
+        let place = self.list.place(ui.ctx().content_rect(), &heights, true);
+        (!heights.is_empty()).then(|| place.top() - SPACE)
+    }
     fn files(&mut self, ctx: &Context, drive: &DocumentKey, uploads: &[Arc<Upload>]) {
         let t = Tokens::in_mode(ctx.theme() == Theme::Dark);
         let window = ctx.content_rect();
+        let web = self.web.rect.is_some();
         let area = Area::new(Id::unique("uploads")).order(Order::Foreground);
         let heights =
             |ui: &Ui| -> Vec<f32> { uploads.iter().map(|upload| height(ui, upload)).collect() };
         // The height is known before the list, so that it never jumps.
         let shown = area.fixed_pos(window.min).show(ctx, |ui| {
             let heights = heights(ui);
-            let all = heights.iter().map(|height| height + SPACE).sum::<f32>() - SPACE + 16.;
-            let room = (window.height() - 2. * SPACE - 74.).clamp(0., MOST);
-            let body = match self.list.collapsed {
-                true => 0.,
-                false => SPACE + all.min(room),
-            };
-            let size = vec2(WIDTH, 24. + body + 34.);
-            let corner = window.right_bottom() - vec2(SPACE, SPACE);
-            let rect = Rect::from_min_max(corner - size, corner);
+            let all = all(&heights);
+            let rect = self.list.place(window, &heights, web);
             ui.allocate_rect(rect, Sense::click_and_drag());
             shadows(ui.painter(), rect, 6., CHARCOAL);
             let edge = Stroke::new(1., t.border);

@@ -166,15 +166,19 @@ impl Shell {
     /// An editor of a package draws its whole page itself, as in Connect.
     fn web_page(&mut self, ui: &mut Ui) {
         let mut rect = ui.available_rect_before_wrap();
+        let mut end = self.above_uploads(ui);
         if self.errors.is_some()
             || self.outdated().is_some()
             || !self.told.is_empty()
             || self.slow_jobs().next().is_some()
         {
             match above_toast(ui.ctx(), Id::unique("notices")) {
-                Some(y) => rect.max.y = rect.max.y.min(y).max(rect.min.y + 20.),
+                Some(y) => end = Some(end.map_or(y, |end| end.min(y))),
                 None => ui.ctx().request_repaint(),
             }
+        }
+        if let Some(y) = end {
+            rect.max.y = rect.max.y.min(y).max(rect.min.y + 20.);
         }
         self.web.rect = Some(rect);
         ui.allocate_space(rect.size().max(vec2(1., 1.)));
