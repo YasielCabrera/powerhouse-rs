@@ -522,7 +522,7 @@ pub struct Access {
     /// Exact paths that need no token then.
     pub require_authenticated_caller_exempt_paths: Vec<String>,
     /// The `did:key` of each server whose purge messages this one follows. A
-    /// purge cannot be undone.
+    /// purge cannot be undone. The apps of people need no such list.
     pub purge_authorities: Vec<String>,
     /// `OPEN` checks nobody, `ADMIN_ONLY` accepts the administrators, and
     /// `DOCUMENT_PERMISSIONS` follows the grants of each document.
