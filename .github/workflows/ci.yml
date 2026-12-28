@@ -153,6 +153,7 @@ jobs:
       peers: ${{ steps.changes.outputs.peers }}
       stores: ${{ steps.changes.outputs.stores }}
       databases: ${{ steps.changes.outputs.databases }}
+      instances: ${{ steps.changes.outputs.instances }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -165,10 +166,11 @@ jobs:
           CHECKS: ^(\.github/(workflows/ci\.yml$|actions/setup/)|scripts/verify\.mjs$|Cargo\.(lock|toml)$|package-lock\.json$)
           PEERS: ^(crates/ph-(wire|model|drive|sync|sync-graphql|signing|identity|policy|history|reactor|api)/|contracts/|interop/)
           STORES: ^crates/ph-(store|store-pg|runtime)/
-          DATABASES: ^crates/ph-(store|store-pg|runtime|extensions|switchboard)/
+          DATABASES: ^crates/ph-(store|store-pg|runtime|extensions|switchboard|policy|api|secrets|packages|processors)/
+          INSTANCES: ^crates/ph-(identity|reactor|workflow)/
         run: |
           git diff --name-only --no-renames HEAD^1 HEAD > files
-          for name in peers stores databases; do
+          for name in peers stores databases instances; do
             paths="${name^^}"
             if grep -qE -e "$CHECKS" -e "${!paths}" files; then found=true; else found=false; fi
             echo "$name=$found" | tee -a "$GITHUB_OUTPUT"
@@ -194,14 +196,15 @@ jobs:
   postgres:
     name: PostgreSQL (${{ matrix.part }})
     needs: changes
-    if: ${{ needs.changes.outputs.databases == 'true' }}
+    if: ${{ needs.changes.outputs.databases == 'true' || needs.changes.outputs.instances == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Every change that needs `stores` also needs `databases`.
-        part: ${{ fromJSON(needs.changes.outputs.stores == 'true' && '["stores", "databases"]' || '["databases"]') }}
+        # Every change that needs `stores` also needs `databases`, which has the
+        # tests of `instances`.
+        part: ${{ fromJSON(needs.changes.outputs.stores == 'true' && '["stores", "databases"]' || needs.changes.outputs.databases == 'true' && '["databases"]' || '["instances"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
