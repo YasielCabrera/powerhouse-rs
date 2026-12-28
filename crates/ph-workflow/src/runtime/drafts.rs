@@ -513,7 +513,9 @@ impl RuntimeGraph {
             return Ok(Ok(json!({"sample":sample,"testedAt":at,"runId":run})));
         }
         let (piece, name) = block;
-        let config = trigger.map(|t| &t.config);
+        let config = trigger
+            .map(|t| &t.config)
+            .or_else(|| found.map(|s| &s.config));
         Ok(Err(
             json!({"pieceName":piece,"pieceVersion":version,"name":name,"kind":kind,"config":config}),
         ))

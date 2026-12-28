@@ -1,8 +1,9 @@
 // What the TypeScript workflow editor reads from a Rust server: the form of
 // each core block and of the published HTTP piece, and the catalog of pieces.
-// `--record` writes the descriptors of the core blocks, which TypeScript
-// declares in code. Without it, the script checks that TypeScript still exports
-// the same. PH_TS_SOURCE names a TypeScript checkout. It needs no build.
+// `--record` writes the descriptors of the core blocks and the outputs of the
+// Reactor blocks, which TypeScript declares in code. Without it, the script
+// checks that TypeScript still exports the same. PH_TS_SOURCE names a
+// TypeScript checkout. It needs no build.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -62,10 +63,7 @@ const reference = await load(
       runtime + "reactor/local-catalog.ts",
     ),
     from("indexPieces, searchIndex", runtime + "reactor/block-search.ts"),
-    from(
-      "fromOutputSchema, fromSample, scheduleTriggerTree, webhookTriggerTree",
-      runtime + "reactor/output-tree.ts",
-    ),
+    `export * from ${JSON.stringify(resolve(source, "packages", runtime, "reactor/output-tree.ts"))};`,
     from(
       "createRuntimeClient",
       "workflow/editors/workflow-editor/runtime-client.ts",
@@ -81,20 +79,46 @@ const core = json(
     reference.builtinPiece(reference.CORE_PIECE_NAME),
   ),
 );
-const recorded = new URL(
-  "../crates/ph-workflow/schema/core-blocks.json",
-  import.meta.url,
-);
-if (process.argv.includes("--record")) {
-  const text = await format(JSON.stringify(core), { parser: "json" });
-  writeFileSync(recorded, text);
-  process.exit(0);
+// The outputs of the Reactor piece, without the fields of a model.
+const written = reference.documentReferenceTree();
+const life = reference.lifecycleTriggerTree();
+const outputs = json({
+  action: {
+    "document-create": written,
+    "document-dispatch": written,
+    "document-get": reference.documentTree([]),
+    "document-find": reference.documentFindTree(),
+    "document-schema": reference.documentSchemaTree(),
+    "document-types": reference.documentTypesTree(),
+  },
+  trigger: {
+    "document-event": reference.documentEventTree([]),
+    "document-created": life,
+    "document-deleted": life,
+  },
+});
+const record = process.argv.includes("--record");
+for (const [name, value] of Object.entries({
+  "core-blocks": core,
+  "reactor-outputs": outputs,
+})) {
+  const file = new URL(
+    `../crates/ph-workflow/schema/${name}.json`,
+    import.meta.url,
+  );
+  if (record)
+    writeFileSync(
+      file,
+      await format(JSON.stringify(value), { parser: "json" }),
+    );
+  else
+    assert.deepEqual(
+      JSON.parse(readFileSync(file, "utf8")),
+      value,
+      `TypeScript changed its ${name}. Run this script with --record`,
+    );
 }
-assert.deepEqual(
-  JSON.parse(readFileSync(recorded, "utf8")),
-  core,
-  "TypeScript changed its core blocks. Run this script with --record",
-);
+if (record) process.exit(0);
 console.log(
   `PASS the recorded core piece has the ${core.actions.length} actions and ${core.triggers.length} triggers of TypeScript`,
 );
@@ -465,6 +489,18 @@ try {
     for (const kind of ["action", "trigger"])
       for (const block of descriptor[kind + "s"]) {
         const { outputSchema, sampleData } = block;
+        const known =
+          origin.packageName === "@powerhousedao/piece-reactor" &&
+          outputs[kind][block.name];
+        if (known) {
+          assert.deepEqual(
+            await tree(origin.packageName, origin.version, kind, block.name),
+            { source: "static", nodes: known },
+            block.name,
+          );
+          trees++;
+          continue;
+        }
         const fields = outputSchema?.fields?.length > 0;
         const nodes = fields
           ? reference.fromOutputSchema(outputSchema)

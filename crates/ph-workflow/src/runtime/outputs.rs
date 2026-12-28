@@ -19,6 +19,12 @@ static CORE: LazyLock<Value> = LazyLock::new(|| {
     let text = include_str!("../../schema/core-outputs.json");
     serde_json::from_str(text).expect("valid outputs of the core blocks")
 });
+/// What the blocks of the Reactor give, by the kind and the name of the block.
+/// `interop/block-forms.mjs` takes it from TypeScript.
+static REACTOR: LazyLock<Value> = LazyLock::new(|| {
+    let text = include_str!("../../schema/reactor-outputs.json");
+    serde_json::from_str(text).expect("valid outputs of the Reactor blocks")
+});
 fn tree(source: &str, nodes: impl Into<Value>) -> Value {
     json!({"source":source,"nodes":nodes.into()})
 }
@@ -27,6 +33,21 @@ pub(super) fn core(name: &str) -> Value {
         Value::Null => tree("none", json!([])),
         nodes => tree("static", nodes.clone()),
     }
+}
+/// The output of a block of the Reactor. `fields` are the ones that its model
+/// adds: to the state of the document that it reads, or to the input of the
+/// action that starts it.
+pub(super) fn reactor(kind: &str, name: &str, fields: Vec<Value>) -> Option<Value> {
+    let mut nodes = REACTOR.get(kind)?.get(name)?.clone();
+    if fields.is_empty() {
+        return Some(tree("static", nodes));
+    }
+    let place = match name {
+        "document-get" => "/1/children/0",
+        _ => "/4/children/1",
+    };
+    nodes.pointer_mut(place)?["children"] = json!(fields);
+    Some(tree("schema", nodes))
 }
 /// The shape that the author of a piece wrote, or else the one of the sample.
 pub(super) fn of_piece(block: &Value) -> Value {
@@ -42,10 +63,23 @@ pub(super) fn of_piece(block: &Value) -> Value {
 }
 /// The fields of the type for the global state of a model.
 pub(crate) fn state_fields(schema: &str, model: &str) -> Vec<Value> {
-    let plain = |name: &str| {
-        let name = name.chars().filter(char::is_ascii_alphanumeric);
-        name.collect::<String>().to_ascii_lowercase()
-    };
+    let model = plain(model);
+    fields_from(
+        schema,
+        &[format!("{model}state"), format!("{model}globalstate")],
+    )
+}
+/// The fields of the type for the input of an operation.
+pub(super) fn input_fields(schema: &str, operation: &str) -> Vec<Value> {
+    fields_from(schema, &[format!("{}input", plain(operation))])
+}
+/// `SET_GOAL` and `SetGoal` are the same name.
+fn plain(name: &str) -> String {
+    let name = name.chars().filter(char::is_ascii_alphanumeric);
+    name.collect::<String>().to_ascii_lowercase()
+}
+/// The fields of the first of these types that the schema has.
+fn fields_from(schema: &str, roots: &[String]) -> Vec<Value> {
     let Ok(document) = parse_schema(schema) else {
         return vec![];
     };
@@ -83,11 +117,8 @@ pub(crate) fn state_fields(schema: &str, model: &str) -> Vec<Value> {
         Some((definition.name.node.to_string(), fields))
     });
     let types: Vec<_> = types.collect();
-    let model = plain(model);
-    let root = ["state", "globalstate"].iter().find_map(|end| {
-        let root = format!("{model}{end}");
-        types.iter().find(|(name, _)| plain(name) == root)
-    });
+    let mut roots = roots.iter();
+    let root = roots.find_map(|root| types.iter().find(|(name, _)| plain(name) == *root));
     root.map_or_else(Vec::new, |(name, _)| fields_of(&types, name, 0))
 }
 /// The name of a field, its type and its description.
@@ -119,24 +150,8 @@ fn fields_of(types: &[(String, Vec<Field>)], name: &str, depth: usize) -> Vec<Va
 }
 /// A document as a step gives it, with these fields in its state.
 fn document(fields: Vec<Value>) -> Vec<Value> {
-    let mut global =
-        json!({"name":"global","type":"object","description":"Document global state as read"});
-    if !fields.is_empty() {
-        global["children"] = json!(fields);
-    }
-    vec![
-        json!({"name":"header","type":"object","children":[
-            {"name":"id","type":"PHID!"},
-            {"name":"documentType","type":"String!"},
-            {"name":"name","type":"String"},
-            {"name":"slug","type":"String"},
-            {"name":"branch","type":"String!"},
-            {"name":"revision","type":"JSONObject!","description":"Operation count per scope"},
-            {"name":"createdAtUtcIso","type":"DateTime!"},
-            {"name":"lastModifiedAtUtcIso","type":"DateTime!"},
-        ]}),
-        json!({"name":"state","type":"object","children":[global]}),
-    ]
+    let tree = reactor("action", "document-get", fields).unwrap_or_default();
+    tree["nodes"].as_array().cloned().unwrap_or_default()
 }
 /// The nodes of a document type, and their size.
 type Shape = Rc<(Vec<Value>, usize)>;

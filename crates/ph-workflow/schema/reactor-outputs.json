@@ -1,0 +1,191 @@
+{
+  "action": {
+    "document-create": [
+      { "name": "documentId", "type": "PHID!" },
+      { "name": "documentType", "type": "String!" },
+      { "name": "branch", "type": "String!" },
+      {
+        "name": "revision",
+        "type": "JSONObject!",
+        "description": "Operation count per scope after the write"
+      }
+    ],
+    "document-dispatch": [
+      { "name": "documentId", "type": "PHID!" },
+      { "name": "documentType", "type": "String!" },
+      { "name": "branch", "type": "String!" },
+      {
+        "name": "revision",
+        "type": "JSONObject!",
+        "description": "Operation count per scope after the write"
+      }
+    ],
+    "document-get": [
+      {
+        "name": "header",
+        "type": "object",
+        "children": [
+          { "name": "id", "type": "PHID!" },
+          { "name": "documentType", "type": "String!" },
+          { "name": "name", "type": "String" },
+          { "name": "slug", "type": "String" },
+          { "name": "branch", "type": "String!" },
+          {
+            "name": "revision",
+            "type": "JSONObject!",
+            "description": "Operation count per scope"
+          },
+          { "name": "createdAtUtcIso", "type": "DateTime!" },
+          { "name": "lastModifiedAtUtcIso", "type": "DateTime!" }
+        ]
+      },
+      {
+        "name": "state",
+        "type": "object",
+        "children": [
+          {
+            "name": "global",
+            "type": "object",
+            "description": "Document global state as read"
+          }
+        ]
+      }
+    ],
+    "document-find": [
+      {
+        "name": "results",
+        "type": "array",
+        "children": [
+          {
+            "name": "header",
+            "type": "object",
+            "children": [
+              { "name": "id", "type": "PHID!" },
+              { "name": "documentType", "type": "String!" },
+              { "name": "name", "type": "String" },
+              { "name": "slug", "type": "String" },
+              { "name": "branch", "type": "String!" },
+              {
+                "name": "revision",
+                "type": "JSONObject!",
+                "description": "Operation count per scope"
+              },
+              { "name": "createdAtUtcIso", "type": "DateTime!" },
+              { "name": "lastModifiedAtUtcIso", "type": "DateTime!" }
+            ]
+          },
+          {
+            "name": "state",
+            "type": "JSONObject",
+            "description": "With Include state only"
+          }
+        ]
+      },
+      {
+        "name": "nextCursor",
+        "type": "String",
+        "description": "Present while more documents match"
+      }
+    ],
+    "document-schema": [
+      { "name": "documentType", "type": "String!" },
+      { "name": "name", "type": "String" },
+      {
+        "name": "stateSchema",
+        "type": "String",
+        "description": "SDL of the global state type"
+      },
+      {
+        "name": "actions",
+        "type": "array",
+        "description": "Dispatchable actions with their input SDL",
+        "children": [
+          { "name": "type", "type": "String!" },
+          { "name": "module", "type": "String" },
+          { "name": "inputSchema", "type": "String" }
+        ]
+      }
+    ],
+    "document-types": [
+      { "name": "count", "type": "Int!" },
+      {
+        "name": "types",
+        "type": "array",
+        "children": [
+          { "name": "documentType", "type": "String!" },
+          { "name": "name", "type": "String" }
+        ]
+      }
+    ]
+  },
+  "trigger": {
+    "document-event": [
+      { "name": "documentId", "type": "PHID!" },
+      { "name": "documentType", "type": "String!" },
+      { "name": "branch", "type": "String!" },
+      { "name": "scope", "type": "String!" },
+      {
+        "name": "action",
+        "type": "object",
+        "children": [
+          { "name": "type", "type": "String!" },
+          { "name": "input", "type": "object" }
+        ]
+      },
+      {
+        "name": "operation",
+        "type": "object",
+        "children": [
+          { "name": "index", "type": "Int!" },
+          { "name": "timestampUtcMs", "type": "String!" }
+        ]
+      }
+    ],
+    "document-created": [
+      { "name": "documentId", "type": "PHID!" },
+      { "name": "documentType", "type": "String" },
+      {
+        "name": "name",
+        "type": "String",
+        "description": "Set on creation only"
+      },
+      {
+        "name": "driveId",
+        "type": "PHID",
+        "description": "Null for a document that belongs to no drive"
+      },
+      { "name": "parentId", "type": "PHID" },
+      {
+        "name": "operation",
+        "type": "object",
+        "children": [
+          { "name": "index", "type": "Int!" },
+          { "name": "timestampUtcMs", "type": "String!" }
+        ]
+      }
+    ],
+    "document-deleted": [
+      { "name": "documentId", "type": "PHID!" },
+      { "name": "documentType", "type": "String" },
+      {
+        "name": "name",
+        "type": "String",
+        "description": "Set on creation only"
+      },
+      {
+        "name": "driveId",
+        "type": "PHID",
+        "description": "Null for a document that belongs to no drive"
+      },
+      { "name": "parentId", "type": "PHID" },
+      {
+        "name": "operation",
+        "type": "object",
+        "children": [
+          { "name": "index", "type": "Int!" },
+          { "name": "timestampUtcMs", "type": "String!" }
+        ]
+      }
+    ]
+  }
+}

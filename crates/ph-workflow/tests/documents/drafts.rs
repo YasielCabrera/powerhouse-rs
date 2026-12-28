@@ -668,3 +668,122 @@ async fn later_steps_can_pick_the_inputs_of_a_manual_trigger() -> Result<()> {
     assert_eq!(tree["nodes"], json!([{"name":"on","type":"Boolean"}]));
     s.stop().await
 }
+
+/// The path of each node, as an expression names it.
+fn paths(nodes: &Value, before: &str) -> Vec<String> {
+    let nodes = nodes.as_array().into_iter().flatten();
+    let all = nodes.flat_map(|node| {
+        let path = format!("{before}{}", node["name"].as_str().unwrap_or_default());
+        let inner = paths(&node["children"], &format!("{path}."));
+        std::iter::once(path).chain(inner)
+    });
+    all.collect()
+}
+
+/// The paths are the ones of TypeScript for a model with this state.
+#[tokio::test]
+async fn later_steps_can_pick_what_the_reactor_blocks_give() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let tree = async |kind: &str, name: &str, config: &str| {
+        s.ask(me, &format!(
+            r#"blockOutputTree(block:{{pieceName:"{REACTOR}",pieceVersion:"9.0.0",name:"{name}",kind:"{kind}"}},config:{config})"#
+        ))
+        .await
+    };
+    let header = "header header.id header.documentType header.name header.slug \
+        header.branch header.revision header.createdAtUtcIso header.lastModifiedAtUtcIso";
+    let bare = format!("{header} state state.global");
+    let full = format!(
+        "{bare} state.global.name state.global.goal state.global.tasks \
+         state.global.tasks.id state.global.tasks.title state.global.tasks.done"
+    );
+    let header = header.replace("header", "results.header");
+    let found = format!("results {header} results.state nextCursor");
+    let reference = "documentId documentType branch revision";
+    let life = "documentId documentType name driveId parentId \
+        operation operation.index operation.timestampUtcMs";
+    let event = |input: &str| {
+        format!(
+            "documentId documentType branch scope action action.type action.input{input} \
+             operation operation.index operation.timestampUtcMs"
+        )
+    };
+    let (any, goal) = (event(""), event(" action.input.goal"));
+    let (bare, full, found): (&str, &str, &str) = (&bare, &full, &found);
+    let (any, goal): (&str, &str) = (&any, &goal);
+    const SPRINT: &str = r#"{documentType:" lab/sprint "}"#;
+    for (kind, name, config, source, expected) in [
+        ("action", "document-get", SPRINT, "schema", full),
+        ("action", "document-get", "{}", "static", bare),
+        (
+            "action",
+            "document-get",
+            r#"{documentType:"no/type"}"#,
+            "static",
+            bare,
+        ),
+        (
+            "action",
+            "document-get",
+            r#"{documentType:"{{trigger.type}}"}"#,
+            "static",
+            bare,
+        ),
+        ("action", "document-create", SPRINT, "static", reference),
+        ("action", "document-dispatch", SPRINT, "static", reference),
+        ("action", "document-find", SPRINT, "static", found),
+        (
+            "action",
+            "document-types",
+            "{}",
+            "static",
+            "count types types.documentType types.name",
+        ),
+        (
+            "action",
+            "document-schema",
+            SPRINT,
+            "static",
+            "documentType name stateSchema actions actions.type actions.module actions.inputSchema",
+        ),
+        ("trigger", "document-created", SPRINT, "static", life),
+        ("trigger", "document-deleted", SPRINT, "static", life),
+        (
+            "trigger",
+            "document-event",
+            r#"{documentType:"lab/sprint",actionType:"SET_GOAL"}"#,
+            "schema",
+            goal,
+        ),
+        (
+            "trigger",
+            "document-event",
+            r#"{documentType:"lab/sprint",actionType:"NO"}"#,
+            "static",
+            any,
+        ),
+        ("trigger", "document-event", SPRINT, "static", any),
+    ] {
+        let tree = tree(kind, name, config).await?;
+        assert_eq!(tree["source"], source, "{name} {config}");
+        assert_eq!(
+            paths(&tree["nodes"], "").join(" "),
+            expected,
+            "{name} {config}"
+        );
+    }
+
+    // A step of a draft has its own settings, also before its first test.
+    let key = s.create(me, WORKFLOW, "Reads").await?;
+    let config = json!({"id":"{{trigger.payload.id}}","documentType":"lab/sprint"});
+    let step = step("get", REACTOR, "document-get", config);
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(step));
+    s.edit(me, &key, edits).await?;
+    let tree = s.tree(me, &key, "get").await?;
+    assert_eq!(tree["source"], "schema", "{tree}");
+    assert_eq!(paths(&tree["nodes"], "").join(" "), full);
+    s.stop().await
+}
