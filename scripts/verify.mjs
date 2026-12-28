@@ -819,6 +819,12 @@ if (profiles.has("browser")) {
       { PH_BROWSER: browser },
     );
     add(
+      browser + " many attached files",
+      node,
+      ["crates/ph-connect-worker/tests/stored-files.mjs"],
+      { PH_BROWSER: browser },
+    );
+    add(
       browser + " wallet session",
       node,
       ["crates/ph-connect-worker/tests/protected.mjs"],
@@ -908,6 +914,13 @@ if (profiles.has("browser")) {
     "5,000 edits of one document",
     node,
     ["crates/ph-connect-worker/tests/growth.mjs"],
+    { PH_BROWSER: "chromium" },
+  );
+  lane = "history";
+  add(
+    "300,000 small edits",
+    node,
+    ["crates/ph-connect-worker/tests/history.mjs", "--small"],
     { PH_BROWSER: "chromium" },
   );
   lane = "sites";

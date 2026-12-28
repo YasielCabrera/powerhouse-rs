@@ -2,6 +2,7 @@
 // is never opened. Only this worker has a reference to the writer object.
 import { PGlite } from "@electric-sql/pglite";
 import { live } from "@electric-sql/pglite/live";
+import { memoryBytes, openBytes, removeBytes } from "./bytes.mjs";
 import { ProfileFiles, reclaim, removeDatabase, vacuum } from "./files.mjs";
 const active = new Map();
 let next = 0;
@@ -21,9 +22,8 @@ const schema = `
  CREATE INDEX IF NOT EXISTS ph_events_document ON ph_events(document_id,ordinal);
  CREATE TABLE IF NOT EXISTS ph_purged(document_id text PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS ph_settings(key text PRIMARY KEY, body text NOT NULL);
- CREATE TABLE IF NOT EXISTS ph_binary(
-   hash text PRIMARY KEY, header jsonb NOT NULL, content bytea NOT NULL,
-   CHECK (header->>'hash'=hash AND octet_length(content)=(header->>'sizeBytes')::bigint)
+ CREATE TABLE IF NOT EXISTS ph_files(
+   hash text PRIMARY KEY, header jsonb NOT NULL, CHECK (header->>'hash'=hash)
  );
 `;
 const version = 1;
@@ -42,8 +42,6 @@ const pages = {
     columns: "ordinal::text AS id,document_id",
   },
 };
-// The worker has every attachment of the profile in its memory.
-const attachmentSpace = 512 * 1024 * 1024;
 function assert(ok, message) {
   if (!ok) throw new Error(message);
 }
@@ -105,6 +103,7 @@ export async function eraseProfile({ namespace, directories, signal }) {
     });
   });
   try {
+    await removeBytes(namespace);
     for (const directory of directories.toReversed())
       await removeDatabase(directory);
   } finally {
@@ -120,6 +119,7 @@ export async function openJournal({
   options = {},
   lock = true,
   db: provided,
+  bytes: files,
   signal,
   onWait,
   onFault = () => {},
@@ -127,7 +127,7 @@ export async function openJournal({
   const release = lock
     ? await own(profileId(namespace), { signal, onWait })
     : async () => {};
-  let db, files, fault;
+  let db, disk, fault;
   const fail = (error) => {
     if (fault) return;
     fault = error;
@@ -137,11 +137,11 @@ export async function openJournal({
   // connection to IndexedDB open, and nobody can delete or replace the files.
   const shut = () =>
     db.close().catch(async (error) => {
-      await files?.closeFs().catch(() => {});
+      await disk?.closeFs().catch(() => {});
       throw error;
     });
   try {
-    files =
+    disk =
       !provided && directory.startsWith("idb://")
         ? new ProfileFiles(directory.slice(6), fail)
         : undefined;
@@ -149,23 +149,34 @@ export async function openJournal({
       provided ??
       new PGlite({
         ...options,
-        ...(files ? { fs: files } : { dataDir: directory }),
+        ...(disk ? { fs: disk } : { dataDir: directory }),
         extensions: { live, ...options.extensions },
         relaxedDurability: false,
       });
     await db.waitReady;
-    const session = await attachJournal(db, fail);
+    files ??=
+      directory === "memory://" || !globalThis.indexedDB
+        ? memoryBytes()
+        : await openBytes(namespace);
+    const session = await attachJournal(db, fail, files);
     await reclaim(db);
-    files?.start();
+    disk?.start();
     await db.syncToFs();
+    await session.pairFiles();
+    // The worker is ready before the end of this.
+    const moved = session.moveFiles().catch((error) => {
+      console.warn("Attached files stay in the database until later", error);
+    });
     const close = async (erase) => {
-      active.delete(session.handle);
+      session.detach();
+      await moved;
       try {
         // The host keeps the files of a database that it provided.
         if (erase && provided)
           await db.exec(
-            "TRUNCATE ph_events,ph_records,ph_purged,ph_settings,ph_binary",
+            "TRUNCATE ph_events,ph_records,ph_purged,ph_settings,ph_files; DROP TABLE IF EXISTS ph_binary",
           );
+        files.close();
         await (erase ? shut().catch(() => {}) : shut());
         await erase?.();
       } finally {
@@ -174,17 +185,20 @@ export async function openJournal({
     };
     return {
       ...session,
+      moved,
       namespace,
       close: () => close(),
       // Closes the profile and removes it, with the other databases that
       // belong to it, before another worker can open it.
       erase: (others = []) =>
         close(async () => {
+          await removeBytes(namespace);
           for (const item of [...others, directory]) await removeDatabase(item);
         }),
     };
   } catch (error) {
     try {
+      files?.close();
       if (db && !provided) await shut();
     } catch {
       // Report why the profile did not open.
@@ -195,10 +209,13 @@ export async function openJournal({
   }
 }
 
-export async function attachJournal(db, onFault = () => {}) {
+export async function attachJournal(
+  db,
+  onFault = () => {},
+  files = memoryBytes(),
+) {
   const owner = crypto.randomUUID();
   let replaced = 0;
-  let stored = 0;
   // PGlite 0.3.15 suppresses the normal filesystem sync while its
   // transaction flag is set, including during COMMIT. A worker may be
   // terminated before the next query. Flush before publishing a receipt,
@@ -216,6 +233,26 @@ export async function attachJournal(db, onFault = () => {}) {
     );
     assert(rows.length === 1, "StorageSchemaMismatch");
   });
+  // Earlier releases kept the bytes in this table, together with the headers.
+  let earlier = (
+    await db.query("SELECT to_regclass('ph_binary') IS NOT NULL AS found")
+  ).rows[0].found;
+  const found = async (tx, hash, columns) => {
+    const { rows } = await tx.query(
+      "SELECT header FROM ph_files WHERE hash=$1",
+      [hash],
+    );
+    if (rows.length || !earlier) return rows[0];
+    return (
+      await tx.query(`SELECT ${columns} FROM ph_binary WHERE hash=$1`, [hash])
+    ).rows[0];
+  };
+  const keep = (tx, hash, header) =>
+    tx.query(
+      "INSERT INTO ph_files VALUES ($1,$2::jsonb) ON CONFLICT DO NOTHING",
+      [hash, JSON.stringify(header)],
+    );
+  let detached = false;
   const handle = ++next;
   const session = {
     db,
@@ -223,78 +260,95 @@ export async function attachJournal(db, onFault = () => {}) {
     owner,
     transaction,
     detach() {
+      detached = true;
       active.delete(handle);
+    },
+    // A worker can end between the bytes of a file and its header.
+    async pairFiles() {
+      const held = new Set(await files.keys());
+      const { rows } = await db.query("SELECT hash FROM ph_files");
+      const lost = rows.map(({ hash }) => hash).filter((h) => !held.delete(h));
+      if (held.size) await files.remove([...held]);
+      if (lost.length)
+        await transaction((tx) =>
+          tx.query("DELETE FROM ph_files WHERE hash=ANY($1::text[])", [lost]),
+        );
+    },
+    // The table goes away when the bytes of all its rows are safe. After a
+    // stop, the next worker continues with the rows that are left.
+    async moveFiles() {
+      if (!earlier) return;
+      const { rows } = await db.query(
+        "SELECT hash FROM ph_binary WHERE hash NOT IN (SELECT hash FROM ph_files)",
+      );
+      for (const { hash } of rows) {
+        if (detached) return;
+        const { header, content } = (
+          await db.query("SELECT header,content FROM ph_binary WHERE hash=$1", [
+            hash,
+          ])
+        ).rows[0];
+        await files.put(hash, content);
+        await transaction((tx) => keep(tx, hash, header));
+      }
+      await transaction(async (tx) => {
+        await tx.exec("DROP TABLE ph_binary");
+        earlier = false;
+      });
+      await vacuum(db);
+      await db.syncToFs();
     },
     // The owner fully verifies bytes before insertion. Reads (including
     // metadata) must be made through its document authorization boundary.
     async binary({ method, hash, header, content, signal, validUntil }) {
-      const result = await transaction(
-        async (tx) => {
-          const check = () => {
-            signal?.throwIfAborted();
-            assert(
-              !validUntil || Date.now() < validUntil * 1000,
-              "SessionExpiredError",
-            );
-          };
+      const check = () => {
+        signal?.throwIfAborted();
+        assert(
+          !validUntil || Date.now() < validUntil * 1000,
+          "SessionExpiredError",
+        );
+      };
+      const owned = (use, writes = false) =>
+        transaction(async (tx) => {
           check();
           const held = await tx.query(
             "SELECT 1 FROM ph_owner WHERE id AND owner=$1 FOR UPDATE",
             [owner],
           );
           assert(held.rows.length === 1, "StorageFenceLost");
-          if (method === "info") {
-            const { rows } = await tx.query(
-              "SELECT count(*)::int held,coalesce(sum(octet_length(content)),0)::text bytes FROM ph_binary",
-            );
-            return { held: rows[0].held, bytesHeld: Number(rows[0].bytes) };
-          }
-          if (method === "store") {
-            check();
-            // Refuse one that does not fit, because a worker without memory
-            // cannot open the profile again.
-            const { rows } = await tx.query(
-              "SELECT pg_relation_size(reltoastrelid)::float8 AS size, EXISTS (SELECT 1 FROM ph_binary WHERE hash=$1) AS held FROM pg_class WHERE oid='ph_binary'::regclass",
-              [hash],
-            );
-            assert(
-              rows[0].held ||
-                rows[0].size + content.byteLength * 1.05 < attachmentSpace,
-              "AttachmentStorageFull: this browser has no space for another attached file. Clear Storage removes all of them",
-            );
-            await tx.query(
-              "INSERT INTO ph_binary (hash,header,content) VALUES ($1,$2::jsonb,$3) ON CONFLICT DO NOTHING",
-              [hash, JSON.stringify(header), content],
-            );
-          }
-          if (method === "remove") {
-            await tx.query("DELETE FROM ph_binary WHERE hash=$1", [hash]);
-            check();
-            return;
-          }
-          assert(
-            ["store", "get", "stat"].includes(method),
-            "UnknownBinaryCommand",
-          );
-          const { rows } = await tx.query(
-            method === "get"
-              ? "SELECT header,content FROM ph_binary WHERE hash=$1"
-              : "SELECT header FROM ph_binary WHERE hash=$1",
-            [hash],
-          );
+          const result = await use(tx);
           check();
-          return rows[0];
-        },
-        method === "store" || method === "remove",
-      );
-      // The first cleanup of a page writes it again. After many files that is
-      // another copy of all of them, and the browser can have no space for it.
-      if (method === "store") stored += content.byteLength;
-      if (stored > cleanupBytes) {
-        stored = 0;
-        await vacuum(db);
+          return result;
+        }, writes);
+      if (method === "info") {
+        const { rows } = await owned((tx) =>
+          tx.query(
+            `SELECT count(*)::int held,coalesce(sum((header->>'sizeBytes')::bigint),0)::text bytes
+             FROM (SELECT hash,header FROM ph_files ${earlier ? "UNION SELECT hash,header FROM ph_binary" : ""}) files`,
+          ),
+        );
+        return { held: rows[0].held, bytesHeld: Number(rows[0].bytes) };
       }
-      return result;
+      if (method === "stat") return owned((tx) => found(tx, hash, "header"));
+      if (method === "get") {
+        const file = await owned((tx) => found(tx, hash, "header,content"));
+        if (!file || file.content) return file;
+        const kept = await files.get(hash);
+        check();
+        return kept && { header: file.header, content: kept };
+      }
+      assert(method === "store", "UnknownBinaryCommand");
+      assert(
+        header.hash === hash && header.sizeBytes === content.byteLength,
+        "InvalidAttachment",
+      );
+      const held = await owned((tx) => found(tx, hash, "header"));
+      if (held) return held;
+      await files.put(hash, content);
+      return owned(async (tx) => {
+        await keep(tx, hash, header);
+        return found(tx, hash, "header");
+      }, true);
     },
     async settings(name, initial) {
       return transaction(async (tx) => {
