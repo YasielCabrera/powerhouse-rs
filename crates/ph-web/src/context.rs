@@ -47,6 +47,27 @@ extern "C" {
     async fn save(this: &Bridge, reference: &str, name: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(method, structural, catch)]
     async fn read(this: &Bridge, id: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, structural, catch)]
+    async fn create(
+        this: &Bridge,
+        kind: &str,
+        name: &str,
+        folder: Option<&str>,
+    ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, structural, catch, js_name = addFolder)]
+    async fn add_folder(
+        this: &Bridge,
+        name: &str,
+        folder: Option<&str>,
+    ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, structural, catch)]
+    async fn rename(this: &Bridge, id: &str, name: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, structural, catch, js_name = moveTo)]
+    async fn move_to(this: &Bridge, id: &str, folder: Option<&str>) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, structural, catch)]
+    async fn copy(this: &Bridge, id: &str, folder: Option<&str>) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, structural, catch)]
+    async fn delete(this: &Bridge, id: &str) -> Result<JsValue, JsValue>;
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -274,6 +295,53 @@ impl EditorContext {
     /// component about later changes of it.
     pub async fn read(&self, id: &str) -> Result<Document, String> {
         parse(&self.live.bridge.read(id).await.map_err(message)?)
+    }
+
+    /// Create a document in the open drive and return its node, with the name
+    /// that the drive gave it. No folder is the root of the drive. This and the
+    /// other changes of the drive have the rules of Connect: a user who may not
+    /// change it gets an error.
+    pub async fn create(
+        &self,
+        document_type: &str,
+        name: &str,
+        folder: Option<&str>,
+    ) -> Result<Node, String> {
+        let bridge = &self.live.bridge;
+        let node = bridge.create(document_type, name, folder).await;
+        parse(&node.map_err(message)?)
+    }
+
+    /// Create a folder in a folder, or at the root of the drive.
+    pub async fn add_folder(&self, name: &str, folder: Option<&str>) -> Result<Node, String> {
+        let node = self.live.bridge.add_folder(name, folder).await;
+        parse(&node.map_err(message)?)
+    }
+
+    /// Rename a folder, or a document and its entry in the drive.
+    pub async fn rename(&self, id: &str, name: &str) -> Result<(), String> {
+        let done = self.live.bridge.rename(id, name).await;
+        done.map(drop).map_err(message)
+    }
+
+    /// Move a document or a folder. No folder is the root of the drive.
+    pub async fn move_to(&self, id: &str, folder: Option<&str>) -> Result<(), String> {
+        let done = self.live.bridge.move_to(id, folder).await;
+        done.map(drop).map_err(message)
+    }
+
+    /// Copy a document, or a folder with its content. A name that the folder
+    /// has already gets a number.
+    pub async fn copy(&self, id: &str, folder: Option<&str>) -> Result<(), String> {
+        let done = self.live.bridge.copy(id, folder).await;
+        done.map(drop).map_err(message)
+    }
+
+    /// Delete a document, or a folder with its content. It does not ask the
+    /// user first.
+    pub async fn delete(&self, id: &str) -> Result<(), String> {
+        let done = self.live.bridge.delete(id).await;
+        done.map(drop).map_err(message)
     }
 
     /// Open a document or a folder of the open drive.
