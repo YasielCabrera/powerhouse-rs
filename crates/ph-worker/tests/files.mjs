@@ -297,7 +297,8 @@ await renown(async (url, _address, token, { first, second }) => {
       `${host.server.url}/attachments/reservations/${id}`,
       { method: "PUT", body: data, headers: order({ kind: "ask" }) },
     );
-    assert.equal(nobody.status, 401);
+    // The reservation is the one of an account.
+    assert.equal(nobody.status, 404);
     assert.equal(
       (await read(await client.get(hash, document, send))).hash,
       hash,

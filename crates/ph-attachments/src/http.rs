@@ -90,7 +90,8 @@ impl Routes {
         })?;
         Ok(identity)
     }
-    /// Somebody who can have a reservation.
+    /// Somebody who can have a reservation. All callers without an account are
+    /// one owner together, also for the limits.
     async fn owner(&self, headers: &HeaderMap) -> Result<Subject> {
         let ctx = self.host.request(self.identity(headers).await?);
         require_account(&ctx)?;
@@ -172,7 +173,10 @@ impl Routes {
     }
 }
 pub(crate) fn require_account(ctx: &RequestContext) -> Result<()> {
-    ensure!(ctx.user().is_some(), Error::Unauthenticated);
+    ensure!(
+        ctx.user().is_some() || !ctx.needs_account()?,
+        Error::Unauthenticated
+    );
     Ok(())
 }
 pub(crate) fn require_contributor(ctx: &RequestContext) -> Result<()> {
@@ -303,10 +307,14 @@ async fn reserve(
     };
     match &mut opts.client_hash {
         Some(claim) => claim.make_ascii_lowercase(),
-        // A size alone announces nothing, as in TypeScript.
+        // A size alone announces nothing.
         None => opts.size_bytes = None,
     }
     opts.validate().map_err(|_| Error::Invalid(BODY))?;
+    let unnamed = |end: &String| end.is_empty() || end.contains(['/', '\\']);
+    if opts.extension.as_ref().is_some_and(unnamed) {
+        return Err(Error::Invalid(BODY).into());
+    }
     // The host in front can remember an earlier object of the document.
     let drive = headers.get("drive-id").and_then(|id| id.to_str().ok());
     let document = opts.document_id.as_deref().or(drive);

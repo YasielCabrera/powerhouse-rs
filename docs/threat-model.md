@@ -74,7 +74,7 @@ A token is a statement that the app key of the user signed. The server checks th
 | Read or change a document of somebody else | The grants of the document, for queries, subscriptions, sync, search, MCP and attachments |
 | Change grants | Only an account that may manage the document |
 | Read a file by its hash | A readable document must use the file |
-| Fill the attachment store | `attachments.maxBytes`, `attachments.maxOpenReservations`. **The byte limits for each account and for the server are off by default** |
+| Fill the attachment store | `attachments.maxBytes`, `attachments.maxOpenReservations`. **The byte limits for each account and for the server are off by default**. On an `OPEN` server everybody can store files, and all callers without an account share the limits of one |
 
 Not protected:
 

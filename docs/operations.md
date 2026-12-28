@@ -1777,7 +1777,7 @@ Other limits have their own place:
 | Time for a response to start, and for a query or mutation on a WebSocket or event stream to finish | `server.requestSeconds`, 60. For an attachment upload the time starts again with each block |
 | Time in which the AI provider sends nothing | `ai.providerSeconds`, 300. `server.requestSeconds` does not count while the AI gateway waits for the provider. If the provider has not started its answer after this time, the client gets status 504 with the code `upstream_timeout`. An answer that started before breaks off |
 | Attachment size and the time to upload | See [Attachment limits](#attachment-limits) |
-| Open reservations of one account for attachments | `attachments.maxOpenReservations` or `PH_ATTACHMENT_MAX_OPEN_RESERVATIONS`, 1,000. `0` turns the limit off. The next request gets status 429 until an upload finishes, is cancelled or expires |
+| Open reservations of one account for attachments | `attachments.maxOpenReservations` or `PH_ATTACHMENT_MAX_OPEN_RESERVATIONS`, 1,000. `0` turns the limit off. The next request gets status 429 until an upload finishes, is cancelled or expires. On an `OPEN` server all callers without an account count as one, here and for the bytes |
 | Attachment bytes of one account | `attachments.maxAccountBytes` or `PH_ATTACHMENT_ACCOUNT_MAX_BYTES`. Off (`0`) by default, as in TypeScript. A file counts for the account that stored it first. Above the limit an upload gets status 507 |
 | Attachment bytes of the server | `attachments.maxTotalBytes` or `PH_ATTACHMENT_TOTAL_MAX_BYTES`. Off (`0`) by default, as in TypeScript. Files from peers count too |
 | Attachments without a document | `attachments.unusedDays` or `PH_ATTACHMENT_UNUSED_DAYS`. Off (`0`) by default. See [Remove unused attachments](#remove-unused-attachments) |
@@ -1872,7 +1872,7 @@ The defaults of this server differ from the TypeScript Switchboard:
 | Size of one attachment | 256 MiB. Set `attachments.maxBytes` or `PH_ATTACHMENT_MAX_BYTES`. A larger file gets status 413 | No limit |
 | Time that a reservation stays open | 1 hour. Set `attachments.reservationTtlSeconds` | 24 hours |
 | Time with direct S3 uploads | 15 minutes. Set `PH_ATTACHMENT_S3_UPLOAD_TTL_SECONDS` | The same |
-| Who can upload | An account that can create or change a document | Every verified account |
+| Who can upload | An account that can create or change a document. Everybody on an `OPEN` server without `authorization.requireAuthenticatedCaller` | Every verified account. Everybody on a server without a sign-in |
 
 **A slow upload can take any time.** The server ends an upload when no byte arrives for `server.requestSeconds`, and it extends the reservation while bytes arrive. It cannot see an upload that goes directly to S3, so such an upload must finish before its reservation ends.
 
