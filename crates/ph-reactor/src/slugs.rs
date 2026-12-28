@@ -5,7 +5,7 @@
 use crate::{DocumentKey, HEAD, Reactor, SLUG, execution::Head};
 use anyhow::{Result, ensure};
 use ph_store::{Append, Commit, Stream};
-use ph_wire::{Action, Fault, HEADER, parse_millis};
+use ph_wire::{Fault, HEADER, Operation, parse_millis};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -45,18 +45,60 @@ impl Reactor {
         Ok(DocumentKey::new(id, &key.branch))
     }
 
-    /// Move the slug to a document that takes it now.
-    pub(crate) async fn claim_slug(
+    /// Move the slug to a document that takes it with one of these new rows.
+    /// Only a client can choose another slug, so it gets none that is taken. A
+    /// document of a peer has its slug already.
+    pub(crate) async fn claim_slug<'a>(
         &self,
         key: &DocumentKey,
         previous: Option<&Head>,
         current: &Head,
+        mut rows: impl Iterator<Item = &'a Operation>,
+        client: bool,
         batch: &mut Commit,
     ) -> Result<()> {
-        if previous.map_or("", claimed) == claimed(current) {
+        let slug = claimed(current);
+        let takes = !slug.is_empty()
+            && rows.any(|op| {
+                op.denied_reason.is_none()
+                    && op.error.is_none()
+                    && match op.action.kind.as_str() {
+                        "CREATE_DOCUMENT" => true,
+                        "SET_SLUG" => op.action.input["slug"] == slug,
+                        _ => false,
+                    }
+            });
+        if !takes && previous.map_or("", claimed) == slug {
             return Ok(());
         }
+        // An ID always leads to its own document.
+        if takes && client && (slug != key.document_id || previous.is_none()) {
+            self.refuse_taken(key, slug, batch).await?;
+        }
         self.settle_slug(key, previous, current, batch).await
+    }
+    async fn refuse_taken(&self, key: &DocumentKey, slug: &str, batch: &mut Commit) -> Result<()> {
+        let name = slug_key(slug, key);
+        // An earlier document of the same job can take the slug or release it.
+        let mut changes = batch.changes.iter().rev();
+        let holder = match changes.find(|(space, key, _)| space == SLUG && *key == name) {
+            Some((_, _, value)) => value.clone().map(serde_json::from_value).transpose()?,
+            None => self.record::<String>(SLUG, &name).await?.1,
+        };
+        if let Some(id) = holder.filter(|id| *id != key.document_id) {
+            let holder = DocumentKey::new(id, &key.branch);
+            let head = self.head(&holder).await?.1;
+            ensure!(
+                head.is_some_and(|head| claimed(&head) != slug),
+                slug_taken(slug)
+            );
+        }
+        if slug != key.document_id {
+            let document = self.store().get(HEAD, &name).await?;
+            ensure!(document.value.is_none(), slug_taken(slug));
+            batch.guard(HEAD, &name, document.revision);
+        }
+        Ok(())
     }
     /// The same after a replay, also if the document did not change its slug.
     pub(crate) async fn settle_slug(
@@ -99,63 +141,41 @@ impl Reactor {
             .put(SLUG, slug, json!(key.document_id));
         Ok(())
     }
-    /// When the document took its slug, and its ID for two at the same time.
+    /// When the document took its slug, and its ID for two at the same time. A
+    /// denied operation took nothing, and its last copy in the log decides.
     /// `new` has the operations that the store does not have yet.
     async fn claim(&self, key: &DocumentKey, head: &Head, new: &[Append]) -> Result<(i64, String)> {
         let header = &head.document.header;
-        let mut at = parse_millis(&header.created_at_utc_iso)?;
+        let mut claims = BTreeMap::new();
         let mut see = |payload: &Value| {
-            let action = &payload["operation"]["action"];
+            let operation = &payload["operation"];
+            let action = &operation["action"];
             if action["type"] == "SET_SLUG" && action["input"]["slug"] == header.slug.as_str() {
                 let time = action["timestampUtcMs"].as_str().unwrap_or_default();
-                at = at.max(parse_millis(time)?);
+                let accepted = operation["deniedReason"].is_null() && operation["error"].is_null();
+                let time = accepted.then(|| parse_millis(time)).transpose()?;
+                claims.insert(action["id"].to_string(), time);
             }
             anyhow::Ok(())
         };
         let stream = Stream::new(&key.document_id, &key.branch, HEADER);
-        for row in new.iter().filter(|row| row.stream == stream) {
-            see(&row.payload)?;
-        }
         let mut from = 0;
         loop {
             let rows = self.store().stream(&stream, from, 512).await?;
             let Some(last) = rows.last() else {
-                return Ok((at, key.document_id.clone()));
+                break;
             };
             from = last.index + 1;
             for row in &rows {
                 see(&row.payload)?;
             }
         }
-    }
-
-    /// Refuse a slug of another document. Only a client can choose another one.
-    /// A document of a peer has its slug already.
-    pub(crate) async fn refuse_taken_slugs(
-        &self,
-        key: &DocumentKey,
-        actions: &[Action],
-    ) -> Result<()> {
-        let mut wanted = BTreeMap::new();
-        for action in actions {
-            if !matches!(action.kind.as_str(), "CREATE_DOCUMENT" | "SET_SLUG") {
-                continue;
-            }
-            let target = action.write_key(key);
-            let slug = action.input["slug"].as_str().unwrap_or_default();
-            if slug == target.document_id || ph_wire::validate_name(slug).is_err() {
-                continue;
-            }
-            let name = slug_key(slug, &target);
-            let (_, holder) = self.record::<String>(SLUG, &name).await?;
-            let other = holder.is_some_and(|id| id != target.document_id)
-                || self.latest(HEAD, &name).await?.value.is_some()
-                || wanted
-                    .insert(name, target.document_id.clone())
-                    .is_some_and(|id| id != target.document_id);
-            ensure!(!other, slug_taken(slug));
+        for row in new.iter().filter(|row| row.stream == stream) {
+            see(&row.payload)?;
         }
-        Ok(())
+        let created = parse_millis(&header.created_at_utc_iso)?;
+        let last = claims.into_values().flatten().fold(created, i64::max);
+        Ok((last, key.document_id.clone()))
     }
 }
 pub(crate) fn slug_taken(slug: &str) -> Fault {

@@ -1,6 +1,6 @@
 //! Two peers can give one slug to two documents before they know of each other.
 use anyhow::Result;
-use ph_reactor::{Action, Admission, Creation, DocumentKey, Reactor};
+use ph_reactor::{Action, Admission, Creation, DocumentKey, Plan, Reactor};
 use ph_wire::Fault;
 use serde_json::json;
 use std::time::Duration;
@@ -103,6 +103,61 @@ async fn a_client_cannot_take_the_slug_of_another_document() -> Result<()> {
     delete(&r, &first).await?;
     rename(&r, &other, SLUG).await?;
     assert_eq!(named(&r, SLUG).await?, other.document_id);
+    Ok(())
+}
+
+/// The jobs of a batch decide when they run, and not when the batch begins.
+#[tokio::test]
+async fn the_jobs_of_a_batch_see_the_slugs_of_each_other() -> Result<()> {
+    let r = reactor()?;
+    let (a, b) = (create(&r, SLUG).await?, create(&r, "other").await?);
+    let set = |name: &str, key: &DocumentKey, slug: &str, after: &[&str]| Plan {
+        key: name.into(),
+        document_id_or_slug: key.document_id.clone(),
+        scope: "header".into(),
+        branch: None,
+        actions: vec![Action::scoped("header", "SET_SLUG", json!({"slug":slug}))],
+        depends_on: after.iter().map(|name| (*name).into()).collect(),
+    };
+    let run = async |plans| r.submit_batch(plans, Admission::Local).await?.wait().await;
+    let plans = vec![
+        set("release", &a, "old", &[]),
+        set("take", &b, SLUG, &["release"]),
+    ];
+    for job in run(plans).await?.values() {
+        job.ensure_applied()?;
+    }
+    assert_eq!(named(&r, SLUG).await?, b.document_id);
+
+    let jobs = run(vec![set("a", &a, "new", &[]), set("b", &b, "new", &[])]).await?;
+    let failed = jobs.values().filter_map(|job| job.ensure_applied().err());
+    let [error] = &failed.collect::<Vec<_>>()[..] else {
+        anyhow::bail!("not one of them failed");
+    };
+    assert!(Fault::DOCUMENT_SLUG_ALREADY_EXISTS.caused(error));
+    r.check().await?.passed()
+}
+
+/// A peer can miss that a document gave its slug away and took it back.
+#[tokio::test]
+async fn a_slug_that_is_claimed_again_counts_from_then() -> Result<()> {
+    let (first, second, both) = (reactor()?, reactor()?, reactor()?);
+    let pause = || tokio::time::sleep(Duration::from_millis(5));
+    let a = create(&first, SLUG).await?;
+    pause().await;
+    let b = create(&second, SLUG).await?;
+    for (from, key) in [(&first, &a), (&second, &b)] {
+        send(from, key, &both).await?;
+    }
+    assert_eq!(named(&both, SLUG).await?, b.document_id);
+    pause().await;
+    rename(&first, &a, "other").await?;
+    rename(&first, &a, SLUG).await?;
+    send(&first, &a, &both).await?;
+    send(&second, &b, &first).await?;
+    for r in [&first, &both] {
+        assert_eq!(named(r, SLUG).await?, a.document_id);
+    }
     Ok(())
 }
 
