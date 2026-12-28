@@ -15,6 +15,9 @@ pub(super) async fn drive(
     if let Err(err) = api.host.admit(&identity).await {
         return refused(err);
     }
+    if api.host.settled(&drive).await.is_err() {
+        return crate::objects::MOVING.answer();
+    }
     let ctx = api.host.request(identity);
     // A forbidden drive and an unknown slug intentionally have the same
     // response. Header-only access still lets a client connect and sign in.

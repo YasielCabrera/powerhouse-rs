@@ -1,0 +1,33 @@
+"A drive on a server of several objects. Object 1 is the first one."
+type DriveMove {
+  driveId: String!
+  "The object that has the drive now."
+  object: Int!
+  "The object to which it moves, or null if nobody moves it."
+  toObject: Int
+  "RESTS, PREPARING, COPYING, SWITCHING, CLEANING, UNDOING or FAILED."
+  state: String!
+  "The documents that move, with the drive itself."
+  documents: Int!
+  "The documents that the new object has."
+  copied: Int!
+  "Why the move failed, or why it waits now."
+  error: String
+}
+type Query {
+  "Where a drive is, and how far its move is. Null if no object has it."
+  driveMove(driveId: String!): DriveMove
+}
+type Mutation {
+  """
+  Moves a drive with its documents to another object. It returns at once, and
+  driveMove tells how far it is. The same call again changes nothing while the
+  drive moves or when it has arrived, and begins again after a failure.
+  """
+  moveDrive(driveId: String!, toObject: Int!): DriveMove!
+  """
+  Leaves the drive in its object. This works until the state is SWITCHING. It
+  also removes a move that failed.
+  """
+  cancelDriveMove(driveId: String!): Boolean!
+}

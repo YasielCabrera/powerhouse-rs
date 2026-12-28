@@ -169,7 +169,7 @@ impl Streams {
                 hash.make_ascii_lowercase();
             }
             return match service
-                .reserve_inner(subject, options, method == "reserve", false)
+                .reserve_inner(subject, options, method == "reserve", false, None)
                 .await
             {
                 Ok(value) => Ok(json!(value)),

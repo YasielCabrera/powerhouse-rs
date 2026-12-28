@@ -10,6 +10,8 @@ mod duty;
 mod folder;
 #[cfg(feature = "routes")]
 mod http;
+mod moves;
+pub use moves::{FilePlace, UPLOADS};
 mod objects;
 mod orders;
 pub use orders::{Order, Report};
@@ -66,6 +68,10 @@ struct Pending {
     reservation: Reservation,
     #[serde(default)]
     direct: bool,
+    /// The drive of the request, on a server of several objects. The options
+    /// need not name a document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive: Option<String>,
 }
 /// How long a reservation lasts, by the clock of this server.
 struct TimeLeft {
@@ -161,7 +167,7 @@ impl Service {
         Ok(Self::new(reactor, Arc::new(store)))
     }
     pub async fn reserve(&self, user: &Subject, options: Options) -> Result<Reservation> {
-        self.reserve_inner(user, options, true, false).await
+        self.reserve_inner(user, options, true, false, None).await
     }
     async fn reserve_inner(
         &self,
@@ -169,6 +175,7 @@ impl Service {
         options: Options,
         disclose: bool,
         direct: bool,
+        drive: Option<String>,
     ) -> Result<Reservation> {
         options.validate()?;
         ensure!(!direct || options.client_hash.is_some(), Error::Invalid);
@@ -176,6 +183,7 @@ impl Service {
             options.size_bytes.is_none_or(|n| n <= self.max_bytes),
             Error::TooLarge
         );
+        let entering = self.reactor.enter([UPLOADS.to_owned()])?;
         if direct && let Some(claim) = &options.client_hash {
             match self.stat(claim).await {
                 Ok(h) if h.status == Status::Available && self.promise(claim).await? => {
@@ -191,6 +199,10 @@ impl Service {
             && let Some(claim) = &options.client_hash
             && self.promise(claim).await?
         {
+            // The next edit can name it, also after its drive moved.
+            if entering.is_some() {
+                self.touch(self.stat(claim).await?).await?;
+            }
             return Err(Error::AlreadyExists(reference(claim)?).into());
         }
         let mut room = self.room(user).await?;
@@ -212,6 +224,7 @@ impl Service {
         let pending = Pending {
             owner: user.clone(),
             direct,
+            drive,
             reservation,
         };
         let id = &pending.reservation.reservation_id;
@@ -376,6 +389,11 @@ impl Service {
     ) -> Result<Upload> {
         let id = &pending.reservation.reservation_id;
         let hash = header.hash.clone();
+        // A drive that moves takes the files along, so none may come late.
+        let _entering = match &*header.source {
+            "local" => self.reactor.enter([UPLOADS.to_owned()])?,
+            _ => None,
+        };
         let reference = reference(&hash)?;
         // Uploads to this server take turns at the sums instead of repeating
         // their commits.

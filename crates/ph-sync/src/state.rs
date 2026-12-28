@@ -415,11 +415,15 @@ impl Channel {
     }
 }
 impl SyncManager {
-    /// Whether a client negotiated this channel here.
-    pub async fn serves(&self, id: &str) -> Result<bool> {
+    /// The drive of a channel that a client negotiated here.
+    pub async fn served_drive(&self, id: &str) -> Result<Option<String>> {
         let key = Role::Serve.key(id);
         let record = self.reactor.store().get(STATE, &key).await?;
-        Ok(record.value.is_some())
+        let drive = record.value.and_then(|channel| {
+            let drive = channel["drive"].as_str();
+            drive.map(str::to_owned)
+        });
+        Ok(drive)
     }
     pub(crate) async fn maybe(&self, role: Role, id: &str) -> Result<(u64, Option<Channel>)> {
         validate_name(id)?;

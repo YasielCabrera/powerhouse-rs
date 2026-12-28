@@ -500,10 +500,11 @@ async fn execute(
         Ok(id) => id,
         Err(response) => return response,
     };
-    if let Some(answer) = crate::objects::elsewhere(&api.host, route, &headers, &mut request).await
-    {
-        return answer;
-    }
+    let place = crate::objects::elsewhere(&api.host, route, &headers, &mut request);
+    let _visit = match place.await {
+        Ok(visit) => visit,
+        Err(answer) => return answer,
+    };
     let origin = origin(&headers);
     let _running = client.enter(&api.host, &identity).await;
     let identity = identity.for_request(&headers);
@@ -554,7 +555,10 @@ fn answered(response: async_graphql::Response) -> Response {
         })
     };
     let busy = has(Fault::SERVER_BUSY.name());
-    let refused = busy || has(crate::STORE_UNAVAILABLE) || has(Fault::TRUST_UNAVAILABLE.name());
+    let refused = busy
+        || has(crate::STORE_UNAVAILABLE)
+        || has(Fault::TRUST_UNAVAILABLE.name())
+        || has(Fault::DRIVE_MOVING.name());
     let moved = has(crate::STORE_MOVED);
     let sync = response.errors.iter().any(|error| {
         let field = error.path.first();

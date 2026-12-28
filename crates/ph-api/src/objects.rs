@@ -28,7 +28,10 @@ use std::{
     time::Duration,
 };
 
+mod moves;
 mod names;
+pub(crate) use moves::MOVING;
+pub use moves::{Moving, Visit};
 pub(crate) use names::{Asked, asked};
 
 /// The object with the accounts, groups and packages.
@@ -84,6 +87,17 @@ pub(crate) struct Names {
     pub documents: BTreeSet<String>,
     pub jobs: BTreeSet<String>,
     pub channels: BTreeSet<String>,
+    /// In an answer: the names whose drive moves now, so that they take no
+    /// write.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub leaving: BTreeSet<String>,
+    /// In an answer: names that no object has for a moment, for this reason.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub moving: BTreeSet<String>,
+    /// In an answer: the documents that are erased. After a move, two objects
+    /// can know the same one.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub erased: BTreeSet<String>,
 }
 impl Names {
     fn sets(&self) -> [&BTreeSet<String>; 3] {
@@ -98,7 +112,11 @@ impl Names {
             documents: less(&self.documents, &other.documents),
             jobs: less(&self.jobs, &other.jobs),
             channels: less(&self.channels, &other.channels),
+            ..Default::default()
         }
+    }
+    fn has_only_erased(&self) -> bool {
+        self.jobs.is_empty() && self.channels.is_empty() && self.documents == self.erased
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -126,20 +144,27 @@ enum Group {
 
 /// The copies of groups in this object, and whether everybody may read them.
 #[derive(Clone, Default)]
-pub(crate) struct Copies(Arc<RwLock<BTreeMap<String, bool>>>);
+pub(crate) struct Copies {
+    groups: Arc<RwLock<BTreeMap<String, bool>>>,
+    /// Nobody may read a document that is in another object, or on its way.
+    pub movers: moves::Movers,
+}
 impl Copies {
-    /// Nothing for a document that is no copy.
+    /// Nothing for a document that belongs to this object.
     pub fn is_public(&self, id: &str) -> Option<bool> {
-        let copies = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if self.movers.hides(id) {
+            return Some(false);
+        }
+        let copies = self.groups.read().unwrap_or_else(PoisonError::into_inner);
         copies.get(id).copied()
     }
     /// Whether that changed something.
     pub fn set(&self, id: &str, public: bool) -> bool {
-        let mut copies = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut copies = self.groups.write().unwrap_or_else(PoisonError::into_inner);
         copies.insert(id.to_owned(), public) != Some(public)
     }
     fn ids(&self) -> BTreeSet<String> {
-        let copies = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let copies = self.groups.read().unwrap_or_else(PoisonError::into_inner);
         copies.keys().cloned().collect()
     }
 }
@@ -164,6 +189,7 @@ pub(crate) struct Objects {
     turn: tokio::sync::Mutex<()>,
     /// The new names of documents that are not stored yet, until these times.
     coming: Mutex<BTreeMap<String, Instant>>,
+    running: moves::Running,
 }
 impl Objects {
     pub fn is_home(&self) -> bool {
@@ -189,7 +215,15 @@ impl Objects {
         serde_json::from_str(&answer).context("invalid answer of another object")
     }
     async fn carry(&self, object: usize, question: String) -> Result<String> {
-        let answer = ph_rt::time::timeout(PATIENCE, self.peers.ask(object, question)).await;
+        self.carry_for(object, question, PATIENCE).await
+    }
+    async fn carry_for(
+        &self,
+        object: usize,
+        question: String,
+        patience: Duration,
+    ) -> Result<String> {
+        let answer = ph_rt::time::timeout(patience, self.peers.ask(object, question)).await;
         let answer = answer.map_err(|_| anyhow!("it gave no answer in time"));
         answer.flatten().map_err(|error| {
             tracing::warn!("object {object} of this server gave no answer: {error:#}");
@@ -198,6 +232,8 @@ impl Objects {
     }
     pub async fn send(&self, object: usize, request: axum::extract::Request) -> Response {
         match self.peers.send(object, request).await {
+            // It had the document a moment ago.
+            Ok(answer) if answer.status() == StatusCode::MISDIRECTED_REQUEST => MOVING.answer(),
             Ok(answer) => answer,
             Err(error) => {
                 tracing::warn!("object {object} of this server gave no answer: {error:#}");
@@ -287,6 +323,7 @@ impl Host {
             confirmed: Mutex::default(),
             turn: Default::default(),
             coming: Mutex::default(),
+            running: Default::default(),
         });
         self.objects = Some(objects.clone());
         self.reactor.reserve_names_with(objects.clone())?;
@@ -312,6 +349,16 @@ impl Host {
     pub async fn ask_home(&self, question: String) -> Result<String> {
         let objects = self.objects.as_ref().context("this is one object")?;
         objects.carry(HOME, question).await
+    }
+    /// Ask any object, also this one, for something that can take a while.
+    pub async fn ask_object(
+        &self,
+        object: usize,
+        question: String,
+        patience: Duration,
+    ) -> Result<String> {
+        let objects = self.objects.as_ref().context("this is one object")?;
+        objects.carry_for(object, question, patience).await
     }
     /// Give this to all other objects, and wait for them.
     pub async fn tell_objects(&self, question: &str) -> Result<()> {
@@ -436,6 +483,17 @@ impl Host {
             }
             let key = self.reactor.resolve(&DocumentKey::main(name)).await?;
             let id = &key.document_id;
+            match self.permissions.5.movers.of(id) {
+                Some(Moving::Gone) => continue,
+                Some(Moving::Closing | Moving::Between) => {
+                    held.moving.insert(name.clone());
+                    continue;
+                }
+                Some(Moving::Leaving) => {
+                    held.leaving.insert(name.clone());
+                }
+                None => {}
+            }
             // An erased document still keeps its ID.
             let coming = || {
                 let objects = self.objects.as_ref();
@@ -444,6 +502,9 @@ impl Host {
             let here = self.reactor.is_document_id_taken(id).await? || coming();
             if here && !self.reactor.is_group_copy(id).await? {
                 held.documents.insert(name.clone());
+                if self.objects.is_some() && self.reactor.store().is_purged(id).await? {
+                    held.erased.insert(name.clone());
+                }
             }
         }
         for id in &names.jobs {
@@ -452,8 +513,20 @@ impl Host {
             }
         }
         for id in &names.channels {
-            if ph_wire::validate_name(id).is_ok() && self.sync.serves(id).await? {
-                held.channels.insert(id.clone());
+            if ph_wire::validate_name(id).is_err() {
+                continue;
+            }
+            let Some(drive) = self.sync.served_drive(id).await? else {
+                continue;
+            };
+            let moving = self.permissions.5.movers.of(&drive);
+            match moving {
+                Some(Moving::Gone) => continue,
+                Some(Moving::Closing | Moving::Between) => held.moving.insert(id.clone()),
+                _ => held.channels.insert(id.clone()),
+            };
+            if moving == Some(Moving::Leaving) {
+                held.leaving.insert(id.clone());
             }
         }
         Ok(held)
@@ -477,8 +550,22 @@ impl Host {
         }
         let here = self.holds(&asked.names).await?;
         let rest = asked.names.without(&here);
-        let mut owners = BTreeSet::new();
-        owners.extend((!here.is_empty()).then_some(objects.own));
+        let (mut owners, mut erased) = (BTreeSet::new(), BTreeSet::new());
+        let (mut held, mut moving) = (BTreeSet::new(), BTreeSet::new());
+        let mut leaving = false;
+        let mut hear = |object, names: Names| {
+            if !names.is_empty() {
+                match names.has_only_erased() {
+                    true => erased.insert(object),
+                    false => owners.insert(object),
+                };
+            }
+            leaving |= !names.leaving.is_empty();
+            moving.extend(names.moving);
+            held.extend(names.documents);
+            held.extend(names.channels);
+        };
+        hear(objects.own, here);
         let mut silent = false;
         if !rest.is_empty() {
             let question = Question::Holds(rest.clone());
@@ -489,10 +576,16 @@ impl Host {
             });
             for (object, held) in join_all(answers).await {
                 match held {
-                    Ok(held) => owners.extend((!held.is_empty()).then_some(object)),
+                    Ok(held) => hear(object, held),
                     Err(_) => silent = true,
                 }
             }
+        }
+        if !moving.is_subset(&held) || leaving && asked.writes {
+            return Ok(Err(MOVING));
+        }
+        if owners.is_empty() {
+            owners.extend(erased.into_iter().next());
         }
         let mut owners = owners.into_iter();
         Ok(match (owners.next(), owners.next()) {
@@ -517,19 +610,62 @@ impl Host {
         &self,
         request: &mut async_graphql::Request,
         addressed: bool,
-    ) -> Result<Option<Lost>> {
+    ) -> Result<Result<Option<Visit>, Lost>> {
+        let Some(objects) = &self.objects else {
+            return Ok(Ok(None));
+        };
+        let visit = objects.running.enter();
+        let asked = &asked(request);
+        if (asked.partial || asked.lists) && !addressed {
+            return Ok(Err(UNNAMED));
+        }
+        Ok(match self.place(objects, asked, addressed).await? {
+            Ok(Place::Here) => Ok(Some(visit)),
+            Ok(Place::There(_)) => Err(ELSEWHERE),
+            Err(lost) => Err(lost),
+        })
+    }
+    /// Let a request write about this document outside of GraphQL. The error is
+    /// the answer if another object has it.
+    pub async fn visit(&self, document: Option<&str>) -> Result<Option<Visit>, Response> {
         let Some(objects) = &self.objects else {
             return Ok(None);
         };
-        let asked = &asked(request);
-        if (asked.partial || asked.lists) && !addressed {
-            return Ok(Some(UNNAMED));
+        let visit = objects.running.enter();
+        let asked = Asked {
+            names: Names {
+                documents: document.map(str::to_owned).into_iter().collect(),
+                ..Default::default()
+            },
+            writes: true,
+            ..Default::default()
+        };
+        match self
+            .place(objects, &asked, true)
+            .await
+            .unwrap_or(Err(SILENT))
+        {
+            Ok(_) => Ok(Some(visit)),
+            Err(lost) => Err(lost.answer()),
         }
-        Ok(match self.place(objects, asked, addressed).await? {
-            Ok(Place::Here) => None,
-            Ok(Place::There(_)) => Some(ELSEWHERE),
-            Err(lost) => Some(lost),
-        })
+    }
+    /// The documents that a subscription names, for [`Self::departure`].
+    pub(crate) async fn watched(
+        &self,
+        request: &mut async_graphql::Request,
+        drive: Option<String>,
+    ) -> Option<BTreeSet<String>> {
+        self.objects.as_ref()?;
+        let mut ids = BTreeSet::new();
+        for name in asked(request).names.documents.into_iter().chain(drive) {
+            let key = DocumentKey::main(&name);
+            let found = match ph_wire::validate_name(&name) {
+                Ok(()) => self.reactor.resolve(&key).await.unwrap_or(key),
+                Err(_) => continue,
+            };
+            ids.insert(found.document_id);
+        }
+        Some(ids)
     }
 }
 /// Whether the client named a drive. The host in front then selected the object.
@@ -652,7 +788,9 @@ impl Reserve for Objects {
             .others()
             .map(|object| self.ask::<Names>(object, question));
         let answers: Result<Vec<_>> = join_all(answers).await.into_iter().collect();
-        let taken = answers?.into_iter().flat_map(|held| held.documents).next();
+        let taken = answers?.into_iter();
+        let taken = taken.flat_map(|held| held.documents.into_iter().chain(held.moving));
+        let taken = taken.into_iter().next();
         if taken.is_some() {
             let mut coming = self.coming();
             for name in &names {
@@ -772,34 +910,38 @@ impl GroupHome for Home {
 }
 
 /// The answer to a request that another object has to run, or that none can.
-/// `None` lets this one run it.
+/// `Ok` lets this one run it, with a visit for that time.
 pub(crate) async fn elsewhere(
     host: &Host,
     route: &str,
     headers: &HeaderMap,
     request: &mut async_graphql::Request,
-) -> Option<Response> {
-    let objects = host.objects.as_ref()?;
+) -> Result<Option<Visit>, Response> {
+    let Some(objects) = host.objects.as_ref() else {
+        return Ok(None);
+    };
+    let visit = objects.running.enter();
     let asked = asked(request);
     let addressed = addressed(headers);
     if asked.partial && !addressed {
-        return Some(UNNAMED.answer());
+        return Err(UNNAMED.answer());
     }
     let object = match host.place(objects, &asked, addressed).await {
-        Ok(Ok(Place::Here)) => return None,
+        Ok(Ok(Place::Here)) => return Ok(Some(visit)),
         // Only the home joins the lists.
-        Ok(Ok(Place::There(_))) if asked.lists => return Some(APART.answer()),
+        Ok(Ok(Place::There(_))) if asked.lists => return Err(APART.answer()),
         Ok(Ok(Place::There(object))) => object,
-        Ok(Err(lost)) => return Some(lost.answer()),
+        Ok(Err(lost)) => return Err(lost.answer()),
         Err(error) => {
             tracing::warn!("the object of a request is not known: {error:#}");
-            return Some(SILENT.answer());
+            return Err(SILENT.answer());
         }
     };
+    drop(visit);
     let slash = if route.is_empty() { "" } else { "/" };
     let path = format!("{}/graphql{slash}{route}", host.prefix);
     let body = serde_json::to_vec(request).unwrap_or_default();
-    Some(objects.forward(object, &path, headers, body).await)
+    Err(objects.forward(object, &path, headers, body).await)
 }
 impl Objects {
     /// Send a request on with everything that the client showed. The object
@@ -832,9 +974,10 @@ impl Objects {
     }
 }
 impl Host {
-    /// Send the call of a tool to the object that has these documents. `None`
-    /// if this one has them or if nobody does. `new_drive` says that the tool
-    /// makes one, and `body` is the whole request.
+    /// Send the call of a tool to the object that has these documents. The
+    /// visit is for a call that this one runs, because it has them or nobody
+    /// does. `new_drive` says that the tool makes one, and `body` is the whole
+    /// request.
     pub async fn send_tool(
         &self,
         path: &str,
@@ -842,24 +985,28 @@ impl Host {
         body: &[u8],
         documents: impl IntoIterator<Item = String>,
         new_drive: bool,
-    ) -> Result<Option<Response>, (StatusCode, &'static str, &'static str)> {
+        writes: bool,
+    ) -> Result<Result<Option<Visit>, Response>, (StatusCode, &'static str, &'static str)> {
         let Some(objects) = &self.objects else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
+        let visit = objects.running.enter();
         let asked = Asked {
             names: Names {
                 documents: documents.into_iter().collect(),
                 ..Default::default()
             },
             new_drive: new_drive.then_some(None),
+            writes,
             ..Default::default()
         };
         let place = self.place(objects, &asked, addressed(headers)).await;
         match place.unwrap_or(Err(SILENT)) {
-            Ok(Place::Here) => Ok(None),
+            Ok(Place::Here) => Ok(Ok(Some(visit))),
             Ok(Place::There(object)) => {
+                drop(visit);
                 let answer = objects.forward(object, path, headers, body.to_vec());
-                Ok(Some(answer.await))
+                Ok(Err(answer.await))
             }
             Err(lost) => Err((lost.status, lost.code, lost.message)),
         }

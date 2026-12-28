@@ -332,7 +332,7 @@ mod tests {
             let options = Options::new("note.txt", "text/plain");
             let options = options.hash_first(&hash(text.as_bytes()), 6);
             service
-                .reserve_inner(&user(name), options, true, true)
+                .reserve_inner(&user(name), options, true, true, None)
                 .await
         };
         let first = reserve("0xa", "first").await?;

@@ -60,6 +60,8 @@ const OF_HOME: [&str; 5] = [
     "identityGrantCredential",
     "identityRevokeCredential",
 ];
+/// Fields about the place of a drive. The first object asks the others.
+const MOVES: [&str; 3] = ["cancelDriveMove", "driveMove", "moveDrive"];
 /// Fields whose answer needs all objects and that nothing joins.
 const PARTIAL: [&str; 2] = ["documentChanges", "userDocumentPermissions"];
 
@@ -73,6 +75,8 @@ pub(crate) struct Asked {
     /// A list of all documents of a type.
     pub lists: bool,
     pub partial: bool,
+    /// It can change something.
+    pub writes: bool,
 }
 
 /// Read the operation that the request selects. A request that is not valid
@@ -99,6 +103,7 @@ pub(crate) fn asked(request: &mut Request) -> Asked {
     };
     reader.set(&operation.node.selection_set.node, 0, "");
     let mut asked = reader.asked;
+    asked.writes = operation.node.ty == OperationType::Mutation;
     asked.partial |= operation.node.ty == OperationType::Subscription && asked.names.is_empty();
     asked
 }
@@ -163,6 +168,10 @@ impl<'a> Reader<'a> {
             self.asked.of_home |= OF_HOME.contains(&name);
             self.asked.partial |= PARTIAL.contains(&name);
             match name {
+                _ if MOVES.contains(&name) => {
+                    self.asked.of_home = true;
+                    return;
+                }
                 "pushSyncEnvelopes" => {
                     let envelopes = arguments.get("envelopes").and_then(Value::as_array);
                     let ids = envelopes.into_iter().flatten();

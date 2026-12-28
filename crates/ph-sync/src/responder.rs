@@ -1,5 +1,5 @@
 use crate::{
-    Channel, Envelope, Page, Poll, Role, SyncManager, Touch, Touched, Transport,
+    Channel, Envelope, Page, Poll, Role, SyncManager, Touch, Touched, Transport, moves::door,
     quarantine::temporary,
 };
 use anyhow::{Result, ensure};
@@ -79,6 +79,7 @@ impl SyncManager {
         let _guard = self.lock(&Role::Serve.key(&input.id)).await;
         let requested = Channel::new(Role::Serve, &input, subject.clone())?;
         ensure!(self.access.read(subject, &requested.drive), hidden());
+        let _entering = self.reactor.enter([door(&requested.drive)])?;
         let (revision, mut existing) = self.maybe(Role::Serve, &input.id).await?;
         let before = existing.as_mut().map(Channel::lasting);
         if let Some(ch) = &mut existing {
@@ -127,6 +128,7 @@ impl SyncManager {
         let mut channel = self.served(id, subject).await?;
         self.settle(&mut channel, false).await?;
         self.settled(&channel)?;
+        let _entering = self.reactor.enter([door(&channel.drive)])?;
         let parts = self.stage(&mut channel, envelopes).await?.0;
         match self
             .finish_parts(&mut channel, parts, &mut Default::default())

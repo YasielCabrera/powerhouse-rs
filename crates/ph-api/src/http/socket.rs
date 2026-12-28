@@ -321,6 +321,10 @@ impl Connection {
     /// Whether the client may still use the connection. Ask before each message
     /// to a client that signed in, and from time to time without one.
     pub async fn admit(&self, identity: &Identity) -> Result<(), Close> {
+        if self.host().left(&self.headers) {
+            // The next connection reaches the new object of the drive.
+            return Err(Close::new(TRY_AGAIN, "drive-moved"));
+        }
         if identity.claims().is_none() {
             return Ok(());
         }

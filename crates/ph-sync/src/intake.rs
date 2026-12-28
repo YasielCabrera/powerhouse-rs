@@ -5,12 +5,13 @@
 use crate::{
     Channel, Envelope, INBOX, Role, Row, SyncManager,
     inbox::{Admission, Part, Step, Weighed, ordered, steps},
+    moves::door,
     quarantine::temporary,
     received::pack,
 };
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use ph_reactor::Subject;
+use ph_reactor::{Entering, Subject};
 use ph_store::Commit;
 use ph_wire::{DocumentKey, Fault};
 use serde_json::json;
@@ -95,6 +96,8 @@ pub struct Intake {
     /// The refusal of the first row that has one.
     refusal: Option<anyhow::Error>,
     _guard: OwnedMutexGuard<()>,
+    /// Its drive does not move before the end.
+    _entering: Option<Entering>,
 }
 impl SyncManager {
     /// Leave the steps of received operations to calls of
@@ -191,7 +194,9 @@ impl SyncManager {
         self.settle(&mut channel, false).await?;
         self.settled(&channel)?;
         self.check_count(operations, envelopes)?;
+        let entering = self.reactor.enter([door(&channel.drive)])?;
         Ok(Intake {
+            _entering: entering,
             manager: self.clone(),
             admission: Admission::new(&channel),
             channel,
