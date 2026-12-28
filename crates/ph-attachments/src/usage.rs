@@ -15,6 +15,28 @@ use std::{
 
 const USAGE: &str = "attachments.usage";
 const TOTAL: &str = "total";
+/// The record that says what the sums cover.
+const COVER: &str = "cover";
+
+/// The files that a server counts, by its limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Files {
+    #[default]
+    None,
+    /// Those of the callers without an account.
+    Anonymous,
+    All,
+}
+/// The sums have each of these files, whoever stored it. A server that leaves
+/// one out notes this in the same commit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Cover {
+    files: Files,
+    /// Not yet, because a server still counts them.
+    #[serde(default)]
+    counting: bool,
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Sum {
@@ -91,6 +113,16 @@ impl Service {
             || self.max_total_bytes > 0
             || self.max_anonymous_bytes > 0 && account == Some(&*nobody())
     }
+    /// The files that this server counts.
+    fn counted_files(&self) -> Files {
+        if self.counts_bytes(None) {
+            Files::All
+        } else if self.max_anonymous_bytes > 0 {
+            Files::Anonymous
+        } else {
+            Files::None
+        }
+    }
     /// The limits that apply to an account. The server's own account stores
     /// the files that peers sent, so only the total limits it.
     fn byte_limits(&self, user: &Subject) -> Vec<(String, u64)> {
@@ -159,9 +191,6 @@ impl Service {
     ) -> Result<()> {
         let account = account(user);
         batch.put(OWNERS, &header.hash, json!({"account":account}));
-        if !self.counts_bytes(Some(&account)) {
-            return Ok(());
-        }
         let limits: BTreeMap<_, _> = self.byte_limits(user).into_iter().collect();
         let bytes = header.size_bytes;
         for (key, sum) in self
@@ -190,24 +219,24 @@ impl Service {
         header: &Header,
         change: impl Fn(u64) -> u64,
     ) -> Result<()> {
-        if self.max_anonymous_bytes == 0 && !self.counts_bytes(None) {
-            return Ok(());
-        }
         let owner = self.reactor.store().get(OWNERS, &header.hash).await?.value;
         let owner: Option<Owner> = owner.map(serde_json::from_value).transpose()?;
         let account = owner.as_ref().map(|owner| owner.account.as_str());
-        if !self.counts_bytes(account) {
-            return Ok(());
-        }
         self.add(batch, account, change).await?;
         Ok(())
     }
+    /// Change the sums for a file of this account. Returns them, or nothing if
+    /// no limit of this server needs them.
     pub(crate) async fn add(
         &self,
         batch: &mut Commit,
         account: Option<&str>,
         change: impl Fn(u64) -> u64,
     ) -> Result<Vec<(String, u64)>> {
+        if !self.counts_bytes(account) {
+            self.leave_out(batch, account).await?;
+            return Ok(vec![]);
+        }
         self.count_earlier().await?;
         let mut sums = vec![];
         for key in account.map(key).into_iter().chain([TOTAL.to_owned()]) {
@@ -220,8 +249,32 @@ impl Service {
         }
         Ok(sums)
     }
-    /// Count all files once in each process. Earlier versions, imports and
-    /// servers without these limits do not keep the sums.
+    async fn cover(&self) -> Result<(u64, Cover)> {
+        let record = self.reactor.store().get(USAGE, COVER).await?;
+        let cover = record.value.map(serde_json::from_value).transpose()?;
+        Ok((record.revision, cover.unwrap_or_default()))
+    }
+    /// The sums do not get this change. The guard also stops it if another
+    /// server began to count after this look.
+    async fn leave_out(&self, batch: &mut Commit, account: Option<&str>) -> Result<()> {
+        let (revision, cover) = self.cover().await?;
+        batch.guard(USAGE, COVER, revision);
+        let rest = match account == Some(&*nobody()) {
+            true => Files::None,
+            false => Files::Anonymous,
+        };
+        if cover.files > rest {
+            let left = Cover {
+                files: rest,
+                ..cover
+            };
+            batch.put(USAGE, COVER, json!(left));
+        }
+        Ok(())
+    }
+    /// Count all files if the store does not have the sums that this process
+    /// needs. Earlier versions, imports and servers without these limits do not
+    /// keep them.
     async fn count_earlier(&self) -> Result<()> {
         let count = async {
             for _ in 0..16 {
@@ -237,6 +290,29 @@ impl Service {
     /// False if a file was stored or removed meanwhile.
     async fn recount(&self) -> Result<bool> {
         let store = self.reactor.store();
+        let (mut mark, cover) = self.cover().await?;
+        let files = self.counted_files();
+        let is_enough = cover.files >= files;
+        if is_enough && !cover.counting {
+            return Ok(true);
+        }
+        // Others can count at the same time, and the first one is enough.
+        let files = if is_enough { cover.files } else { files };
+        let note = Cover {
+            files,
+            counting: true,
+        };
+        if cover != note {
+            // First of all, so that no server leaves a file out unseen.
+            let mut batch = Commit::default();
+            batch
+                .guard(USAGE, COVER, mark)
+                .put(USAGE, COVER, json!(note));
+            mark = match store.commit(batch).await {
+                Err(error) if error.is_conflict() => return Ok(false),
+                receipt => receipt?.revisions.first().copied().context("no revision")?,
+            };
+        }
         let revision = store.get(USAGE, TOTAL).await?.revision;
         let mut before = BTreeMap::new();
         let mut after = None::<String>;
@@ -278,6 +354,10 @@ impl Service {
         batch
             .guard(USAGE, TOTAL, revision)
             .put(USAGE, TOTAL, json!(total));
+        let counting = false;
+        batch
+            .guard(USAGE, COVER, mark)
+            .put(USAGE, COVER, json!(Cover { files, counting }));
         for (key, revision) in before {
             batch.guard(USAGE, &key, revision);
             if !sums.contains_key(&key) {
