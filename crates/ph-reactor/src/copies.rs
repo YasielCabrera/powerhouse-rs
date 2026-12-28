@@ -197,6 +197,7 @@ impl Reactor {
             successors: vec![],
             model_version: None,
             creation: None,
+            submitter: None,
         };
         let handle = self.enqueue(vec![input], None).await?.pop();
         self.start(key);

@@ -38,6 +38,8 @@ where
 pub enum Admission {
     /// Trusted host code may ask the local signing key to author an action.
     Local,
+    /// The same for a request of this caller, who can then follow the job.
+    LocalFor(Subject),
     /// A direct request carries the caller's signed actions.
     Client(Subject),
     /// A peer forwards historical edits by independent signers.
@@ -62,6 +64,9 @@ pub(crate) struct Input {
     pub model_version: Option<ph_model::ModelVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation: Option<NewDocument>,
+    /// The account that asked for the job. The receipt keeps it.
+    #[serde(skip)]
+    pub submitter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -500,14 +505,14 @@ impl Reactor {
         self.check_space(key, &actions).await?;
         self.confirm_named(key, &actions).await?;
         let mut bindings = SubjectBindings::new();
-        let local = matches!(admission, Admission::Local);
+        let local = matches!(admission, Admission::Local | Admission::LocalFor(_));
         let peer = matches!(admission, Admission::Peer { .. });
         self.reserve_names(key, &actions, peer).await?;
         if local {
             self.check_author()?;
         }
         let caller = match &admission {
-            Admission::Local => self.subject(),
+            Admission::Local | Admission::LocalFor(_) => self.subject(),
             Admission::Client(s) => s.clone(),
             Admission::Peer { .. } => Subject::default(),
         };
@@ -620,12 +625,13 @@ impl Reactor {
                 bindings.insert(action.operation_id(key), verified);
             }
         }
-        let (source_peer, document_type) = match admission {
+        let (source_peer, document_type, submitter) = match admission {
             Admission::Peer {
                 channel,
                 document_type,
-            } => (Some(channel), Some(document_type)),
-            _ => (None, None),
+            } => (Some(channel), Some(document_type), None),
+            Admission::Client(caller) | Admission::LocalFor(caller) => (None, None, caller.address),
+            Admission::Local => (None, None, None),
         };
         Ok(Input {
             key: key.clone(),
@@ -637,6 +643,7 @@ impl Reactor {
             successors: vec![],
             model_version: None,
             creation: None,
+            submitter,
         })
     }
 }

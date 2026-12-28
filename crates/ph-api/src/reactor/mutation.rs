@@ -505,10 +505,11 @@ impl RequestContext {
             );
             signed = Some(is_signed);
         }
+        let caller = ctx.subject.clone();
         let admission = if signed == Some(true) {
-            Admission::Client(ctx.subject.clone())
+            Admission::Client(caller)
         } else {
-            Admission::Local
+            Admission::LocalFor(caller)
         };
         ctx.host.reactor.submit_batch(plans, admission).await
     }
@@ -556,7 +557,7 @@ async fn batch(ctx: &RequestContext, args: &Value, selection: &Value) -> Result<
                 .view
                 .job_for_handle(handle)
                 .await?
-                .filter(|j| ctx.can_read(&j.document_id))
+                .filter(|job| ctx.can_follow(job))
             {
                 response = visible
             } else {

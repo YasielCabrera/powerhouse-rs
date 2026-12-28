@@ -1,11 +1,12 @@
 //! How the store keeps who may use each document.
 use crate::common;
 use anyhow::Result;
+use futures::StreamExt;
 use ph_api::{Api, Host, Identity, Request};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
-use ph_sdk::{Creation, Relationship};
+use ph_sdk::{Creation, Propagation, Relationship};
 use ph_store::{Commit, MemoryStore, Store};
 use ph_wire::Fault;
 use serde_json::{Value, json};
@@ -273,5 +274,86 @@ async fn nobody_creates_a_document_that_another_one_already_links() -> Result<()
     );
     let other = draft()?;
     ctx.submit(&other.key, other.actions).await?;
+    Ok(())
+}
+
+/// The right to read the child came from its parent, and ends with it.
+#[tokio::test]
+async fn a_person_learns_that_their_deletion_is_done() -> Result<()> {
+    let store = Arc::new(MemoryStore::default()) as Arc<dyn Store>;
+    let host = open(&store)?;
+    host.recover().await?;
+    let [owner, guest, other] = [OWNER, GUEST, ADMIN].map(|who| login_as(&host, who));
+    let (owner, guest, other) = (owner?, guest?, other?);
+    let create = async |model| {
+        let ctx = host.request(owner.clone());
+        anyhow::Ok(ctx.create(model, Creation::default()).await?.key())
+    };
+    let parent = create(ph_examples::DRIVE).await?;
+    let child = create(ph_examples::SPRINT).await?;
+    let link = Relationship::new(&parent, &child.document_id, "child");
+    let link = link.action("ADD_RELATIONSHIP");
+    host.reactor.execute(&parent, vec![link]).await?;
+    host.edit_permissions(|all| {
+        all.set_protected(&parent.document_id, true);
+        all.set_protected(&child.document_id, true);
+        all.grant(&parent.document_id, GUEST, PermissionLevel::Write);
+    })
+    .await?;
+
+    let ctx = host.request(guest.clone());
+    let roots = std::slice::from_ref(&child);
+    let plans =
+        ph_sdk::deletion_plan(&host.reactor.local(), roots, Propagation::Orphan, false).await?;
+    let batch = ctx.submit_batch(plans).await?;
+    batch.wait().await?;
+    let deletion = batch.jobs.iter().find(|(_, job)| job.key == child);
+    let job = deletion.expect("a job deletes the child").1.id.clone();
+    assert!(!ctx.can_read(&child.document_id));
+
+    let ask = async |host: &Host, who: &Identity| {
+        let api = Api::new(host.clone())?;
+        let query = format!(
+            r#"{{jobStatus(jobId:"{job}"){{status error result consistencyToken{{coordinates{{scope}}}}}}}}"#
+        );
+        anyhow::Ok(ask(&api, who, &query).await?["jobStatus"].clone())
+    };
+    let own = ask(&host, &guest).await?;
+    assert_eq!(own["status"], "READ_READY", "{own}");
+    assert!(!own.to_string().contains("DELETE_DOCUMENT"), "{own}");
+    assert_eq!(own["consistencyToken"]["coordinates"], json!([]));
+    let seen = ctx.job(&job).await?;
+    assert!(
+        seen.result
+            .is_none_or(|result| result.operations.is_empty())
+    );
+
+    let api = Api::new(host.clone())?;
+    let query = format!(r#"subscription{{jobChanges(jobId:"{job}"){{status}}}}"#);
+    let mut changes = api
+        .subscribe("", guest.clone(), Request::new(query))
+        .await?;
+    let change = json!(changes.next().await.expect("a status"));
+    assert_eq!(change["data"]["jobChanges"]["status"], "READ_READY");
+
+    let missing = ask(&host, &other).await?;
+    assert_eq!(missing["error"], "Job not found", "{missing}");
+    assert!(host.request(other).job(&job).await.is_err());
+
+    // An earlier version did not store who submitted the job.
+    let record = store.get("reactor.job", &job).await?;
+    let mut value = record.value.expect("the receipt");
+    assert_eq!(value["submitter"], GUEST);
+    value
+        .as_object_mut()
+        .expect("a receipt")
+        .remove("submitter");
+    let mut commit = Commit::default();
+    commit.put("reactor.job", &job, value);
+    store.commit(commit).await?;
+    let host = open(&store)?;
+    host.recover().await?;
+    let missing = ask(&host, &login_as(&host, GUEST)?).await?;
+    assert_eq!(missing["error"], "Job not found", "{missing}");
     Ok(())
 }

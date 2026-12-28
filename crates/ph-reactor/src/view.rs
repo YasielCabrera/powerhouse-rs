@@ -1060,6 +1060,8 @@ impl View {
         }
         Ok(result)
     }
+    /// The account that submitted the job always gets its status, but only the
+    /// operations that it may read.
     pub async fn job(&self, id: &str) -> Result<Option<Job>> {
         self.visible_job(id, None).await
     }
@@ -1084,8 +1086,12 @@ impl View {
         };
         let key = job.key();
         let allowed = self.access(&key).await?;
-        if allowed.is_empty() && !self.creates(&key).await? {
+        let submitted = job.is_submitted_by(&self.subject);
+        if allowed.is_empty() && !submitted && !self.creates(&key).await? {
             return Ok(None);
+        }
+        if !submitted {
+            job.submitter = None;
         }
         let mut permissions = BTreeMap::from([(key.clone(), allowed)]);
         for coordinate in &job.consistency_token.coordinates {

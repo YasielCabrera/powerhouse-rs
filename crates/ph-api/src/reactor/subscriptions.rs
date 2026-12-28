@@ -46,7 +46,7 @@ fn job_changes(ctx: RequestContext, job_id: String) -> Events {
         loop {
             ctx.valid()?;
             let job = ctx.view.job(&job_id).await?;
-            if let Some(job) = job.filter(|job| ctx.can_read(&job.document_id)) {
+            if let Some(job) = job.filter(|job| ctx.can_follow(job)) {
                 let status = change.unwrap_or(job.status);
                 // The read can be ahead of the changes that wait here, and a
                 // job that is tried again waits a second time.
