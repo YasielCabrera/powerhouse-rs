@@ -3,6 +3,12 @@
 //! The guest owns a single buffer. Call `prepare(len)`, write the request at
 //! the returned pointer, call `run()` to get the response length, then copy
 //! bytes from `output()`. Refresh memory views after every guest call.
+//!
+//! A host uses a new instance for each request, so that no value stays between
+//! two operations. `warm()` builds the models. A host calls it in one instance
+//! and starts each other one with a copy of its memory. This is right only for
+//! a guest whose globals and tables have their first values again after each
+//! call. In a Rust guest, the stack pointer is the only global that changes.
 use crate::{Model, ModelError, Registry, Result, Value, catch_host, json};
 
 /// The version of the functions that a WebAssembly model exports.
@@ -145,6 +151,11 @@ macro_rules! export_models {
             std::thread_local! {
                 static MODELS: $crate::Result<Vec<$crate::Model>> = ($build)();
                 static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+
+            #[unsafe(no_mangle)]
+            pub extern "C" fn warm() {
+                MODELS.with(|_| ());
             }
 
             #[unsafe(no_mangle)]

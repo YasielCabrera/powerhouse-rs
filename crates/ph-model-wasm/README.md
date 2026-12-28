@@ -20,7 +20,7 @@ The complete artifact test also checks the original ledger ABI and its separatel
 
 ## Mount a model
 
-Use `ph_model_wasm::load_embedded(&bytes)` to load one executable and `load_all(&bytes)` for an entire package. `load(&bytes, approved_definition)` additionally checks a separate definition and supports the proof ledger's required-field JSON Schema. `WasmOptions` configures the limits. A compiled module is shared across calls. Each call receives a new instance, a fuel budget and a bounded memory and table allocation. Imports are refused.
+Use `ph_model_wasm::load_embedded(&bytes)` to load one executable and `load_all(&bytes)` for an entire package. `load(&bytes, approved_definition)` additionally checks a separate definition and supports the proof ledger's required-field JSON Schema. `WasmOptions` configures the limits. A compiled module is shared across calls. Each call receives a new instance, a fuel budget and a bounded memory and table allocation. The instance starts with a copy of the memory of one that built the models already, so a call does not build them again. Build a guest again with this SDK to get this. An earlier one still works, and builds all models of its package in each call. Imports are refused.
 
 The browser-compatible [ES module](js/model.mjs) requires `document-model`, `document-model/scalars` and `zod`. Supply bytes from an approved artifact.
 
@@ -33,7 +33,7 @@ The adapter builds real code-first declarations and refuses mismatched structure
 
 ## ABI 1
 
-The guest owns its memory and a request buffer. Call `prepare(len)` and copy UTF-8 JSON to the returned unsigned wasm32 offset. Call `run()` for the response length, then copy that many bytes from `output()`. Refresh the memory view after each guest call. The response contains either `value` or a structured `error` with `kind`, `message` and a domain `code` where applicable.
+The guest owns its memory and a request buffer. Call `prepare(len)` and copy UTF-8 JSON to the returned unsigned wasm32 offset. Call `run()` for the response length, then copy that many bytes from `output()`. Refresh the memory view after each guest call. A guest can also export `warm()`, which builds its models. Call it in one instance and write the bytes that it changed into the memory of each new instance, before `prepare`. Export it only if all globals and tables have their first values again after a call, as in a Rust guest. The response contains either `value` or a structured `error` with `kind`, `message` and a domain `code` where applicable.
 
 | Method | Request fields | Result |
 | --- | --- | --- |
