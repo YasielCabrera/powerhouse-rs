@@ -11,9 +11,11 @@ use axum::{
 };
 use ph_api::{HOME, Peers};
 use ph_attachments::{Blobs, Memory, Options, Service};
+use ph_extensions::{Code, NodeOptions, PackageEntry, PackageHost, isolate::TriesLater};
 use ph_identity::AuthorizationPolicy;
+use ph_packages::{Artifact, ExtensionEntry, PackageManifest, VerifiedPackage};
 use ph_rt::duty::Budget;
-use ph_runtime::{AppKey, Claims, Runtime, now};
+use ph_runtime::{AppKey, Aside, Claims, Models, Runtime, now};
 use ph_sdk::Action;
 use ph_store::{MemoryStore, Store as _};
 use ph_switchboard::{Config, Embedded, Objects, Parts, Services};
@@ -88,6 +90,66 @@ impl Peers for Wire {
     }
 }
 
+/// What is wrong with a package that has tables.
+#[derive(Clone, Copy)]
+enum Broken {
+    Files,
+    Code,
+    /// The platform tries it again after a while.
+    Pause,
+}
+impl Broken {
+    fn models(self) -> Result<Models> {
+        let package = "lab/tables".to_owned();
+        Ok(match self {
+            Self::Files => Models {
+                aside: Some(vec![Aside {
+                    package,
+                    reason: anyhow::anyhow!("the storage lost a file"),
+                }]),
+                ..Default::default()
+            },
+            Self::Code | Self::Pause => Models {
+                packages: vec![with_tables(&package)?],
+                ..Default::default()
+            },
+        })
+    }
+}
+fn with_tables(name: &str) -> Result<VerifiedPackage> {
+    const CODE: &[u8] = b"export const Entry = {};";
+    let mut package = PackageManifest::new(name);
+    let files = ["entry.js", "library/kysely.js"].map(|path| Artifact {
+        path: path.into(),
+        sha256: ph_packages::sha256(CODE),
+    });
+    package.artifacts.extend(files);
+    package.extensions.push(ExtensionEntry {
+        kind: "processor".into(),
+        export: "Entry".into(),
+        path: "entry.js".into(),
+        options: json!({}),
+    });
+    let package = serde_json::to_vec(&package)?;
+    Ok(ph_packages::verify_files(&package, |_| Ok(CODE.to_vec()))?)
+}
+/// A platform where no code starts.
+struct Nothing(Broken);
+#[ph_api::async_trait]
+impl PackageHost for Nothing {
+    async fn start(
+        &self,
+        _: &PackageEntry,
+        _: &NodeOptions,
+        _: Option<&ph_api::Host>,
+    ) -> Result<Arc<dyn Code>> {
+        Err(match self.0 {
+            Broken::Pause => TriesLater("the code threw".into()).into(),
+            _ => anyhow::anyhow!("the code threw"),
+        })
+    }
+}
+
 struct Server {
     wire: Arc<Wire>,
     key: AppKey,
@@ -128,9 +190,9 @@ impl Server {
     }
     /// Start an object with what its store has.
     async fn start(&self, own: usize) -> Result<()> {
-        self.start_with(own, true).await
+        self.start_with(own, true, None).await
     }
-    async fn start_with(&self, own: usize, processor: bool) -> Result<()> {
+    async fn start_with(&self, own: usize, processor: bool, broken: Option<Broken>) -> Result<()> {
         let mut config = Config::default();
         config.node.memory = true;
         config.node.examples = true;
@@ -138,12 +200,13 @@ impl Server {
         config.authorization.admins.push(ADMIN.into());
         config.for_object(own, 2)?;
         let (store, node) = (self.stores[own].clone(), config.node.clone());
-        let parts =
-            ph_runtime::Parts::in_store(store, self.key.clone(), None, Default::default(), node);
+        let models = broken.map(Broken::models).transpose()?.unwrap_or_default();
+        let parts = ph_runtime::Parts::with_models(store, self.key.clone(), None, models, node);
         let runtime = Runtime::assemble(parts.await?).await?;
         let mut parts = Parts::new(config, &runtime);
         let reactor = runtime.reactor().clone();
         parts.attachments = Some(Service::over(reactor, self.files[own].clone()));
+        parts.packages = broken.map(|broken| -> Arc<dyn PackageHost> { Arc::new(Nothing(broken)) });
         let files = self.files.clone();
         parts.objects = Some(Objects {
             own,
@@ -527,7 +590,7 @@ async fn a_processor_that_is_gone_stops_no_drive() -> Result<()> {
         .await?;
     assert_eq!(status, 503, "{answer}");
     server.wire.objects[0].write().unwrap().take();
-    server.start_with(0, false).await?;
+    server.start_with(0, false, None).await?;
     assert_eq!(server.finish(&drive).await?["object"], 1);
     server.ask(MEMBER, READ, json!({ "id": drive })).await?;
     Ok(())
@@ -638,5 +701,29 @@ async fn a_move_that_would_lose_something_does_not_begin() -> Result<()> {
     let (code, reason) = server.refusal(MOVE, order).await?;
     assert_eq!(code, "BAD_USER_INPUT");
     assert!(reason.contains(&shared), "{reason}");
+    Ok(())
+}
+
+/// Nobody can ask a package that does not run for its tables.
+#[tokio::test]
+async fn a_drive_stays_while_a_package_with_tables_does_not_run() -> Result<()> {
+    let server = Server::open().await?;
+    let drive = server.drive(HOME).await?;
+    let order = json!({ "id": drive, "to": 2 });
+    for (broken, expected) in [
+        (Broken::Files, "BAD_USER_INPUT"),
+        (Broken::Code, "BAD_USER_INPUT"),
+        (Broken::Pause, "SERVER_BUSY"),
+    ] {
+        server.wire.objects[HOME].write().unwrap().take();
+        server.start_with(HOME, true, Some(broken)).await?;
+        let (code, reason) = server.refusal(MOVE, order.clone()).await?;
+        assert_eq!(code, expected, "{reason}");
+        assert!(reason.contains("The package lab/tables"), "{reason}");
+        assert_eq!(server.state(&drive).await?["state"], "RESTS");
+    }
+    server.restart(HOME).await?;
+    server.ask(ADMIN, MOVE, order).await?;
+    assert_eq!(server.finish(&drive).await?["object"], 2);
     Ok(())
 }
