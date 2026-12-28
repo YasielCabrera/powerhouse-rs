@@ -211,7 +211,7 @@ The keyboard does the same as the mouse. Connect has none of these keys:
 
 #### Drop files on a drive
 
-While a drive is open, drop `.phd`, `.phdm`, `.zip` or `.phdoc` files on the window. They go to the open folder, one after the other, so that only one of them is in memory. A list in the corner shows the progress of each file, and stays until you close it.
+While a drive is open, drop `.phd`, `.phdm`, `.zip` or `.phdoc` files on the window. They go to the open folder, one after the other, so that only one of them is in memory. A list in the corner shows the progress of each file, and stays until you close it. Beside an editor of a package it is lower and scrolls earlier, and the editor ends above it.
 
 - **A document that is there already:** the folder has the same document, or one with the same name and type. The file waits. Select **Find resolution** and then **Create Copy**.
 - **An ID that is in use:** if the document is in another place, or was deleted here, the file becomes a new document with another ID. This one and each copy have the content that the operations of the file give, without its history. In Connect such a document also gets the history.

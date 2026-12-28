@@ -5,7 +5,11 @@ use crate::egui::{
     accesskit::{self, Role as Kind},
     text::LayoutJob,
 };
-use crate::{Config, Workspace, session::Start, uploads::Stage};
+use crate::{
+    Config, Workspace,
+    session::Start,
+    uploads::{Change, Stage},
+};
 use anyhow::{Context as _, Result};
 use serde_json::json;
 
@@ -730,6 +734,71 @@ fn the_list_of_uploads_asks_and_draws_only_what_it_shows() -> Result<()> {
     window.choose("Home")?;
     let widgets = window.until("the start screen", |shell| shell.page() == Page::Home)?;
     assert!(!names(&widgets).contains(&"Open Document"));
+    window.close()
+}
+
+#[test]
+fn the_list_of_uploads_stays_beside_an_editor_of_a_package() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Plan.sprint.phd");
+    let mut window = Window::open(WIDE, async |ws: &mut Workspace| {
+        a_drive(ws).await?;
+        let client = &ws.runtime.client;
+        let found = client.read().find(&Default::default()).await?;
+        let plan = found.iter().find(|doc| doc.header.name == "Plan").unwrap();
+        std::fs::write(&path, client.export(&plan.key()).await?.encode()?)?;
+        ws.prefs.selected = Some(plan.key());
+        Ok(())
+    })?;
+    window.shell.web.add_for_test(ph_examples::SPRINT);
+    window.until("the editor", |shell| shell.web.rect.is_some())?;
+    fn bottom(window: &Window) -> f32 {
+        window.shell.web.rect.unwrap().bottom()
+    }
+    let full = bottom(&window);
+    window.shell.dropped(vec![path]);
+    window.until("the question", |shell| {
+        let mut uploads = shell.uploads.iter();
+        uploads.any(|file| file.stage == Stage::Exists)
+    })?;
+    fn above(window: &mut Window, name: &str) -> f32 {
+        let widgets = window.frame(vec![]);
+        let list = widgets.iter().find(|widget| widget.name.contains(name));
+        let top = list.expect("the list of uploads").rect.y0 as f32;
+        assert!(bottom(window) < top, "{} is below {top}", bottom(window));
+        bottom(window)
+    }
+    let open = above(&mut window, "Collapse list");
+    assert!(names(&window.frame(vec![])).contains(&"Find resolution"));
+
+    // Many files scroll, and most of the window stays for the editor.
+    let one = window.shell.uploads[0].clone();
+    let many = (0..100).map(|id| {
+        let mut upload = (*one).clone();
+        upload.id = id;
+        Arc::new(upload)
+    });
+    window.shell.uploads = many.collect();
+    assert!(above(&mut window, "Collapse list") > WIDE.y * 0.6);
+    window.shell.uploads = vec![one];
+    window.click("Collapse")?;
+    assert!(above(&mut window, "Expand list") > open);
+
+    // The question hides the web view, as each dialog does.
+    window.click("Expand")?;
+    assert!(!window.shell.blocked());
+    window.click("Find resolution")?;
+    assert!(window.shell.blocked());
+    window.click("Create Copy")?;
+    assert!(!window.shell.blocked());
+
+    window.until("the copy", |shell| {
+        matches!(shell.uploads[0].stage, Stage::Done(_))
+    })?;
+    let drive = window.shell.data.prefs.drive.clone().unwrap();
+    window.shell.send(Command::Upload(Change::Clear(drive)));
+    window.until("the end of the list", |shell| shell.uploads.is_empty())?;
+    assert_eq!(bottom(&window), full);
     window.close()
 }
 
