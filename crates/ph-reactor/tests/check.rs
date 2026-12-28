@@ -5,7 +5,7 @@ use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_reactor::{
     Action, Admission, Check, Config, Creation, DocumentKey, MemoryStore, Problem, Reactor, Store,
 };
-use ph_store::Snapshot;
+use ph_store::{Commit, Snapshot};
 use ph_system_models::document_drive;
 use ph_wire::{
     AUTH, Coordinates, DOCUMENT, GLOBAL, Operation, Row, millis_iso, parse_millis, timestamp,
@@ -13,7 +13,8 @@ use ph_wire::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering::SeqCst};
-use watched::Watched;
+use tokio::sync::Notify;
+use watched::{Pause, Watched};
 
 const KIND: &str = "lab/mix";
 
@@ -206,6 +207,67 @@ async fn a_lost_or_unreadable_operation_is_named() -> Result<()> {
         assert!(!error.contains(&second.document_id), "{error}");
         damage.store(0, SeqCst);
     }
+    Ok(())
+}
+
+/// Check the store with an edit during each look at a document.
+async fn check_during(
+    r: &Reactor,
+    store: &Watched,
+    edit: impl AsyncFn() -> Result<()>,
+) -> Result<Check> {
+    let (read, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let pause = Pause {
+        // The check reads it between the head and the operations.
+        namespace: "reactor.keyframe-index",
+        read: read.clone(),
+        resume: resume.clone(),
+    };
+    *store.pause.lock().unwrap() = Some(pause.clone());
+    let check = r.check();
+    tokio::pin!(check);
+    loop {
+        tokio::select! {
+            found = &mut check => {
+                *store.pause.lock().unwrap() = None;
+                return found;
+            }
+            _ = read.notified() => {
+                edit().await?;
+                *store.pause.lock().unwrap() = Some(pause.clone());
+                resume.notify_one();
+            }
+        }
+    }
+}
+
+/// Edits are no damage, and they do not hide the damage of another document.
+#[tokio::test]
+async fn edits_during_a_check_are_no_damage() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    // One server checks, and people edit on another one.
+    let r = open_on(store.clone(), 31)?;
+    let watched = Watched::new(store.clone());
+    let checker = open_on(watched.clone(), 31)?;
+    let mut clock = Clock::new()?;
+    let edited = folds(&r, &mut clock, 2).await?;
+    let during = async || {
+        let edit = async || send(&r, &edited, vec![Action::new("FOLD", json!({"by":1}))]).await;
+        check_during(&checker, &watched, edit).await
+    };
+    let check = during().await?;
+    assert_eq!(check.problems, []);
+    assert_eq!(places(&check.waiting), [(edited.clone(), None)]);
+    let quiet = checker.check().await?;
+    assert!(quiet.problems.is_empty() && quiet.waiting.is_empty());
+
+    let damaged = folds(&r, &mut clock, 2).await?;
+    let mut change = Commit::default();
+    change.delete("reactor.view", damaged.storage_key());
+    store.commit(change).await?;
+    let mut found = places(&during().await?.problems);
+    found.dedup();
+    assert_eq!(found, [(damaged, None)]);
     Ok(())
 }
 
