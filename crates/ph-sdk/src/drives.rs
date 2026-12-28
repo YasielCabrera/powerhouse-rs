@@ -31,6 +31,37 @@ pub(crate) async fn below(drive: &DrivePages<'_>, id: &str) -> Result<Vec<Node>>
     let nodes: Listing = drive.descendants(id).await?.into_iter().collect();
     Ok(nodes.descendants(id).into_iter().cloned().collect())
 }
+/// What goes with a node when a person removes it. A file can also be named by
+/// its slug. A document can belong to the drive without a node, for example when
+/// the drive refused its name, and then counts as a file.
+pub(crate) async fn removed(view: &View, drive: &DrivePages<'_>, id: &str) -> Result<Vec<Node>> {
+    let nodes = below(drive, id).await?;
+    if !nodes.is_empty() {
+        return Ok(nodes);
+    }
+    let key = drive.key();
+    let document = view.get(&DocumentKey::new(id, &key.branch)).await?;
+    let document = document.filter(|document| !document.deleted());
+    let document = document.context("NodeNotFoundError")?;
+    let id = &document.header.id;
+    let nodes = below(drive, id).await?;
+    if !nodes.is_empty() {
+        return Ok(nodes);
+    }
+    let file = Node {
+        id: id.clone(),
+        name: document.header.name.clone(),
+        drive_id: key.document_id.clone(),
+        kind: Kind::File,
+        parent_folder: None,
+        document_type: Some(document.header.document_type.clone()),
+        created: 0,
+    };
+    let edges = links(view, &key, &file).await?;
+    let is_child = |kind: &String| ["child", ph_drive::CHILD].contains(&kind.as_str());
+    ensure!(edges.iter().any(is_child), "NodeNotFoundError");
+    Ok(vec![file])
+}
 
 /// The kinds of the relationships from the drive to this file.
 async fn links(view: &View, drive: &DocumentKey, file: &Node) -> Result<Vec<String>> {

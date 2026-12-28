@@ -211,7 +211,7 @@ pub(super) async fn service(
             }
         }
         "drive.remove" => {
-            let (h, parts) = ctx.delete_nodes(&key, &node()?.id).await?;
+            let (h, parts) = ctx.delete_nodes(&key, required(args, "node")?).await?;
             others = parts;
             h
         }

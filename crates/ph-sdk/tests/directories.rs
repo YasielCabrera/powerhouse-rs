@@ -1,8 +1,8 @@
 use crate::watched;
 use anyhow::Result;
 use ph_sdk::{
-    Action, Client, Creation, Filter, GLOBAL, Grant, Principal, Propagation, Reactor, Registry,
-    Subject,
+    Action, Client, Creation, DocumentKey, Filter, GLOBAL, Grant, Principal, Propagation, Reactor,
+    Registry, Relationship, Subject,
     rebuild::EarlierDrive,
     system_models::{self, document_drive},
 };
@@ -99,6 +99,60 @@ async fn placement_alone_never_authorizes_visibility_or_child_deletion() -> Resu
             .is_none()
     );
     assert!(root.node(&private.header.id).await.is_ok());
+    Ok(())
+}
+
+/// A document can belong to a drive without a node, when the drive refused its
+/// name. A file can also be named by its slug.
+#[tokio::test]
+async fn a_child_without_a_node_can_be_removed() -> Result<()> {
+    for model in [document_drive::ID, system_models::DRIVE] {
+        let c = client()?;
+        let key = c.create_named(model, "Team").await?.key();
+        let root = c.drive(&key);
+        let slugged = async |slug: &str| {
+            let options = Creation {
+                slug: slug.into(),
+                ..Creation::default()
+            };
+            anyhow::Ok(
+                c.create(ph_examples::SPRINT, options)
+                    .await?
+                    .document()
+                    .await?,
+            )
+        };
+        let is_child = async |id: &str| {
+            let sources = c.read().sources(&DocumentKey::main(id), None).await?;
+            anyhow::Ok(sources.iter().any(|edge| edge.source_id == key.document_id))
+        };
+        for (slug, delete, by_slug) in [("a", true, false), ("b", true, true), ("c", false, false)]
+        {
+            let doc = slugged(slug).await?;
+            let id = &doc.header.id;
+            c.link(&Relationship::new(&key, id, "child")).await?;
+            let name = if by_slug { slug } else { id };
+            assert_eq!(root.remove(name, delete).await?, 1);
+            assert_eq!(c.read().get(&doc.key()).await?.is_none(), delete);
+            assert!(!is_child(id).await?);
+        }
+        let file = slugged("file").await?;
+        root.add(&file, None).await?;
+        assert_eq!(root.remove("file", true).await?, 1);
+        assert!(root.listing().await?.list(None, None).is_empty());
+
+        // This one belongs to something else.
+        let other = slugged("other").await?;
+        c.link(&Relationship::new(&key, &other.header.id, "reference"))
+            .await?;
+        for name in ["other", other.header.id.as_str(), "nobody"] {
+            for delete in [true, false] {
+                let refused = root.remove(name, delete).await.unwrap_err();
+                assert_eq!(refused.to_string(), "NodeNotFoundError");
+            }
+        }
+        assert!(c.read().get(&other.key()).await?.is_some());
+    }
     Ok(())
 }
 

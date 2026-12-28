@@ -111,8 +111,7 @@ impl Drive {
     ) -> Result<(usize, WriteSet)> {
         let view = self.client.read();
         let pages = self.pages(&view).await?;
-        let nodes = below(&pages, id).await?;
-        ensure!(!nodes.is_empty(), "NodeNotFoundError");
+        let nodes = removed(&view, &pages, id).await?;
         let receipt = if delete_files {
             let plans = crate::removal_plan(&view, &pages, id).await?;
             let primary = plans
