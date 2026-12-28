@@ -1148,7 +1148,9 @@ impl Installation {
         }
         router = host.trust.protect(router);
         if !config.server.prefix.is_empty() {
-            router = Router::new().nest(&config.server.prefix, router);
+            // As a service it also gets the prefix with a slash at the end,
+            // which is the start page of a site there.
+            router = Router::new().nest_service(&config.server.prefix, router);
         }
         if let Some(platform) = host.limits.platform {
             let most = platform.max_answer();
