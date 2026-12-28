@@ -131,7 +131,12 @@ export async function check(name, settings, run, secrets = {}) {
     console.log(`ok   ${name} (${time} ms)${note ? ": " + note : ""}`);
   } catch (error) {
     failures.push(name);
-    const log = host.server?.log().slice(-4000);
+    // Without the requests that went well, the end of the log says more.
+    const lines = host.server?.log().split("\n") ?? [];
+    const log = lines
+      .filter((line) => !line.includes(' 200","method":'))
+      .join("\n")
+      .slice(-8000);
     console.log(`FAIL ${name}`, error, `\nworkerd wrote: ${log}`);
   } finally {
     await host.close();
