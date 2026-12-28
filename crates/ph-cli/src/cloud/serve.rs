@@ -73,7 +73,7 @@ pub struct Serve {
     #[arg(long, value_name = "NAME")]
     client_address_header: Option<String>,
     /// Let the server reach private addresses and this computer, for example a
-    /// database. The code of packages still reaches only public hosts.
+    /// database. A package can then reach them too, through a public name.
     #[arg(long)]
     allow_private_network: bool,
     /// The address of a running `ph-extension-host` for code that needs Node,
