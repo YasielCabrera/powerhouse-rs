@@ -21,17 +21,57 @@ pub async fn shutdown_signal() -> Result<()> {
             .create(name)
         {
             Ok(pipe) => {
-                tokio::select! {result=pipe.connect()=>result?,result=tokio::signal::ctrl_c()=>result?}
+                tokio::select! {result=pipe.connect()=>result?,result=tokio::signal::ctrl_c()=>result?,result=ended()=>result?}
             }
             Err(e) => {
                 tracing::warn!(%e,"stop channel unavailable");
-                tokio::signal::ctrl_c().await?;
+                tokio::select! {result=tokio::signal::ctrl_c()=>result?,result=ended()=>result?}
             }
         }
     }
     #[cfg(not(any(unix, windows)))]
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+/// Ends when Windows is about to end this process, because somebody closes its
+/// console, the user signs out or the computer shuts down. Windows gives it
+/// five seconds then, and nothing if nobody listens.
+#[cfg(windows)]
+async fn ended() -> std::io::Result<()> {
+    use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
+    let (mut close, mut shutdown) = (ctrl_close()?, ctrl_shutdown()?);
+    let mut logoff = match is_service() {
+        true => None,
+        false => Some(ctrl_logoff()?),
+    };
+    let logoff = async {
+        match &mut logoff {
+            Some(logoff) => logoff.recv().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {_=close.recv()=>{},_=shutdown.recv()=>{},_=logoff=>{}}
+    Ok(())
+}
+/// Services have session 0. One hears when any user signs out, and goes on.
+#[cfg(windows)]
+fn is_service() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0;
+    // SAFETY: the pointer is valid during the call.
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) };
+    session == 0
+}
+/// Ends when the lease must go back at once, because the system soon ends this
+/// process. A stop can take longer than Windows waits, and some commands do
+/// not listen to a request to stop.
+pub(crate) async fn last_moment() {
+    #[cfg(windows)]
+    if ended().await.is_ok() {
+        return tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+    std::future::pending().await
 }
 
 /// Run the start of a server until it is done or `stop` ends it. The result is

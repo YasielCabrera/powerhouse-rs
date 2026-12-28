@@ -380,7 +380,19 @@ impl Keeper {
         self.store.moves(mark.map(|mark| mark.to.into()));
         open
     }
-    async fn run(mut self) {
+    /// Give the lease back while the process still works, and write nothing more.
+    async fn leave(&self) {
+        if let Some(term) = self.store.replace(None) {
+            term.over.cancel();
+            let lease = term.lease.write().await;
+            if let Err(error) = self.store.release(&lease).await {
+                tracing::debug!("the lease of {} stays until its end: {error}", self.name);
+            }
+        }
+        self.cancel.cancel();
+    }
+    async fn run(mut self, last: impl Future<Output = ()>) {
+        let mut last = std::pin::pin!(last);
         // The platform stops such a server between two requests, so the end of
         // its lease is no news for the operator.
         let freezes = self.store.sharing == Sharing::Many(Role::Requests);
@@ -388,6 +400,7 @@ impl Keeper {
         loop {
             tokio::select! {
                 _ = self.cancel.cancelled() => return,
+                () = last.as_mut() => return self.leave().await,
                 _ = sleep(self.ttl / 3) => {}
                 _ = self.store.refused.notified() => {}
             }
@@ -468,6 +481,19 @@ impl Owner {
     /// `name` describes the store to an operator. `records` is the memory for
     /// its records, in bytes.
     pub(crate) async fn acquire(
+        backend: Arc<dyn Store>,
+        name: String,
+        ttl_ms: u64,
+        records: usize,
+        wait: Wait,
+        sharing: Sharing,
+    ) -> anyhow::Result<Self> {
+        let last = crate::shutdown::last_moment();
+        Self::acquire_until(last, backend, name, ttl_ms, records, wait, sharing).await
+    }
+    /// `last` comes when the lease must go back, whatever still runs.
+    async fn acquire_until(
+        last: impl Future<Output = ()> + Send + 'static,
         backend: Arc<dyn Store>,
         name: String,
         ttl_ms: u64,
@@ -560,7 +586,7 @@ impl Owner {
             state,
         };
         store.replace(Some(Term::new(held.lease, end, records)));
-        let renewal = tokio::spawn(keeper.run());
+        let renewal = tokio::spawn(keeper.run(last));
         Ok(Self {
             store,
             cancel,
@@ -844,5 +870,30 @@ impl Store for GuardedStore {
             _ => {}
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_lease_goes_back_before_the_system_ends_the_process() -> anyhow::Result<()> {
+        let backend: Arc<dyn Store> = Arc::new(ph_store::MemoryStore::default());
+        let (tell, told) = tokio::sync::oneshot::channel::<()>();
+        let last = async move {
+            let _ = told.await;
+        };
+        let name = || "a test".to_owned();
+        let (wait, one) = (Wait::default(), Sharing::One);
+        let owner = Owner::acquire_until(last, backend.clone(), name(), 60_000, 0, wait, one);
+        let owner = owner.await?;
+        let other = || Owner::acquire(backend.clone(), name(), 60_000, 0, Wait::default(), one);
+        assert!(other().await.is_err());
+        let _ = tell.send(());
+        owner.lost().cancelled().await;
+        assert!(!owner.store().writable());
+        other().await?.close().await?;
+        Ok(())
     }
 }
