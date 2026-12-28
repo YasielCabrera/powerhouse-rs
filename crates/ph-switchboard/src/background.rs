@@ -23,6 +23,7 @@ const EXCHANGES: usize = 4;
 /// Finishes what an outage of the store interrupted.
 pub(crate) struct Resume {
     pub host: ph_api::Host,
+    pub packages: crate::packages::Packages,
     pub regained: watch::Receiver<u64>,
 }
 #[ph_rt::async_trait]
@@ -36,6 +37,10 @@ impl Task for Resume {
         let mut regained = self.regained.clone();
         while let Some(Ok(())) = stop.run_until_cancelled(regained.changed()).await {
             self.host.resume().await?;
+            if let Err(error) = self.packages.follow().await {
+                // The next change of a package tries it again.
+                tracing::warn!("the packages of the store are not in each object: {error:#}");
+            }
         }
         Ok(())
     }

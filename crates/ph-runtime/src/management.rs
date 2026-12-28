@@ -18,7 +18,10 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -232,6 +235,10 @@ pub struct PackageManager {
     current: Arc<RwLock<State>>,
     loader: PackageLoader,
     gate: Arc<Mutex<()>>,
+    /// The last commit failed, so `current` can be older than the store, now or
+    /// later: the commit can arrive after its error. The next one ends this,
+    /// because only one of both can succeed.
+    unsure: Arc<AtomicBool>,
     store: Arc<dyn Store>,
     strict: bool,
 }
@@ -497,6 +504,7 @@ impl PackageManager {
                 current: Arc::new(RwLock::new(state)),
                 loader,
                 gate: Default::default(),
+                unsure: Default::default(),
                 store,
                 strict: cfg.strict_models,
             },
@@ -717,10 +725,11 @@ impl PackageManager {
         // The store has it already.
         Ok(Some(change.stored()))
     }
-    /// The next change that another server with the same store made. None if
-    /// this server has all of them.
+    /// The next change that another server with the same store made, or one of
+    /// this server without an answer of the store. None if this server has all
+    /// of them.
     pub async fn follow(&self, reactor: &Reactor) -> Result<Option<PackageChange>> {
-        if reactor.store().shared().is_none() {
+        if reactor.store().shared().is_none() && !self.unsure.load(Relaxed) {
             return Ok(None);
         }
         let guard = self.gate.clone().lock_owned().await;
@@ -735,6 +744,7 @@ impl PackageManager {
         }
         let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
         current.revision = record.revision;
+        self.unsure.store(false, Relaxed);
         Ok(None)
     }
     /// What an administrator installed here, for [`Self::take`].
@@ -985,14 +995,16 @@ impl PackageChange {
         batch.with_records(more.await?);
         authorize()?;
         let store = self.manager.store.as_ref();
-        let receipt = match store.shared() {
+        let committed = match store.shared() {
             Some(_) => {
                 let news = [(PACKAGES, json!(self.info.name))];
-                ph_store::changes::commit(store, batch, &news).await?
+                ph_store::changes::commit(store, batch, &news).await
             }
-            None => store.commit(batch).await?,
+            None => store.commit(batch).await,
         };
-        self.next.revision = receipt.revisions[place];
+        // The store can have this change without an answer, or an earlier one.
+        self.manager.unsure.store(committed.is_err(), Relaxed);
+        self.next.revision = committed?.revisions[place];
         lock.publish(self.registry);
         *self
             .manager

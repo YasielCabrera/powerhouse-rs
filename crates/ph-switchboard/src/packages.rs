@@ -112,6 +112,19 @@ impl Running {
     }
 }
 
+/// A change that an administrator asked for.
+#[derive(Clone)]
+struct Wanted {
+    info: runtime::Installed,
+    /// The number of its document models. None for a removal.
+    models: Option<usize>,
+}
+impl Wanted {
+    fn is_done(&self, manager: &PackageManager) -> bool {
+        manager.get(&self.info.name).as_ref() == self.models.map(|_| &self.info)
+    }
+}
+
 /// What became of a subgraph the last time.
 #[derive(Clone, Copy, PartialEq)]
 enum Before {
@@ -143,6 +156,8 @@ struct State {
     timeout: Duration,
     reactor: sdk::Reactor,
     changes: Arc<tokio::sync::Mutex<()>>,
+    /// The last change without an answer of the store.
+    unanswered: Mutex<Option<Wanted>>,
 }
 #[derive(Clone)]
 pub(crate) struct Packages(Arc<State>);
@@ -177,6 +192,7 @@ impl Packages {
             api: Default::default(),
             running: AtomicBool::new(false),
             changes: Default::default(),
+            unanswered: Default::default(),
         }))
     }
     fn active(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Running>> {
@@ -817,12 +833,20 @@ impl Packages {
         let r = &self.0.reactor;
         let change = if install {
             let accepts = |package: &_| self.0.provision.check_tables(package);
-            self.manager().install(r, name, url, accepts).await?
+            self.manager().install(r, name, url, accepts).await
         } else {
-            self.manager().uninstall(r, name).await?
+            self.manager().uninstall(r, name).await
         };
-        let count = change.new.as_ref().map(|p| p.models().count());
-        let info = self.apply(change, authorize).await?;
+        let done = match change {
+            Ok(change) => self.finish(change, authorize).await?,
+            // The caller repeats a change that is done, but nobody could say so.
+            Err(error) => {
+                let done = self.done_later();
+                let same =
+                    |done: &Wanted| done.info.name == name && done.models.is_some() == install;
+                done.filter(same).ok_or(error)?
+            }
+        };
         if let Err(error) = crate::objects::tell(&self.0.host).await {
             tracing::warn!("the change of the package {name} is not in each object: {error:#}");
             let message = format!(
@@ -830,16 +854,46 @@ impl Packages {
             );
             return Err(Fault::TRUST_UNAVAILABLE.because(message).into());
         }
-        Ok(match count {
-            Some(count) => json!({"package":info,"documentModelsLoaded":count}),
+        Ok(match done.models {
+            Some(count) => json!({"package":done.info,"documentModelsLoaded":count}),
             None => json!(true),
         })
+    }
+    /// Apply a change. If the store gives no answer, look whether it has it.
+    async fn finish(
+        &self,
+        change: PackageChange,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<Wanted> {
+        let wanted = Wanted {
+            info: change.info.clone(),
+            models: change.new.as_ref().map(|p| p.models().count()),
+        };
+        let Err(error) = self.apply(change, authorize).await else {
+            return Ok(wanted);
+        };
+        if api::store_unavailable(&error).is_some() {
+            *self.unanswered() = Some(wanted.clone());
+            if self.follow_locked().await.is_ok() && wanted.is_done(self.manager()) {
+                return Ok(wanted);
+            }
+        }
+        Err(error)
+    }
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, Option<Wanted>> {
+        self.0.unanswered.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The change without an answer, if this server has it now.
+    fn done_later(&self) -> Option<Wanted> {
+        let wanted = self.unanswered().clone();
+        wanted.filter(|wanted| wanted.is_done(self.manager()))
     }
     /// Install and remove packages until this server has the ones of the first
     /// object, which `records` lists.
     pub async fn follow_home(&self, records: Value) -> Result<()> {
         let packages = self.clone();
         self.exclusive(async move {
+            packages.follow_locked().await?;
             loop {
                 packages.open()?;
                 let reactor = &packages.0.reactor;
@@ -856,17 +910,22 @@ impl Packages {
         .await
     }
     /// Serve the packages that other servers with this store installed, and end
-    /// those that they removed.
+    /// those that they removed. The same for a change of this server that the
+    /// store did not answer.
     pub async fn follow(&self) -> Result<()> {
         let packages = self.clone();
-        self.exclusive(async move { packages.follow_locked().await })
-            .await
+        self.exclusive(async move {
+            packages.follow_locked().await?;
+            match packages.done_later() {
+                // The other objects know nothing of it.
+                Some(_) => crate::objects::tell(&packages.0.host).await,
+                None => Ok(()),
+            }
+        })
+        .await
     }
     async fn follow_locked(&self) -> Result<()> {
         let reactor = &self.0.reactor;
-        if reactor.store().shared().is_none() {
-            return Ok(());
-        }
         // The operator can have approved a package for the other server later.
         let mut read = false;
         loop {
@@ -885,7 +944,7 @@ impl Packages {
             let package = change.info.name.clone();
             let installed = change.new.is_some();
             self.apply(change, || self.open()).await?;
-            tracing::info!(package, installed, "followed another server");
+            tracing::info!(package, installed, "followed the store");
         }
     }
     /// Serve the installed packages that this start runs without. As at the
@@ -976,6 +1035,7 @@ impl Packages {
         let (packages, manifest) = (self.clone(), manifest.to_owned());
         let changed = self.exclusive(async move {
             packages.open()?;
+            packages.follow_locked().await?;
             let reactor = &packages.0.reactor;
             let Some(change) = packages.manager().develop(reactor, &manifest).await? else {
                 return Ok(false);
