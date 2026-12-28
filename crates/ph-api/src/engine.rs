@@ -957,6 +957,15 @@ impl std::error::Error for Consequence {}
 
 /// Where a resolver error happened, in the names of the schema.
 struct Place<'a> {
+    /// The caller may ask again after this time, and `retryAfterMs` has it.
+    pub fn too_many_requests(message: String, after: std::time::Duration) -> Self {
+        let mut refusal = Self::new("TOO_MANY_REQUESTS", message);
+        let millis = after.as_micros().div_ceil(1000) as u64;
+        refusal
+            .extensions
+            .insert("retryAfterMs".into(), json!(millis));
+        refusal
+    }
     graph: &'a dyn Subgraph,
     parent: &'a str,
     field: &'a str,

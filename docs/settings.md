@@ -440,7 +440,7 @@ The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-b
 | `server.metricsAddress` | IP address with port |  | Refused: a Worker has no other address. Use /metrics with server.metricsTokenEnv | Another listener that only serves `/metrics`. |
 | `server.inspection` | `true` or `false` | `true` | Works | Serve the read-only integrity and progress graph. |
 | `server.inspectionAdmin` | `true` or `false` | `false` | Works | Also serve the inspection calls that change something. They need a listed administrator. |
-| `server.inspectionCallsPerMinute` | number | `6` | Works | Integrity checks that one caller may start in a minute. Operators have no limit. |
+| `server.inspectionCallsPerMinute` | number | `6` | Works | Integrity checks that one caller may start in a minute. They come back one after the other, and the error `TOO_MANY_REQUESTS` has the time to wait in `retryAfterMs`. Operators have no limit. |
 | `server.drainSeconds` | number | `30` | No meaning: the platform ends the object without a word | How long a stop waits for requests in progress. |
 | `server.requestSeconds` | number | `60` | Works | The time for a response to start. |
 | `server.leaseWaitMs` | number |  | No meaning: only the object can write | How long a start waits for another server that has the store. 0 does not wait. The default is 5 seconds more than `node.leaseMs`, so that one start after a crash succeeds. |

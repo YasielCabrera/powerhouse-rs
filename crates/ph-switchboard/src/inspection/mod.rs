@@ -4,6 +4,7 @@ mod identity_admin;
 mod keyframes;
 mod memory;
 mod sync_admin;
+mod throttle;
 use crate::{Config, maintenance};
 pub(super) use admin::Admin;
 use anyhow::{Context, Result, bail, ensure};
@@ -16,11 +17,11 @@ use ph_rt::time::Instant;
 use ph_sdk::DocumentKey;
 use ph_wire::Fault;
 use std::{
-    collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 pub(super) use sync_admin::SyncAdmin;
+use throttle::Throttle;
 
 #[derive(Clone)]
 pub(super) struct Inspector {
@@ -35,8 +36,7 @@ pub(super) struct Inspector {
     peers: Vec<String>,
     kind: &'static str,
     facts: Value,
-    limits: Arc<Mutex<BTreeMap<String, (Instant, u32)>>>,
-    calls_per_minute: u32,
+    throttle: Arc<Throttle>,
     slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -100,8 +100,7 @@ impl Inspector {
             cache,
             kind,
             peers,
-            limits: Default::default(),
-            calls_per_minute: config.server.inspection_calls_per_minute,
+            throttle: Arc::new(Throttle::new(config.server.inspection_calls_per_minute)),
             slots: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
@@ -120,18 +119,7 @@ impl Inspector {
             .as_deref()
             .unwrap_or("anonymous")
             .to_ascii_lowercase();
-        let mut limits = self.limits.lock().unwrap_or_else(|e| e.into_inner());
-        limits.retain(|_, (start, _)| start.elapsed() < Duration::from_secs(60));
-        ensure!(
-            limits.contains_key(&user) || limits.len() < 4096,
-            "RATE_LIMITED"
-        );
-        let (_, count) = limits.entry(user).or_insert((Instant::now(), 0));
-        ensure!(
-            *count < self.calls_per_minute,
-            "RATE_LIMITED: too many integrity checks"
-        );
-        *count += 1;
+        self.throttle.charge(user, Instant::now())?;
         Ok(permit)
     }
     fn runners(&self) -> Vec<Runner> {
