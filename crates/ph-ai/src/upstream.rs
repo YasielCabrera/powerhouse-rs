@@ -127,7 +127,10 @@ impl Gateway {
                 .json(&body)?,
             None => self.request(Method::GET, "/models", key.expose())?,
         };
-        let mut upstream = self.http.send(request).await?;
+        let mut upstream = self.http.send(request).await.map_err(|e| match e {
+            ph_http::Error::Timeout(_) => Error::silent(self.options.provider_seconds),
+            other => other.into(),
+        })?;
         let status = upstream.status;
         if !status.is_success() {
             let message = upstream

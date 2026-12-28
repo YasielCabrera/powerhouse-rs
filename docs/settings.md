@@ -559,6 +559,7 @@ The gateway to a language model. It is off without this object. See [additional 
 | `ai.appTitle` | text | `"Powerhouse"` | Works | The name of this application for that service. |
 | `ai.appUrl` | text | `"https://powerhouse.inc"` | Works | The site of this application for that service. |
 | `ai.maxOutputTokens` | number | `4096` | Works | The most tokens in one answer. |
+| `ai.providerSeconds` | number | `300` | Works | The longest time in which the service sends nothing, in seconds. An answer that is not streamed comes only when the model has finished, so a slow model needs more. From 1 to 3,600. |
 | `ai.allowWithoutAuth` | `true` or `false` | `false` | Refused: it needs a server that only this computer reaches | Offer the gateway on an `OPEN` server too. Everybody who reaches it can then use and change the key, so it needs a loopback address. |
 | `ai.demoKeyFile` | path |  | Refused: a Worker has no files. Give it the key as a secret, and set `ai.demoKeyEnv` to the name of this secret | A file with a key that an operator can take over. |
 | `ai.demoKeyEnv` | text |  | Works | The name of the variable with such a key. It is for a server without files, and wins over `demoKeyFile`. |

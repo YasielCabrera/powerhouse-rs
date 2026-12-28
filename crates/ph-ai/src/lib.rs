@@ -25,6 +25,10 @@ pub struct Options {
     pub app_url: String,
     /// The most tokens in one answer.
     pub max_output_tokens: u32,
+    /// The longest time in which the service sends nothing, in seconds. An
+    /// answer that is not streamed comes only when the model has finished, so
+    /// a slow model needs more. From 1 to 3,600.
+    pub provider_seconds: u64,
     /// Offer the gateway on an `OPEN` server too. Everybody who reaches it can
     /// then use and change the key, so it needs a loopback address.
     pub allow_without_auth: bool,
@@ -43,6 +47,7 @@ impl Default for Options {
             app_title: "Powerhouse".into(),
             app_url: "https://powerhouse.inc".into(),
             max_output_tokens: 4096,
+            provider_seconds: 300,
             allow_without_auth: false,
             demo_key_file: None,
             demo_key_env: None,
@@ -54,6 +59,10 @@ impl Options {
         ensure!(
             !self.default_model.trim().is_empty() && self.max_output_tokens > 0,
             "AI gateway requires a model and a positive token limit"
+        );
+        ensure!(
+            (1..=3600).contains(&self.provider_seconds),
+            "ai.providerSeconds must be from 1 to 3600"
         );
         let url = Url::parse(&self.upstream_url)?;
         let local = url.host_str().is_some_and(|s| {
@@ -98,11 +107,12 @@ impl Gateway {
     fn new(mut options: Options, demo: Option<Secret>, keys: Vault) -> Result<Self> {
         options.validate()?;
         options.upstream_url = options.upstream_url.trim_end_matches('/').to_owned();
-        // A long answer can take any time while it moves.
+        // A long answer can take any time while it moves. This is the only limit
+        // for the provider, so the one of the server does not count meanwhile.
         let http = ph_http::open(ph_http::Options {
             timeout: None,
             connect_timeout: Some(Duration::from_secs(15)),
-            idle_timeout: Some(Duration::from_secs(120)),
+            idle_timeout: Some(Duration::from_secs(options.provider_seconds)),
             egress: Egress::operator(),
             direct: false,
         })?;

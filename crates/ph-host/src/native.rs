@@ -275,6 +275,7 @@ impl Server {
                     only(&[
                         "defaultModel",
                         "maxOutputTokens",
+                        "providerSeconds",
                         "upstreamUrl",
                         "appTitle",
                         "appUrl",

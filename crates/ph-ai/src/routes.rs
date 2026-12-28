@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use ph_api::RequestContext;
+use ph_api::{Moves, RequestContext};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -19,6 +19,15 @@ impl Error {
     }
     pub fn provider(status: StatusCode, message: String) -> Self {
         Self(status, "upstream_error", message)
+    }
+    pub fn silent(seconds: u64) -> Self {
+        Self(
+            StatusCode::GATEWAY_TIMEOUT,
+            "upstream_timeout",
+            format!(
+                "The AI provider sent nothing for {seconds} seconds. Try again, stream the answer, or raise ai.providerSeconds on the server."
+            ),
+        )
     }
     pub fn unreachable() -> Self {
         Self(
@@ -177,6 +186,7 @@ impl Gateway {
                 self.keys.set(MODEL, Some(model), actor).await?;
             }
             Route::Models | Route::Chat => {
+                let moves = req.extensions().get::<Moves>().cloned();
                 let (_, secret) = self.keys.setting(KEY).await?.ok_or_else(|| {
                     Error(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -191,7 +201,11 @@ impl Gateway {
                     None
                 };
                 gate()?;
-                return self.forward(secret, chat, ctx).await;
+                let answer = self.forward(secret, chat, ctx);
+                return match moves {
+                    Some(moves) => moves.during(answer).await,
+                    None => answer.await,
+                };
             }
         }
         self.status().await
