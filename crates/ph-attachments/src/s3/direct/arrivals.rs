@@ -5,7 +5,10 @@ use crate::{Opened, Options, hash};
 use axum::{Router, body, extract::State, response::IntoResponse};
 use bytes::Bytes;
 use ph_sdk::{Reactor, Registry, Subject};
-use std::sync::{Mutex, MutexGuard};
+use std::{
+    collections::BTreeSet,
+    sync::{Mutex, MutexGuard},
+};
 
 const FILE: &[u8] = b"the announced file";
 const WRONG: &[u8] = b"some other content";
@@ -26,6 +29,8 @@ struct Bucket {
     downloads: usize,
     uploads: usize,
     copies: usize,
+    /// Each name that got a copy, one for each copy.
+    copied: Vec<String>,
 }
 type Shared = Arc<Mutex<Bucket>>;
 fn lock(bucket: &Shared) -> MutexGuard<'_, Bucket> {
@@ -99,6 +104,7 @@ async fn answer(
             "<CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
             tag(&data)
         );
+        bucket.copied.push(key.clone());
         bucket.files.insert(key, data);
         return plain(StatusCode::OK, &text);
     }
@@ -300,6 +306,29 @@ async fn a_check_that_lost_its_lease_leaves_the_file_to_the_next() -> Result<()>
         assert_eq!(settled.is_some(), data == FILE);
         assert!(!lock(&setup.bucket).files.contains_key(&key));
     }
+    Ok(())
+}
+
+/// A slow check and the next one can run at the same time.
+#[tokio::test]
+async fn each_check_has_a_copy_of_its_own() -> Result<()> {
+    let setup = Setup::new(false).await?;
+    setup.send(FILE).await?;
+    let (service, store) = (&setup.service, setup.service.reactor.store());
+    let page = store.scan(RESERVATION, "", None, 1).await?;
+    let (id, record) = (&page[0].key, page[0].value.clone());
+    let pending: Pending = serde_json::from_value(record)?;
+    let header = pending.stored(&hash(FILE), FILE.len() as u64, None);
+    let direct = service.direct.as_ref().context("no bucket")?;
+    let file = direct.arrived(&incoming(id)).await?.context("no file")?;
+    let check = || service.keep_arrived(&header, id, &file);
+    let (one, two) = tokio::try_join!(check(), check())?;
+    assert!(one.is_some() && one == two);
+    let bucket = lock(&setup.bucket);
+    let own = |name: &&String| name.starts_with("tenant/staging/");
+    let copies: BTreeSet<_> = bucket.copied.iter().filter(own).collect();
+    assert_eq!(copies.len(), 2);
+    assert!(!bucket.files.keys().any(|name| own(&name)));
     Ok(())
 }
 

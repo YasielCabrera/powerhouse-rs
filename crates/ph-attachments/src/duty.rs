@@ -125,11 +125,18 @@ impl Service {
         }
         Ok(())
     }
-    /// Remove what no upload has written to for longer than a reservation
-    /// lasts. Returns the time until the next of them has to go. A failure is no
+    /// Remove what no upload has written to for longer than a reservation or a
+    /// check lasts. Returns the time until the next of them has to go. A failure is no
     /// reason to stop other maintenance.
     async fn sweep_unfinished(&self) -> Option<Duration> {
-        let age = Duration::from_secs(self.ttl_seconds.into()) + MARGIN;
+        let age = Duration::from_secs(self.ttl_seconds.into());
+        #[cfg(feature = "s3")]
+        let age = match self.direct {
+            // The copy of an upload that a server checks is there too.
+            Some(_) => age.max(crate::s3::direct::check_time(self.max_bytes)),
+            None => age,
+        };
+        let age = age.saturating_add(MARGIN);
         match self.blobs.remove_unfinished(age).await {
             Ok(removed) => {
                 if removed.files > 0 {
