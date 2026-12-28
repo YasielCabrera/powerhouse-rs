@@ -398,33 +398,35 @@ async fn count(State(m): State<Metrics>, req: Request, next: Next) -> Response {
     }
     response
 }
-async fn authorized(m: &Metrics, headers: &HeaderMap) -> bool {
+/// The refusal for a caller who is no administrator.
+async fn authorize(m: &Metrics, headers: &HeaderMap) -> Result<(), Response> {
+    let forbidden = || StatusCode::FORBIDDEN.into_response();
     let host = &m.api.host;
     let Ok(config) = host.authorization() else {
-        return false;
+        return Err(forbidden());
     };
     if m.local
         && !host.requires_identity()
         && config.policy() == ph_identity::AuthorizationPolicy::Open
     {
-        return true;
+        return Ok(());
     }
     if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
-        return false;
+        return Err(forbidden());
     }
-    let Ok(identity) = host
+    let identity = host
         .authenticate_request(
             headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok()),
         )
         .await
-    else {
-        return false;
-    };
-    identity
-        .claims()
+        .map_err(|error| ph_api::unchecked(&error).unwrap_or_else(forbidden))?;
+    let claims = identity.claims();
+    claims
         .is_some_and(|c| config.admins().contains(&c.address.to_ascii_lowercase()))
+        .then_some(())
+        .ok_or_else(forbidden)
 }
 /// Set the gauges. Returns the head of the store and what each processor did.
 /// A collector asks for them all the time, so this does not hold the channels
@@ -524,8 +526,8 @@ async fn admin() -> Response {
 }
 async fn metrics_route(State(m): State<Metrics>, headers: HeaderMap) -> Response {
     let scraper = m.token.as_ref().is_some_and(|t| t.allows(&headers));
-    if !scraper && !authorized(&m, &headers).await {
-        return StatusCode::FORBIDDEN.into_response();
+    if !scraper && let Err(refusal) = authorize(&m, &headers).await {
+        return refusal;
     }
     values(&m).await
 }
@@ -554,8 +556,8 @@ async fn values(m: &Metrics) -> Response {
     }
 }
 async fn ops(State(m): State<Metrics>, headers: HeaderMap) -> Response {
-    if !authorized(&m, &headers).await {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(refusal) = authorize(&m, &headers).await {
+        return refusal;
     }
     match collect(&m).await {
         Ok(value) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(value)).into_response(),

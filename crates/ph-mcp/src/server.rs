@@ -179,8 +179,8 @@ impl Tools {
     /// Refuse a caller whose access has ended.
     pub(crate) fn check(&self, identity: Identity) -> Result<(), ErrorData> {
         let valid = self.host.request(identity).valid();
-        valid.map_err(|error| match ph_api::store_unavailable(&error) {
-            Some(reason) => ErrorData::internal_error(reason, None),
+        valid.map_err(|error| match ph_api::undecided(&error) {
+            Some((_, reason)) => ErrorData::internal_error(reason, None),
             None => ErrorData::invalid_request("unauthenticated", None),
         })
     }

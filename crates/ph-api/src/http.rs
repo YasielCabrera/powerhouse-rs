@@ -401,17 +401,16 @@ pub fn authorization(headers: &HeaderMap) -> Result<Option<&str>> {
         .map(|h| h.to_str().context("invalid bearer header"))
         .transpose()
 }
-/// The answer while nobody can check a credential, because the store is away.
-/// The credential can still be valid, so the client must keep it.
-fn unchecked(error: &anyhow::Error) -> Option<Response> {
-    if Fault::TRUST_UNAVAILABLE.caused(error) {
-        let status = StatusCode::SERVICE_UNAVAILABLE;
-        let text = "Nobody can check the credential now. Try again later.";
-        return Some(failure(status, Fault::TRUST_UNAVAILABLE.name(), text));
-    }
-    let reason = crate::store_unavailable(error)?;
-    let status = StatusCode::SERVICE_UNAVAILABLE;
-    Some(failure(status, crate::STORE_UNAVAILABLE, reason))
+/// Tell a client when to send the same request again.
+pub fn later(mut answer: Response) -> Response {
+    const LATER: header::HeaderValue = header::HeaderValue::from_static("5");
+    answer.headers_mut().insert(header::RETRY_AFTER, LATER);
+    answer
+}
+/// The answer while nobody can check a credential.
+pub fn unchecked(error: &anyhow::Error) -> Option<Response> {
+    let (code, text) = crate::undecided(error)?;
+    Some(later(failure(StatusCode::SERVICE_UNAVAILABLE, code, text)))
 }
 fn unauthenticated(error: &anyhow::Error) -> Response {
     unchecked(error).unwrap_or_else(|| denial(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"))
@@ -554,11 +553,8 @@ fn answered(response: async_graphql::Response) -> Response {
             code.is_some_and(|code| *code == async_graphql::Value::from(name))
         })
     };
-    let busy = has(Fault::SERVER_BUSY.name());
-    let refused = busy
-        || has(crate::STORE_UNAVAILABLE)
-        || has(Fault::TRUST_UNAVAILABLE.name())
-        || has(Fault::DRIVE_MOVING.name());
+    let busy = has(Fault::SERVER_BUSY.name()) || has(Fault::TRUST_UNAVAILABLE.name());
+    let refused = busy || has(crate::STORE_UNAVAILABLE) || has(Fault::DRIVE_MOVING.name());
     let moved = has(crate::STORE_MOVED);
     let sync = response.errors.iter().any(|error| {
         let field = error.path.first();
@@ -573,12 +569,9 @@ fn answered(response: async_graphql::Response) -> Response {
     } else {
         StatusCode::OK
     };
-    let mut answer = (status, json_of(&response)).into_response();
+    let answer = (status, json_of(&response)).into_response();
     drop(response);
-    if busy {
-        large::later(&mut answer);
-    }
-    answer
+    if busy { later(answer) } else { answer }
 }
 /// JSON that needs only its own size, and not up to three times as much while
 /// it grows.

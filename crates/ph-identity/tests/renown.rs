@@ -172,10 +172,7 @@ mod http {
             let (endpoint, t) = missing();
             let client = RenownClient::rest(&endpoint).unwrap();
             let login = client.recheck(&claims, now).await;
-            assert!(
-                matches!(login, Err(IdentityError::Unavailable)),
-                "{login:?}"
-            );
+            assert!(matches!(login, Err(IdentityError::Missing)), "{login:?}");
             t.join().unwrap();
         });
     }

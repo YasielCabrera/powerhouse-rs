@@ -41,6 +41,7 @@ RUST_LOG=debug ph-switchboard               # more details in the log
 | --- | --- | --- |
 | `UNAUTHENTICATED` | The token is wrong or too old, lasts too long, or is for another server | Get a new one with `ph-rs access-token`. See [which tokens a server accepts](operations.md#which-tokens-a-server-accepts) |
 | `UNAUTHENTICATED` with a new token | The server cannot confirm the account | Check `PH_RENOWN_URL`. For development, [approve your own identity](operations.md#develop-without-a-renown-service) |
+| `TRUST_UNAVAILABLE` with status 503 | The sign-in service does not answer, or the server has no place for its answer. So nobody can check the token | Keep the token and try again. The log of the server names the reason. See [an outage of the sign-in service](operations.md#an-outage-of-the-sign-in-service) |
 | `HOST_NOT_ALLOWED` | The request uses a name that the server does not know | Set `PH_SWITCHBOARD_PUBLIC_URL` or `PH_SWITCHBOARD_ALLOWED_HOSTS`. See [addresses, browsers and proxies](operations.md#addresses-browsers-and-proxies) |
 | A document does not exist, but you know that it does | The account has no permission. The answer is the same in both cases | Ask for a grant. See [what anonymous callers can read](operations.md#what-anonymous-callers-can-read) |
 | `AmbiguousIdentifierError` | The text is the ID of one document and the slug of another one from a peer | Open the other document by its own ID, and give it another slug |

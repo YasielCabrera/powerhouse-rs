@@ -40,11 +40,9 @@ fn refuse(reason: &'static str) -> Close {
 }
 /// The refusal after a check that failed.
 fn failed(error: &anyhow::Error, reason: &'static str) -> Close {
-    match crate::store_unavailable(error) {
-        Some(_) => Close::new(TRY_AGAIN, "store-unavailable"),
-        None if ph_wire::Fault::TRUST_UNAVAILABLE.caused(error) => {
-            Close::new(TRY_AGAIN, "trust-unavailable")
-        }
+    match crate::undecided(error) {
+        Some((crate::STORE_UNAVAILABLE, _)) => Close::new(TRY_AGAIN, "store-unavailable"),
+        Some(_) => Close::new(TRY_AGAIN, "trust-unavailable"),
         None => refuse(reason),
     }
 }

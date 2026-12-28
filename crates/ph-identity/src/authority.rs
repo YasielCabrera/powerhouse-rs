@@ -41,11 +41,18 @@ struct Slot {
 }
 #[derive(Clone)]
 struct Answer {
-    /// None for an answer of an earlier run of the program. The next
-    /// [`RemoteGrant::refresh`] then always asks.
+    /// None for an answer of an earlier run of the program, and if there was
+    /// none. The next [`RemoteGrant::refresh`] then always asks.
     checked: Option<Instant>,
     expires: Option<i64>,
-    allowed: bool,
+    standing: Standing,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Standing {
+    Allowed,
+    Refused,
+    /// The authority gave no answer to the last question.
+    Unknown,
 }
 
 /// A request can use this proof only with the authority, app DID, account
@@ -60,10 +67,16 @@ impl RemoteGrant {
     pub fn is_current(&self, authority: &Authority, claims: &Claims, now: i64) -> bool {
         self.matches(authority, claims, now)
             && self.slot.answer.lock().is_ok_and(|entry| {
-                entry
-                    .as_ref()
-                    .is_some_and(|v| v.allowed && v.expires.is_none_or(|exp| exp > now))
+                entry.as_ref().is_some_and(|v| {
+                    v.standing == Standing::Allowed && v.expires.is_none_or(|exp| exp > now)
+                })
             })
+    }
+    /// The authority did not answer when somebody asked it last. The
+    /// credential can still be valid.
+    pub fn is_unknown(&self) -> bool {
+        let answer = self.slot.answer.lock();
+        answer.is_ok_and(|v| v.as_ref().is_some_and(|v| v.standing == Standing::Unknown))
     }
     fn matches(&self, authority: &Authority, claims: &Claims, now: i64) -> bool {
         Arc::ptr_eq(&self.issuer, &authority.0)
@@ -80,6 +93,7 @@ impl RemoteGrant {
         result
     }
     async fn ask(&self, claims: &Claims, now: i64) -> Result<()> {
+        let arrived = Instant::now();
         let _guard = self.slot.live.lock().await;
         if let Some(v) = self
             .slot
@@ -87,10 +101,18 @@ impl RemoteGrant {
             .lock()
             .map_err(|_| IdentityError::Unavailable)?
             .as_ref()
-            && v.checked.is_some_and(|at| at.elapsed() < self.issuer.ttl)
+            && let Some(checked) = v.checked
             && v.expires.is_none_or(|exp| exp > now)
         {
-            return v.allowed.then_some(()).ok_or(IdentityError::NotAdmitted);
+            let fresh = checked.elapsed() < self.issuer.ttl;
+            match v.standing {
+                Standing::Allowed if fresh => return Ok(()),
+                Standing::Refused if fresh => return Err(IdentityError::NotAdmitted),
+                // The requests that waited for this question share its result.
+                // Otherwise each of them would wait for the authority again.
+                Standing::Unknown if checked >= arrived => return Err(IdentityError::Unavailable),
+                _ => {}
+            }
         }
         let mut subject = claims.clone();
         // Different bearer expiries may share one wallet verification.
@@ -109,19 +131,18 @@ impl RemoteGrant {
         // Under the lock of the answer, so that an invalidation comes either
         // before this change of the kept credentials or after it.
         let result = self.issuer.settle(&self.binding, checked, now);
-        *answer = match &result {
-            Ok(proof) => Some(Answer {
-                allowed: true,
-                checked: Some(Instant::now()),
-                expires: proof.expires_at,
-            }),
-            Err(IdentityError::Unavailable) => None,
-            Err(_) => Some(Answer {
-                allowed: false,
-                checked: Some(Instant::now()),
-                expires: None,
-            }),
+        let asked = Some(Instant::now());
+        let (standing, checked, expires) = match &result {
+            Ok(proof) => (Standing::Allowed, asked, proof.expires_at),
+            Err(IdentityError::Unavailable) => (Standing::Unknown, asked, None),
+            Err(IdentityError::Missing) => (Standing::Refused, None, None),
+            Err(_) => (Standing::Refused, asked, None),
         };
+        *answer = Some(Answer {
+            checked,
+            expires,
+            standing,
+        });
         result.map(|_| ())
     }
 }
@@ -216,7 +237,13 @@ impl Authority {
                 .oldest
                 .iter()
                 .position(|k| Arc::strong_count(&index.entries[k]) == 1)
-                .ok_or(IdentityError::Unavailable)?;
+                .ok_or_else(|| {
+                    tracing::warn!(
+                        limit = self.0.limit,
+                        "no place for the answer of the Renown service about another account; increase node.renown.cacheEntries"
+                    );
+                    IdentityError::Unavailable
+                })?;
             let id = index.oldest.remove(pos).ok_or(IdentityError::Unavailable)?;
             index.entries.remove(&id);
         }
@@ -249,11 +276,16 @@ impl Authority {
         let binding = Binding::from(claims);
         let slot = self.slot(&binding)?;
         let mut answer = slot.answer.lock().map_err(|_| IdentityError::Unavailable)?;
-        answer.get_or_insert(Answer {
-            checked: None,
-            expires: None,
-            allowed: true,
-        });
+        if answer
+            .as_ref()
+            .is_none_or(|v| v.standing == Standing::Unknown)
+        {
+            *answer = Some(Answer {
+                checked: None,
+                expires: None,
+                standing: Standing::Allowed,
+            });
+        }
         drop(answer);
         Ok(RemoteGrant {
             slot,
@@ -311,7 +343,10 @@ impl Authority {
             {
                 let mut answer = slot.answer.lock().map_err(|_| IdentityError::Unavailable)?;
                 slot.version.fetch_add(1, Ordering::AcqRel);
-                affected += usize::from(answer.take().is_some());
+                let known = answer
+                    .take()
+                    .is_some_and(|v| v.standing != Standing::Unknown);
+                affected += usize::from(known);
                 // Before a new check of this binding can use it.
                 if let Some(keep) = keep {
                     keep.remove(binding);
@@ -364,11 +399,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_resumed_proof_counts_until_the_first_check() {
+        const ADDRESS: &str = "0x0000000000000000000000000000000000000001";
         let client = RenownClient::rest("http://127.0.0.1:1").unwrap();
         let host = Authority::new(client, Duration::from_secs(60));
         let claims = Claims {
-            address: "0x1".into(),
-            app_key: "did:key:z".into(),
+            address: ADDRESS.into(),
+            app_key: crate::AppKey::generate().did().into(),
             chain_id: 1,
             network_id: "eip155".into(),
             expires_at: Some(100),
@@ -377,12 +413,13 @@ mod tests {
         assert!(grant.is_current(&host, &claims, 99));
         assert!(!grant.is_current(&host, &claims, 100));
         // Nobody answers at this address.
+        assert!(!grant.is_unknown());
         assert!(grant.refresh(&host, &claims, 99).await.is_err());
-        assert!(!grant.is_current(&host, &claims, 99));
+        assert!(!grant.is_current(&host, &claims, 99) && grant.is_unknown());
 
         let revision = host.revision();
         host.resume(&claims).unwrap();
-        host.invalidate("0x1", None, None).await.unwrap();
+        host.invalidate(ADDRESS, None, None).await.unwrap();
         assert!(!grant.is_current(&host, &claims, 99));
         assert!(host.revision() > revision);
     }

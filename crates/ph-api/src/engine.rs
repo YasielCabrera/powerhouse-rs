@@ -1031,6 +1031,15 @@ pub fn store_unavailable(error: &anyhow::Error) -> Option<&'static str> {
         _ => None,
     })
 }
+/// The code and the text of an answer to a caller whom nobody can check now.
+/// The credential can still be valid, so the client must keep it.
+pub fn undecided(error: &anyhow::Error) -> Option<(&'static str, &'static str)> {
+    if Fault::TRUST_UNAVAILABLE.caused(error) {
+        let text = "The server cannot check the token now, and it can still be valid. Keep it and try again later.";
+        return Some((Fault::TRUST_UNAVAILABLE.name(), text));
+    }
+    Some((STORE_UNAVAILABLE, store_unavailable(error)?))
+}
 /// Whether the same request can succeed soon. The answer has the status 503,
 /// which every sync client tries again.
 pub(crate) fn is_temporary(error: &anyhow::Error) -> bool {

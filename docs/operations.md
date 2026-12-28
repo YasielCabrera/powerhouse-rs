@@ -318,6 +318,23 @@ Two settings of the `authorization` section help a server that only you can reac
 - With `node.requireCredentials`, a write also needs a proof for its signer. During an outage the server has it only for signers that it checked since its start and for those in `node.issuedCredentials`. Other writes fail with `TRUST_UNAVAILABLE` until the service answers. Reads work.
 - If you turn the setting off, the next start deletes the file. Another Renown address starts with an empty file.
 
+### An outage of the sign-in service
+
+A server with a Renown service asks it about each new token, and again after `cacheTtlMs`. It waits up to 5 seconds for the answer, and requests with the same account and app key wait for the same answer. If the connection fails at once, it tries a second time within these 5 seconds.
+
+**When the service gives no answer, a client must keep its token and try again later.** The token can still be valid, so the server does not call it wrong:
+
+| Way in | Answer |
+| --- | --- |
+| GraphQL, event streams, `/mcp`, attachments, uploads of packages, `/operations`, `/metrics` and HTTP routes of packages | Status 503 with `Retry-After`. The code is `TRUST_UNAVAILABLE`, except for the routes of packages, which only have a text |
+| A WebSocket that opens or is open | The close code 1013 with the reason `trust-unavailable` |
+| An event stream that is open | An error with the code `TRUST_UNAVAILABLE`, and then the end |
+
+- A server error, a timeout and the page of a proxy count as no answer. The same happens while the server has no place for the answer about another account. See [the limit for Renown](#what-holds-memory).
+- Status 401 and the close code 4403 mean that the service has no active credential for the token, or that the token is wrong in itself. The client then needs a new one.
+- The log has a line with the reason, such as `the Renown service gives no usable answer: no connection to https://…`. It names no token and no account.
+- A private server can [keep confirmed credentials](#run-a-private-server-on-your-own-computer) for an outage.
+
 ### Which tokens a server accepts
 
 A client signs its own token with its app key and sends it in the `Authorization` header. Everybody who has the token can act as that user until it ends, so a server limits which tokens it takes.
@@ -1109,7 +1126,7 @@ These parts of the server stay in memory between two requests. All have a limit 
 
 **A smaller limit never deletes data.** The server reads or asks again.
 
-**Keep the limit for Renown above the number of accounts that are connected at once**, each counted once per app. The server does not forget an answer that a connection still uses. If all of them are in use, it refuses further accounts until a connection ends. The gate only needs one entry for each account that it checks at the same moment.
+**Keep the limit for Renown above the number of accounts that are connected at once**, each counted once per app. The server does not forget an answer that a connection still uses. If all of them are in use, further accounts get status 503 with `TRUST_UNAVAILABLE` until a connection ends. The gate only needs one entry for each account that it checks at the same moment.
 
 **The process has more memory than it uses.** The allocator keeps free blocks for the next requests, so the number of the system goes up with the busiest moments and stays there. `powerhouse_memory_used_bytes` in [the metrics](#scrape-the-metrics) is the memory in use. This is one run of the soak for 65 minutes, with 163,000 operations:
 
@@ -1929,7 +1946,7 @@ A server offers its documents to MCP clients at `/mcp`, as in TypeScript. **It a
 
 - The [host and origin rules](#addresses-browsers-and-proxies) apply to `/mcp` too.
 - A proxy on the same computer reaches a loopback server from everywhere. Set `mcp.allowWrites` to `false` there if its clients must not write with tools. GraphQL still lets them write what the policy allows.
-- A refused request gets a JSON-RPC error with the code `-32000` and `id: null`, as in TypeScript. This port adds a hint to the message and a name in `error.data.code`, such as `UNAUTHENTICATED`, `ORIGIN_NOT_ALLOWED` or `HOST_NOT_ALLOWED`.
+- A refused request gets a JSON-RPC error with the code `-32000` and `id: null`, as in TypeScript. This port adds a hint to the message and a name in `error.data.code`, such as `UNAUTHENTICATED`, `TRUST_UNAVAILABLE`, `ORIGIN_NOT_ALLOWED` or `HOST_NOT_ALLOWED`.
 
 These tools change data. Without `allowWrites`, a server does not list them, and a call gets `FORBIDDEN` with the setting to change:
 
