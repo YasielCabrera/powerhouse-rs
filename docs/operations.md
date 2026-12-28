@@ -1550,7 +1550,7 @@ The server replaces passwords, tokens, the query of a URL and the values that a 
 
 #### Failed file transfers
 
-A failed upload or download of an attached file does not stop the operations of the document. The operator console of the server lists these files under **Channels**. `/operations` has the first 100 in `transfers` and their number in `failedTransfers`. An administrator can also ask over GraphQL:
+A large file on a slow line can take any time, also in `ph-rs sync`: its `--timeout` is for the operations, and then for a file that stands still. Ctrl+C stops the command, and the next one begins with the unfinished file again. A failed upload or download of an attached file does not stop the operations of the document. The operator console of the server lists these files under **Channels**. `/operations` has the first 100 in `transfers` and their number in `failedTransfers`. An administrator can also ask over GraphQL:
 
 ```graphql
 query { inspection { failedTransfers { results { remoteName documentId hash fileName direction reason failedAtUtcMs nextAttemptUtcMs } } } }
