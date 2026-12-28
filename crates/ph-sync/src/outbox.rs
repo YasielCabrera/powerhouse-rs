@@ -82,6 +82,14 @@ impl SyncManager {
             }
             for (key, doc) in view.replication_bases(&keys).await? {
                 let id = key.document_id;
+                if doc.closed {
+                    // Nothing of it is sent now. The peer can still wait for
+                    // its deletion, and no other document leads there.
+                    if ch.visible.contains_key(&id) && !ch.is_rejected(&id) {
+                        result.insert(id, BTreeSet::new());
+                    }
+                    continue;
+                }
                 if previous_only {
                     if !doc.deleted {
                         continue;

@@ -87,13 +87,16 @@ pub struct View {
 /// Links and group references are disclosed only for readable scopes.
 /// A signed snapshot can require additional scopes even when the document
 /// itself is visible to the caller.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ReplicationBasis {
     pub protocols: Value,
     pub deleted: bool,
     pub members: BTreeSet<String>,
     pub scopes: BTreeSet<String>,
     pub transferable: bool,
+    /// Nobody knows now who can read it, because it names a closed group. The
+    /// other fields say nothing.
+    pub closed: bool,
 }
 
 impl Reactor {
@@ -479,11 +482,15 @@ impl View {
         if !doc.ready() {
             return Ok(None);
         }
-        // It counts as new when the group opens again, so all of it is sent.
-        let scopes = unless_closed(self.access_head(key, head).await)?;
-        let Some(scopes) = scopes.filter(|scopes| !scopes.is_empty()) else {
-            return Ok(None);
+        let Some(scopes) = unless_closed(self.access_head(key, head).await)? else {
+            return Ok(Some(ReplicationBasis {
+                closed: true,
+                ..Default::default()
+            }));
         };
+        if scopes.is_empty() {
+            return Ok(None);
+        }
         let mut members = BTreeSet::new();
         if scopes.contains(ph_wire::DOCUMENT) {
             members.extend(
@@ -504,6 +511,7 @@ impl View {
             members,
             transferable: self.transferable(key, &scopes, head).await?,
             scopes,
+            closed: false,
         }))
     }
 
@@ -674,7 +682,8 @@ impl View {
         key: &DocumentKey,
         ordinal: Option<u64>,
     ) -> Result<Option<Document>> {
-        let allowed = self.access(key).await?;
+        // One document must not stop a processor.
+        let allowed = unless_closed(self.access(key).await)?.unwrap_or_default();
         if allowed.is_empty() {
             return Ok(None);
         }

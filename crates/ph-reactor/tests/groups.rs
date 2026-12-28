@@ -911,7 +911,13 @@ async fn an_earlier_store_is_converted_once() -> Result<()> {
     let expected = lab.r.replay(&key).await?;
     let changes = lab.r.replay(&group).await?.membership;
     assert_eq!(changes.len(), 302);
-    let image = earlier(&lab, &group).await?;
+    // That version also stored a group without an operation.
+    let empty = lab.create(GROUP_DOCUMENT_TYPE, "main").await?.document_id;
+    let store = MemoryStore::resume(earlier(&lab, &group).await?)?;
+    let mut batch = Commit::default();
+    batch.put("reactor.group", &empty, json!([]));
+    store.commit(batch).await?;
+    let image = store.export().await?;
 
     let mut stops = 0;
     loop {
@@ -928,6 +934,9 @@ async fn an_earlier_store_is_converted_once() -> Result<()> {
         assert!(check.waiting.is_empty() && check.uncertain.is_empty());
         assert_eq!(new.r.replay(&key).await?.rows, expected.rows);
         assert_eq!(new.r.replay(&group).await?.membership, changes);
+        for id in [&group.document_id, &empty] {
+            assert!(!new.r.is_closed_group(id).await?);
+        }
         assert!(
             new.store
                 .scan("reactor.group", "", None, 1)

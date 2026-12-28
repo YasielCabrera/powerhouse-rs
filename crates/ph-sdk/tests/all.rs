@@ -3,6 +3,8 @@
 mod apps;
 mod archives;
 mod changes;
+#[path = "../../ph-store/tests/common/closed.rs"]
+mod closed;
 mod deletion;
 mod directories;
 mod drafts;

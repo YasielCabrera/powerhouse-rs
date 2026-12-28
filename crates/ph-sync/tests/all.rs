@@ -1,5 +1,7 @@
 //! All integration tests of this crate in one program, which links once.
 
+#[path = "../../ph-store/tests/common/closed.rs"]
+mod closed;
 mod intake;
 mod late;
 mod local;

@@ -370,7 +370,9 @@ fn cloned(listing: &Listing) -> Vec<Node> {
     listing.list(None, None).into_iter().cloned().collect()
 }
 async fn document(view: &View, id: &str) -> Result<Option<Document>> {
-    let doc = view.outline(&DocumentKey::main(id), true).await?;
+    // One that names a closed group is left out, as in every list.
+    let doc = view.outline(&DocumentKey::main(id), true).await;
+    let doc = ph_sdk::reactor::unless_closed(doc)?.flatten();
     // A slug finds a document too.
     Ok(doc.filter(|doc| doc.header.id == id))
 }

@@ -691,7 +691,8 @@ impl Reactor {
                 changes: u32::try_from(changes.len())?,
             },
             latest: changes.last().map(MemberChange::millis).transpose()?,
-            ruled: false,
+            // Without an operation, there is nothing to replay.
+            ruled: rows.is_empty(),
         };
         batch
             .guard(MEMBERS, group, known.revision)
