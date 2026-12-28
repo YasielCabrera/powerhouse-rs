@@ -90,6 +90,11 @@ fn sign(
     url.set_query(Some(&format!("{parameters}&X-Amz-Signature={signature}")));
     Ok(url)
 }
+/// The reason can name the address and the credentials.
+fn unsigned(step: &'static str) -> Error {
+    tracing::warn!("could not sign an address of S3 for the {step} of an attachment");
+    Error::NoTarget(step)
+}
 fn incoming(id: &str) -> String {
     format!("incoming/{id}")
 }
@@ -116,7 +121,7 @@ impl Direct {
         let url = self
             .signed_put(&self.key(&incoming(&r.reservation_id)), ttl, &headers)
             .await
-            .map_err(|_| anyhow::anyhow!("could not sign S3 upload"))?;
+            .map_err(|_| unsigned("upload"))?;
         // Every HTTP client sends the length itself, and a page may not set it.
         Ok(
             json!({"kind":"presigned-put","method":"PUT","headers":{"content-type":mime,CHECKSUM:checksum},"url":url.as_str(),"expiresAtUtc":r.expires_at_utc}),
@@ -141,11 +146,7 @@ impl Direct {
             .store
             .signed_url(Method::GET, &self.key(path), Duration::from_secs(ttl))
             .await
-            .map_err(|_| {
-                // The reason can name the address and the credentials.
-                tracing::warn!("could not sign a download from S3");
-                Error::NoTarget
-            })?;
+            .map_err(|_| unsigned("download"))?;
         Ok(
             json!({"kind":"presigned-get","method":"GET","headers":{},"url":url.as_str(),"expiresAtUtc":expires}),
         )
@@ -175,6 +176,7 @@ impl Service {
         let objects = PrefixStore::new(store.clone(), prefix.as_str());
         let mut objects = Objects::new(Arc::new(objects));
         objects.names = Names::Nested;
+        objects.bucket = true;
         let mut s = Self::over(reactor, Arc::new(objects));
         s.direct = Some(Direct { store, prefix });
         Ok(s)
@@ -192,10 +194,8 @@ impl Service {
         ensure!(size <= self.max_bytes, Error::TooLarge);
         let id = &r.reservation_id;
         let path = incoming(id);
-        let object = match self.blobs.open(&path, None).await {
-            Ok(Some(found)) => found,
-            Ok(None) => return Ok(None),
-            Err(_) => anyhow::bail!("could not read S3 reservation"),
+        let Some(object) = self.blobs.open(&path, None).await? else {
+            return Ok(None);
         };
         let header = Header {
             hash: hash.to_owned(),
@@ -269,9 +269,8 @@ impl Service {
                 result.soonest = Some(now);
                 continue;
             }
-            if self.blobs.delete(&incoming(id)).await.is_err() {
-                anyhow::bail!("could not clean S3 staging area");
-            }
+            let cleaned = self.blobs.delete(&incoming(id)).await;
+            cleaned.context("could not clean S3 staging area")?;
             let mut batch = Commit::default();
             batch
                 .guard(CLEANUP, id, record.revision)
@@ -408,21 +407,38 @@ mod tests {
             .with_credentials(Arc::new(NoCredentials))
             .build()?;
         service.direct = Some(Direct {
-            store,
+            store: store.clone(),
             prefix: "tenant".into(),
         });
+        let mut objects = Objects::new(Arc::new(store));
+        objects.bucket = true;
+        service.blobs = Arc::new(objects);
+        let failed = service.blobs.delete("one").await.unwrap_err();
+        assert_eq!(format!("{failed:#}"), "Attachment storage unavailable");
         let routes = crate::router(crate::Routes::new(host, service));
         let server = ph_api::serve_router(routes, "127.0.0.1:0".parse()?).await?;
-        let answer = reqwest::get(format!(
-            "http://{}/attachments/{hash}/download-target?documentId={}",
-            server.address, document.header.id
-        ))
-        .await?;
-        assert_eq!(answer.status(), 502);
-        assert_eq!(
-            answer.json::<Value>().await?,
-            json!({"error":"Attachment download target unavailable"})
-        );
+        let url = format!("http://{}/attachments", server.address);
+        let document = format!("documentId={}", document.header.id);
+        let client = reqwest::Client::new();
+        let upload = json!({"fileName":"b.txt","mimeType":"text/plain","clientHash":crate::hash(b"b"),"sizeBytes":1});
+        for (request, reason) in [
+            (
+                client.get(format!("{url}/{hash}/download-target?{document}")),
+                "Attachment download target unavailable",
+            ),
+            (
+                client.get(format!("{url}/{hash}?{document}")),
+                "Attachment storage unavailable",
+            ),
+            (
+                client.post(format!("{url}/reservations")).json(&upload),
+                "Attachment upload target unavailable",
+            ),
+        ] {
+            let answer = request.send().await?;
+            assert_eq!(answer.status(), 502);
+            assert_eq!(answer.json::<Value>().await?, json!({"error":reason}));
+        }
         Ok(())
     }
 

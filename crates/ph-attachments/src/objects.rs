@@ -4,9 +4,12 @@
 //! An upload is written to a place of its own first. A server that is killed
 //! leaves this file behind, and only the time of the last write tells whether
 //! an upload still runs.
-use crate::blobs::{Blobs, Opened, Removed, Writer};
 #[cfg(feature = "native")]
 use crate::folder::Folder;
+use crate::{
+    Error,
+    blobs::{Blobs, Opened, Removed, Writer},
+};
 use anyhow::Result;
 use bytes::Bytes;
 use futures::TryStreamExt;
@@ -42,6 +45,9 @@ pub(crate) struct Objects {
     #[cfg(feature = "native")]
     pub folder: Option<Folder>,
     pub names: Names,
+    /// Whether another service has the objects. Its errors can name the address
+    /// and the credentials.
+    pub bucket: bool,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Names {
@@ -60,13 +66,24 @@ impl Objects {
             #[cfg(feature = "native")]
             folder: None,
             names: Names::Content,
+            bucket: false,
         }
+    }
+    /// The error for others. That of a bucket only tells what kind it is, and
+    /// only the log has this.
+    fn failed(&self, error: impl Into<anyhow::Error>) -> anyhow::Error {
+        let error = error.into();
+        if !self.bucket {
+            return error;
+        }
+        tracing::warn!("the bucket of the attachments failed: {}", kind(&error));
+        Error::NoStorage.into()
     }
     /// Ignores a file that is not there.
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
         match self.store.rename(&from.into(), &to.into()).await {
             Ok(()) | Err(NotFound { .. }) => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(self.failed(error)),
         }
     }
     /// A file gets smaller blocks than the parts of an object store, so that
@@ -97,22 +114,25 @@ impl Blobs for Objects {
         let options = GetOptions::new().with_range(range);
         let object = match self.store.get_opts(&name.into(), options).await {
             Err(NotFound { .. }) => return Ok(None),
-            object => object?,
+            object => object.map_err(|error| self.failed(error))?,
         };
         let size = object.meta.size;
-        let blocks = object.into_stream().map_err(Into::into);
+        let objects = self.clone();
+        let blocks = object.into_stream();
+        let blocks = blocks.map_err(move |error| objects.failed(error));
         Ok(Some(Opened::new(size, blocks)))
     }
     async fn exists(&self, name: &str) -> Result<bool> {
         match self.store.head(&name.into()).await {
             Err(NotFound { .. }) => Ok(false),
-            found => Ok(found.map(|_| true)?),
+            Err(error) => Err(self.failed(error)),
+            Ok(_) => Ok(true),
         }
     }
     async fn delete(&self, name: &str) -> Result<()> {
         match self.store.delete(&name.into()).await {
             Ok(()) | Err(NotFound { .. }) => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(self.failed(error)),
         }
     }
     fn place(&self, hash: &str) -> Option<String> {
@@ -131,13 +151,13 @@ impl Blobs for Objects {
         }
         let mut removed = Removed::default();
         let mut objects = self.store.list(Some(&Path::from(FOLDER)));
-        while let Some(object) = objects.try_next().await? {
+        while let Some(object) = objects.try_next().await.map_err(|e| self.failed(e))? {
             let written = object.last_modified.timestamp_nanos_opt();
             let written = u64::try_from(written.unwrap_or_default())?;
             match rest(UNIX_EPOCH + Duration::from_nanos(written), age) {
                 Some(rest) => removed.keep(rest),
                 None => {
-                    self.store.delete(&object.location).await?;
+                    self.delete(object.location.as_ref()).await?;
                     removed.files += 1;
                 }
             }
@@ -156,6 +176,28 @@ impl Blobs for Objects {
             true => self.delete(&self.aside(name)).await,
             false => self.rename(&self.aside(name), name).await,
         }
+    }
+}
+/// What the log can tell about an error of a bucket.
+fn kind(error: &anyhow::Error) -> &'static str {
+    use object_store::Error::{PermissionDenied, Unauthenticated};
+    #[cfg(feature = "s3")]
+    if let Some(error) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<object_store::client::HttpError>())
+    {
+        use object_store::client::HttpErrorKind::{Connect, Timeout};
+        return match error.kind() {
+            Connect => "no connection",
+            Timeout => "no answer in time",
+            _ => "the exchange broke off",
+        };
+    }
+    match error.downcast_ref() {
+        Some(PermissionDenied { .. }) => "it does not permit the request",
+        Some(Unauthenticated { .. }) => "it does not accept the credentials",
+        Some(NotFound { .. }) => "the bucket or the file is missing",
+        _ => "the request failed",
     }
 }
 /// The time until a file is older than `age`, or None if it is.
@@ -188,7 +230,8 @@ impl Staged {
 #[async_trait::async_trait]
 impl Writer for Staged {
     async fn append(&mut self, block: Bytes) -> Result<()> {
-        self.writer.put(block).await?;
+        let written = self.writer.put(block).await;
+        written.map_err(|error| self.objects.failed(error))?;
         self.touch().await;
         Ok(())
     }
@@ -203,6 +246,7 @@ impl Writer for Staged {
         match done.await {
             Ok(()) => Ok(place),
             Err(error) => {
+                let error = self.objects.failed(error);
                 self.abort().await;
                 Err(error)
             }
