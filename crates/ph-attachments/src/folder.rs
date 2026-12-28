@@ -42,19 +42,24 @@ impl Folder {
         ph_rt::spawn_blocking(move || remove_files(&folder, age)).await?
     }
 }
+/// A finished file is on the disk before the store knows it. Else a power
+/// failure could leave an empty file that counts as available.
+fn on_disk(directory: &Path) -> Result<LocalFileSystem> {
+    Ok(LocalFileSystem::new_with_prefix(directory)?.with_fsync(true))
+}
 impl Service {
     pub fn filesystem(reactor: Reactor, directory: impl AsRef<Path>) -> Result<Self> {
         let directory = directory.as_ref();
         private::create_folder(directory)?;
         private::warn_exposed(directory, "the attachments");
-        let mut objects = Objects::new(Arc::new(LocalFileSystem::new_with_prefix(directory)?));
+        let mut objects = Objects::new(Arc::new(on_disk(directory)?));
         objects.folder = Some(Folder(directory.join(FOLDER)));
         Ok(Self::over(reactor, Arc::new(objects)))
     }
     /// The files beside a backup, from a server of any kind. They have the name
     /// of their content, or the one that the store of the reactor knows.
     pub fn copied(reactor: Reactor, directory: &Path) -> Result<Self> {
-        let mut objects = Objects::new(Arc::new(LocalFileSystem::new_with_prefix(directory)?));
+        let mut objects = Objects::new(Arc::new(on_disk(directory)?));
         objects.names = Names::Stored;
         Ok(Self::over(reactor, Arc::new(objects)))
     }

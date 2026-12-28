@@ -122,11 +122,11 @@ impl Blobs for Objects {
         let blocks = blocks.map_err(move |error| objects.failed(error));
         Ok(Some(Opened::new(size, blocks)))
     }
-    async fn exists(&self, name: &str) -> Result<bool> {
+    async fn size(&self, name: &str) -> Result<Option<u64>> {
         match self.store.head(&name.into()).await {
-            Err(NotFound { .. }) => Ok(false),
+            Err(NotFound { .. }) => Ok(None),
             Err(error) => Err(self.failed(error)),
-            Ok(_) => Ok(true),
+            Ok(file) => Ok(Some(file.size)),
         }
     }
     async fn delete(&self, name: &str) -> Result<()> {

@@ -26,7 +26,11 @@ pub trait Blobs: Send + Sync {
     async fn begin(&self, size: Option<u64>) -> Result<Box<dyn Writer>>;
     /// The file with this name, or these bytes of it.
     async fn open(&self, name: &str, range: Option<Range<u64>>) -> Result<Option<Opened>>;
-    async fn exists(&self, name: &str) -> Result<bool>;
+    /// The size of the file, without a read of it.
+    async fn size(&self, name: &str) -> Result<Option<u64>>;
+    async fn exists(&self, name: &str) -> Result<bool> {
+        Ok(self.size(name).await?.is_some())
+    }
     /// Without an error if the file is not there.
     async fn delete(&self, name: &str) -> Result<()>;
     /// Every file, in pages, for a storage with its own names. `after` is the
@@ -157,8 +161,8 @@ impl Blobs for Memory {
         let part = futures::stream::once(async { Ok(part) });
         Ok(Some(Opened::new(size, part)))
     }
-    async fn exists(&self, name: &str) -> Result<bool> {
-        Ok(self.files().contains_key(name))
+    async fn size(&self, name: &str) -> Result<Option<u64>> {
+        Ok(self.files().get(name).map(|(data, _)| data.len() as u64))
     }
     async fn delete(&self, name: &str) -> Result<()> {
         self.files().remove(name);

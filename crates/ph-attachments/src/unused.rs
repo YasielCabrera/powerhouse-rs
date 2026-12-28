@@ -573,11 +573,8 @@ impl Service {
         let store = self.reactor.store();
         loop {
             let note = store.get(UNUSED, hash).await?;
-            let header = store.get(HEADER, hash).await?.value;
-            if header.is_none_or(|header| header["status"] != "available") {
-                return Ok(false);
-            }
-            if !self.is_stored(hash).await? {
+            // The client sends the bytes again then.
+            if !self.is_available(hash).await? {
                 return Ok(false);
             }
             if note.value.is_none_or(|note| note["removing"] == true) {

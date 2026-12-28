@@ -429,7 +429,7 @@ impl Service {
                 && item["status"] == "available"
             {
                 selected = serde_json::from_value(item)?;
-                spare = self.own_names && self.is_stored(&hash).await?;
+                spare = self.own_names && self.is_stored(&selected).await?;
                 if !spare {
                     self.settle_place(&mut commit, &hash, name).await?;
                 }
