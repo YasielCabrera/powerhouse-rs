@@ -976,7 +976,7 @@ The operation log keeps every signed operation. The records beside it stay small
 - A job that still waits or runs keeps its receipt, and so do the other jobs of its batch.
 - A repeated action is still recognized after its receipt is gone, because its ID is in the operation log.
 - `waitForJob` fails at once for a deleted receipt. `jobStatus` gives the status `FAILED` with "Job not found", the same answer as for a job that never existed.
-- A job leaves nothing in the database after its receipt is deleted. Only a batch of several jobs leaves one empty row. An earlier version left up to four empty rows for each job. The server removes these rows in small steps, with the first search for expired receipts after an upgrade.
+- A job leaves nothing in the database after its receipt is deleted. An earlier version left up to four empty rows for each job, and one for each batch of several jobs. The server removes these rows in small steps, with the first search for expired receipts after an upgrade.
 - A receipt names the operations that its job added to the log, and does not store them again. Receipts of an earlier version keep their copies until they expire. If you return to an earlier version, it shows no operations for the receipts of this one. The operations themselves are in the log.
 - Only the server, Connect and a `Runtime` of `Builder::open` delete receipts by themselves. An app that uses a `Reactor` without a `Runtime` calls `prune_receipts` itself. An app that [assembles its `Runtime`](applications.md#start-without-a-disk-or-processes) calls the [background work](applications.md#call-the-background-work) of the runtime. Without these calls, all receipts stay.
 

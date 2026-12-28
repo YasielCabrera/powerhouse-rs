@@ -28,10 +28,10 @@ pub struct Compaction {
 }
 
 /// The records that this version removes together with their revisions. Nobody
-/// writes the ID of a job again, and no commit guards the revision of a place
-/// in the list of recent documents. All other deleted records keep their keys,
-/// because a guard can still ask for the revision.
-const FORGOTTEN: [&str; 4] = [INPUT, PROJECT, JOB, RECENT];
+/// writes the ID of a job or a batch again, and no commit guards the revision of
+/// a place in the list of recent documents. All other deleted records keep their
+/// keys, because a guard can still ask for the revision.
+const FORGOTTEN: [&str; 5] = [INPUT, PROJECT, JOB, RECENT, BATCH];
 /// Set when the keys that an earlier version left there are gone.
 const SWEPT: &str = "swept";
 
@@ -350,7 +350,7 @@ impl Reactor {
             index.remaining = index.remaining.checked_sub(removed).ok_or_else(raced)?;
             batch.guard(BATCH, &id, revision);
             if index.remaining == 0 {
-                batch.delete(BATCH, &id);
+                batch.forget(BATCH, &id);
             } else {
                 batch.put(BATCH, &id, json!(index));
             }

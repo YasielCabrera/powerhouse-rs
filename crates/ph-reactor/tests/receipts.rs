@@ -137,6 +137,29 @@ async fn the_keys_of_an_earlier_version_go_away_once() -> Result<()> {
     Ok(())
 }
 
+/// The list of its jobs belongs to the batch, and goes with the last receipt.
+#[tokio::test]
+async fn a_batch_of_several_jobs_leaves_no_key_behind() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(&store, NOW)?;
+    let key = sprint(&r).await?;
+    let plans = vec![plan("a", &key, &[]), plan("b", &key, &["a"])];
+    r.submit_batch(plans, Admission::Local)
+        .await?
+        .wait()
+        .await?;
+    assert_eq!(stored(&store, "reactor.batch").await?.len(), 1);
+    assert_eq!(r.prune_receipts(|| false).await?, 3);
+    assert_eq!(stored(&store, "reactor.batch").await?, [""; 0]);
+    // An earlier version left this one.
+    let mut batch = Commit::default();
+    batch.delete("reactor.batch", "old");
+    store.commit(batch).await?;
+    assert_eq!(r.compact(|| false).await?.markers, 1);
+    assert_eq!(stored(&store, "reactor.batch").await?, [""; 0]);
+    Ok(())
+}
+
 /// The log has the operations, so a receipt with copies of them would double
 /// what a replica keeps.
 #[tokio::test]
