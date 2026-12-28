@@ -1,6 +1,7 @@
 use anyhow::Result;
-use ph_attachment_core::{Options, hash, reference};
+use ph_attachment_core::{Files, Options, hash, reference};
 use ph_connect_worker::{Service, attachments::MAX_BYTES};
+use ph_reactor::Admission;
 use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Propagation, Reactor, Registry};
 use serde_json::{Value, json};
 
@@ -100,23 +101,49 @@ async fn an_erasure_names_the_files_that_no_other_document_uses() -> Result<()> 
         client.delete(key, Propagation::Orphan).await?;
         client.reactor().purge(&key.document_id).await
     };
-    assert_eq!(service.erased_files().await?, [""; 0]);
+    // No erasure, so nobody reads the log.
+    assert!(!service.index_files().await?);
+    let index = Files::new(client.reactor().clone());
+    assert_eq!(index.position().await?, 0);
+    let unused = async |service: &Service| -> Result<Vec<String>> {
+        let found = service.erased_files().await?;
+        assert!(!found.waits);
+        Ok(found.unused)
+    };
+    assert_eq!(unused(&service).await?, [""; 0]);
     erase(&documents[0]).await?;
+    while service.index_files().await? {}
+    let head = client.reactor().store().head().await?;
+    assert!(index.position().await? > 0 && index.position().await? <= head);
     // The next worker finds it too, until the bytes are gone.
-    assert_eq!(service.erased_files().await?, std::slice::from_ref(&own));
+    assert_eq!(unused(&service).await?, std::slice::from_ref(&own));
     let service = Service::new(client.clone());
-    assert_eq!(service.erased_files().await?, std::slice::from_ref(&own));
+    assert_eq!(unused(&service).await?, std::slice::from_ref(&own));
 
     // Somebody attaches the file again.
     let options = json!(Options::new("film.raw", "video/raw").hash_first(&own, 3));
     let reserved = service.attachment("a", "reserve", &options, &[]).await?;
     service.attachment("a", "send", &reserved, b"own").await?;
-    assert_eq!(service.erased_files().await?, [""; 0]);
+    assert_eq!(unused(&service).await?, [""; 0]);
 
     erase(&documents[1]).await?;
-    assert_eq!(service.erased_files().await?, std::slice::from_ref(&shared));
+    assert_eq!(unused(&service).await?, std::slice::from_ref(&shared));
+
+    // An operation of another document names it and did not run yet.
+    let last = client.create_named(ph_examples::files::ID, "Last").await?;
+    let input = json!({"name":"film","attachment":reference(&shared)?});
+    let edit = vec![Action::new("ADD_FILE", input)];
+    let reactor = client.reactor();
+    drop(reactor.accept(&last.key(), edit, Admission::Local).await?);
+    let found = service.erased_files().await?;
+    assert!(found.waits && found.unused.is_empty());
+    assert_eq!(reactor.run(&last.key()).await?, 1);
+    // Then the document uses it, and the note goes.
+    assert_eq!(unused(&service).await?, [""; 0]);
+    erase(&last.key()).await?;
+    assert_eq!(unused(&service).await?, std::slice::from_ref(&shared));
     service.forget_erased(&[shared]).await?;
-    assert_eq!(service.erased_files().await?, [""; 0]);
+    assert_eq!(unused(&service).await?, [""; 0]);
     Ok(())
 }
 

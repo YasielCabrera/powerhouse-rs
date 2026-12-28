@@ -12,7 +12,8 @@ test("a worker that cannot open its Reactor again gives up the profile", async (
         info: () => JSON.stringify({ models: [] }),
         call: async () => "[]",
         listen() {},
-        erasedFiles: async () => "[]",
+        indexFiles: async () => false,
+        erasedFiles: async () => '{"unused":[],"waits":false}',
         async drain() {},
         free() {},
       };
@@ -53,9 +54,10 @@ test("the files of erased documents go, one search for many erasures", async () 
         info: () => JSON.stringify({ models: [] }),
         call: async () => "[]",
         listen: (each) => void (listener = each),
+        indexFiles: async () => false,
         erasedFiles: async () => {
           searches++;
-          return JSON.stringify(erased);
+          return JSON.stringify({ unused: erased, waits: false });
         },
         async forgetErased(hashes) {
           forgotten.push(...JSON.parse(hashes));
@@ -104,6 +106,102 @@ test("the files of erased documents go, one search for many erasures", async () 
   await cleaned();
   assert.equal(searches, before);
   await host.close();
+});
+
+test("a file is stored during the first search, and one that waits goes later", async (t) => {
+  const found = [
+    { unused: ["one"], waits: true },
+    { unused: [], waits: true },
+    { unused: ["two"], waits: false },
+  ];
+  let pages = 0;
+  let read = () => {};
+  const forgotten = [];
+  const WorkerReactor = {
+    async open() {
+      return {
+        info: () => JSON.stringify({ models: [] }),
+        call: async () => "[]",
+        listen() {},
+        indexFiles: async () => {
+          await read();
+          return ++pages < 5;
+        },
+        erasedFiles: async () => JSON.stringify(found.shift()),
+        forgetErased: async (hashes) =>
+          void forgotten.push(...JSON.parse(hashes)),
+        async drain() {},
+        free() {},
+      };
+    },
+  };
+  const host = new ReactorHost({
+    WorkerReactor,
+    autoSync: false,
+    keyProvider: async () => new Uint8Array(32),
+    storage: { directory: "memory://", lock: false },
+  });
+  // The second page waits for a file, which waits for no search.
+  let stored = false;
+  read = async () => {
+    if (pages !== 1) return;
+    await host.journal.removeFiles(async () => []);
+    stored = true;
+  };
+  const pauses = [];
+  const later = host.cleanLater.bind(host);
+  host.cleanLater = () => {
+    pauses.push(host.patience);
+    host.patience = 1;
+    later();
+    host.patience = pauses.at(-1) * 2;
+  };
+  await host.start();
+  t.after(() => host.close());
+  while (found.length || host.cleaning || host.inflight.size)
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  assert.ok(stored);
+  // Two more searches, and each of them reads what is new.
+  assert.equal(pages, 7);
+  assert.deepEqual(forgotten, ["one", "two"]);
+  assert.deepEqual(pauses, [1000, 2000]);
+  assert.equal(host.patience, 1000);
+});
+
+test("a worker that ends does not finish the first search", async () => {
+  let pages = 0;
+  let searches = 0;
+  let reading;
+  const first = new Promise((resolve) => (reading = resolve));
+  const WorkerReactor = {
+    async open() {
+      return {
+        info: () => JSON.stringify({ models: [] }),
+        call: async () => "[]",
+        listen() {},
+        indexFiles: async () => {
+          pages++;
+          reading();
+          await new Promise((resolve) => setTimeout(resolve));
+          return true;
+        },
+        erasedFiles: async () => (searches++, '{"unused":[],"waits":false}'),
+        async drain() {},
+        free() {},
+      };
+    },
+  };
+  const host = new ReactorHost({
+    WorkerReactor,
+    autoSync: false,
+    keyProvider: async () => new Uint8Array(32),
+    storage: { directory: "memory://", lock: false },
+  });
+  await host.start();
+  await first;
+  await host.close();
+  assert.ok(pages > 0);
+  assert.equal(searches, 0);
 });
 
 // A connection with one subscription, over documents that the test changes.
