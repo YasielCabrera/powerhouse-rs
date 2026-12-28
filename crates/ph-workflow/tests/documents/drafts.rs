@@ -787,3 +787,85 @@ async fn later_steps_can_pick_what_the_reactor_blocks_give() -> Result<()> {
     assert_eq!(paths(&tree["nodes"], "").join(" "), full);
     s.stop().await
 }
+
+/// The steps behind such an edge never run, and the run still succeeds.
+#[tokio::test]
+async fn a_run_names_the_edges_that_it_can_never_take() -> Result<()> {
+    const PACKAGE: &str = "@test/late";
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    // A piece that leaves the server later.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let options = NodeOptions {
+        project_root: root.join("../..").canonicalize()?,
+        ..Default::default()
+    };
+    let path = root.join("tests/fixtures/piece.mjs");
+    let package = json!({"name":"piece-late","version":"1.0.0"});
+    let entry = PackageEntry::trusted(path.to_str().context("path")?, "piece", "piece", package);
+    let access = Access::new(Default::default(), || Ok(String::new()));
+    let late = Piece::open(entry, options, access, &Limits::default()).await?;
+    s.engine.replace_pieces(PACKAGE, vec![late])?;
+
+    let says = |key: &str| step(key, CORE, "assert", json!({"value":"x"}));
+    let work = |key: &str, piece: &str| step(key, piece, "props", json!({"name":"x"}));
+    let branch = |left: &str| json!({"name":"","operator":"EXISTS","left":left});
+    let branches = json!({"branches":[branch(""), branch("x")]});
+    let create = async |name: &str, steps: Vec<Value>, edges: &[[&str; 3]]| {
+        let key = s.create(me, WORKFLOW, name).await?;
+        let mut edits = vec![trigger(CORE, "manual", json!({}))];
+        edits.extend(steps.into_iter().map(|step| Edit::new("ADD_STEP", step)));
+        edits.extend(edges.iter().map(|[from, port, to]| {
+            let id = format!("{from}-{port}-{to}");
+            Edit::new("ADD_EDGE", json!({"id":id,"from":from,"to":to,"port":port}))
+        }));
+        edits.extend([publish(), status("ENABLED")]);
+        s.edit(me, &key, edits).await?;
+        let run = s.fire(me, &key).await?;
+        ensure!(run["status"] == "SUCCEEDED", "{run}");
+        let id = run["runId"].as_str().context("run")?.to_owned();
+        anyhow::Ok((key.document_id, id))
+    };
+    let warnings = async |id: &str| {
+        let field = format!(r#"run(id:"{id}"){{warnings warningNotes}}"#);
+        s.ask(me, &field).await
+    };
+
+    let steps = vec![
+        work("one", "piece-test"),
+        says("two"),
+        step("choose", CORE, "router", branches),
+        says("second"),
+        says("third"),
+        step("list", CORE, "loop", json!({"items":[1, 2]})),
+        says("row"),
+    ];
+    let edges = [
+        ["start", "next", "one"],
+        ["one", "success", "two"],
+        ["start", "next", "choose"],
+        ["choose", "branch_2", "second"],
+        ["choose", "branch_3", "third"],
+        ["start", "next", "list"],
+        ["list", "each", "row"],
+    ];
+    let (flow, run) = create("Ports", steps, &edges).await?;
+    let expected = json!({"warnings":2,"warningNotes":[
+        "Edge from \"one\" to \"two\" leaves on port \"success\", which piece-test@1.0.0 action \"props\" never takes",
+        "Edge from \"choose\" to \"third\" leaves on port \"branch_3\", which @powerhousedao/piece-core@1.0.0 action \"router\" never takes",
+    ]});
+    assert_eq!(warnings(&run).await?, expected);
+    let field = format!(r#"runs(workflowId:"{flow}"){{warnings warningNotes}}"#);
+    assert_eq!(s.ask(me, &field).await?, json!([expected]));
+
+    let steps = vec![work("one", "piece-late"), says("two")];
+    let edges = [["start", "next", "one"], ["one", "success", "two"]];
+    let (_, run) = create("Late", steps, &edges).await?;
+    assert_eq!(warnings(&run).await?["warnings"], 1);
+    // Nobody knows the ports of a piece that is not installed.
+    s.engine.replace_pieces(PACKAGE, vec![])?;
+    let none = json!({"warnings":0,"warningNotes":[]});
+    assert_eq!(warnings(&run).await?, none);
+    s.stop().await
+}

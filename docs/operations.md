@@ -2315,6 +2315,8 @@ The `branch`, `router`, `assert` and `loop` steps give the results and errors of
 - A value of the wrong type fails the step. The text `"7"` is a number for the `NUMBER` operators, and `"yes"` is not true or false.
 - `rejectValues` and `allowValues` of `assert` are lists, or one text. A number or `true` in the list matches the same text.
 
+An edge leaves a step on one of the ports of its block: `next` and `error` for most blocks, `true` and `false` for `branch`, `branch_1`, `branch_2` and so on and `otherwise` for `router`, `each` and `next` for `loop`. A run never takes an edge on another port, so the steps behind it do not run, and the run can still succeed. When the run waits or ends, its `warningNotes` have a sentence for each such edge.
+
 A date with a time but without a time zone, such as `2026-03-29T09:00:00`, is a local time of the server. Set the `TZ` variable of the server, for example to `Europe/Madrid`, or write the zone into the date: `2026-03-29T09:00:00+02:00`. On Windows the server uses the time zone of the system and ignores `TZ`. A date without a time, `2026-03-29`, starts at midnight UTC. These rules apply to the `DATE` operators, the `until` setting of `delay` and a `date` input of a manual trigger.
 
 A manual trigger can declare the inputs of its payload in `config.inputs`, in a document and in the settings. The server then checks each payload of `fire` and `fireWorkflow`. It changes a value to the declared type, for example the text `"5"` to the number 5, and adds the defaults. If a required input is missing or a value does not fit, it answers with an error that names every wrong input, and stores no run. A rerun takes the stored payload as it is.

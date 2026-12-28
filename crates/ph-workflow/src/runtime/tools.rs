@@ -16,11 +16,11 @@ const EXPRESSIONS: &[&str] = &[
     "'a' || 'b' picks the first non-empty value, e.g. {{trigger.payload.url || 'https://example.com'}}.",
     "A whole-string expression yields the raw value; text around expressions is interpolated.",
 ];
-/// As in TypeScript, except that a run here has no warning about an edge on an
-/// unknown port, and without the `filter` of a Reactor connection, which both servers refuse.
+/// As in TypeScript, but without the `filter` of a Reactor connection, which both
+/// servers refuse.
 const RULES: &[&str] = &[
     "A workflow is a powerhouse/workflow document. Build it with SET_TRIGGER once, ADD_STEP per step (each with a unique id and key), and ADD_EDGE from the trigger id to the first step and between steps.",
-    "An edge must leave on a port its source declares (getWorkflowBlockConfig lists them): 'next' for the trigger and ordinary steps, 'true' and 'false' for the core branch action, 'error' to route a failure. An edge on any other port is never taken.",
+    "An edge must leave on a port its source declares (getWorkflowBlockConfig lists them): 'next' for the trigger and ordinary steps, 'true' and 'false' for the core branch action, 'error' to route a failure. An edge on any other port is never taken, and the run is flagged with a warning.",
     "A step names its block with pieceName, pieceVersion and actionName; the trigger with pieceName, pieceVersion and triggerName. pieceVersion is an exact semver: copy the fields getWorkflowPieceBlocks or listWorkflowCoreBlocks return.",
     "The built-in blocks (manual, schedule and webhook triggers, branch and assert) belong to the piece @powerhousedao/piece-core.",
     "The core router's ports follow its config: 'branch_1' … 'branch_N', one per entry of its branches list in order, then 'otherwise'. The core loop leaves on 'each' into its body, which runs once per item and must not lead out of the body, and on 'next' after the last item; body steps read {{steps.<loop key>.output.item}} and .index.",
