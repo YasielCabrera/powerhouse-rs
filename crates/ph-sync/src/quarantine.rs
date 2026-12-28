@@ -3,13 +3,13 @@
 //! the order in which they arrived. Those of the dead letter come first.
 use crate::{
     Channel, DeadLetter, HASH_MISMATCH, ProgressReceipt, Role, Row, SyncManager,
-    inbox::check_created_protocol,
     received::{pack, unpack},
 };
 use anyhow::{Context, Result};
 use ph_store::{Commit, Entry, Space};
 use ph_wire::{Fault, Refusal, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 const QUARANTINE: &str = "sync.quarantine";
@@ -47,6 +47,19 @@ pub(crate) struct Quarantine {
     /// The document is new, and the store had no room for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     full: bool,
+    /// The protocols of a new document that this side could not run. A later
+    /// version can support them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocols: Option<Value>,
+}
+
+/// The protocols of the document that these rows create.
+fn unsupported(letter: &DeadLetter, rows: &[Row]) -> Option<Value> {
+    let mut actions = rows.iter().map(|row| &row.operation.action);
+    let created = actions.find(|action| action.kind == "CREATE_DOCUMENT");
+    created
+        .filter(|_| letter.error_type == UNSUPPORTED)
+        .map(|action| action.input["protocolVersions"].clone())
 }
 
 /// What a repair does with the document of a dead letter.
@@ -314,6 +327,7 @@ impl SyncManager {
             next: 1,
             retry: retries(&letter),
             full: Fault::STORE_FULL.caused(&failure.error),
+            protocols: unsupported(&letter, &failure.rows),
         };
         batch.put(QUARANTINE, ch.quarantine_key(&id, 0), pack(&failure.rows)?);
         ch.report(letter);
@@ -348,7 +362,8 @@ impl SyncManager {
             }
         }
         if rows.is_empty() {
-            return self.ask_for_a_hold(ch, id).await;
+            ch.ask_for_a_hold(id);
+            return Ok(());
         }
         let retry = ch.quarantined.get(id).is_some_and(|entry| entry.retry);
         if retry {
@@ -360,7 +375,7 @@ impl SyncManager {
                 Some(failure) => rows = failure.rows,
             }
         }
-        self.ask_for_a_hold(ch, id).await?;
+        ch.ask_for_a_hold(id);
         let mut key = None;
         if let Some((name, mut known)) = last
             && Some(&name) != first.as_ref()
@@ -379,30 +394,6 @@ impl SyncManager {
         batch.put(QUARANTINE, key, pack(&rows)?);
         self.save(ch, batch).await
     }
-    /// Whether this version can run a document that an earlier one refused. As in
-    /// TypeScript, its peer must not hold the document again. The waiting rows
-    /// follow at the next retry.
-    pub(crate) async fn is_stale(&self, ch: &Channel, letter: &DeadLetter) -> Result<bool> {
-        let id = &letter.document_id;
-        if letter.error_type != UNSUPPORTED || !ch.quarantined.contains_key(id) {
-            return Ok(false);
-        }
-        let first = self.parts(ch, Some(id), None).await?.into_iter().next();
-        let rows: Vec<Row> = first.map_or(Ok(vec![]), |part| unpack(part.value))?;
-        let created = rows
-            .iter()
-            .find(|row| row.operation.action.kind == "CREATE_DOCUMENT");
-        Ok(created.is_some_and(|row| check_created_protocol(row).is_ok()))
-    }
-    async fn ask_for_a_hold(&self, ch: &mut Channel, id: &str) -> Result<()> {
-        let refused = |d: &&DeadLetter| d.document_id == id && d.error_type == UNSUPPORTED;
-        if let Some(letter) = ch.dead_letters.iter().find(refused)
-            && !self.is_stale(ch, letter).await?
-        {
-            ch.ask_for_a_hold(id);
-        }
-        Ok(())
-    }
     /// Apply the waiting rows of a document in their order. Without a result
     /// some of them still wait, and the dead letter names the reason.
     pub(crate) async fn release(
@@ -414,6 +405,7 @@ impl SyncManager {
         let mut after = None;
         let mut failed: Option<DeadLetter> = None;
         let mut full = false;
+        let mut protocols = None;
         let mut progress = false;
         'parts: loop {
             let parts = self.parts(ch, Some(id), after.as_deref()).await?;
@@ -445,6 +437,7 @@ impl SyncManager {
                         stop = !repairable(&letter.error_type);
                         if failed.is_none() {
                             full = Fault::STORE_FULL.caused(&failure.error);
+                            protocols = unsupported(&letter, &failure.rows);
                             failed = Some(letter);
                         }
                     }
@@ -465,6 +458,7 @@ impl SyncManager {
                 if let Some(entry) = ch.quarantined.get_mut(id) {
                     entry.retry = retries(&letter);
                     entry.full = full;
+                    entry.protocols = protocols;
                     entry.job = letter.job_id;
                 }
             }
@@ -710,8 +704,7 @@ impl Channel {
     /// document again to a new channel and after each new manifest, so the
     /// request is repeated then.
     fn ask_for_a_hold(&mut self, id: &str) {
-        let letter = |d: &&DeadLetter| d.document_id == id && d.error_type == UNSUPPORTED;
-        if let Some(letter) = self.dead_letters.iter().find(letter) {
+        if let Some(letter) = self.unsupported(id) {
             let branch = letter.branch.clone();
             self.refuse(Refusal {
                 document_id: id.into(),
@@ -719,6 +712,26 @@ impl Channel {
                 kind: None,
             });
         }
+    }
+    fn unsupported(&self, id: &str) -> Option<&DeadLetter> {
+        let refused = |d: &&DeadLetter| d.document_id == id && d.error_type == UNSUPPORTED;
+        let mut letters = self.dead_letters.iter();
+        letters.find(|letter| refused(letter) && !self.is_stale(letter))
+    }
+    /// Whether this version can run a document that an earlier one refused. As in
+    /// TypeScript, its peer must not hold the document again. The waiting rows
+    /// follow at the next retry.
+    pub(crate) fn is_stale(&self, letter: &DeadLetter) -> bool {
+        let waiting = self.quarantined.get(&letter.document_id);
+        let protocols = waiting.and_then(|entry| entry.protocols.as_ref());
+        letter.error_type == UNSUPPORTED
+            && protocols.is_some_and(|protocols| ph_wire::check_protocol(protocols).is_ok())
+    }
+    /// An earlier version can have left a request that nobody needs any more.
+    pub(crate) fn drop_stale_refusals(&mut self) {
+        let mut refusals = std::mem::take(&mut self.refusals);
+        refusals.retain(|r| r.kind.is_some() || self.unsupported(&r.document_id).is_some());
+        self.refusals = refusals;
     }
     pub(crate) fn is_rejected(&self, id: &str) -> bool {
         self.rejected.get(id).is_some_and(Rejection::stops)
