@@ -8,11 +8,9 @@ import {
   constants,
   cpSync,
   existsSync,
-  mkdtempSync,
   readFileSync,
   rmSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   branchesOf,
@@ -25,7 +23,7 @@ import {
 } from "../../ph-connect-worker/js/typescript-history.mjs";
 
 const request = JSON.parse(readFileSync(process.argv[2], "utf8"));
-const temp = mkdtempSync(join(tmpdir(), "ph-typescript-store-"));
+const copies = [];
 const open = [];
 
 // The TypeScript program writes this file next to its open store.
@@ -53,7 +51,8 @@ async function pglite(folder, utc) {
       `The store uses PostgreSQL ${version}, which this tool cannot read`,
     );
   const { PGlite } = await import(versions[version]);
-  const directory = join(temp, "store-" + open.length);
+  const directory = join(request.work, "store-" + open.length);
+  copies.push(directory);
   cpSync(folder, directory, {
     recursive: true,
     mode: constants.COPYFILE_FICLONE,
@@ -322,7 +321,8 @@ try {
   failure = error.message;
 } finally {
   for (const close of open.reverse()) await close().catch(() => {});
-  rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
+  for (const copy of copies)
+    rmSync(copy, { recursive: true, force: true, maxRetries: 5 });
 }
 if (failure) {
   process.stderr.write(failure + "\n");

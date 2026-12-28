@@ -861,6 +861,8 @@ The command needs Node and an SDK checkout with its npm dependencies, because it
 3. Stop the TypeScript server and run the same command without `--check`. If it stops before the end, run it again. A second run adds only what is missing.
 4. Read the result, do the work that `manual` lists, and start the new server.
 
+An import copies the store into a folder `ph-typescript-store-*` in the temporary folder of the system, and deletes it at the end. **If the import was killed, the copy with all documents stays until the next import on this computer.** That import deletes it, but not the folder of an import that still runs. To delete it yourself, make sure that no import runs. An earlier version left two folders that nothing deletes: `ph-typescript-store-*`, whose path the next import prints, and `.tmp*` with the file `records.jsonl`, which has all documents too. Look for both in the temporary folder, and delete them yourself.
+
 | Source | Options |
 | --- | --- |
 | PGlite | `--from` takes the folder `.ph` or its folder `reactor-storage`. The import finds `read-storage` and `attachments` beside it. The command refuses a store that a running process has open. |
