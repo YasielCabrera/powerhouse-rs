@@ -74,7 +74,6 @@ const counter =
   async ({ relationalDb }: IReactorProcessorHostModuleBase) => {
     const db = await relationalDb.createNamespace<Tables>(namespace);
     const { schema } = db;
-    let conflicts = 0;
     const [row, sum] = ["counts", "totals"].map((name) =>
       schema.createTable(name).ifNotExists(),
     );
@@ -86,6 +85,9 @@ const counter =
       .addColumn("id", "text", (c) => c.primaryKey())
       .addColumn("count", "integer", (c) => c.notNull())
       .execute();
+    // A sequence also counts what a transaction takes back.
+    const conflicts = sql.raw(`conflicts_${id}`);
+    await sql`create sequence if not exists ${conflicts}`.execute(db);
     return async (drive: PHDocumentHeader) => [
       {
         id,
@@ -113,10 +115,12 @@ const counter =
                 .values({ ordinal, document })
                 .execute();
               const { name } = operation.action.input as { name: string };
-              // As if another transaction was in the way for the first time.
-              if (name === "conflict" && !conflicts++)
-                await sql`do $$ begin raise exception 'again'
-                  using errcode = '40001'; end $$`.execute(db);
+              // As if another transaction was in the way for the first time,
+              // and not again after a new start.
+              if (name === "conflict")
+                await sql`do $$ begin if nextval('${conflicts}') = 1 then
+                  raise exception 'again' using errcode = '40001';
+                  end if; end $$`.execute(db);
               await db.transaction().execute((trx) =>
                 trx
                   .insertInto("totals")
