@@ -16,7 +16,7 @@ pub use egress::Egress;
 use futures::{Stream, StreamExt};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::use_ring;
+pub use native::{IDLE, use_ring};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{net::IpAddr, pin::Pin, sync::Arc, time::Duration};
 pub use url::Url;

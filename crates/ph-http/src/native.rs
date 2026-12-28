@@ -35,6 +35,13 @@ pub fn use_ring() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+/// How long a client keeps a connection without a request, as `fetch` of Node
+/// does. A server closes it after a time of its own, and a request that is on
+/// its way at that moment is lost. This server waits for 60 seconds, and one in
+/// Node for 5. Nobody knows whether the lost request did its work, so it is
+/// better not to send it there.
+pub const IDLE: Duration = Duration::from_secs(4);
+
 pub(crate) struct Native {
     client: reqwest::Client,
     egress: Egress,
@@ -44,7 +51,9 @@ pub(crate) struct Native {
 impl Native {
     pub fn new(options: Options) -> Result<Self, Error> {
         use_ring();
-        let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let mut client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(IDLE);
         let proxies = (!options.direct && options.egress.allows_proxy()).then(Matcher::from_system);
         if proxies.is_none() {
             client = client.no_proxy();
@@ -127,6 +136,36 @@ impl Client for Native {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The server never closes the connection here, so only the client can.
+    #[tokio::test]
+    async fn a_client_closes_an_idle_connection_before_a_server_does() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let place = listener.local_addr().unwrap();
+        let client = Native::new(Options {
+            direct: true,
+            ..Options::within(Duration::from_secs(60))
+        })
+        .unwrap();
+        let served = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut block = [0; 1024];
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let length = stream.read(&mut block).await.unwrap();
+                assert_ne!(length, 0);
+                head.extend_from_slice(&block[..length]);
+            }
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+            // A server would close it after this time.
+            let end = tokio::time::timeout(Duration::from_secs(60), stream.read(&mut block));
+            end.await.map(|end| end.unwrap_or(0))
+        });
+        let url = Url::parse(&format!("http://{place}/")).unwrap();
+        client.send(Request::get(url)).await.unwrap();
+        assert_eq!(served.await.unwrap().ok(), Some(0));
+    }
 
     #[tokio::test]
     async fn an_answer_that_a_proxy_can_have_brought_has_no_peer() {

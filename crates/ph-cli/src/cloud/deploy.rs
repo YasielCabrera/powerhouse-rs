@@ -391,6 +391,7 @@ pub fn client() -> Result<reqwest::Client> {
     ph_http::use_ring();
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        .pool_idle_timeout(ph_http::IDLE)
         .redirect(reqwest::redirect::Policy::none())
         .build()?)
 }
