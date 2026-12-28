@@ -265,7 +265,7 @@ impl SyncManager {
             }
             return Ok(ch);
         }
-        self.clear_rest(&requested.storage_key()).await?;
+        self.clear_rest(&requested.storage_key(), rev).await?;
         requested.source = source;
         requested.since = remote.since;
         requested.revision = rev;

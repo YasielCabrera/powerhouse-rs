@@ -45,6 +45,26 @@ pub struct Silence {
     /// The documents whose erasure somebody requested and that has not ended.
     pub erasing: BTreeSet<String>,
 }
+/// A deletion that the client did not hear of keeps its channel only for so
+/// many times the age. Something is deleted on most drives.
+const DELETION: u32 = 4;
+
+/// Where a round over all channels is.
+#[derive(Clone, Debug)]
+pub struct Round {
+    /// The clock can jump during a round, so all pages use the first time.
+    now: i64,
+    /// The last channel.
+    after: String,
+}
+/// What one page of a round did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// The channels that are gone.
+    pub removed: usize,
+    /// The records and operations that it read.
+    pub rows: usize,
+}
 fn is_conflict(error: &anyhow::Error) -> bool {
     let error = error.downcast_ref::<StoreError>();
     error.is_some_and(StoreError::is_conflict)
@@ -64,30 +84,41 @@ impl SyncManager {
     /// Look at the next `limit` channels, and remove those whose client did not
     /// ask for this time. A channel stays while received operations wait in it,
     /// or while its client has to hear of the deletion or the erasure of a
-    /// document. Returns the number of the removed ones, or `None` after the
-    /// last channel. It is also `None` while clients can still return after a
-    /// time without this server.
+    /// document. The page ends early when it read `limit` heads or operations
+    /// of the documents of these clients. Returns `None` after the last
+    /// channel. It is also `None` while clients can still return after a time
+    /// without this server. The next round begins without a place.
     pub async fn forget_silent_page(
         &self,
         silence: &Silence,
-        after: &mut Option<String>,
+        place: &mut Option<Round>,
         limit: u32,
-    ) -> Result<Option<usize>> {
-        let mut next = after.clone();
-        let now = ph_wire::parse_millis(&ph_wire::timestamp())?;
-        if next.is_none() {
-            self.finish_removals().await?;
-            if !self.begin_pass(now).await? {
-                return Ok(None);
+    ) -> Result<Option<Swept>> {
+        let (now, mut after) = match place.clone() {
+            Some(round) => (round.now, Some(round.after)),
+            None => {
+                let now = ph_wire::parse_millis(&ph_wire::timestamp())?;
+                self.finish_removals().await?;
+                if !self.begin_pass(now).await? {
+                    return Ok(None);
+                }
+                (now, None)
             }
-        }
-        let Some(page) = self.states_page(&mut next, limit).await? else {
+        };
+        let Some(page) = self.states_page(&mut after, limit).await? else {
+            *place = None;
             return Ok(None);
         };
-        let mut count = 0;
+        let (mut removed, mut rows) = (0, 0);
+        let mut last = None;
         for channel in page.iter().filter(|ch| ch.is_silent(now, silence.age)) {
-            match self.forget_silent(channel, now, silence).await {
-                Ok(removed) => count += usize::from(removed),
+            if rows >= limit as usize {
+                after = last;
+                break;
+            }
+            last = Some(channel.storage_key());
+            match self.forget_silent(channel, now, silence, &mut rows).await {
+                Ok(gone) => removed += usize::from(gone),
                 // The client came back on another server.
                 Err(error) if is_conflict(&error) => {}
                 Err(error) if ph_reactor::is_outage(&error) => return Err(error),
@@ -99,8 +130,9 @@ impl SyncManager {
                 ),
             }
         }
-        *after = next;
-        Ok(Some(count))
+        *place = after.map(|after| Round { now, after });
+        let rows = rows + page.len();
+        Ok(Some(Swept { removed, rows }))
     }
     /// Note this pass. False if no channel may go now.
     async fn begin_pass(&self, now: i64) -> Result<bool> {
@@ -117,12 +149,14 @@ impl SyncManager {
     /// Finish the removals that a crash interrupted.
     pub(crate) async fn finish_removals(&self) -> Result<()> {
         let store = self.reactor.store();
+        let mut after: Option<String> = None;
         loop {
-            let notes = store.scan(SWEEP, REMOVED, None, 64).await?;
-            if notes.is_empty() {
+            let notes = store.scan(SWEEP, REMOVED, after.as_deref(), 64).await?;
+            let Some(last) = notes.last() else {
                 return Ok(());
-            }
-            for note in notes {
+            };
+            after = Some(last.key.clone());
+            for note in &notes {
                 let key = &note.key[REMOVED.len()..];
                 let _guard = self.lock(key).await;
                 self.finish_removal(key).await?;
@@ -131,24 +165,48 @@ impl SyncManager {
     }
     /// The caller has the lock of the channel, whose state is gone.
     pub(crate) async fn finish_removal(&self, key: &str) -> Result<()> {
+        match self.finish_removal_once(key).await {
+            // Another server has a new channel with this name, or finished it.
+            Err(error) if is_conflict(&error) => Ok(()),
+            result => result,
+        }
+    }
+    async fn finish_removal_once(&self, key: &str) -> Result<()> {
+        let store = self.reactor.store();
+        let note = store.get(SWEEP, &removed_key(key)).await?;
+        if note.value.is_none() {
+            return Ok(());
+        }
         // A new channel with this name removed them before its first record.
-        if self.reactor.store().get(STATE, key).await?.value.is_none() {
-            self.clear_rest(key).await?;
+        let state = store.get(STATE, key).await?;
+        if state.value.is_none() {
+            self.clear_rest(key, state.revision).await?;
         }
         let mut batch = Commit::default();
-        batch.delete(SWEEP, removed_key(key));
-        self.reactor.store().commit(batch).await?;
+        batch
+            .guard(SWEEP, removed_key(key), note.revision)
+            .delete(SWEEP, removed_key(key));
+        store.commit(batch).await?;
         Ok(())
     }
     /// Delete the records of a channel that has no state. An earlier version
-    /// does not know all of them.
-    pub(crate) async fn clear_rest(&self, key: &str) -> Result<()> {
+    /// does not know all of them. It is a conflict if the state is not at this
+    /// revision any more, because the records can belong to a new channel then.
+    pub(crate) async fn clear_rest(&self, key: &str, revision: u64) -> Result<()> {
         let prefix = format!("{key}\n");
-        self.clear(QUARANTINE, &prefix, 8).await?;
-        self.clear(INBOX, &prefix, 8).await?;
-        self.clear(CREATED, &prefix, 512).await
+        let gone = Some((key, revision));
+        self.clear_while(QUARANTINE, &prefix, 8, gone).await?;
+        self.clear_while(INBOX, &prefix, 8, gone).await?;
+        self.clear_while(CREATED, &prefix, 512, gone).await
     }
-    async fn forget_silent(&self, found: &Channel, now: i64, silence: &Silence) -> Result<bool> {
+    /// `rows` gets the number of the heads and operations that this read.
+    async fn forget_silent(
+        &self,
+        found: &Channel,
+        now: i64,
+        silence: &Silence,
+        rows: &mut usize,
+    ) -> Result<bool> {
         let _guard = self.lock(&found.storage_key()).await;
         let (_, Some(mut channel)) = self.maybe(found.role, &found.id).await? else {
             return Ok(false);
@@ -159,7 +217,8 @@ impl SyncManager {
             || !channel.is_silent(now, silence.age)
             || self.awaits_marker(&mut channel, ended).await?
             || self.awaits_erasure(&mut channel, &silence.erasing).await?
-            || self.awaits_deletion(&channel).await?
+            || !channel.is_silent(now, silence.age.saturating_mul(DELETION))
+                && self.awaits_deletion(&channel, rows).await?
         {
             return Ok(false);
         }

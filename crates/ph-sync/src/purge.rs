@@ -145,7 +145,8 @@ impl SyncManager {
         found.map(|()| made)
     }
     /// Whether the peer did not hear of the deletion of a document that it has.
-    pub(crate) async fn awaits_deletion(&self, ch: &Channel) -> Result<bool> {
+    /// `rows` gets the number of the heads and operations that this read.
+    pub(crate) async fn awaits_deletion(&self, ch: &Channel, rows: &mut usize) -> Result<bool> {
         let ids = ch.visible.keys().chain([&ch.drive]);
         let ids: BTreeSet<_> = ids
             .chain(ch.holds.keys())
@@ -157,9 +158,12 @@ impl SyncManager {
         let ids: Vec<_> = ids.collect();
         let view = self.reactor.local().unrestricted();
         for ids in ids.chunks(64) {
+            *rows += ids.len();
             for (key, doc) in view.replication_bases(ids).await? {
                 // Nobody can tell the state of a closed group.
-                if (doc.deleted || doc.closed) && self.deletion_waits(ch, &key.document_id).await? {
+                if (doc.deleted || doc.closed)
+                    && self.deletion_waits(ch, &key.document_id, rows).await?
+                {
                     return Ok(true);
                 }
             }
@@ -322,13 +326,13 @@ impl SyncManager {
             {
                 continue;
             }
-            if self.deletion_waits(&ch, id).await? {
+            if self.deletion_waits(&ch, id, &mut 0).await? {
                 pending.push(self.unconfirmed(&ch, id));
             }
         }
         Ok(pending)
     }
-    async fn deletion_waits(&self, ch: &Channel, id: &str) -> Result<bool> {
+    async fn deletion_waits(&self, ch: &Channel, id: &str, rows: &mut usize) -> Result<bool> {
         if ch.outbox.iter().any(|p| p.id == id)
             || ch.holds.contains_key(id)
             || ch.rejected.contains_key(id)
@@ -345,6 +349,7 @@ impl SyncManager {
                 .store()
                 .document(id, &ch.filter.branch, after, 256)
                 .await?;
+            *rows += events.len();
             let done = events.len() < 256;
             for event in events {
                 after = event.ordinal;
