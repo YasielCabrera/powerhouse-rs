@@ -91,6 +91,70 @@ fn the_toolbar_undoes_redoes_and_renames_with_the_keyboard() -> Result<()> {
 }
 
 #[test]
+fn the_keys_undo_and_redo_only_the_document_on_the_page() -> Result<()> {
+    use crate::egui::os::OperatingSystem;
+    const REDO: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+    let mut window = Window::open(WIDE, async |ws| {
+        a_plan(ws).await?;
+        let key = ws.prefs.selected.clone().unwrap();
+        ws.runtime.client.execute(&key, goals(3)).await?;
+        Ok(())
+    })?;
+    with_editor(&mut window);
+    let goal = |shell: &Shell| shell.data.selected.as_ref().unwrap().state[GLOBAL]["goal"].clone();
+    // An undo adds an operation too.
+    let count = |shell: &Shell| shell.data.selected.as_ref().unwrap().revisions[GLOBAL];
+    window.until("the document", |shell| {
+        shell.data.undo && goal(shell) == "Goal 2"
+    })?;
+    let before = count(&window.shell);
+
+    // The document stays selected below the settings and behind a dialog.
+    window.shell.open_settings();
+    window.press_with(Modifiers::COMMAND, Key::Z);
+    window.shell.settings = None;
+    window.shell.open(Dialog::New { protect: false });
+    window.press_with(Modifiers::COMMAND, Key::Z);
+    window.shell.dialog = None;
+    // The commands run in their order, so an undo would be done now.
+    let key = window.shell.data.prefs.selected.clone().unwrap();
+    let name = |shell: &Shell| shell.data.selected.as_ref().unwrap().header.name.clone();
+    window.shell.send(Command::Rename(key, "Road map".into()));
+    window.until("the name", |shell| name(shell) == "Road map")?;
+    // Only the new name.
+    assert_eq!(count(&window.shell), before + 1);
+
+    window.press_with(Modifiers::COMMAND, Key::Z);
+    window.until("one undo", |shell| {
+        shell.data.redo && goal(shell) == "Goal 1"
+    })?;
+    assert_eq!(count(&window.shell), before + 2);
+
+    window.ctx.set_os(OperatingSystem::Mac);
+    window.press_with(Modifiers::COMMAND, Key::Y);
+    window.press_with(REDO, Key::Z);
+    window.until("the redo", |shell| {
+        !shell.data.redo && goal(shell) == "Goal 2"
+    })?;
+    // Without anything to redo, these keys must not undo.
+    window.press_with(REDO, Key::Z);
+    window.press_with(Modifiers::COMMAND, Key::Z);
+    window.until("the next undo", |shell| {
+        shell.data.redo && goal(shell) == "Goal 1"
+    })?;
+    for system in [OperatingSystem::Windows, OperatingSystem::Nix] {
+        window.ctx.set_os(system);
+        window.press_with(Modifiers::COMMAND, Key::Y);
+        window.until("the redo with Y", |shell| goal(shell) == "Goal 2")?;
+        window.press_with(Modifiers::COMMAND, Key::Z);
+        window.until("the undo", |shell| {
+            shell.data.redo && goal(shell) == "Goal 1"
+        })?;
+    }
+    window.close()
+}
+
+#[test]
 fn a_document_closes_to_the_place_where_it_was_opened() -> Result<()> {
     let mut window = Window::open(WIDE, a_plan)?;
     with_editor(&mut window);

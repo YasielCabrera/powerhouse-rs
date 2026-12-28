@@ -19,6 +19,12 @@ pub(super) struct List {
     /// The question about this file is open.
     asks: Option<u64>,
 }
+impl List {
+    /// Whether the question about a file is in front of the page.
+    pub(super) fn asks(&self) -> bool {
+        self.asks.is_some()
+    }
+}
 fn picture(model: Option<&str>) -> &'static icon::Layers {
     match model {
         Some("powerhouse/document-model") => icon::DOCUMENT_MODEL_MODULE,
@@ -107,6 +113,7 @@ impl Shell {
     }
     pub(super) fn uploads(&mut self, ctx: &Context) {
         let Some(drive) = self.target().cloned() else {
+            self.list.asks = None;
             return;
         };
         let own = |upload: &&Arc<Upload>| upload.drive == drive;

@@ -391,7 +391,7 @@ impl Shell {
     }
     /// Whether a dialog is in front of the page.
     fn blocked(&self) -> bool {
-        self.dialog.is_some() || self.upgrade.is_some() || self.missing.open
+        self.dialog.is_some() || self.upgrade.is_some() || self.missing.open || self.list.asks()
     }
     /// Open a document with its history or its access.
     fn visit(&mut self, item: &Item, wanted: Wanted) {
@@ -593,13 +593,21 @@ impl Shell {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             self.open(Dialog::New { protect: false });
         }
-        if let Some(doc) = &self.data.selected {
-            if self.data.redo
-                && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
-            {
+        // The settings can be above a document that is still selected.
+        if self.page() == Page::Document
+            && let Some(doc) = &self.data.selected
+        {
+            // Connect repeats with Shift+Command+Z on a Mac and with Ctrl+Y
+            // elsewhere. The check for undo ignores Shift, so it comes last.
+            let mac = ctx.os().is_mac();
+            let (redo, undo) = ctx.input_mut(|i| {
+                let other = !mac && i.consume_key(Modifiers::COMMAND, Key::Y);
+                let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || other;
+                (redo, i.consume_key(Modifiers::COMMAND, Key::Z))
+            });
+            if redo && self.data.redo {
                 self.send(Command::Redo(doc.key(), "global".into()));
-            } else if self.data.undo && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z))
-            {
+            } else if undo && self.data.undo {
                 self.send(Command::Undo(doc.key(), "global".into()));
             }
         }
