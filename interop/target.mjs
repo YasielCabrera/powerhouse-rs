@@ -5,12 +5,12 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { Worker as Thread } from "node:worker_threads";
 import { buildAndSignCredential } from "@renown/sdk";
 import { MemoryKeyStorage, RenownCryptoBuilder } from "@renown/sdk/node";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -424,28 +424,25 @@ async function account() {
  * first one when `revoked` is true. */
 async function accounts() {
   const [first, second] = await Promise.all([account(), account()]);
-  const server = createServer((request, answer) => {
-    const asked = new URL(request.url, "http://x").searchParams.get("address");
-    const is = ({ address }) => address.toLowerCase() === asked?.toLowerCase();
-    const found = is(second) ? second : first;
-    const gone = found === first && service.revoked;
-    answer.writeHead(gone ? 404 : 200, { "content-type": "application/json" });
-    const { credential } = found;
-    answer.end(JSON.stringify(gone ? {} : { credential }));
+  // Both threads see a change of it at once.
+  const flags = new Int32Array(new SharedArrayBuffer(4));
+  const [one, two] = [first, second].map(({ address, credential }) => ({
+    address,
+    credential,
+  }));
+  const thread = new Thread(new URL("accounts.mjs", import.meta.url), {
+    workerData: { first: one, second: two, flags },
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const service = {
-    url: `http://127.0.0.1:${server.address().port}`,
-    revoked: false,
+  const [url] = await once(thread, "message");
+  return {
+    url,
+    set revoked(value) {
+      Atomics.store(flags, 0, Number(value));
+    },
     first,
     second,
-    close() {
-      server.closeAllConnections();
-      server.close();
-    },
+    close: () => thread.terminate(),
   };
-  return service;
 }
 /** Runs this with such a service. */
 export async function renown(run) {
