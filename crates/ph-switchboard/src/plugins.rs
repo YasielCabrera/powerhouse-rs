@@ -10,11 +10,12 @@ pub use ph_host::plugins::{
     Composition, Contribution, Contributions, Manifest, Order, Provenance, Source,
 };
 use ph_packages::VerifiedPackage;
+use ph_runtime::drives::ResolveDrive;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -456,7 +457,10 @@ impl Pipeline {
                 serde_json::from_value(contribution.value.clone()).with_context(|| {
                     format!("invalid drive from {}", contribution.source.plugin_name)
                 })?;
-            if config.node.drives.iter().any(|d| d.slug == decl.slug) {
+            let root = config.node.project_root.as_deref();
+            let served = decl.resolve(root.unwrap_or(Path::new(".")))?.slug;
+            let mut drives = config.node.resolve_drives()?.into_iter();
+            if drives.any(|drive| drive.slug == served) {
                 continue;
             }
             ensure!(

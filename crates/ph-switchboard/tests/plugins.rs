@@ -160,3 +160,35 @@ async fn a_plugin_that_never_ends_does_not_keep_the_store() -> Result<()> {
     // The lease is free, so the next server does not wait for it.
     Switchboard::start(config).await?.stop().await
 }
+
+/// Declares a drive whose link has a hash of the project path.
+struct Notes;
+#[async_trait]
+impl Plugin for Notes {
+    fn manifest(&self) -> Manifest {
+        let mut manifest = Manifest::new("notes");
+        let drive = json!({"slug":"notes","name":"Notes","projectHash":true});
+        manifest.contributions.insert("drives".into(), vec![drive]);
+        manifest
+    }
+}
+
+#[tokio::test]
+async fn the_host_can_declare_the_drive_of_a_plugin_itself() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut node = runtime::Config::at(dir.path());
+    node.project_root = Some(dir.path().into());
+    let own = json!({"slug":"notes","name":"Own","projectHash":true});
+    node.drives.push(serde_json::from_value(own)?);
+    // A host file gives the server its drives with their final names.
+    node.drives = node.resolve_drives()?;
+    let mut config = Config {
+        node,
+        ..Default::default()
+    };
+    config.server.port = 0;
+    let app = Builder::new(config).plugin(Notes).start().await?;
+    assert_eq!(app.app.runtime.drives.ids.len(), 1);
+    assert_eq!(app.app.config.node.drives[0].name.as_deref(), Some("Own"));
+    app.stop().await
+}

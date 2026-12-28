@@ -462,7 +462,11 @@ impl Session<'_> {
             .switchboard
             .as_ref()
             .context("missing Switchboard")?
-            .live_outputs(&origin, &server.app.runtime.drives.ids)?;
+            .live_outputs(
+                &origin,
+                &server.app.config.node,
+                &server.app.runtime.drives.ids,
+            )?;
         let base = self.base.as_deref();
         let browser = base.map(|base| connect_outputs(&origin, base));
         let window = self.window.is_some();
