@@ -48,8 +48,11 @@ impl Ended {
     fn list(&self) -> MutexGuard<'_, Vec<u64>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    pub fn take(&self) -> Vec<u64> {
-        std::mem::take(&mut self.list())
+    /// Take at most this many. The others stay for the next time.
+    pub fn take(&self, most: usize) -> Vec<u64> {
+        let mut list = self.list();
+        let rest = list.len().saturating_sub(most);
+        list.split_off(rest)
     }
     pub fn extend(&self, operations: Vec<u64>) {
         self.list().extend(operations);
@@ -329,10 +332,12 @@ mod tests {
         assert_eq!(other.follow(&ended), number);
         other.follow(&gone);
         drop((operation, gone));
-        assert!(ended.take().is_empty());
+        assert!(ended.take(2).is_empty());
         drop(other);
-        assert_eq!(ended.take(), [number]);
-        assert!(ended.take().is_empty());
+        assert_eq!(ended.take(2), [number]);
+        assert!(ended.take(2).is_empty());
+        ended.extend(vec![1, 2, 3]);
+        assert_eq!([ended.take(2).len(), ended.take(2).len()], [2, 1]);
         assert_ne!(Operation::default().follow(&ended), number);
     }
 }
