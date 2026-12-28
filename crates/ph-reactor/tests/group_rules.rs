@@ -353,6 +353,32 @@ async fn a_group_that_another_server_replayed_stays_open() -> Result<()> {
     Ok(())
 }
 
+/// The last way out if nothing can repair the store.
+#[tokio::test]
+async fn a_closed_group_can_be_erased_although_a_document_names_it() -> Result<()> {
+    let (earlier, store) = damaged(usize::MAX)?;
+    let [group, other, document] = &earlier.keys[..] else {
+        anyhow::bail!("other documents")
+    };
+    let r = open(store)?;
+    r.recover().await?;
+    let error = r.purge(&other.document_id).await.unwrap_err();
+    assert!(Fault::DOCUMENT_NOT_DELETED.caused(&error), "{error:#}");
+    r.purge(&group.document_id).await?;
+    r.refresh_groups().await?;
+    // The other grants count again.
+    let goal = |goal: &str| vec![Action::new("SET_GOAL", json!({ "goal": goal }))];
+    let owner = r.with_author(person("0xowner"), || Ok(()));
+    let job = owner.execute(document, goal("mine")).await?;
+    job.ensure_applied()?;
+    let member = r.with_author(person("0xcd"), || Ok(()));
+    let job = member.execute(document, goal("no")).await;
+    assert!(job.and_then(|job| job.ensure_applied()).is_err());
+    let doc = r.view(Subject::default()).require(document).await?;
+    assert_eq!(doc.state[GLOBAL]["goal"], json!("mine"));
+    r.check().await?.passed()
+}
+
 /// The import of a log compares each operation with the one of the source.
 #[tokio::test]
 async fn an_imported_log_can_have_the_decisions_of_an_earlier_group() -> Result<()> {

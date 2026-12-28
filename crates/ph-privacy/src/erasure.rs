@@ -189,10 +189,12 @@ impl Privacy {
             for id in ready {
                 pending.remove(&id);
                 let info = inventory.get(&id).cloned().unwrap_or_default();
+                // It takes no operation that deletes it.
+                let live = info.live && !self.host.reactor.is_closed_group(&id).await?;
                 items.push(PlanItem {
                     expanded_from: sources[&id].clone(),
                     document_id: id,
-                    live: info.live,
+                    live,
                     operation_count: info.operation_count,
                     group_referencers: info.group_referencers,
                 });
@@ -576,7 +578,11 @@ impl Privacy {
         let sync = &self.host.sync;
         match item.status {
             ItemStatus::Waiting => {
-                let pending = sync.delete_pending(id).await?;
+                // The history of a closed group has no deletion to wait for.
+                let pending = match self.host.reactor.is_closed_group(id).await? {
+                    true => Default::default(),
+                    false => sync.delete_pending(id).await?,
+                };
                 if !pending.is_empty() && now < parse_millis(&req.deadline)? {
                     let news = self.waiting(item, "delete", &pending);
                     return Ok(news.map(|(peers, detail)| Step {

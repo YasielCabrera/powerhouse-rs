@@ -334,6 +334,8 @@ impl Reactor {
         let local = from_peer.is_none();
         let mut kind = None;
         let mut count = 0u64;
+        // Nobody can delete a closed group, because it takes no operation.
+        let closed = local && self.is_closed_group(id).await?;
         let mut index = Index::new(self);
         let mut kept = vec![];
         let branches = self.branches().await?;
@@ -341,7 +343,7 @@ impl Reactor {
             let doc = &head.document;
             let slot = doc.key().storage_key();
             ensure!(
-                !local || doc.deleted(),
+                !local || doc.deleted() || closed,
                 Fault::DOCUMENT_NOT_DELETED.because("delete all branches before purge")
             );
             applied_deletion |= doc.ready() && !doc.deleted();
@@ -376,7 +378,11 @@ impl Reactor {
         }
         index.finish(&mut batch).await?;
         if local {
-            if let Some(other) = self.referencers(id, true).await?.pop_first() {
+            let others = match closed {
+                true => Default::default(),
+                false => self.referencers(id, true).await?,
+            };
+            if let Some(other) = others.first() {
                 return Err(Fault::GROUP_IN_USE.because(other).into());
             }
             ensure!(
@@ -444,7 +450,8 @@ impl Reactor {
         }
         let audience = self.audience(id);
         record.hidden |= audience.is_some();
-        if let Some(watcher) = self.0.erasure.get() {
+        // A group has no files, and a closed one has no readable history.
+        if let Some(watcher) = self.0.erasure.get().filter(|_| !closed) {
             watcher.erase(id, &kept, &mut batch).await?;
         }
         // Nothing refuses the erasure any more. The receipts of a document can
