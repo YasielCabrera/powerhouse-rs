@@ -481,7 +481,12 @@ impl Host {
             if ph_wire::validate_name(name).is_err() {
                 continue;
             }
-            let key = self.reactor.resolve(&DocumentKey::main(name)).await?;
+            let key = DocumentKey::main(name);
+            let key = match self.reactor.resolve(&key).await {
+                // The object with both documents gives the error.
+                Err(error) if Fault::AMBIGUOUS_IDENTIFIER.caused(&error) => key,
+                found => found?,
+            };
             let id = &key.document_id;
             match self.permissions.5.movers.of(id) {
                 Some(Moving::Gone) => continue,

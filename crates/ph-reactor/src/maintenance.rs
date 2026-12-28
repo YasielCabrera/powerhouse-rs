@@ -279,7 +279,7 @@ impl Reactor {
             let saved = SavedRows::read(&log);
             let (p, mut head) = self.derive(key, log, &mut batch).await?;
             self.move_accounts(&old, found, &mut batch).await?;
-            self.aliases(&mut batch, key, Some(&old), &head).await?;
+            self.settle_slug(key, Some(&old), &head, &mut batch).await?;
             // The keyframes have the decisions without these accounts.
             if self.2 == State::Converting
                 || !found.is_empty()

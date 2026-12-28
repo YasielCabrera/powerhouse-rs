@@ -1,7 +1,7 @@
 use crate::check::SavedRows;
 use crate::{
     ACCOUNTS, ConsistencyToken, Document, DocumentKey, HEAD, History, Job, JobStatus, Outcome,
-    Projection, Reactor, ResultSet, SLUG, Targets, admission::Input, links::Linked,
+    Projection, Reactor, ResultSet, Targets, admission::Input, links::Linked,
     members::OTHER_REFERENCES,
 };
 use anyhow::{Context, Result, ensure};
@@ -166,17 +166,6 @@ fn state_weight(document: &Document) -> Result<usize> {
 }
 
 impl Reactor {
-    pub async fn resolve(&self, key: &DocumentKey) -> Result<DocumentKey> {
-        key.validate()?;
-        let head = self.latest(HEAD, &key.storage_key()).await?;
-        if head.value.is_some() {
-            return Ok(key.clone());
-        }
-        let (_, id) = self.record::<String>(SLUG, &key.storage_key()).await?;
-        Ok(id
-            .map(|id| DocumentKey::new(id, &key.branch))
-            .unwrap_or_else(|| key.clone()))
-    }
     pub(crate) async fn head(&self, key: &DocumentKey) -> Result<(u64, Option<Head>)> {
         self.verify_profile().await?;
         let head = self.latest(HEAD, &key.storage_key()).await?;
@@ -393,51 +382,6 @@ impl Reactor {
         let (mut projection, _) = self.derive(key, log, &mut Commit::default()).await?;
         projection.document.join()?;
         Ok(projection)
-    }
-
-    pub(crate) async fn aliases(
-        &self,
-        batch: &mut Commit,
-        key: &DocumentKey,
-        previous: Option<&Head>,
-        current: &Head,
-    ) -> Result<()> {
-        let before = previous
-            .filter(|h| !h.document.deleted() || h.document.keep_slug)
-            .map(|h| h.document.header.slug.as_str())
-            .unwrap_or("");
-        let after = if current.document.deleted() && !current.document.keep_slug {
-            ""
-        } else {
-            &current.document.header.slug
-        };
-        if before == after {
-            return Ok(());
-        }
-        if !before.is_empty() {
-            let old = DocumentKey::new(before, &key.branch).storage_key();
-            let (r, existing) = self.record::<String>(SLUG, &old).await?;
-            if existing.as_ref() == Some(&key.document_id) {
-                batch.guard(SLUG, &old, r).delete(SLUG, &old);
-            }
-        }
-        if !after.is_empty() {
-            let slug = DocumentKey::new(after, &key.branch).storage_key();
-            let (r, existing) = self.record::<String>(SLUG, &slug).await?;
-            ensure!(
-                existing.is_none_or(|id| id == key.document_id),
-                "DocumentSlugAlreadyExistsError"
-            );
-            if after != key.document_id {
-                let doc = self.store().get(HEAD, &slug).await?;
-                ensure!(doc.value.is_none(), "DocumentSlugAlreadyExistsError");
-                batch.guard(HEAD, &slug, doc.revision);
-            }
-            batch
-                .guard(SLUG, &slug, r)
-                .put(SLUG, &slug, json!(key.document_id));
-        }
-        Ok(())
     }
 
     async fn are_new(&self, key: &DocumentKey, actions: &[ph_wire::Action]) -> Result<bool> {
@@ -740,13 +684,6 @@ impl Reactor {
                 .coordinates
                 .extend(segment.consistency_token.coordinates);
         }
-        let mut changed_slugs = BTreeSet::new();
-        for (ns, k, _) in &batch.changes {
-            ensure!(
-                ns != SLUG || changed_slugs.insert(k),
-                "DocumentSlugAlreadyExistsError"
-            );
-        }
         result
             .operations
             .sort_by_key(|op| order.get(&op.id).copied());
@@ -1028,7 +965,8 @@ impl Reactor {
             self.0.contents.keep(&projection.document, head.links);
             self.write_keyframes(previous.as_ref(), &head, touched.keys(), anchor, batch)
                 .await?;
-            self.aliases(batch, key, previous.as_ref(), &head).await?;
+            self.claim_slug(key, previous.as_ref(), &head, batch)
+                .await?;
             if previous
                 .as_ref()
                 .is_none_or(|old| old.groups != head.groups)

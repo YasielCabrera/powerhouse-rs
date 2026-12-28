@@ -37,8 +37,14 @@ impl Reactor {
         }
     }
     /// Before a job: the new names that its actions bring. Each way to write
-    /// comes here, also sync and batches.
-    pub(crate) async fn reserve_names(&self, key: &DocumentKey, actions: &[Action]) -> Result<()> {
+    /// comes here, also sync and batches. The slug of a document from a peer is
+    /// not reserved, because the document must arrive also if it is taken.
+    pub(crate) async fn reserve_names(
+        &self,
+        key: &DocumentKey,
+        actions: &[Action],
+        peer: bool,
+    ) -> Result<()> {
         if self.0.reserve.get().is_none() {
             return Ok(());
         }
@@ -51,7 +57,7 @@ impl Reactor {
                     new.ids.insert(id);
                 }
             }
-            if creates || action.kind == "SET_SLUG" {
+            if !peer && (creates || action.kind == "SET_SLUG") {
                 let slug = action.input["slug"].as_str().unwrap_or_default();
                 if ph_wire::validate_name(slug).is_ok() && slug != key.document_id {
                     new.slugs.insert(slug.to_owned());
@@ -66,11 +72,7 @@ impl Reactor {
                     "A document with id \"{id}\" already exists in another object of this server"
                 ))
                 .into()),
-            Some(slug) => Err(Fault::BAD_USER_INPUT
-                .because(format!(
-                    "DocumentSlugAlreadyExistsError: another object of this server has a document with the name \"{slug}\""
-                ))
-                .into()),
+            Some(slug) => Err(crate::slugs::slug_taken(&slug).into()),
         }
     }
 }

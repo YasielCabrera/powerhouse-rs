@@ -336,7 +336,7 @@ A request can also get one of these answers:
 | `DRIVE_MOVING` | 503 | The drive [moves to another object](#move-a-drive). The server did nothing for this request, so send it again |
 | `OBJECT_UNAVAILABLE` | 503 | One object gives no answer, and it can have the document. Try again. **The server never guesses**, so it does not say "not found" and does not create a document a second time |
 
-**IDs and slugs are unique in the whole server.** Before a document gets one, its object asks all others. So a new document needs an answer of each object, and it does not matter which way the document comes: from a client, a sync peer or a package. A document that another object already has is refused with `DocumentAlreadyExistsError`. For a sync peer, this is a dead letter with the reason, and its other documents go on.
+**IDs and slugs are unique in the whole server.** Before a document gets one, its object asks all others. So a new document needs an answer of each object, and it does not matter which way the document comes: from a client, a sync peer or a package. A document that another object already has is refused with `DocumentAlreadyExistsError`. For a sync peer, this is a dead letter with the reason, and its other documents go on. **Only a sync peer can bring a slug twice**, because its document has the slug already. Both documents then stay, and a request with the slug can find each of them or fail with `DRIVES_APART`. Use the ID, or give one of them another slug.
 
 ### Permissions
 

@@ -93,6 +93,25 @@ async fn relationships_can_be_updated_and_moved_only_as_in_typescript() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn a_client_cannot_use_a_slug_twice() -> Result<()> {
+    let api = api()?;
+    let create = r#"mutation{Sprint{createDocument(name:"Any",slug:"plan"){id}}}"#;
+    graphql(&api, create, json!({})).await?;
+    let other = r#"mutation{Sprint{createDocument(name:"Any",slug:"other"){id}}}"#;
+    graphql(&api, other, json!({})).await?;
+    let rename = r#"mutation($action:ActionInput!){execute(documentIdOrSlug:"other",actions:[$action]){slug}}"#;
+    let action = json!(Action::scoped("header", "SET_SLUG", json!({"slug":"plan"})));
+    for (query, vars) in [(create, json!({})), (rename, json!({"action":action}))] {
+        let request = Request::new(query).variables(Variables::from_json(vars));
+        let refused = api.execute("", Identity::default(), request).await?;
+        let error = json!(refused.errors);
+        let code = &error[0]["extensions"]["code"];
+        assert_eq!(code, "DocumentSlugAlreadyExistsError", "{error}");
+    }
+    Ok(())
+}
+
 struct Echo(&'static str, &'static str);
 #[async_trait]
 impl Subgraph for Echo {

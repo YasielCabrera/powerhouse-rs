@@ -11,7 +11,7 @@ use axum::{
 };
 use ph_api::{Api, ApiBuilder, HOME, Host, ModelGraph, Peers, async_trait};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::{Action, Client, Creation, DocumentKey, GLOBAL, Grant, Principal};
+use ph_sdk::{Action, Admission, Client, Creation, DocumentKey, GLOBAL, Grant, Principal, Reactor};
 use ph_store::MemoryStore;
 use ph_system_models::DRIVE;
 use ph_wire::Fault;
@@ -317,6 +317,23 @@ async fn a_name_of_another_object_is_taken_on_each_way() -> Result<()> {
         let error = format!("{:#}", error.expect_err("the name is taken"));
         assert!(error.contains("DocumentSlugAlreadyExistsError"), "{error}");
     }
+
+    // A peer cannot choose another slug, so its document arrives with this one.
+    let peer = Client::from(Reactor::memory(ph_examples::registry()?)?);
+    let same = peer.create_named(ph_examples::SPRINT, "Same").await?.key();
+    peer.slug(&same, "team").await?;
+    let streams = peer.reactor().history(&same).await?.streams;
+    for scope in ["document", "header"] {
+        let actions = streams[scope].iter().map(|op| op.action.clone()).collect();
+        let sender = Admission::Peer {
+            channel: "peer".into(),
+            document_type: ph_examples::SPRINT.into(),
+        };
+        let sent = home.reactor().submit_as(&same, actions, sender).await?;
+        sent.readable().await?.ensure_applied()?;
+    }
+    assert_eq!(home.read().require(&same).await?.header.slug, "team");
+    assert_eq!(far.read().require(&drive).await?.header.slug, "team");
 
     // No route sees the documents that sync, batches and packages make.
     let draft = || home.new_document(ph_examples::SPRINT, None, Creation::default());

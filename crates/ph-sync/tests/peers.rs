@@ -58,6 +58,45 @@ async fn filtered_backfill_late_creation_and_no_echo() -> Result<()> {
 }
 
 #[tokio::test]
+async fn two_documents_with_one_slug_arrive_on_both_peers() -> Result<()> {
+    let (host, a) = app()?;
+    let (client, b) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let remote = Remote::drive("same-slug", &drive.document_id);
+    let server = a.peer(user());
+    b.sync(&remote, &server, TIME).await?;
+    let mut keys = vec![];
+    for (app, name) in [(&client, "Here"), (&host, "There")] {
+        let file = app.create_named(ph_examples::SPRINT, name).await?;
+        app.slug(&file.key(), "plan").await?;
+        app.drive(&drive).add(&file, None).await?;
+        keys.push(file.key());
+    }
+    for _ in 0..2 {
+        b.sync(&remote, &server, TIME).await?;
+    }
+    let mut owners = vec![];
+    for (app, sync) in [(&host, &a), (&client, &b)] {
+        for key in &keys {
+            assert_eq!(app.read().require(key).await?.header.slug, "plan");
+            assert!(app.drive(&drive).node(&key.document_id).await.is_ok());
+        }
+        for channel in sync.channels().await? {
+            assert!(
+                channel.dead_letters.is_empty(),
+                "{:?}",
+                channel.dead_letters
+            );
+        }
+        app.reactor().rebuild_all().await?;
+        let owner = app.reactor().resolve(&DocumentKey::main("plan")).await?;
+        owners.push(owner);
+    }
+    assert_eq!(owners, [keys[1].clone(), keys[1].clone()]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_late_edit_reaches_other_peers_without_resending_the_tail() -> Result<()> {
     let (host, server) = app()?;
     let drive = host.create_named(ph_examples::DRIVE, "Hub").await?;

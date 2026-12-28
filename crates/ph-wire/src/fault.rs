@@ -19,6 +19,7 @@ macro_rules! faults {
 }
 faults! {
     ACTION_DENIED = "ActionDeniedError",
+    AMBIGUOUS_IDENTIFIER = "AmbiguousIdentifierError",
     AUTH_EVALUATION_UNSUPPORTED = "AUTH_EVALUATION_UNSUPPORTED",
     BAD_USER_INPUT = "BAD_USER_INPUT",
     CHANNEL_OWNER_MISMATCH = "ChannelOwnerMismatchError",
@@ -27,6 +28,7 @@ faults! {
     DOCUMENT_NOT_DELETED = "DocumentNotDeletedError",
     DOCUMENT_NOT_FOUND = "DocumentNotFoundError",
     DOCUMENT_PURGED = "DocumentPurgedError",
+    DOCUMENT_SLUG_ALREADY_EXISTS = "DocumentSlugAlreadyExistsError",
     DOWNGRADE_NOT_SUPPORTED = "DowngradeNotSupportedError",
     DRIVE_MOVING = "DRIVE_MOVING",
     EXECUTOR_CRASHED = "EXECUTOR_CRASHED",
