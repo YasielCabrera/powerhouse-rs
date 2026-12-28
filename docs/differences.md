@@ -367,6 +367,7 @@ For the same rows, Rust and TypeScript return the same periods, values and label
 | Two dimensions whose paths have labels | Both have the label of the last one | Each path has its own label | One label would be wrong. |
 | One path in two dimensions, such as `team` and `area` | Counts a row once for each of these dimensions, so the values are too large | Counts each row once | A value must not depend on the dimensions of other rows. |
 | A `start` or `end` that is not a date | Ignores it | `BAD_USER_INPUT` | The answer would have other periods than the caller asked for. |
+| A value with more than about seven digits, such as `1234567.89` | Stores it as a number of 4 bytes, and answers `1234567.9` | Answers `1234567.89` | The answer has what the package wrote. |
 | A currency conversion without a `start` and without a price for a period | `value` is `null`, with a GraphQL error for each such value | `value` is `null` | The other periods are complete, and many clients drop an answer with errors. |
 
 The `analyticsStore` of a package differs too:

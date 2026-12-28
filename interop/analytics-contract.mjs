@@ -125,6 +125,32 @@ function check(title, inputs, queries) {
   );
 }
 {
+  const large = (day) => row(day, 1234567.89, { team: "ops" });
+  check(
+    "values with more than seven digits",
+    [large("2024-02-01"), large("2024-02-02")],
+    [
+      differs(
+        series({
+          start: "2024-02-01",
+          end: "2024-02-03",
+          granularity: "daily",
+          metrics: ["Budget"],
+          dimensions: [{ name: "team", select: "ops", lod: 1 }],
+        }),
+        [
+          "2024/02/01: ops 1234567.89 of 1234567.89",
+          "2024/02/02: ops 1234567.89 of 2469135.78",
+        ],
+        [
+          "2024/02/01: ops 1234567.9 of 1234567.9",
+          "2024/02/02: ops 1234567.9 of 2469135.8",
+        ],
+      ),
+    ],
+  );
+}
+{
   const metric = (name, value) =>
     row("2024-02-01", value, { team: "ops" }, { metric: name });
   const count = (metrics) =>
