@@ -90,6 +90,12 @@ impl Input {
     }
 }
 
+/// The part of an action that names its signer and any delegation. The input
+/// can be large, and nobody looks for them there.
+fn signer_part(action: &Action) -> Value {
+    json!({"type": action.kind, "context": action.context})
+}
+
 /// Verify the last signature and any delegation that the action carries. The
 /// result is the person that a valid delegation lets the key sign for.
 pub fn check_signature(
@@ -98,7 +104,7 @@ pub fn check_signature(
     environment: Option<&str>,
 ) -> Result<Option<String>, SignatureError> {
     ph_signing::verify_for(&key.document_id, &key.branch, action)?;
-    let delegation = ph_identity::verify_delegated_action(&json!(action), environment)
+    let delegation = ph_identity::verify_delegated_action(&signer_part(action), environment)
         .map_err(|error| unauthorized(key, action, format!("cannot be delegated: {error}")))?;
     let Some(delegation) = delegation else {
         return Ok(None);
@@ -200,7 +206,7 @@ impl Questions {
     /// Returns the signer of this action, as in [`UnknownSigner`]. `None` if
     /// the action has a delegation, because nobody has to ask then.
     pub fn add(&mut self, action: &Action) -> Result<Option<String>> {
-        let delegation = ph_identity::verify_delegated_action(&json!(action), None);
+        let delegation = ph_identity::verify_delegated_action(&signer_part(action), None);
         if matches!(delegation, Ok(Some(_))) {
             return Ok(None);
         }
@@ -827,7 +833,7 @@ impl Reactor {
             if action.kind == "CREATE_DOCUMENT" {
                 ph_wire::check_genesis(key, action)?;
             }
-            let signer = Subject::from_verified_action(&json!(action));
+            let signer = Subject::from_verified_action(&signer_part(action));
             if matches!(admission, Admission::Client(_)) && caller.key.is_some() {
                 ensure!(
                     caller.key == signer.key,
@@ -875,5 +881,25 @@ impl Reactor {
             creation: None,
             submitter,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_input_of_an_action_is_not_copied_for_its_signer() -> Result<()> {
+        let key = DocumentKey::main("document");
+        let input = json!({"goal": "g".repeat(1 << 20)});
+        let mut action = Action::new("SET_GOAL", input);
+        let signer = ph_signing::Identity::ephemeral();
+        signer.sign_for(&key.document_id, &key.branch, &mut action, "")?;
+        let part = signer_part(&action);
+        assert!(part.to_string().len() < 4096);
+        let subject = Subject::from_verified_action(&part);
+        assert_eq!(subject.key.as_deref(), Some(signer.did()));
+        assert_eq!(check_signature(&key, &action, None)?, None);
+        Ok(())
     }
 }
