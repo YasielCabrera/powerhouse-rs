@@ -1285,7 +1285,7 @@ An invalid value stops startup.
 - One export runs at most 128 calls at a time.
 - A process has at least 2 minutes to load its package.
 - The server compares all files of a package, with its `node_modules`, with the approved digests before its code runs. A start of the server does this once for each package, and once more for a package with a host plugin. When a process starts again later, the server checks the files again. Requests continue during a check.
-- Up to four packages load at the same time. The exports of one package start one after the other, in the order of the package. The order of `node.packages` still decides [a conflict](#packages-that-fail-at-startup).
+- Up to four packages load at the same time. The exports of one package start one after the other, in the order of the package. This does not change which package wins [a conflict](#packages-that-fail-at-startup).
 
 ### Run code that needs Node beside a Worker
 
@@ -1402,7 +1402,7 @@ A server starts without a package subgraph that fails to load, to set up or to c
 
 A model, a processor, a job or a plugin that cannot start still stops the server with an error that names it, because results would change without it. A processor that fails later, while it reads the log, [shows this in `/ready`](#what-a-start-does).
 
-**When two packages conflict, the one that comes first in `node.packages` is served.** The later subgraph is left out as a whole, on `/graphql` and on its own endpoint, and the reason names both packages. The schemas of the server, of models and of plugins come before all packages. Packages that an operator installed at run time come last. These are conflicts:
+**When two packages conflict, the one whose name comes first in the alphabet is served.** The order of `node.packages` does not matter, but a package comes after those whose models it requires. The later subgraph is left out as a whole, on `/graphql` and on its own endpoint, and the reason names both packages. The schemas of the server, of models and of plugins come before all packages. Packages that an operator installed at run time come last. These are conflicts:
 
 - Both packages define a type with the same name in different ways. The order of fields and the descriptions do not count. With the same definition, both load, and each package resolves the values that it returned.
 - Both define the same field of `Query`, `Mutation`, `Subscription` or an extended type.

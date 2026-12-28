@@ -462,10 +462,14 @@ async fn the_order_in_which_packages_start_does_not_change_the_schema() -> Resul
         let mut parts = Parts::new(config, &runtime);
         parts.packages = Some(Arc::new(Hosted(code)));
         let services = Services::build(parts).await?;
+        // The plugins of a companion can wait for longer than all packages.
+        let omitted = &services.api.host.omitted;
+        omitted.wait("the host plugins");
         for package in late {
             let start = start_of(&services, package)?;
             assert_eq!(start.pass(&Budget::new(1, 1)).await?, Next::Change(None));
         }
+        omitted.settle("the host plugins");
         let schema = services.api.schema("")?.sdl();
         let found = (schema, services.api.routes(), ready(&services).await?);
         services.close().await?;

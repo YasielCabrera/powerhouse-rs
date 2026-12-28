@@ -428,6 +428,13 @@ impl Packages {
         });
         late.collect()
     }
+    /// Whether the code of another package starts later. The plugins of a
+    /// companion wait in the same list, but they never choose the subgraphs.
+    fn starts_more(&self) -> bool {
+        let waiting = self.0.host.omitted.waiting();
+        let packages = self.manager().packages();
+        packages.iter().any(|p| waiting.contains(&p.name))
+    }
     /// Whether this server still has the package, and nothing has started it.
     fn waits(&self, package: &Arc<VerifiedPackage>) -> bool {
         let current = self.manager().packages();
@@ -530,7 +537,7 @@ impl Packages {
             // Only the routes of the package are new.
         } else if let Ok(change) = api.stage(&[], others) {
             change.publish();
-        } else if !self.0.host.omitted.waiting().is_empty()
+        } else if self.starts_more()
             && let Ok(change) = api.stage(&[], new)
         {
             // The last package that starts late tries the refused ones again.
