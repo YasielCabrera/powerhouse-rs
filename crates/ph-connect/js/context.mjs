@@ -3,7 +3,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { redo, undo, undoCapabilitiesOf } from "document-model";
 import {
+  addDocument,
+  addFolder,
+  deleteNode,
+  getDriveNode,
+  getUserPermissions,
+  invalidateDriveNodes,
+  markLocalDriveWrite,
   useAttachments,
+  useNodeActions,
   useOpenNode,
   useReactorClient,
   useReactorClientModule,
@@ -94,6 +102,108 @@ function useUndo(doc, send) {
   };
 }
 
+const nodeOf = ({ id, name, kind, parentFolder, documentType }) => ({
+  id,
+  name,
+  kind,
+  parentFolder,
+  documentType,
+});
+
+// Changes the open drive as Connect does, so the rights and the names are the
+// same as in its explorer. A refused change is an error. Connect asks before it
+// deletes, and that dialog belongs to its own components: a component asks by
+// itself.
+function useNodeCalls(drive, client, full) {
+  const actions = useNodeActions();
+  const id = drive?.header.id;
+  const open = () => {
+    if (!id) throw Error("No drive is open");
+    return id;
+  };
+  const whole = (what) => {
+    if (!full)
+      throw Error("This site cannot " + what + " in the `remote` mode");
+  };
+  const find = async (node) => {
+    const found = await getDriveNode(open(), node, { refresh: true });
+    if (!found) throw Error("The drive has no document or folder " + node);
+    return found;
+  };
+  const folder = async (node) => {
+    if (node === undefined || node === open()) return undefined;
+    const found = await find(node);
+    if (found.kind !== "folder") throw Error(found.name + " is not a folder");
+    return found;
+  };
+  const permit = (what) => {
+    if (!getUserPermissions().isAllowedToCreateDocuments)
+      throw Error("User is not allowed to " + what);
+  };
+  return {
+    async create(documentType, name, parent) {
+      whole("create documents");
+      const target = await folder(parent);
+      const added = await addDocument(open(), name, documentType, target?.id);
+      // The drive gives another name if it has this one already.
+      return JSON.stringify(nodeOf(await find(added.id)));
+    },
+    async addFolder(name, parent) {
+      const target = await folder(parent);
+      return JSON.stringify(nodeOf(await addFolder(open(), name, target?.id)));
+    },
+    async rename(node, name) {
+      const found = await find(node);
+      permit("rename documents");
+      // The action of Connect names the document of a node first, and a folder
+      // has none. It also does not tell when the drive refuses the name.
+      if (full || found.kind === "folder") {
+        markLocalDriveWrite(open());
+        const renamed = full
+          ? await full.write.drives.renameNode(open(), node, name)
+          : await client.write.execute(open(), "main", [
+              action({
+                type: "UPDATE_NODE",
+                scope: "global",
+                input: { id: node, name },
+              }),
+            ]);
+        await renamed.readable;
+      } else await actions.onRenameNode(name, found);
+      const renamed = await find(node);
+      if (renamed.name === found.name && found.name !== name)
+        throw Error("The drive did not rename " + found.name);
+    },
+    async moveTo(node, parent) {
+      const target = await folder(parent);
+      await actions.onMoveNode(await find(node), target);
+      // A drive keeps a folder where it is instead of putting it into itself.
+      const moved = await find(node);
+      if ((moved.parentFolder ?? undefined) !== target?.id)
+        throw Error(moved.name + " cannot move there");
+    },
+    async copy(node, parent) {
+      whole("copy documents");
+      const { id: source } = await find(node);
+      const target = await folder(parent);
+      // The action of Connect only logs a document that it could not copy.
+      permit("copy documents");
+      markLocalDriveWrite(open());
+      const copied = await full.write.drives.copyNode(
+        open(),
+        source,
+        target?.id,
+      );
+      await copied.readable;
+      invalidateDriveNodes(open());
+    },
+    async delete(node) {
+      whole("delete documents");
+      await deleteNode(open(), (await find(node)).id);
+    },
+  };
+}
+
 /**
  * What the page knows now, as two texts, and the calls of the component.
  * `listed` has the nodes of the drive when the component asked for them.
@@ -110,17 +220,9 @@ export function usePage(doc, send, readMode, listed) {
   const [drive] = useSelectedDriveSafe();
   const folder = useSelectedFolder();
   const openNode = useOpenNode();
+  const changes = useNodeCalls(drive, client, module?.client);
   const nodes = useMemo(
-    () =>
-      JSON.stringify(
-        listed?.map(({ id, name, kind, parentFolder, documentType }) => ({
-          id,
-          name,
-          kind,
-          parentFolder,
-          documentType,
-        })) ?? null,
-      ),
+    () => JSON.stringify(listed?.map(nodeOf) ?? null),
     [listed],
   );
   const store = () => {
@@ -147,6 +249,7 @@ export function usePage(doc, send, readMode, listed) {
     },
   });
   const calls = {
+    ...changes,
     undo: () => inOrder(documentId, history.undo),
     redo: () => inOrder(documentId, history.redo),
     async allowed(json) {

@@ -107,11 +107,11 @@ ph_web::export_editors!(
 | Attached files | `context.upload`, `context.download`, `context.save` and `state.attachments`. Send the returned reference in an action |
 | Documents of the drive | `context.nodes()` lists them with their folders. `context.read(id)` reads the state of one, `context.open(id)` opens one and `context.open_drive()` goes to the root |
 | Drive app | `ph_web::DRIVE`, `state.drive` with the open folder |
+| Create, rename, move, copy or delete in the open drive | `context.create(type, name, folder)`, `add_folder`, `rename`, `move_to`, `copy` and `delete`, with the names and rights of the explorer of Connect. No folder is the root of the drive. A denied change returns an error. `delete` does not ask the user first, so ask in the component. The `remote` mode can only add folders, rename and move |
 | Theme | `state.theme` |
 | `DocumentToolbar` and the other components of the design system | React only. Build the controls in Yew |
 | Revision history screen, and the state at an earlier revision | React only. The component gets `read_only` and the current state |
 | Updates of another document while it is on the screen | React only. `read` answers once |
-| Create, rename, move or delete documents and folders | React only |
 | Drag and drop of files, dialogs and messages of Connect | React only |
 | Settings of an editor or a drive app, such as external controls and allowed document types | React only |
 | State of the connection and the synchronization | React only |

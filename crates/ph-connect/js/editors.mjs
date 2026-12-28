@@ -16,7 +16,10 @@ import {
 } from "@powerhousedao/reactor-browser";
 import { action, snapshot, submit, usePage } from "./context.mjs";
 
-const CALLS = "undo redo allowed upload download save read".split(" ");
+const CALLS =
+  "undo redo allowed upload download save read create addFolder rename moveTo copy delete".split(
+    " ",
+  );
 
 // Reads the whole drive, so it runs only for a component that needs the list.
 function Listing({ show }) {

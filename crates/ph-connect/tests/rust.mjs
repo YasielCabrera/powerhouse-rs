@@ -297,6 +297,8 @@ try {
         async () => (await input.inputValue()) === expected,
         "expected " + expected + ", got " + (await input.inputValue()),
       );
+    const status = page.getByRole("status");
+    const says = (text) => status.filter({ hasText: text }).waitFor();
     // Lets only these users edit.
     const allow = (list) =>
       page.evaluate((list) => {
@@ -405,6 +407,68 @@ try {
       .filter({ hasText: "Notify the flight crew." })
       .waitFor();
     await page.screenshot({ path: join(target, "home-" + engine + ".png") });
+
+    // The app changes the drive, and its list shows each step.
+    const plans = "Plans " + engine,
+      ideas = "Ideas " + engine,
+      draft = "Draft " + engine,
+      sketch = "Sketch " + engine;
+    const change = async (action, result, name = "") => {
+      await page.getByLabel("Name of the change").fill(name);
+      await button(action).click();
+      await says(result);
+    };
+    // The page can still show the note of a deleted folder for a moment.
+    const shows = (text) =>
+      until(
+        async () => (await page.getByText(text, { exact: true }).count()) === 1,
+        "expected once: " + text,
+      );
+    const lost = (text) =>
+      page.getByText(text, { exact: true }).waitFor({ state: "detached" });
+    await change("Add folder", "Added " + plans, plans);
+    await shows(plans + " in the drive");
+    await change("Add note", "Added " + draft, draft);
+    await shows(draft + " in the drive");
+    // The drive already has this name, and the app gets the one that it gave.
+    await change("Add note", "Added " + draft + " (", draft);
+    await change("Delete " + draft + " (2)", "Deleted");
+    await lost(draft + " (2) in the drive");
+    await change("Rename " + draft, "Renamed to " + sketch, sketch);
+    await shows(sketch + " in the drive");
+    await change("Rename " + plans, "Renamed to " + ideas, ideas);
+    await shows(ideas + " in the drive");
+    await change("Move " + sketch, "Moved");
+    await shows(sketch + " in " + ideas);
+    await change("Move " + ideas, "Failed: ");
+    await allow(["0x1"]);
+    await change("Delete " + sketch, "Failed: User is not allowed to delete");
+    await change("Add note", "Failed: User is not allowed to create", draft);
+    await allow(undefined);
+    await shows(sketch + " in " + ideas);
+    await change("Copy " + sketch, "Copied");
+    await shows(sketch + " in the drive");
+    await change("Delete " + ideas, "Deleted");
+    await lost(sketch + " in " + ideas);
+    await lost(ideas + " in the drive");
+    await shows(sketch + " in the drive");
+    // A copied folder has copies of its documents.
+    await change("Add folder", "Added " + plans, plans);
+    await shows(plans + " in the drive");
+    await change("Move " + sketch, "Moved");
+    await shows(sketch + " in " + plans);
+    await change("Copy " + plans, "Copied");
+    const copy = plans + " (copy) 1";
+    await shows(copy + " in the drive");
+    await shows(sketch + " in " + copy);
+    await shows(sketch + " in " + plans);
+    for (const folder of [plans, copy]) {
+      await change("Delete " + folder, "Deleted");
+      await lost(folder + " in the drive");
+      await lost(sketch + " in " + folder);
+    }
+    console.log("PASS", engine, "Rust drive app changed the drive");
+
     await button("Open Launch checklist").click();
     await value((await state()).text);
     assert(await button("Open Launch checklist").isHidden());
@@ -417,8 +481,6 @@ try {
       mimeType: "application/octet-stream",
       buffer: randomBytes(4097),
     };
-    const status = page.getByRole("status");
-    const says = (text) => status.filter({ hasText: text }).waitFor();
     await page.getByLabel("Add a file").setInputFiles(paper);
     await says("Added " + paper.name);
     const row = page.getByRole("listitem").filter({ hasText: paper.name });
