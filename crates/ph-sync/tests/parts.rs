@@ -280,7 +280,11 @@ async fn an_erasure_reaches_the_parts_that_wait() -> Result<()> {
     let mut erasure = Commit::default();
     erasure.purge(id);
     stopped.store.commit(erasure).await?;
+    // Another server changes a part just before.
+    let rival = (INBOX.to_owned(), parts[1].key.clone());
+    *stopped.store.rival.lock().unwrap() = Some(rival);
     server.scrub_purged(id).await?;
+    assert!(stopped.store.rival.lock().unwrap().is_none());
     for part in stopped.store.scan(INBOX, "", None, 9).await? {
         assert!(!part.value.to_string().contains(id.as_str()));
     }
