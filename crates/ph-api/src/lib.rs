@@ -31,6 +31,7 @@ mod clients;
 mod discovery;
 mod drives;
 mod engine;
+mod extend;
 pub mod gate;
 mod headers;
 mod http;
