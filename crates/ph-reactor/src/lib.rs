@@ -286,6 +286,8 @@ enum State {
     /// Replays with the group model of an earlier version, to explain a hash
     /// that it stored.
     EarlierGroups,
+    /// Replays with the members that such a group had, to explain a decision.
+    EarlierMembers,
 }
 struct LocalAuthor {
     identity: Identity,

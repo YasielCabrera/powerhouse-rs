@@ -47,6 +47,10 @@ struct Roster {
     mark: GroupMark,
     /// The time of the last change.
     latest: Option<i64>,
+    /// The group of an earlier version has no replay with the rules of today,
+    /// so nobody knows its members.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    closed: bool,
 }
 
 /// The changes of one group that some documents do not know yet.
@@ -78,7 +82,24 @@ impl Reactor {
             roster.is_some() || self.store().get(GROUP, group).await?.value.is_none(),
             "the members of group {group} cannot be read. A rebuild of the group stores them again"
         );
-        Ok((revision, roster.unwrap_or_default()))
+        let roster = roster.unwrap_or_default();
+        ensure!(
+            !roster.closed,
+            "the group {group} cannot be replayed, so it has no members. `ph-rs doctor` names the problem. After a repair, the next start or a rebuild reads the group again"
+        );
+        Ok((revision, roster))
+    }
+    /// Nobody may read the members of this group, until a replay stores them.
+    pub(crate) async fn close_members(&self, group: &str, batch: &mut Commit) -> Result<()> {
+        let (revision, roster) = self.record::<Roster>(MEMBERS, group).await?;
+        let mut roster = roster.unwrap_or_default();
+        if !roster.closed {
+            roster.closed = true;
+            batch
+                .guard(MEMBERS, group, revision)
+                .put(MEMBERS, group, json!(roster));
+        }
+        Ok(())
     }
     /// How much is known about a group, and some of its changes, from one
     /// commit. The first number guards both.
@@ -134,6 +155,10 @@ impl Reactor {
     /// The present state of a group, or `None` if it has no say.
     async fn group_state(&self, id: &str) -> Result<Option<Value>> {
         let (_, head) = self.head(&DocumentKey::main(id)).await?;
+        // A closed group has no checkpoint.
+        if head.as_ref().is_some_and(|head| head.checkpoint.is_none()) {
+            self.counted(id).await?;
+        }
         // The members of a deleted group stay, if it ever had an edit.
         let document = head.map(|head| head.document).filter(|doc| {
             doc.header.document_type == GROUP_DOCUMENT_TYPE
@@ -166,7 +191,11 @@ impl Reactor {
         let mut result = BTreeMap::new();
         if self.config().replay.auth_groups {
             for group in groups {
-                let (revision, roster, changes) = self.roster(group, 0, u32::MAX).await?;
+                let (revision, roster, mut changes) = self.roster(group, 0, u32::MAX).await?;
+                if self.2 == State::EarlierMembers {
+                    let (earlier, key) = (self.with_earlier_groups(), DocumentKey::main(group));
+                    changes = Box::pin(earlier.replay(&key)).await?.membership;
+                }
                 batch.guard(MEMBERS, group, revision);
                 let members = Membership::new(roster.mark, changes)?;
                 result.insert(group.clone(), members);
@@ -253,7 +282,8 @@ impl Reactor {
                 .count();
             new = &changes[first..];
             from = new.first().map(MemberChange::millis).transpose()?;
-            let sound = old.len() == stored;
+            let sound = old.len() == stored && !roster.closed;
+            roster.closed = false;
             if let Some(row) = old.get(first) {
                 let change = serde_json::from_value::<MemberChange>(row.value.clone());
                 let time = change.ok().and_then(|change| change.millis().ok());
@@ -616,6 +646,7 @@ impl Reactor {
                     changes: u32::try_from(changes.len())?,
                 },
                 latest: Some(last.millis()?),
+                closed: false,
             };
             batch
                 .guard(MEMBERS, group, known.revision)

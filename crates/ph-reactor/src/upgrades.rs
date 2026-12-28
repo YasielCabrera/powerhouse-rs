@@ -1,12 +1,12 @@
 //! Replay the documents of which an earlier version stored another result.
 use crate::{
-    Action, DocumentKey, HEAD, Reactor, State, SubjectBindings, conflict, event_row,
-    execution::Head, protocol::SETTINGS,
+    Action, DocumentKey, HEAD, Reactor, State, SubjectBindings, conflict, distant::is_away,
+    event_row, execution::Head, protocol::SETTINGS, refusal::is_passing, wait,
 };
 use anyhow::Result;
 use futures::future::BoxFuture;
-use ph_store::{Commit, Stream};
-use ph_wire::{AUTH, DOCUMENT, GLOBAL};
+use ph_store::{Commit, StoreError, Stream};
+use ph_wire::{AUTH, DOCUMENT, GLOBAL, MAIN};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +20,9 @@ const DECIDED: &str = "upgrades";
 const REPEATED: &str = "relationships";
 /// The groups. The model of an earlier version had no rules.
 const RULES: &str = "group-rules";
+/// How often a replay is tried again after an error of the store. A row that is
+/// damaged fails each time, with an error like the one of a lost connection.
+const TRIES: u32 = 4;
 
 /// How far the documents of an earlier version are decided again. The record
 /// stays, because the check of a store must know which rows came before it.
@@ -111,7 +114,8 @@ impl Reactor {
                     return Ok(());
                 }
                 for name in std::mem::take(&mut decided.left) {
-                    self.decide_upgraded(name, &mut decided.left).await?;
+                    self.decide_upgraded(setting, name, &mut decided.left)
+                        .await?;
                 }
             }
             while let Some(after) = decided.after.take() {
@@ -130,7 +134,8 @@ impl Reactor {
                     // Without its operations, the replay finds the problem.
                     if self.readable(differs).await?.unwrap_or(true) {
                         found = true;
-                        self.decide_upgraded(row.key, &mut decided.left).await?;
+                        self.decide_upgraded(setting, row.key, &mut decided.left)
+                            .await?;
                     }
                 }
                 if found {
@@ -202,33 +207,60 @@ impl Reactor {
     }
 
     /// Without a replay, the document keeps its result. No later operation
-    /// continues from it, so a write decides about the complete history.
-    async fn decide_upgraded(&self, name: String, left: &mut BTreeSet<String>) -> Result<()> {
+    /// continues from it, so a write decides about the complete history. Only a
+    /// group does not keep its members, because the rules can take the rights of
+    /// one of them away.
+    async fn decide_upgraded(
+        &self,
+        setting: &str,
+        name: String,
+        left: &mut BTreeSet<String>,
+    ) -> Result<()> {
         let Ok(key) = DocumentKey::from_storage_key(&name) else {
             return Ok(());
         };
         let this = Self(self.0.clone(), self.1.clone(), State::Converting, None);
+        let mut tries = 0;
         loop {
             let done = this.clone().decide_task(key.clone()).await;
             let error = match self.readable(done).await? {
                 Ok(()) => return Ok(()),
                 Err(e) if conflict(&e) => continue,
+                // A model on another computer can stay away for a long time.
+                Err(e) if is_passing(&e) && !is_away(&e) => {
+                    if tries < TRIES {
+                        wait(50 << tries).await;
+                        tries += 1;
+                        continue;
+                    }
+                    if !matches!(e.downcast_ref(), Some(StoreError::Backend(_))) {
+                        return Err(e);
+                    }
+                    e
+                }
                 Err(e) => e,
             };
             let row = self.store().get(HEAD, &name).await?;
             let Some(value) = row.value else {
                 return Ok(());
             };
-            tracing::warn!(document = %name, "a document of an earlier version keeps its stored result until it can be replayed: {error:#}");
+            let mut batch = Commit::default();
+            if setting == RULES && key.branch == MAIN {
+                tracing::error!(document = %name, "this group has no members until it can be replayed: {error:#}");
+                self.close_members(&key.document_id, &mut batch).await?;
+            } else {
+                tracing::warn!(document = %name, "a document of an earlier version keeps its stored result until it can be replayed: {error:#}");
+            }
             if let Ok(mut head) = serde_json::from_value::<Head>(value)
                 && let Some(checkpoint) = head.checkpoint.take()
             {
                 head.newest = Some(checkpoint.through());
-                let mut batch = Commit::default();
                 self.purge_keyframes(&key, &mut batch).await?;
                 batch
                     .guard(HEAD, &name, row.revision)
                     .put(HEAD, &name, json!(head));
+            }
+            if !batch.changes.is_empty() {
                 match self.store().commit(batch).await {
                     Err(e) if e.is_conflict() => continue,
                     result => result?,

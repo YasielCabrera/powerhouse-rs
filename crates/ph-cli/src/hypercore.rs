@@ -93,8 +93,10 @@ async fn verify(reader: &mut Reader, trial: &Runtime) -> Result<usize> {
             )?;
             actual.context.ordinal = seen;
             let mut same = equivalent(actual.clone(), row.clone());
-            // An earlier version wrote a group without the rules of today.
-            if !same && let Some(earlier) = r.replay_earlier_group(&row.context.key()).await? {
+            // An earlier version wrote a group without the rules of today, and
+            // the documents that name it with the decisions of that group.
+            if !same && let Some(earlier) = r.replay_with_earlier_groups(&row.context.key()).await?
+            {
                 let mut rows = earlier.rows.into_iter();
                 if let Some(operation) = rows.find(|op| op.id == row.operation.id) {
                     actual.operation = operation;

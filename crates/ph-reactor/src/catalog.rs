@@ -33,15 +33,25 @@ impl Reactor {
         let (inner, author) = (self.0.clone(), self.1.clone());
         Self(inner, author, State::EarlierGroups, None)
     }
-    /// The replay of a group as in a version without the rules of the group
-    /// model, whose log has other hashes. `None` for any other document.
-    pub async fn replay_earlier_group(&self, key: &DocumentKey) -> Result<Option<Projection>> {
+    /// The replay as in a version without the rules of the group model: of a
+    /// group, whose log has other hashes, or of a document that names one, whose
+    /// log can have other decisions. `None` for any other document.
+    pub async fn replay_with_earlier_groups(
+        &self,
+        key: &DocumentKey,
+    ) -> Result<Option<Projection>> {
         let (_, head) = self.head(key).await?;
-        let kind = head.map(|head| head.document.header.document_type);
-        if kind.as_deref() != Some(ph_policy::GROUP_DOCUMENT_TYPE) {
+        let Some(head) = head else {
             return Ok(None);
-        }
-        self.with_earlier_groups().replay(key).await.map(Some)
+        };
+        let earlier = if head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE {
+            self.with_earlier_groups()
+        } else if head.groups.is_empty() {
+            return Ok(None);
+        } else {
+            Self(self.0.clone(), self.1.clone(), State::EarlierMembers, None)
+        };
+        earlier.replay(key).await.map(Some)
     }
     /// Existing jobs may finish. A removal requires a drained input queue
     /// and a history check against the candidate registry before publication.

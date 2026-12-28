@@ -2,7 +2,7 @@
 //! was written by the version whose group model had none.
 use crate::watched::Watched;
 use anyhow::{Context, Result};
-use ph_model::Registry;
+use ph_model::{Model, Registry};
 use ph_reactor::{Action, Config, Creation, DocumentKey, MemoryStore, Reactor, Store};
 use ph_signing::{Identity, User};
 use ph_store::{Commit, Moved, Snapshot};
@@ -14,14 +14,22 @@ use std::sync::{Arc, atomic::Ordering::SeqCst};
 const WITHOUT_RULES: &str = include_str!("fixtures/records-7.json");
 
 fn open(store: Arc<dyn Store>) -> Result<Reactor> {
+    open_with(store, ph_system_models::group()?)
+}
+fn open_with(store: Arc<dyn Store>, group: Model) -> Result<Reactor> {
     let mut registry = Registry::new();
-    registry.register_all([ph_examples::sprint()?, ph_system_models::group()?])?;
+    registry.register_all([ph_examples::sprint()?, group])?;
     let config = Config {
         keyframes: serde_json::from_value(json!({"default":{"interval":2}}))?,
         ..Config::default()
     };
+    // Every account in these tests is the one that the signature names.
+    let trust = |action: &Action| {
+        let user = &json!(action)["context"]["signer"]["user"];
+        Ok(user["address"].as_str().map(str::to_owned))
+    };
     let builder = Reactor::builder(registry).config(config);
-    builder.store(store).build()
+    builder.store(store).trust(Arc::new(trust)).build()
 }
 fn person(address: &str) -> Identity {
     let user = User {
@@ -177,6 +185,10 @@ async fn a_closed_store_gets_the_rules_when_it_opens_again() -> Result<()> {
     };
     let r = open(store.clone())?;
     assert_eq!(name(&r).await?, " ");
+    // Nothing is damaged, although the rules would change this group.
+    let check = r.check().await?;
+    assert!(check.problems.is_empty(), "{:?}", check.problems);
+    assert!(check.hashes.is_empty(), "{:?}", check.hashes);
     let mut again = Commit::default();
     again.reopen();
     store.commit(again).await?;
@@ -221,5 +233,133 @@ async fn an_earlier_store_gets_the_rules_and_their_decisions() -> Result<()> {
         stops += 1;
     }
     assert!(stops > 2, "{stops}");
+    Ok(())
+}
+
+/// The first group of the earlier store, with an event that some reads miss.
+fn damaged(failures: usize) -> Result<(Earlier, Arc<Watched>)> {
+    let earlier: Earlier = serde_json::from_str(WITHOUT_RULES)?;
+    let id = &earlier.keys[0].document_id;
+    let of_group = |event: &&ph_store::Event| event.stream.document_id == *id;
+    let last = earlier.store.events.iter().rfind(of_group);
+    let last = last.context("no event")?.ordinal;
+    let image = earlier.store.clone();
+    let store = Watched::new(Arc::new(MemoryStore::resume(image)?));
+    store.failures.store(failures, SeqCst);
+    store.unreadable.store(last, SeqCst);
+    Ok((earlier, store))
+}
+
+#[tokio::test]
+async fn a_read_that_fails_once_does_not_keep_the_earlier_members() -> Result<()> {
+    let (earlier, store) = damaged(1)?;
+    let r = open(store.clone())?;
+    r.recover().await?;
+    let group = r.local().require(&earlier.keys[0]).await?;
+    assert_eq!(store.failures.load(SeqCst), 0);
+    assert_eq!(group.state[GLOBAL]["members"], json!(["0xCd"]));
+    r.refresh_groups().await?;
+    r.check().await?.passed()
+}
+
+#[tokio::test]
+async fn a_group_without_a_replay_has_no_members() -> Result<()> {
+    let (earlier, store) = damaged(usize::MAX)?;
+    let [group, other, document] = &earlier.keys[..] else {
+        anyhow::bail!("other documents")
+    };
+    // The start goes on, and the other group has its rules.
+    let r = open(store.clone())?;
+    r.recover().await?;
+    let members = r.local().require(other).await?.state[GLOBAL]["members"].clone();
+    assert_eq!(members, json!(["0xEf"]));
+    for start in 0..2 {
+        let r = open(store.clone())?;
+        r.recover().await?;
+        // Nobody gets a right from the list that the earlier version stored.
+        let state = r.local().unrestricted().require(document).await?.state;
+        let error = r.groups(&state).await.unwrap_err().to_string();
+        assert!(error.contains("cannot be replayed"), "{start}: {error}");
+        let member = person("0xab");
+        let author = r.with_author(member, || Ok(()));
+        let goal = Action::new("SET_GOAL", json!({"goal":"mine"}));
+        let written = author.execute(document, vec![goal]).await;
+        let written = written.and_then(|job| job.ensure_applied());
+        assert!(written.is_err(), "{start}");
+        let check = r.check().await?;
+        assert!(
+            check.problems.iter().any(|found| found.document == *group),
+            "{:?}",
+            check.problems
+        );
+    }
+    // After a repair, the next start replays the group.
+    store.unreadable.store(0, SeqCst);
+    let r = open(store)?;
+    r.recover().await?;
+    r.refresh_groups().await?;
+    let state = r.local().unrestricted().require(document).await?.state;
+    let groups = r.groups(&state).await?;
+    assert_eq!(groups[&group.document_id]["members"], json!(["0xCd"]));
+    r.check().await?.passed()
+}
+
+/// The import of a log compares each operation with the one of the source.
+#[tokio::test]
+async fn an_imported_log_can_have_the_decisions_of_an_earlier_group() -> Result<()> {
+    let source = Arc::new(MemoryStore::default());
+    let r = open_with(source.clone(), ph_system_models::group_without_rules()?)?;
+    let group = r.create(ph_system_models::GROUP, Creation::default());
+    let group = group.await?.document().await?.key();
+    let document = r.create(ph_examples::SPRINT, Creation::default());
+    let document = document.await?.document().await?.key();
+    // The space made this another member, so the first one stayed.
+    for (kind, address) in [("ADD_MEMBER", "0xAb"), ("REMOVE_MEMBER", " 0xAb")] {
+        let action = Action::new(kind, json!({"address":address}));
+        r.execute(&group, vec![action]).await?.ensure_applied()?;
+    }
+    let grant = |id: &str, principal: Value| {
+        json!({"id":id,"effect":"allow","description":"","principal":principal,
+            "capability":{"can":"execute"}})
+    };
+    let grants = [
+        grant("group", json!({"group":group.document_id})),
+        grant("owner", json!({"address":"0xowner"})),
+    ];
+    let init = json!({"version":1,"grants":grants});
+    let init = Action::scoped(AUTH, "INITIALIZE_AUTH", init);
+    r.execute(&document, vec![init]).await?.ensure_applied()?;
+    let member = r.with_author(person("0xab"), || Ok(()));
+    let goal = Action::new("SET_GOAL", json!({"goal":"mine"}));
+    member
+        .execute(&document, vec![goal])
+        .await?
+        .ensure_applied()?;
+
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let mut explained = 0;
+    for event in source.export().await?.events {
+        let row = ph_reactor::event_row(&event)?;
+        r.ingest("log", std::slice::from_ref(&row)).await?;
+        let stored = r.store().feed(event.ordinal - 1, 1).await?;
+        let stored = row_of(&stored[0])?;
+        let same = |found: &Operation| {
+            (&found.hash, &found.denied_reason, &found.error)
+                == (
+                    &row.operation.hash,
+                    &row.operation.denied_reason,
+                    &row.operation.error,
+                )
+        };
+        if !same(&stored) {
+            let earlier = r.replay_with_earlier_groups(&row.context.key()).await?;
+            let mut rows = earlier.context("no earlier replay")?.rows.into_iter();
+            let found = rows.find(|op| op.id == stored.id);
+            assert!(same(&found.context("no operation")?), "{event:?}");
+            explained += 1;
+        }
+    }
+    // The removal of the member, and the edit of the document.
+    assert_eq!(explained, 2);
     Ok(())
 }
