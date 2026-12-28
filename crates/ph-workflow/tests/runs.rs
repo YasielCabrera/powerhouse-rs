@@ -517,8 +517,79 @@ async fn a_wait_with_an_invalid_expiration_fails_its_step() -> Result<()> {
         let run = engine.run("flow", "first", json!({})).await?;
         assert_eq!(run.status, Status::Failed, "{action}");
         assert_eq!(run.steps[0].status, StepStatus::Failed, "{action}");
-        assert_eq!(run.steps[0].error.as_deref(), Some("invalid expiration"));
+        let title = match action {
+            "approval" => "Request approval",
+            _ => "Respond and wait for webhook",
+        };
+        let error = format!("{title}: \"soon\" is not a duration");
+        assert_eq!(run.steps[0].error, Some(error));
     }
+    Ok(())
+}
+
+async fn waits(action: &str, config: Value) -> Result<(Run, Value)> {
+    let engine = Builder::new(memory())
+        .public_url("http://localhost")?
+        .workflow(flow(vec![step("wait", action, config)], vec![], json!({})))?
+        .build()?;
+    let run = engine.run("flow", "first", json!({})).await?;
+    let wait = run.waiting.as_ref().map(|wait| wait.record(&run));
+    Ok((run, wait.transpose()?.unwrap_or_default()))
+}
+#[tokio::test]
+async fn an_empty_expiration_is_none() -> Result<()> {
+    for action in ["approval", "waitForWebhook"] {
+        for empty in [json!(""), json!(0), json!("0"), Value::Null] {
+            let config = json!({"expiresAfter":empty,"expiresUnit":"hours"});
+            let (run, wait) = waits(action, config).await?;
+            assert_eq!(run.status, Status::Waiting, "{action} {empty}: {run:?}");
+            assert_eq!(wait["expiresAt"], Value::Null, "{action} {empty}");
+        }
+        let (_, wait) = waits(action, json!({"expiresAfter":"2"})).await?;
+        assert!(wait["expiresAt"].is_string(), "{wait}");
+        for (config, reason) in [
+            (json!({"expiresAfter":-1}), "-1 is not a duration"),
+            (
+                json!({"expiresAfter":1,"expiresUnit":"weeks"}),
+                "unknown unit \"weeks\"",
+            ),
+        ] {
+            let (run, _) = waits(action, config).await?;
+            let error = run.steps[0].error.as_deref().unwrap_or_default();
+            assert!(error.ends_with(reason), "{action}: {error}");
+        }
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn an_approval_without_texts_has_those_of_typescript() -> Result<()> {
+    let blank = json!({"title":" ","body":{"a":1},"approveLabel":"","rejectLabel":null});
+    let shown = json!({"title":"Approval","body":null,"approveLabel":"Approve",
+        "rejectLabel":"Reject","reasonRequiredOn":"none","approvers":[]});
+    for (config, expected) in [
+        (blank, shown.clone()),
+        (json!({"body":""}), shown.clone()),
+        (json!({"title":" Go ","body":" "}), {
+            let mut shown = shown;
+            shown["title"] = json!(" Go ");
+            shown["body"] = json!(" ");
+            shown
+        }),
+    ] {
+        let (_, wait) = waits("approval", config).await?;
+        assert_eq!(wait["approval"], expected);
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn a_delay_shows_when_it_ends() -> Result<()> {
+    let (run, wait) = waits("delay", json!({"amount":2,"unit":"hours"})).await?;
+    assert_eq!(run.status, Status::Waiting);
+    assert_eq!(run.steps[0].output, json!({"resumeAt":wait["resumeAt"]}));
+    assert!(wait["resumeAt"].is_string(), "{wait}");
+    let (run, _) = waits("delay", json!({"amount":"","unit":"hours"})).await?;
+    let error = run.steps[0].error.as_deref();
+    assert_eq!(error, Some("Delay: an amount is required"));
     Ok(())
 }
 

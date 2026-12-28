@@ -2258,6 +2258,8 @@ An `approval` step waits for a decision with `resolveWaitpoint`. Everyone with `
 
 An approver also needs `WRITE`. If the setting has a value but gives no address, for example because the expression is empty, the step fails. If such a step waits since an earlier version, nobody can decide it, so cancel the run. `reasonRequiredOn` is `none`, `reject` or `both`, and any other value counts as `none`.
 
+An empty setting counts as not set, as in TypeScript. The title is then "Approval", and the labels are "Approve" and "Reject". An `expiresAfter` that is empty or `0` gives no end.
+
 ### Conditions, dates and loops
 
 The `branch`, `router`, `assert` and `loop` steps give the results and errors of TypeScript:

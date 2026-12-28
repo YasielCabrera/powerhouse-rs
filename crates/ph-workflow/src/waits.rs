@@ -1,26 +1,47 @@
 use crate::{
-    Failure, Resolution, Run, Step, StepRecord, Value, WaitKind, Waitpoint, blocks::iso, json,
+    Failure, Resolution, Run, Step, StepRecord, Value, WaitKind, Waitpoint, blocks::iso, ecma, json,
 };
 use anyhow::{Context, Result, bail, ensure};
 
-/// When a wait configured with `expiresAfter` and `expiresUnit` ends.
-pub(crate) fn expiry(input: &Value, now: u64) -> Result<Option<u64>> {
-    let Some(amount) = input.get("expiresAfter").filter(|v| !v.is_null()) else {
-        return Ok(None);
+/// The title of a core step that waits.
+fn title(action: &str) -> &'static str {
+    match action {
+        "delay" => "Delay",
+        "approval" => "Request approval",
+        _ => "Respond and wait for webhook",
+    }
+}
+/// The milliseconds of `amount` and `unit`, or None for a blank amount.
+pub(crate) fn duration(amount: &Value, unit: &Value, action: &str) -> Result<Option<f64>> {
+    let title = title(action);
+    let number = match amount {
+        Value::Null => return Ok(None),
+        Value::String(text) if text.is_empty() => return Ok(None),
+        Value::String(text) if ecma::trim(text).is_empty() => Some(0.),
+        Value::String(text) => ecma::to_number(text),
+        Value::Bool(value) => Some(f64::from(u8::from(*value))),
+        amount => amount.as_f64(),
     };
-    let amount = amount
-        .as_f64()
-        .or_else(|| amount.as_str()?.parse::<f64>().ok())
-        .context("invalid expiration")?;
-    ensure!(amount.is_finite() && amount > 0., "invalid expiration");
-    let factor = match input["expiresUnit"].as_str().unwrap_or("days") {
-        "seconds" => 1000.,
-        "minutes" => 60000.,
-        "hours" => 3600000.,
-        "days" => 86400000.,
-        _ => bail!("invalid expiration unit"),
+    let number = number
+        .filter(|n| n.is_finite() && *n >= 0.)
+        .with_context(|| format!("{title}: {} is not a duration", ecma::json(amount)))?;
+    let factor = match unit.as_str() {
+        Some("seconds") => 1000.,
+        Some("minutes") => 60_000.,
+        Some("hours") => 3_600_000.,
+        Some("days") => 86_400_000.,
+        _ => bail!("{title}: unknown unit {}", ecma::json(unit)),
     };
-    Ok(Some(now.saturating_add((amount * factor).ceil() as u64)))
+    Ok(Some(number * factor))
+}
+/// When a wait configured with `expiresAfter` and `expiresUnit` ends. An empty
+/// setting and 0 give no end.
+pub(crate) fn expiry(input: &Value, now: u64, action: &str) -> Result<Option<u64>> {
+    let days = json!("days");
+    let unit = Some(&input["expiresUnit"]).filter(|unit| !unit.is_null());
+    let duration = duration(&input["expiresAfter"], unit.unwrap_or(&days), action)?;
+    let duration = duration.filter(|ms| *ms > 0.);
+    Ok(duration.map(|ms| now.saturating_add(ms as u64)))
 }
 /// Who may decide an approval: a list, or text with spaces or commas between
 /// the addresses. A single expression in the settings gives either one.
@@ -66,7 +87,7 @@ pub(crate) fn check(step: &Step, input: &Value, now: u64) -> Result<(), Failure>
         return Ok(());
     }
     let refuse = |error: anyhow::Error| Failure::new("CoreActionError", error.to_string());
-    expiry(input, now).map_err(refuse)?;
+    expiry(input, now, &step.action_name).map_err(refuse)?;
     if !approval {
         return Ok(());
     }
@@ -117,7 +138,10 @@ impl Waitpoint {
         let input = &step.input;
         let mut expiry = None;
         if matches!(kind, WaitKind::Approval | WaitKind::Webhook) {
-            expiry = self::expiry(input, now)?.into_iter().chain(limit).min();
+            expiry = self::expiry(input, now, &step.block_name)?
+                .into_iter()
+                .chain(limit)
+                .min();
         }
         Ok(Self {
             step_id: step.step_id.clone(),
@@ -162,10 +186,12 @@ impl Waitpoint {
     /// `s` is the step that waited.
     pub(crate) fn record_of(&self, run: &Run, s: &StepRecord) -> Result<Value> {
         let config = &s.input;
+        let text = |name: &str| config[name].as_str().filter(|v| !ecma::trim(v).is_empty());
         let approval = if self.kind == WaitKind::Approval {
-            json!({"title":config["title"].as_str().unwrap_or("Approval"),"body":config["body"],
-                "approveLabel":config["approveLabel"].as_str().unwrap_or("Approve"),
-                "rejectLabel":config["rejectLabel"].as_str().unwrap_or("Reject"),
+            json!({"title":text("title").unwrap_or("Approval"),
+                "body":config["body"].as_str().filter(|body| !body.is_empty()),
+                "approveLabel":text("approveLabel").unwrap_or("Approve"),
+                "rejectLabel":text("rejectLabel").unwrap_or("Reject"),
                 "reasonRequiredOn":reason_rule(config),
                 "approvers":approvers(&config["approvers"])?})
         } else {

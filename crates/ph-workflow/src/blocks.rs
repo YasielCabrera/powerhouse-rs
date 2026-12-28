@@ -441,7 +441,7 @@ async fn wait_for_webhook(c: Call<'_>) -> Result<Outcome> {
         .create_waitpoint(WaitRequest {
             kind: WaitKind::Webhook,
             resume_at: None,
-            expires_at: crate::waits::expiry(c.input, c.now_ms)?,
+            expires_at: crate::waits::expiry(c.input, c.now_ms, "waitForWebhook")?,
             response: Some(response),
             token: Some(token),
         })
@@ -471,17 +471,9 @@ fn builtin(name: &str, c: Call<'_>) -> Result<Outcome> {
                 let until = until.with_context(|| format!("Delay: {text} is not a date and time"));
                 until?.max(0) as u64
             } else {
-                let unit = match v["unit"].as_str() {
-                    Some("seconds") => 1,
-                    Some("minutes") => 60,
-                    Some("hours") => 3600,
-                    Some("days") => 86400,
-                    _ => bail!("unknown duration unit"),
-                };
-                let amount = number(&v["amount"])?;
-                ensure!(amount >= 0., "negative delay");
-                c.now_ms
-                    .saturating_add((amount * f64::from(unit) * 1000.) as u64)
+                let wait = crate::waits::duration(&v["amount"], &v["unit"], name)?;
+                let wait = wait.context("Delay: an amount is required")?;
+                c.now_ms.saturating_add(wait as u64)
             };
             if c.resume.is_some() || until <= c.now_ms {
                 Outcome::next(json!({"resumedAt":iso(c.now_ms)?}))
