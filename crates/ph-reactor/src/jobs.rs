@@ -331,6 +331,7 @@ impl WriteHandle {
     pub async fn wait_status(&self, readable: bool) -> Result<Job> {
         let start = Instant::now();
         let mut events = self.reactor.0.events.subscribe();
+        let mut patience = crate::Patience::default();
         loop {
             let info = self.info().await?;
             if info.status == JobStatus::Failed
@@ -350,7 +351,7 @@ impl WriteHandle {
                 )
             );
             let here = self.reactor.0.scheduler.follows(&self.key);
-            crate::wake_on(&mut events, here, |event| {
+            crate::wake_on(&mut events, &mut patience, here, |event| {
                 matches!(event, Event::Job { id, status, .. }
                     if id == self.id
                         && (matches!(status, JobStatus::Failed | JobStatus::ReadReady)

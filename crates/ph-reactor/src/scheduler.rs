@@ -223,6 +223,7 @@ impl Reactor {
             }
             let mut events = self.0.events.subscribe();
             for id in jobs {
+                let mut patience = crate::Patience::default();
                 while let Some(job) = self.job(&id).await? {
                     let readable = self.projections_enabled();
                     let done = job.status == JobStatus::Failed
@@ -234,6 +235,7 @@ impl Reactor {
                     }
                     crate::wake_on(
                         &mut events,
+                        &mut patience,
                         true,
                         |event| matches!(event, Event::Job { id: other, .. } if *other == id),
                     )

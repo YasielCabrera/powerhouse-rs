@@ -1,4 +1,4 @@
-use crate::idle;
+use crate::{idle, watched::Watched};
 use anyhow::Result;
 use ph_model::{Model, Registry};
 use ph_reactor::{
@@ -477,4 +477,85 @@ async fn readers_hear_about_a_prerequisite_before_the_job_that_needs_it() -> Res
         );
     }
     Ok(())
+}
+
+/// The clock of this test runs ahead when nothing else is left to do.
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_waits_looks_into_the_store_less_and_less() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let open = || {
+        let builder = Reactor::builder(ph_examples::registry()?);
+        builder.store(store.clone()).build()
+    };
+    let (r, other) = (open()?, open()?);
+    let (key, busy) = (sprint(&r).await?, sprint(&r).await?);
+    r.hold(&busy.document_id);
+    for _ in 0..1100 {
+        r.execute(&busy, vec![change("Many")]).await?;
+    }
+    idle::idle(&r).await;
+    // Whether the other one ends the job, and whether many events come before.
+    for (elsewhere, lagged) in [(true, false), (false, false), (false, true)] {
+        let job = r.accept(&key, vec![change("Wait")], Admission::Local);
+        let job = job.await?;
+        let mut waits = tokio::spawn({
+            let job = job.clone();
+            async move { job.readable().await }
+        });
+        store.take_namespaces();
+        let early = tokio::time::timeout(Duration::from_secs(2), &mut waits);
+        assert!(early.await.is_err());
+        let reads = store.take_namespaces()["reactor.job"];
+        assert!((2..15).contains(&reads), "{reads}");
+        if lagged {
+            // All of them at once are more than the channel has room for.
+            r.release(&busy.document_id);
+        }
+        match elsewhere {
+            true => other.run(&key).await?,
+            false => r.run(&key).await?,
+        };
+        let ended = tokio::time::Instant::now();
+        waits.await??.ensure_applied()?;
+        let late = ended.elapsed();
+        assert!(late <= Duration::from_secs(1));
+        // An event tells it at once.
+        assert!(elsewhere || late < Duration::from_millis(5), "{late:?}");
+        // The same for a reader with the token of the write.
+        r.wait_for(&job.info().await?.consistency_token).await?;
+    }
+    Ok(())
+}
+
+/// The store does not have the start of a job, because no recovery needs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_shows_that_it_runs_without_a_commit() -> Result<()> {
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let open = gate.clone();
+    let r = counted(move || {
+        let closed = open.0.lock().unwrap();
+        let limit = Duration::from_secs(20);
+        drop(open.1.wait_timeout_while(closed, limit, |open| !*open));
+    })?;
+    let key = sprint(&r).await?;
+    let mut events = r.subscribe();
+    let job = r.submit(&key, vec![change("Slow")]).await?;
+    let told = async {
+        loop {
+            if let Event::Job { id, status, .. } = events.recv().await?
+                && id == job.id
+                && status == JobStatus::Running
+            {
+                return anyhow::Ok(());
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), told).await??;
+    assert_eq!(job.info().await?.status, JobStatus::Running);
+    let stored = r.store().get("reactor.job", &job.id).await?;
+    assert_eq!(stored.revision, 1);
+    assert_eq!(stored.value.unwrap()["status"], "PENDING");
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    job.readable().await?.ensure_applied()
 }

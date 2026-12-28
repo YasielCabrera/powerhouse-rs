@@ -152,6 +152,7 @@ impl Reactor {
     pub async fn wait_for(&self, token: &ConsistencyToken) -> Result<()> {
         let start = Instant::now();
         let mut events = self.0.events.subscribe();
+        let mut patience = crate::Patience::default();
         while !self.consistent(token).await? {
             ensure!(
                 start.elapsed() < self.config().read_timeout,
@@ -162,9 +163,10 @@ impl Reactor {
                 .iter()
                 .map(|c| DocumentKey::new(&c.document_id, &c.branch));
             let here = keys.all(|key| self.0.scheduler.follows(&key));
-            crate::wake_on(&mut events, here, |event| {
+            crate::wake_on(&mut events, &mut patience, here, |event| {
+                // A job can also change other documents than its own.
                 matches!(event, crate::Event::Job { key, status: crate::JobStatus::ReadReady, .. }
-                if token.coordinates.iter().any(|c| {
+                | crate::Event::Document { key, .. } if token.coordinates.iter().any(|c| {
                     c.document_id == key.document_id && c.branch == key.branch
                 }))
             })
