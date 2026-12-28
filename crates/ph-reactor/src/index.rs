@@ -379,7 +379,7 @@ fn recent(document: &Document) -> Option<(String, Value)> {
     Some((key, json!(Summary::of(document))))
 }
 /// Whether nodes of this model have entries.
-fn is_drive(model: &str) -> bool {
+pub(crate) fn is_drive(model: &str) -> bool {
     [ph_drive::DRIVE, ph_drive::document_drive::ID].contains(&model)
 }
 fn records(document: &Document) -> Result<BTreeMap<String, Node>> {

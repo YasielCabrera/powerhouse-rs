@@ -6166,6 +6166,7 @@ dependencies = [
  "ph-wire",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
  "sha2 0.10.9",
  "sqlx",
  "tempfile",

@@ -178,7 +178,10 @@ impl Reactor {
         }
     }
 
-    async fn inputs(&self, ids: impl Iterator<Item = String>) -> Result<BTreeMap<String, Input>> {
+    pub(crate) async fn inputs(
+        &self,
+        ids: impl Iterator<Item = String>,
+    ) -> Result<BTreeMap<String, Input>> {
         let mut inputs = BTreeMap::new();
         for id in ids {
             // An input that cannot be read stays where it is, and the run of

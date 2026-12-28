@@ -163,6 +163,7 @@ impl Commit {
             && self.forgotten.iter().all(|(ns, _)| own(ns))
             && self.appends.is_empty()
             && self.purges.is_empty()
+            && self.removals.is_empty()
             && self.marker_after.is_none()
     }
 }

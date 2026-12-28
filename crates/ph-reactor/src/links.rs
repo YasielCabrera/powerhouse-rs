@@ -705,6 +705,25 @@ impl Reactor {
             .delete(TYPES, type_key(document));
         Ok(())
     }
+    /// The links of a document in their order.
+    pub(crate) async fn links_of(&self, key: &DocumentKey, at: Linked) -> Result<Vec<Link>> {
+        let slots = self.slots(&key.storage_key(), at).await?;
+        let slots = slots.context("the links of a document changed")?;
+        Ok(slots.into_iter().map(|slot| slot.link).collect())
+    }
+    /// The names of its entries for [`Self::purge_incoming`].
+    pub(crate) async fn incoming_names(
+        &self,
+        key: &DocumentKey,
+        at: Linked,
+    ) -> Result<Vec<String>> {
+        let links = self.links_of(key, at).await?;
+        let mut rows = Commit::default();
+        for change in last(&links).into_values() {
+            insert(&mut rows, key, change);
+        }
+        Ok(rows.changes.into_iter().map(|(_, name, _)| name).collect())
+    }
     pub(crate) fn purge_incoming(&self, key: &str, batch: &mut Commit) {
         batch.delete(INCOMING, key);
     }

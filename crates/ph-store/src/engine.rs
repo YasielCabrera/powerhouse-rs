@@ -989,6 +989,7 @@ pub(crate) async fn write<S: Session>(
             write_layout(s, revision, &found).await?;
         }
     }
+    let fenced = batch.fenced();
     // One final value per key keeps repeated in-batch writes legal on Postgres.
     let records = batch
         .changes
@@ -1011,8 +1012,8 @@ pub(crate) async fn write<S: Session>(
         .map(|(a, n)| a.at(*n))
         .collect::<Vec<_>>();
     let new_head = (head.ordinal != receipt.head).then_some(receipt.head);
-    write_rows(s, &records, &events, &batch.purges, new_head).await?;
-    for id in &batch.purges {
+    write_rows(s, &records, &events, &fenced, new_head).await?;
+    for id in batch.purges.iter().chain(&batch.removals) {
         purge_page(s, id).await?;
     }
     let forgotten = batch.forgotten.iter();

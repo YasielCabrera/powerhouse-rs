@@ -111,9 +111,9 @@ impl Data {
         }
     }
 
-    fn purge(&mut self, id: String) {
-        self.operations.remove(&id);
-        if let Some(branches) = self.documents.remove(&id) {
+    fn remove(&mut self, id: &str) {
+        self.operations.remove(id);
+        if let Some(branches) = self.documents.remove(id) {
             for events in branches.into_values() {
                 for (ordinal, event) in events {
                     if event.index == 0 {
@@ -123,6 +123,9 @@ impl Data {
                 }
             }
         }
+    }
+    fn purge(&mut self, id: String) {
+        self.remove(&id);
         self.purged.insert(id);
     }
 }
@@ -604,6 +607,9 @@ fn apply(data: &mut Data, change: &Change) {
     for id in &change.purged {
         data.purge(id.clone())
     }
+    for id in &change.removed {
+        data.remove(id);
+    }
     data.head = change.head;
 }
 
@@ -613,7 +619,9 @@ pub(crate) struct Change {
     pub records: Vec<(String, String, Arc<Cell>)>,
     pub forgotten: Vec<(String, String)>,
     pub events: Vec<Arc<Row>>,
+    /// With the name that a removal leaves.
     pub purged: Vec<String>,
+    pub removed: Vec<String>,
     /// Deadline of the earliest lease used by the decision. A durable
     /// journal checks this deadline again inside its own transaction.
     #[cfg_attr(not(feature = "journal"), allow(dead_code))]
@@ -633,6 +641,7 @@ impl Change {
                     .filter_map(|(_, _, v)| v.as_ref()?.get("expiresAtMs")?.as_u64()),
             )
             .min();
+        let purged = batch.fenced();
         let records = batch.changes.into_iter().zip(&receipt.revisions);
         let events = batch.appends.into_iter().zip(&receipt.ordinals);
         Ok(Self {
@@ -646,7 +655,8 @@ impl Change {
                 .map(|(row, &ordinal)| Ok(Arc::new(Row::new(row.at(ordinal))?)))
                 .collect::<Result<_>>()?,
             forgotten: batch.forgotten,
-            purged: batch.purges,
+            purged,
+            removed: batch.removals,
             valid_until,
         })
     }
