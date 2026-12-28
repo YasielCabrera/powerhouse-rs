@@ -468,6 +468,8 @@ pub(crate) struct Serving {
     pub flows: VecDeque<String>,
     /// When the first of them is due again, by the clock of the store.
     pub due: Option<u64>,
+    /// One of them has more to do at once.
+    pub more: bool,
 }
 impl Triggers {
     async fn look(
@@ -488,6 +490,9 @@ impl Triggers {
             if budget.spent() && !serving.flows.is_empty() {
                 return Ok(None);
             }
+        }
+        if serving.more {
+            return Ok(Some(Some(Duration::ZERO)));
         }
         let Some(due) = serving.due else {
             return Ok(Some(None));

@@ -140,7 +140,7 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OAUTH_ATTEMPTS, OAUTH_GRANTS, RECORDS, RUN_VALUES, SEALED};
+    use crate::{CALL_VALUES, OAUTH_ATTEMPTS, OAUTH_GRANTS, RECORDS, RUN_VALUES, SEALED};
     use ph_store::{Commit, MemoryStore};
     use serde_json::json;
 
@@ -187,6 +187,7 @@ mod tests {
             (OAUTH_GRANTS, "sealed"),
             (OAUTH_ATTEMPTS, "sealed"),
             (RUN_VALUES, "sealed"),
+            (CALL_VALUES, "sealed"),
         ] {
             for entry in store.scan(space, "", None, 1000).await? {
                 found.extend(entry.value[field].as_str().map(str::to_owned));
@@ -203,11 +204,14 @@ mod tests {
         let old = std::fs::read_to_string(&path)?;
         let before = encrypted(store.as_ref()).await?;
         let result = Vault::rotate(store.clone(), Some(folder.path())).await?;
-        assert_eq!((result.values, result.resumed), (304, false));
+        assert_eq!((result.values, result.resumed), (301 + SEALED.len(), false));
         assert_ne!(old, std::fs::read_to_string(&path)?);
         assert!(!folder.path().join(NEXT).exists());
         let after = encrypted(store.as_ref()).await?;
-        assert_eq!((before.len(), after.len()), (304, 304));
+        assert_eq!(
+            (before.len(), after.len()),
+            (301 + SEALED.len(), 301 + SEALED.len())
+        );
         assert!(after.iter().all(|text| !before.contains(text)));
 
         let vault = Vault::load(store.clone(), Some(folder.path()), false).await?;
@@ -322,7 +326,7 @@ mod tests {
         let other = vault.clone();
         // Another part of the server encrypts a value now and stores it later.
         let late = vault.seal_record(RUN_VALUES, "late", "late")?;
-        assert_eq!(vault.begin_rotation().await?.values, 304);
+        assert_eq!(vault.begin_rotation().await?.values, 301 + SEALED.len());
         let mut changes = Commit::default();
         changes.put(RUN_VALUES, "late", json!({"sealed": late}));
         store.commit(changes).await?;

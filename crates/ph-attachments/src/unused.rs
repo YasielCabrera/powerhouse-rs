@@ -42,11 +42,13 @@ const WAITING: &[&str] = &[
     "workflow.callbacks",
     // Sealed, with the names of the files next to it.
     "workflow.run.values.v1",
+    "workflow.call.values.v1",
     "workflow.samples",
     "workflow.test.samples",
     "workflow.piece.values",
     "workflow.piece.files",
     "workflow.sources.inbox",
+    "workflow.sources.calls",
 ];
 
 #[derive(Serialize, Deserialize)]

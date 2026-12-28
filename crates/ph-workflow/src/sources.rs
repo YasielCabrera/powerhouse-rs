@@ -4,7 +4,9 @@
 //! crash neither loses an item nor starts it twice.
 use crate::{
     CORE, Definition, Engine, Failure, Parent, Result, Schedule, Services, Trigger, Value,
-    Workflow, digest,
+    Workflow,
+    calls::Waiting,
+    digest,
     duty::Serving,
     journal::Job,
     json,
@@ -29,14 +31,13 @@ use uuid::Uuid;
 const SOURCES: &str = "workflow.sources";
 const TOKENS: &str = "workflow.sources.tokens";
 const SEEN: &str = "workflow.sources.seen";
-const INBOX: &str = "workflow.sources.inbox";
 pub(crate) const MIN_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: u64 = 30 * 60_000;
 const DEDUPE_MS: u64 = 30_000;
 const DELIVERY_ATTEMPTS: u32 = 8;
 const PARALLEL: usize = 8;
 /// How many deliveries of a workflow one look takes.
-const DELIVERIES: u32 = 32;
+const DELIVERIES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -108,12 +109,6 @@ impl Batch {
     fn prefix(&self) -> String {
         format!("batch/{}/", self.id)
     }
-}
-#[derive(Clone, Serialize, Deserialize)]
-struct Delivery {
-    payload: Value,
-    attempts: u32,
-    due: u64,
 }
 struct Hook<'a> {
     task: &'a str,
@@ -434,6 +429,7 @@ impl Engine {
     pub(crate) async fn serving(&self) -> Result<Serving> {
         // Before the rows are read: a source without a workflow is released.
         self.follow().await?;
+        self.adopt_calls().await?;
         let mut flows = self
             .flows()
             .into_iter()
@@ -454,7 +450,7 @@ impl Engine {
         }
         Ok(Serving {
             flows: flows.into_iter().collect(),
-            due: None,
+            ..Default::default()
         })
     }
     /// Serve the next workflows, some of them at the same time. After a stop,
@@ -469,20 +465,20 @@ impl Engine {
                 let parked = parked.contains(&flow);
                 async move {
                     if budget.stop().is_cancelled() {
-                        return None;
+                        return (None, false);
                     }
                     let served = self.serve(&flow).await;
                     budget.item();
-                    let due = match served {
-                        Ok(()) => self.source_next(&flow, parked).await,
-                        Err(error) => Err(error),
+                    let next = async || {
+                        let more = served?;
+                        Ok((self.source_next(&flow, parked).await?, more))
                     };
-                    due.unwrap_or_else(|error| {
+                    next().await.unwrap_or_else(|error: anyhow::Error| {
                         if !budget.stop().is_cancelled() {
                             tracing::warn!(workflow = flow, %error, "workflow trigger failed");
                         }
                         // Soon.
-                        Some(0)
+                        (Some(0), false)
                     })
                 }
             })
@@ -490,8 +486,10 @@ impl Engine {
             .collect::<Vec<_>>()
             .await;
         budget.rows(count);
-        let dues = dues.into_iter().flatten();
-        serving.due = dues.chain(serving.due).min();
+        for (due, more) in dues {
+            serving.due = due.into_iter().chain(serving.due).min();
+            serving.more |= more;
+        }
         Ok(())
     }
     /// When a source has something to do again. What is late by now waits for
@@ -518,12 +516,7 @@ impl Engine {
         } else if !parked {
             due.extend(row.next);
             due.extend(owes.then_some(0));
-            // Only these can be delivered next.
-            let prefix = format!("{flow}/");
-            let rows = self.store.scan(INBOX, &prefix, None, DELIVERIES).await?;
-            for row in rows {
-                due.push(serde_json::from_value::<Delivery>(row.value)?.due);
-            }
+            due.extend(self.first_call(flow).await?.map(|call| call.due));
         }
         Ok(due.into_iter().min())
     }
@@ -577,12 +570,12 @@ impl Engine {
         result?;
         on().await
     }
-    async fn serve(&self, flow: &str) -> Result<()> {
+    async fn serve(&self, flow: &str) -> Result<bool> {
         if !self.source_due(flow).await? {
-            return Ok(());
+            return Ok(false);
         }
         let Some(mut lease) = self.source_lease(flow).await? else {
-            return Ok(());
+            return Ok(false);
         };
         let result = self.advance(flow, &mut lease).await;
         self.store.release_lease(&lease).await?;
@@ -601,11 +594,10 @@ impl Engine {
         let version = self.source_version(flow, &t, &block)?;
         if !row.is_from(&version, self.runs(&t).as_deref())
             || row.renew_at.is_some_and(|at| at <= now)
-            || !self
-                .store
-                .scan(INBOX, &format!("{flow}/"), None, 1)
+            || self
+                .first_call(flow)
                 .await?
-                .is_empty()
+                .is_some_and(|call| call.due <= now)
         {
             return Ok(true);
         }
@@ -651,12 +643,14 @@ impl Engine {
         self.store.commit(batch).await?;
         Ok(())
     }
+    /// True if it left calls that are due.
+    ///
     /// Its parts are in boxes, because a step that calls another workflow gets
     /// here when it is already deep in the stack.
-    async fn advance(&self, flow: &str, lease: &mut Lease) -> Result<()> {
+    async fn advance(&self, flow: &str, lease: &mut Lease) -> Result<bool> {
         let mut row = self.source(flow).await?;
         if self.is_suspended(flow, row.as_ref()) {
-            return Ok(());
+            return Ok(false);
         }
         let parked = self.parked().await?.contains(flow);
         // Items a former configuration found are still owed their runs.
@@ -669,7 +663,7 @@ impl Engine {
             }
             // They wait in this row, so it stays.
             if source.batch.is_some() && self.piece_trigger(flow).is_none() {
-                return Ok(());
+                return Ok(false);
             }
         }
         let Some((t, block)) = self.piece_trigger(flow) else {
@@ -682,9 +676,9 @@ impl Engine {
                     batch.delete(TOKENS, digest(&token)?);
                 }
                 self.store.commit(batch).await?;
-                self.clear(INBOX, &format!("{flow}/")).await?;
+                self.clear_calls(flow).await?;
             }
-            return Ok(());
+            return Ok(false);
         };
         let (t, block) = (&t, block.as_ref());
         let version = self.source_version(flow, t, block)?;
@@ -699,15 +693,15 @@ impl Engine {
             None => Box::pin(self.enable(flow, t, block, version, lease)).await?,
         };
         if source.status != SourceStatus::Enabled {
-            return Ok(());
+            return Ok(false);
         }
         if source.renew_at.is_some_and(|at| at <= now) {
             Box::pin(self.renew_source(flow, t, block, &mut source, lease)).await?;
         }
         if parked || source.batch.is_some() {
-            return Ok(());
+            return Ok(false);
         }
-        Box::pin(self.deliver_inbox(flow, t, &mut source, lease)).await?;
+        let more = Box::pin(self.deliver_calls(flow, t, &mut source, lease)).await?;
         if source.next.is_some_and(|at| at <= now)
             && source.batch.is_none()
             && !self.poll_held(flow).await?
@@ -715,7 +709,7 @@ impl Engine {
         {
             Box::pin(self.poll(flow, t, &mut source, lease)).await?;
         }
-        Ok(())
+        Ok(more)
     }
     /// Tell a trigger to let go of what it registered. A provider that can't
     /// be reached must not keep a workflow from changing.
@@ -1040,7 +1034,7 @@ impl Engine {
         flow: &str,
         source: &Source,
         values: Values,
-        inbox: Option<&str>,
+        call: Option<&Waiting>,
         lease: &Lease,
     ) -> Result<()> {
         let mut commit = Commit::default();
@@ -1064,11 +1058,13 @@ impl Engine {
                 None => commit.delete(VALUES, key),
             };
         }
-        if let Some(key) = inbox {
-            commit.delete(INBOX, key);
+        match call {
+            Some(call) => self.end_call(call, commit).await,
+            None => {
+                self.store.commit(commit).await?;
+                Ok(())
+            }
         }
-        self.store.commit(commit).await?;
-        Ok(())
     }
     /// Start a run for each item. While the workflow is parked, the batch stays
     /// in `source`, and the next pass goes on with it. Only a call from another
@@ -1253,84 +1249,71 @@ impl Engine {
     /// Keep a delivery. Its sender is answered before any piece code runs, so
     /// a slow piece can't make the sender try again.
     pub(crate) async fn receive_hook(&self, flow: &str, payload: Value) -> Result<()> {
-        let now = self.store.now_ms().await?;
-        let waiting = self
-            .store
-            .scan(INBOX, &format!("{flow}/"), None, 1024)
-            .await?;
-        ensure!(
-            waiting.len() < self.limits.max_queued.min(1024),
-            "too many deliveries are waiting"
-        );
-        let delivery = Delivery {
-            payload,
-            attempts: 0,
-            due: now,
-        };
-        let mut commit = Commit::default();
-        commit.put(INBOX, format!("{flow}/{}", Uuid::now_v7()), json!(delivery));
-        self.store.commit(commit).await?;
+        self.add_call(flow, payload).await?;
         self.sources_wake.notify_one();
         Ok(())
     }
-    async fn deliver_inbox(
+    /// True if it took as many as it may in one look.
+    async fn deliver_calls(
         &self,
         flow: &str,
         t: &Trigger,
         source: &mut Source,
         lease: &mut Lease,
-    ) -> Result<()> {
-        let rows = self
-            .store
-            .scan(INBOX, &format!("{flow}/"), None, DELIVERIES)
-            .await?;
-        for row in rows {
+    ) -> Result<bool> {
+        for _ in 0..DELIVERIES {
             // A run of an earlier delivery can have parked the workflow.
             if source.batch.is_some()
                 || self.saturated(flow).await?
                 || self.parked().await?.contains(flow)
             {
-                return Ok(());
+                return Ok(false);
             }
-            let mut delivery: Delivery = serde_json::from_value(row.value)?;
+            let Some(call) = self.first_call(flow).await? else {
+                return Ok(false);
+            };
             let now = self.store.now_ms().await?;
-            if delivery.due > now {
-                continue;
+            if call.due > now || self.ending.is_cancelled() {
+                return Ok(false);
             }
-            match self
-                .run_hook(flow, t, source, delivery.payload.clone(), None, lease)
-                .await?
-            {
-                Ok((mut batch, values)) => {
-                    let secrets = caller_secrets(&delivery.payload["headers"]);
-                    batch.known.extend(secrets);
+            let ran = match self.payload_of(&call).await? {
+                Ok(payload) => {
+                    let secrets: Vec<_> = caller_secrets(&payload["headers"]).collect();
+                    let ran = self.run_hook(flow, t, source, payload, None, lease).await?;
+                    ran.map(|(mut batch, values)| {
+                        batch.known.extend(secrets);
+                        (batch, values)
+                    })
+                }
+                Err(failure) => Err(failure),
+            };
+            match ran {
+                Ok((batch, values)) => {
                     source.last = Some(now);
                     source.error = None;
                     source.batch = Some(batch);
-                    self.commit_batch(flow, source, values, Some(&row.key), lease)
+                    self.commit_batch(flow, source, values, Some(&call), lease)
                         .await?;
                     self.fire_batch(flow, source, lease).await?;
                 }
                 Err(failure) => {
-                    if failure.name != crate::pieces::CROWDED {
-                        delivery.attempts += 1;
-                    }
-                    let give_up = delivery.attempts >= DELIVERY_ATTEMPTS || permanent(&failure);
+                    let counts = failure.name != crate::pieces::CROWDED;
+                    let attempts = call.attempts() + u32::from(counts);
+                    let give_up = attempts >= DELIVERY_ATTEMPTS || permanent(&failure);
                     tracing::warn!(workflow = flow, error = %failure, give_up, "a webhook delivery failed");
                     source.error = Some(failure.message);
                     let mut commit = Commit::default();
                     commit.fence(lease).put(SOURCES, flow, json!(source));
                     if give_up {
-                        commit.delete(INBOX, &row.key);
+                        self.end_call(&call, commit).await?;
                     } else {
-                        delivery.due = now + backoff(1_000, delivery.attempts);
-                        commit.put(INBOX, &row.key, json!(delivery));
+                        call.again(attempts, now + backoff(1_000, attempts), &mut commit);
+                        self.store.commit(commit).await?;
                     }
-                    self.store.commit(commit).await?;
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
     /// Run the trigger for a call from another workflow and return its runs.
     pub(crate) async fn deliver_now(
