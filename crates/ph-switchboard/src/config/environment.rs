@@ -458,13 +458,11 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
                 };
                 settings.reservation_ttl_seconds =
                     seconds("PH_ATTACHMENT_S3_UPLOAD_TTL_SECONDS", 900)?;
-                let download = seconds("PH_ATTACHMENT_S3_DOWNLOAD_TTL_SECONDS", 300)?;
-                settings.download_ttl_seconds =
-                    if read("ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS").is_some() {
-                        settings.download_ttl_seconds.min(download)
-                    } else {
-                        download
-                    };
+                let own = settings.download_ttl_seconds;
+                let download = seconds("PH_ATTACHMENT_S3_DOWNLOAD_TTL_SECONDS", own)?;
+                if read("ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS").is_none() {
+                    settings.download_ttl_seconds = download;
+                }
             }
             _ => anyhow::bail!("PH_ATTACHMENT_STORAGE must be filesystem or s3"),
         }

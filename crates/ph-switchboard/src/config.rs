@@ -609,7 +609,8 @@ pub struct Attachments {
     /// The variable with the secret that signs download links, at least 32
     /// characters.
     pub signing_secret_env: String,
-    /// How long a download link works.
+    /// The longest time that a download link works, and the time of a link for a
+    /// client that asks for none. No link works longer than seven days.
     pub download_ttl_seconds: u32,
     /// How long an upload can take to start or, with S3, to finish.
     pub reservation_ttl_seconds: u32,
@@ -632,7 +633,7 @@ impl Default for Attachments {
             directory: None,
             max_bytes: 256 * 1024 * 1024,
             signing_secret_env: "PH_ATTACHMENT_URL_SIGNING_SECRET".into(),
-            download_ttl_seconds: 3600,
+            download_ttl_seconds: 300,
             reservation_ttl_seconds: 3600,
             max_open_reservations: 1000,
             max_account_bytes: 0,
@@ -1052,9 +1053,7 @@ impl Config {
             "select one attachment backend"
         );
         ensure!(
-            a.max_bytes > 0
-                && (1..=604800).contains(&a.download_ttl_seconds)
-                && a.reservation_ttl_seconds > 0,
+            a.max_bytes > 0 && a.download_ttl_seconds > 0 && a.reservation_ttl_seconds > 0,
             "invalid attachment limits"
         );
         ensure!(
@@ -1156,8 +1155,10 @@ impl Config {
                 .get_or_insert_default()
                 .environment(read)?;
         }
-        if let Some(value) = read("ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS") {
-            self.attachments.download_ttl_seconds = value.parse()?;
+        let link = environment::positive(read, "ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS")?;
+        if let Some(seconds) = link {
+            // No link works that long.
+            self.attachments.download_ttl_seconds = seconds.try_into().unwrap_or(u32::MAX);
         }
         let auth = &mut self.authorization;
         if let Some(mode) = read("ACCESS") {

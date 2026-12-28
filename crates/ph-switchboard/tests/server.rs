@@ -28,8 +28,7 @@ async fn graphql(url: &str, q: &str, auth: Option<&str>) -> Result<Value> {
 
 #[test]
 fn switchboard_s3_configuration_never_contains_provider_credentials() -> Result<()> {
-    let parse = |overrides: &[(&str, &str)]| -> Result<Config> {
-        let mut cfg = Config::default();
+    let apply = |mut cfg: Config, overrides: &[(&str, &str)]| -> Result<Config> {
         let vars = [
             ("PH_ATTACHMENT_STORAGE", "s3"),
             ("PH_ATTACHMENT_S3_BUCKET", "docs"),
@@ -48,6 +47,7 @@ fn switchboard_s3_configuration_never_contains_provider_credentials() -> Result<
         cfg.validate()?;
         Ok(cfg)
     };
+    let parse = |overrides: &[(&str, &str)]| apply(Config::default(), overrides);
     let cfg = parse(&[])?;
     assert_eq!(cfg.attachments.reservation_ttl_seconds, 900);
     assert_eq!(cfg.attachments.download_ttl_seconds, 300);
@@ -66,6 +66,23 @@ fn switchboard_s3_configuration_never_contains_provider_credentials() -> Result<
     ])?;
     assert_eq!(cfg.attachments.s3.unwrap().prefix, "myteam/images");
     assert_eq!(cfg.attachments.download_ttl_seconds, 111);
+    // The variable for S3 counts only without the general one.
+    let general = "ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS";
+    let own = ("PH_ATTACHMENT_S3_DOWNLOAD_TTL_SECONDS", "60");
+    for (variables, expected) in [
+        (vec![own], 60),
+        (vec![own, (general, "900")], 900),
+        (vec![own, (general, "30")], 30),
+        (vec![], 1200),
+        // The routes cut it to seven days.
+        (vec![(general, "1000000")], 1_000_000),
+    ] {
+        let mut file = Config::default();
+        file.attachments.download_ttl_seconds = 1200;
+        let cfg = apply(file, &variables)?;
+        let seconds = cfg.attachments.download_ttl_seconds;
+        assert_eq!(seconds, expected, "{variables:?}");
+    }
     for bad in [
         ("PH_ATTACHMENT_STORAGE", "external"),
         ("PH_ATTACHMENT_S3_ENDPOINT", "http://s3.example.test/"),
