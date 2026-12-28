@@ -200,7 +200,8 @@ function requestOf(step, actions, find) {
 }
 
 /** Answer each step through `send`, until the time of the chain is over, or its
- * answers have more than `total` characters. */
+ * answers have more than `total` bytes. Before that, no state can be too large
+ * for the answer to a single call. */
 export function chain(
   { id, values, actions, steps, milliseconds, limit, large, total },
   call,
@@ -210,41 +211,53 @@ export function chain(
   // The steps whose result still has the numbers of the server.
   const foreign = new Set();
   let sent = 0;
+  let over = false;
   // Zero and more is a value of the message, and less is the state after a step.
   const find = (place) => (place < 0 ? results[-1 - place] : values[place]);
   const until = performance.now() + milliseconds;
+  const check = (line) => {
+    const size = Buffer.byteLength(line);
+    if (size < limit) return size;
+    // The next step would begin with a state that the server does not take.
+    over = true;
+    throw new Error(large);
+  };
   const answer = (n, make) => {
     let line;
     try {
-      line = encode({ id, n, ...make() });
-      if (Buffer.byteLength(line) >= limit) throw new Error(large);
+      const { single, ...own } = make();
+      line = encode({ id, n, ...own });
+      sent += check(line);
+      over = sent > total;
+      // This step is the first one of the next message, which has its state.
+      if (over && n) return;
+      if (over && single) check(encode({ id, value: single }));
     } catch (error) {
       line = encodeError(error, { id, n });
     }
-    sent += line.length;
     send(line);
   };
   for (const [n, step] of steps.entries()) {
-    if (n && (performance.now() > until || sent > total)) break;
+    if (n && (over || performance.now() > until)) break;
     const whole =
       step.whole && (step.state >= 0 || foreign.has(-1 - step.state));
     if (step.method === "reduce") results[n] = find(step.state);
     if (whole) foreign.add(n);
     answer(n, () => {
       const request = requestOf(step, actions, find);
-      const value = call(request);
-      if (step.method !== "reduce") return { value };
-      const { state, dispatches } = value;
+      const single = call(request);
+      if (step.method !== "reduce") return { value: single };
+      const { state, dispatches } = single;
       const some = dispatches.length ? dispatches : undefined;
       foreign.delete(n);
       if (whole || missing(state)) {
         const value = missing(state) ? null : plain(state);
         results[n] = value;
-        return { change: { "=": value }, dispatches: some };
+        return { change: { "=": value }, dispatches: some, single };
       }
       const part = compare(state, request.state);
       results[n] = part.value;
-      return { change: part.change, dispatches: some };
+      return { change: part.change, dispatches: some, single };
     });
   }
   send(JSON.stringify({ id, end: true }));
