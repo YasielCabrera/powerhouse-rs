@@ -116,6 +116,27 @@ impl Issued {
     ) -> Result<()> {
         let claims = &record.claims;
         let name = account(&claims.address);
+        let new = size(&id, &record);
+        if !self.make_room(Some(&name), new, ACCOUNT_BYTES, now) {
+            let active = |record: &RenownRecord| !record.revoked && !ended(record, now);
+            // The others that have not ended are revoked, and have a share too.
+            if new + self.bytes(&name, active) > ACCOUNT_BYTES
+                || !self.make_room(Some(&name), new, 2 * ACCOUNT_BYTES, now)
+            {
+                return Err(IdentityError::TooManyCredentials);
+            }
+        }
+        if let Some(space) = space {
+            // An account can take at most half of what the others leave, so no
+            // single account takes the last space. About twelve accounts that
+            // take all they can fill a file.
+            let own = new + self.bytes(&name, |record| !ended(record, now));
+            if !self.make_room(None, new, space.saturating_sub(own), now) {
+                return Err(IdentityError::DirectoryFull);
+            }
+        } else {
+            self.make_room(None, new, ALL_BYTES, now);
+        }
         // The new one is a proof for the same key.
         let old = self.ids(&name).filter(|(id, _)| {
             let old = self.records.get(*id);
@@ -125,25 +146,6 @@ impl Issued {
         });
         for id in old.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
             self.remove(&id);
-        }
-        let new = size(&id, &record);
-        // Without space, all that is left of the account has not ended.
-        if !self.make_room(Some(&name), new, ACCOUNT_BYTES, now) {
-            let all = new + self.bytes(&name, |_| true);
-            let active = new + self.bytes(&name, |record| !record.revoked);
-            if active > ACCOUNT_BYTES || all > 2 * ACCOUNT_BYTES {
-                return Err(IdentityError::TooManyCredentials);
-            }
-        }
-        if let Some(space) = space {
-            // An account can take at most half of what the others leave, so
-            // there is always space for one more account.
-            let own = new + self.bytes(&name, |record| !ended(record, now));
-            if !self.make_room(None, new, space.saturating_sub(own), now) {
-                return Err(IdentityError::DirectoryFull);
-            }
-        } else {
-            self.make_room(None, new, ALL_BYTES, now);
         }
         self.insert(id, record);
         Ok(())
@@ -159,7 +161,8 @@ impl Issued {
         ids.map(|(_, size)| size).sum()
     }
     /// Remove ended records of this account, or of all, if there is no space
-    /// for `new` more bytes. Returns whether there is space.
+    /// for `new` more bytes. Returns whether there is space. If what has not
+    /// ended needs too much, this removes nothing.
     pub(super) fn make_room(
         &mut self,
         account: Option<&str>,
@@ -177,8 +180,8 @@ impl Issued {
         if bytes <= limit {
             return true;
         }
-        let mut last = BTreeMap::new();
-        let mut old = vec![];
+        let (mut last, mut old) = (BTreeMap::new(), vec![]);
+        let mut needed = new;
         for (name, ids) in accounts {
             for (id, size) in ids {
                 let Some(record) = self.records.get(id) else {
@@ -190,8 +193,13 @@ impl Issued {
                 *newest = this.max(*newest);
                 if ended(record, now) {
                     old.push((recently_revoked(record, now), key, this, *size));
+                } else {
+                    needed += size;
                 }
             }
+        }
+        if needed > limit {
+            return false;
         }
         // First what is no longer the last proof of its key, then the oldest.
         // What somebody revoked a short time ago goes after all others.
@@ -210,6 +218,6 @@ impl Issued {
             self.remove(&id);
             bytes -= size;
         }
-        bytes <= limit
+        true
     }
 }
