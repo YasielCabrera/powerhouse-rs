@@ -46,6 +46,7 @@ faults! {
     JOB_TIMEOUT = "JobTimeoutError",
     MODEL_UNAVAILABLE = "ModelUnavailable",
     PEER_PROTOCOL_UNSUPPORTED = "PEER_PROTOCOL_UNSUPPORTED",
+    PURGE_BUSY = "PurgeBusyError",
     REACTOR_BUSY = "ReactorBusyError",
     REDUCER = "ReducerError",
     RELATIONSHIP_NOT_FOUND = "RelationshipNotFoundError",

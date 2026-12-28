@@ -1,6 +1,6 @@
 //! An app of a person takes the erasures of its servers.
 use anyhow::Result;
-use ph_reactor::{Reactor, Subject};
+use ph_reactor::{Admission, Reactor, Subject};
 use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Propagation};
 use ph_sync::{Envelope, Remote, Role, Row, SyncManager};
 use ph_wire::{Coordinates, DOCUMENT, MAIN};
@@ -69,6 +69,66 @@ async fn an_erasure_during_an_absence_removes_the_history_and_an_unsent_edit() -
     assert_eq!(doc.state[GLOBAL]["goal"], "other text");
     assert!(hub.marker_pending(&gone.document_id).await?.is_empty());
     assert_eq!(sync.sync(&remote, &peer, LIMIT).await?.received, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_erasure_waits_for_an_edit_in_the_queue() -> Result<()> {
+    let (server, hub) = node()?;
+    let (client, sync) = node()?;
+    let sync = sync.follow_erasures();
+    let peer = hub.peer(Subject::default());
+    let drive = server.create_named(ph_examples::DRIVE, "Team").await?.key();
+    let gone = sprint(&server, &drive, "Gone").await?;
+    let remote = Remote::drive("team", &drive.document_id);
+    sync.sync(&remote, &peer, LIMIT).await?;
+
+    // Nobody runs this edit yet.
+    let edit = vec![goal("queued text")];
+    let edit = client.reactor().accept(&gone, edit, Admission::Local);
+    drop(edit.await?);
+    erase(&server, &gone).await?;
+    let error = sync.sync(&remote, &peer, LIMIT).await.unwrap_err();
+    assert!(format!("{error:#}").contains("PurgeBusyError"), "{error:#}");
+    let state = sync.load(Role::Request, "team").await?;
+    assert!(state.dead_letters.is_empty());
+
+    assert_eq!(client.reactor().run(&gone).await?, 1);
+    sync.sync(&remote, &peer, LIMIT).await?;
+    assert!(is_erased(&client, &gone).await?);
+    assert_eq!(rows(&client, &gone).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_document_that_left_the_drive_goes_after_the_drive_too() -> Result<()> {
+    let (server, hub) = node()?;
+    let (client, sync) = node()?;
+    let sync = sync.follow_erasures();
+    let peer = hub.peer(Subject::default());
+    let drive = server.create_named(ph_examples::DRIVE, "Team").await?.key();
+    let remote = Remote::drive("team", &drive.document_id);
+    sync.sync(&remote, &peer, LIMIT).await?;
+    let left = sprint(&client, &drive, "Left").await?;
+    sync.sync(&remote, &peer, LIMIT).await?;
+    let edges = server.read().sources(&left, None).await?;
+    assert!(!edges.is_empty());
+    for edge in edges {
+        let input = json!({"sourceId":edge.source_id,"targetId":edge.target_id,
+            "relationshipType":edge.relationship_type});
+        let remove = Action::scoped(DOCUMENT, "REMOVE_RELATIONSHIP", input);
+        server.apply(&drive, remove).await?;
+    }
+    sync.sync(&remote, &peer, LIMIT).await?;
+    assert!(rows(&client, &left).await? > 0);
+
+    // The erasure of the drive arrives first.
+    for key in [&drive, &left] {
+        let page = page(&client, &sync, key).await?;
+        let receipt = sync.receive(Role::Request, "team", &[page]).await?;
+        assert_eq!((receipt.applied, receipt.rejected), (1, 0));
+        assert!(is_erased(&client, key).await?);
+    }
     Ok(())
 }
 

@@ -212,6 +212,8 @@ pub(crate) fn temporary(error: &anyhow::Error) -> bool {
             Fault::SERVER_BUSY,
             Fault::JOB_TIMEOUT,
             Fault::CONSISTENCY_TIMEOUT,
+            // An erasure waits for the writes before it.
+            Fault::PURGE_BUSY,
             // Another part of this server does not answer.
             Fault::TRUST_UNAVAILABLE,
             Fault::DRIVE_MOVING,

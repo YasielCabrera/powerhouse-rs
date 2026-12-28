@@ -894,11 +894,16 @@ async fn execute(options: Options) -> Result<()> {
         })
     })?;
     let repairs = !matches!(options.command, Command::Doctor);
+    // The settings of a server name the keys that may erase its documents.
+    let trusted = options
+        .server_folder()
+        .map(|_| settings.authorization.purge_authorities.clone());
     let result = run(
         &runtime,
         options.command,
         &options.shared.branch,
         &settings.attachments,
+        trusted,
     )
     .await;
     // No server goes on with this after the command.
@@ -949,6 +954,7 @@ async fn run(
     command: Command,
     branch: &str,
     attachments: &ph_switchboard::Attachments,
+    trusted: Option<Vec<String>>,
 ) -> Result<Value> {
     if let Some(report) = maintenance::offline(runtime, &command).await? {
         return Ok(report);
@@ -1164,15 +1170,21 @@ async fn run(
             document,
             scope,
         } => {
-            // As in Connect, the server decides about the documents that it shares.
-            let sync = sync.follow_erasures();
+            // As in Connect, the server decides about the documents that it
+            // shares. A server follows only the keys in its settings.
+            let follows = trusted.is_none();
+            let sync = match trusted {
+                Some(keys) => sync.with_purge_authorities(keys)?,
+                None => sync.follow_erasures(),
+            };
             let content = attachments
                 .enabled
                 .then(|| attachments.service(runtime))
                 .transpose()?;
             // Other servers can share a bucket, and this one does not know what
             // they use.
-            let own = content.as_ref().filter(|_| attachments.bucket.is_none());
+            let own = follows && attachments.bucket.is_none();
+            let own = content.as_ref().filter(|_| own);
             if let Some(files) = own {
                 files.follow_erasures();
             }

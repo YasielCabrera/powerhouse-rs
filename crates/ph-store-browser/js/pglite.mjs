@@ -343,7 +343,16 @@ export async function attachJournal(
     },
     // The owner fully verifies bytes before insertion. Reads (including
     // metadata) must be made through its document authorization boundary.
-    async binary({ method, hash, header, content, signal, validUntil }) {
+    // `permit` tells whether a file is still wanted when its turn comes.
+    async binary({
+      method,
+      hash,
+      header,
+      content,
+      signal,
+      validUntil,
+      permit,
+    }) {
       const check = () => {
         signal?.throwIfAborted();
         assert(
@@ -383,6 +392,7 @@ export async function attachJournal(
         "InvalidAttachment",
       );
       return alone(async () => {
+        await permit?.();
         const held = await owned((tx) => found(tx, hash, "header"));
         if (
           held &&
