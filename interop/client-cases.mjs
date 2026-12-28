@@ -176,6 +176,26 @@ export async function examine(input) {
   out.undone = (await read.get(a)).state.global.tasks;
   out.available = await write.undoRedoAvailability(a);
   out.redo = await observe(await write.redo(a));
+  // Three edits of one group, as an editor marks them. The client takes back
+  // one of them.
+  const group = "~ug:" + crypto.randomUUID();
+  const grouped = ["x", "y", "z"].map((id) => {
+    const action = actions.addTask({ id, title: id });
+    return { ...action, id: action.id + group };
+  });
+  await (
+    await write.execute(c, "main", grouped)
+  ).readable;
+  const tasks = async () =>
+    (await read.get(c)).state.global.tasks.map((task) => task.id);
+  await (
+    await write.undo(c)
+  ).readable;
+  out.groupUndone = await tasks();
+  await (
+    await write.redo(c)
+  ).readable;
+  out.groupRedone = await tasks();
   out.current = snapshot(await read.get(a));
   out.projected = snapshot(await read.get(a, { scopes: ["global"] }));
   out.repeated = (await read.getMany([a, b, a])).map(docId);
