@@ -851,7 +851,7 @@ impl Config {
         )
     }
     pub fn validate(&self) -> Result<()> {
-        self.check(&Variables::environment())
+        self.check(&Variables::environment(&self.node))
     }
     /// `variables` are those of the host.
     pub(crate) fn check(&self, variables: &Variables) -> Result<()> {

@@ -10,6 +10,14 @@ pub type Read<'a> = &'a (dyn Fn(&str) -> Option<String> + Sync);
 
 const FIXED: &[(&[&str], &str)] = &[
     (
+        ph_switchboard::SERVER_KEYS,
+        "the app has keys and tokens of its own",
+    ),
+    (
+        &["PH_NO_DOTENV", "PH_SWITCHBOARD_CONFIG"],
+        "the app contains its own settings",
+    ),
+    (
         &["PORT", "PH_SWITCHBOARD_PORT"],
         "the pages keep their data by address, so the port of the app is fixed",
     ),
@@ -37,7 +45,15 @@ const FIXED: &[(&[&str], &str)] = &[
             "PH_SWITCHBOARD_DATABASE_URL",
             "DATABASE_URL",
             "PH_ATTACHMENT_STORAGE",
+            "PH_ATTACHMENT_S3_BUCKET",
+            "PH_ATTACHMENT_S3_DOWNLOAD_TTL_SECONDS",
+            "PH_ATTACHMENT_S3_ENDPOINT",
+            "PH_ATTACHMENT_S3_FORCE_PATH_STYLE",
+            "PH_ATTACHMENT_S3_REGION",
+            "PH_ATTACHMENT_S3_UPLOAD_TTL_SECONDS",
+            "S3_ATTACHMENT_PREFIX",
             "PH_ALLOW_TYPESCRIPT_DATABASE",
+            "PH_HYPERCORE_ROOT",
             "PH_IDENTITY_STORE",
             "REACTOR_DB_ACQUIRE_TIMEOUT_MS",
             "REACTOR_DB_POOL_SIZE_HOST",
@@ -229,8 +245,7 @@ pub fn apply(
 mod tests {
     use super::*;
     use anyhow::Context as _;
-    use serde_json::json;
-    use std::{cell::RefCell, collections::BTreeSet};
+    use std::collections::BTreeSet;
 
     /// What a person may set for an installed app. Anything about the place of
     /// the data, who can reach it, or other servers belongs in [`FIXED`].
@@ -263,9 +278,7 @@ mod tests {
         "PH_MODEL_MAX_MESSAGE_BYTES",
         "PH_MODEL_WORKER_MEMORY_MB",
         "PH_STRICT_EXTENSIONS",
-        // Workflows. The first name stops the start on purpose, so that no
-        // secret gets another key than the person chose.
-        "PH_SECRETS_MASTER_KEY",
+        // Workflows.
         "PH_WORKFLOWS_DOCUMENTS",
         "PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES",
         "PH_WORKFLOWS_ENABLED",
@@ -289,10 +302,25 @@ mod tests {
         // does not start, because a person who asked for it must not believe
         // that it is on.
         "PH_PRIVACY_DEADLINE_DAYS",
+        "PH_PRIVACY_DEPLOYMENT_SECRET",
         "PH_PRIVACY_ENABLED",
         "PH_PRIVACY_INTERVAL_MS",
         "PH_PRIVACY_MARKER_GRACE_DAYS",
         "PH_PRIVACY_PURGE_TIMEOUT_MINUTES",
+        // Only for a part that the publisher chose: files in S3, a license, or
+        // a package with a database.
+        "PGDATABASE",
+        "PGHOST",
+        "PGPASSWORD",
+        "PGPORT",
+        "PGSSLMODE",
+        "PGUSER",
+        "PH_ATTACHMENT_S3_ACCESS_KEY_ID",
+        "PH_ATTACHMENT_S3_SECRET_ACCESS_KEY",
+        "VETRA_GATE_TOKEN",
+        // The log.
+        "LOG_LEVEL",
+        "RUST_LOG",
         // Where reports go, and what they say about this computer.
         "NODE_ENV",
         "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -313,33 +341,34 @@ mod tests {
 
     #[test]
     fn each_variable_of_the_server_is_fixed_or_open() -> Result<()> {
-        // With these parts, the server asks for all of their variables.
-        let settings = json!({
-            "privacy": {},
-            "telemetry": {"endpoint": "https://collector.example.org"},
-            "errorReports": {"dsn": "https://key@errors.example.org/1"},
-        });
-        let server = || serde_json::from_value::<Config>(settings.clone());
-        let asked = RefCell::new(BTreeSet::new());
-        server()?.environment_notices(|name| {
-            asked.borrow_mut().insert(name.to_owned());
-            None
-        })?;
-        let asked = asked.into_inner();
-        for name in ["PH_INSTANCES", "PH_PRIVACY_INTERVAL_MS", "SENTRY_RELEASE"] {
-            assert!(asked.contains(name), "the server does not ask for {name}");
+        // `the_reference_has_every_variable` of the server keeps these tables
+        // complete, also with names that no setting has.
+        let page = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/settings.md");
+        let page = std::fs::read_to_string(page)?;
+        let start = page.split_once("\n## Environment variables");
+        let (tables, _) = start
+            .and_then(|(_, rest)| rest.split_once("\n## "))
+            .context("the variables of the server")?;
+        let names: BTreeSet<&str> = tables
+            .lines()
+            .filter(|line| line.starts_with("| `"))
+            .filter_map(|line| line.split('|').nth(1))
+            .flat_map(|names| names.split('`').skip(1).step_by(2))
+            .collect();
+        for name in ["PH_INSTANCES", "PH_WORKFLOWS_SECRETS_MASTER_KEY"] {
+            assert!(names.contains(name), "{name} is not in the tables");
         }
         let fixed = |name: &str| FIXED.iter().any(|(names, _)| names.contains(&name));
         let mut unknown = vec![];
-        for name in &asked {
+        for name in &names {
             // It says so itself about a variable that only TypeScript has.
-            let ignored = server()?
-                .environment_notices(|other| (other == name).then(|| "x".into()))
+            let ignored = Config::default()
+                .environment_notices(|other| (other == *name).then(|| "x".into()))
                 .is_ok_and(|notices| {
                     let notice = format!("{name} has no effect on this server");
                     notices.iter().any(|found| found.starts_with(&notice))
                 });
-            if !(fixed(name) || ignored || OPEN.contains(&name.as_str())) {
+            if !(fixed(name) || ignored || OPEN.contains(name)) {
                 unknown.push(name);
             }
         }
@@ -347,8 +376,9 @@ mod tests {
             unknown.is_empty(),
             "decide for an installed app, and add these to FIXED or OPEN: {unknown:?}"
         );
-        let gone: Vec<_> = OPEN.iter().filter(|name| !asked.contains(**name)).collect();
-        assert!(gone.is_empty(), "the server does not ask for {gone:?}");
+        let decided = FIXED.iter().flat_map(|(names, _)| *names).chain(OPEN);
+        let gone: Vec<_> = decided.filter(|name| !names.contains(**name)).collect();
+        assert!(gone.is_empty(), "the server has no variable {gone:?}");
         let both: Vec<_> = OPEN.iter().filter(|name| fixed(name)).collect();
         assert!(both.is_empty(), "these are fixed: {both:?}");
         Ok(())

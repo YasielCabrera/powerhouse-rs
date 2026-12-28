@@ -14,6 +14,7 @@ pub fn launch(
     path: Option<PathBuf>,
     embedded: Option<&str>,
 ) -> Result<(Config, String)> {
+    config.own_keys = true;
     let Some(data) = embedded else {
         if let Some(path) = path {
             config.data_dir = path;

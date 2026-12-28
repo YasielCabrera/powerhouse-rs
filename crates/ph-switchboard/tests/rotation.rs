@@ -3,7 +3,10 @@
 use anyhow::{Context, Result};
 use ph_identity::AuthorizationPolicy;
 use ph_runtime::{AppKey, Config as Node, Wallet, now};
-use ph_switchboard::{Config, Switchboard, secrets::Vault};
+use ph_switchboard::{
+    Config, Switchboard,
+    secrets::{HostKeys, Vault},
+};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -69,9 +72,15 @@ async fn a_leaked_server_gets_new_keys_and_its_old_identity_ends() -> Result<()>
     let secrets = node.data_dir.join("secrets.key");
     let leaked_secrets = std::fs::read(&secrets)?;
     let stopped = node.stopped_store().await?;
-    let vault = Vault::load(stopped.store(), node.local_keys(), false).await?;
+    let vault = Vault::load(
+        stopped.store(),
+        node.local_keys(),
+        false,
+        HostKeys::default(),
+    )
+    .await?;
     vault.set("provider", Some("private"), None).await?;
-    let result = Vault::rotate(stopped.store(), node.local_keys()).await?;
+    let result = Vault::rotate(stopped.store(), node.local_keys(), HostKeys::default()).await?;
     assert!(!result.resumed && result.values == 1);
     stopped.close().await?;
     let rotation = node.rotate_identity(false).await?;
@@ -108,7 +117,13 @@ async fn a_leaked_server_gets_new_keys_and_its_old_identity_ends() -> Result<()>
     assert_eq!(found["findDocuments"]["items"].as_array().unwrap().len(), 2);
     server.stop().await?;
     let stopped = node.stopped_store().await?;
-    let vault = Vault::load(stopped.store(), node.local_keys(), false).await?;
+    let vault = Vault::load(
+        stopped.store(),
+        node.local_keys(),
+        false,
+        HostKeys::default(),
+    )
+    .await?;
     let value = vault.setting("provider").await?.context("lost value")?.1;
     assert_eq!(value.expose(), "private");
     stopped.close().await
