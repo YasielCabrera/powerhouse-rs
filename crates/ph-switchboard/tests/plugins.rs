@@ -1,12 +1,15 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_switchboard::{
-    Builder, Config,
+    Builder, Config, Switchboard,
     api::async_trait,
     plugins::{ContextView, Contributions, Hook, Manifest, Options, Order, Plugin},
     runtime,
 };
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 struct Audit {
     name: &'static str,
@@ -121,4 +124,39 @@ async fn plugins_order_transforms_provision_once_and_cleanup_after_boot_failures
         }
     }
     Ok(())
+}
+
+/// Its last hook never ends.
+struct Hangs;
+#[async_trait]
+impl Plugin for Hangs {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("hangs")
+    }
+    async fn observe(&self, hook: Hook, _: &ContextView<'_>) -> Result<()> {
+        if hook == Hook::OnShutdown {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_that_never_ends_does_not_keep_the_store() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut config = Config {
+        node: runtime::Config::at(dir.path()),
+        ..Default::default()
+    };
+    config.server.port = 0;
+    config.server.drain_seconds = 1;
+    config.server.lease_wait_ms = Some(0);
+    let builder = Builder::new(config.clone()).plugin(Hangs);
+    let stop = builder.start().await?.stop();
+    // Without a deadline it would take forever.
+    let stopped = tokio::time::timeout(Duration::from_secs(60), stop).await;
+    let error = stopped.context("the server did not stop")?.unwrap_err();
+    assert_eq!(error.to_string(), "a plugin did not stop in time");
+    // The lease is free, so the next server does not wait for it.
+    Switchboard::start(config).await?.stop().await
 }

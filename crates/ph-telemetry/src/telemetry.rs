@@ -72,8 +72,13 @@ impl Telemetry {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let providers = self.providers.clone();
-        tokio::task::spawn_blocking(move || providers.close()).await?
+        let (traces, metrics) = (self.providers.clone(), self.providers.clone());
+        // At the same time, because each one can wait for a collector.
+        let (traces, metrics) = tokio::try_join!(
+            tokio::task::spawn_blocking(move || traces.close_traces()),
+            tokio::task::spawn_blocking(move || metrics.close_metrics())
+        )?;
+        traces.and(metrics)
     }
 }
 

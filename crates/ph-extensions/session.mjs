@@ -120,6 +120,8 @@ function abandon() {
  * has closed.
  */
 function serve(load, end = () => {}) {
+  // Parts can close at the same time, and each one still needs its answer.
+  let closing = 0;
   async function run(envelope) {
     const { request, part } = envelope;
     if (request.method === "resting") return platform.resting();
@@ -186,6 +188,8 @@ function serve(load, end = () => {}) {
       controller: new AbortController(),
     };
     active.set(id, scope);
+    const closes = envelope.request.method === "close";
+    if (closes) closing++;
     local.run(scope, async () => {
       try {
         const value = await run(envelope);
@@ -207,7 +211,7 @@ function serve(load, end = () => {}) {
       } catch (error) {
         finish(scope, describeError(error));
       }
-      if (envelope.request.method === "close" && !parts.size) end();
+      if (closes && !--closing && !parts.size) end();
     });
   };
 }

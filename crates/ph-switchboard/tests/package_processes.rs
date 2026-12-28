@@ -12,14 +12,18 @@ const EXPORTS: usize = 6;
 
 /// A package with its own dependencies and several subgraphs.
 fn package(folder: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(folder.join("node_modules/library"))?;
-    std::fs::write(folder.join("node_modules/library/index.js"), "export {}")?;
     let mut code = String::new();
     for n in 0..EXPORTS {
         code += &format!(
             "export const g{n} = {{ name: 'g{n}', typeDefs: 'type Query {{ g{n}: Int! }}', resolvers: {{ Query: {{ g{n}: () => {n} }} }} }};\n"
         );
     }
+    package_of(folder, &code, EXPORTS)
+}
+/// The code has the subgraphs `g0`, `g1` and so on.
+fn package_of(folder: &Path, code: &str, exports: usize) -> Result<PathBuf> {
+    std::fs::create_dir_all(folder.join("node_modules/library"))?;
+    std::fs::write(folder.join("node_modules/library/index.js"), "export {}")?;
     std::fs::write(folder.join("graphs.mjs"), code)?;
     std::fs::write(folder.join("package.json"), "{\"type\":\"module\"}")?;
     std::fs::write(folder.join("package-lock.json"), "{}")?;
@@ -29,7 +33,7 @@ fn package(folder: &Path) -> Result<PathBuf> {
     for file in ["graphs.mjs", "package.json", "package-lock.json"] {
         manifest.artifacts.push(Artifact::capture(folder, file)?);
     }
-    for n in 0..EXPORTS {
+    for n in 0..exports {
         manifest.extensions.push(ExtensionEntry {
             kind: "subgraph".into(),
             path: "graphs.mjs".into(),
@@ -63,6 +67,64 @@ async fn a_server_checks_the_dependencies_of_a_package_once() -> Result<()> {
     assert_eq!(answer["data"], json!({"g0":0,"g5":5}), "{answer}");
     assert_eq!(server.app.runtime.packages[0].checks(), 1);
     server.stop().await
+}
+
+/// Four subgraphs that tell when their end begins.
+const ENDS: &str = r#"
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+const tell = (word) =>
+  appendFileSync(join(import.meta.dirname, "ends.txt"), JSON.stringify(word) + "\n");
+let ending = 0;
+let all;
+const together = new Promise((resolve) => (all = resolve));
+const graph = (name) => ({
+  name,
+  typeDefs: `type Query { ${name}: Int }`,
+  resolvers: { Query: { [name]: () => 1 } },
+  async onDisconnect() {
+    tell("begin");
+    if (++ending === 4) all();
+    await END;
+    tell("end");
+  },
+});
+export const g0 = graph("g0");
+export const g1 = graph("g1");
+export const g2 = graph("g2");
+export const g3 = graph("g3");
+"#;
+
+#[tokio::test]
+async fn the_exports_of_a_package_end_at_the_same_time() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let folder = folder.path().canonicalize()?;
+    // Each one waits for the end of all others to begin.
+    let package = package_of(&folder, &ENDS.replace("END;", "together;"), 4)?;
+    let server = Switchboard::start(config(package)).await?;
+    server.stop().await?;
+    let told = lines(&folder.join("ends.txt"));
+    let count = |word: &str| told.iter().filter(|line| *line == word).count();
+    assert_eq!((count("begin"), count("end")), (4, 4));
+    Ok(())
+}
+
+#[tokio::test]
+async fn exports_that_never_end_do_not_keep_the_store() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let folder = home.path().canonicalize()?;
+    let never = ENDS.replace("END;", "new Promise(() => {});");
+    let mut config = config(package_of(&folder, &never, 4)?);
+    config.node.memory = false;
+    config.node.data_dir = home.path().join("data");
+    config.server.lease_wait_ms = Some(0);
+    let server = Switchboard::start(config.clone()).await?;
+    assert!(server.stop().await.is_err());
+    let told = lines(&folder.join("ends.txt"));
+    assert_eq!(told, ["begin"; 4]);
+    // The lease is free, so the next server does not wait for it.
+    config.node.packages.clear();
+    Switchboard::start(config).await?.stop().await
 }
 
 const WORK: &str = r#"

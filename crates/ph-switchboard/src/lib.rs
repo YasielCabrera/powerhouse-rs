@@ -35,6 +35,7 @@ mod segments;
 #[cfg(feature = "native")]
 mod server;
 mod services;
+mod stopping;
 mod uploads;
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
 mod workflows;

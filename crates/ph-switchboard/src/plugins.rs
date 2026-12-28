@@ -1,7 +1,9 @@
 //! Switchboard host plugins share one ordered startup. Only a manifest
 //! approved in the local deployment can introduce executable code.
-use crate::{Config, Host, Runtime, Services, config, place::Place, provision::Provision};
-use anyhow::{Context, Result, ensure};
+use crate::{
+    Config, Host, Runtime, Services, config, place::Place, provision::Provision, stopping::Deadline,
+};
+use anyhow::{Context, Result, anyhow, ensure};
 use ph_api::async_trait;
 use ph_extensions::{NodeOptions, NodePlugin, PackageEntry, PluginServices};
 pub use ph_host::plugins::{
@@ -17,7 +19,11 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
+
+/// How long the plugins of a failed start have for their last hook.
+const ABANDON: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -588,16 +594,26 @@ impl Pipeline {
             }
         }
     }
+    /// End the plugins of a server that did not start.
     pub async fn close(&self) -> Result<()> {
+        self.close_until(&Deadline::after(ABANDON)).await
+    }
+    pub(crate) async fn close_until(&self, deadline: &Deadline) -> Result<()> {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let mut result = self.observe(Hook::OnShutdown).await;
-        for entry in self.ordered() {
-            if let Implementation::Node(plugin) | Implementation::Remote(plugin, _) = &entry.code {
-                result = result.and(plugin.close().await);
-            }
-        }
-        result
+        let hooks = self.observe(Hook::OnShutdown);
+        let hooks = ph_rt::time::timeout(deadline.work(), hooks).await;
+        let result = hooks.unwrap_or_else(|_| Err(anyhow!("a plugin did not stop in time")));
+        let plugins: Vec<_> = self
+            .ordered()
+            .filter_map(|entry| match &entry.code {
+                Implementation::Node(plugin) | Implementation::Remote(plugin, _) => {
+                    Some(plugin.close())
+                }
+                _ => None,
+            })
+            .collect();
+        result.and(deadline.all("a plugin", plugins).await)
     }
 }

@@ -255,11 +255,16 @@ impl Database {
     }
     /// Stop after the processes of the package. It writes its files first.
     pub async fn close(&self) -> Result<()> {
+        self.close_within(CLOSE_TIME).await
+    }
+    /// As [`Database::close`], but its process is killed after this time. A
+    /// process that goes on would keep the files from the next server.
+    pub async fn close_within(&self, limit: Duration) -> Result<()> {
         let state = std::mem::replace(&mut *self.state.lock().await, State::Closed);
         let State::Running(process) = state else {
             return Ok(());
         };
-        process.close(&self.package).await
+        process.close(&self.package, limit.min(CLOSE_TIME)).await
     }
     /// End the process until the next query, if nobody can send one.
     async fn rest(&self) {
@@ -270,22 +275,19 @@ impl Database {
         let State::Running(process) = std::mem::replace(&mut *state, State::Idle) else {
             return;
         };
-        if let Err(error) = process.close(&self.package).await {
+        if let Err(error) = process.close(&self.package, CLOSE_TIME).await {
             tracing::warn!(target: ph_model_js::LOG_TARGET, package = self.package,
                 extension = "database", "{error:#}");
         }
     }
 }
 impl Process {
-    async fn close(self, package: &str) -> Result<()> {
+    async fn close(self, package: &str, limit: Duration) -> Result<()> {
         let Self {
             mut child, input, ..
         } = self;
         drop(input);
-        if tokio::time::timeout(CLOSE_TIME, child.wait())
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout(limit, child.wait()).await.is_err() {
             child.kill().await?;
             anyhow::bail!("the database of {package} did not close in time");
         }
