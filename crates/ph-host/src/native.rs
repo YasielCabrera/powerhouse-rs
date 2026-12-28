@@ -44,6 +44,18 @@ pub struct Server {
     #[serde(skip)]
     pub disable_local: bool,
 }
+/// What only the running server knows.
+pub struct Live<'a> {
+    pub origin: &'a str,
+    /// The base path of all routes.
+    pub prefix: &'a str,
+    /// The settings, with the drives of the plugins.
+    pub node: &'a Config,
+    /// The ids of the drives, by the slug of their link.
+    pub ids: &'a BTreeMap<String, String>,
+    /// The environment can turn this off.
+    pub mcp: bool,
+}
 impl Server {
     pub(crate) fn project(
         host: &Member<SwitchboardRunner, SwitchboardConfig>,
@@ -436,7 +448,7 @@ impl Server {
 
     /// The drives of a server with these settings, by the slug of their
     /// declaration. As in TypeScript, a drive on another server is not an
-    /// output, and a drive of this host wins over one of a plugin.
+    /// output, and of two drives with one declared slug the later one counts.
     fn served(&self, node: &Config) -> Result<BTreeMap<String, DriveDeclaration>> {
         let mut served = BTreeMap::new();
         for (declared, drive) in node.drives.iter().zip(node.resolve_drives()?) {
@@ -446,31 +458,26 @@ impl Server {
             // The drives of this host are resolved already.
             let own = self.declared.iter().find(|(_, slug)| **slug == drive.slug);
             let alias = own.map_or(&declared.slug, |(alias, _)| alias);
-            served.entry(alias.clone()).or_insert(drive);
+            served.insert(alias.clone(), drive);
         }
         Ok(served)
     }
 
-    /// Output compatible with the Switchboard runner's strict schema. `node`
-    /// has the settings of the running server, with the drives of its plugins.
-    pub fn live_outputs(
-        &self,
-        origin: &str,
-        node: &Config,
-        ids: &BTreeMap<String, String>,
-    ) -> Result<Value> {
-        let mut endpoints = json!({"graphql":format!("{origin}/graphql")});
-        if self.mcp {
-            endpoints["mcp"] = json!(format!("{origin}/mcp"));
+    /// Output compatible with the Switchboard runner's strict schema.
+    pub fn live_outputs(&self, live: &Live<'_>) -> Result<Value> {
+        let base = format!("{}{}", live.origin, live.prefix);
+        let mut endpoints = json!({"graphql":format!("{base}/graphql")});
+        if live.mcp {
+            endpoints["mcp"] = json!(format!("{base}/mcp"));
         }
         let mut drives = json!({});
-        for (alias, DriveDeclaration { slug, .. }) in self.served(node)? {
-            let id = ids
-                .get(&slug)
-                .with_context(|| format!("declared drive {alias} is not available"))?;
-            drives[alias] = json!({"id":id,"url":format!("{origin}{}",Self::path(&slug))});
+        for (alias, DriveDeclaration { slug, id, .. }) in self.served(live.node)? {
+            // A full store has no room for a new drive, and somebody can delete
+            // one. The server runs without it, so name what it would have.
+            let id = live.ids.get(&slug).or(id.as_ref()).unwrap_or(&slug);
+            drives[alias] = json!({"id":id,"url":format!("{base}{}",Self::path(&slug))});
         }
-        Ok(json!({"origin":origin,"endpoints":endpoints,"drives":drives}))
+        Ok(json!({"origin":live.origin,"endpoints":endpoints,"drives":drives}))
     }
 }
 

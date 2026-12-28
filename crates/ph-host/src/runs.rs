@@ -137,11 +137,22 @@ impl Records {
     }
     pub fn list(&self) -> Result<BTreeMap<String, Value>> {
         let records = self.all()?.into_iter().map(|record| {
-            let status = record.status(&self.project);
+            let status = self.status(&record);
             let host = record.host.clone();
             (host, json!({"status":status,"record":record}))
         });
         Ok(records.collect())
+    }
+    /// A Rust host holds its lock until it ends. With a free lock, the process
+    /// of its record is another one that got the same number. The start time
+    /// does not always tell this, because Windows hides it.
+    fn status(&self, record: &Record) -> &'static str {
+        let status = record.status(&self.project);
+        let lock = self.dir.join(format!(".{}.lock", record.host));
+        let ended = status != "stale"
+            && record.session().is_some()
+            && File::open(lock).is_ok_and(|lock| lock.try_lock().is_ok());
+        if ended { "stale" } else { status }
     }
     fn all(&self) -> Result<Vec<Record>> {
         let mut records = vec![];
@@ -172,7 +183,8 @@ impl Records {
             .context("host already starting or running")?;
         if let Some(r) = self.get(name)? {
             ensure!(r.project_name == self.project, "foreign run record");
-            ensure!(!r.live(), "host already running");
+            // This has the lock of a Rust host, so that host ended.
+            ensure!(r.session().is_some() || !r.live(), "host already running");
         }
         Ok(Lease {
             records: self.clone(),
@@ -212,6 +224,20 @@ impl Records {
     }
 }
 
+/// The whole path without `..`, like `path.resolve` of Node. It keeps the
+/// names of links.
+pub fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+    let mut absolute = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        if component == std::path::Component::ParentDir {
+            absolute.pop();
+        } else {
+            absolute.push(component.as_os_str());
+        }
+    }
+    Ok(absolute)
+}
+
 /// Where a host looks for the running hosts whose outputs it reads.
 pub struct Producers {
     own: Records,
@@ -225,16 +251,15 @@ impl Producers {
         project: &str,
         others: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self> {
-        let own = std::path::absolute(own)?;
         let mut folders = BTreeSet::new();
         for folder in others {
-            folders.insert(std::path::absolute(folder)?);
+            folders.insert(absolute(&folder)?);
         }
-        folders.remove(&own);
+        folders.remove(&absolute(own)?);
         let others = folders.iter().map(|folder| Records::new(folder, project));
         Ok(Self {
             others: others.collect(),
-            own: Records::new(&own, project),
+            own: Records::new(own, project),
         })
     }
     /// The outputs of the only running host from the folder `host`. `name` is
@@ -257,7 +282,7 @@ impl Producers {
                 let Some(outputs) = &record.outputs else {
                     continue;
                 };
-                match record.status(&records.project) {
+                match records.status(&record) {
                     "live" if i == 0 => return Ok(outputs.clone()),
                     "live" => {
                         let label = format!("{name:?} (process {})", record.pid);
@@ -269,12 +294,13 @@ impl Producers {
             }
         }
         for records in all() {
-            for record in records.all()? {
+            // As in TypeScript, a folder that cannot be read has no records.
+            for record in records.all().unwrap_or_default() {
                 let members = record.members.iter().flatten();
                 let mut members = members
                     .filter(|(key, m)| m.host == host && member.is_none_or(|name| *key == name))
                     .peekable();
-                if members.peek().is_none() || record.status(&records.project) != "live" {
+                if members.peek().is_none() || records.status(&record) != "live" {
                     continue;
                 }
                 for (key, member) in members {
@@ -300,7 +326,7 @@ impl Producers {
 #[derive(Debug, thiserror::Error)]
 pub enum NoOutputs {
     #[error(
-        "this host needs the outputs of the host {host:?}, which is not running{reason}. Start it first: ph-rs run {host}. You can also start a compound host that includes it, or use --outputs"
+        "this host needs the outputs of the host {host:?}, which is not running{reason}. Start it first: ph-rs run {host}, or run its JSON export. You can also start a compound host that includes it, or use --outputs"
     )]
     NotRunning { host: String, reason: Absent },
     #[error(
@@ -512,7 +538,8 @@ impl Lease {
         tmp.as_file().sync_all()?;
         if let Some(existing) = self.records.get(&self.name)? {
             ensure!(
-                existing.project_name == self.records.project && !existing.live(),
+                existing.project_name == self.records.project
+                    && (existing.session().is_some() || !existing.live()),
                 "host ownership changed during startup"
             );
             if let Some(old) = existing.session() {

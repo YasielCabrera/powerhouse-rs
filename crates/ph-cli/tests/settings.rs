@@ -720,7 +720,8 @@ fn a_site_uses_the_outputs_of_a_running_server() {
         options: json!({"module": "@team/notes"}),
     });
     write("powerhouse.json", &json!(package).to_string());
-    let runner = json!({"module": module("switchboard"), "plugins": ["@team/notes"]});
+    let plugins = ["@team/notes", "@powerhousedao/switchboard/plugins/mcp"];
+    let runner = json!({"module": module("switchboard"), "plugins": plugins});
     host("api", runner, json!({}));
     site("notes");
 
@@ -732,7 +733,7 @@ fn a_site_uses_the_outputs_of_a_running_server() {
     };
     let missing = |(output, error): (String, String)| {
         assert!(output.is_empty(), "{output}");
-        assert!(error.contains("Start it first: ph-rs run api."), "{error}");
+        assert!(error.contains("Start it first: ph-rs run api,"), "{error}");
     };
     missing(check(&[], ""));
 
@@ -744,9 +745,13 @@ fn a_site_uses_the_outputs_of_a_running_server() {
         "api.json",
     ];
     let start = [&start[..], &["--port", "0", "--user-data", "data"]].concat();
-    let server = Server::start(command(folder, &start));
+    let mut start = command(folder, &start);
+    start.env("MCP_ENABLED", "false");
+    let server = Server::start(start);
     let record = fs::read(folder.join("data/.ph/run/api.json")).unwrap();
     let record: Value = serde_json::from_slice(&record).unwrap();
+    // The variable of the server wins over its host file.
+    assert!(record["outputs"]["endpoints"]["mcp"].is_null(), "{record}");
     let drives = &record["outputs"]["drives"];
     let slugs: Vec<_> = drives.as_object().unwrap().keys().collect();
     assert_eq!(slugs, ["notes", "powerhouse"]);
@@ -776,6 +781,37 @@ fn a_site_uses_the_outputs_of_a_running_server() {
         let (output, error) = check(more, others);
         assert!(!output.is_empty(), "{error}");
     }
+    // The host reads another address now, and the finished site keeps its own.
+    site("powerhouse");
+    let (_, error) = check(&[], "data");
+    assert!(error.contains("built for other addresses"), "{error}");
+    assert!(error.contains("/d/powerhouse"), "{error}");
+
+    // A token names the folder of a host, and the record its name.
+    let core = folder.join("node_modules/@powerhousedao/host-core");
+    fs::create_dir_all(&core).unwrap();
+    let package = json!({"name": "@powerhousedao/host-core", "exports": "./index.mjs"});
+    fs::write(core.join("package.json"), package.to_string()).unwrap();
+    let exporter = r#"import { readFileSync } from "node:fs";
+        export const exportHost = (project, folder) =>
+            JSON.parse(readFileSync(`${project}/${folder}.json`, "utf8"));"#;
+    fs::write(core.join("index.mjs"), exporter).unwrap();
+    fs::copy(folder.join("api.json"), folder.join("backend.json")).unwrap();
+    fs::create_dir_all(folder.join("hosts/web")).unwrap();
+    write("hosts/web/host.js", "");
+    site("notes");
+    let web = fs::read_to_string(folder.join("web.json")).unwrap();
+    write(
+        "web.json",
+        &web.replace(r#""host":"api""#, r#""host":"backend""#),
+    );
+    let run = ["run", "web", "--connect", "site.zip", "--check"];
+    let by_folder = [&run[..], &["--user-data", "data"]].concat();
+    let (output, error) = outcome(command(folder, &by_folder));
+    assert!(!output.is_empty(), "{error}");
+    let (_, error) = outcome(command(folder, &run));
+    assert!(error.contains("ph-rs run backend"), "{error}");
+
     site("note");
     let (_, error) = check(&[], "data");
     assert!(

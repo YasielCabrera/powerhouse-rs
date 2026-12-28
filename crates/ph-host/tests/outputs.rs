@@ -1,7 +1,7 @@
 //! What a host tells to the others, and how these read it.
 use anyhow::{Context, Result};
 use ph_host::{
-    Export, Server, Sources,
+    Export, Live, Server, Sources,
     runs::{Absent, NoOutputs, Producers},
 };
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ fn switchboard(port: u16) -> Value {
     })
 }
 fn resolve(input: Value) -> Result<Value, String> {
-    let outputs = [(("api".into(), "api".into()), switchboard(1))];
+    let outputs = [("api".into(), switchboard(1))];
     let sources = Sources {
         outputs: outputs.into(),
         ..Default::default()
@@ -75,6 +75,17 @@ fn a_misspelled_output_is_an_error_that_lists_the_right_ones() {
     assert!(error.contains("--outputs"), "{error}");
 }
 
+#[test]
+fn the_listed_outputs_answer_a_token_with_a_member() {
+    let token = json!({"$output": {"host": "api", "member": "main", "path": ["origin"]}});
+    let sources = Sources {
+        outputs: [("api".into(), switchboard(1))].into(),
+        running: Some(Box::new(|_, _| panic!("asked for a running host"))),
+        ..Default::default()
+    };
+    assert_eq!(sources.resolve(&token).unwrap(), "http://localhost:1");
+}
+
 /// A Switchboard with a drive of its own, one of the workflows plugin and one
 /// on another server.
 fn server() -> Result<Server> {
@@ -113,22 +124,42 @@ fn the_outputs_before_and_after_the_start_name_the_same_drives() -> Result<()> {
     let ids = |node: &ph_runtime::Config| -> Result<BTreeMap<_, _>> {
         let drives = node.resolve_drives()?.into_iter();
         let local = drives.filter(|drive| drive.remote.is_none());
-        Ok(local.map(|d| (d.slug.clone(), d.slug)).collect())
+        Ok(local
+            .map(|d| (d.slug.clone(), d.id.unwrap_or(d.slug)))
+            .collect())
     };
     let origin = "http://localhost:1";
-    let after = server.live_outputs(origin, &node, &ids(&node)?)?;
+    let live = |node: &_, ids: &_, mcp| {
+        server.live_outputs(&Live {
+            origin,
+            prefix: "/team",
+            node,
+            ids,
+            mcp,
+        })
+    };
+    let after = live(&node, &ids(&node)?, false)?;
+    assert_eq!(after["origin"], origin);
+    assert_eq!(
+        after["endpoints"],
+        json!({"graphql": format!("{origin}/team/graphql")})
+    );
     assert_eq!(drives(&after), drives(&before));
 
     // The server adds the drives that the package of a plugin declares.
     node.drives.push(serde_json::from_value(
         json!({"slug": "notes", "projectHash": true}),
     )?);
-    let after = server.live_outputs(origin, &node, &ids(&node)?)?;
+    let after = live(&node, &ids(&node)?, true)?;
+    assert_eq!(after["endpoints"]["mcp"], format!("{origin}/team/mcp"));
     assert_eq!(drives(&after), ["notes", "team", "workflows"]);
     let notes = &after["drives"]["notes"];
     let served = notes["id"].as_str().context("no id")?;
     assert!(served.starts_with("notes-"), "{served}");
-    assert_eq!(notes["url"], format!("{origin}/d/{served}"));
+    assert_eq!(notes["url"], format!("{origin}/team/d/{served}"));
+    // A drive that the server could not make does not stop the host.
+    let without = live(&node, &BTreeMap::new(), true)?;
+    assert_eq!(without, after);
     Ok(())
 }
 
@@ -143,9 +174,11 @@ fn record(folder: &Path, name: &str, project: &str, started: &str, rest: Value) 
     let path = folder.join(format!("{name}.json"));
     Ok(std::fs::write(path, record.to_string())?)
 }
-fn compound(key: &str, port: u16) -> Value {
-    json!({"kind": "compound", "members": {key: {"host": "api", "runnerModule": SWITCHBOARD,
-        "kind": "reactor", "verb": "run", "outputs": switchboard(port)}}})
+fn compound(keys: &[&str], port: u16) -> Value {
+    let member = json!({"host": "api", "runnerModule": SWITCHBOARD,
+        "kind": "reactor", "verb": "run", "outputs": switchboard(port)});
+    let members: BTreeMap<_, _> = keys.iter().map(|key| (key, &member)).collect();
+    json!({"kind": "compound", "members": members})
 }
 
 #[test]
@@ -156,7 +189,12 @@ fn a_host_reads_the_outputs_of_the_only_running_producer() -> Result<()> {
     let folder = |name: &str| dir.path().join(name);
     let (own, one, two) = (folder("own"), folder("one"), folder("two"));
     // The own folder and a repeated one do not count twice.
-    let others = [&own, &one, &one, &two].map(Clone::clone);
+    let again = one.join("../own");
+    // A folder without readable records does not count either.
+    let odd = folder("odd");
+    std::fs::create_dir_all(odd.join(".ph"))?;
+    std::fs::write(odd.join(".ph/run"), "")?;
+    let others = [&own, &again, &odd, &one, &one, &two].map(Clone::clone);
     let producers = Producers::new(&own, "team", others)?;
     let ask = |member| -> Result<Value, NoOutputs> {
         let found = producers.find("api", "team-api", member);
@@ -166,7 +204,7 @@ fn a_host_reads_the_outputs_of_the_only_running_producer() -> Result<()> {
     let absent = |result: Result<Value, NoOutputs>| {
         let error = result.unwrap_err();
         let text = error.to_string();
-        assert!(text.contains("Start it first: ph-rs run api."), "{text}");
+        assert!(text.contains("Start it first: ph-rs run api,"), "{text}");
         match error {
             NoOutputs::NotRunning { reason, .. } => reason,
             error => panic!("{error}"),
@@ -175,25 +213,54 @@ fn a_host_reads_the_outputs_of_the_only_running_producer() -> Result<()> {
     let several = |result: Result<Value, NoOutputs>, labels: [&str; 2]| {
         let text = result.unwrap_err().to_string();
         for part in labels.into_iter().chain(["ph-rs run api"]) {
-            assert!(text.contains(part), "{part}: {text}");
+            assert_eq!(text.matches(part).count(), 1, "{part}: {text}");
         }
     };
 
+    assert!(matches!(absent(ask(None)), Absent::NoRecord));
+    let path = |name: &str| own.join(".ph/run").join(name);
+    std::fs::create_dir_all(path(""))?;
+    std::fs::write(path("team-api.json"), r#"{"version": 2, "ho"#)?;
+    std::fs::write(path("half.json"), "")?;
     assert!(matches!(absent(ask(None)), Absent::NoRecord));
     record(&own, "team-api", "team", long_ago, single(1))?;
     assert!(matches!(absent(ask(None)), Absent::Ended));
     record(&own, "team-api", "other", &now, single(1))?;
     assert!(matches!(absent(ask(None)), Absent::Foreign(project) if project == "other"));
 
+    // A free lock proves that a Rust host ended, whoever has its number now.
+    let mut rust = single(1);
+    rust["extra"] = json!({"rustSession": "00000000-0000-4000-8000-000000000001"});
+    record(&own, "team-api", "team", &now, rust)?;
+    let lock = std::fs::File::create(path(".team-api.lock"))?;
+    assert!(matches!(absent(ask(None)), Absent::Ended));
+    lock.lock()?;
+    assert_eq!(ask(None).unwrap(), switchboard(1));
+    std::fs::remove_file(path("team-api.json"))?;
+
     record(&one, "team-api", "team", &now, single(2))?;
     assert_eq!(ask(None).unwrap(), switchboard(2));
-    record(&two, "all", "team", &now, compound("main", 3))?;
+    record(&two, "all", "team", &now, compound(&["main"], 3))?;
     several(ask(None), ["\"team-api\" (process", "\"main\" of \"all\""]);
     // A token with a member reads only compound hosts.
     assert_eq!(ask(Some("main")).unwrap(), switchboard(3));
     absent(ask(Some("second")));
-    record(&own, "more", "team", &now, compound("main", 4))?;
+    record(&own, "more", "team", &now, compound(&["main"], 4))?;
     several(ask(Some("main")), ["of \"more\"", "of \"all\""]);
+
+    record(
+        &own,
+        "more",
+        "team",
+        &now,
+        compound(&["first", "second"], 4),
+    )?;
+    std::fs::remove_dir_all(&one)?;
+    std::fs::remove_dir_all(&two)?;
+    several(
+        ask(None),
+        ["\"first\" of \"more\"", "\"second\" of \"more\""],
+    );
 
     // The host on its own in the own folder comes first.
     record(&own, "team-api", "team", &now, single(5))?;
