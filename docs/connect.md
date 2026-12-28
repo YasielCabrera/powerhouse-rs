@@ -377,7 +377,7 @@ For any other refusal, such as an address without a drive, Connect shows the rea
 
 - **An open document closes in every tab**, and Connect says that it has been erased. The same happens with an open drive.
 - **An edit that no server has yet is lost.** This is also the behavior of TypeScript. The worker first finishes the edits that wait in its queue. While the queue is paused, the erasure waits, and so does the sync with this server.
-- **The attached files of the document go too**, unless another document in this browser uses them. If an edit that waits names one of them, that file stays until the edit ends. If the worker ends before that, the next one removes them.
+- **The attached files of the document go too**, unless another document in this browser uses them. If an edit that waits names one of them, that file stays until the edit ends. A file that somebody attaches to another document at that time stays too, and its edit has 15 minutes to arrive. If the worker ends before that, the next one removes them.
 - **Only a server that shares the document can erase it here.** The document must be in the drive of that remote now or earlier, or have been exchanged with it. The same rule counts for a [local peer](#connect-a-local-peer) that the site permits. The worker refuses every other erasure, and the inspector lists it as the dead letter `MARKER_REFUSED`. If two servers share a document, the erasure of one of them is enough. On a site that asks for accounts, the server also needs a key with an account.
 
 The browser does not ask the user first. Permit only [servers](#permit-other-servers) that may decide about their documents.

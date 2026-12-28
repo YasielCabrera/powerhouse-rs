@@ -244,9 +244,12 @@ test("a removed file leaves no header and no bytes", async () => {
     });
     await searching.promise;
     // Somebody attaches a file again during the search. It comes after it.
+    const stat = { method: "stat", settled: true };
+    const present = session.binary({ ...stat, hash: "gone" });
     const stored = session.binary(file("again"));
     found.resolve(removed);
     assert.deepEqual(await removal, removed);
+    assert.equal(await present, undefined);
     await stored;
     assert.deepEqual((await bytes.keys()).sort(), ["again", "kept"]);
     assert.equal(await count("ph_files"), 2);

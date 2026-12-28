@@ -96,11 +96,15 @@ struct Call<'a> {
 impl Service {
     pub fn new(client: Client) -> Self {
         let reactor = client.reactor();
-        reactor.watch_erasures(Arc::new(erasures::Watcher(reactor.store().clone())));
+        let files = attachments::Reservations::default();
+        reactor.watch_erasures(Arc::new(erasures::Watcher {
+            store: reactor.store().clone(),
+            promised: files.promised.clone(),
+        }));
         let sync = SyncManager::new(reactor.clone()).follow_erasures();
         let analytics = ph_analytics::Analytics::new(client.reactor().clone());
         Self {
-            files: Default::default(),
+            files,
             max_attachment_bytes: attachments::MAX_BYTES,
             guests_only: false,
             client,

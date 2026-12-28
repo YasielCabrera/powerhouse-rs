@@ -304,6 +304,35 @@ test("the host sets the size limit, and a larger file gets a clear error", async
     assert.throws(() => attachmentLimits({ maxAttachmentBytes }));
 });
 
+test("a file that the worker has needs no bytes, after a removal that runs", async () => {
+  const local = owner({});
+  const { host } = local;
+  const hash = save(local, Buffer.from("film"));
+  const calls = [];
+  const { journal, instance } = host;
+  const { binary: read } = journal;
+  journal.binary = (options) => {
+    calls.push([options.method, options.settled]);
+    return read(options);
+  };
+  const { attachment } = instance;
+  instance.attachment = (session, method, ...rest) => {
+    calls.push(method);
+    return attachment(session, method, ...rest);
+  };
+  const reserve = (clientHash) => {
+    const ref = "attachment://v1:" + clientHash;
+    const options = { clientHash, documentId: "doc", ref };
+    const { signal } = new AbortController();
+    return binary(host, "page", { method: "reserve", options }, signal);
+  };
+  assert.equal((await reserve(hash)).error, "AttachmentAlreadyExists");
+  assert.deepEqual(calls, ["reserve", "read", ["stat", true], "finish"]);
+  calls.length = 0;
+  assert.equal((await reserve(digest("other"))).error, undefined);
+  assert.deepEqual(calls, ["reserve", "read", ["stat", true]]);
+});
+
 // Two workers, or more, with a real port between each pair of them.
 async function link(t, left, right, watch = () => {}) {
   const { port1, port2 } = new MessageChannel();
