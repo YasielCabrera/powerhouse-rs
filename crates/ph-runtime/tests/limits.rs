@@ -152,18 +152,20 @@ async fn model_limits_follow_the_settings_and_errors_name_them() -> Result<()> {
     node.close().await
 }
 
-/// A model gets the state twice, so a document of 10 MB needs more than twice
-/// that in one message.
+/// The title is in the message of the first edit, and then in the state that
+/// each other edit sends. One message has it once.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_document_of_10_mb_needs_a_higher_limit_for_its_package() -> Result<()> {
+async fn a_document_of_17_mb_needs_a_higher_limit_for_its_package() -> Result<()> {
     let folder = package()?;
-    let size = 10_000_000;
+    let size = 17_000_000;
     let node = Runtime::open(config(json!({}), Some(folder.path()))?).await?;
     let bump = || Action::new("BUMP", json!({}));
     refused(
         write(&node, MODEL, vec![title(size), bump()]).await,
         &["node.modelLimits.maxMessageBytes is 16777216"],
     )?;
+    let smaller = write(&node, MODEL, vec![title(10_000_000), bump()]).await?;
+    smaller.ensure_applied()?;
     node.close().await?;
     let limits = json!({"packages": {NAME: {"maxMessageBytes": 64 * MIB, "callSeconds": 60}}});
     let node = json!({ "modelLimits": limits });
