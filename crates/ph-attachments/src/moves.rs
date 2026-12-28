@@ -136,7 +136,7 @@ impl Service {
             {
                 let owner = file.owner.as_ref();
                 let account = owner.and_then(|owner| owner["account"].as_str());
-                if self.counts_bytes() {
+                if self.counts_bytes(account) {
                     let more = |sum: u64| sum.saturating_add(bytes);
                     self.add(&mut batch, account, more).await?;
                 }

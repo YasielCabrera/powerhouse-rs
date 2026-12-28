@@ -484,6 +484,10 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
     number(read, "PH_ATTACHMENT_MAX_BYTES", &mut a.max_bytes)?;
     for (name, limit) in [
         ("PH_ATTACHMENT_ACCOUNT_MAX_BYTES", &mut a.max_account_bytes),
+        (
+            "PH_ATTACHMENT_ANONYMOUS_MAX_BYTES",
+            &mut a.max_anonymous_bytes,
+        ),
         ("PH_ATTACHMENT_TOTAL_MAX_BYTES", &mut a.max_total_bytes),
     ] {
         number(read, name, limit)?;

@@ -202,20 +202,21 @@ async fn accounts_and_the_server_have_a_number_of_bytes(form: Form) -> Result<()
     service.max_account_bytes = 10;
     service.max_total_bytes = 16;
     let of = |error: anyhow::Error| match error.downcast_ref() {
-        Some(Error::StorageFull { of_account, .. }) => Some(*of_account),
+        Some(Error::StorageFull { of, .. }) => Some(*of),
         _ => None,
     };
     let refused = async |name: &str, contents: &str| {
         let error = put(&service, &user(name), contents).await.unwrap_err();
         of(error)
     };
-    assert_eq!(refused("0xA", "1234567").await, Some(true));
+    let account = Some(Room::Account);
+    assert_eq!(refused("0xA", "1234567").await, account);
     // The bytes of an announced file count before the upload.
     let large = Options::new("a", "text/plain").hash_first(&hash(b"large"), 7);
     let error = service.reserve(&user("0xa"), large).await.unwrap_err();
-    assert_eq!(of(error), Some(true));
+    assert_eq!(of(error), account);
     let second = put(&service, &user("0xa"), "123456").await?;
-    assert_eq!(refused("0xa", "x").await, Some(true));
+    assert_eq!(refused("0xa", "x").await, account);
 
     // Uploads at the same time do not share the last bytes.
     let uploads = ["abc", "def", "ghi", "jkl"].map(|text| {
@@ -225,7 +226,7 @@ async fn accounts_and_the_server_have_a_number_of_bytes(form: Form) -> Result<()
     let results = futures::future::join_all(uploads).await;
     assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 2);
     for error in results.into_iter().filter_map(Result::err) {
-        assert_eq!(of(error), Some(false));
+        assert_eq!(of(error), Some(Room::Server));
     }
 
     // A refused file leaves nothing behind, and a removed file makes room.

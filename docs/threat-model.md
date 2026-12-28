@@ -206,7 +206,7 @@ A bundle has an ad hoc signature unless you [sign it](desktop.md#sign-an-install
 3. Put a proxy with TLS in front, set `server.publicUrl`, and limit the requests and connections of each address there.
 4. List the origins of your sites in `server.origins`. Do not use `*`.
 5. Set `authorization.audience` if all clients can send one, and `node.requireCredentials` if the author of an edit must be proven.
-6. Set `attachments.maxAccountBytes` and `attachments.maxTotalBytes`.
+6. Set `attachments.maxAccountBytes` and `attachments.maxTotalBytes`. Callers without an account can store 1 GiB together on an `OPEN` server, see `attachments.maxAnonymousBytes`.
 7. Give the server a system user or a container of its own, and review each package.
 8. Encrypt the disk and the backups, and practice the [recovery](operations.md#backup-and-recovery-drill).
 9. Open the server without a token and check what you see.

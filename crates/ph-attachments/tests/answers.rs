@@ -5,7 +5,7 @@ use ph_api::{Host, PackageService, serve_router};
 use ph_attachments::*;
 use ph_examples::files;
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::{Action, Client, Reactor, Registry};
+use ph_sdk::{Action, Client, Reactor, Registry, Subject};
 use reqwest::{Method, RequestBuilder, Response};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -112,21 +112,48 @@ async fn everybody_can_store_a_file_on_an_open_server() -> Result<()> {
 #[tokio::test]
 async fn callers_without_an_account_share_their_limits() -> Result<()> {
     let site = Site::with(AuthorizationPolicy::Open, |routes| {
+        assert_eq!(routes.service.max_anonymous_bytes, ANONYMOUS_BYTES);
         routes.service.max_open_reservations = 1;
-        routes.service.max_account_bytes = 4;
+        routes.service.max_anonymous_bytes = 4;
     })
     .await?;
-    site.store("note").await?;
-    answer(site.reserve().send().await?, 507).await?;
+    // A finished upload ends its reservation, but its bytes stay.
+    let (stored, _) = site.store("note").await?;
+    let full = answer(site.reserve().send().await?, 507).await?;
+    assert_eq!(
+        (&full["limit"], &full["of"]),
+        (&json!(4), &json!("anonymous"))
+    );
+    let text = full["error"].as_str().context("error")?;
+    assert!(text.contains("attachments.maxAnonymousBytes"), "{text}");
+    // Another process that shares the store counts the same.
+    let mut other = Form::Contents.open(site.client.reactor().clone());
+    other.max_anonymous_bytes = 4;
+    let options = Options::new("note.txt", "text/plain");
+    let refused = other.reserve(&Subject::default(), options).await;
+    assert!(matches!(
+        refused.unwrap_err().downcast_ref(),
+        Some(Error::StorageFull {
+            of: Room::Anonymous,
+            limit: 4
+        })
+    ));
+    // A removed file makes room.
+    site.service.evict(&stored).await?;
+    answer(site.reserve().send().await?, 201).await?;
     // An account has limits of its own.
     let account = || site.reserve().header("authorization", &site.token);
     answer(account().send().await?, 201).await?;
     answer(account().send().await?, 429).await?;
 
+    // 0 turns the limit off. The one for an account counts only for accounts.
     let site = Site::with(AuthorizationPolicy::Open, |routes| {
         routes.service.max_open_reservations = 1;
+        routes.service.max_account_bytes = 1;
+        routes.service.max_anonymous_bytes = 0;
     })
     .await?;
+    site.store("note").await?;
     answer(site.reserve().send().await?, 201).await?;
     answer(site.reserve().send().await?, 429).await?;
     Ok(())

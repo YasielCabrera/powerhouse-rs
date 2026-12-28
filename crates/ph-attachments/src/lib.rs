@@ -58,9 +58,13 @@ const OWNERS: &str = "attachments.owners";
 
 use ph_attachment_core::validate_hash;
 pub use ph_attachment_core::{
-    Error, Header, Options, Reservation, Status, Upload, applied_references, hash, parse_ref,
+    Error, Header, Options, Reservation, Room, Status, Upload, applied_references, hash, parse_ref,
     reference, references,
 };
+
+/// The bytes that all callers without an account can store, if nobody sets
+/// another number.
+pub const ANONYMOUS_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Pending {
@@ -108,6 +112,9 @@ pub struct Service {
     pub max_open_reservations: u32,
     /// Bytes that the files of one account can have, or 0 for any number.
     pub max_account_bytes: u64,
+    /// Bytes that all callers without an account can have together, or 0 for
+    /// any number.
+    pub max_anonymous_bytes: u64,
     /// Bytes that all files can have, or 0 for any number.
     pub max_total_bytes: u64,
     /// Days until a file that no document uses is removed, or 0 for never.
@@ -150,6 +157,7 @@ impl Service {
             ttl_seconds: 3600,
             max_open_reservations: 1000,
             max_account_bytes: 0,
+            max_anonymous_bytes: ANONYMOUS_BYTES,
             max_total_bytes: 0,
             unused_days: 0,
             kept_days: 0,
@@ -211,7 +219,7 @@ impl Service {
             return Err(Error::AlreadyExists(reference(claim)?).into());
         }
         let mut room = self.room(user).await?;
-        if direct && self.counts_bytes() {
+        if direct && self.counts_bytes(Some(&claims::account(user))) {
             // This server does not see the bytes of these uploads.
             room.take(self.announced_bytes(user).await?)?;
         }
@@ -402,7 +410,8 @@ impl Service {
         let reference = reference(&hash)?;
         // Uploads to this server take turns at the sums instead of repeating
         // their commits.
-        let _turn = match self.counts_bytes() {
+        let account = claims::account(&pending.owner);
+        let _turn = match self.counts_bytes(Some(&account)) {
             true => Some(self.counting.lock().await),
             false => None,
         };

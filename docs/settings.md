@@ -139,6 +139,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_ATTACHMENT_URL_SIGNING_SECRET` | `attachments.signingSecretEnv` | Secret. It signs the download links, with at least 32 characters |
 | `PH_ATTACHMENT_MAX_BYTES` | `attachments.maxBytes` | The largest file |
 | `PH_ATTACHMENT_ACCOUNT_MAX_BYTES` | `attachments.maxAccountBytes` | The most bytes of one account |
+| `PH_ATTACHMENT_ANONYMOUS_MAX_BYTES` | `attachments.maxAnonymousBytes` | The most bytes of all callers without an account together. 1 GiB when nothing sets it |
 | `PH_ATTACHMENT_TOTAL_MAX_BYTES` | `attachments.maxTotalBytes` | The most bytes of all files |
 | `PH_ATTACHMENT_MAX_OPEN_RESERVATIONS` | `attachments.maxOpenReservations` | Open uploads of one account |
 | `PH_ATTACHMENT_UNUSED_DAYS` | `attachments.unusedDays` | Days to keep an unused file |
@@ -518,6 +519,7 @@ The files of documents. See [attachment limits](operations.md#attachment-limits)
 | `attachments.reservationTtlSeconds` | number | `3600` | Works | How long an upload can take to start or, with S3, to finish. |
 | `attachments.maxOpenReservations` | number | `1000` | Works | Reservations that one account can have open. 0 turns the limit off. |
 | `attachments.maxAccountBytes` | number | `0` | Works | Bytes that one account can store. 0 turns the limit off. |
+| `attachments.maxAnonymousBytes` | number | `1073741824` | Works | Bytes that all callers without an account can store together on an `OPEN` server. 0 turns the limit off. |
 | `attachments.maxTotalBytes` | number | `0` | Works | Bytes of all files together. 0 turns the limit off. |
 | `attachments.unusedDays` | number | `0` | Works | Remove a file after this many days without a document that uses it. 0 keeps every file. |
 

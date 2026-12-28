@@ -258,11 +258,10 @@ impl IntoResponse for Failure {
                 429,
                 json!({"error":"Too many open reservations","limit":limit}),
             ),
-            Some(Error::StorageFull { of_account, limit }) => {
-                let whose = if *of_account { "account" } else { "server" };
-                let error = "No room for attachments";
-                (507, json!({"error":error,"limit":limit,"of":whose}))
-            }
+            Some(reason @ Error::StorageFull { of, limit }) => (
+                507,
+                json!({"error":reason.to_string(),"limit":limit,"of":of.name()}),
+            ),
             Some(Error::TooLarge) => (413, json!({"error":"Upload too large"})),
             None if self.0.to_string() == NO_LICENCE => (403, json!({"error":NO_LICENCE})),
             None if Fault::FORBIDDEN.caused(&self.0) => (

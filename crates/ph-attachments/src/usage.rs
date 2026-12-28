@@ -1,7 +1,8 @@
-//! Limits for the bytes of one account and of the whole store. A file counts
-//! for the account that stored it first. The sums change in the same commit as
-//! the metadata, so servers that share a store cannot exceed a limit together.
-use crate::{Error, HEADER, Header, OWNERS, Service, Status, claims::account};
+//! Limits for the bytes of one account, of all callers without one, and of the
+//! whole store. A file counts for the account that stored it first. The sums
+//! change in the same commit as the metadata, so servers that share a store
+//! cannot exceed a limit together.
+use crate::{Error, HEADER, Header, OWNERS, Room as Of, Service, Status, claims::account};
 use anyhow::{Context, Result};
 use ph_sdk::Subject;
 use ph_store::Commit;
@@ -65,23 +66,42 @@ impl Drop for Room {
     }
 }
 fn full(key: &str, limit: u64) -> anyhow::Error {
-    let of_account = key != TOTAL;
-    Error::StorageFull { of_account, limit }.into()
+    let of = if key == TOTAL {
+        Of::Server
+    } else if key == self::key(&nobody()) {
+        Of::Anonymous
+    } else {
+        Of::Account
+    };
+    Error::StorageFull { of, limit }.into()
+}
+/// The account of everybody who has none.
+fn nobody() -> String {
+    account(&Subject::default())
 }
 fn key(account: &str) -> String {
     format!("account/{account}")
 }
 
 impl Service {
-    pub(crate) fn counts_bytes(&self) -> bool {
-        self.max_account_bytes > 0 || self.max_total_bytes > 0
+    /// Whether a limit needs the bytes of this account. The one for callers
+    /// without an account is on by default, and leaves the other files alone.
+    pub(crate) fn counts_bytes(&self, account: Option<&str>) -> bool {
+        self.max_account_bytes > 0
+            || self.max_total_bytes > 0
+            || self.max_anonymous_bytes > 0 && account == Some(&*nobody())
     }
     /// The limits that apply to an account. The server's own account stores
     /// the files that peers sent, so only the total limits it.
     fn byte_limits(&self, user: &Subject) -> Vec<(String, u64)> {
         let mut limits = vec![];
-        if self.max_account_bytes > 0 && *user != self.reactor.subject() {
-            limits.push((key(&account(user)), self.max_account_bytes));
+        let account = account(user);
+        let limit = match account == nobody() {
+            true => self.max_anonymous_bytes,
+            false => self.max_account_bytes,
+        };
+        if limit > 0 && *user != self.reactor.subject() {
+            limits.push((key(&account), limit));
         }
         if self.max_total_bytes > 0 {
             limits.push((TOTAL.into(), self.max_total_bytes));
@@ -139,7 +159,7 @@ impl Service {
     ) -> Result<()> {
         let account = account(user);
         batch.put(OWNERS, &header.hash, json!({"account":account}));
-        if !self.counts_bytes() {
+        if !self.counts_bytes(Some(&account)) {
             return Ok(());
         }
         let limits: BTreeMap<_, _> = self.byte_limits(user).into_iter().collect();
@@ -170,12 +190,15 @@ impl Service {
         header: &Header,
         change: impl Fn(u64) -> u64,
     ) -> Result<()> {
-        if !self.counts_bytes() {
+        if self.max_anonymous_bytes == 0 && !self.counts_bytes(None) {
             return Ok(());
         }
         let owner = self.reactor.store().get(OWNERS, &header.hash).await?.value;
         let owner: Option<Owner> = owner.map(serde_json::from_value).transpose()?;
         let account = owner.as_ref().map(|owner| owner.account.as_str());
+        if !self.counts_bytes(account) {
+            return Ok(());
+        }
         self.add(batch, account, change).await?;
         Ok(())
     }
