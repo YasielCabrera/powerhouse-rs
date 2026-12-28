@@ -332,6 +332,37 @@ async fn a_write_that_its_author_cannot_read_is_applied() -> Result<()> {
     Ok(())
 }
 
+/// Another server that gets the document has to know who may use it.
+#[tokio::test]
+async fn a_piece_creates_a_document_for_the_person_of_its_run() -> Result<()> {
+    let s = Setup::start(Place::Node).await?;
+    let person = Subject {
+        address: Some(EDITOR.into()),
+        ..Default::default()
+    };
+    let context = s.host.acting_for(person);
+    let node = Node::open(s.entry.clone(), s.options.clone()).await?;
+    let call = PieceCall {
+        arguments: json!({"task":"run","kind":"action","name":"change",
+            "context":{"version":"1","propsValue":{"how":"create","id":"none"}}}),
+        context: Some(&context),
+        write: true,
+        ..Default::default()
+    };
+    let reply = node.piece(call).await?;
+    node.close().await?;
+    let id = reply["value"]["id"].as_str().context("no document")?;
+    let auth = s.editor.require(&DocumentKey::main(id)).await?.state["auth"].clone();
+    assert_eq!(auth["version"], 1, "{auth}");
+    let ids = ["run-user", "run-host"].map(|id| json!(id));
+    let grants = auth["grants"].as_array().context("grants")?;
+    assert!(grants.iter().map(|grant| &grant["id"]).eq(&ids), "{auth}");
+    // The signed permissions name no administrator of this server.
+    let doc = s.admin.get(&DocumentKey::main(id)).await?;
+    assert!(doc.is_none());
+    Ok(())
+}
+
 async fn a_piece_adds_files_and_folders_to_a_drive(place: Place) -> Result<()> {
     let s = Setup::start(place).await?;
     for (model, file) in [

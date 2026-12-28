@@ -27,6 +27,10 @@ async function change({ reactor, propsValue: { how, id, actions } }) {
     );
     return { ...folder, known: typeof node === "string" };
   }
+  if (how === "create") {
+    const document = await reactor.newDocument("lab/sprint", { name: "New" });
+    return { id: (await reactor.create(document)).header.id };
+  }
   if (how === "addFile") {
     const document = await reactor.newDocument("lab/sprint", { name: "New" });
     return { name: (await reactor.drives.addFile(id, document)).header.name };
