@@ -167,7 +167,7 @@ If a setting or a secret is wrong, each request gets the status 503 with the cod
   - an account in `ADMINS` or `authorization.admins`. The policy `ADMIN_ONLY` always needs this
   - with `DOCUMENT_PERMISSIONS`, a Renown service. Everybody who signs in can create documents, and administers these
   - with `DOCUMENT_PERMISSIONS`, an owner or administrator of a document that is already in the database. The server looks at about 1,000 documents. If none of them has one and there are more, it starts with a warning in its log
-  - the policy `OPEN` with `server.allowPublicOpen`, where everybody can do everything
+  - the policy `OPEN` with `server.allowPublicOpen`, where everybody can do everything, and [store files at your cost](#attachments)
 - `authorization.ownerClaim` is refused. On the internet, the first stranger who signs in would own the server.
 
 ### The Connect site
@@ -449,6 +449,7 @@ The bytes of a file are in an R2 bucket, and everything else about it is in the 
 
 - **The bytes of a client never go through the object.** The object checks the account, the reservation and the limits, and gives the Worker in front an order for one name, one size and one digest. The Worker in front streams the body into the bucket and reports the end. The object checks this report before it accepts the file. A download works in the same way. Neither of them holds more than 5 MB of a file, and `server.limits.maxBodyBytes` does not count here. If the object ends in the middle, the upload goes on with the next one.
 - **An upload that fails leaves no bytes.** A wrong digest or size gets status 422, and a client that stops gets nothing stored. The reservation stays open until its time ends, as on a native server, so the client can try again. If the Worker in front ends in the middle, background work removes the rest after that time. Until then the upload counts for `maxAccountBytes` and `maxTotalBytes`.
+- **With the policy `OPEN`, everybody on the internet can store files in your bucket, and you pay for them.** No limit for the bytes is on by default. Set `attachments.maxTotalBytes` for the server, `attachments.maxAccountBytes` for all callers without an account together, and `attachments.unusedDays`, which removes files that no document uses. These callers also share `attachments.maxOpenReservations`. Set `authorization.requireAuthenticatedCaller` if only accounts may use the server.
 - **The platform limits the body of a request**, to 100 MB on its smaller plans. A larger upload fails before it reaches the server. A file that the server copies from a [peer](operations.md) does not have this limit, only the one in `attachments.maxBytes`.
 - Announce the size of an upload, in the reservation or as `Content-Length`. The TypeScript client does this. Only 8 uploads without a size can run at once in one isolate, and the next one gets status 503.
 - The server copies files to and from native servers and other Workers, in both directions.

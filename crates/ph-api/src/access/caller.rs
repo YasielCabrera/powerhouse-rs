@@ -70,6 +70,13 @@ impl RequestContext {
     pub fn can_contribute(&self) -> Result<bool> {
         Ok(self.caller_access()?["canCreate"] == true)
     }
+    /// Whether only an account may store something here that is no document,
+    /// such as a file. On an `OPEN` server everybody may, because everybody can
+    /// create and edit documents there.
+    pub fn needs_account(&self) -> Result<bool> {
+        let auth = self.host.permissions.0.read().map_err(unavailable)?;
+        Ok(self.host.requires_identity() || auth.policy() != AuthorizationPolicy::Open)
+    }
     /// Whether the caller has the right on a document, by its canonical id.
     pub async fn authorize(&self, id: &str, right: Right<'_>) -> Result<bool> {
         Ok(!self.permitted(vec![id.to_owned()], right).await?.is_empty())

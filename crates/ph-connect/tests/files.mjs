@@ -51,7 +51,7 @@ export async function attachments({
         body: JSON.stringify({ mimeType: "text/plain", fileName: name }),
       })
     ).status,
-    401,
+    201,
   );
   await page.goto(origin + "/d/" + drive);
   await find("Sample files").waitFor();
