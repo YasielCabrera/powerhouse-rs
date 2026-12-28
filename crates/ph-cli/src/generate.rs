@@ -226,7 +226,8 @@ fn blocks(modules: &[String], method: &str) -> String {
         "{names}use ph_switchboard::workflow::{{Builder, Result}};\n\npub fn install(setup: Builder) -> Result<Builder> {{\n{calls}    Ok(setup)\n}}\n"
     )
 }
-/// Every indexed directory of a project. `new` is a piece that comes next.
+/// Every directory of a project that can have an index, also one that is not
+/// there yet. `new` is a piece that comes next.
 fn directories(root: &Path, new: Option<&str>) -> Result<Vec<Directory>> {
     let mut all = Vec::from(DIRECTORIES);
     let mut pieces = modules(&root.join(PIECES))?;
@@ -237,14 +238,10 @@ fn directories(root: &Path, new: Option<&str>) -> Result<Vec<Directory>> {
             ("triggers", |modules| blocks(modules, "trigger")),
         ];
         for (kind, render) in blocks {
-            let path = format!("{PIECES}/{piece}/{kind}");
-            let created = new == Some(&piece);
-            if created || root.join(&path).is_dir() {
-                all.push(Directory {
-                    path: path.into(),
-                    render,
-                });
-            }
+            all.push(Directory {
+                path: format!("{PIECES}/{piece}/{kind}").into(),
+                render,
+            });
         }
     }
     Ok(all)
@@ -412,10 +409,18 @@ impl Generate {
         for directory in directories(&root, piece.as_deref())? {
             let dir = root.join(&*directory.path);
             let used = created.iter().any(|(path, _)| path.starts_with(&dir));
-            if dir.is_dir() || used {
+            let library = directory.library(&root);
+            // The file of a new piece declares both of its directories.
+            let new = created.iter().any(|(path, _)| *path == library);
+            // A piece of an earlier version can declare one that is missing.
+            let missing = || {
+                !dir.with_extension("rs").is_file()
+                    && fs::read_to_string(&library)
+                        .is_ok_and(|source| declares(&source, directory.module()))
+            };
+            if dir.is_dir() || used || new || missing() {
                 check(&root, &dir.join("mod.rs"))?;
-                let library = directory.library(&root);
-                if created.iter().any(|(path, _)| *path == library) {
+                if new {
                     pending.push((directory, None));
                     continue;
                 }
@@ -738,6 +743,50 @@ mod tests {
         fs::remove_file(project.join("src/pieces/help_desk/actions/send.rs"))?;
         run(&project, Kind::Index)?;
         assert!(!read("help_desk/actions/mod.rs")?.contains("send"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_piece_with_one_block_has_both_indexes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("team-notes");
+        scaffold::create(
+            &project,
+            &crate::sdk::Source::of_project(None)?,
+            Template::Notes,
+        )?;
+        let piece = |name: &str| Kind::Piece {
+            name: name.into(),
+            id: None,
+            description: String::new(),
+        };
+        let part = |name: &str, piece: &str| Part {
+            name: name.into(),
+            piece: Some(piece.into()),
+        };
+        let index = |piece: &str, kind: &str| {
+            let file = format!("src/pieces/{piece}/{kind}/mod.rs");
+            fs::read_to_string(project.join(file))
+        };
+        run(&project, piece("desk"))?;
+        assert!(index("desk", "actions")?.contains("Ok(setup)"));
+        assert!(index("desk", "triggers")?.contains("Ok(setup)"));
+        run(&project, Kind::PieceAction(part("send", "desk")))?;
+        assert!(index("desk", "actions")?.contains("send::NAME, send::Block"));
+        assert!(!index("desk", "triggers")?.contains("NAME"));
+
+        run(&project, piece("mail"))?;
+        let trigger = |name: &str| Kind::PieceTrigger {
+            part: part(name, "mail"),
+            strategy: Strategy::Polling,
+        };
+        run(&project, trigger("answered"))?;
+        assert!(index("mail", "triggers")?.contains("answered::NAME, answered::Block"));
+        assert!(!index("mail", "actions")?.contains("NAME"));
+        // An earlier version left this index out.
+        fs::remove_dir_all(project.join("src/pieces/mail/actions"))?;
+        run(&project, Kind::Index)?;
+        assert!(index("mail", "actions")?.contains("Ok(setup)"));
         Ok(())
     }
 
