@@ -8,6 +8,7 @@ use ph_reactor::{Batch, CREATED, Plan, is_outage};
 use ph_wire::DOCUMENT;
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 #[derive(Serialize, Deserialize)]
@@ -274,15 +275,53 @@ impl RequestContext {
         };
         self.store_creation(new, None).await
     }
+    /// The permissions of a document that a workflow creates for a person. They
+    /// are signed, so every other server that gets the document applies them
+    /// too. TypeScript submits the same action in a job of its own. Here the
+    /// job of the creation has it, so nobody ever sees the document without it,
+    /// and there is no document if it cannot have it.
+    fn run_policy(&self, actions: &[Action]) -> Option<Action> {
+        let person = self.subject.address.as_deref().filter(|_| self.acting)?;
+        let chosen = |action: &Action| {
+            let version = &action.input["initialState"]["auth"]["version"];
+            !version.is_null() && version.as_f64() != Some(0.)
+        };
+        if actions.iter().any(chosen) {
+            return None;
+        }
+        let grant = |id: &str, description: &str, principal: Value| {
+            json!({
+                "id": id, "description": description, "effect": "allow",
+                "principal": principal, "capability": {"can": "execute"}
+            })
+        };
+        let mut grants = vec![grant(
+            "run-user",
+            "The user whose workflow run created this document",
+            json!({"address": person}),
+        )];
+        let identity = self.host.reactor.identity();
+        let address = &identity.user().address;
+        let server = if self.host.reactor.config().replay.auth_conditions {
+            Some(json!({"match":{"eq":[{"attr":"subject.key"},{"lit":identity.did()}]}}))
+        } else {
+            (!address.is_empty()).then(|| json!({"address": address}))
+        };
+        let runs = "The host that runs the workflow";
+        grants.extend(server.map(|server| grant("run-host", runs, server)));
+        let policy = json!({"version": 1, "grants": grants});
+        Some(Action::scoped(ph_wire::AUTH, "INITIALIZE_AUTH", policy))
+    }
     /// With a `place`, the document stays hidden until
     /// [`Host::show_creation`].
     async fn store_creation(&self, new: New, place: Option<DocumentKey>) -> Result<WriteHandle> {
         self.valid()?;
         let New {
             key,
-            actions,
+            mut actions,
             admission,
         } = new;
+        actions.extend(self.run_policy(&actions));
         let id = &key.document_id;
         let reactor = &self.host.reactor;
         ensure!(
