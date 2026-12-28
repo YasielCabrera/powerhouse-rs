@@ -97,7 +97,9 @@ For a host that takes no large request, `archive::Cutter` cuts an archive into p
 
 ## Errors
 
-`StoreError::is_temporary` divides the errors. `Backend`, `Conflict`, `LeaseLost` and `Schema` can go away, so a caller can wait and try again. `Invalid` and `Purged` come again for the same request, so a caller must give it up.
+`StoreError::is_temporary` divides the errors. `Backend`, `Unwritten`, `Conflict`, `LeaseLost` and `Schema` can go away, so a caller can wait and try again. `Invalid` and `Purged` come again for the same request, so a caller must give it up.
+
+Only `Backend` leaves the end of a commit open: the store can have it, although the caller got no answer. Look for the records of the commit before you send it again. After every other error, the store has nothing of the commit. If an adapter knows that a connection broke before the store could write, it gives `Unwritten` and not `Backend`.
 
 ## Portable limits
 
