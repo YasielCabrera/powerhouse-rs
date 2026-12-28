@@ -141,13 +141,12 @@ impl ToolError {
         }
         error
     }
-    /// TypeScript puts the error in `_meta`. The structured content repeats
-    /// it for clients that do not read `_meta`.
+    /// The error is in `_meta`, as in TypeScript. Structured content must have
+    /// the form that the tool declares for its answers, also in a failed call.
     pub fn result(&self) -> CallToolResult {
         let error = json!({"error":self.json()});
-        let mut result = CallToolResult::structured_error(error.clone());
         let text = format!("Error: {}: {}", self.code.name(), self.message);
-        result.content = vec![ContentBlock::text(text)];
+        let result = CallToolResult::error(vec![ContentBlock::text(text)]);
         let meta = error.as_object().cloned().map(MetaObject);
         result.with_meta(meta)
     }

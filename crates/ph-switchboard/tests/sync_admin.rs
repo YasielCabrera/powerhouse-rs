@@ -266,7 +266,7 @@ async fn an_operator_ends_the_connection_of_a_remote_drive() -> Result<()> {
             .await?
             .json()
             .await?;
-        Ok(answer["result"]["structuredContent"].clone())
+        Ok(answer["result"].clone())
     };
     let disconnect = async |caller: Operator, drive: &str| {
         let query = format!(r#"mutation{{syncDisconnectRemoteDrive(driveId:"{drive}")}}"#);
@@ -285,7 +285,7 @@ async fn an_operator_ends_the_connection_of_a_remote_drive() -> Result<()> {
     let b = start(&settings).await?;
     let connected = connect(&b).await?;
     ensure!(
-        connected["driveId"] == hub.document_id.as_str(),
+        connected["structuredContent"]["driveId"] == hub.document_id.as_str(),
         "{connected}"
     );
     wait_for("the first copy", async || {
@@ -337,7 +337,10 @@ async fn an_operator_ends_the_connection_of_a_remote_drive() -> Result<()> {
 
     // Both sides get what they missed.
     let connected = connect(&b).await?;
-    ensure!(connected["driveId"] == id.as_str(), "{connected}");
+    ensure!(
+        connected["structuredContent"]["driveId"] == id.as_str(),
+        "{connected}"
+    );
     let both = async |server: &Switchboard| {
         wait_for("the later edits", async || {
             let here = &server.app.runtime.client;
@@ -381,7 +384,7 @@ async fn an_operator_ends_the_connection_of_a_remote_drive() -> Result<()> {
         .delete(&hub, Propagation::Orphan)
         .await?;
     let refused = connect(&b).await?;
-    assert_eq!(refused["error"]["code"], "CONFLICT", "{refused}");
+    assert_eq!(refused["_meta"]["error"]["code"], "CONFLICT", "{refused}");
     idle(&b, "Three").await?;
     assert!(office.read().get(&hub).await?.is_some());
     stop(b).await?;

@@ -1,15 +1,15 @@
 //! The list of the tools and their calls.
-use crate::{Options, Remotes, ToolError, Workflows, actions, drives, schema, views, workflows};
+use crate::{
+    Options, Remotes, ToolError, Workflows, actions, catalog::catalog, drives, schema, views,
+    workflows,
+};
 use anyhow::{Context, Result, bail, ensure};
 use ph_api::{Host, Identity};
 use ph_sdk::{
     Document, DocumentKey, Fault, Filter,
     system_models::{DRIVE, document_drive},
 };
-use rmcp::{
-    ErrorData,
-    model::{Tool, ToolAnnotations},
-};
+use rmcp::{ErrorData, model::Tool};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -38,115 +38,6 @@ pub(crate) const WRITES: [(&str, bool); 8] = [
     ("deleteDrive", true),
 ];
 
-pub(crate) fn tool(
-    name: &'static str,
-    description: &'static str,
-    properties: Value,
-    required: &[&str],
-    mutates: bool,
-) -> Tool {
-    let schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
-    Tool::new(name, description, schema.as_object().unwrap().clone()).with_annotations(
-        ToolAnnotations::new()
-            .read_only(!mutates)
-            .destructive(matches!(
-                name,
-                "deleteDocument" | "deleteDrive" | "addActions" | "fireWorkflow"
-            ))
-            .open_world(name == "addRemoteDrive"),
-    )
-}
-
-fn catalog(options: &Options, remotes: bool, workflows: bool) -> Vec<Tool> {
-    let s = json!({"type":"string","minLength":1});
-    let b = json!({"type":"boolean"});
-    let mut list = vec![
-        tool(
-            "getDocumentModels",
-            "List available code-first document models.",
-            json!({}),
-            &[],
-            false,
-        ),
-        tool(
-            "getDocumentModelSchema",
-            "Inspect modules, an operation or a state scope. Use compact for action input SDL or definition for the complete code-first definition.",
-            json!({"type":s,"operation":s,"state":{"enum":["local","global"]},"filter":s,"compact":b,"definition":b}),
-            &["type"],
-            false,
-        ),
-        tool(
-            "getDocument",
-            "Read a document by documentId or id. Optionally select state using JSONPath.",
-            json!({"documentId":s,"id":s,"filter":s}),
-            &[],
-            false,
-        ),
-        tool(
-            "getDocuments",
-            "List documents under a parent by documentId, driveId or parentId.",
-            json!({"documentId":s,"driveId":s,"parentId":s}),
-            &[],
-            false,
-        ),
-        tool("getDrives", "List readable drives.", json!({}), &[], false),
-        tool(
-            "getDrive",
-            "Read a drive by documentId, driveId or id.",
-            json!({"documentId":s,"driveId":s,"id":s,"filter":s}),
-            &[],
-            false,
-        ),
-    ];
-    if workflows {
-        list.extend(workflows::tools(options.writes()));
-    }
-    if options.writes() {
-        list.push(tool(
-            "createDocument",
-            "Create a document and optionally add it to a drive folder.",
-            json!({"documentType":s,"name":{"type":"string"},"driveId":s,"parentFolder":s}),
-            &["documentType"],
-            true,
-        ));
-        list.push(tool("addActions","Validate all actions first, then submit one batch. Inspect per-action results for reducer errors.",json!({"documentId":s,"id":s,"actions":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"object","properties":{"type":s,"scope":s,"input":{}},"required":["type"],"additionalProperties":false}}}),&["actions"],true));
-        let icon = json!({"type":["string","null"]});
-        list.push(tool(
-            "addDrive",
-            "Create a drive. Pass its name and, optionally, an icon and the ID of its preferred editor. The older driveInput object is still accepted.",
-            json!({"name":s,"icon":icon,"preferredEditor":s,"driveInput":{"type":"object","description":"Older form. Prefer the fields at the top level."}}),
-            &[],
-            true,
-        ));
-        if remotes {
-            list.push(tool(
-                "addRemoteDrive",
-                "Connect a drive of another server by its link, such as https://example.org/d/team, and keep it synchronized. Needs an administrator.",
-                json!({"url":s}),
-                &["url"],
-                true,
-            ));
-        }
-        if options.deletes() {
-            list.push(tool(
-                "deleteDocument",
-                "Delete a document and unlink its parents. Descendants are retained.",
-                json!({"documentId":s,"id":s}),
-                &[],
-                true,
-            ));
-            list.push(tool(
-                "deleteDrive",
-                "Delete a drive, passed as documentId. Its documents are retained.",
-                json!({"documentId":s,"driveId":s,"id":s}),
-                &[],
-                true,
-            ));
-        }
-    }
-    list
-}
-
 pub(crate) fn target(args: &Value) -> Result<DocumentKey> {
     let mut names = ["documentId", "driveId", "parentId", "id"]
         .into_iter()
@@ -173,8 +64,10 @@ fn validate(tool: &Tool, args: &Value) -> Result<()> {
                 .as_str()
                 .is_some_and(|s| s.len() <= 4096 && !(least && s.is_empty()))
         };
+        let listed = expected["enum"].as_array();
         ensure!(
             match kind.as_str() {
+                _ if listed.is_some() => listed.is_some_and(|all| all.contains(value)),
                 Some("string") => text(expected["minLength"] == 1),
                 Some("boolean") => value.is_boolean(),
                 Some("integer") => value.as_i64().is_some_and(|n| {
@@ -184,10 +77,7 @@ fn validate(tool: &Tool, args: &Value) -> Result<()> {
                 }),
                 Some("array") => value.is_array(),
                 Some("object") => value.is_object(),
-                _ if kind.is_array() => value.is_null() || text(false),
-                _ => expected["enum"]
-                    .as_array()
-                    .is_some_and(|v| v.contains(value)),
+                _ => kind.is_array() && (value.is_null() || text(false)),
             },
             ToolError::invalid(format!("invalid argument {key}"))
         );

@@ -20,7 +20,7 @@ fn server() -> Result<axum::Router> {
     Ok(router(host, Options::default(), None, None))
 }
 /// The status and the answer. `null` is an answer without a body.
-async fn send(
+pub(crate) async fn send(
     router: &axum::Router,
     headers: &[(&str, &str)],
     body: impl ToString,
@@ -47,7 +47,7 @@ async fn send(
     };
     Ok((status, body))
 }
-fn call(method: &str, params: Value) -> Value {
+pub(crate) fn call(method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","id":7,"method":method,"params":params})
 }
 /// A request of the newest version, which has no `initialize`.

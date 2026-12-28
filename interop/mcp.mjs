@@ -207,6 +207,12 @@ console.log(
 
 /** Accepted differences. docs/qualification.md explains each one. */
 const ONLY_IN_TYPESCRIPT = ["getCodegenStatus"];
+/** Only TypeScript generates code, and only Rust says that a list was cut. */
+const OTHER_ANSWERS = {
+  addActions: ["codegen"],
+  getDocuments: ["note"],
+  getDrives: ["note"],
+};
 /** `[TypeScript, Rust]`. TypeScript has no code when its MCP library refuses. */
 const OTHER_CODES = {
   "admin: argument of a wrong type": [undefined, "INVALID_ACTION"],
@@ -309,6 +315,26 @@ function outcome(result) {
   const { results } = result.structuredContent;
   return results?.map((r) => r.error?.kind ?? "ok").join() ?? "ok";
 }
+/** What a client learns about a tool, except for the texts. */
+const described = ({ name, title, annotations, inputSchema, outputSchema }) => {
+  const { $schema, ...answer } = outputSchema;
+  const own = {};
+  for (const key of OTHER_ANSWERS[name] ?? [])
+    if (key in answer.properties) own[key] = answer.properties[key];
+  const properties = { ...answer.properties };
+  for (const key of Object.keys(own)) delete properties[key];
+  return {
+    own: Object.keys(own),
+    tool: {
+      name,
+      title,
+      annotations,
+      arguments: Object.keys(inputSchema.properties).sort(),
+      required: inputSchema.required ?? [],
+      answer: { ...answer, properties },
+    },
+  };
+};
 /** Prepare one server as its administrator, then make every call. */
 async function answers(connection, site) {
   const open = async (caller, run) => {
@@ -335,7 +361,7 @@ async function answers(connection, site) {
     const text = await client.readResource({ uri: resources[0].uri });
     assert.match(text.contents[0].text, /addActions/);
     const { name } = client.getServerVersion();
-    return { names, sprint, drive, about: { name, resources } };
+    return { tools, names, sprint, drive, about: { name, resources } };
   });
   const outcomes = {};
   for (const [caller, list] of Object.entries(calls({ ...created, site })))
@@ -434,6 +460,14 @@ try {
     for (const name of ONLY_IN_TYPESCRIPT)
       assert.ok(expected.names.includes(name), `${name} is no difference`);
     assert.deepEqual(found.about, expected.about);
+    for (const theirs of expected.tools) {
+      if (ONLY_IN_TYPESCRIPT.includes(theirs.name)) continue;
+      const ours = found.tools.find((tool) => tool.name === theirs.name);
+      const [left, right] = [described(theirs), described(ours)];
+      assert.deepEqual(right.tool, left.tool);
+      const different = [...left.own, ...right.own];
+      assert.deepEqual(different, OTHER_ANSWERS[theirs.name] ?? []);
+    }
     const different = {};
     for (const [label, code] of Object.entries(expected.outcomes))
       if (found.outcomes[label] !== code)
@@ -443,7 +477,7 @@ try {
     assert.deepEqual(await refusals(endpoint, "Bearer unknown"), refused);
   });
   console.log(
-    `PASS  ${expected.names.length - ONLY_IN_TYPESCRIPT.length} tools and ${Object.keys(expected.outcomes).length} outcomes of the TypeScript MCP endpoint, with the accepted differences ${[...ONLY_IN_TYPESCRIPT, ...Object.keys(OTHER_CODES)].join(", ")}`,
+    `PASS  ${expected.names.length - ONLY_IN_TYPESCRIPT.length} tools with their titles, arguments and output schemas, and ${Object.keys(expected.outcomes).length} outcomes of the TypeScript MCP endpoint, with the accepted differences ${[...ONLY_IN_TYPESCRIPT, ...Object.keys(OTHER_CODES)].join(", ")}`,
   );
 } finally {
   await typescript.close();

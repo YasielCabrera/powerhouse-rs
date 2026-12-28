@@ -68,19 +68,21 @@ The [differences from TypeScript](differences.md) are on a page of their own, wi
 
 ### MCP tools that differ
 
-[The MCP check](../interop/mcp.mjs) sends the same calls to a TypeScript endpoint and to this port. It compares the names of the tools and the error codes. It fails for a new difference and for one of these that is gone:
+[The MCP check](../interop/mcp.mjs) sends the same calls to a TypeScript endpoint and to this port. It compares the names of the tools, their titles, arguments and output schemas, and the error codes. It fails for a new difference and for one of these that is gone:
 
 - Rust has no `getCodegenStatus`. It reports the state of the TypeScript code generator, and Rust has no such generator.
 - Rust gives a code when a tool is unknown (`NOT_FOUND`) and when an argument is missing or has a wrong type (`INVALID_ACTION`). TypeScript answers with the text of its MCP library.
+- `getDrives` and `getDocuments` stop at 500 rows in both. Rust then adds a `note` that says so, and its output schema has this field.
+- `addActions` of Rust has no `codegen` in its output schema, because Rust generates no TypeScript code.
 
 These differences are on purpose too:
 
 - The [tools for workflows](operations.md#mcp-tools-for-workflows) belong to `/mcp` here, and to the assistant of Connect in TypeScript. They have no `switchboard` argument or field, because the client already chose the server. `getConnectors` finds words in any order and does not forgive typos. `checkConnection` counts as a tool that writes. A connection of the settings has a status, but no list of missing values.
 - `addDrive` creates a `powerhouse/reactor-drive`, and TypeScript a `powerhouse/document-drive`. `getDrives` of Rust lists both types.
 - Rust offers `addRemoteDrive` with the [address rules of peers](operations.md#mcp-tools). A TypeScript server leaves it out unless its host lists the allowed addresses.
+- `addDrive` takes only the fields and the values of `sharingType` that its input schema lists. TypeScript ignores other fields and stores every text.
 - `addRemoteDrive` refuses a link to a drive that the server already has. TypeScript connects it, and then sends its own operations to that address too.
-- `getDrives` and `getDocuments` stop at 500 rows in both. Rust then adds a `note` that says so.
-- The instructions of the server describe the tools that Rust has.
+- The instructions of the server describe the tools that Rust has. So do the descriptions of `addRemoteDrive` and the tools that delete. The other descriptions have the text of TypeScript.
 - `/mcp` takes one message in each request. A list of messages, which TypeScript answers, gets status 400. So does an answer of the client, because the server never asks it something.
 - The [tools that write](operations.md#mcp-tools) are off by default on a network address, and a refusal has a hint.
 
