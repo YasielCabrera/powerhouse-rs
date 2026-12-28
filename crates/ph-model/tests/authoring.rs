@@ -207,6 +207,54 @@ fn typed_reducers_preserve_forward_fields_absence_and_wire_names() {
     );
 }
 
+#[derive(Clone, Serialize, Deserialize, ModelType)]
+struct Totals {
+    total: u64,
+    balance: i64,
+    share: f64,
+    parts: Vec<u64>,
+}
+
+/// JSON of TypeScript has a whole float without a point, and Rust gives it one.
+/// The state keeps that form, and also each step of a large integer.
+#[test]
+fn an_edit_of_a_large_integer_counts_beside_a_whole_float() {
+    const LARGE: u64 = 1 << 53;
+    let first = Totals {
+        total: 0,
+        balance: 0,
+        share: 0.0,
+        parts: vec![],
+    };
+    let model = ModelBuilder::new("test/totals", "Totals", 1, first)
+        .global::<Empty>("Totals", "step", |state, _, _| {
+            state.total += 1;
+            state.balance -= 1;
+            state.parts.iter_mut().for_each(|part| *part += 1);
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let action = json!({"type":"STEP","scope":"global","input":{}});
+    for share in ["0", "0.0", "3", "3.0", "0.5"] {
+        for total in [5, LARGE, i64::MAX as u64, u64::MAX - 9] {
+            let at = |step: u64| {
+                let balance = -(LARGE as i64) - step as i64;
+                let total = total + step;
+                format!(
+                    r#"{{"balance":{balance},"parts":[{total},{LARGE}],"share":{share},"total":{total}}}"#
+                )
+            };
+            let mut state: Value = serde_json::from_str(&at(0)).unwrap();
+            for step in 1..4 {
+                state["parts"][1] = json!(LARGE - 1);
+                state = model.reduce(&state, &action, &Value::Null).unwrap().state;
+                assert_eq!(state.to_string(), at(step));
+            }
+        }
+    }
+}
+
 #[test]
 fn package_scalar_predicates_run_for_initial_values_inputs_and_outputs() {
     use ph_model::{Representation, Scalar};

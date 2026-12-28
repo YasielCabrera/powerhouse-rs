@@ -24,10 +24,16 @@ pub(crate) fn likeness(typed: &impl Serialize, raw: &Value) -> Likeness {
     }
 }
 
+/// Whether these are one number, such as `5` and `5.0`. Two integers are never
+/// compared as floats, which have the same value for many large integers.
+pub(crate) fn one_number(a: &Number, b: &Number) -> bool {
+    a == b || ((a.is_f64() || b.is_f64()) && a.as_f64() == b.as_f64())
+}
+
 /// Whether these are equal apart from the form of their numbers.
 pub(crate) fn alike(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(a), Value::Number(b)) => a == b || a.as_f64() == b.as_f64(),
+        (Value::Number(a), Value::Number(b)) => one_number(a, b),
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b))
         }

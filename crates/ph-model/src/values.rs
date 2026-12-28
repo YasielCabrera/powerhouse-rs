@@ -1,4 +1,4 @@
-use crate::likeness::alike;
+use crate::likeness::{alike, one_number};
 use serde::Serialize;
 use serde_json::{
     Value,
@@ -42,7 +42,7 @@ fn ids(records: &[Value]) -> BTreeMap<&str, usize> {
 pub(crate) fn preserve_numbers(original: &Value, after: &mut Value) {
     match (original, after) {
         (Value::Number(raw), Value::Number(result)) => {
-            if raw.as_f64() == result.as_f64() {
+            if one_number(raw, result) {
                 result.clone_from(raw);
             }
         }
