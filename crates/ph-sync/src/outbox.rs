@@ -186,7 +186,9 @@ impl SyncManager {
     }
 
     /// The store lost its last commits, so the positions of the queue in memory
-    /// can belong to other operations now. Take the ones in the store.
+    /// can belong to other operations now. Go back to the ones in the store. The
+    /// running exchange can have moved a document further back, for example when
+    /// its peer confirmed it again, so the lower position counts.
     async fn derive_again(&self, ch: &mut Channel) -> Result<()> {
         let record = self.reactor.store().get(STATE, &ch.storage_key()).await?;
         ensure!(
@@ -194,12 +196,12 @@ impl SyncManager {
             StoreError::Conflict(format!("the channel {} changed", ch.name))
         );
         let stored: Channel = serde_json::from_value(record.value.context("Channel not found")?)?;
-        ch.outbox = stored.outbox;
-        ch.outbox
-            .retain(|p| p.taken || p.ordinal > ch.progress.acknowledged);
-        ch.catch_up = stored.catch_up;
-        ch.progress.scanned = stored.progress.scanned;
-        ch.progress.allocated = stored.progress.allocated;
+        ch.pack();
+        for (id, stored) in stored.catch_up {
+            let from = ch.catch_up.entry(id).or_insert(stored);
+            *from = stored.min(*from);
+        }
+        ch.progress.scanned = ch.progress.scanned.min(stored.progress.scanned);
         ch.memo = Default::default();
         Ok(())
     }
