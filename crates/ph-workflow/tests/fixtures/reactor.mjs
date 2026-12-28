@@ -27,5 +27,18 @@ export const piece = {
         return [{ documentId, goal: state.global.goal }];
       },
     },
+    "document-created": {
+      name: "document-created",
+      displayName: "Document created",
+      description: "Document created",
+      type: "POLLING",
+      requireAuth: false,
+      requireReactor: "read",
+      props: {},
+      sampleData: {},
+      onEnable: async () => {},
+      onDisable: async () => {},
+      run: async () => [],
+    },
   }),
 };

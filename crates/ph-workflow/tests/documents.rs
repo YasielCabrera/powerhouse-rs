@@ -6,8 +6,8 @@ use ph_extensions::{CancellationToken, NodeOptions, PackageEntry, Runner, Task};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
-use ph_sdk::{Action as Edit, Creation, DocumentKey, Reactor, system_models};
 use ph_rt::duty::Budget;
+use ph_sdk::{Action as Edit, Creation, DocumentKey, Reactor, system_models};
 use ph_secrets::{MasterKey, Vault};
 use ph_store::{MemoryStore, Store};
 use ph_workflow::{pieces::Access, *};
@@ -21,7 +21,7 @@ pub(crate) mod clock;
 mod connections;
 mod drafts;
 mod sign_in;
-use crate::support;
+use crate::{support, watched::Watched};
 mod tools;
 use support::{ended, flow, until};
 
@@ -81,6 +81,8 @@ struct World {
     /// The version of the pieces that the server has.
     installed: &'static str,
     wait_limit: Option<Duration>,
+    /// Whether the server knows the document-drive.
+    drives: bool,
 }
 struct Server {
     api: Api,
@@ -104,12 +106,21 @@ impl World {
             sign_ins: None,
             installed: "1.0.0",
             wait_limit: None,
+            drives: false,
         })
     }
     /// A server that takes over this store, with these workflows in its
     /// settings.
     async fn serve(&self, configured: Vec<Workflow>, documents: bool) -> Result<Server> {
-        let mut registry = ph_examples::registry()?;
+        let mut registry = match self.drives {
+            true => ph_sdk::Registry::new(),
+            false => ph_examples::registry()?,
+        };
+        if self.drives {
+            // The drive of the examples has the same name in GraphQL.
+            let drive = system_models::document_drive::model()?;
+            registry.register_all([ph_examples::sprint()?, drive])?;
+        }
         registry.register_all(system_models::workflows()?)?;
         registry.register(system_models::drive()?)?;
         let reactor = Reactor::builder(registry)
@@ -557,6 +568,76 @@ async fn a_run_keeps_the_access_of_the_publisher_of_its_version() -> Result<()> 
     assert_eq!(late.status, Status::Cancelled);
     let reason = late.error.unwrap_or_default();
     assert!(reason.contains("was re-published"), "{reason}");
+    s.stop().await
+}
+
+#[tokio::test]
+async fn a_new_document_does_not_read_every_drive() -> Result<()> {
+    const DRIVE: &str = system_models::document_drive::ID;
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let w = World {
+        drives: true,
+        ..World::on(store.clone()).await?
+    };
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let connection = local(&s, me).await?;
+    let mut on = trigger(
+        REACTOR,
+        "document-created",
+        json!({"documentType":["lab/sprint"]}),
+    );
+    on.input["reactorConnectionId"] = json!(connection.document_id);
+    let flow = s.create(me, WORKFLOW, "Follows").await?;
+    s.edit(me, &flow, vec![on, publish(), status("ENABLED")])
+        .await?;
+    let mut drives = vec![];
+    for n in 0..50 {
+        drives.push(s.create(me, DRIVE, &format!("Drive {n}")).await?);
+    }
+    let folder = json!({"id":"folder","name":"Folder","parentFolder":null});
+    s.edit(me, &drives[7], vec![Edit::new("ADD_FOLDER", folder)])
+        .await?;
+    s.feed().await?;
+
+    for (name, drive, parent) in [
+        ("Alone", None, Value::Null),
+        ("Filed", Some(&drives[7]), json!("folder")),
+        ("Linked", Some(&drives[3]), Value::Null),
+    ] {
+        let sprint = s.create(me, "lab/sprint", name).await?;
+        let id = &sprint.document_id;
+        let edit = match name {
+            "Filed" => Some(Edit::new(
+                "ADD_FILE",
+                json!({"id":id,"name":name,"documentType":"lab/sprint","parentFolder":"folder"}),
+            )),
+            "Linked" => Some(Edit::scoped(
+                "document",
+                "ADD_RELATIONSHIP",
+                json!({"sourceId":drives[3].document_id,"targetId":id,"relationshipType":"child"}),
+            )),
+            _ => None,
+        };
+        if let (Some(drive), Some(edit)) = (drive, edit) {
+            s.edit(me, drive, vec![edit]).await?;
+        }
+        store.take_documents();
+        store.take_heads();
+        s.feed().await?;
+        let read = [store.take_documents(), store.take_heads()].concat();
+        let read = drives
+            .iter()
+            .filter(|drive| read.iter().any(|key| key.contains(&drive.document_id)));
+        let others: Vec<_> = read.filter(|read| Some(*read) != drive).collect();
+        assert!(others.is_empty(), "{name} reads {others:?}");
+        let runs = s.engine.list(None, 10).await?;
+        let run = runs.iter().find(|run| run.trigger["documentId"] == *id);
+        let payload = &run.context("no run")?.trigger;
+        let drive = drive.map(|drive| &drive.document_id);
+        assert_eq!(payload["driveId"], json!(drive), "{name}");
+        assert_eq!(payload["parentId"], parent, "{name}");
+    }
     s.stop().await
 }
 
