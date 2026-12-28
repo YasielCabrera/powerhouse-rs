@@ -1,5 +1,6 @@
 //! Run import-free code-first models in a resource-limited Wasmi interpreter.
-//! Compilation is shared, while each invocation receives a fresh instance.
+//! Compilation is shared, while each invocation receives a fresh instance. It
+//! starts with the memory of an instance that built the models already.
 use ph_model::{
     DomainError, Model, ModelError, Registry, Result, Transition, Value, json, limit,
     wasm::ABI_VERSION,
@@ -7,7 +8,10 @@ use ph_model::{
 use serde::Deserialize;
 mod schema;
 use std::sync::Arc;
-use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder, TrapCode};
+use wasmi::{
+    Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+    TrapCode,
+};
 
 #[derive(Clone, Debug)]
 pub struct WasmOptions {
@@ -61,6 +65,45 @@ fn trap(options: &WasmOptions, error: wasmi::Error) -> ModelError {
 struct Guest {
     module: Module,
     options: WasmOptions,
+    warm: Option<Image>,
+}
+
+/// What a guest wrote into its memory while it built its models.
+struct Image {
+    pages: u64,
+    /// The bytes that differ from the ones of a new instance, by their place.
+    parts: Vec<(usize, Box<[u8]>)>,
+}
+/// Two changes with fewer equal bytes between them are one part.
+const PART: usize = 1024;
+
+impl Image {
+    fn between(fresh: &[u8], warm: &[u8], pages: u64) -> Self {
+        let mut parts = vec![];
+        let mut start = None;
+        for at in (0..warm.len()).step_by(PART) {
+            let own = &warm[at..warm.len().min(at + PART)];
+            let same = match fresh.get(at..at + own.len()) {
+                Some(first) => own == first,
+                // The memory grew, and a new page is empty.
+                None => own.iter().all(|byte| *byte == 0),
+            };
+            if same {
+                parts.extend(start.take().map(|start| (start, warm[start..at].into())));
+            } else {
+                start.get_or_insert(at);
+            }
+        }
+        parts.extend(start.map(|start| (start, warm[start..].into())));
+        Self { pages, parts }
+    }
+}
+
+/// An instance for one request.
+struct Running {
+    store: Store<StoreLimits>,
+    instance: Instance,
+    memory: Memory,
 }
 
 impl Guest {
@@ -75,21 +118,37 @@ impl Guest {
         if module.imports().next().is_some() {
             return Err(fault("model must not import any host capabilities"));
         }
-        Ok(Arc::new(Self {
+        let mut guest = Self {
             module,
             options: options.clone(),
-        }))
+            warm: None,
+        };
+        guest.warm = guest.image()?;
+        Ok(Arc::new(guest))
     }
 
-    fn invoke(&self, request: Value) -> Result<Value> {
-        let data = serde_json::to_vec(&request).map_err(fault)?;
-        if data.len() > self.options.max_frame_bytes {
-            return Err(too_large(
-                "a call",
-                data.len(),
-                self.options.max_frame_bytes,
-            ));
-        }
+    /// Build the models once. A guest of an earlier SDK has no function for it,
+    /// and builds them in each request.
+    fn image(&self) -> Result<Option<Image>> {
+        let Running {
+            mut store,
+            instance,
+            memory,
+        } = self.instance()?;
+        let Ok(warm) = instance.get_typed_func::<(), ()>(&store, "warm") else {
+            return Ok(None);
+        };
+        warm.call(&mut store, ())
+            .map_err(|error| trap(&self.options, error))?;
+        let fresh = self.instance()?;
+        Ok(Some(Image::between(
+            fresh.memory.data(&fresh.store),
+            memory.data(&store),
+            memory.size(&store),
+        )))
+    }
+
+    fn instance(&self) -> Result<Running> {
         let limits = StoreLimitsBuilder::new()
             .instances(1)
             .memories(1)
@@ -108,6 +167,34 @@ impl Guest {
         let memory = instance
             .get_memory(&store, "memory")
             .ok_or_else(|| fault("missing memory"))?;
+        if let Some(warm) = &self.warm {
+            let more = warm.pages.saturating_sub(memory.size(&store));
+            memory.grow(&mut store, more).map_err(fault)?;
+            for (at, bytes) in &warm.parts {
+                memory.write(&mut store, *at, bytes).map_err(fault)?;
+            }
+        }
+        Ok(Running {
+            store,
+            instance,
+            memory,
+        })
+    }
+
+    fn invoke(&self, request: Value) -> Result<Value> {
+        let data = serde_json::to_vec(&request).map_err(fault)?;
+        if data.len() > self.options.max_frame_bytes {
+            return Err(too_large(
+                "a call",
+                data.len(),
+                self.options.max_frame_bytes,
+            ));
+        }
+        let Running {
+            mut store,
+            instance,
+            memory,
+        } = self.instance()?;
         let prepare = instance
             .get_typed_func::<u32, u32>(&store, "prepare")
             .map_err(|_| fault("this module exports no model. Build it with `ph-rs build`, or with the feature ph-model/guest"))?;

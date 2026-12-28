@@ -23,6 +23,33 @@ test("a real Rust guest materializes as the TypeScript Sprint model", () => {
   assert.deepEqual(wasm.definition, Sprint.definition);
 });
 
+test("each call starts with the models of one build", () => {
+  const { Instance } = WebAssembly;
+  let builds = 0;
+  const memories = new Set();
+  WebAssembly.Instance = function (module) {
+    const { exports } = new Instance(module);
+    const warm = () => (builds++, exports.warm());
+    memories.add(exports.memory);
+    return { exports: { ...exports, warm } };
+  };
+  try {
+    const model = loadRustModel(bytes);
+    const loaded = memories.size;
+    const first = model.utils.createDocument();
+    const rename = Sprint.actions.renameSprint({ name: "Launch" });
+    const names = Array.from({ length: 100 }, () => {
+      const next = model.reducer(first, rename);
+      return next.state.global.name;
+    });
+    assert.deepEqual(new Set(names), new Set(["Launch"]));
+    assert.ok(memories.size >= loaded + 100, "a call has its own memory");
+    assert.equal(builds, 1);
+  } finally {
+    WebAssembly.Instance = Instance;
+  }
+});
+
 test("real base-reducer 3 state, domain errors, and hashes agree", () => {
   let native = Sprint.utils.createDocument();
   let guest = structuredClone(native);

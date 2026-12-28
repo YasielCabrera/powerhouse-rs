@@ -12,6 +12,34 @@ import { z } from "zod";
 import { materializeHostModels } from "./materialize.mjs";
 
 const maxFrame = 8 * 1024 * 1024;
+/** Two changes with fewer equal bytes between them are one part. */
+const part = 1024;
+
+/** What a guest wrote into its memory while it built its models. A guest of an
+ * earlier SDK has no function for it, and builds them in each request. */
+function image(instance) {
+  const warm = instance();
+  if (!warm.warm) return undefined;
+  warm.warm();
+  const fresh = new Uint8Array(instance().memory.buffer);
+  const after = new Uint8Array(warm.memory.buffer);
+  const parts = [];
+  let start = -1;
+  for (let at = 0; at < after.length; at += part) {
+    const end = Math.min(at + part, after.length);
+    let same = at;
+    // The memory grew, and a new page is empty.
+    while (same < end && after[same] === (fresh[same] ?? 0)) same++;
+    if (same < end) {
+      if (start < 0) start = at;
+    } else if (start >= 0) {
+      parts.push([start, after.slice(start, at)]);
+      start = -1;
+    }
+  }
+  if (start >= 0) parts.push([start, after.slice(start)]);
+  return { bytes: after.length, parts };
+}
 
 function bind(bytes) {
   const module = new WebAssembly.Module(bytes);
@@ -19,9 +47,17 @@ function bind(bytes) {
     throw new Error("Model must have no imports");
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf-8", { fatal: true });
+  const instance = () => new WebAssembly.Instance(module).exports;
+  const warm = image(instance);
   return (request, errors) => {
     // As in the Rust host, a module cannot leak mutable globals across rows.
-    const guest = new WebAssembly.Instance(module).exports;
+    const guest = instance();
+    if (warm) {
+      const { memory } = guest;
+      memory.grow((warm.bytes - memory.buffer.byteLength) / 65536);
+      const bytes = new Uint8Array(memory.buffer);
+      for (const [at, values] of warm.parts) bytes.set(values, at);
+    }
     const input = encoder.encode(JSON.stringify(request));
     if (input.byteLength > maxFrame)
       throw new RangeError("Wasm request too large");
