@@ -212,7 +212,10 @@ pub async fn project_change(
     if let Some(parent) = &search.parent_id {
         let parent = DocumentKey::new(parent, &key.branch);
         let sources = view.sources(&key, None).await?;
-        if !sources.iter().any(|r| r.source_id == parent.document_id)
+        let mut parents = sources
+            .iter()
+            .filter(|r| ph_reactor::is_child(&r.relationship_type));
+        if !parents.any(|r| r.source_id == parent.document_id)
             || view.outline(&parent, false).await?.is_none()
         {
             return Ok(None);

@@ -3,7 +3,7 @@
 use crate::{
     Document, DocumentKey, Edge, Filter, Reactor, SLUG, VIEW, View,
     index::{CARD, Card, RECENT, Summary, recent_id, recent_prefix},
-    links::{Linked, Published},
+    links::{Linked, Published, is_child},
     view::pause,
 };
 use anyhow::{Context, Result};
@@ -81,7 +81,7 @@ enum Wanted<'a> {
         kind: Option<&'a str>,
         live: bool,
     },
-    /// The targets, each one once, of this type.
+    /// The members of a collection, each one once, of this type.
     Children(Option<&'a str>),
 }
 
@@ -97,8 +97,8 @@ enum Walk {
 }
 
 impl View {
-    /// The documents of a type, the last changed one first, or the documents
-    /// below a parent, in the order of their relationships. Without both, all
+    /// The documents of a type, the last changed one first, or the children of
+    /// a parent, in the order of their relationships. Without both, all
     /// documents in the order of their creation. They come without their own
     /// relationships. If more follow, the result has the offset of the next
     /// page.
@@ -477,6 +477,7 @@ impl View {
             };
             let edges = edges.into_iter();
             let edges = edges.filter(|e| kind.is_none_or(|kind| kind == e.relationship_type));
+            let edges = edges.filter(|e| !once || is_child(&e.relationship_type));
             let other = |edge: &Edge| match incoming {
                 true => edge.source_id.clone(),
                 false => edge.target_id.clone(),

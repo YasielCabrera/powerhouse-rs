@@ -138,7 +138,7 @@ async fn the_pages_of_all_documents_load_each_one_once() -> Result<()> {
     let (s, store, mut ids) = shelf(2500).await?;
     let (mut found, mut cursor) = (vec![], json!(""));
     while !cursor.is_null() {
-        let args = json!([{}, null, {"limit":1000,"cursor":cursor}]);
+        let args = json!([{"type":ph_examples::SPRINT}, null, {"limit":1000,"cursor":cursor}]);
         let page = s.call("tab", "read.find", args).await?;
         assert!(listed(&page).len() <= 1000);
         found.extend(listed(&page));
@@ -166,5 +166,26 @@ async fn the_pages_of_all_documents_load_each_one_once() -> Result<()> {
     }
     assert_eq!(count, 2500);
     assert_eq!(store.take_documents(), Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_search_answers_in_the_order_of_typescript() -> Result<()> {
+    let (s, _, ids) = shelf(3).await?;
+    let find = async |search: Value| s.call("tab", "read.find", json!([search])).await;
+    let goal = ph_sdk::Action::new("SET_GOAL", json!({"goal":"edited"}));
+    let oldest = ph_sdk::DocumentKey::main(&ids[0]);
+    s.client.apply(&oldest, goal).await?;
+    let found = find(json!({"type":ph_examples::SPRINT})).await?;
+    assert_eq!(listed(&found)[0], ids[0]);
+
+    let asked = [2, 0, 1].map(|n| ids[n].clone());
+    for name in ["ids", "slugs"] {
+        assert_eq!(listed(&find(json!({name:asked})).await?), asked, "{name}");
+    }
+    for nothing in [json!({}), json!({"type":"", "parentId":""})] {
+        let refused = find(nothing).await.err().context("it was taken")?;
+        assert_eq!(refused.to_string(), "No search criteria provided");
+    }
     Ok(())
 }

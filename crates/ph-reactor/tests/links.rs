@@ -162,6 +162,28 @@ struct Earlier {
     store: Snapshot,
 }
 
+impl Earlier {
+    fn load(fixture: &str) -> Result<Self> {
+        let mut earlier: Self = serde_json::from_str(fixture)?;
+        // These versions also listed what a document only mentions.
+        for seen in earlier.seen.as_object_mut().into_iter().flatten() {
+            let links = seen.1["outgoing"].as_array().cloned().unwrap_or_default();
+            let Some(children) = seen.1.get_mut("children").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            children.retain(|child| {
+                let links = links.iter().filter(|link| link["targetId"] == *child);
+                let kinds: Vec<_> = links.map(|link| &link["relationshipType"]).collect();
+                kinds.is_empty()
+                    || kinds
+                        .iter()
+                        .any(|kind| **kind == "child" || **kind == CHILD)
+            });
+        }
+        Ok(earlier)
+    }
+}
+
 /// Run on the version before a change of these records, with the path of the
 /// new fixture in `PH_FIXTURE`.
 #[tokio::test]
@@ -321,7 +343,7 @@ fn earlier() -> Result<(Earlier, Arc<Watched>)> {
     read(EARLIER)
 }
 fn read(fixture: &str) -> Result<(Earlier, Arc<Watched>)> {
-    let fixture: Earlier = serde_json::from_str(fixture)?;
+    let fixture = Earlier::load(fixture)?;
     let store = MemoryStore::resume(fixture.store.clone())?;
     Ok((fixture, Watched::new(Arc::new(store))))
 }
@@ -384,14 +406,14 @@ async fn an_earlier_store_reads_the_same() -> Result<()> {
     Ok(())
 }
 async fn in_memory(fixture: &str) -> Result<()> {
-    let earlier: Earlier = serde_json::from_str(fixture)?;
+    let earlier = Earlier::load(fixture)?;
     reads_the_same(fixture, Arc::new(MemoryStore::resume(earlier.store)?)).await
 }
 /// The oldest and the newest version. The stores differ, not the conversion.
 async fn every_store(fixture: &str) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let sqlite = SqliteStore::open(dir.path().join("store.db")).await?;
-    let earlier: Earlier = serde_json::from_str(fixture)?;
+    let earlier = Earlier::load(fixture)?;
     sqlite.restore(earlier.store.clone()).await?;
     reads_the_same(fixture, Arc::new(sqlite)).await?;
 
@@ -406,7 +428,7 @@ async fn every_store(fixture: &str) -> Result<()> {
     in_memory(fixture).await
 }
 async fn reads_the_same(fixture: &str, store: Arc<dyn Store>) -> Result<()> {
-    let fixture: Earlier = serde_json::from_str(fixture)?;
+    let fixture = Earlier::load(fixture)?;
     let store = Watched::new(store);
     let r = open(store.clone())?;
     assert_eq!(observe(&r, &fixture.keys).await?, fixture.seen);
@@ -478,7 +500,7 @@ async fn stop_anywhere(earlier: &str) -> Result<()> {
 
 #[tokio::test]
 async fn a_damaged_document_does_not_stop_the_conversion() -> Result<()> {
-    let fixture: Earlier = serde_json::from_str(WITHOUT_PAGES)?;
+    let fixture = Earlier::load(WITHOUT_PAGES)?;
     let link = fixture.store.records.iter();
     let mut link = link.filter(|r| r.namespace == "reactor.link" && r.value.is_some());
     let link = link.next().context("no link")?.key.clone();
@@ -553,7 +575,7 @@ async fn two_processes(earlier: &str) -> Result<()> {
 
 #[tokio::test]
 async fn a_damaged_document_does_not_stop_the_others() -> Result<()> {
-    let mut fixture: Earlier = serde_json::from_str(EARLIER)?;
+    let mut fixture = Earlier::load(EARLIER)?;
     let damaged = fixture.keys["a"].storage_key();
     for record in &mut fixture.store.records {
         if record.namespace == "reactor.head" && record.key == damaged {

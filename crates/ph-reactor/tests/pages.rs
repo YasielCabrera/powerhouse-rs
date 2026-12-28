@@ -1135,3 +1135,34 @@ async fn a_page_ends_before_it_weighs_too_much() -> Result<()> {
     assert_eq!(found, all);
     Ok(())
 }
+
+/// Other documents that a document names are not below it.
+#[tokio::test]
+async fn a_search_below_a_parent_finds_its_children_only() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let parent = create(&r, FILE, "Parent").await?;
+    let mut ids = vec![];
+    for kind in ["reference", "child", CHILD] {
+        let target = create(&r, FILE, kind).await?.document_id;
+        let link = Relationship::new(&parent, &target, kind);
+        send(&r, &parent, vec![link.action("ADD_RELATIONSHIP")]).await?;
+        ids.push(target);
+    }
+    let filter = Filter {
+        parent_id: Some(parent.document_id.clone()),
+        ..Filter::default()
+    };
+    let window = Window {
+        offset: 0,
+        limit: 10,
+        visible: &|_| true,
+    };
+    let view = r.local();
+    let (page, next) = view.find_page(&filter, &window).await?;
+    let page: Vec<_> = page.into_iter().map(|doc| doc.header.id).collect();
+    assert_eq!((page.as_slice(), next), (&ids[1..], None));
+    let found = view.find(&filter).await?.into_iter();
+    let found: BTreeSet<_> = found.map(|doc| doc.header.id).collect();
+    assert_eq!(found, ids[1..].iter().cloned().collect());
+    Ok(())
+}

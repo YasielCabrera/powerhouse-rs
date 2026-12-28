@@ -191,10 +191,17 @@ impl Service {
             }
             "find" => {
                 self.consistent(&a[4]).await?;
-                let (view, filter) = (self.view(&a[1])?, search(&a[0], &a[1])?);
+                let (view, mut filter) = (self.view(&a[1])?, search(&a[0], &a[1])?);
+                // TypeScript also takes an empty text for none.
+                filter.parent_id = filter.parent_id.filter(|id| !id.is_empty());
+                filter.document_type = filter.document_type.filter(|kind| !kind.is_empty());
                 if let Some(ids) = self.named(&view, &filter, &a[0]).await? {
                     return Ok(Some(self.listed(call, &view, &filter, ids).await?));
                 }
+                ensure!(
+                    filter.parent_id.is_some() || filter.document_type.is_some(),
+                    "No search criteria provided"
+                );
                 let range = range(&a[2])?;
                 let (docs, next) = view.find_page(&filter, &window(&range)).await?;
                 let docs = docs.iter().map(|d| d.as_ph_document()).collect();

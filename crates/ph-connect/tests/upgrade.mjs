@@ -177,7 +177,14 @@ const ready = (page) =>
 const contents = (page) =>
   page.evaluate(async () => {
     const { read } = ph.reactorClient;
-    const documents = (await read.find({})).results;
+    const documents = [];
+    for (const type of [
+      "powerhouse/document-drive",
+      "powerhouse/reactor-drive",
+      "lab/sprint",
+      "lab/board",
+    ])
+      documents.push(...(await read.find({ type })).results);
     const result = {};
     for (const { header, state } of documents) {
       const rows = (await read.getOperations(header.id)).results;

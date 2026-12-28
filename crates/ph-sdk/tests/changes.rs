@@ -1,7 +1,7 @@
 //! What a change costs with many subscribers.
 use anyhow::{Context, Result};
 use futures::StreamExt;
-use ph_sdk::{Action, ChangeSearch, Client, GLOBAL, Reactor};
+use ph_sdk::{Action, ChangeSearch, Client, GLOBAL, Reactor, Relationship};
 use ph_store::MemoryStore;
 use serde_json::json;
 use std::sync::{Arc, atomic::Ordering::SeqCst};
@@ -51,5 +51,28 @@ async fn a_subscriber_that_falls_behind_learns_that_it_missed_changes() -> Resul
         "{error}"
     );
     assert!(feed.next().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_changes_below_a_parent_are_those_of_its_children() -> Result<()> {
+    let client = Client::new(Reactor::memory(ph_examples::registry()?)?);
+    let parent = client.create_named("lab/sprint", "Parent").await?.key();
+    let mentioned = client.create_named("lab/sprint", "Mentioned").await?.key();
+    let child = client.create_named("lab/sprint", "Child").await?.key();
+    for (target, kind) in [(&mentioned, "reference"), (&child, "child")] {
+        let edge = Relationship::new(&parent, &target.document_id, kind);
+        client.link(&edge).await?;
+    }
+    let mut feed = client.changes(ChangeSearch {
+        parent_id: Some(parent.document_id.clone()),
+        ..ChangeSearch::default()
+    });
+    for key in [&mentioned, &child] {
+        let edit = Action::new("SET_GOAL", json!({"goal":"Ship"}));
+        client.apply(key, edit).await?;
+    }
+    let change = feed.next().await.context("the feed ended")??;
+    assert_eq!(change.documents[0].key(), child);
     Ok(())
 }
