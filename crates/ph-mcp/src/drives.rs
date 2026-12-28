@@ -1,19 +1,11 @@
-//! The tools that manage drives. Each one needs an administrator.
-use crate::{Remotes, ToolError, actions::new_document, not_a_drive, read, target};
+//! The tools that manage drives.
+use crate::{Remotes, ToolError, actions::new_document, missing, not_a_drive, target};
 use anyhow::{Result, ensure};
 use ph_api::{RequestContext, is_drive};
 use ph_sdk::{Creation, GLOBAL, LOCAL, seed::SharingType, system_models::DRIVE};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-
-fn administrator(ctx: &RequestContext, what: &str) -> Result<()> {
-    ensure!(
-        ctx.is_admin()?,
-        ToolError::forbidden(format!("Forbidden: only an administrator may {what}"))
-    );
-    Ok(())
-}
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -60,7 +52,6 @@ fn agreed<const N: usize>(field: &str, values: [Option<String>; N]) -> Result<Op
 }
 
 pub(crate) async fn add(ctx: &RequestContext, args: Value) -> Result<Value> {
-    administrator(ctx, "create drives")?;
     let input: AddDrive =
         serde_json::from_value(args).map_err(|e| ToolError::invalid(e.to_string()))?;
     let older = input.drive_input.unwrap_or_default();
@@ -100,8 +91,21 @@ pub(crate) async fn add(ctx: &RequestContext, args: Value) -> Result<Value> {
 }
 
 pub(crate) async fn delete(ctx: &RequestContext, args: &Value) -> Result<Value> {
-    administrator(ctx, "delete drives")?;
-    let drive = read(ctx, &target(args)?).await?;
+    let key = target(args)?;
+    let forbidden = || {
+        let message = format!("Forbidden: you may not write to {}", key.document_id);
+        ToolError::forbidden(message)
+    };
+    let drive = match ctx.require(&key).await {
+        Ok(drive) => drive,
+        // Everybody else cannot tell a missing drive from a hidden one.
+        Err(error) if missing(&error) && !ctx.is_admin()? => return Err(forbidden().into()),
+        Err(error) => return Err(error),
+    };
+    ensure!(
+        ctx.can_change(&drive.header.id, "DELETE_DOCUMENT"),
+        forbidden()
+    );
     if !is_drive(&drive.header.document_type) {
         let mut error = not_a_drive(&drive);
         error.message += "; use deleteDocument";
@@ -117,7 +121,10 @@ pub(crate) async fn connect(
     remotes: &Remotes,
     args: &Value,
 ) -> Result<Value> {
-    administrator(ctx, "connect remote drives")?;
+    ensure!(
+        ctx.is_admin()?,
+        ToolError::forbidden("Forbidden: only an administrator may connect remote drives")
+    );
     ensure!(
         remotes.local || ctx.is_operator()?,
         ToolError::forbidden(

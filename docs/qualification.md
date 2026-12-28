@@ -76,12 +76,10 @@ The [differences from TypeScript](differences.md) are on a page of their own, wi
 These differences are on purpose too:
 
 - The [tools for workflows](operations.md#mcp-tools-for-workflows) belong to `/mcp` here, and to the assistant of Connect in TypeScript. They have no `switchboard` argument or field, because the client already chose the server. `getConnectors` finds words in any order and does not forgive typos. `checkConnection` counts as a tool that writes. A connection of the settings has a status, but no list of missing values.
-- Only an administrator can use `addDrive` and `deleteDrive`. TypeScript asks for the permission to create a document or to write to the drive.
 - `addDrive` creates a `powerhouse/reactor-drive`, and TypeScript a `powerhouse/document-drive`. `getDrives` of Rust lists both types.
 - Rust offers `addRemoteDrive` with the [address rules of peers](operations.md#mcp-tools). A TypeScript server leaves it out unless its host lists the allowed addresses.
 - `addRemoteDrive` refuses a link to a drive that the server already has. TypeScript connects it, and then sends its own operations to that address too.
 - `getDrives` and `getDocuments` stop at 500 rows in both. Rust then adds a `note` that says so.
-- When a drive cannot file a new document, `createDocument` of TypeScript deletes the document again. Rust keeps it and names it in the error.
 - The instructions of the server describe the tools that Rust has.
 - `/mcp` takes one message in each request. A list of messages, which TypeScript answers, gets status 400. So does an answer of the client, because the server never asks it something.
 - The [tools that write](operations.md#mcp-tools) are off by default on a network address, and a refusal has a hint.

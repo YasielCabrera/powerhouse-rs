@@ -45,6 +45,7 @@ serde_json_path = "0.7"
 async-trait.workspace = true
 futures.workspace = true
 ph-examples={path="../ph-examples"}
+ph-identity = { path = "../ph-identity" }
 ph-reactor = { path = "../ph-reactor" }
 reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 tempfile.workspace=true

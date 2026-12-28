@@ -113,7 +113,7 @@ fn catalog(options: &Options, remotes: bool, workflows: bool) -> Vec<Tool> {
         let icon = json!({"type":["string","null"]});
         list.push(tool(
             "addDrive",
-            "Create a drive. Pass its name and, optionally, an icon and the ID of its preferred editor. The older driveInput object is still accepted. Needs an administrator.",
+            "Create a drive. Pass its name and, optionally, an icon and the ID of its preferred editor. The older driveInput object is still accepted.",
             json!({"name":s,"icon":icon,"preferredEditor":s,"driveInput":{"type":"object","description":"Older form. Prefer the fields at the top level."}}),
             &[],
             true,
@@ -137,7 +137,7 @@ fn catalog(options: &Options, remotes: bool, workflows: bool) -> Vec<Tool> {
             ));
             list.push(tool(
                 "deleteDrive",
-                "Delete a drive, passed as documentId. Its documents are retained. Needs an administrator.",
+                "Delete a drive, passed as documentId. Its documents are retained.",
                 json!({"documentId":s,"driveId":s,"id":s}),
                 &[],
                 true,
@@ -217,14 +217,17 @@ pub(crate) fn refused(
     key: &DocumentKey,
     error: anyhow::Error,
 ) -> anyhow::Error {
-    let hidden = [Fault::DOCUMENT_NOT_FOUND, Fault::DOCUMENT_PURGED];
     match ctx.is_admin() {
-        Ok(false) if hidden.iter().any(|fault| fault.caused(&error)) => {
+        Ok(false) if missing(&error) => {
             let message = format!("Forbidden: you may not read {}", key.document_id);
             ToolError::forbidden(message).into()
         }
         _ => error,
     }
+}
+pub(crate) fn missing(error: &anyhow::Error) -> bool {
+    let missing = [Fault::DOCUMENT_NOT_FOUND, Fault::DOCUMENT_PURGED];
+    missing.iter().any(|fault| fault.caused(error))
 }
 pub(crate) fn not_a_drive(doc: &Document) -> ToolError {
     let header = &doc.header;
