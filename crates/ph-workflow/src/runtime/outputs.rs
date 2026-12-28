@@ -14,6 +14,8 @@ use std::{
 };
 
 const DEPTH: usize = 6;
+/// The most fields that one schema gives. A type can contain itself many times.
+const FIELDS: usize = 2000;
 /// What the core blocks give, as TypeScript describes it.
 static CORE: LazyLock<Value> = LazyLock::new(|| {
     let text = include_str!("../../schema/core-outputs.json");
@@ -119,15 +121,25 @@ fn fields_from(schema: &str, roots: &[String]) -> Vec<Value> {
     let types: Vec<_> = types.collect();
     let mut roots = roots.iter();
     let root = roots.find_map(|root| types.iter().find(|(name, _)| plain(name) == *root));
-    root.map_or_else(Vec::new, |(name, _)| fields_of(&types, name, 0))
+    let mut left = FIELDS;
+    root.map_or_else(Vec::new, |(name, _)| fields_of(&types, name, 0, &mut left))
 }
 /// The name of a field, its type and its description.
 type Field = (String, Type, Option<String>);
-fn fields_of(types: &[(String, Vec<Field>)], name: &str, depth: usize) -> Vec<Value> {
+/// `left` is the number of fields that still fit. All fields of a type come
+/// before those inside them.
+fn fields_of(
+    types: &[(String, Vec<Field>)],
+    name: &str,
+    depth: usize,
+    left: &mut usize,
+) -> Vec<Value> {
     let found = types.iter().rfind(|(known, _)| known == name);
     let Some((_, fields)) = found.filter(|_| depth <= DEPTH) else {
         return vec![];
     };
+    let fields = &fields[..fields.len().min(*left)];
+    *left -= fields.len();
     let nodes = fields.iter().map(|(name, ty, description)| {
         let mut node = json!({"name":name,"type":ty.to_string()});
         if let Some(text) = description {
@@ -140,7 +152,7 @@ fn fields_of(types: &[(String, Vec<Field>)], name: &str, depth: usize) -> Vec<Va
                 BaseType::List(item) => inner = &item.base,
             }
         };
-        let children = fields_of(types, inner, depth + 1);
+        let children = fields_of(types, inner, depth + 1, left);
         if !children.is_empty() {
             node["children"] = json!(children);
         }
@@ -363,4 +375,20 @@ fn a_block_shows_the_output_that_its_author_wrote() {
             assert_eq!(core(name)["source"] == "static", name != "manual", "{name}");
         }
     }
+}
+
+#[test]
+fn a_type_that_contains_itself_gives_a_limited_number_of_fields() {
+    fn count(nodes: &[Value]) -> usize {
+        let inner = nodes.iter().filter_map(|node| node["children"].as_array());
+        nodes.len() + inner.map(|nodes| count(nodes)).sum::<usize>()
+    }
+    let fields: String = (0..10).map(|n| format!("f{n}: TreeState ")).collect();
+    let nodes = state_fields(&format!("type TreeState {{ {fields} }}"), "Tree");
+    assert_eq!(count(&nodes), FIELDS);
+    let names: Vec<_> = nodes
+        .iter()
+        .filter_map(|node| node["name"].as_str())
+        .collect();
+    assert_eq!(names.join(" "), "f0 f1 f2 f3 f4 f5 f6 f7 f8 f9");
 }
