@@ -1,7 +1,10 @@
 use crate::directory::{Directory, Enrollment};
 use crate::{
-    Claims, IdentityError, Result, TokenRules, bearer::Account, key::store::LockedFile,
-    stored::Stored, verify_bearer, verify_credential,
+    Claims, IdentityError, Result, TokenRules,
+    bearer::Account,
+    key::store::{LockedFile, Version},
+    stored::Stored,
+    verify_bearer, verify_credential,
 };
 use ph_store::Store;
 use serde::{Deserialize, Serialize};
@@ -65,6 +68,16 @@ impl Registry {
     pub(crate) fn is_empty(&self) -> bool {
         self.grants.is_empty() && self.directory.empty()
     }
+    /// The bytes that the issued credentials can use if this registry is in a
+    /// file. A new grant removes none of them, so a part stays free for grants.
+    pub(crate) fn space(&mut self) -> Result<usize> {
+        const FOR_GRANTS: usize = 64 * 1024;
+        let records = std::mem::take(&mut self.directory.records);
+        let others = serde_json::to_vec(&Snapshot::from_registry(self));
+        self.directory.records = records;
+        let others = others.map_err(|_| IdentityError::Unavailable)?.len();
+        Ok((MAX_REGISTRY_BYTES as usize).saturating_sub(others + FOR_GRANTS))
+    }
     /// Read the content of a registry file.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
         serde_json::from_slice::<Snapshot>(bytes)
@@ -118,7 +131,13 @@ impl Snapshot {
 }
 
 /// A parsed registry with the exact bytes that it was parsed from.
-struct Parsed(Zeroizing<Vec<u8>>, Registry);
+#[derive(Default)]
+struct Parsed {
+    /// The file that had these bytes, if a look at it can tell a change.
+    version: Option<Version>,
+    bytes: Zeroizing<Vec<u8>>,
+    registry: Registry,
+}
 
 enum Storage {
     Memory(Mutex<Registry>),
@@ -127,9 +146,11 @@ enum Storage {
 }
 
 /// Local authority over which accounts a key may represent. Each disk-backed
-/// check rereads the current registry, including revocations by another process.
-/// It parses the file again only when the bytes differ from the last read. The
-/// time and size of a file cannot tell this: two changes can share both.
+/// check sees the current registry, including revocations by another process.
+/// It opens the file and reads it only if it is another file than at the last
+/// read, or has another size or time. Two changes within a short time can share
+/// all of these, so for a moment after a change each check reads the file. It
+/// parses the file again only when the bytes differ.
 /// Missing or malformed authority data never grants access.
 ///
 /// A registry in a store is read into memory. Call [`Self::refresh`] before the
@@ -241,24 +262,39 @@ impl Credentials {
                 let file = LockedFile::acquire(path)?;
                 // Taken out, so that a failure below leaves nothing behind.
                 let last = parsed.lock().unwrap_or_else(PoisonError::into_inner).take();
-                let mut current = match (file.read(MAX_REGISTRY_BYTES)?, last) {
-                    (Some(bytes), Some(last)) if bytes == last.0 => last,
-                    (Some(bytes), _) => {
-                        let registry = Registry::parse(&bytes)?;
-                        Parsed(bytes, registry)
+                let mut current = match (file.find()?, last) {
+                    (Some(found), Some(last))
+                        if found.version.is_some() && found.version == last.version =>
+                    {
+                        last
                     }
-                    (None, _) if write => Parsed(Zeroizing::default(), Registry::default()),
+                    (Some(found), last) => {
+                        let version = found.version;
+                        let bytes = found.read(MAX_REGISTRY_BYTES)?;
+                        match last {
+                            Some(last) if last.bytes == bytes => Parsed { version, ..last },
+                            _ => Parsed {
+                                version,
+                                registry: Registry::parse(&bytes)?,
+                                bytes,
+                            },
+                        }
+                    }
+                    (None, _) if write => Parsed::default(),
                     (None, _) => return Err(IdentityError::Unavailable),
                 };
-                let result = f(&mut current.1);
+                let result = f(&mut current.registry);
                 if write {
-                    let bytes = serde_json::to_vec(&Snapshot::from_registry(&current.1))
+                    let bytes = serde_json::to_vec(&Snapshot::from_registry(&current.registry))
                         .map_err(|_| IdentityError::Unavailable)?;
-                    if bytes.len() as u64 > MAX_REGISTRY_BYTES {
-                        return Err(IdentityError::Unavailable);
+                    if bytes != *current.bytes {
+                        if bytes.len() as u64 > MAX_REGISTRY_BYTES {
+                            return Err(IdentityError::Unavailable);
+                        }
+                        file.write(&bytes)?;
+                        current.bytes = Zeroizing::new(bytes);
+                        current.version = None;
                     }
-                    file.write(&bytes)?;
-                    current.0 = Zeroizing::new(bytes);
                 }
                 *parsed.lock().unwrap_or_else(PoisonError::into_inner) = Some(current);
                 Ok(result)
@@ -486,5 +522,60 @@ impl IssuedCredentials {
             .contains(&(&claims).into())
             .then_some(claims)
             .ok_or(IdentityError::NotAdmitted)
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+    use std::{thread::sleep, time::Duration};
+
+    #[test]
+    fn checks_do_not_read_a_file_that_nobody_changed() {
+        const NOW: i64 = 1_800_000_000;
+        let folder = tempfile::tempdir().unwrap();
+        let [server, other] =
+            [(); 2].map(|()| Credentials::open_or_create(folder.path().join("a.json")).unwrap());
+        let [ada, eve] = ["0x1", "0x2"].map(|address| Claims {
+            address: format!("{address:0<42}"),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            app_key: crate::AppKey::generate().did().into(),
+            expires_at: None,
+        });
+        let is_admitted = |claims: &Claims| server.is_authorized(claims, NOW).unwrap();
+        server.grant(&ada, None).unwrap();
+        let Storage::Disk(_, parsed) = server.0.as_ref() else {
+            panic!("the registry must be in a file");
+        };
+        // Right after a change each check reads the file.
+        let knows_the_version = (0..600).any(|_| {
+            assert!(is_admitted(&ada));
+            let known = parsed.lock().unwrap().as_ref().unwrap().version.is_some();
+            if !known {
+                sleep(Duration::from_millis(100));
+            }
+            known
+        });
+        assert!(
+            knows_the_version,
+            "the file system of the temporary folder does not tell when a file changed"
+        );
+        // This account is only in memory, so a read would forget it.
+        let mut memory = parsed.lock().unwrap();
+        let grants = &mut memory.as_mut().unwrap().registry.grants;
+        grants.insert((&eve).into(), None);
+        drop(memory);
+        for _ in 0..1000 {
+            assert!(is_admitted(&eve));
+        }
+        assert!(other.revoke(&ada).unwrap());
+        assert!(!is_admitted(&ada));
+        assert!(!is_admitted(&eve));
+        // Two changes in the same moment.
+        other.grant(&ada, None).unwrap();
+        assert!(is_admitted(&ada));
+        assert!(other.revoke(&ada).unwrap());
+        assert!(!is_admitted(&ada));
     }
 }

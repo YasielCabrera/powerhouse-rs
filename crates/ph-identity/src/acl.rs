@@ -30,9 +30,10 @@ use windows_sys::{
             TokenUser,
         },
         Storage::FileSystem::{
-            CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, GetVolumeInformationByHandleW, OPEN_ALWAYS, READ_CONTROL,
+            CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_READ_DATA,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileIdInfo,
+            GetFileInformationByHandleEx, GetVolumeInformationByHandleW, OPEN_ALWAYS, READ_CONTROL,
         },
         System::{
             SystemServices::{
@@ -326,6 +327,56 @@ pub fn stores_lists(file: &File) -> bool {
         );
     }
     flags & FILE_PERSISTENT_ACLS != 0
+}
+
+/// Ask for one kind of information about a file.
+///
+/// # Safety
+/// `T` must be the structure that Windows writes for `kind`.
+unsafe fn information<T: Default>(file: &File, kind: FILE_INFO_BY_HANDLE_CLASS) -> Result<T> {
+    let mut value = T::default();
+    // SAFETY: the handle is open, and the buffer is a whole `T`.
+    unsafe {
+        check(GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            kind,
+            (&raw mut value).cast(),
+            size_of::<T>() as u32,
+        ))?;
+    }
+    Ok(value)
+}
+/// What tells one state of a file from another, and the second of its last
+/// change. None if the file system does not say it: FAT can give a new file the
+/// number of an old one, and it has no time for a change.
+pub fn version(file: &File) -> Option<([u64; 7], i64)> {
+    // From 1601 to 1970, in the units of Windows.
+    const EPOCH: i64 = 116_444_736_000_000_000;
+    const SECOND: i64 = 10_000_000;
+    if !stores_lists(file) {
+        return None;
+    }
+    // SAFETY: these are the structures of the two kinds.
+    let (id, basic) = unsafe {
+        (
+            information::<FILE_ID_INFO>(file, FileIdInfo).ok()?,
+            information::<FILE_BASIC_INFO>(file, FileBasicInfo).ok()?,
+        )
+    };
+    if basic.ChangeTime <= 0 {
+        return None;
+    }
+    let number = u128::from_le_bytes(id.FileId.Identifier);
+    let version = [
+        id.VolumeSerialNumber,
+        number as u64,
+        (number >> 64) as u64,
+        file.metadata().ok()?.len(),
+        basic.CreationTime as u64,
+        basic.LastWriteTime as u64,
+        basic.ChangeTime as u64,
+    ];
+    Some((version, (basic.ChangeTime - EPOCH) / SECOND))
 }
 
 /// Who can read a folder and what is in it.

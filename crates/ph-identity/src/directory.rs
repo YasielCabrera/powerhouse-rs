@@ -12,6 +12,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+mod issued;
+#[cfg(all(test, feature = "wallet", not(target_arch = "wasm32")))]
+mod tests;
+use issued::Issued;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Enrollment {
@@ -77,7 +82,7 @@ pub struct ProfileUpdate {
 #[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Directory {
-    pub(crate) records: BTreeMap<String, RenownRecord>,
+    pub(crate) records: Issued,
     pub(crate) users: BTreeMap<String, UserProfile>,
     // Signed profile updates cannot roll a profile back to an older value
     // even while their ten-minute signature window remains open.
@@ -88,21 +93,14 @@ impl Directory {
         self.records.is_empty() && self.users.is_empty() && self.signed.is_empty()
     }
     pub(crate) fn admits(&self, claims: &Claims, now: i64) -> bool {
-        self.records.values().any(|r| {
+        self.records.of(&claims.address).any(|r| {
             !r.revoked
                 && r.claims.same_binding(claims)
                 && verify_credential(&r.credential, now).is_ok_and(|c| claims.same_binding(&c))
         })
     }
     pub(crate) fn invalidate(&mut self, matches: impl Fn(&Claims) -> bool) -> usize {
-        let mut count = 0;
-        for record in self.records.values_mut() {
-            if !record.revoked && matches(&record.claims) {
-                record.revoked = true;
-                count += 1;
-            }
-        }
-        count
+        self.records.revoke(|_, claims| matches(claims))
     }
 }
 
@@ -172,6 +170,11 @@ impl Credentials {
 
     /// A repeated mutation returns its original id. A revocation is terminal
     /// for the credential id, including across server restarts.
+    ///
+    /// This also removes ended credentials that nobody needs. An account with
+    /// too many others gets [`IdentityError::TooManyCredentials`], and all of
+    /// them stay valid. A registry in a file has a limited size, so it can also
+    /// be [`IdentityError::DirectoryFull`].
     pub fn issue(&self, credential: Value, now_seconds: i64) -> Result<String> {
         let policy = self.policy()?;
         if credential.to_string().len() > 16 * 1024 {
@@ -193,9 +196,9 @@ impl Credentials {
         {
             return Err(IdentityError::Proof);
         }
+        let is_file = self.blocks();
         self.edit(move |registry| {
-            let records = &mut registry.directory.records;
-            if let Some(r) = records.get(&id) {
+            if let Some(r) = registry.directory.records.get(&id) {
                 return if r.credential == credential && !r.revoked {
                     Ok(r.document_id.clone())
                 } else {
@@ -203,15 +206,15 @@ impl Credentials {
                 };
             }
             let document_id = Uuid::new_v4().to_string();
-            records.insert(
-                id,
-                RenownRecord {
-                    document_id: document_id.clone(),
-                    credential,
-                    revoked: false,
-                    claims,
-                },
-            );
+            let record = RenownRecord {
+                document_id: document_id.clone(),
+                credential,
+                revoked: false,
+                claims,
+            };
+            let space = is_file.then(|| registry.space()).transpose()?;
+            let records = &mut registry.directory.records;
+            records.issue(id, record, space, now_seconds)?;
             Ok(document_id)
         })?
     }
@@ -226,10 +229,9 @@ impl Credentials {
             registry
                 .directory
                 .records
-                .values()
+                .of(account)
                 .filter(|r| {
-                    r.claims.address.eq_ignore_ascii_case(account)
-                        && r.claims.app_key == key
+                    r.claims.app_key == key
                         && r.claims.chain_id == policy.chain_id
                         && (revoked || (!r.revoked && policy.accepts(&r.claims)))
                 })
@@ -238,7 +240,9 @@ impl Credentials {
         })
     }
     /// The original wallet proof remains valid evidence for deterministic
-    /// replay after a revocation. It can no longer open an HTTP session.
+    /// replay after a revocation. It can no longer open an HTTP session. The
+    /// last credential of a key stays for this after its end, while there is
+    /// space for it.
     pub fn issued_action(&self, action: &Value) -> Result<Claims> {
         let c = Claims::ordinary(action)?;
         let records = self.records(&c.address, &c.app_key, true)?;
@@ -264,12 +268,7 @@ impl Credentials {
             auth.verify(registry, policy, &r.claims.address, now_ms, |t| {
                 format!("Revoke Renown credential {id} at {t}")
             })?;
-            let r = registry
-                .directory
-                .records
-                .get_mut(id)
-                .ok_or(IdentityError::NotAdmitted)?;
-            r.revoked = true;
+            registry.directory.records.revoke(|other, _| other == id);
             Ok(true)
         })?
     }
@@ -313,6 +312,7 @@ impl Credentials {
         let now = DateTime::<Utc>::from_timestamp_millis(now_ms)
             .ok_or(IdentityError::Time)?
             .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let is_file = self.blocks();
         self.edit(|registry| {
             let at = auth.verify(registry, policy, &account, now_ms, |t| {
                 format!("Update Renown profile {account} {hash} at {t}")
@@ -343,7 +343,14 @@ impl Credentials {
             if update.user_image.is_some() {
                 profile.user_image = update.user_image
             }
-            Ok(profile.document_id.clone())
+            let document_id = profile.document_id.clone();
+            if is_file {
+                // Without enough space, the file refuses the change.
+                let space = registry.space()?;
+                let records = &mut registry.directory.records;
+                records.make_room(None, 0, space, now_ms / 1000);
+            }
+            Ok(document_id)
         })?
     }
 }
