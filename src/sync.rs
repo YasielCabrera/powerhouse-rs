@@ -102,6 +102,7 @@ impl Peer {
         let config = Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
+            .max_idle_age(Duration::from_secs(4))
             .timeout_global(Some(Duration::from_secs(10)))
             .build();
         Ok(Self {
