@@ -586,10 +586,31 @@ export class ReactorHost {
     if (localDrives?.length && !(await this.typescript.offered()))
       await instance.seedLocalDrives(JSON.stringify(localDrives));
   }
+  // The files of erased documents go too, unless another document uses them.
+  // Erasures that arrive before the search begins need no other one.
+  cleanFiles() {
+    this.cleaning ??= this.track(this.removeErased());
+  }
+  async removeErased() {
+    const { instance, journal } = this;
+    try {
+      const removed = await journal.removeFiles(async () => {
+        this.cleaning = undefined;
+        return JSON.parse(await instance.erasedFiles());
+      });
+      if (removed.length) await instance.forgetErased(JSON.stringify(removed));
+    } catch (error) {
+      this.cleaning = undefined;
+      console.warn("The files of an erased document stay until later", error);
+    }
+  }
   watch(instance) {
+    // Also what the last worker left.
+    this.cleanFiles();
     instance.listen((raw) => {
       if (this.closed || this.updating || instance !== this.instance) return;
       const event = JSON.parse(raw);
+      if (["PURGED", "RESYNC"].includes(event.type)) this.cleanFiles();
       this.listings.update(event);
       if (event.type === "CREATED") this.arrived(event.key);
       if (event.type !== "JOB")

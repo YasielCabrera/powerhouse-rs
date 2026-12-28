@@ -527,9 +527,7 @@ impl SyncManager {
                 || key.branch != "main"
                 || action.input["documentType"] != row.context.document_type
                 || ph_reactor::validate_marker(&key.document_id, &row.operation).is_err()
-                || !action
-                    .signer_key()
-                    .is_some_and(|s| self.purge_authorities.contains(s))
+                || !(self.follows(state) || self.is_authority(action))
             {
                 self.refuse_marker(state, &key.document_id, &row.operation.id);
                 seen.signatures += 1;
@@ -928,17 +926,7 @@ impl SyncManager {
     ) -> Result<()> {
         let id = &marker.context.document_id;
         let already = self.reactor.store().is_purged(id).await?;
-        let accepted = self
-            .reactor
-            .accept_marker(
-                id,
-                &marker.operation,
-                &state.storage_key(),
-                &state.drive,
-                &self.purge_authorities,
-            )
-            .await;
-        if let Err(error) = accepted {
+        if let Err(error) = self.accept_marker(state, marker).await {
             if temporary(&error) {
                 return Err(error);
             }

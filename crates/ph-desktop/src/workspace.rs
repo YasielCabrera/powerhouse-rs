@@ -336,10 +336,17 @@ impl Workspace {
             }
         }
     }
-    async fn read(runtime: &Runtime) -> Result<(SyncManager, Service, Preferences, u64)> {
-        let sync = SyncManager::new(runtime.reactor().clone());
-        sync.recover().await?;
+    /// The servers of this app decide about the documents that they share, so
+    /// their erasures count here, and the files go too.
+    fn services(runtime: &Runtime) -> Result<(SyncManager, Service)> {
         let attachments = runtime.attachment_cache()?;
+        attachments.follow_erasures();
+        let sync = SyncManager::new(runtime.reactor().clone()).follow_erasures();
+        Ok((sync, attachments))
+    }
+    async fn read(runtime: &Runtime) -> Result<(SyncManager, Service, Preferences, u64)> {
+        let (sync, attachments) = Self::services(runtime)?;
+        sync.recover().await?;
         let record = runtime.store().get(UI, "active").await?;
         let mut prefs: Preferences = record
             .value
@@ -587,6 +594,8 @@ impl Workspace {
                 .await?;
             result.insert(peer.id.clone(), progress);
         }
+        // Only the files of erased documents.
+        self.attachments.remove_unused().await?;
         Ok(result)
     }
     /// Apply a command and wait for its end, also if it needs the network. A
@@ -1014,8 +1023,7 @@ impl Workspace {
     }
     /// The runtime has another session.
     fn follow_runtime(&mut self) -> Result<()> {
-        self.sync = SyncManager::new(self.runtime.reactor().clone());
-        self.attachments = self.runtime.attachment_cache()?;
+        (self.sync, self.attachments) = Self::services(&self.runtime)?;
         Ok(())
     }
     /// Whether this is a newer credential of the same account.

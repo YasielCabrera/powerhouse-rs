@@ -371,6 +371,17 @@ On a site with [accounts](#bind-an-account-and-trusted-peers), a sign-in opens a
 
 For any other refusal, such as an address without a drive, Connect shows the reason and the drive is not added. A server that does not answer within 5 seconds does not hold up the user: the drive is added, and its documents arrive when the server is back. A drive that a server refuses later has the sync state `error`, and Connect shows its sign-in page for it.
 
+### When a server erases a document
+
+**The browser follows the erasure of a server**, also one from a time when the browser was offline or closed. At the next exchange the document goes from the store of the browser, with its history, its views, its entry in the search and its rows in the tables of processors. The browser keeps only a mark, so that the document cannot come back.
+
+- **An open document closes in every tab**, and Connect says that it has been erased. The same happens with an open drive.
+- **An edit that no server has yet is lost.** This is also the behavior of TypeScript.
+- **The attached files of the document go too**, unless another document in this browser uses them. If the worker ends before that, the next one removes them.
+- **Only a server that shares the document can erase it here.** The document must be below the drive of that remote, or have been exchanged with it. The worker refuses every other erasure, and the inspector lists it as the dead letter `MARKER_REFUSED`. If two servers share a document, the erasure of one of them is enough. On a site that asks for accounts, the server also needs a key with an account.
+
+The browser does not ask the user first. Permit only [servers](#permit-other-servers) that may decide about their documents.
+
 ## Bind an account and trusted peers
 
 A worker with a Renown session can use the same application signing key for the page and Reactor. In the project's public settings, merge the `renown` entry into `connect` and place `rustRenown` at the top level. Keep the placeholder literal. The authority and peers can also use explicit HTTPS origins.

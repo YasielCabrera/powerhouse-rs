@@ -17,6 +17,7 @@ anyhow.workspace = true
 serde_json.workspace = true
 ph-sdk = { path = "../ph-sdk" }
 ph-reactor = { path = "../ph-reactor" }
+ph-store = { path = "../ph-store" }
 ph-wire = { path = "../ph-wire" }
 ph-drive = { path = "../ph-drive" }
 ph-inspector = { path = "../ph-inspector" }
@@ -34,7 +35,6 @@ crate-type=["cdylib","rlib"]
 
 [target.'cfg(target_arch="wasm32")'.dependencies]
 serde.workspace = true
-ph-store = { path = "../ph-store" }
 ph-store-browser = { path = "../ph-store-browser" }
 ph-model-js = { path = "../ph-model-js" }
 ph-model = { path = "../ph-model" }
@@ -47,6 +47,5 @@ gloo-timers = { version = "0.3", features = ["futures"] }
 p256.workspace=true
 
 [dev-dependencies]
-ph-store = { path = "../ph-store" }
 ph-examples={path="../ph-examples"}
 tokio = { workspace = true, features = ["rt"] }

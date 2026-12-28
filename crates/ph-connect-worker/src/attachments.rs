@@ -193,10 +193,14 @@ impl Service {
             last_accessed_at_utc: time,
             expires_at_utc: None,
         };
-        Ok(json!(Upload {
+        let upload = json!(Upload {
             hash: digest.clone(),
             reference: reference(&digest)?,
             header
-        }))
+        });
+        drop(pending);
+        // The document that named it before is erased, and its successor comes.
+        self.forget_erased(&[digest]).await?;
+        Ok(upload)
     }
 }

@@ -340,6 +340,36 @@ impl Reactor {
         };
         self.erase(id, &PurgeOptions::default(), Some(record)).await
     }
+    /// Take a marker from a server that shares `drive` with this client. As in
+    /// TypeScript, the server decides who may erase, so any key can have signed
+    /// it, unless this host refuses keys without an account. `known` means that
+    /// the channel carries the document. Otherwise the document must be or have
+    /// been below the drive, or this store does not have it. Then call the same
+    /// methods as after [`Reactor::accept_marker`].
+    pub async fn follow_marker(
+        &self,
+        id: &str,
+        operation: &Operation,
+        channel: &str,
+        drive: &str,
+        known: bool,
+    ) -> Result<PurgeRecord> {
+        validate_marker(id, operation)?;
+        let action = &operation.action;
+        self.check_marker_signer(id, action).await?;
+        if !known {
+            let branches = self.branches().await?;
+            ensure!(
+                self.collections(id, &branches).await?.contains(drive)
+                    || !self.has_document(id, &branches).await?,
+                "UntrustedPurgeAuthorityError: the server does not share this document"
+            );
+        }
+        let signer = action.signer_key().context(Fault::INVALID_SIGNATURE)?;
+        let signer = BTreeSet::from([signer.to_owned()]);
+        self.accept_marker(id, operation, channel, drive, &signer)
+            .await
+    }
     /// Take a marker from a store that the operator moves here. The operator
     /// trusts that store, so no authority is pinned. `drives` are the ones that
     /// listed the document, and their peers receive the marker. `hidden` is the

@@ -4,6 +4,7 @@ pub mod attachments;
 #[cfg(target_arch = "wasm32")]
 mod browser;
 mod drives;
+mod erasures;
 mod inspection;
 mod jobs;
 mod processors;
@@ -14,7 +15,11 @@ use anyhow::{Context, Result, ensure};
 use ph_sdk::{Client, DocumentKey, Filter};
 use ph_sync::SyncManager;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, ops::Range, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u32 = 4;
@@ -90,7 +95,9 @@ struct Call<'a> {
 }
 impl Service {
     pub fn new(client: Client) -> Self {
-        let sync = SyncManager::new(client.reactor().clone());
+        let reactor = client.reactor();
+        reactor.watch_erasures(Arc::new(erasures::Watcher(reactor.store().clone())));
+        let sync = SyncManager::new(reactor.clone()).follow_erasures();
         let analytics = ph_analytics::Analytics::new(client.reactor().clone());
         Self {
             files: Default::default(),

@@ -12,6 +12,7 @@ test("a worker that cannot open its Reactor again gives up the profile", async (
         info: () => JSON.stringify({ models: [] }),
         call: async () => "[]",
         listen() {},
+        erasedFiles: async () => "[]",
         async drain() {},
         free() {},
       };
@@ -39,6 +40,70 @@ test("a worker that cannot open its Reactor again gives up the profile", async (
   assert.equal(closed, 1);
   assert.equal(messages.at(-1).k, "reload");
   assert.equal(messages.at(-1).reason, "storage session poisoned");
+});
+
+test("the files of erased documents go, one search for many erasures", async () => {
+  let listener;
+  let erased = ["left by the last worker"];
+  let searches = 0;
+  const forgotten = [];
+  const WorkerReactor = {
+    async open() {
+      return {
+        info: () => JSON.stringify({ models: [] }),
+        call: async () => "[]",
+        listen: (each) => void (listener = each),
+        erasedFiles: async () => {
+          searches++;
+          return JSON.stringify(erased);
+        },
+        async forgetErased(hashes) {
+          forgotten.push(...JSON.parse(hashes));
+          erased = [];
+        },
+        async drain() {},
+        free() {},
+      };
+    },
+  };
+  const host = new ReactorHost({
+    WorkerReactor,
+    autoSync: false,
+    keyProvider: async () => new Uint8Array(32),
+    storage: { directory: "memory://", lock: false },
+  });
+  const removed = [];
+  await host.start();
+  const { journal } = host;
+  const { removeFiles } = journal;
+  // The files wait for each other. This one ends after all that came before.
+  const settled = () => removeFiles(async () => []);
+  const cleaned = async () => {
+    await settled();
+    await new Promise((resolve) => setTimeout(resolve));
+  };
+  await cleaned();
+  assert.deepEqual(forgotten, ["left by the last worker"]);
+  assert.equal(searches, 1);
+
+  journal.removeFiles = async (find) => {
+    const hashes = await removeFiles(find);
+    removed.push(...hashes);
+    return hashes;
+  };
+  const event = (type) =>
+    listener(JSON.stringify({ type, id: "document", key: {} }));
+  erased = ["one", "two"];
+  for (let i = 0; i < 50; i++) event("PURGED");
+  await cleaned();
+  assert.deepEqual(removed, ["one", "two"]);
+  assert.ok(searches <= 3);
+  // An edit is no reason to search.
+  const before = searches;
+  event("OPERATIONS");
+  await cleaned();
+  assert.equal(searches, before);
+  await host.close();
 });
 
 // A connection with one subscription, over documents that the test changes.

@@ -94,6 +94,7 @@ A peer is another server or client that sends operations.
 | Write as an account without its consent | With `node.requireCredentials`, each signer needs a credential of the account. **This is off by default.** The signature then proves the key, and the account is only what the signer says |
 | Read a document that the filter leaves out | The server applies the permissions of the caller to each page |
 | Erase a document at your server | Only a purge from a key in `authorization.purgeAuthorities`. The list is empty |
+| Erase a document in the browser or the desktop app of a person | A server that the person connects to can do it for the documents that it shares, and for no others. The app does not ask |
 | Send very much at once | `server.limits.maxPushOperations`, and `node.limits` for each job |
 | Make the server load code | No name or address in a document or an operation loads a package |
 

@@ -493,7 +493,7 @@ Who can use the server. See [choose the trust boundary](operations.md#choose-the
 | `authorization.access.cacheEntries` | number | `10000` | Works | The most answers to keep. The oldest one that nobody uses goes first. Must be above the number of accounts that the server checks at the same moment, because it refuses further ones. |
 | `authorization.requireAuthenticatedCaller` | `true` or `false` | `false` | Works | Refuse every request without a valid token. |
 | `authorization.requireAuthenticatedCallerExemptPaths` | list of text |  | Works | Exact paths that need no token then. |
-| `authorization.purgeAuthorities` | list of text |  | Works | The `did:key` of each server whose purge messages this one follows. A purge cannot be undone. |
+| `authorization.purgeAuthorities` | list of text |  | Works | The `did:key` of each server whose purge messages this one follows. A purge cannot be undone. [Apps of people](operations.md#erase-documents) need no such list. |
 | `authorization.policy` | `OPEN`, `ADMIN_ONLY`, `DOCUMENT_PERMISSIONS` | `"OPEN"` | Works | `OPEN` checks nobody, `ADMIN_ONLY` accepts the administrators, and `DOCUMENT_PERMISSIONS` follows the grants of each document. |
 | `authorization.admins` | list of text |  | Works | The addresses of the administrators. |
 | `authorization.protectedByDefault` | `true` or `false` | `true` | Works | Refuse callers without a grant on documents that have no permissions of their own. |

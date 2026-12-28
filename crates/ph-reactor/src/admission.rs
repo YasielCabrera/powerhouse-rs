@@ -329,6 +329,13 @@ impl Reactor {
         anyhow::Error::new(error).context(Fault::INVALID_SIGNATURE)
     }
 
+    /// The same question for the marker of an erasure, which is no edit.
+    pub(crate) async fn check_marker_signer(&self, id: &str, action: &Action) -> Result<()> {
+        let key = DocumentKey::main(id);
+        let mut checks = Checks::default();
+        self.authorize(&key, action, true, &mut checks).await?;
+        Ok(())
+    }
     /// Ask the host whether a key may sign as the account it names. A host that
     /// cannot answer now is not a refusal. Ask it again for a short time, and
     /// then let the caller try again. Nothing is accepted without an answer.

@@ -7,16 +7,21 @@
 //!
 //! A database that goes back to an earlier time knows its earlier names. The
 //! bytes of a removed file therefore stay for `kept_days`.
-use crate::{Error, HEADER, Header, Service, Status, duty::Page, objects::copied};
+use crate::{
+    Error, HEADER, Header, Service, Status,
+    duty::{Due, Page},
+    objects::copied,
+    unused::note_erased,
+};
 use anyhow::{Context, Result};
-use ph_attachment_core::names;
+use ph_attachment_core::named_by;
 use ph_rt::duty::{Budget, Duty, Next};
-use ph_store::Commit;
+use ph_store::{Commit, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -181,22 +186,6 @@ impl Service {
         }
         Ok(result)
     }
-    /// Files that left earlier are part of the erasure too.
-    pub(crate) async fn hurry(&self, batch: &mut Commit, hash: &str) -> Result<()> {
-        let store = self.reactor.store();
-        let mut after = None::<String>;
-        loop {
-            let prefix = format!("{hash}/");
-            let page = store.scan(LEAVING, &prefix, after.as_deref(), 64).await?;
-            for row in &page {
-                batch.put(LEAVING, &row.key, json!(Leaving { until: 0 }));
-            }
-            if page.len() < 64 {
-                return Ok(());
-            }
-            after = page.last().map(|row| row.key.clone());
-        }
-    }
 }
 
 /// Files that no row of the store names. A server that ended in the middle of
@@ -310,40 +299,56 @@ impl Duty for Strays {
     }
 }
 
-/// Tells the service about each document that somebody erases.
-pub(crate) struct Erasures(pub Service);
+/// Files that left earlier are part of the erasure too.
+async fn hurry(store: &dyn Store, batch: &mut Commit, hash: &str) -> Result<()> {
+    let mut after = None::<String>;
+    loop {
+        let prefix = format!("{hash}/");
+        let page = store.scan(LEAVING, &prefix, after.as_deref(), 64).await?;
+        for row in &page {
+            batch.put(LEAVING, &row.key, json!(Leaving { until: 0 }));
+        }
+        if page.len() < 64 {
+            return Ok(());
+        }
+        after = page.last().map(|row| row.key.clone());
+    }
+}
+
+/// Tells the service about each document that somebody erases. The reactor keeps
+/// this, so it does not keep the reactor.
+pub(crate) struct Erasures {
+    store: Arc<dyn Store>,
+    due: Due,
+    erased: Arc<tokio::sync::Notify>,
+}
+impl Erasures {
+    pub fn new(service: &Service) -> Self {
+        Self {
+            store: service.reactor.store().clone(),
+            due: service.due.clone(),
+            erased: service.erased.clone(),
+        }
+    }
+}
 #[async_trait::async_trait]
 impl ph_sdk::reactor::Erasure for Erasures {
     /// The operations are the only ones that know the files of the document,
     /// and they go with this commit.
     async fn erase(&self, id: &str, branches: &[String], batch: &mut Commit) -> Result<()> {
-        let store = self.0.reactor.store();
-        let mut hashes = BTreeSet::new();
-        for branch in branches {
-            let mut after = 0;
-            loop {
-                let page = store.document(id, branch, after, 256).await?;
-                for event in &page {
-                    hashes.extend(names(&event.payload));
-                }
-                if page.len() < 256 {
-                    break;
-                }
-                after = page.last().map_or(after, |event| event.ordinal);
-            }
-        }
-        for hash in &hashes {
-            self.0.hurry(batch, hash).await?;
+        let store = self.store.as_ref();
+        for hash in &named_by(store, id, branches).await? {
+            hurry(store, batch, hash).await?;
             let header = store.get(HEADER, hash).await?.value;
             let available = json!(Status::Available);
             if header.is_some_and(|header| header["status"] == available) {
-                self.0.note_erased(batch, hash).await?;
+                note_erased(store, batch, hash).await?;
             }
         }
         Ok(())
     }
     fn erased(&self) {
-        self.0.due.at_once();
-        self.0.erased.notify_one();
+        self.due.at_once();
+        self.erased.notify_one();
     }
 }

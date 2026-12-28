@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod index;
-pub use index::{Files, UNUSED, Uses, names, records};
+pub use index::{Files, UNUSED, Uses, named_by, names, records, scan_all};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

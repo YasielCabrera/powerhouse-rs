@@ -3,6 +3,7 @@
 //! Acknowledgements are advanced only after durable job completion.
 mod drives;
 mod erasures;
+mod follow;
 mod health;
 pub use health::{Health, connection};
 mod inbox;
@@ -138,6 +139,8 @@ pub struct SyncManager {
     group: Arc<OnceLock<Manifest>>,
     access: Arc<dyn Access>,
     purge_authorities: Arc<BTreeSet<String>>,
+    /// See `follow_erasures`.
+    follows: bool,
     locks: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
     known: Arc<std::sync::Mutex<visible::Memory>>,
     tally: Arc<tally::Tally>,
@@ -180,6 +183,7 @@ impl SyncManager {
             group: Arc::default(),
             access: Arc::new(Open),
             purge_authorities: Arc::default(),
+            follows: false,
             locks: Arc::default(),
             known: Arc::default(),
             tally: Arc::default(),
@@ -231,7 +235,9 @@ impl SyncManager {
     pub fn with_manifest(mut self, manifest: Manifest) -> Result<Self> {
         manifest.check()?;
         ensure!(
-            !manifest.supports("document-purge", 1) || !self.purge_authorities.is_empty(),
+            !manifest.supports("document-purge", 1)
+                || self.follows
+                || !self.purge_authorities.is_empty(),
             "configure trusted purge authorities first"
         );
         self.manifest = Arc::new(manifest);
@@ -360,6 +366,10 @@ impl SyncManager {
     }
     pub async fn recover(&self) -> Result<usize> {
         self.reactor.recover().await?;
+        if self.follows {
+            // An app has no background work that ends an interrupted erasure.
+            self.reactor.finish_purges().await?;
+        }
         self.recover_channels().await
     }
     /// Resume durable inboxes after the embedding host has recovered its

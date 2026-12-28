@@ -1161,6 +1161,18 @@ async fn run(
             document,
             scope,
         } => {
+            // As in Connect, the server decides about the documents that it shares.
+            let sync = sync.follow_erasures();
+            let content = attachments
+                .enabled
+                .then(|| attachments.service(runtime))
+                .transpose()?;
+            // Other servers can share a bucket, and this one does not know what
+            // they use.
+            let own = content.as_ref().filter(|_| attachments.bucket.is_none());
+            if let Some(files) = own {
+                files.follow_erasures();
+            }
             sync.recover().await?;
             let target = Peer {
                 authenticated,
@@ -1196,10 +1208,6 @@ async fn run(
                 scopes: scope,
                 ..target
             };
-            let content = attachments
-                .enabled
-                .then(|| attachments.service(runtime))
-                .transpose()?;
             let session = peer.session(runtime, &sync, content.as_ref())?;
             let result = tokio::select! {
                 result = session.sync(Duration::from_secs(timeout)) => result?,
@@ -1210,6 +1218,9 @@ async fn run(
                     anyhow::bail!("the sync was stopped. Run the command again to go on")
                 }
             };
+            if let Some(files) = own {
+                files.remove_unused().await?;
+            }
             json!({"channel":name,"result":result,"heldByServer":session.held_by_server().await})
         }
         Command::Channels => json!(sync.channels().await?),
