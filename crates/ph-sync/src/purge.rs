@@ -1,6 +1,6 @@
 use crate::{Channel, DeadLetter, Hold, Role, SyncManager, queue::Pointer};
 use anyhow::{Result, ensure};
-use ph_reactor::{Erased, Erasures, Looked};
+use ph_reactor::{DocumentKey, Erased, Erasures, Looked};
 use ph_wire::{DOCUMENT, HoldReason, Refusal};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -113,15 +113,58 @@ impl SyncManager {
             .collect())
     }
 
-    /// Whether the peer did not confirm an erasure, as in `marker_pending`.
-    pub(crate) async fn awaits_marker(&self, ch: &mut Channel) -> Result<bool> {
+    /// Whether the peer did not confirm an erasure after this time, as in
+    /// `marker_pending`.
+    pub(crate) async fn awaits_marker(&self, ch: &mut Channel, since: i64) -> Result<bool> {
         let looked = self.reactor.structure().await?;
         let erasures = self.reactor.erasures(looked).await?;
         self.owe_created(ch, &erasures, looked).await?;
-        Ok(erasures
-            .documents
-            .iter()
-            .any(|record| !ch.marker_acks.contains_key(&*record.id) && self.relevant(ch, record)))
+        Ok(erasures.documents.iter().any(|record| {
+            record.at > since
+                && !ch.marker_acks.contains_key(&*record.id)
+                && self.relevant(ch, record)
+        }))
+    }
+    /// Whether the peer has one of these documents and did not confirm its
+    /// erasure.
+    pub(crate) async fn awaits_erasure(
+        &self,
+        ch: &mut Channel,
+        ids: &BTreeSet<String>,
+    ) -> Result<bool> {
+        let open = ids.iter().map(String::as_str);
+        let open: Vec<_> = open
+            .filter(|id| !ch.marker_acks.contains_key(*id))
+            .collect();
+        if open.iter().any(|id| ch.drive == *id || ch.had(id)) {
+            return Ok(true);
+        }
+        let known = std::mem::take(&mut ch.created);
+        let found = self.recall_created(std::slice::from_mut(ch), &open).await;
+        let made = !std::mem::replace(&mut ch.created, known).is_empty();
+        found.map(|()| made)
+    }
+    /// Whether the peer did not hear of the deletion of a document that it has.
+    pub(crate) async fn awaits_deletion(&self, ch: &Channel) -> Result<bool> {
+        let ids = ch.visible.keys().chain([&ch.drive]);
+        let ids: BTreeSet<_> = ids
+            .chain(ch.holds.keys())
+            .chain(ch.rejected.keys())
+            .collect();
+        let ids = ids
+            .into_iter()
+            .map(|id| DocumentKey::new(id, &ch.filter.branch));
+        let ids: Vec<_> = ids.collect();
+        let view = self.reactor.local().unrestricted();
+        for ids in ids.chunks(64) {
+            for (key, doc) in view.replication_bases(ids).await? {
+                // Nobody can tell the state of a closed group.
+                if (doc.deleted || doc.closed) && self.deletion_waits(ch, &key.document_id).await? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
     /// Find the erased documents that the peer made and maybe cannot read now.
     async fn owe_created(
@@ -166,7 +209,7 @@ impl SyncManager {
             ch.rejected.remove(id);
             ch.unconfirmed.forget(id);
             if ch.quarantined.remove(id).is_some() {
-                self.discard(ch, Some(id)).await?;
+                self.discard(ch, id).await?;
             }
             if ch.marker_acks.contains_key(id) || !self.relevant(ch, record) {
                 continue;
@@ -279,40 +322,45 @@ impl SyncManager {
             {
                 continue;
             }
-            let mut after = 0;
-            let mut last = 0;
-            loop {
-                let events = self
-                    .reactor
-                    .store()
-                    .document(id, &ch.filter.branch, after, 256)
-                    .await?;
-                let done = events.len() < 256;
-                for event in events {
-                    after = event.ordinal;
-                    if event.payload["operation"]["action"]["type"] == "DELETE_DOCUMENT"
-                        && event.source_peer.as_ref() != Some(&ch.storage_key())
-                    {
-                        last = after;
-                    }
-                }
-                if done {
-                    break;
-                }
-            }
-            if last > ch.progress.scanned
-                || ch.outbox.iter().any(|p| p.id == id)
-                || ch.holds.contains_key(id)
-                || ch.rejected.contains_key(id)
-                || ch.catch_up.contains_key(id)
-                // It waits until a group opens again.
-                || last > 0 && ch.visible.get(id).is_some_and(BTreeSet::is_empty)
-                || ch.unconfirmed.holds(id)
-            {
+            if self.deletion_waits(&ch, id).await? {
                 pending.push(self.unconfirmed(&ch, id));
             }
         }
         Ok(pending)
+    }
+    async fn deletion_waits(&self, ch: &Channel, id: &str) -> Result<bool> {
+        if ch.outbox.iter().any(|p| p.id == id)
+            || ch.holds.contains_key(id)
+            || ch.rejected.contains_key(id)
+            || ch.catch_up.contains_key(id)
+            || ch.unconfirmed.holds(id)
+        {
+            return Ok(true);
+        }
+        let mut after = 0;
+        let mut last = 0;
+        loop {
+            let events = self
+                .reactor
+                .store()
+                .document(id, &ch.filter.branch, after, 256)
+                .await?;
+            let done = events.len() < 256;
+            for event in events {
+                after = event.ordinal;
+                if event.payload["operation"]["action"]["type"] == "DELETE_DOCUMENT"
+                    && event.source_peer.as_ref() != Some(&ch.storage_key())
+                {
+                    last = after;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        // Without a scope it waits until a group opens again.
+        Ok(last > ch.progress.scanned
+            || last > 0 && ch.visible.get(id).is_some_and(BTreeSet::is_empty))
     }
     /// Scrub a staged page without losing unrelated work, its dependency
     /// edges or the recorded high-water mark. Safe to repeat after a crash.
@@ -365,7 +413,7 @@ impl SyncManager {
             current.quarantined.remove(id);
             current.rejected.remove(id);
             current.unconfirmed.forget(id);
-            self.discard(&current, Some(id)).await?;
+            self.discard(&current, id).await?;
             self.save(&mut current, commit).await?;
         }
         Ok(())

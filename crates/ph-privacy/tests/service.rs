@@ -402,12 +402,14 @@ async fn an_erasure_removes_the_permissions_on_every_server() -> Result<()> {
         service.tick().await?;
         let state = async || anyhow::Ok(service.status(&request.request_id).await?);
         assert_eq!(state().await?.items[0].status, ItemStatus::Waiting);
+        assert!(service.erasing().await?.contains(id));
         follower.sync.sync(&remote, &upstream, time).await?;
         for _ in 0..3 {
             service.tick().await?;
         }
         assert_eq!(state().await?.items[0].status, ItemStatus::Purged);
         assert_ne!(state().await?.status, RequestStatus::Complete);
+        assert!(service.erasing().await?.contains(id));
         assert!(h.authorization()?.permissions(id).is_none());
         let stored = |h: &Host| {
             let store = h.reactor.store().clone();
@@ -422,6 +424,7 @@ async fn an_erasure_removes_the_permissions_on_every_server() -> Result<()> {
         assert!(stored(&follower).await?.is_none());
         service.tick().await?;
         assert_eq!(state().await?.status, RequestStatus::Complete);
+        assert!(service.erasing().await?.is_empty());
     }
     Ok(())
 }

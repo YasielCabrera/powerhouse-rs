@@ -737,7 +737,7 @@ impl SyncManager {
             Some(_) => self.reactor.purge_later(),
             None => self.reactor.finish_purges().await?,
         }
-        self.discard(state, Some(id)).await?;
+        self.discard(state, id).await?;
         state.quarantined.remove(id);
         state.rejected.remove(id);
         state.unconfirmed.forget(id);

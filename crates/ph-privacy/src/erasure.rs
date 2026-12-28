@@ -371,6 +371,19 @@ impl Privacy {
         }
         Ok(due.map(Duration::from_millis))
     }
+    /// The documents whose erasure is requested and has not ended. Each peer
+    /// that has one still needs its channel.
+    pub async fn erasing(&self) -> Result<BTreeSet<String>> {
+        let rows = scan(&self.host.reactor, REQUESTS, "").await?;
+        let requests = rows.into_iter().filter_map(|row| {
+            // One that cannot be read was reported during the turn.
+            let request = serde_json::from_value::<ErasureRequest>(row.value).ok();
+            request.filter(|request| request.status != RequestStatus::Complete)
+        });
+        let items = requests.flat_map(|request| request.items);
+        let open = items.filter(|item| item.status != ItemStatus::Erased);
+        Ok(open.map(|item| item.document_id).collect())
+    }
     async fn now(&self) -> Result<i64> {
         Ok(i64::try_from(self.host.reactor.store().now_ms().await?)?)
     }
