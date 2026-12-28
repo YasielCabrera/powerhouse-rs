@@ -75,6 +75,13 @@ impl Room {
     }
 }
 
+fn is_type(text: &str) -> bool {
+    text.len() <= 255 && text.parse::<mime::Mime>().is_ok()
+}
+fn is_extension(text: &str) -> bool {
+    !text.is_empty() && !text.contains(['/', '\\'])
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Options {
@@ -101,31 +108,51 @@ impl Options {
         self.size_bytes = Some(size);
         self
     }
-    pub fn validate(&self) -> Result<()> {
+    /// For a file that another server took already. An earlier version did not
+    /// have all the rules, and the file must not stay away because of its name.
+    #[must_use]
+    pub fn mended(mut self) -> Self {
+        if !is_type(&self.mime_type) {
+            self.mime_type = "application/octet-stream".into();
+        }
+        self.extension = self.extension.filter(|end| is_extension(end));
+        let mut units = 0;
+        self.file_name.retain(|c| {
+            units += c.len_utf16();
+            units <= 255 && !c.is_ascii_control()
+        });
+        if self.file_name.is_empty() {
+            self.file_name = "file".into();
+        }
+        self
+    }
+    /// Apply the rules of TypeScript, for every way to announce a file.
+    pub fn validate(&mut self) -> Result<()> {
         ensure!(
-            self.mime_type.parse::<mime::Mime>().is_ok(),
+            is_type(&self.mime_type),
             Error::Invalid("Invalid attachment mimeType")
         );
         let name = &self.file_name;
         ensure!(
-            !name.trim().is_empty()
-                && name.chars().count() <= 255
-                && !name.chars().any(char::is_control),
+            (1..=255).contains(&name.encode_utf16().count())
+                && !name.chars().any(|c| c.is_ascii_control()),
             Error::Invalid("Invalid attachment fileName")
         );
         ensure!(
-            self.extension
-                .as_ref()
-                .is_none_or(|s| s.len() <= 64 && !s.chars().any(char::is_control)),
+            self.extension.as_deref().is_none_or(is_extension),
             Error::Invalid("Invalid attachment extension")
         );
+        let Some(hash) = &mut self.client_hash else {
+            // A size alone announces nothing.
+            self.size_bytes = None;
+            return Ok(());
+        };
+        hash.make_ascii_lowercase();
+        validate_hash(hash)?;
         ensure!(
-            self.client_hash.is_some() == self.size_bytes.is_some(),
-            Error::Invalid("clientHash and sizeBytes are only valid together")
+            self.size_bytes.is_some(),
+            Error::Invalid("clientHash needs sizeBytes")
         );
-        if let Some(hash) = &self.client_hash {
-            validate_hash(hash)?;
-        }
         Ok(())
     }
 }
@@ -196,4 +223,62 @@ pub fn parse_ref(value: &str) -> Result<String> {
     let digest = digest.to_ascii_lowercase();
     validate_hash(&digest).map_err(|_| invalid())?;
     Ok(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reservation_has_the_rules_of_typescript() {
+        type Change = fn(&mut Options);
+        let hash = "AB".repeat(32);
+        let announced = Options::new("a.txt", "text/plain").hash_first(&hash, 3);
+        let table: &[(&str, bool, Change)] = &[
+            ("a complete announcement", true, |_| {}),
+            ("a size alone", true, |o| o.client_hash = None),
+            ("a hash alone", false, |o| o.size_bytes = None),
+            ("no hash", false, |o| o.client_hash = Some("ab".into())),
+            ("a MIME type of 255", true, |o| {
+                o.mime_type = format!("text/{}", "a".repeat(250));
+            }),
+            ("a longer MIME type", false, |o| {
+                o.mime_type = format!("text/{}", "a".repeat(251));
+            }),
+            ("no MIME type", false, |o| o.mime_type = "text".into()),
+            ("an extension", true, |o| o.extension = Some("txt".into())),
+            ("a long extension", true, |o| {
+                o.extension = Some("a".repeat(300));
+            }),
+            ("an empty extension", false, |o| {
+                o.extension = Some("".into())
+            }),
+            ("a folder", false, |o| o.extension = Some("../b".into())),
+            ("a Windows folder", false, |o| {
+                o.extension = Some("b\\c".into())
+            }),
+            ("an empty name", false, |o| o.file_name = "".into()),
+            ("a name of a space", true, |o| o.file_name = " ".into()),
+            ("a line in a name", false, |o| o.file_name = "a\nb".into()),
+            // JavaScript counts two for each of these.
+            ("a name of 254", true, |o| o.file_name = "😀".repeat(127)),
+            ("a name of 256", false, |o| o.file_name = "😀".repeat(128)),
+        ];
+        for (name, is_valid, change) in table {
+            let mut options = announced.clone();
+            change(&mut options);
+            assert_eq!(options.validate().is_ok(), *is_valid, "{name}");
+            // Another server can have such a file, unless its digest is wrong.
+            if options.client_hash.is_none() || options.size_bytes == Some(3) {
+                options.client_hash = None;
+                options.mended().validate().expect(name);
+            }
+        }
+        let mut options = announced;
+        options.validate().unwrap();
+        assert_eq!(options.client_hash, Some(hash.to_lowercase()));
+        options.client_hash = None;
+        options.validate().unwrap();
+        assert_eq!(options.size_bytes, None);
+    }
 }

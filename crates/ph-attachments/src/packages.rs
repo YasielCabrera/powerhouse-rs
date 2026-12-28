@@ -167,10 +167,7 @@ impl Streams {
         input: Value,
     ) -> Result<Value> {
         if matches!(method, "reserve" | "reservePrivate") {
-            let mut options: Options = serde_json::from_value(input)?;
-            if let Some(hash) = &mut options.client_hash {
-                hash.make_ascii_lowercase();
-            }
+            let options: Options = serde_json::from_value(input)?;
             return match service
                 .reserve_inner(subject, options, method == "reserve", false, None)
                 .await
