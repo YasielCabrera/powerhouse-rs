@@ -15,7 +15,6 @@ mod trace;
 mod websocket;
 use crate::{Api, Request, text::has_only_hash};
 use anyhow::{Context, Result};
-use async_graphql::http::{GraphiQLSource, graphiql_plugin_explorer};
 use axum::{
     Json, Router,
     body::{Body, Bytes, HttpBody},
@@ -287,48 +286,19 @@ async fn asset(Path(name): Path<String>, headers: HeaderMap) -> Response {
 }
 
 fn render(prefix: &str, route: &str) -> Response {
-    let endpoint = format!("{prefix}/graphql{route}");
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let mut source = GraphiQLSource::build()
-        .version("4.1.2")
-        .endpoint(&endpoint)
-        .subscription_endpoint(&format!("{endpoint}/subscriptions"))
-        .plugins(&[graphiql_plugin_explorer()])
-        .title("Powerhouse · GraphiQL")
-        .finish();
-    for (url, file) in [
-        ("react@18/umd/react.development.js", "react.js"),
-        ("react-dom@18/umd/react-dom.development.js", "react-dom.js"),
-        ("graphiql@4.1.2/graphiql.min.css", "graphiql.css"),
-        ("graphiql@4.1.2/graphiql.min.js", "graphiql.js"),
-        ("@graphiql/plugin-explorer/dist/style.css", "explorer.css"),
-        ("@graphiql/plugin-explorer/dist/index.umd.js", "explorer.js"),
-    ] {
-        source = source.replace(
-            &format!("https://unpkg.com/{url}"),
-            &format!("{prefix}/explorer/assets/v1/{file}"),
-        );
-    }
-    let script = concat!(
-        "<script>\n",
-        include_str!("../assets/lz-string.min.js"),
-        "\n",
-        include_str!("../assets/explorer.js"),
-        "\n</script>"
-    );
-    let html = source
-        .replace("https://graphql.org/favicon.ico", "data:,")
+    let html = include_str!("../assets/explorer.html")
+        .replace("{nonce}", &nonce)
+        .replace("{assets}", &format!("{prefix}/explorer/assets/v1"))
+        .replace("{endpoint}", &format!("{prefix}/graphql{route}"))
         .replace(
-            "name=\"referrer\" content=\"origin\"",
-            "name=\"referrer\" content=\"no-referrer\"",
-        )
-        .replacen("<head>", &format!("<head>{script}"), 1)
-        .replacen(
-            "React.createElement(GraphiQL, {",
-            "React.createElement(GraphiQL, { ...phPreset,",
-            1,
-        )
-        .replace("<script>", &format!(r#"<script nonce="{nonce}">"#));
+            "/* script */",
+            concat!(
+                include_str!("../assets/lz-string.min.js"),
+                "\n",
+                include_str!("../assets/explorer.js"),
+            ),
+        );
     let policy = format!(
         "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     );
