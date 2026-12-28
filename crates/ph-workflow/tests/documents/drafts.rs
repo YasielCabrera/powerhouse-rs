@@ -129,6 +129,22 @@ async fn a_draft_step_reads_the_documents_of_earlier_tests_again() -> Result<()>
     let said = s.test_step(me, &key, "say").await?;
     assert_eq!(said["output"]["value"], "after", "{said}");
 
+    // A state always has `auth`, which is a sensitive name.
+    for (name, reads) in [("whole", "output"), ("state", "output.state")] {
+        let says = json!({"value":format!("{{{{steps.get.{reads}}}}}")});
+        s.edit(me, &key, add(step(name, CORE, "assert", says)).into())
+            .await?;
+        let said = s.test_step(me, &key, name).await?;
+        assert_eq!(said["status"], "SUCCEEDED", "{said}");
+    }
+    let measures = json!({"text":"{{steps.get.output.state.auth}}"});
+    let measures = step("measure", "piece-test", "measure", measures);
+    s.edit(me, &key, add(measures).into()).await?;
+    let auth = s.api.host.reactor.replay(&sprint).await?.document;
+    let auth = auth.state["auth"].to_string();
+    let measured = s.test_step(me, &key, "measure").await?;
+    assert_eq!(measured["output"]["length"], auth.len(), "{measured}");
+
     // A payload can name a document that its author cannot read. The test of
     // somebody else reads it, and the author does not get that run.
     let hidden = s.create(&w.admin, "lab/sprint", "Hidden").await?;
