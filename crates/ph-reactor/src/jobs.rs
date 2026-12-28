@@ -121,10 +121,19 @@ pub struct Job {
     /// What to tell the followers in every process of the store.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) told: Vec<Told>,
+    /// The account that asked for this. It is in no answer to anybody else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) submitter: Option<String>,
 }
 impl Job {
     pub fn key(&self) -> DocumentKey {
         DocumentKey::new(&self.document_id, &self.branch)
+    }
+    /// Whether this account asked for the job. It can read the status, also when
+    /// the job took away its right to read the document.
+    pub fn is_submitted_by(&self, subject: &Subject) -> bool {
+        let accounts = self.submitter.as_ref().zip(subject.address.as_ref());
+        accounts.is_some_and(|(own, other)| own.eq_ignore_ascii_case(other))
     }
     fn pending(id: String, key: &DocumentKey, meta: BatchMeta) -> Self {
         Self {
@@ -142,6 +151,7 @@ impl Job {
             failed_attempts: vec![],
             retry_at: None,
             told: vec![],
+            submitter: None,
         }
     }
     pub fn missing(id: &str) -> Self {
@@ -543,7 +553,10 @@ impl Reactor {
         let jobs: Vec<_> = inputs
             .iter()
             .zip(meta.batch_job_ids.iter())
-            .map(|(i, id)| Job::pending(id.clone(), &i.key, stored.clone()))
+            .map(|(i, id)| Job {
+                submitter: i.submitter.clone(),
+                ..Job::pending(id.clone(), &i.key, stored.clone())
+            })
             .collect();
         let mut grouped = BTreeMap::<String, Vec<String>>::new();
         let mut affected = BTreeSet::new();

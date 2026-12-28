@@ -665,6 +665,7 @@ impl Reactor {
                     parents: vec![],
                     successors: vec![],
                     model_version: None,
+                    submitter: None,
                 });
                 index
             });

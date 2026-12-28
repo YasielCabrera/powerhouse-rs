@@ -1370,8 +1370,13 @@ impl RequestContext {
     pub async fn job(&self, id: &str) -> Result<ph_sdk::Job> {
         self.valid()?;
         let job = self.view.job(id).await?.context("JOB_NOT_FOUND")?;
-        ensure!(self.can_read(&job.document_id), "JOB_NOT_FOUND");
+        ensure!(self.can_follow(&job), "JOB_NOT_FOUND");
         Ok(job)
+    }
+    /// Whether the caller may know the status of this job.
+    pub(crate) fn can_follow(&self, job: &ph_sdk::Job) -> bool {
+        self.can_read(&job.document_id)
+            || self.valid().is_ok() && job.is_submitted_by(&self.subject)
     }
     pub async fn consistent(&self, token: &ph_sdk::ConsistencyToken) -> Result<()> {
         self.valid()?;
@@ -1610,7 +1615,11 @@ impl RequestContext {
             .with_context(|| Fault::MODEL_UNAVAILABLE.because(model))?;
         let draft = options.prepare(model, self.host.reactor.identity())?;
         let handle = self
-            .submit_creation(draft.key, draft.actions, Admission::Local)
+            .submit_creation(
+                draft.key,
+                draft.actions,
+                Admission::LocalFor(self.subject.clone()),
+            )
             .await?;
         let job = handle.readable().await?;
         job.ensure_applied()?;
@@ -1705,7 +1714,7 @@ impl RequestContext {
         } else {
             anyhow::bail!(Fault::DOCUMENT_NOT_FOUND)
         }
-        Ok(Admission::Local)
+        Ok(Admission::LocalFor(self.subject.clone()))
     }
     /// The server signs. So the rules of the document apply to the person
     /// here, and to the server when the action runs.
@@ -1724,7 +1733,7 @@ impl RequestContext {
             .collect();
         let decisions = self.view.evaluate_actions(key, &candidates).await?;
         ensure!(decisions.all_allowed, Fault::FORBIDDEN);
-        Ok(Admission::Local)
+        Ok(Admission::LocalFor(self.subject.clone()))
     }
     pub async fn submit(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<WriteHandle> {
         let submitted = async {
