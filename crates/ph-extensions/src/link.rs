@@ -64,6 +64,18 @@ pub(crate) trait Export: Clone + Send + Sync + 'static {
     }
 }
 
+/// How long code that is not blocked may take for an answer without work.
+const PING: Duration = Duration::from_secs(2);
+/// Whether the code answers a question that reaches no handler.
+pub(crate) async fn answers(export: &impl Export) -> bool {
+    let ping = async {
+        let held = export.connection(false).await?;
+        held.exchange(json!({"method":"ping"}), None, false, None)
+            .await
+    };
+    matches!(ph_rt::time::timeout(PING, ping).await, Ok(Ok(_)))
+}
+
 /// The setup of a processor reads like its deliveries. Everything else starts
 /// without rights and gets the context of each caller.
 fn setup_context(host: &ph_api::Host, kind: &str) -> RequestContext {

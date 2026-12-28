@@ -126,6 +126,10 @@ impl Database {
     pub fn update(&self, modules: Modules) {
         *self.modules.lock().unwrap_or_else(|e| e.into_inner()) = modules;
     }
+    /// PGlite has one, and PostgreSQL one for each connection.
+    pub(crate) fn has_one_session(&self) -> bool {
+        !matches!(self.storage, Storage::Postgres { .. })
+    }
     /// What package code learns before its first query.
     pub(crate) fn description(&self) -> Value {
         match &self.storage {

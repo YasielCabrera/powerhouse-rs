@@ -537,6 +537,9 @@ impl Code for Local {
         };
         (ended && !self.0.closing.is_cancelled()).then_some(reason)
     }
+    async fn answers(&self) -> bool {
+        link::answers(self).await
+    }
     async fn close(&self) -> Result<()> {
         self.0.closing.cancel();
         let live = self.0.live.lock().await.take();

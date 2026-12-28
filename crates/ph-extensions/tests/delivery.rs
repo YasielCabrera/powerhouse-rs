@@ -381,12 +381,14 @@ async fn positions_of_the_previous_layout_neither_replay_nor_skip(place: Place) 
         .collect();
     assert_eq!(goals, ["offline", "history"]);
     // The previous version did not deliver this deletion to every filter.
-    let ends: Vec<_> = events[before..]
+    // The two processors do not wait for each other, so their order is open.
+    let mut ends: Vec<_> = events[before..]
         .iter()
         .filter(|r| r["drive"] == gone.header.id && r["event"] == "DELETE_DOCUMENT")
-        .map(|r| r["id"].clone())
+        .map(|r| r["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ends, ["content", "all"]);
+    ends.sort_unstable();
+    assert_eq!(ends, ["all", "content"]);
     node.close().await
 }
 

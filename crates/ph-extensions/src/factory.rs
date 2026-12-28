@@ -2,7 +2,7 @@
 use crate::{Ended, Node, RequestContext, Result, Value, json};
 use anyhow::{Context, ensure};
 use ph_api::Host;
-use ph_processors::{DriveFactory, FactoryHost, HandlerFailed};
+use ph_processors::{DriveFactory, FactoryHost, GuestEnded};
 use std::time::Duration;
 
 pub(crate) struct Factory {
@@ -39,38 +39,26 @@ impl FactoryHost for Native<'_> {
     async fn ready(&self) -> Result<()> {
         self.worker.start().await
     }
-    async fn request(&self, mut payload: Value, limit: Duration) -> Result<Value> {
+    async fn answers(&self) -> bool {
+        // Another call can have had the only session of the tables.
+        !self.worker.has_one_session() && self.worker.answers().await
+    }
+    async fn request(&self, payload: Value, limit: Duration) -> Result<Value> {
         let write = self.factory.allow_dispatch && payload["method"] == "deliver";
+        let clears = payload["method"] == "clearProcessor";
         // The caller already enforces the limit.
         let limit = limit.saturating_add(Duration::from_secs(1));
-        for attempt in 0.. {
-            let answer = self.worker.run(payload.clone(), &self.ctx, write, limit);
-            let error = match answer.await {
-                Ok(value) => return Ok(value),
-                Err(error) => error,
-            };
-            match self.worker.ended().await {
-                // The runner sends the batch again, with all of its time.
-                Some(Ended::ByAnother) | None => return Err(error),
-                // A new process has no processors, so it would clear nothing.
-                Some(Ended::ByItself) if payload["method"] == "clearProcessor" => {
-                    return Err(error);
-                }
-                // The process may have died for another reason. A handler
-                // that stops it again is at fault.
-                Some(Ended::ByItself) if attempt == 0 => {
-                    if payload["position"].is_object() {
-                        // Its tables can have the rows already.
-                        let head = self.host.reactor.store().head().await?;
-                        payload["position"]["check"] = json!(true);
-                        payload["position"]["head"] = json!(head);
-                    }
-                    self.ready().await?;
-                }
-                Some(Ended::ByItself) => return Err(HandlerFailed(error.to_string()).into()),
-            }
+        let answer = self.worker.run(payload, &self.ctx, write, limit);
+        let error = match answer.await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        match self.worker.ended().await {
+            // A new process has no processors, so it would clear nothing.
+            Some(Ended::ByItself) if !clears => Err(GuestEnded(error.to_string()).into()),
+            // The runner sends the batch again, with all of its time.
+            _ => Err(error),
         }
-        unreachable!("the second attempt always answers")
     }
 }
 impl Factory {

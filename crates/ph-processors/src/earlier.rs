@@ -113,6 +113,7 @@ impl Drive {
                 clearable: false,
                 born: 0,
                 run: 0,
+                turn: None,
             };
             (slot, record)
         });

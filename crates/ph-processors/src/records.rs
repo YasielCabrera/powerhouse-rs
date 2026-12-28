@@ -2,6 +2,7 @@
 //! in the commit that also changes the factory's checkpoint, so the fence
 //! and the revision of that checkpoint protect it.
 use crate::{Commit, Value, earlier, json};
+use ph_rt::time::Instant;
 use ph_sdk::{
     DocumentKey,
     reactor::{Operation, PurgeRecord, Row},
@@ -54,6 +55,9 @@ pub(crate) struct Record {
     pub born: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub run: u64,
+    /// When its last call began, as far as this process knows.
+    #[serde(skip)]
+    pub turn: Option<Instant>,
 }
 /// A count would repeat itself after the store went back to an earlier moment.
 pub(crate) fn new_run() -> u64 {
@@ -225,6 +229,8 @@ pub(crate) struct Descriptor {
     pub on_purge: bool,
     /// The records that a clear of this one also clears.
     pub shares: Vec<String>,
+    /// The name of its processor object. Records with the same one take turns.
+    pub object: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

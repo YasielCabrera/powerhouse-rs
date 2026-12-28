@@ -64,7 +64,7 @@ async function openServices(req) {
       const { default: pg } = await import("pg");
       const pool = new pg.Pool({
         connectionString: uri,
-        max: 4,
+        max: 8,
         connectionTimeoutMillis: 5000,
         application_name: "powerhouse-package/" + (req.package ?? req.export),
       });

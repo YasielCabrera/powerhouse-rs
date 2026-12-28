@@ -1,5 +1,6 @@
 use crate::{
-    CancellationToken, FactoryHost, Installation, Priority, Succession, TablesConflict, Value,
+    CancellationToken, FactoryHost, Installation, Priority, Succession, Value,
+    air::{Air, PATIENCE},
     drives::{Pass, RUN, Sessions, known},
     json,
     records::{Drive, Drives, new_run, prefix, put_drive},
@@ -9,10 +10,10 @@ use anyhow::{Context, Result, ensure};
 use ph_rt::{
     async_trait,
     duty::{Budget, Duty, Next},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 use ph_sdk::{DocumentKey, Reactor, reactor::PurgeRecord};
-use ph_store::{Commit, Event, Lease};
+use ph_store::{Commit, Event, Lease, StoreError};
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,13 +25,15 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{OwnedMutexGuard, watch};
 
 pub(crate) const CHECKPOINTS: &str = "processor.checkpoint";
 /// Versions without `Checkpoint::purges_through` noted each purge here.
 const ACKS: &str = "processor.purge-acks";
 /// When to look again for a drive that could not be read.
 const UNREAD: Duration = Duration::from_secs(2);
+/// The pause after an error while calls of the pass are still open.
+const RETRY: Duration = Duration::from_secs(1);
 /// How often a busy runner drops the timing that left the last minute. A factory
 /// can be busy while some of its processors are not.
 const SWEEP: Duration = Duration::from_secs(2);
@@ -141,6 +144,13 @@ struct Wait {
     live: bool,
     turn: watch::Receiver<()>,
 }
+/// A command waits as long as this lives.
+struct Command(Arc<watch::Sender<usize>>);
+impl Drop for Command {
+    fn drop(&mut self) {
+        self.0.send_modify(|waiting| *waiting -= 1);
+    }
+}
 
 #[derive(Clone)]
 pub struct Runner {
@@ -149,7 +159,12 @@ pub struct Runner {
     pub(crate) timing: Timing,
     timings: Arc<Mutex<BTreeMap<String, Timing>>>,
     pub(crate) sessions: Arc<Mutex<Sessions>>,
-    pub(crate) exclusive: Arc<tokio::sync::Mutex<()>>,
+    /// Held as long as a handler can run. A command takes it with `stopped`.
+    exclusive: Arc<tokio::sync::Mutex<()>>,
+    /// Held for one page. Nobody waits for a slow handler here.
+    pub(crate) round: Arc<tokio::sync::Mutex<()>>,
+    /// How many commands wait for `exclusive`.
+    commands: Arc<watch::Sender<usize>>,
     prepared: Arc<tokio::sync::OnceCell<()>>,
     // Wakeups are hints. Preserve a reset even when a live event already
     // selected the next page and is waiting on the maintenance fence.
@@ -185,6 +200,8 @@ impl Runner {
             timings: Default::default(),
             sessions: Default::default(),
             exclusive: Default::default(),
+            round: Default::default(),
+            commands: Default::default(),
             prepared: Default::default(),
             replay_requested: Default::default(),
             wake: Default::default(),
@@ -246,10 +263,26 @@ impl Runner {
         self.behind.store(true, Ordering::Release);
         self.wake.notify_one();
     }
+    /// Wait until no handler runs. The pass that is under way begins no other
+    /// one then.
+    pub(crate) async fn stopped(&self) -> OwnedMutexGuard<()> {
+        self.commands.send_modify(|waiting| *waiting += 1);
+        let _command = Command(self.commands.clone());
+        self.exclusive.clone().lock_owned().await
+    }
+    /// Whether a command waits for the end of the pass.
+    pub(crate) fn is_called(&self) -> bool {
+        *self.commands.borrow() > 0
+    }
+    async fn called(&self) {
+        let mut commands = self.commands.subscribe();
+        // It never fails, because this runner has the other end.
+        let _ = commands.wait_for(|waiting| *waiting > 0).await;
+    }
     /// Re-deliver events after a previous ordinal. This retains the existing
     /// materialized state for idempotent processors. Use reset for a clean rebuild.
     pub async fn rewind(&self, from: u64) -> Result<()> {
-        let _exclusive = self.exclusive.lock().await;
+        let _exclusive = self.stopped().await;
         let mut lease = self.acquire().await?;
         let result = async {
             let (mut revision, mut cursor, _) = self.enter(&mut lease).await?;
@@ -290,13 +323,14 @@ impl Runner {
     }
     /// A processor can publish the last ordinal inside a still-running page.
     /// A completed rerun also requires that page's timing and lease release.
+    /// A slow processor has its own position, and counts too.
     /// Timing out cancels just this read-only observer.
     pub async fn wait_through(&self, target: u64, timeout: Duration) -> Result<bool> {
         let wait = async {
             loop {
                 {
-                    let _complete = self.exclusive.lock().await;
-                    if self.checkpoint().await?.ordinal >= target {
+                    let _complete = self.round.lock().await;
+                    if self.checkpoint().await?.ordinal >= target && !self.is_slow(target) {
                         return Ok(true);
                     }
                 }
@@ -304,6 +338,11 @@ impl Runner {
             }
         };
         crate::deadline(timeout, wait).await.unwrap_or(Ok(false))
+    }
+    /// Whether a slow processor has not reached this position yet.
+    fn is_slow(&self, target: u64) -> bool {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.slow.values().any(|slow| slow.ordinal < target)
     }
     pub(crate) async fn load(&self) -> Result<(u64, Checkpoint, bool)> {
         let record = self.reactor.store().get(CHECKPOINTS, self.name()).await?;
@@ -439,7 +478,7 @@ impl Runner {
     /// Rewind derived state for deterministic reconstruction. Effect keys
     /// stay stable across rebuilds of the same processor revision.
     pub async fn reset(&self) -> Result<()> {
-        let _exclusive = self.exclusive.lock().await;
+        let _exclusive = self.stopped().await;
         let mut lease = self.acquire().await?;
         let result = async {
             let mut batch = Commit::default();
@@ -501,6 +540,10 @@ impl Runner {
         let backlog = sessions.waiting || checkpoint.ordinal < head;
         let owes = checkpoint.clear || !self.fits(&checkpoint);
         Ok((backlog, owes || factory && sessions.outdated(revision)))
+    }
+    /// Whether a pass can get a turn for a replay now.
+    pub(crate) fn can_replay(&self) -> bool {
+        self.priority.as_ref().is_none_or(Priority::has_slot)
     }
     async fn follows_live(&self) -> Result<bool> {
         let head = self.reactor.store().head().await?;
@@ -623,13 +666,15 @@ impl Runner {
         lease: &mut Lease,
         measurement: &mut Measurement,
         budget: &Budget,
+        air: &mut Air,
     ) -> Result<usize> {
         ensure!(
             (1..=10000).contains(&self.page_size),
             "invalid processor page size"
         );
         if let Some(host) = self.processor.factory()? {
-            let mut pass = Pass::open(self, host.as_ref(), lease, measurement, budget).await?;
+            let pass = Pass::open(self, host.as_ref(), lease, measurement, budget, air);
+            let mut pass = pass.await?;
             pass.run().await?;
             return Ok(pass.count);
         }
@@ -725,39 +770,70 @@ impl Runner {
         Ok(count)
     }
     pub async fn step(&self) -> Result<usize> {
-        self.timed_step(true, 0., &Budget::unlimited()).await
+        let (mut air, calls) = Air::new(None);
+        let budget = Budget::unlimited();
+        let work = async {
+            let result = self.timed_step(true, 0., &budget, &mut air).await;
+            let finished = self.finish(&mut air).await;
+            let count = result?;
+            finished?;
+            Ok::<_, anyhow::Error>(count)
+        };
+        calls.during(Box::pin(work)).await
     }
-    async fn timed_step(&self, replay: bool, wait: f64, budget: &Budget) -> Result<usize> {
-        let _exclusive = self.exclusive.lock().await;
-        if !replay && self.replay_requested.load(Ordering::Acquire) {
+    /// One page. Calls that take longer stay in `air`, and with them the lease
+    /// and the right to run handlers.
+    async fn timed_step(
+        &self,
+        replay: bool,
+        wait: f64,
+        budget: &Budget,
+        air: &mut Air,
+    ) -> Result<usize> {
+        if air.exclusive.is_none() {
+            air.exclusive = Some(match air.patience {
+                Some(_) => self.exclusive.clone().lock_owned().await,
+                None => self.stopped().await,
+            });
+        }
+        let _round = self.round.lock().await;
+        if !replay && self.replay_requested.load(Ordering::Acquire) && air.count() == 0 {
             // Re-enter through the priority controller. An operator may
             // have parked replay while continuing to accept live edits.
+            air.exclusive = None;
             return Ok(0);
         }
-        let mut lease = self.acquire().await?;
+        let mut lease = match air.lease.take() {
+            Some(lease) => lease,
+            None => {
+                let lease = self.acquire().await?;
+                air.renewed = Instant::now();
+                lease
+            }
+        };
         let mut conflicts = 0;
-        let mut tables_conflicted = false;
         let mut m = Measurement::new(replay, wait);
         let result = loop {
-            match self.drain(&mut lease, &mut m, budget).await {
+            match self.drain(&mut lease, &mut m, budget, air).await {
                 Err(error)
                     if conflicts < 12
                         && error
-                            .downcast_ref::<ph_store::StoreError>()
-                            .is_some_and(ph_store::StoreError::is_conflict) =>
+                            .downcast_ref::<StoreError>()
+                            .is_some_and(StoreError::is_conflict) =>
                 {
                     conflicts += 1;
-                    ph_rt::yield_now().await;
-                }
-                // A second one waits like each other error.
-                Err(error) if !tables_conflicted && error.is::<TablesConflict>() => {
-                    tables_conflicted = true;
                     ph_rt::yield_now().await;
                 }
                 result => break result,
             }
         };
-        let release = self.reactor.store().release_lease(&lease).await;
+        let done = air.count() == 0 || result.is_err() && air.open() == 0;
+        let release = if done {
+            self.reactor.store().release_lease(&lease).await
+        } else {
+            air.lease = Some(lease);
+            Ok(())
+        };
         self.reactor
             .observe(ph_sdk::reactor::Observation::Processor {
                 name: self.name(),
@@ -774,12 +850,65 @@ impl Runner {
         {
             tracing::error!(processor = self.name(), error = %format!("{error:#}"), "a processor failed");
         }
+        if done {
+            air.exclusive = None;
+        }
         let count = result?;
         release?;
         if replay {
             self.replay_requested.store(false, Ordering::Release);
         }
         Ok(count)
+    }
+    /// Wait for the calls that are still open, and store what each of them
+    /// reached. This begins no other call.
+    async fn finish(&self, air: &mut Air) -> Result<()> {
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let budget = Budget::unlimited().stopped_by(stop);
+        let mut failed = false;
+        while air.count() > 0 {
+            if air.open() > 0 && (failed || !air.has_landed()) {
+                self.hold(air, None).await;
+                continue;
+            }
+            let result = self.timed_step(false, 0., &budget, air).await;
+            failed = result.is_err();
+            if failed && air.open() == 0 {
+                result?;
+            }
+        }
+        Ok(())
+    }
+    /// Wait for an answer, but not for longer than `most`, and keep the lease
+    /// fresh. The next page takes a new one if it is lost.
+    async fn hold(&self, air: &mut Air, most: Option<Duration>) {
+        let part = Duration::from_millis(self.ttl() / 3);
+        let wait = most.map_or(part, |most| most.min(part));
+        tokio::select! {
+            biased;
+            () = air.landing() => {}
+            () = ph_rt::time::sleep(wait) => {}
+        }
+        self.keep(air).await;
+    }
+    async fn keep(&self, air: &mut Air) {
+        let part = Duration::from_millis(self.ttl() / 3);
+        let Some(lease) = air.lease.as_ref().filter(|_| air.renewed.elapsed() >= part) else {
+            return;
+        };
+        let renewed = self.reactor.store().renew_lease(lease, self.ttl()).await;
+        match renewed {
+            Ok(lease) => {
+                air.lease = Some(lease);
+                air.renewed = Instant::now();
+            }
+            Err(StoreError::LeaseLost(_)) => air.lease = None,
+            // It can still be good, and each commit looks at it.
+            Err(error) => {
+                tracing::debug!(processor = self.name(), %error, "a lease was not renewed");
+            }
+        }
     }
     /// Fail if this processor cannot run at all: its checkpoint is from another
     /// revision of it, or it cannot prepare itself. This delivers nothing.
@@ -812,7 +941,53 @@ impl Runner {
         budget.item();
         runner
     }
-    async fn advance(&self, budget: &Budget) -> Result<Next> {
+    /// Pages until all is delivered or only slow calls are left. Those stay open
+    /// in `air`, and the pass goes on when one of them ends or something else
+    /// happens. So a slow handler holds up no other one.
+    async fn rounds(&self, budget: &Budget, air: &mut Air) -> Result<Next> {
+        let growth = self.reactor.growth();
+        let mut news = growth.listen();
+        loop {
+            news.mark_unchanged();
+            let next = self.advance(budget, air).await;
+            if next.is_err() {
+                self.behind.store(true, Ordering::Release);
+            }
+            if air.count() == 0 {
+                return next;
+            }
+            let failed = next.is_err() && air.open() == 0;
+            if failed || budget.spent() || self.is_called() || growth.holds(self) {
+                let finished = self.finish(air).await;
+                next?;
+                finished?;
+                return Ok(Next::Now);
+            }
+            if let Ok(next) = &next
+                && (*next == Next::Now || air.has_landed())
+            {
+                ph_rt::yield_now().await;
+                continue;
+            }
+            let wait = match &next {
+                Ok(next) => next.at().map(|at| {
+                    let left = at.duration_since(SystemTime::now());
+                    left.unwrap_or_default()
+                }),
+                Err(_) => Some(RETRY),
+            };
+            tokio::select! {
+                biased;
+                () = budget.stop().cancelled() => {}
+                () = self.called() => {}
+                () = self.woken(), if next.is_ok() => {}
+                Ok(()) = news.changed(), if matches!(next, Ok(Next::Change(_))) => {}
+                () = self.hold(air, wait) => {}
+            }
+            self.keep(air).await;
+        }
+    }
+    async fn advance(&self, budget: &Budget, air: &mut Air) -> Result<Next> {
         let behind = self.behind.swap(false, Ordering::AcqRel);
         let replay = self.replay_requested.load(Ordering::Acquire);
         // One write sends several events, and the last step can have delivered
@@ -821,14 +996,15 @@ impl Runner {
         let (waiting, outdated) = self.look().await?;
         // Only a pass without a slot waits for one again.
         let wait = self.waits().take();
-        if !(behind || replay || waiting || outdated) {
+        let landed = air.has_landed();
+        if !(behind || replay || waiting || outdated || landed) {
             return Ok(self.idle());
         }
         let controller = self.priority.as_ref();
         let Some(controller) = controller.filter(|_| replay || behind && waiting) else {
             let runner = self.paged(self.page_size, budget);
             runner
-                .timed_step(replay || behind && waiting, 0., budget)
+                .timed_step(replay || behind && waiting, 0., budget, air)
                 .await?;
             return self.after(Next::Now).await;
         };
@@ -845,9 +1021,12 @@ impl Runner {
             *self.waits() = Some(Wait { since, live, turn });
             // New edits do not wait for a slot if only some processors of the
             // factory still have to catch up.
-            if live && known.is_some() && !self.follows_live().await? {
+            let news = live && known.is_some() && !self.follows_live().await?;
+            // Or a place is empty for one of these, and another one can use it.
+            let left = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).left;
+            if news || landed || left {
                 let runner = self.paged(self.page_size, budget);
-                runner.timed_step(false, 0., budget).await?;
+                runner.timed_step(false, 0., budget, air).await?;
                 if !self.follows_live().await? {
                     return Ok(Next::Now);
                 }
@@ -857,7 +1036,7 @@ impl Runner {
         let waited = wait.map_or(0., |wait| wait.since.elapsed().as_secs_f64() * 1000.0);
         let settings = slot.settings;
         let runner = self.paged(settings.page_size, budget);
-        runner.timed_step(true, waited, budget).await?;
+        runner.timed_step(true, waited, budget, air).await?;
         drop(slot);
         self.after(match settings.give_way {
             "pause" => Next::after(Duration::from_millis(settings.pause_ms)),
@@ -904,18 +1083,17 @@ impl Runner {
         }
     }
 }
-/// One pass is one page, or the look for one.
+/// One pass is one page, or the look for one. It goes on with the next pages as
+/// long as slow handlers run.
 #[async_trait]
 impl Duty for Runner {
     fn name(&self) -> &str {
         self.processor.name()
     }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
-        let next = self.advance(budget).await;
-        if next.is_err() {
-            self.behind.store(true, Ordering::Release);
-        }
-        next
+        let (mut air, calls) = Air::new(Some(PATIENCE));
+        let rounds = Box::pin(self.rounds(budget, &mut air));
+        calls.during(rounds).await
     }
     async fn woken(&self) {
         let turn = self.waits().as_ref().map(|wait| wait.turn.clone());

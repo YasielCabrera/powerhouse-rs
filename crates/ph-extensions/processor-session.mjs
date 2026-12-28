@@ -17,16 +17,28 @@ export function processorReadModel(name, read) {
 }
 
 /** The states after the last operations as text. Each drive has its own
- * processors, and they all get the same operation one after the other. */
+ * processors, and they all get the same operation, some at the same time. */
 export function recentStates({ limit = 8 << 20, time = 5000 } = {}) {
   const states = new Map();
+  const loading = new Map();
   let length = 0;
   let timer;
   return async (key, load) => {
     if (states.has(key)) return states.get(key);
-    const document = await load();
-    if (!document) return undefined;
-    const text = document.state;
+    // The request of another processor can end before it has the state.
+    if (loading.has(key)) {
+      const text = await loading.get(key).catch(() => undefined);
+      if (text !== undefined) return text;
+    }
+    const loaded = (async () => (await load())?.state)();
+    loading.set(key, loaded);
+    let text;
+    try {
+      text = await loaded;
+    } finally {
+      if (loading.get(key) === loaded) loading.delete(key);
+    }
+    if (text === undefined) return undefined;
     // An erased document must not stay here for longer than a moment.
     timer ??= setTimeout(() => {
       states.clear();
@@ -51,60 +63,84 @@ export function recentStates({ limit = 8 << 20, time = 5000 } = {}) {
 // With `batches`, the tables of the package keep the position of a processor in
 // the same transaction as its rows.
 export function processorSession({ create, call, batches }) {
-  let processorFactory;
+  let factory;
   const driveRecords = new Map();
+  const attempts = new Map();
+  /** A name for each processor object, because drives with the same one take
+   * turns. It is the first place of the object, so it means the same after the
+   * process started again. */
+  const names = new WeakMap();
   const recent = recentStates();
-  async function prepare(request) {
-    const factory = await create(request);
-    if (typeof factory !== "function")
-      throw new TypeError("Expected a processor factory");
-    processorFactory = factory;
+  /** Make something once for all requests. It can fail only because the time of
+   * one request is over, so each other one then tries it itself. */
+  async function once(key, known, make) {
+    while (attempts.has(key)) await attempts.get(key).catch(() => {});
+    if (known()) return known();
+    const attempt = make().finally(() => attempts.delete(key));
+    attempts.set(key, attempt);
+    return attempt;
   }
-  async function recordsFor(request) {
+  const prepare = (request) =>
+    once(
+      "factory",
+      () => factory,
+      async () => {
+        const made = await create(request);
+        if (typeof made !== "function")
+          throw new TypeError("Expected a processor factory");
+        return (factory = made);
+      },
+    );
+  /** The records of a drive. */
+  function recordsFor(request) {
+    const key = keyOf(request.drive);
+    return once(
+      key,
+      () => driveRecords.get(key),
+      () => makeRecords(request, key),
+    );
+  }
+  async function makeRecords(request, key) {
     const header = request.drive;
-    if (!processorFactory) await prepare(request);
-    const key = keyOf(header);
-    let records = driveRecords.get(key);
-    if (!records) {
-      records = await processorFactory(header, request.app);
-      if (!Array.isArray(records))
-        throw new TypeError("Expected an array of ProcessorRecord");
-      const ids = new Set();
-      for (const record of records) {
-        if (
-          !record?.processor?.onOperations ||
-          !record?.processor?.onDisconnect
+    const processorFactory = await prepare(request);
+    const records = await processorFactory(header, request.app);
+    if (!Array.isArray(records))
+      throw new TypeError("Expected an array of ProcessorRecord");
+    const ids = new Set();
+    for (const record of records) {
+      if (!record?.processor?.onOperations || !record?.processor?.onDisconnect)
+        throw new TypeError("Processor lifecycle missing");
+      if (record.id && ids.has(record.id))
+        throw new Error("Duplicate processor id " + record.id);
+      if (record.id) ids.add(record.id);
+      for (const label of [record.id, record.name])
+        if (label != null && typeof label !== "string")
+          throw new TypeError("Invalid processor name");
+      if (
+        record.replayState &&
+        !["latest", "collapse", "operations", "exact"].includes(
+          record.replayState,
         )
-          throw new TypeError("Processor lifecycle missing");
-        if (record.id && ids.has(record.id))
-          throw new Error("Duplicate processor id " + record.id);
-        if (record.id) ids.add(record.id);
-        for (const label of [record.id, record.name])
-          if (label != null && typeof label !== "string")
-            throw new TypeError("Invalid processor name");
+      )
+        throw new Error("Unknown replay mode");
+      if (
+        record.startFrom &&
+        !["current", "beginning"].includes(record.startFrom)
+      )
+        throw new Error("Unknown processor start position");
+      for (const key of ["documentId", "documentType", "branch", "scope"]) {
+        const value = record.filter?.[key];
         if (
-          record.replayState &&
-          !["latest", "collapse", "operations", "exact"].includes(
-            record.replayState,
-          )
+          value !== undefined &&
+          !(Array.isArray(value) && value.every((v) => typeof v === "string"))
         )
-          throw new Error("Unknown replay mode");
-        if (
-          record.startFrom &&
-          !["current", "beginning"].includes(record.startFrom)
-        )
-          throw new Error("Unknown processor start position");
-        for (const key of ["documentId", "documentType", "branch", "scope"]) {
-          const value = record.filter?.[key];
-          if (
-            value !== undefined &&
-            !(Array.isArray(value) && value.every((v) => typeof v === "string"))
-          )
-            throw new Error("Invalid " + key + " filter");
-        }
+          throw new Error("Invalid " + key + " filter");
       }
-      driveRecords.set(key, records);
     }
+    for (const [index, { processor }] of records.entries())
+      if (!names.has(processor))
+        names.set(processor, JSON.stringify([header.id, header.branch, index]));
+    driveRecords.set(key, records);
     return records;
   }
   const failure = (error) => ({
@@ -136,6 +172,7 @@ export function processorSession({ create, call, batches }) {
         ),
         onPurge: typeof processor.onPurge === "function",
         shares,
+        object: names.get(processor),
       };
     });
   }
@@ -172,7 +209,8 @@ export function processorSession({ create, call, batches }) {
     }
     return operations;
   }
-  const busy = new WeakSet();
+  /** The processors that work now, with the names that the host has for them. */
+  const busy = new WeakMap();
   /** How many operations of a processor fit into the time of a transaction. */
   const sizes = new WeakMap();
   /** Deliver operations whose rows and position the tables keep together. */
@@ -227,28 +265,28 @@ export function processorSession({ create, call, batches }) {
     }
     if (!record) return failure("The factory no longer makes this processor");
     // A deadline ends the wait, but the handler may still be running. Never
-    // run it a second time meanwhile.
-    if (busy.has(record.processor))
-      return failure("ProcessorBusy: an earlier delivery is still running");
-    if (request.position && batches) {
-      busy.add(record.processor);
-      try {
-        return await keep(record, request);
-      } finally {
-        busy.delete(record.processor);
-      }
-    }
-    const operations = await materialize(record, request.rows);
-    busy.add(record.processor);
+    // run it a second time meanwhile. After the start of a new process, the host
+    // can also have two names for one object. It learns the name in use here.
+    const { processor } = record;
+    if (busy.has(processor))
+      return {
+        ...failure("ProcessorBusy: an earlier delivery is still running"),
+        busy: busy.get(processor),
+      };
+    busy.set(processor, request.object ?? names.get(processor));
     try {
-      // Acknowledgement and cursor persistence follow the awaited call. A
-      // processor may receive these same operations again after a crash.
-      if (operations.length) await record.processor.onOperations(operations);
-      if (request.purged !== undefined)
-        await record.processor.onPurge?.(request.purged);
-      return { delivered: operations.length };
-    } catch (error) {
-      return failure(error);
+      if (request.position && batches) return await keep(record, request);
+      const operations = await materialize(record, request.rows);
+      try {
+        // Acknowledgement and cursor persistence follow the awaited call. A
+        // processor may receive these same operations again after a crash.
+        if (operations.length) await record.processor.onOperations(operations);
+        if (request.purged !== undefined)
+          await record.processor.onPurge?.(request.purged);
+        return { delivered: operations.length };
+      } catch (error) {
+        return failure(error);
+      }
     } finally {
       busy.delete(record.processor);
     }
@@ -304,7 +342,7 @@ export function processorSession({ create, call, batches }) {
     }
     if (method === "onDisconnect") {
       driveRecords.clear();
-      processorFactory = undefined;
+      factory = undefined;
     }
   }
 

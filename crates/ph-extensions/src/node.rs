@@ -170,6 +170,11 @@ impl Code for Local {
     async fn reserve(&self) -> Result<PieceProcess> {
         Ok(PieceProcess::new(self.free_process().await?))
     }
+    fn has_one_session(&self) -> bool {
+        let entry = &self.0.entry;
+        let database = entry.database.as_ref();
+        entry.options["database"] == "memory" || database.is_some_and(|d| d.has_one_session())
+    }
     async fn ready(&self) -> Result<()> {
         self.connection(false).await?;
         Ok(())
@@ -183,6 +188,9 @@ impl Code for Local {
         }
         let runs = live.as_ref().is_some_and(|live| live.0.alive());
         (!runs && !self.0.closing.is_cancelled()).then_some(Ended::ByItself)
+    }
+    async fn answers(&self) -> bool {
+        link::answers(self).await
     }
     async fn close(&self) -> Result<()> {
         self.0.closing.cancel();

@@ -62,6 +62,11 @@ pub trait Code: Send + Sync + 'static {
     fn has_tables(&self) -> bool {
         false
     }
+    /// Whether the database of the code has one session. A call then waits as
+    /// long as another one has a transaction open.
+    fn has_one_session(&self) -> bool {
+        false
+    }
     /// Each process of the code that starts from now on replays this before its
     /// first call. False if the code has one process for its whole life.
     fn replays(&self, _: Arc<crate::Replay>) -> bool {
@@ -74,6 +79,11 @@ pub trait Code: Send + Sync + 'static {
     /// Whether the code ended although nobody closed it.
     async fn ended(&self) -> Option<Ended> {
         None
+    }
+    /// Whether the code still answers while one of its calls takes too long. If
+    /// it does not, another call can be the one that blocks it.
+    async fn answers(&self) -> bool {
+        true
     }
     /// End the code and wait for that. A server that removes a subgraph drops
     /// the code instead, after the last request that uses it. So a host that
@@ -317,6 +327,9 @@ impl Node {
     pub(crate) fn has_tables(&self) -> bool {
         self.0.code.has_tables()
     }
+    pub(crate) fn has_one_session(&self) -> bool {
+        self.0.code.has_one_session()
+    }
     pub(crate) fn replays(&self, replay: Arc<crate::Replay>) -> bool {
         self.0.code.replays(replay)
     }
@@ -326,6 +339,9 @@ impl Node {
     }
     pub(crate) async fn ended(&self) -> Option<Ended> {
         self.0.code.ended().await
+    }
+    pub(crate) async fn answers(&self) -> bool {
+        self.0.code.answers().await
     }
     pub(crate) fn timeout(&self) -> Duration {
         self.0.options.timeout

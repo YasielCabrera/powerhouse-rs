@@ -1227,7 +1227,7 @@ Subgraphs, processors and plugins of a package can write their own tables. The s
 
 Both settings have names of variables, never a URL. [A server in a Worker](worker.md#tables-of-packages) has only the first two places, and each package has its own schema in both.
 
-- **In PostgreSQL** each package has one schema, such as `package_team_billing_1a2b3c4d`, and more schemas whose names start with it. The role of the server needs the right to create schemas. If the role does not have it, or the database does not answer, only the queries of packages fail, and the log has the reason. Each package opens at most 4 connections.
+- **In PostgreSQL** each package has one schema, such as `package_team_billing_1a2b3c4d`, and more schemas whose names start with it. The role of the server needs the right to create schemas. If the role does not have it, or the database does not answer, only the queries of packages fail, and the log has the reason. Each package opens at most 8 connections, and closes one after 10 seconds without a query. PostgreSQL accepts 100 connections by default. Raise its `max_connections` if more than about 10 packages work at the same time.
 - **The connection** uses the URL as the Reactor does. Without `sslmode` it uses TLS if the server has it, and does not check the certificate. `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` and `PGSSLMODE` complete the URL. Use a pooler such as PgBouncer only in session mode, because the schema is a setting of the connection.
 - **Extensions** in the schema `public` are not in the search path. Name the schema, such as `public.uuid_generate_v4()`.
 - **A schema is not a security boundary.** It stops packages from using the same table by accident. All packages connect with the same role, so code that names another schema can read it, also the documents of the Reactor. The server does not give the URL to the package, but the package brings the `pg` module that opens the connection. Install only packages that you trust with the database, or give a package its own database and role with `extensionDatabases`.
@@ -1275,7 +1275,7 @@ Package code runs in [Node processes of its package](#processes-of-a-package). T
 | `extensionLimits` | Variable | Default | Applies to |
 | --- | --- | --- | --- |
 | `callSeconds` | `PH_EXTENSION_CALL_SECONDS` | 59. With another `server.requestSeconds`, one second less than that, or 90% of it below 10 seconds | One call of a resolver, a route or a plugin hook, and one run of a job. From 1 to 3,600 |
-| `processorSeconds` | `PH_EXTENSION_PROCESSOR_SECONDS` | 20 | One operation in a processor. A batch has this time for each of its operations, up to 5 minutes or one longer operation. After a crash of the server, a processor continues when this time and 10 seconds are over |
+| `processorSeconds` | `PH_EXTENSION_PROCESSOR_SECONDS` | 20 | One operation in a processor. A batch has this time for each of its operations, up to 5 minutes or one longer operation. The processors of other drives go on meanwhile, and a processor that is over its time stops with an error. After a crash of the server, a processor continues when this time and 10 seconds are over |
 | `workerMemoryMb` | `PH_EXTENSION_WORKER_MEMORY_MB` | 256 | The JavaScript heap for each export. A process with three exports can use three times as much. From 128 to 65,536 |
 | `maxMessageBytes` | `PH_EXTENSION_MAX_MESSAGE_BYTES` | 16 MiB | One message between the server and the process, such as the answer of a resolver. From 1 MiB to 256 MiB |
 | `idleSeconds` | `PH_EXTENSION_IDLE_SECONDS` | 300 | How long a process without work stays. From 0 to 86,400, where 0 keeps each process |
@@ -2665,7 +2665,7 @@ ph-rs --switchboard-config team.json processors retry PROCESSOR
 ph-rs --switchboard-config team.json processors replay PROCESSOR --from 0
 ```
 
-`PROCESSOR` is a `processorId` from the list, or a `factoryId` for all processors of that factory. A stopped server begins the work when it starts again, and a running one at once. `replay` delivers operations that the processor already had, so use it only if the processor writes by document ID or operation ID. Without `--from`, it starts at the first operation.
+`PROCESSOR` is a `processorId` from the list, or a `factoryId` for all processors of that factory. A stopped server begins the work when it starts again, and a running one at once. If [several servers share the store](#several-servers-with-one-store), only one of them runs the processors of a factory. While a slow processor works there, a command on another server can fail with `active lease`. Then send it to the server that runs them, or try again later. `replay` delivers operations that the processor already had, so use it only if the processor writes by document ID or operation ID. Without `--from`, it starts at the first operation.
 
 On a running server with a restricted policy and `server.inspectionAdmin`, an administrator can send the same requests to `/graphql/inspection-admin`:
 
