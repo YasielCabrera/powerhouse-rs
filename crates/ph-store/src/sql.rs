@@ -64,17 +64,24 @@ async fn acquire<B: Backend>(backend: &B) -> Result<PoolConnection<B::Db>> {
 /// After one connection ended, the others of the pool often ended too. The pool
 /// drops each one that fails here.
 async fn acquire_checked<B: Backend>(backend: &B) -> Result<PoolConnection<B::Db>> {
-    let mut left = backend.pool().options().get_max_connections();
-    loop {
-        let mut connection = acquire(backend).await?;
-        match connection.ping().await {
-            Err(error) if is_broken(&error) && left > 0 => left -= 1,
-            answer => {
-                answer?;
-                return Ok(connection);
+    let options = backend.pool().options();
+    let mut left = options.get_max_connections();
+    let checked = async {
+        loop {
+            let mut connection = acquire(backend).await?;
+            match connection.ping().await {
+                Err(error) if is_broken(&error) && left > 0 => left -= 1,
+                answer => {
+                    answer?;
+                    return Ok(connection);
+                }
             }
         }
-    }
+    };
+    // A connection can also end without a word.
+    let limit = options.get_acquire_timeout();
+    let checked = tokio::time::timeout(limit, checked).await;
+    checked.unwrap_or_else(|_| Err(sqlx::Error::PoolTimedOut.into()))
 }
 
 impl Dialect {
@@ -451,6 +458,9 @@ where
 {
     fn takes_many(&self) -> bool {
         Backend::takes_many(self)
+    }
+    fn writable(&self) -> bool {
+        !self.pool().is_closed()
     }
     fn pool_stats(&self) -> Option<crate::PoolStats> {
         Some(crate::PoolStats {

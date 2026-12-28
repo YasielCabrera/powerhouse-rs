@@ -3,7 +3,7 @@ use ph_store::{
     Result, StoreError,
     sql::{self, Backend, Dialect, Migration},
 };
-use sqlx::{PgPool, Postgres, Row, postgres::PgPoolOptions};
+use sqlx::{Connection, PgPool, Postgres, Row, postgres::PgPoolOptions};
 mod source;
 pub use source::{OpenError, Source};
 
@@ -22,6 +22,9 @@ impl Default for PoolLimits {
     }
 }
 
+/// A connection that was idle for so long is checked before its next use.
+const QUIET: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl PoolLimits {
     fn pool(self) -> PgPoolOptions {
         PgPoolOptions::new()
@@ -30,6 +33,16 @@ impl PoolLimits {
             // Each read would wait for one more answer. The store tries again
             // on another connection when one ended.
             .test_before_acquire(false)
+            // A network can drop a quiet connection without a word. Then only
+            // the time limit of the pool ends the wait for an answer.
+            .before_acquire(|connection, meta| {
+                Box::pin(async move {
+                    if meta.idle_for >= QUIET {
+                        connection.ping().await?;
+                    }
+                    Ok(true)
+                })
+            })
     }
 }
 
