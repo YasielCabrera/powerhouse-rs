@@ -101,7 +101,7 @@ impl Keeper {
     }
 }
 /// The hashes of the attachments that a text names.
-fn files(text: &str) -> BTreeSet<String> {
+pub(crate) fn files(text: &str) -> BTreeSet<String> {
     let text = text.to_ascii_lowercase();
     text.match_indices("v1:")
         .filter_map(|(at, _)| text.get(at..at + 67))

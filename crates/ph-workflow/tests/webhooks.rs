@@ -1,10 +1,14 @@
 //! What a sender of a core webhook gets, and which deliveries start a run.
 use crate::support;
+use crate::watched::Watched;
 use anyhow::{Context, Result};
 use hmac::{Hmac, Mac};
+use ph_extensions::Task;
+use ph_rt::duty::{Budget, Duty};
+use ph_secrets::MasterKey;
 use ph_store::{Commit, MemoryStore, Store};
 use ph_workflow::*;
-use std::sync::Arc;
+use std::{sync::Arc, time::SystemTime};
 use support::{ended, flow, serve, until};
 
 const KEY: &str = "fixture-secret-webhook-7";
@@ -403,6 +407,9 @@ impl PieceTrigger for Doors {
     }
     async fn run(&self, call: TriggerCall<'_>) -> Result<Vec<Value>, Failure> {
         let body = call.payload.map(|request| request["body"].clone());
+        if body.as_ref().is_some_and(|body| body["fail"] == true) {
+            return Err(Failure::new("Error", "the provider is away"));
+        }
         let sizes = body.as_ref().and_then(Value::as_array);
         let sizes = sizes.into_iter().flatten().filter_map(Value::as_u64);
         Ok(sizes
@@ -503,17 +510,24 @@ async fn deliveries_wait_until_a_parked_workflow_goes_on() -> Result<()> {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
         let limits = Limits {
             max_queued: 3,
+            input_bytes: 2_000,
             ..Limits::default()
         };
         let park = json!({"onFailure":"PARK"});
         let flow = doors(park.clone(), json!([1]))?;
+        // An item that is too large parks the workflow before the next one.
+        let first = match way {
+            "remove" => json!([5_000, 9]),
+            _ => json!([1]),
+        };
         let (engine, server, address) = open_doors(&store, flow, limits.clone()).await?;
         let http = reqwest::Client::new();
-        let send = async |size: u64| -> Result<u16> {
-            let sent = http.post(&address).json(&json!([size])).send().await?;
+        let deliver = async |sizes: Value| -> Result<u16> {
+            let sent = http.post(&address).json(&sizes).send().await?;
             Ok(sent.status().as_u16())
         };
-        assert_eq!(send(1).await?, 200);
+        let send = async |size: u64| deliver(json!([size])).await;
+        assert_eq!(deliver(first).await?, 200);
         until("the park", async || {
             Ok(engine.parked().await?.contains("doors").then_some(()))
         })
@@ -526,7 +540,7 @@ async fn deliveries_wait_until_a_parked_workflow_goes_on() -> Result<()> {
         let error = engine.poll_now("doors").await.unwrap_err();
         assert!(error.to_string().contains("parked"), "{error:#}");
         assert_eq!(engine.list(None, 10).await?.len(), 1);
-        let waiting = async || store.scan("workflow.sources.inbox", "", None, 10).await;
+        let waiting = async || store.scan("workflow.sources.calls", "", None, 10).await;
         assert_eq!(waiting().await?.len(), 3);
 
         let (engine, server) = match way {
@@ -547,6 +561,16 @@ async fn deliveries_wait_until_a_parked_workflow_goes_on() -> Result<()> {
                 engine.tick().await?;
                 assert!(waiting().await?.is_empty());
                 assert_eq!(engine.list(None, 10).await?.len(), 1);
+                let sources = store.scan("workflow.sources", "", None, 10).await?;
+                assert!(sources.is_empty(), "{sources:?}");
+                // A server that ended in the middle left a call.
+                let mut left = Commit::default();
+                let row = json!({"attempts":0,"payload":{}});
+                left.put("workflow.sources.calls", format!("gone/{:020}/1", 1), row)
+                    .put("workflow.sources.calls.count", "gone", json!(1));
+                store.commit(left).await?;
+                engine.tick().await?;
+                assert!(waiting().await?.is_empty());
                 continue;
             }
         };
@@ -565,4 +589,146 @@ async fn deliveries_wait_until_a_parked_workflow_goes_on() -> Result<()> {
         server.stop().await?;
     }
     Ok(())
+}
+
+/// The webhook of `Doors` without a scheduler, so its calls wait.
+struct Waiting {
+    memory: Arc<MemoryStore>,
+    store: Arc<Watched>,
+    engine: Engine,
+    server: ph_api::Server,
+    http: reqwest::Client,
+    url: String,
+}
+impl Waiting {
+    async fn open() -> Result<Self> {
+        let memory = Arc::new(MemoryStore::default());
+        let store = Watched::new(memory.clone());
+        let vault = ph_secrets::Vault::open(store.clone(), MasterKey::generate()).await?;
+        let engine = Builder::new(store.clone())
+            .secrets(vault)
+            .public_url("http://localhost")?
+            .describe(PIECE, "1", json!({"displayName":"Doors"}))?
+            .trigger(PIECE, "1", "open", Doors)?
+            .workflow(doors(json!({}), json!([]))?)?
+            .build()?;
+        engine.tick().await?;
+        let server = ph_api::serve_router(webhooks(engine.clone()), "127.0.0.1:0".parse()?).await?;
+        let address = engine.webhook_address("doors").await?.context("address")?;
+        let path = address.strip_prefix("http://localhost").context("path")?;
+        Ok(Self {
+            url: format!("http://{}{path}", server.address),
+            http: reqwest::Client::new(),
+            memory,
+            store,
+            engine,
+            server,
+        })
+    }
+    async fn send(&self, body: Value) -> Result<()> {
+        let request = self.http.post(&self.url).json(&body);
+        let sent = request.header("authorization", KEY).send().await?;
+        anyhow::ensure!(sent.status() == 200, "{}", sent.status());
+        Ok(())
+    }
+    /// The rows that one more call reads and how often it asks for some.
+    async fn cost(&self) -> Result<(usize, usize)> {
+        self.store.take();
+        self.store.take_reads();
+        self.send(json!([1])).await?;
+        Ok((self.store.take().read, self.store.take_reads()))
+    }
+    fn triggers(&self) -> Result<Arc<dyn Duty>> {
+        let mut duties = self.engine.duties().into_iter();
+        let found = duties.find(|duty| duty.name() == "workflows/triggers");
+        found.context("no triggers")
+    }
+    async fn sizes(&self) -> Result<Vec<Value>> {
+        let mut runs = self.engine.list(None, 100).await?;
+        runs.sort_by_key(|run| run.id.clone());
+        Ok(runs.iter().map(|run| run.trigger["size"].clone()).collect())
+    }
+}
+
+#[tokio::test]
+async fn each_waiting_call_costs_the_same() -> Result<()> {
+    use futures::{StreamExt, TryStreamExt, stream};
+    let site = Waiting::open().await?;
+    site.send(json!([1])).await?;
+    let second = site.cost().await?;
+    let more = stream::iter(2..999).map(|_| site.send(json!([1])));
+    more.buffer_unordered(16).try_collect::<Vec<_>>().await?;
+    assert_eq!(site.cost().await?, second);
+    // All of them count, also those that came at the same time.
+    for _ in 1000..1024 {
+        site.send(json!([1])).await?;
+    }
+    assert!(site.send(json!([1])).await.is_err());
+    // A call that is over makes room.
+    site.triggers()?.pass(&Budget::new(1, 1)).await?;
+    site.send(json!([1])).await?;
+    site.server.stop().await
+}
+
+#[tokio::test]
+async fn calls_that_fail_do_not_delay_a_later_one() -> Result<()> {
+    let site = Waiting::open().await?;
+    for _ in 0..32 {
+        site.send(json!({"fail":true})).await?;
+    }
+    site.send(json!([7])).await?;
+    let triggers = site.triggers()?;
+    let next = triggers.pass(&Budget::unlimited()).await?;
+    assert_eq!(site.sizes().await?, Vec::<Value>::new());
+    assert!(next.at().context("no time")? <= SystemTime::now());
+    triggers.pass(&Budget::unlimited()).await?;
+    assert_eq!(site.sizes().await?, [7]);
+    // The others are tried again.
+    let left = site.memory.scan("workflow.sources.calls", "", None, 99);
+    assert_eq!(left.await?.len(), 32);
+    site.server.stop().await
+}
+
+#[tokio::test]
+async fn a_waiting_call_is_sealed() -> Result<()> {
+    let site = Waiting::open().await?;
+    let stored = async || anyhow::Ok(serde_json::to_string(&site.memory.export().await?)?);
+    site.send(json!([3])).await?;
+    assert!(!stored().await?.contains(KEY));
+    // The clean-up knows that somebody still needs it.
+    let mut duties = site.engine.duties().into_iter();
+    let cleaning = duties.find(|duty| duty.name() == "workflows/clean-up");
+    let cleaning = cleaning.context("no clean-up")?;
+    cleaning.pass(&Budget::unlimited()).await?;
+    site.engine.tick().await?;
+    assert_eq!(site.sizes().await?, [3]);
+    assert!(!stored().await?.contains(KEY));
+    let sealed = site.memory.scan(ph_secrets::CALL_VALUES, "", None, 9);
+    assert!(sealed.await?.is_empty());
+    site.server.stop().await
+}
+
+#[tokio::test]
+async fn calls_that_an_earlier_version_stored_start_their_runs() -> Result<()> {
+    let site = Waiting::open().await?;
+    let mut batch = Commit::default();
+    for (id, size, due) in [("1", 1, 1), ("2", 2, 2), ("3", 3, u64::MAX / 4)] {
+        let payload = json!({"headers":{"authorization":KEY},"body":[size]});
+        let row = json!({"payload":payload,"attempts":1,"due":due});
+        batch.put("workflow.sources.inbox", format!("doors/{id}"), row);
+    }
+    site.store.commit(batch).await?;
+    site.send(json!([4])).await?;
+    site.engine.tick().await?;
+    assert_eq!(site.sizes().await?, [1, 2, 4]);
+    // One of them waits for its next attempt.
+    let left = site.memory.scan("workflow.sources.inbox", "", None, 9);
+    assert!(left.await?.is_empty());
+    let left = site
+        .memory
+        .scan("workflow.sources.calls", "", None, 9)
+        .await?;
+    assert_eq!((left.len(), &left[0].value["attempts"]), (1, &json!(1)));
+    assert!(!serde_json::to_string(&site.memory.export().await?)?.contains(KEY));
+    site.server.stop().await
 }

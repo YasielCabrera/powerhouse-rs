@@ -26,9 +26,11 @@ pub const OAUTH_GRANTS: &str = "workflow.oauth.grant.v1";
 pub const OAUTH_ATTEMPTS: &str = "workflow.oauth.attempt.v1";
 /// What an unfinished workflow run still needs, but its history must not show.
 pub const RUN_VALUES: &str = "workflow.run.values.v1";
+/// The calls of a piece webhook that wait for their trigger.
+pub const CALL_VALUES: &str = "workflow.call.values.v1";
 /// Every namespace that `seal_record` accepts. A record holds the encrypted
 /// text as `sealed`, so that a new master key can encrypt it again.
-const SEALED: [&str; 3] = [OAUTH_GRANTS, OAUTH_ATTEMPTS, RUN_VALUES];
+const SEALED: [&str; 4] = [OAUTH_GRANTS, OAUTH_ATTEMPTS, RUN_VALUES, CALL_VALUES];
 const PREFIX: &str = "secret://v1:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
