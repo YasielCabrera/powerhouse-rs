@@ -16,8 +16,14 @@ const active = new Map();
 const parts = new Map();
 /** The client or the server ended the request that a service call needs. */
 class RequestEnded extends Error {
-  constructor() {
-    super("No active request");
+  /** `kind` is the one of the part whose code used a client after its end. */
+  constructor(kind) {
+    super(
+      kind === "piece"
+        ? "This ctx.reactor belongs to a step that has finished; use the ctx.reactor of the running step"
+        : "No active request",
+    );
+    if (kind === "piece") this.name = "ReactorRequestClosedError";
   }
 }
 /** The most text that the extensions of one error may have. */
@@ -26,11 +32,19 @@ const MAX_EXTENSIONS = 16384;
 const SHARED = ["subgraph", "scalars", "plugin"];
 /** Errors that the code may ignore. They do not end the process then. */
 const inBackground = new WeakSet();
+/** As in TypeScript, package code tells these errors by their name. */
+const NAMED = new Set([
+  "RelationshipNotFoundError",
+  "ReactorAccessDeniedError",
+  "ReactorActionsFailedError",
+  "ReactorJobFailedError",
+  "ReactorJobPendingError",
+  "DocumentModelUnavailableError",
+]);
 /** The errors of the services of the server, with their text and code. */
 const fromServer = new WeakMap();
 function serverError(text, code, error = new Error(text)) {
-  // As in TypeScript, package code tells some errors by their name.
-  if (code === "RelationshipNotFoundError") error.name = code;
+  if (NAMED.has(code)) error.name = code;
   fromServer.set(error, { text, code });
   return error;
 }
@@ -78,7 +92,9 @@ function send(packet) {
 function call(method, args = {}) {
   const request = local.getStore();
   if (!request?.active || request.controller.signal.aborted)
-    throw new RequestEnded();
+    throw new RequestEnded(
+      method.startsWith("piece.") ? undefined : parts.get(request?.part)?.kind,
+    );
   const call = ++sequence;
   const entry = { id: request.id, method, background: !!request.background };
   const reply = new Promise((resolve, reject) =>

@@ -64,8 +64,8 @@ pub use async_trait::async_trait;
 pub use behind::{Behind, Lagging, Looking};
 pub use drives::{DriveGraph, is_drive};
 pub use engine::{
-    Api, ApiBuilder, Consequence, Events, FieldRequest, GraphChange, NOT_WRITABLE, Refusal,
-    STORE_MOVED, STORE_UNAVAILABLE, Subgraph, WeakApi, store_unavailable, undecided,
+    Api, ApiBuilder, Consequence, Events, FailedJob, FieldRequest, GraphChange, NOT_WRITABLE,
+    Refusal, STORE_MOVED, STORE_UNAVAILABLE, Subgraph, WeakApi, store_unavailable, undecided,
 };
 pub use headers::Headers;
 pub use http::large::{Bodies, Large, Moves, StoredBody};
