@@ -2,13 +2,12 @@ use crate::{Bundle, archive::SHELL, published::reserved};
 use axum::{
     Extension, Router,
     extract::{OriginalUri, Request, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
 };
 use headers::{HeaderMapExt, IfNoneMatch};
 use tower::ServiceExt;
-use tower_http::compression::CompressionLayer;
 
 /// What the site answers. Every other request belongs to the API.
 #[derive(Clone)]
@@ -19,9 +18,10 @@ enum Answer {
     Home,
 }
 
-fn accepts_html(req: &Request) -> bool {
-    req.headers()
-        .get_all(header::ACCEPT)
+/// Whether the client wants this type or encoding.
+fn accepts(headers: &HeaderMap, field: HeaderName, name: &str) -> bool {
+    headers
+        .get_all(field)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
@@ -29,12 +29,16 @@ fn accepts_html(req: &Request) -> bool {
             let mut parts = value.split(';');
             parts
                 .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+                .is_some_and(|item| item.trim().eq_ignore_ascii_case(name))
                 && !parts
                     .filter_map(|s| s.trim().strip_prefix("q="))
                     .any(|n| n.parse::<f32>().unwrap_or_default() <= 0.)
         })
 }
+fn accepts_html(req: &Request) -> bool {
+    accepts(req.headers(), header::ACCEPT, "text/html")
+}
+
 fn answer(app: &Bundle, req: &Request) -> Option<Answer> {
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         return None;
@@ -86,23 +90,40 @@ async fn render(
         .headers()
         .typed_get::<IfNoneMatch>()
         .is_some_and(|condition| !condition.precondition_passes(&asset.etag));
+    let compresses = asset.compresses();
+    let gzip = compresses && accepts(req.headers(), header::ACCEPT_ENCODING, "gzip");
+    let packed = match gzip && !current {
+        true => asset.compressed().await,
+        false => None,
+    };
+    let is_packed = packed.is_some();
     let mut response = if current {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
         (
             [(header::CONTENT_TYPE, asset.mime.as_str())],
-            asset.bytes.clone(),
+            packed.unwrap_or_else(|| asset.bytes.clone()),
         )
             .into_response()
     };
     let h = response.headers_mut();
     h.typed_insert(asset.etag.clone());
+    if is_packed {
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
     // Only a navigation fallback varies with Accept. Workbox looks up the
     // fixed public assets by URL, without the tab's Accept header.
     if matches!(answer, Answer::Page) {
-        h.insert(header::VARY, HeaderValue::from_static("Accept"));
+        let both = HeaderValue::from_static("Accept, Accept-Encoding");
+        h.insert(header::VARY, both);
+    } else if compresses {
+        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     }
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let cache = match &answer {
+        Answer::File(name) if app.hashed.contains(name) => "public, max-age=31536000, immutable",
+        _ => "no-cache",
+    };
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -121,10 +142,7 @@ async fn render(
 /// GraphiQL under /explorer, keep their original admission and cache rules.
 /// A site with a base path has all its files and pages below that path.
 pub fn mount(router: Router, app: Bundle) -> Router {
-    let files = Router::new()
-        .fallback(render)
-        .with_state(app.clone())
-        .layer(CompressionLayer::new().gzip(true));
+    let files = Router::new().fallback(render).with_state(app.clone());
     // A nested router drops its default fallback, and with it this layer.
     Router::new().fallback_service(router.layer(middleware::from_fn(
         move |mut req: Request, next: Next| {

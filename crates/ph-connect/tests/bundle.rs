@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use axum::{
     Router,
     body::Body,
-    http::{Request, StatusCode, header},
+    http::{HeaderValue, Request, StatusCode, header},
     routing::get,
 };
 use ph_connect::{Bundle, Live, mount, pack};
@@ -93,6 +93,146 @@ async fn serve_exact_assets_and_html_routes_while_preserving_the_api() -> Result
     let head = app.oneshot(Request::head(uri).body(Body::empty())?).await?;
     assert_eq!(head.status(), StatusCode::OK);
     assert!(axum::body::to_bytes(head.into_body(), 1).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_browser_keeps_a_file_whose_name_has_a_hash() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let site = |name: &str, main: &str| -> Result<Router> {
+        let dir = temp.path().join(name);
+        fs::create_dir_all(dir.join("__reactor_worker__"))?;
+        fs::create_dir(dir.join("nested"))?;
+        for (path, text) in [
+            ("index.html", "<script src=\"/connect/main.js\">"),
+            (
+                "powerhouse.config.json",
+                r#"{"connect":{"app":{"basePath":"/connect"}}}"#,
+            ),
+            ("main.js", main),
+            ("chunk-AB2CD7EF.js", "chunk"),
+            ("asset-BROOM567.woff2", "font"),
+            // A project can choose such a name for its own picture.
+            ("asset-HOMEPAGE.png", "picture"),
+            ("nested/chunk-AB2CD7EF.js", "nested"),
+            (
+                "powerhouse.hashed.json",
+                r#"["asset-BROOM567.woff2","chunk-AB2CD7EF.js"]"#,
+            ),
+            ("manifest.webmanifest", "{}"),
+            ("service-worker.js", "worker"),
+            ("__reactor_worker__/reactor.worker.js", "owner"),
+        ] {
+            fs::write(dir.join(path), text)?;
+        }
+        let path = temp.path().join(format!("{name}.zip"));
+        pack(&dir, &path)?;
+        Ok(mount(Router::new(), Bundle::open(&path, None)?))
+    };
+    let ask = async |app: &Router, path: &str, etag: Option<&HeaderValue>| -> Result<_> {
+        let mut request = Request::get(format!("/connect/{path}"))
+            .header(header::ACCEPT, "text/html")
+            .header(header::ACCEPT_ENCODING, "br, gzip;q=0.8");
+        if let Some(etag) = etag {
+            request = request.header(header::IF_NONE_MATCH, etag);
+        }
+        Ok(app.clone().oneshot(request.body(Body::empty())?).await?)
+    };
+    let one = site("one", "one")?;
+    const LASTING: &str = "public, max-age=31536000, immutable";
+    let text = Some("Accept-Encoding");
+    for (path, cache, vary) in [
+        ("", "no-cache", Some("Accept, Accept-Encoding")),
+        ("d/demo", "no-cache", Some("Accept, Accept-Encoding")),
+        ("index.html", "no-cache", text),
+        ("powerhouse.config.json", "no-cache", text),
+        ("manifest.webmanifest", "no-cache", text),
+        ("service-worker.js", "no-cache", text),
+        ("service-worker.js?v=1", "no-cache", text),
+        ("main.js", "no-cache", text),
+        ("asset-HOMEPAGE.png", "no-cache", None),
+        ("nested/chunk-AB2CD7EF.js", "no-cache", text),
+        ("__reactor_worker__/reactor.worker.js", "no-cache", text),
+        (
+            "__reactor_worker__/reactor.worker.js?v=abc",
+            "no-cache",
+            text,
+        ),
+        ("chunk-AB2CD7EF.js", LASTING, text),
+        ("asset-BROOM567.woff2", LASTING, None),
+    ] {
+        let first = ask(&one, path, None).await?;
+        assert_eq!(first.status(), StatusCode::OK, "{path}");
+        let etag = &first.headers()[header::ETAG];
+        let second = ask(&one, path, Some(etag)).await?;
+        assert_eq!(second.status(), StatusCode::NOT_MODIFIED, "{path}");
+        for headers in [first.headers(), second.headers()] {
+            assert_eq!(headers[header::CACHE_CONTROL], cache, "{path}");
+            let given = headers.get(header::VARY).map(|value| value.to_str());
+            assert_eq!(given.transpose()?, vary, "{path}");
+        }
+    }
+    // The next release has another file under the same name.
+    let old = ask(&one, "main.js", None).await?;
+    let two = site("two", "two")?;
+    let new = ask(&two, "main.js", Some(&old.headers()[header::ETAG])).await?;
+    assert_eq!(new.status(), StatusCode::OK);
+    assert_eq!(axum::body::to_bytes(new.into_body(), 100).await?, "two");
+    Ok(())
+}
+
+async fn encoded(
+    app: Router,
+    path: &'static str,
+    encoding: &'static str,
+) -> Result<(Option<HeaderValue>, axum::body::Bytes)> {
+    let request = Request::get(path).header(header::ACCEPT_ENCODING, encoding);
+    let reply = app.oneshot(request.body(Body::empty())?).await?;
+    let encoding = reply.headers().get(header::CONTENT_ENCODING).cloned();
+    let body = axum::body::to_bytes(reply.into_body(), 1_000_000).await?;
+    Ok((encoding, body))
+}
+
+#[tokio::test]
+async fn a_file_is_compressed_once() -> Result<()> {
+    use std::{collections::BTreeSet, io::Read};
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("site");
+    fs::create_dir(&dir)?;
+    let text = "Connect ".repeat(10_000);
+    fs::write(dir.join("index.html"), "page")?;
+    fs::write(dir.join("main.js"), &text)?;
+    let path = temp.path().join("site.zip");
+    pack(&dir, &path)?;
+    let app = mount(Router::new(), Bundle::open(&path, None)?);
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        requests.spawn(encoded(app.clone(), "/main.js", "gzip, deflate, br"));
+    }
+    let mut bodies = vec![];
+    while let Some(answer) = requests.join_next().await {
+        let (encoding, body) = answer??;
+        assert_eq!(encoding.context("not compressed")?, "gzip");
+        bodies.push(body);
+    }
+    assert_eq!(bodies.len(), 100);
+    // All answers give the same memory, so the work was done once.
+    let places: BTreeSet<_> = bodies.iter().map(|body| body.as_ptr()).collect();
+    assert_eq!(places.len(), 1);
+    let mut plain = String::new();
+    flate2::read::GzDecoder::new(&*bodies[0]).read_to_string(&mut plain)?;
+    assert_eq!(plain, text);
+
+    // A client that takes no gzip gets the file as it is, and so does everyone
+    // when a file would only grow.
+    for (path, encoding, expected) in [
+        ("/main.js", "br", &*text),
+        ("/main.js", "gzip;q=0", &*text),
+        ("/index.html", "gzip", "page"),
+    ] {
+        let (encoding, body) = encoded(app.clone(), path, encoding).await?;
+        assert_eq!((encoding, &*body), (None, expected.as_bytes()), "{path}");
+    }
     Ok(())
 }
 

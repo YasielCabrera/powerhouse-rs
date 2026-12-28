@@ -4,6 +4,7 @@ import { build, transform } from "esbuild";
 import { createHash } from "node:crypto";
 import { dirname, join, posix } from "node:path";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { HASHED } from "./client.mjs";
 import { copyFiles } from "../../ph-connect-worker/js/package.mjs";
 import { record } from "../../ph-connect-worker/js/licenses.mjs";
 
@@ -28,7 +29,13 @@ export async function offline({
             .replaceAll("\\", "/"),
         )
         .sort();
+  // The site serves these files for good, so the service worker takes the copy
+  // that the page already loaded.
+  const hashed = new Set(
+    capture ? [] : JSON.parse(readFileSync(join(out, HASHED), "utf8")),
+  );
   const excluded = new Set([
+    HASHED,
     "powerhouse.config.json",
     "manifest.webmanifest",
     "index.html",
@@ -44,9 +51,11 @@ export async function offline({
     )
     .map((name) => ({
       url: base + name,
-      revision: createHash("sha256")
-        .update(readFileSync(join(out, name)))
-        .digest("hex"),
+      revision: hashed.has(name)
+        ? null
+        : createHash("sha256")
+            .update(readFileSync(join(out, name)))
+            .digest("hex"),
     }));
   const settings = {
     EMBEDDED_BASE_MANIFEST: manifest,

@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -13,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { brand, defaultIcons } from "./brand.mjs";
-import { buildClient, changes } from "./client.mjs";
+import { buildClient, changes, HASHED } from "./client.mjs";
 
 const { version } = JSON.parse(
   readFileSync("node_modules/@powerhousedao/reactor-browser/package.json"),
@@ -93,8 +94,18 @@ test("a build stops when Connect has no place for a change", async (t) => {
       ...more,
     });
   const start = () => readFileSync(join(out, "index.html"), "utf8");
+  // A browser keeps the files in this list for good.
+  const listed = () => {
+    const names = JSON.parse(readFileSync(join(out, HASHED), "utf8"));
+    const kinds = readdirSync(out).filter((name) =>
+      /^(chunk|asset)-/.test(name),
+    );
+    assert.deepEqual(names, kinds.sort());
+    return names;
+  };
 
   await site();
+  listed();
   assert.match(start(), /href="\/team\/icon.ico"/);
   assert.match(start(), /src="\/team\/bootstrap.js"/);
 
@@ -106,9 +117,13 @@ test("a build stops when Connect has no place for a change", async (t) => {
     capture: true,
     bundled: "ph-bundled-packages-virtual",
   });
-  write(shell, { "ph-shell.json": JSON.stringify({ version }) });
+  write(shell, {
+    "ph-shell.json": JSON.stringify({ version }),
+    "asset-BROOM567.woff2": "font",
+  });
   rmSync(out, { recursive: true });
   await site({ root: undefined, shell, profileNamespace: "test" });
+  assert(listed().includes("asset-BROOM567.woff2"));
   assert.match(start(), /src="\/team\/bootstrap.js"/);
 
   // The program that imports the file knows its new name, as after a change

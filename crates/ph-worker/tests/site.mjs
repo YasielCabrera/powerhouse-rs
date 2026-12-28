@@ -30,6 +30,10 @@ function pack({ basePath, drives = [], more = {} }) {
     "index.html": page(basePath ?? ""),
     "help.html": "<p>Help</p>",
     "main.js": "start()",
+    // The build gives the first name, and a person the other one.
+    "chunk-AB2CD7EF.js": "chunk()",
+    "asset-HOMEPAGE.svg": "<svg/>",
+    "powerhouse.hashed.json": '["chunk-AB2CD7EF.js"]',
     "assets/app.css": "body {}",
     "icon.svg": "<svg/>",
     "@scope/a+b.js": "scoped()",
@@ -131,6 +135,8 @@ const root = check("A site at the root", first, (host) =>
       ["/help.html"],
       ["/main.js"],
       ["/main.js", "*/*", "HEAD"],
+      ["/chunk-AB2CD7EF.js"],
+      ["/asset-HOMEPAGE.svg"],
       ["/assets/app.css"],
       ["/icon.svg"],
       ["/?theme=dark", HTML],
@@ -207,15 +213,17 @@ const second = settings({
 });
 const nested = check("A site below the prefix of a server", second, (host) =>
   beside(second, async (native) => {
-    const [, , , off] = await same(host, native, [
+    const [, , , hashed, off] = await same(host, native, [
       ["/team", HTML],
       ["/team/connect?theme=dark"],
       ["/team/connect/main.js"],
+      ["/team/connect/chunk-AB2CD7EF.js"],
       ["/team/connect/powerhouse.config.json"],
       ["/team/connect/", HTML],
       ["/team/connect/d/one/two", HTML],
       ["/team/explorer/assets/v1/explorer.js"],
     ]);
+    assert.match(hashed["cache-control"], /immutable/);
     assert.equal(off["content-security-policy"], null);
     assert.equal(host.count("start"), 0, "a file started the object");
     await same(host, native, [
@@ -257,6 +265,7 @@ const proxied = check("A site without the prefix", third, (host) =>
     await same(host, native, [
       ["/team/settings/look", HTML],
       ["/team/main.js"],
+      ["/team/chunk-AB2CD7EF.js"],
       ["/team/@scope/a+b.js"],
       ["/team/missing.js"],
     ]);

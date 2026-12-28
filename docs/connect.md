@@ -503,8 +503,10 @@ The history has no fixed limit in the browser. The worker stores a database file
 
 1. Record the ZIP SHA-256 independently at build time. Run `ph-rs connect inspect site.zip --sha256 EXPECTED` on the deployment machine.
 2. Start `ph-switchboard --connect site.zip --connect-sha256 EXPECTED` with matching node settings, or set `server.connect.bundle` and `server.connect.sha256`. [A server in a Worker](worker.md#the-connect-site) takes the same settings. Each deployment can have [its own settings](#change-the-settings-of-one-deployment). A custom product binary can pass these to the same builder.
-3. Open `/` and verify the application and the drive. Check `/ready`, `/graphql/r` and `/explorer`. The ZIP server supports compressed responses and cache validators. API routes remain separate from client navigation.
+3. Open `/` and verify the application and the drive. Check `/ready`, `/graphql/r` and `/explorer`. API routes remain separate from client navigation.
 4. Keep the previous ZIP and compatible model versions. Test the update with pending edits and an offline browser restart. A code rollback is safe only while the previous code can read the stored profile and signed model history. A release from before the files had parts cannot open a profile with a file above 16 MiB. It reports a `VersionError` and changes nothing.
+
+A browser keeps the files that the build named after a hash of their content, such as `chunk-AB2CD7EF.js`, for a year and does not ask for them again. The build lists them in `powerhouse.hashed.json`. The browser asks for every other file each time, and gets it only after a change. The server compresses a file at the first request for it and keeps the result in memory. For [a site in a Worker](worker.md#the-connect-site), the platform compresses the files. There, a file of your own in the folder `public` whose name starts with `chunk-` or `asset-` makes the browser ask each time for all files with the same start. If a proxy or a CDN is in front of the server, let it keep the header `Cache-Control`.
 
 Tabs of two releases can be open during an update. The first tab of the new release makes the old worker finish the writes that it accepted and stop. All tabs then reload and connect to one worker of the new release. An old tab that is served from the offline cache can keep the old release until it reloads.
 
