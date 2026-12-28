@@ -504,16 +504,13 @@ async fn rows_without_a_beginning_take_one_attempt_each() -> Result<()> {
     Ok(())
 }
 
-/// A connection that changes the title of one task and not its signature.
-struct Tamper(LocalPeer, &'static str);
+/// A connection that changes operations and not their signatures.
+struct Tamper(LocalPeer, fn(&mut ph_sdk::Operation));
 impl Tamper {
     fn change(&self, page: &mut [ph_sync::Envelope]) {
         let rows = page.iter_mut().flat_map(|e| e.operations.iter_mut());
         for row in rows.flatten() {
-            let input = &mut row.operation.action.input;
-            if input["id"] == self.1 && row.operation.action.kind == "ADD_TASK" {
-                input["title"] = "changed".into();
-            }
+            (self.1)(&mut row.operation);
         }
     }
 }
@@ -550,7 +547,11 @@ async fn the_receiver_reports_an_operation_with_a_bad_signature() -> Result<()> 
     client.apply(&damaged, task("bad")).await?;
     client.apply(&damaged, task("good")).await?;
     client.apply(&intact, task("other")).await?;
-    let network = Tamper(peer(&server), "bad");
+    let network = Tamper(peer(&server), |o| {
+        if o.action.input["id"] == "bad" {
+            o.action.input["title"] = "changed".into();
+        }
+    });
     sync.sync(&remote, &network, TIME).await?;
     assert_eq!(tasks(&host.read().require(&intact).await?), ["other"]);
     assert_eq!(tasks(&host.read().require(&damaged).await?), ["good"]);
@@ -590,7 +591,11 @@ async fn the_receiver_reports_an_operation_with_a_bad_signature() -> Result<()> 
     // The receiving client reports one as well.
     host.apply(&damaged, task("from the server")).await?;
     host.apply(&intact, task("next")).await?;
-    let network = Tamper(peer(&server), "from the server");
+    let network = Tamper(peer(&server), |o| {
+        if o.action.input["id"] == "from the server" {
+            o.action.input["title"] = "changed".into();
+        }
+    });
     sync.sync(&remote, &network, TIME).await?;
     assert_eq!(tasks(&client.read().require(&intact).await?).len(), 2);
     let letters = sync.load(Role::Request, NAME).await?.dead_letters;
@@ -599,6 +604,78 @@ async fn the_receiver_reports_an_operation_with_a_bad_signature() -> Result<()> 
             .iter()
             .any(|d| d.error_type == "SIGNATURE_INVALID" && d.job_id != bad.operation.id)
     );
+    Ok(())
+}
+
+/// As in TypeScript, the sender holds the document until the receiver announces
+/// something new. That is no failure for the sender.
+#[tokio::test]
+async fn a_document_of_an_unsupported_protocol_is_held_by_its_sender() -> Result<()> {
+    fn earlier(o: &mut ph_sdk::Operation) {
+        let input = &mut o.action.input;
+        if o.action.kind == "CREATE_DOCUMENT" && input["model"] == ph_examples::SPRINT {
+            input["protocolVersions"] = json!({"base-reducer":2,"signature":2});
+        }
+    }
+    let held = async |sync: &SyncManager, role| -> Result<Vec<String>> {
+        Ok(sync.load(role, NAME).await?.holds.into_keys().collect())
+    };
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let (client, sync) = app()?;
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    let network = Tamper(peer(&server), earlier);
+
+    // The client cannot run the document of the server.
+    let theirs = add(&host, &hub, ph_examples::SPRINT, "Theirs").await?;
+    host.apply(&theirs, task("first")).await?;
+    sync.sync(&remote, &network, TIME).await?;
+    assert_eq!(
+        errors(&sync, Role::Request).await?,
+        ["UNSUPPORTED_PROTOCOL"]
+    );
+    host.apply(&theirs, task("second")).await?;
+    let result = sync.sync(&remote, &network, TIME).await?;
+    assert_eq!(result.received, 0, "the server sends nothing more of it");
+    assert_eq!(held(&server, Role::Serve).await?, [&*theirs.document_id]);
+    assert_eq!(errors(&server, Role::Serve).await?, [""; 0]);
+
+    // The server cannot run the document of the client.
+    let ours = add(&client, &hub, ph_examples::SPRINT, "Ours").await?;
+    client.apply(&ours, task("first")).await?;
+    sync.sync(&remote, &network, TIME).await?;
+    assert_eq!(
+        errors(&server, Role::Serve).await?,
+        ["UNSUPPORTED_PROTOCOL"]
+    );
+    client.apply(&ours, task("second")).await?;
+    let result = sync.sync(&remote, &network, TIME).await?;
+    assert_eq!(result.pushed, 0, "the client sends nothing more of it");
+    assert_eq!(held(&sync, Role::Request).await?, [&*ours.document_id]);
+    assert_eq!(
+        errors(&sync, Role::Request).await?,
+        ["UNSUPPORTED_PROTOCOL"]
+    );
+
+    // Everything else goes on. After a new manifest the server sends the
+    // document once more, and the client still cannot run it.
+    let other = add(&host, &hub, ph_examples::SPRINT, "Other").await?;
+    let usual = peer(&server);
+    sync.sync(&remote, &usual, TIME).await?;
+    assert_eq!(named(&client, &other).await?, "Other");
+    let mut manifest = sync.manifest().clone();
+    manifest.features.insert("example".into(), [1].into());
+    manifest.sequence += 1;
+    manifest.refresh();
+    let next = SyncManager::new(client.reactor().clone()).with_manifest(manifest)?;
+    let result = next.sync(&remote, &usual, TIME).await?;
+    assert!(result.received > 0);
+    next.sync(&remote, &usual, TIME).await?;
+    assert_eq!(held(&server, Role::Serve).await?, [&*theirs.document_id]);
+    host.apply(&theirs, task("third")).await?;
+    let result = next.sync(&remote, &usual, TIME).await?;
+    assert_eq!(result.received, 0);
     Ok(())
 }
 
@@ -753,7 +830,7 @@ async fn an_operation_that_the_store_refuses_stops_only_its_document() -> Result
         }
         assert_eq!(letters.len(), 1, "{edit}: {letters:?}");
         assert_eq!(letters[0].document_id, refused.document_id);
-        assert_eq!(letters[0].error_type, "SYNC_OPERATION_FAILED");
+        assert_eq!(letters[0].error_type, "UNCLASSIFIED");
         assert!(!letters[0].error.contains('\0'));
         assert!(tasks(&client.read().require(&refused).await?).is_empty());
 

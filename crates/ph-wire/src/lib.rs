@@ -357,7 +357,7 @@ pub fn check_protocol(versions: &Value) -> Result<()> {
         Some(version) => format!("signature {version}"),
         None => "legacy signatures".into(),
     };
-    bail!(Fault::PEER_PROTOCOL_UNSUPPORTED.because(format!(
+    bail!(Fault::UNSUPPORTED_PROTOCOL_VERSION.because(format!(
         "the document has base-reducer {base} and {signature}, and this version supports base-reducer 3 and signature 2. {PROTOCOL_GUIDE}"
     )))
 }

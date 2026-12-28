@@ -1,4 +1,4 @@
-use crate::quarantine::Cause;
+use crate::quarantine::{Cause, UNSUPPORTED};
 use crate::{Channel, Envelope, Filter, Manifest, Page, Poll, Role, SyncManager, Touch, Touched};
 use anyhow::{Context, Result, ensure};
 use ph_rt::async_trait;
@@ -505,6 +505,16 @@ impl SyncManager {
                 if letter.error_type == "MARKER_REFUSED" {
                     ch.marker_acks.remove(&letter.document_id);
                     ch.marker_refusals.insert(letter.document_id.clone());
+                }
+                if letter.error_type == UNSUPPORTED {
+                    // As in TypeScript, this is no failure: the document waits
+                    // until the server announces that it can run it.
+                    ch.drop_failed(&letter);
+                    let id = letter.document_id;
+                    if ch.visible.contains_key(&id) || ch.holds.contains_key(&id) {
+                        ch.refused.insert(id);
+                    }
+                    continue;
                 }
                 reported.push(letter.clone());
                 let known = ch
