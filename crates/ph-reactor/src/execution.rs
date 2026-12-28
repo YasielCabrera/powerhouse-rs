@@ -1046,7 +1046,8 @@ impl Reactor {
                 self.write_members(&key.document_id, changes, appended, batch)
                     .await?;
             }
-            for (id, dispatches) in &projection.dispatches {
+            let kept = self.config().store_dispatches;
+            for (id, dispatches) in projection.dispatches.iter().filter(|_| kept) {
                 // A replay reconstructs effects, but never schedules old ones.
                 if !delta.incoming.contains(id) || input.source_peer.is_some() {
                     continue;
@@ -1097,8 +1098,9 @@ impl Reactor {
         job.consistency_token = token;
         Ok(())
     }
-    /// Durable outgoing model messages. Call `ack_dispatch` only after an
-    /// idempotent consumer has committed its effect.
+    /// Durable outgoing model messages, if [`Config::store_dispatches`] is on.
+    /// Call `ack_dispatch` only after an idempotent consumer has committed its
+    /// effect.
     pub async fn dispatches(&self, limit: u32) -> Result<Vec<(String, Dispatch)>> {
         self.store()
             .scan(DISPATCH, "", None, limit)

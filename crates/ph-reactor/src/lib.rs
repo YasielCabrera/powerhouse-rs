@@ -180,6 +180,10 @@ pub struct Config {
     /// How long `prune_receipts` keeps the receipt of a finished job. `None`
     /// keeps every receipt.
     pub job_retention: Option<Duration>,
+    /// Keep each message that a reducer dispatches, until the host reads it with
+    /// [`Reactor::dispatches`] and confirms it. Without a reader the store grows
+    /// with each message, so by default they are dropped, as in TypeScript.
+    pub store_dispatches: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -207,6 +211,7 @@ impl Default for Config {
             access_cache: None,
             page_weight: None,
             job_retention: Some(Duration::from_secs(7 * 24 * 60 * 60)),
+            store_dispatches: false,
         }
     }
 }

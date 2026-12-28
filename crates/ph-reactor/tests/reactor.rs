@@ -629,3 +629,53 @@ async fn direct_deletion_reads_follow_document_decisions_and_never_survive_purge
     }
     Ok(())
 }
+
+/// Nobody reads the messages of a model by default, so they do not stay.
+#[tokio::test]
+async fn messages_of_a_model_stay_only_when_the_host_asks_for_them() -> Result<()> {
+    use ph_store::Store as _;
+    #[derive(Default, serde::Serialize, serde::Deserialize, ph_model::ModelType)]
+    struct Bell {
+        rings: u32,
+    }
+    for kept in [false, true] {
+        let bell = ph_model::ModelBuilder::new("lab/bell", "Bell", 1, Bell::default())
+            .global::<ph_model::Empty>("bell", "ring", |bell, _, ctx| {
+                bell.rings += 1;
+                for to in ["door", "phone"] {
+                    ctx.dispatch(json!({"to": to, "ring": bell.rings}));
+                }
+                Ok(())
+            })
+            .build()?;
+        let mut registry = ph_model::Registry::default();
+        registry.register(bell)?;
+        let store = Arc::new(ph_store::MemoryStore::default());
+        let config = ph_reactor::Config {
+            store_dispatches: kept,
+            ..ph_reactor::Config::default()
+        };
+        let r = Reactor::builder(registry)
+            .store(store.clone())
+            .config(config)
+            .build()?;
+        let bell = r.create("lab/bell", Default::default()).await?;
+        let key = bell.document().await?.key();
+        r.execute(&key, vec![Action::new("RING", json!({}))])
+            .await?;
+        let rows = store.scan("reactor.dispatch", "", None, 10).await?;
+        let found = r.dispatches(10).await?;
+        assert_eq!(
+            (rows.len(), found.len()),
+            if kept { (2, 2) } else { (0, 0) }
+        );
+        for (n, (id, message)) in found.iter().enumerate() {
+            let to = ["door", "phone"][n];
+            assert_eq!(message.body, json!({"to": to, "ring": 1}));
+            assert_eq!((&message.key, message.index), (&key, n));
+            r.ack_dispatch(id).await?;
+            assert_eq!(r.dispatches(10).await?.len(), 1 - n);
+        }
+    }
+    Ok(())
+}
