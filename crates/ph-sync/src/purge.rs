@@ -1,6 +1,6 @@
-use crate::{Channel, DeadLetter, Hold, Role, SyncManager, state::Pointer};
+use crate::{Channel, DeadLetter, Hold, Role, SyncManager, queue::Pointer};
 use anyhow::{Result, ensure};
-use ph_reactor::{Erased, Looked};
+use ph_reactor::{Erased, Erasures, Looked};
 use ph_wire::{DOCUMENT, HoldReason, Refusal};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -104,20 +104,43 @@ impl SyncManager {
             anyhow::bail!("PurgeMarkerNotFoundError")
         };
         let record = Erased::from(record);
-        Ok(self
-            .channels()
-            .await?
+        let mut channels = self.channels().await?;
+        self.recall_created(&mut channels, &[id]).await?;
+        Ok(channels
             .iter()
             .filter(|ch| self.relevant(ch, &record) && !ch.marker_acks.contains_key(id))
             .map(|ch| self.unconfirmed(ch, id))
             .collect())
     }
 
+    /// Find the erased documents that the peer made and maybe cannot read now.
+    async fn owe_created(
+        &self,
+        ch: &mut Channel,
+        erasures: &Erasures,
+        looked: Looked,
+    ) -> Result<()> {
+        let list = Some((looked.epoch, looked.erased));
+        if ch.memo.made == list {
+            return Ok(());
+        }
+        let ids = erasures.documents.iter().map(|record| &*record.id);
+        let ids: Vec<_> = ids
+            .filter(|id| !ch.marker_acks.contains_key(*id) && !ch.had(id))
+            .collect();
+        let known = std::mem::take(&mut ch.created);
+        let found = self.recall_created(std::slice::from_mut(ch), &ids).await;
+        ch.owed.extend(std::mem::replace(&mut ch.created, known));
+        found?;
+        ch.memo.made = list;
+        Ok(())
+    }
     pub(crate) async fn queue_markers(&self, ch: &mut Channel, looked: Looked) -> Result<()> {
         let erasures = self.reactor.erasures(looked).await?;
         // Marker pointers are separate from the purged event stream. A peer
         // created after erasure needs the marker even with no new log event.
         let mut allowed = BTreeSet::new();
+        self.owe_created(ch, &erasures, looked).await?;
         let had = std::mem::take(&mut ch.owed);
         for record in &erasures.documents {
             let id = &*record.id;
@@ -191,6 +214,7 @@ impl SyncManager {
                 scope: DOCUMENT.into(),
                 sent: false,
                 taken: false,
+                late: false,
             });
         }
         Ok(())
@@ -234,7 +258,9 @@ impl SyncManager {
     /// Never substitute the feed high-water mark for the peer's own ack.
     pub async fn delete_pending(&self, id: &str) -> Result<Vec<Unconfirmed>> {
         let mut pending = Vec::new();
-        for ch in self.channels().await? {
+        let mut channels = self.channels().await?;
+        self.recall_created(&mut channels, &[id]).await?;
+        for ch in channels {
             if ch.drive != id
                 && !ch.visible.contains_key(id)
                 && !ch.created.contains(id)

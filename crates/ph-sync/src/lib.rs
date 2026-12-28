@@ -13,6 +13,7 @@ pub use moves::{Peers, door};
 mod outbox;
 mod purge;
 mod quarantine;
+mod queue;
 pub use purge::Unconfirmed;
 pub use quarantine::Remedy;
 mod received;
@@ -48,6 +49,9 @@ const INBOX: &str = "sync.inbox";
 /// The documents of a channel, apart from its state. An exchange that finds
 /// nothing new then neither reads nor writes them.
 const VISIBLE: &str = "sync.visible";
+/// One record for each document that a peer made here. It has the document, also
+/// when it may not read it any more.
+const CREATED: &str = "sync.created";
 
 /// See [`Access::versions`]. The two parts move on their own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -175,7 +179,7 @@ impl SyncManager {
             health: Arc::default(),
             sessions: Arc::default(),
             page_size: 128,
-            // Every poll writes the queue again. The rest stays in the log.
+            // The rest stays in the log.
             max_buffered: 1024,
             max_push: MAX_PUSH_OPERATIONS,
             max_answer: PAGE_BYTES,

@@ -12,6 +12,7 @@ mod passes;
 mod peers;
 mod purge;
 mod quarantine;
+mod records;
 mod replaced;
 mod since;
 mod status;

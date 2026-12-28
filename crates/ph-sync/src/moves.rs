@@ -1,6 +1,6 @@
 //! A drive moves to another object of its server. Its peers register there
 //! again and compare their operations, so no channel moves.
-use crate::{Role, SyncManager};
+use crate::{CREATED, Role, SyncManager};
 use anyhow::{Result, ensure};
 use ph_wire::Fault;
 use std::collections::BTreeSet;
@@ -38,7 +38,19 @@ impl SyncManager {
                 ))
             );
             peers.busy |= channel.staged > 0 || channel.parts > 0;
+            let prefix = channel.created_key("");
             peers.created.extend(channel.created);
+            let mut after = None;
+            loop {
+                let store = self.reactor.store();
+                let page = store.scan(CREATED, &prefix, after.as_deref(), 512).await?;
+                let Some(last) = page.last() else { break };
+                after = Some(last.key.clone());
+                let ids = page
+                    .iter()
+                    .filter_map(|entry| entry.key.strip_prefix(&prefix));
+                peers.created.extend(ids.map(str::to_owned));
+            }
         }
         Ok(peers)
     }

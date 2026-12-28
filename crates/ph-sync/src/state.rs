@@ -1,6 +1,7 @@
 use crate::{
-    Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch, VISIBLE,
+    CREATED, Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch, VISIBLE,
     quarantine::{Quarantine, Rejection},
+    queue::Queue,
     unconfirmed::Unconfirmed,
     visible::{Memo, Visible},
 };
@@ -10,7 +11,7 @@ use ph_wire::{HoldReason, Refusal, validate_name};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
@@ -51,7 +52,7 @@ pub struct Progress {
     pub scanned: u64,
     pub allocated: u64,
 }
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Hold {
     pub remote_name: String,
@@ -72,21 +73,7 @@ pub struct DeadLetter {
     pub operation_count: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Pointer {
-    #[serde(default)]
-    pub marker: bool,
-    pub source: u64,
-    pub ordinal: u64,
-    pub id: String,
-    pub scope: String,
-    pub sent: bool,
-    /// A sent marker that the peer does not confirm now. See `Unconfirmed`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub taken: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
     pub role: Role,
@@ -152,7 +139,10 @@ pub struct Channel {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) owed: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) outbox: VecDeque<Pointer>,
+    pub(crate) outbox: Queue,
+    /// More of them that the log has. The next look at it queues them again.
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub(crate) unsent: usize,
     /// Stored apart from this state, see `set`.
     #[serde(
         default,
@@ -167,6 +157,9 @@ pub struct Channel {
     pub(crate) set_changed: bool,
     #[serde(skip)]
     pub(crate) memo: Memo,
+    /// Of the look at the log that made the queue, see `Looked`.
+    #[serde(skip)]
+    pub(crate) epoch: Option<u64>,
     #[serde(default)]
     pub(crate) refused: BTreeSet<String>,
     /// Documents whose received rows wait for a retry.
@@ -186,7 +179,9 @@ pub struct Channel {
     /// go to it in spite of `since`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) was_held: BTreeSet<String>,
-    #[serde(default)]
+    /// Documents that the peer made and that have no record of their own yet,
+    /// see `CREATED`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) created: BTreeSet<String>,
     #[serde(default)]
     pub(crate) source: Option<String>,
@@ -201,6 +196,9 @@ fn read_visible<'de, D: Deserializer<'de>>(from: D) -> Result<Arc<Visible>, D::E
     Visible::deserialize(from).map(Arc::new)
 }
 fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+fn is_none(count: &usize) -> bool {
     *count == 0
 }
 
@@ -277,7 +275,7 @@ impl Channel {
             role: self.role,
             collection_id: self.collection_id.clone(),
             progress: self.progress.clone(),
-            pending: self.outbox.len() + self.unconfirmed.rows(),
+            pending: self.outbox.len() + self.unsent + self.unconfirmed.rows(),
             staged: self.staged,
             held: self.holds.len(),
             failed: self.dead_letters.len(),
@@ -320,11 +318,13 @@ impl Channel {
             staged: 0,
             parts: 0,
             progress: Progress::default(),
-            outbox: VecDeque::new(),
+            outbox: Queue::default(),
+            unsent: 0,
             visible: Arc::default(),
             set: None,
             set_changed: false,
             memo: Memo::default(),
+            epoch: None,
             holds: BTreeMap::new(),
             dead_letters: vec![],
             tracked_letters: Default::default(),
@@ -375,18 +375,32 @@ impl Channel {
         Ok(())
     }
     /// The state without what each request of an idle peer moves.
-    pub(crate) fn lasting(&mut self) -> Value {
-        let mut state = self.state();
-        state["lastExchangeAt"] = Value::Null;
-        state["peerReceivedAt"] = Value::Null;
-        state["progress"]["scanned"] = Value::Null;
+    pub(crate) fn lasting(&mut self) -> Self {
+        let mut state = self.packed();
+        state.last_exchange_at = None;
+        state.peer_received_at = None;
+        state.progress.scanned = 0;
+        // A look at the log finds more of them and changes nothing.
+        state.unsent = 0;
         state
     }
-    /// The stored state. The documents have their own record.
-    fn state(&mut self) -> Value {
+    /// The state for the store. The documents have their own record.
+    fn packed(&mut self) -> Self {
         let visible = std::mem::take(&mut self.visible);
-        let mut state = json!(self);
-        self.visible = visible;
+        let memo = std::mem::take(&mut self.memo);
+        let mut state = self.clone();
+        (self.visible, self.memo) = (visible, memo);
+        state.saved_exchange_at = None;
+        state.scanned_events = false;
+        state.set_changed = false;
+        state.tracked_letters.clear();
+        state.revision = 0;
+        state.epoch = None;
+        state.pack();
+        state
+    }
+    fn state(&mut self) -> Value {
+        let mut state = json!(self.packed());
         if let Some(fields) = state.as_object_mut() {
             fields.remove("visible");
         }
@@ -399,6 +413,7 @@ impl Channel {
     pub(crate) fn restart(&mut self, received: u64) {
         // `visible` stays, because it tells which deletions to send.
         self.outbox.clear();
+        self.unsent = 0;
         self.memo.markers = None;
         self.catch_up.clear();
         self.progress.scanned = 0;
@@ -466,11 +481,18 @@ impl SyncManager {
     pub(crate) async fn save(&self, state: &mut Channel, mut batch: Commit) -> Result<()> {
         let key = state.storage_key();
         self.save_visible(state, &mut batch)?;
+        let created = self.save_created(state, &mut batch);
         batch
             .guard(STATE, &key, state.revision)
             .put(STATE, &key, state.state());
         let commit = self.reactor.store().commit(batch);
-        let receipt = self.tally.watch(commit).await?;
+        let receipt = match self.tally.watch(commit).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                state.created.extend(created);
+                return Err(error.into());
+            }
+        };
         if self.reactor.config().observer.is_some() {
             for letter in &state.dead_letters {
                 if !state.tracked_letters.contains(&letter.job_id) {
@@ -499,13 +521,17 @@ impl SyncManager {
     pub(crate) async fn save_request(
         &self,
         ch: &mut Channel,
-        before: Option<&Value>,
+        before: Option<&Channel>,
     ) -> Result<()> {
         let quiet = match (ch.saved_exchange_at, ch.last_exchange_at) {
             (Some(saved), Some(last)) => (0..QUIET_MS).contains(&(last - saved)),
             (saved, last) => saved == last,
         };
-        if quiet && !ch.set_changed && !ch.scanned_events && before == Some(&ch.lasting()) {
+        if quiet
+            && !ch.set_changed
+            && !ch.scanned_events
+            && before.is_some_and(|before| *before == ch.lasting())
+        {
             self.remember(ch);
             return Ok(());
         }
@@ -559,12 +585,24 @@ impl SyncManager {
         page.collect::<Result<_>>().map(Some)
     }
     pub async fn remove(&self, role: Role, id: &str) -> Result<()> {
-        let key = role.key(id);
-        let _guard = self.lock(&key).await;
+        let _guard = self.lock(&role.key(id)).await;
         let (revision, channel) = self.maybe(role, id).await?;
-        if let Some(channel) = &channel {
+        self.remove_channel(role, id, revision, channel.as_ref())
+            .await
+    }
+    /// The caller has the lock of the channel.
+    pub(crate) async fn remove_channel(
+        &self,
+        role: Role,
+        id: &str,
+        revision: u64,
+        channel: Option<&Channel>,
+    ) -> Result<()> {
+        let key = role.key(id);
+        if let Some(channel) = channel {
             self.discard(channel, None).await?;
-            self.clear(INBOX, &channel.inbox_prefix()).await?;
+            self.clear(INBOX, &channel.inbox_prefix(), 8).await?;
+            self.clear(CREATED, &channel.created_key(""), 512).await?;
         }
         let mut batch = Commit::default();
         batch

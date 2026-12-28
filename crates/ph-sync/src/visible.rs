@@ -1,7 +1,7 @@
 //! The documents that a channel exchanges. Finding them reads every document
 //! of the collection, so a channel keeps the answer together with all that it
 //! depends on. Anything uncertain finds them again.
-use crate::{AccessVersion, Channel, Role, STATE, SyncManager, VISIBLE};
+use crate::{AccessVersion, CREATED, Channel, Role, STATE, SyncManager, VISIBLE, queue::Derived};
 use anyhow::{Context, Result};
 use ph_reactor::Looked;
 use ph_rt::time::Instant;
@@ -15,6 +15,9 @@ use std::{
     time::Duration,
 };
 
+/// Records that one commit writes or one request reads.
+const LOOKUP: usize = 512;
+
 /// The scopes of each document.
 pub(crate) type Visible = BTreeMap<String, BTreeSet<String>>;
 
@@ -27,7 +30,7 @@ struct Stored {
 /// Everything that decides which documents a channel exchanges, apart from
 /// its filter and its owner, whose change clears it. Read it before the
 /// documents.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Basis {
     /// The end of the log and the last event that can change any answer, see
     /// `Reactor::structure`.
@@ -42,7 +45,7 @@ pub(crate) struct Basis {
 }
 
 /// Where the search for the documents of a channel led.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Walk {
     /// The documents that it asked for and that the channel does not exchange.
     pub others: BTreeSet<String>,
@@ -52,12 +55,15 @@ pub(crate) struct Walk {
 }
 
 /// What the last exchange found out, for as long as nothing changes it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Memo {
     pub documents: Option<(Basis, Arc<Walk>)>,
     /// The erasures that the channel handled.
     pub markers: Option<Handled>,
     pub letters: Option<Shown>,
+    /// The list of the erasures in which the channel searched for documents that
+    /// its peer made.
+    pub made: Option<(u64, u64)>,
 }
 /// The state of a channel after it handled a list of erasures. The same list
 /// changes nothing in the same state.
@@ -69,7 +75,7 @@ pub(crate) struct Handled {
     access: AccessVersion,
 }
 /// The places of the dead letters that the client may hear of.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Shown {
     revision: u64,
     basis: Basis,
@@ -105,20 +111,32 @@ impl Shown {
     }
 }
 
+/// With more operations in the queues of all channels, a channel finds its own
+/// ones in the log again at each exchange. They need about 10 MB.
+const MAX_QUEUED: usize = 65_536;
+
 /// What this process knows about the stored state of a channel.
 pub(crate) struct Known {
     revision: u64,
     set: String,
     visible: Arc<Visible>,
     memo: Memo,
+    queue: Option<Derived>,
     last_exchange_at: Option<i64>,
     used: Instant,
+}
+impl Known {
+    fn queued(&self) -> usize {
+        self.queue.as_ref().map_or(0, Derived::len)
+    }
 }
 /// The channels of closed clients stay in the store, but not in the memory of
 /// this process. A client that returns finds its documents again.
 #[derive(Default)]
 pub(crate) struct Memory {
     channels: BTreeMap<String, Known>,
+    /// The length of all queues together.
+    queued: usize,
     swept: Option<Instant>,
 }
 impl Memory {
@@ -126,12 +144,29 @@ impl Memory {
         let due = |last: Instant| now.saturating_duration_since(last) >= after;
         if self.swept.is_none_or(due) {
             self.channels.retain(|_, known| !due(known.used));
+            self.queued = self.channels.values().map(Known::queued).sum();
             self.swept = Some(now);
+        }
+    }
+    fn insert(&mut self, key: String, mut known: Known) {
+        self.remove(&key);
+        if self.queued + known.queued() > MAX_QUEUED {
+            known.queue = None;
+        }
+        self.queued += known.queued();
+        self.channels.insert(key, known);
+    }
+    fn remove(&mut self, key: &str) {
+        if let Some(known) = self.channels.remove(key) {
+            self.queued -= known.queued();
         }
     }
 }
 
 impl Channel {
+    pub(crate) fn created_key(&self, id: &str) -> String {
+        format!("{}\n{id}", self.storage_key())
+    }
     pub(crate) fn show(&mut self, visible: Visible) {
         if *self.visible != visible {
             self.visible = Arc::new(visible);
@@ -196,6 +231,11 @@ impl SyncManager {
                 ch.visible = known.visible.clone();
                 if known.revision == ch.revision {
                     ch.memo = known.memo.clone();
+                    match &known.queue {
+                        Some(queue) => ch.resume(queue),
+                        // The erasures in it are gone too.
+                        None => ch.memo.markers = None,
+                    }
                     ch.last_exchange_at = ch.last_exchange_at.max(known.last_exchange_at);
                 }
                 return Ok(true);
@@ -221,6 +261,41 @@ impl SyncManager {
         }
         Ok(())
     }
+    /// Give some of the documents that the peer made records of their own.
+    /// Returns them. They are not in the state any more.
+    pub(crate) fn save_created(&self, ch: &mut Channel, batch: &mut Commit) -> BTreeSet<String> {
+        let mut created = std::mem::take(&mut ch.created);
+        // An earlier version kept all of them in the state.
+        if let Some(rest) = created.iter().nth(LOOKUP).cloned() {
+            ch.created = created.split_off(&rest);
+        }
+        for id in &created {
+            batch.put(CREATED, ch.created_key(id), json!(true));
+        }
+        created
+    }
+    /// Add those of these documents that the peers of the channels made.
+    pub(crate) async fn recall_created(
+        &self,
+        channels: &mut [Channel],
+        ids: &[&str],
+    ) -> Result<()> {
+        let mut places = BTreeMap::new();
+        for (place, ch) in channels.iter().enumerate() {
+            for id in ids {
+                places.insert(ch.created_key(id), (place, *id));
+            }
+        }
+        let keys: Vec<_> = places.keys().map(String::as_str).collect();
+        for keys in keys.chunks(LOOKUP) {
+            for entry in self.reactor.store().lookup(CREATED, keys).await? {
+                if let Some((place, id)) = places.get(&entry.key) {
+                    channels[*place].created.insert((*id).to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
     /// Add the times that this process did not store yet.
     pub(crate) fn recall_exchanges(&self, channels: &mut [Channel]) {
         let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
@@ -243,15 +318,16 @@ impl SyncManager {
                 set: set.clone(),
                 visible: ch.visible.clone(),
                 memo: ch.memo.clone(),
+                queue: ch.derived(),
                 last_exchange_at: ch.last_exchange_at,
                 used: now,
             };
-            known.channels.insert(ch.storage_key(), entry);
+            known.insert(ch.storage_key(), entry);
         }
     }
     pub(crate) fn forget(&self, key: &str) {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
-        known.channels.remove(key);
+        known.remove(key);
     }
 }
 
@@ -270,10 +346,11 @@ mod tests {
                 set: "set".into(),
                 visible: Arc::default(),
                 memo: Memo::default(),
+                queue: None,
                 last_exchange_at: None,
                 used: at,
             };
-            memory.channels.insert(format!("serve:{id}"), known);
+            memory.insert(format!("serve:{id}"), known);
             memory.channels.len()
         };
         // One client stays, and each minute another one comes and goes.
