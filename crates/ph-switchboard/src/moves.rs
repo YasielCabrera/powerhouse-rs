@@ -159,6 +159,9 @@ pub(crate) enum Step {
     Erased {
         drive: String,
         markers: Vec<Operation>,
+        /// The documents of these marks that not everybody could read.
+        #[serde(default)]
+        hidden: BTreeSet<String>,
     },
     /// Everything is there, and no other object shows the drive.
     Show {
@@ -413,14 +416,20 @@ impl Moves {
                 let rows = rows.into_iter().map(|(id, row)| (id, Some(row)));
                 host.set_moved_permissions(rows.collect()).await?;
             }
-            Step::Erased { drive, markers } => {
+            Step::Erased {
+                drive,
+                markers,
+                hidden,
+            } => {
                 let coming = self.0.coming.lock().await;
                 ensure!(coming.contains_key(&drive), "unknown move");
                 for marker in markers {
                     let id = marker.action.input["documentId"].as_str();
                     let id = id.context("invalid mark")?.to_owned();
                     let drives = [drive.clone()].into();
-                    host.reactor.import_marker(&id, &marker, drives).await?;
+                    let hidden = hidden.contains(&id);
+                    let marked = host.reactor.import_marker(&id, &marker, drives, hidden);
+                    marked.await?;
                 }
             }
             Step::Show { drive } => self.show(&drive).await?,
@@ -944,10 +953,12 @@ impl Moves {
             .filter(|mark| mark.collections.contains(drive))
             .peekable();
         while erased.peek().is_some() {
-            let markers = erased.by_ref().take(STEP).map(|mark| mark.marker);
+            let some: Vec<_> = erased.by_ref().take(STEP).collect();
+            let hidden = some.iter().filter(|mark| mark.hidden);
             let step = Step::Erased {
                 drive: drive.clone(),
-                markers: markers.collect(),
+                hidden: hidden.map(|mark| mark.document_id().into()).collect(),
+                markers: some.into_iter().map(|mark| mark.marker).collect(),
             };
             self.tell::<Value>(order.to, step, PATIENCE).await?;
         }

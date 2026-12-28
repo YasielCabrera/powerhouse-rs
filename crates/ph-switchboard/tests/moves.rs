@@ -499,6 +499,7 @@ async fn lossy(run: usize, end: &str, object: usize) -> Result<()> {
     // An erased document stays erased.
     let erased = new.runtime.reactor().markers().await?;
     assert_eq!(erased.len(), 1);
+    assert!(erased[0].hidden, "it was protected");
     // Nothing stays that could go on.
     for store in &server.stores {
         for namespace in ["runtime.leaving", "runtime.arriving"] {

@@ -6,7 +6,7 @@ use crate::typescript_store::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use ph_api::edit_stored_permissions;
+use ph_api::{edit_stored_permissions, guard_stored_permissions};
 use ph_attachments::Header;
 use ph_runtime::{Peer, Runtime};
 use ph_sdk::DocumentKey;
@@ -430,6 +430,9 @@ impl Report {
         }
         self.grant(&permissions, &rebuilt, settings, runtime)
             .await?;
+        // An erasure also removes the permissions that are here.
+        let access = settings.authorization.permissions();
+        guard_stored_permissions(runtime.reactor(), access).await?;
         let service = settings.attachments.service(runtime)?;
         for record in contents.records()? {
             match record? {
@@ -443,7 +446,7 @@ impl Report {
                         .collect();
                     runtime
                         .reactor()
-                        .import_marker(&marker.id, &marker.operation()?, drives)
+                        .import_marker(&marker.id, &marker.operation()?, drives, false)
                         .await
                         .with_context(|| format!("the erasure of {}", marker.id))?;
                     self.erased += 1;

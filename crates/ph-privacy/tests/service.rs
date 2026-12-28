@@ -4,7 +4,8 @@ use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
 use ph_privacy::{ItemStatus, Options, Privacy, RequestStatus, Secret};
-use ph_sdk::{Client, Propagation, Reactor, Subject};
+use ph_sdk::{Client, Propagation, Reactor, Relationship, Subject};
+use ph_store::Store;
 use ph_sync::{LocalChannel, Remote, SyncManager};
 use serde_json::json;
 use std::{
@@ -13,6 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 const ADMIN: &str = "0x000000000000000000000000000000000000aaaa";
+const OWNER: &str = "0x000000000000000000000000000000000000bbbb";
 fn key() -> Secret {
     Secret::new([b's'; 32]).unwrap()
 }
@@ -327,50 +329,183 @@ async fn detached_live_members_and_surviving_drive_remain_outside_the_plan() -> 
     Ok(())
 }
 
+/// The permissions have addresses of people. They go with the document, on
+/// this server and on the one that follows it, and the marker still arrives.
 #[tokio::test]
-async fn retain_permissions_until_the_peer_has_seen_and_acknowledged_the_marker() -> Result<()> {
-    let h = host(Reactor::memory(ph_examples::registry()?)?);
-    let service = Privacy::new(h.clone(), key(), Options::default())?;
-    let c = Client::new(h.reactor.clone());
-    let doc = c.create_named(ph_examples::DRIVE, "shared").await?;
-    let id = &doc.header.id;
-    h.edit_permissions(|p| p.set_owner(id, ADMIN)).await?;
-    let upstream = h.sync.peer(ph_sdk::Subject {
-        address: Some(ADMIN.to_owned()),
-        key: None,
-    });
-    let peer = ph_sync::SyncManager::new(Reactor::memory(ph_examples::registry()?)?)
-        .with_purge_authorities([h.reactor.identity().did().into()])?;
-    let remote = ph_sync::Remote::drive("privacy-watcher", id);
-    let time = std::time::Duration::from_secs(5);
-    peer.sync(&remote, &upstream, time).await?;
-    c.delete(&doc.key(), Propagation::Orphan).await?;
-    let request = service
-        .request(vec![id.clone()], ADMIN, None, vec![])
-        .await?;
-    service.tick().await?;
-    assert_eq!(
-        service.status(&request.request_id).await?.items[0].status,
-        ItemStatus::Waiting
-    );
-    peer.sync(&remote, &upstream, time).await?;
-    for _ in 0..3 {
+async fn an_erasure_removes_the_permissions_on_every_server() -> Result<()> {
+    for of_a_drive in [true, false] {
+        let h = host(Reactor::memory(ph_examples::registry()?)?);
+        let service = Privacy::new(h.clone(), key(), Options::default())?;
+        let c = Client::new(h.reactor.clone());
+        let drive = c.create_named(ph_examples::DRIVE, "shared").await?;
+        let doc = if of_a_drive {
+            drive.clone()
+        } else {
+            let doc = c.create_named(ph_examples::SPRINT, "plan").await?;
+            c.link(&Relationship::new(&drive.key(), &doc.header.id, "child"))
+                .await?;
+            doc
+        };
+        let id = &doc.header.id;
+        for id in [&drive.header.id, id] {
+            h.edit_permissions(|p| p.set_owner(id, OWNER)).await?;
+        }
+        let owner = Subject {
+            address: Some(OWNER.to_owned()),
+            key: None,
+        };
+        let upstream = h.sync.peer(owner);
+
+        let mut follower = host(Reactor::memory(ph_examples::registry()?)?);
+        follower.sync =
+            follower
+                .sync
+                .with_purge_authorities([h.reactor.identity().did().into()])?;
+        let remote = Remote::drive("privacy-watcher", &drive.header.id);
+        let time = Duration::from_secs(5);
+        follower.sync.sync(&remote, &upstream, time).await?;
+        follower
+            .edit_permissions(|p| p.set_owner(id, OWNER))
+            .await?;
+
+        c.delete(&doc.key(), Propagation::Orphan).await?;
+        let request = service
+            .request(vec![id.clone()], ADMIN, None, vec![])
+            .await?;
         service.tick().await?;
+        let state = async || anyhow::Ok(service.status(&request.request_id).await?);
+        assert_eq!(state().await?.items[0].status, ItemStatus::Waiting);
+        follower.sync.sync(&remote, &upstream, time).await?;
+        for _ in 0..3 {
+            service.tick().await?;
+        }
+        assert_eq!(state().await?.items[0].status, ItemStatus::Purged);
+        assert_ne!(state().await?.status, RequestStatus::Complete);
+        assert!(h.authorization()?.permissions(id).is_none());
+        let stored = |h: &Host| {
+            let store = h.reactor.store().clone();
+            async move { anyhow::Ok(store.get("switchboard.permissions", id).await?.value) }
+        };
+        assert!(stored(&h).await?.is_none());
+        assert!(stored(&follower).await?.is_some());
+
+        follower.sync.sync(&remote, &upstream, time).await?;
+        assert!(follower.reactor.store().is_purged(id).await?);
+        assert!(follower.authorization()?.permissions(id).is_none());
+        assert!(stored(&follower).await?.is_none());
+        service.tick().await?;
+        assert_eq!(state().await?.status, RequestStatus::Complete);
     }
+    Ok(())
+}
+
+/// Without permissions, the document would look like one for everybody.
+#[tokio::test]
+async fn a_peer_that_could_not_read_the_document_learns_nothing_of_its_erasure() -> Result<()> {
+    let policy = AuthorizationPolicy::DocumentPermissions;
+    let auth = Authorization::new(policy, [ADMIN.to_owned()], false);
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let h = Host::new(reactor, auth, Credentials::default());
+    let c = Client::new(h.reactor.clone());
+    let drive = c.create_named(ph_examples::DRIVE, "public").await?.key();
+    let mut files = vec![];
+    for name in ["secret", "public"] {
+        let doc = c.create_named(ph_examples::SPRINT, name).await?.key();
+        c.link(&Relationship::new(&drive, &doc.document_id, "child"))
+            .await?;
+        files.push(doc);
+    }
+    let [secret, public] = [0, 1].map(|n| files[n].document_id.as_str());
+    h.edit_permissions(|p| {
+        p.set_owner(secret, OWNER);
+        p.set_protected(secret, true);
+    })
+    .await?;
+    let guest = SyncManager::new(Reactor::memory(ph_examples::registry()?)?)
+        .with_purge_authorities([h.reactor.identity().did().into()])?;
+    let remote = Remote::drive("guest", &drive.document_id);
+    let hub = h.sync.peer(Subject::default());
+    let time = Duration::from_secs(20);
+    guest.sync(&remote, &hub, time).await?;
+    for file in &files {
+        c.delete(file, Propagation::Orphan).await?;
+        h.reactor.purge(&file.document_id).await?;
+    }
+    assert!(h.sync.marker_pending(secret).await?.is_empty());
+    assert_eq!(h.sync.marker_pending(public).await?.len(), 1);
+    guest.sync(&remote, &hub, time).await?;
+    let store = guest.reactor().store();
+    assert!(!store.is_purged(secret).await?);
+    assert!(store.is_purged(public).await?);
+    Ok(())
+}
+
+/// An earlier version left them, and did not note who could read the document.
+#[tokio::test]
+async fn a_start_removes_the_permissions_of_erased_documents_once() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("store.db");
+    let store = Arc::new(ph_store_sqlite::SqliteStore::open(&path).await?);
+    let open = async || {
+        let policy = AuthorizationPolicy::DocumentPermissions;
+        let auth = Authorization::new(policy, [ADMIN.to_owned()], false);
+        let reactor = Reactor::builder(ph_examples::registry()?);
+        let reactor = reactor.store(store.clone()).build()?;
+        let host = Host::new(reactor, auth, Credentials::default());
+        host.recover().await?;
+        anyhow::Ok(host)
+    };
+    let h = open().await?;
+    let c = Client::new(h.reactor.clone());
+    let drive = c.create_named(ph_examples::DRIVE, "public").await?.key();
+    let mut ids = vec![];
+    for name in ["secret", "public", "kept"] {
+        let doc = c.create_named(ph_examples::SPRINT, name).await?.key();
+        c.link(&Relationship::new(&drive, &doc.document_id, "child"))
+            .await?;
+        if name != "kept" {
+            c.delete(&doc, Propagation::Orphan).await?;
+            h.reactor.purge(&doc.document_id).await?;
+        }
+        ids.push(doc.document_id);
+    }
+    let [secret, public, kept] = [0, 1, 2].map(|n| ids[n].as_str());
+    h.edit_permissions(|p| {
+        ids.iter().for_each(|id| p.set_owner(id, OWNER));
+        p.set_protected(secret, true);
+    })
+    .await?;
+    let remote = Remote::drive("guest", &drive.document_id);
+    let guest = SyncManager::new(Reactor::memory(ph_examples::registry()?)?)
+        .with_purge_authorities([h.reactor.identity().did().into()])?;
+    let hub = h.sync.peer(Subject::default());
+    guest.sync(&remote, &hub, Duration::from_secs(20)).await?;
+    drop((c, h, hub));
+
+    let h = open().await?;
+    let auth = h.authorization()?;
+    for (id, left) in [(secret, false), (public, false), (kept, true)] {
+        let stored = store.get("switchboard.permissions", id).await?;
+        assert_eq!(stored.value.is_some(), left);
+        let owner = auth.permissions(id).and_then(|row| row.owner.as_ref());
+        assert_eq!(owner.is_some(), left);
+    }
+    let marker = async |id| anyhow::Ok(h.reactor.marker(id).await?.expect("a marker"));
+    assert!(marker(secret).await?.hidden && !marker(public).await?.hidden);
+    let hub = h.sync.peer(Subject::default());
+    guest.sync(&remote, &hub, Duration::from_secs(20)).await?;
+    assert!(!guest.reactor().store().is_purged(secret).await?);
+
+    let revision = store.get("reactor.purged", secret).await?.revision;
+    let note = store.get("switchboard.authorization", "erased").await?;
+    assert!(note.value.is_some());
+    open().await?;
+    let again = store.get("switchboard.authorization", "erased").await?;
+    assert_eq!(again.revision, note.revision);
     assert_eq!(
-        service.status(&request.request_id).await?.items[0].status,
-        ItemStatus::Purged
+        store.get("reactor.purged", secret).await?.revision,
+        revision
     );
-    assert!(h.authorization()?.permissions(id).is_some());
-    peer.sync(&remote, &upstream, time).await?;
-    assert!(peer.reactor().store().is_purged(id).await?);
-    service.tick().await?;
-    assert_eq!(
-        service.status(&request.request_id).await?.status,
-        RequestStatus::Complete
-    );
-    assert!(h.authorization()?.permissions(id).is_none());
-    assert!(h.sync.channels().await?.is_empty());
     Ok(())
 }
 

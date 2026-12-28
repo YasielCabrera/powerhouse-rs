@@ -125,6 +125,9 @@ impl SyncManager {
                 }
             }
         }
+        for id in ch.holds.keys().filter(|id| !retained.contains(*id)) {
+            ch.owed.insert(id.clone());
+        }
         ch.holds.retain(|key, _| retained.contains(key));
         Ok(result)
     }

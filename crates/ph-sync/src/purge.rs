@@ -20,6 +20,20 @@ pub struct Unconfirmed {
     pub refused: bool,
 }
 
+impl Channel {
+    /// Whether the peer can have this erased document.
+    fn had(&self, id: &str) -> bool {
+        self.owed.contains(id)
+            || self.visible.contains_key(id)
+            || self.created.contains(id)
+            || self.rejected.contains_key(id)
+            || self.refused.contains(id)
+            || self.holds.contains_key(id)
+            || self.marker_refusals.contains(id)
+            || self.outbox.iter().any(|p| p.marker && p.id == id)
+    }
+}
+
 impl SyncManager {
     fn unconfirmed(&self, ch: &Channel, id: &str) -> Unconfirmed {
         let health = self.health(&ch.id);
@@ -77,14 +91,14 @@ impl SyncManager {
         ch.filter.branch == "main"
             && record.source_peer.as_ref() != Some(&ch.storage_key())
             && (ch.filter.document_id.is_empty() || ch.filter.document_id.iter().any(|d| d == id))
-            && (record.collections.contains(&ch.drive)
-                || ch.visible.contains_key(id)
-                || ch.created.contains(id))
-            && (ch.role != Role::Serve || self.access.read(&ch.owner, id))
+            && (ch.had(id)
+                || record.collections.contains(&ch.drive)
+                    && (ch.role != Role::Serve
+                        || !record.hidden && self.access.read(&ch.owner, id)))
     }
 
-    /// Used by the erasure scheduler to retain the channel and permission
-    /// rows until each eligible peer confirms, or a host grace period ends.
+    /// Used by the erasure scheduler to retain the channel until each eligible
+    /// peer confirms, or a host grace period ends.
     pub async fn marker_pending(&self, id: &str) -> Result<Vec<Unconfirmed>> {
         let Some(record) = self.reactor.marker(id).await? else {
             anyhow::bail!("PurgeMarkerNotFoundError")
@@ -102,8 +116,14 @@ impl SyncManager {
         // Marker pointers are separate from the purged event stream. A peer
         // created after erasure needs the marker even with no new log event.
         let mut allowed = BTreeSet::new();
+        let had = std::mem::take(&mut ch.owed);
         for record in self.reactor.markers().await? {
             let id = record.document_id();
+            // The permissions of the document are gone, so this channel
+            // remembers that its peer needs the marker.
+            if !ch.marker_acks.contains_key(id) && (had.contains(id) || ch.had(id)) {
+                ch.owed.insert(id.to_owned());
+            }
             ch.dead_letters
                 .retain(|d| d.document_id != id || d.error_type == "MARKER_REFUSED");
             ch.catch_up.remove(id);
@@ -323,4 +343,82 @@ fn scrub(envelopes: &mut [crate::Envelope], id: &str) -> bool {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Access, Remote, SyncManager};
+    use anyhow::Result;
+    use ph_reactor::{Reactor, Subject};
+    use ph_sdk::{Client, Propagation};
+    use std::{
+        collections::BTreeSet,
+        sync::{Arc, RwLock},
+        time::Duration,
+    };
+
+    /// The documents whose permissions are gone.
+    #[derive(Default)]
+    struct Gone(RwLock<BTreeSet<String>>);
+    impl Access for Gone {
+        fn read(&self, _: &Subject, id: &str) -> bool {
+            !self.0.read().is_ok_and(|ids| ids.contains(id))
+        }
+        fn write(&self, actor: &Subject, id: &str, _: &str) -> bool {
+            self.read(actor, id)
+        }
+    }
+
+    /// The queue has room for few markers, and the peer learns later to take
+    /// them. By then nothing else says that it had the documents.
+    #[tokio::test]
+    async fn a_channel_remembers_the_erased_documents_of_its_peer() -> Result<()> {
+        let node = || anyhow::Ok(SyncManager::new(Reactor::memory(ph_examples::registry()?)?));
+        let gone = Arc::new(Gone::default());
+        let mut hub = node()?.with_access(gone.clone());
+        hub.max_buffered = 2;
+        let (source, client) = (
+            hub.peer(Subject::default()),
+            Client::new(hub.reactor.clone()),
+        );
+        let drive = client.create_named(ph_examples::DRIVE, "Hub").await?.key();
+        let mut files = vec![];
+        for name in ["a", "b", "c", "d", "e"] {
+            let file = client.drive(&drive);
+            let file = file.create(ph_examples::SPRINT, name, None).await?;
+            files.push(file.key());
+        }
+        let peer = node()?;
+        let remote = Remote::drive("laptop", &drive.document_id);
+        let time = Duration::from_secs(20);
+        peer.sync(&remote, &source, time).await?;
+        for file in &files {
+            assert!(peer.reactor.local().get(file).await?.is_some());
+            client.delete(file, Propagation::Orphan).await?;
+        }
+        peer.sync(&remote, &source, time).await?;
+        for file in &files {
+            let id = &file.document_id;
+            hub.reactor.purge(id).await?;
+            gone.0.write().expect("a set").insert(id.clone());
+        }
+        peer.sync(&remote, &source, time).await?;
+        for file in &files {
+            let waiting = hub.marker_pending(&file.document_id).await?;
+            assert_eq!(waiting[0].state, "held");
+        }
+
+        let peer = peer.with_purge_authorities([hub.reactor.identity().did().into()])?;
+        let is_purged = async |id: &str| peer.reactor.store().is_purged(id).await;
+        for file in &files {
+            while !is_purged(&file.document_id).await? {
+                peer.sync(&remote, &source, time).await?;
+            }
+        }
+        peer.sync(&remote, &source, time).await?;
+        for file in &files {
+            assert!(hub.marker_pending(&file.document_id).await?.is_empty());
+        }
+        Ok(())
+    }
 }

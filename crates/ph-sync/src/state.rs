@@ -144,6 +144,9 @@ pub struct Channel {
     pub marker_acks: BTreeMap<String, u64>,
     #[serde(default)]
     pub marker_refusals: BTreeSet<String>,
+    /// Erased documents that the peer had. It did not confirm their markers.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) owed: BTreeSet<String>,
     #[serde(default)]
     pub(crate) outbox: VecDeque<Pointer>,
     /// Stored apart from this state, see `set`.
@@ -324,6 +327,7 @@ impl Channel {
             refusals: vec![],
             marker_acks: BTreeMap::new(),
             marker_refusals: BTreeSet::new(),
+            owed: BTreeSet::new(),
             catch_up: BTreeMap::new(),
             since: None,
             was_held: BTreeSet::new(),
@@ -348,9 +352,12 @@ impl Channel {
             return Ok(());
         }
         if self.peer.as_ref().map(|m| &m.revision) != manifest.as_ref().map(|m| &m.revision) {
-            self.refused.clear();
-            self.marker_refusals.clear();
-            self.holds.clear();
+            // Any of them can be erased. The next look at the markers keeps
+            // only those.
+            self.owed.append(&mut self.refused);
+            self.owed.append(&mut self.marker_refusals);
+            self.owed
+                .extend(std::mem::take(&mut self.holds).into_keys());
             self.offer_again();
         }
         self.peer = manifest;

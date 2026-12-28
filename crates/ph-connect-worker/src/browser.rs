@@ -500,6 +500,8 @@ impl WorkerReactor {
                         id,
                         document_type,
                         applied_deletion,
+                        // The user of this browser can read everything in it.
+                        audience: _,
                     }) => {
                         json!({"type":"PURGED","id":id,"documentType":document_type,"appliedDeletion":applied_deletion})
                     }

@@ -25,6 +25,7 @@ impl Service {
                 id: text(&raw["id"])?.to_owned(),
                 document_type: text(&raw["documentType"])?.to_owned(),
                 applied_deletion: raw["appliedDeletion"] == true,
+                audience: None,
             }
         } else {
             ph_sdk::Event::Document {

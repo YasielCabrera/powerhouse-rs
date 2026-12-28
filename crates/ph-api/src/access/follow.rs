@@ -4,10 +4,10 @@
 //! of each request, so a permission that is gone in the store is gone there.
 use super::{
     Host, Permissions, Reach,
-    stored::{DOCUMENTS, POLICY, Stored},
+    stored::{DOCUMENTS, POLICY, Stored, is_key},
 };
 use anyhow::Result;
-use ph_reactor::{CREATED, Guardian, PERMISSIONS, WeakReactor};
+use ph_reactor::{Audience, CREATED, Guardian, PERMISSIONS, WeakReactor};
 use ph_store::{Commit, Receipt, Store, changes};
 use serde_json::json;
 use std::{
@@ -193,5 +193,31 @@ impl Guardian for Follower {
         }
         host.apply_creation(document).await?;
         host.show_left(document)
+    }
+    fn audience(&self, document: &str) -> Option<Audience> {
+        self.permissions.audience(document)
+    }
+    async fn erase(&self, document: &str, batch: &mut Commit) -> Result<()> {
+        if let Some(host) = self.host()
+            && is_key(document)
+        {
+            let row = host.reactor.store().get(DOCUMENTS, document).await?;
+            // Also without a record, because somebody can grant a right now.
+            batch.guard(DOCUMENTS, document, row.revision);
+            if row.value.is_some() {
+                batch.delete(DOCUMENTS, document);
+            }
+        }
+        Ok(())
+    }
+    async fn erased(&self, document: &str) -> Result<()> {
+        let Some(host) = self.host() else {
+            return Ok(());
+        };
+        if host.reactor.store().shared().is_some() {
+            return host.renew().await;
+        }
+        let _lock = self.lock.lock().await;
+        self.permissions.set(document, None)
     }
 }
