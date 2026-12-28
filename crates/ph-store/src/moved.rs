@@ -21,6 +21,9 @@ pub(crate) const MOVES: &str = "new";
 /// server on a closed store starts and reads, so it goes on to write these.
 const PROGRAM: &[&str] = &[
     lease::NAMESPACE,
+    "attachments.names",
+    "attachments.names.position",
+    "attachments.references",
     "extensions.descriptions",
     "extensions.plugins",
     "runtime.boot",

@@ -12,8 +12,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 ph-model = { path = "../ph-model" }
 ph-sdk = { path = "../ph-sdk" }
+ph-store = { path = "../ph-store" }
 ph-wire = { path = "../ph-wire" }
 sha2.workspace = true
 hex.workspace = true
 uuid.workspace = true
 mime = "0.3"
+tracing.workspace = true
+tokio = { workspace = true, features = ["sync"] }

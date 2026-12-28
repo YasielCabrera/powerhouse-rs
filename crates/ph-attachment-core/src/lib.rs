@@ -8,6 +8,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod index;
+pub use index::{Files, UNUSED, Uses, names, records};
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("attachment already exists")]

@@ -91,10 +91,13 @@ impl TimeLeft {
 #[derive(Clone)]
 pub struct Service {
     reactor: Reactor,
+    files: ph_attachment_core::Files,
     blobs: Arc<dyn Blobs>,
     /// The storage does not find a file by its content.
     own_names: bool,
     erased: Arc<tokio::sync::Notify>,
+    /// Goes up when a file becomes available here or stops to be.
+    changes: Arc<std::sync::atomic::AtomicU64>,
     staging_failed: Arc<std::sync::atomic::AtomicBool>,
     due: duty::Due,
     #[cfg(feature = "s3")]
@@ -138,9 +141,11 @@ impl Service {
     /// Files in any storage.
     pub fn over(reactor: Reactor, blobs: Arc<dyn Blobs>) -> Self {
         Self {
+            files: ph_attachment_core::Files::new(reactor.clone()),
             reactor,
             own_names: blobs.place(&"0".repeat(64)).is_none(),
             erased: Default::default(),
+            changes: Default::default(),
             blobs,
             staging_failed: Default::default(),
             due: Default::default(),
@@ -459,6 +464,7 @@ impl Service {
                 }
                 Err(e) => return Err(e.into()),
                 Ok(_) => {
+                    self.changed();
                     if spare {
                         // The sweep finds it if this fails.
                         let _ = self.blobs.delete(name).await;
@@ -539,6 +545,11 @@ impl Service {
         let name = self.place(hash).await?;
         self.leave_place(&mut batch, hash, &name, false).await?;
         self.reactor.store().commit(batch).await?;
+        self.changed();
         self.discard(hash, &name, false).await
+    }
+    fn changed(&self) {
+        self.changes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }

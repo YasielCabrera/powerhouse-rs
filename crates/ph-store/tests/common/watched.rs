@@ -25,6 +25,8 @@ pub struct Watched {
     documents: Mutex<Vec<String>>,
     /// The keys of the heads that a read returned. They have the state too.
     heads: Mutex<Vec<String>>,
+    /// The ID of a document for each read of its log.
+    logs: Mutex<Vec<String>>,
     pub pause: Mutex<Option<Pause>>,
     /// Every record and event that a commit changed, and the size of its text.
     written: AtomicUsize,
@@ -92,6 +94,7 @@ impl Watched {
             namespaces: Mutex::default(),
             documents: Mutex::default(),
             heads: Mutex::default(),
+            logs: Mutex::default(),
             pause: Mutex::default(),
             written: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
@@ -135,6 +138,10 @@ impl Watched {
     /// The documents whose head was read since the last call.
     pub fn take_heads(&self) -> Vec<String> {
         std::mem::take(&mut self.heads.lock().unwrap())
+    }
+    /// The documents whose log was read since the last call, once for each read.
+    pub fn take_logs(&self) -> Vec<String> {
+        std::mem::take(&mut self.logs.lock().unwrap())
     }
     /// The records that were read since the last call, by their namespace.
     pub fn take_namespaces(&self) -> BTreeMap<String, usize> {
@@ -274,6 +281,7 @@ impl Store for Watched {
     }
     async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Result<Vec<Event>> {
         self.ask();
+        self.logs.lock().unwrap().push(id.into());
         self.events(self.inner.document(id, branch, after, limit).await?)
     }
     async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {

@@ -1,8 +1,9 @@
 //! The files of a drive that moves to another object of its server. Each
 //! object has a folder of its own in the storage, and the new one copies them.
-use crate::{Blobs, HEADER, Header, OWNERS, Pending, RESERVATION, Service, Status, unused::names};
+use crate::{Blobs, HEADER, Header, OWNERS, Pending, RESERVATION, Service, Status};
 use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
+use ph_attachment_core::names;
 use ph_store::Commit;
 use ph_wire::{DocumentKey, parse_millis};
 use serde::{Deserialize, Serialize};
@@ -151,7 +152,11 @@ impl Service {
                 .put(HEADER, hash, json!(file.header));
             match self.reactor.store().commit(batch).await {
                 Err(error) if error.is_conflict() => {}
-                result => return Ok(result.map(drop)?),
+                result => {
+                    result?;
+                    self.changed();
+                    return Ok(());
+                }
             }
         }
         // The comparison with the storage finds the bytes.

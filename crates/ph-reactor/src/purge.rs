@@ -261,6 +261,12 @@ impl Reactor {
                 Ok((record, applied_deletion, audience)) => {
                     self.0.states.forget(id);
                     self.erased_held(id).await?;
+                    // What somebody added during the erasure.
+                    let mut batch = Commit::default();
+                    self.forget_files(id, &mut batch).await?;
+                    if !batch.changes.is_empty() {
+                        self.store().commit(batch).await?;
+                    }
                     if let Some(watcher) = self.0.erasure.get() {
                         watcher.erased();
                     }
@@ -464,6 +470,7 @@ impl Reactor {
         }
         receipts.extend(last);
         self.forget_receipts(receipts, &mut batch).await?;
+        self.forget_files(id, &mut batch).await?;
         let head = self.store().head().await?;
         record.ordinal = head.checked_add(1).context("ordinal overflow")?;
         batch

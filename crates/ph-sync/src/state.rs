@@ -258,6 +258,10 @@ impl Channel {
             .iter()
             .map(|(id, scopes)| (id.as_str(), scopes))
     }
+    /// A name that changes together with the candidates.
+    pub fn candidates_version(&self) -> Option<&str> {
+        self.set.as_deref()
+    }
     pub fn storage_key(&self) -> String {
         self.role.key(&self.id)
     }
