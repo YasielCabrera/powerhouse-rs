@@ -235,7 +235,7 @@ impl SyncManager {
         let ended = before(now, silence.grace);
         if waits
             || !channel.is_silent(now, silence.age)
-            || self.awaits_marker(&mut channel, ended, rows).await?
+            || self.awaits_marker(&channel, ended, rows).await?
             || self
                 .awaits_erasure(&mut channel, &silence.erasing, rows)
                 .await?

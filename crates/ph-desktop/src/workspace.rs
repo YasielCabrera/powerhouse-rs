@@ -524,13 +524,7 @@ impl Workspace {
                 redo = targets.redo_target.is_some();
             }
         }
-        let holds = self
-            .sync
-            .states()
-            .await?
-            .iter()
-            .map(|c| c.holds.len())
-            .sum();
+        let holds = self.sync.states().await?.iter().map(|c| c.held()).sum();
         Ok(Snapshot {
             account: Account::from_runtime(&self.runtime).with(prefs.person.as_ref()),
             sharing,

@@ -1,9 +1,10 @@
 use crate::{
     Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch, VISIBLE,
     drives::DRIVES,
+    erasures::Erasing,
     inbox::Stored,
     quarantine::{Quarantine, Rejection},
-    queue::Queue,
+    queue::{Pointer, Queue},
     retention::{SWEEP, removed_key},
     unconfirmed::Unconfirmed,
     visible::{Memo, Visible},
@@ -140,11 +141,19 @@ pub struct Channel {
     pub(crate) agreed: BTreeMap<String, Option<(u32, u32)>>,
     #[serde(default)]
     pub refusals: Vec<Refusal>,
-    #[serde(default)]
-    pub marker_acks: BTreeMap<String, u64>,
+    /// None in the record of an earlier version. It has an entry for each
+    /// erasure in `marker_acks` or `holds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) erasures: Option<Erasing>,
+    /// Markers of an earlier version that the peer confirmed. They go when
+    /// `erasures` covers them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) marker_acks: BTreeMap<String, u64>,
     #[serde(default)]
     pub marker_refusals: BTreeSet<String>,
-    /// Erased documents that the peer had. It did not confirm their markers.
+    /// Documents that are maybe erased, or whose marker the peer missed. The
+    /// next look at the erasures keeps only the markers without room in the
+    /// queue.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) owed: BTreeSet<String>,
     #[serde(default)]
@@ -294,7 +303,7 @@ impl Channel {
             progress: self.progress.clone(),
             pending: self.outbox.len() + self.unsent + self.unconfirmed.rows(),
             staged: self.staged,
-            held: self.holds.len(),
+            held: self.held(),
             failed: self.dead_letters.len(),
             peer_manifest_revision: self.peer.as_ref().map(|m| m.revision.clone()),
         }
@@ -353,6 +362,7 @@ impl Channel {
             unconfirmed: Unconfirmed::default(),
             agreed: BTreeMap::new(),
             refusals: vec![],
+            erasures: Some(Erasing::default()),
             marker_acks: BTreeMap::new(),
             marker_refusals: BTreeSet::new(),
             owed: BTreeSet::new(),
@@ -381,17 +391,21 @@ impl Channel {
         if self.peer.as_ref().is_some_and(older) {
             return Ok(());
         }
-        if self.peer.as_ref().map(|m| &m.revision) != manifest.as_ref().map(|m| &m.revision) {
+        let revision = manifest.as_ref().map(|m| &m.revision);
+        let changed = self.peer.as_ref().map(|m| &m.revision) != revision;
+        if changed {
             // Any of them can be erased. The next look at the markers keeps
             // only those.
             self.owed.append(&mut self.refused);
-            self.owed.append(&mut self.marker_refusals);
             self.owed
                 .extend(std::mem::take(&mut self.holds).into_keys());
             self.offer_again();
             self.memo.markers = None;
         }
         self.peer = manifest;
+        if changed {
+            self.offer_markers_again();
+        }
         self.peer_received_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
         Ok(())
     }
@@ -401,6 +415,9 @@ impl Channel {
         state.last_exchange_at = None;
         state.peer_received_at = None;
         state.progress.scanned = 0;
+        if let Some(now) = &mut state.erasures {
+            (now.told, now.seen) = (0, 0);
+        }
         // A look at the log finds more of them and changes nothing.
         state.unsent = 0;
         state
@@ -433,6 +450,7 @@ impl Channel {
     /// has.
     pub(crate) fn restart(&mut self, received: u64) {
         // `visible` stays, because it tells which deletions to send.
+        self.take_back_markers();
         self.outbox.clear();
         self.unsent = 0;
         self.memo.markers = None;
@@ -455,11 +473,9 @@ impl Channel {
         if ordinal <= self.progress.acknowledged {
             return Ok(());
         }
-        for item in self
-            .outbox
-            .iter()
-            .filter(|p| p.marker && p.sent && p.ordinal <= ordinal)
-        {
+        // A marker of an earlier version can still be after `erasures`.
+        let old = |p: &&Pointer| p.marker && p.source == 0 && p.sent && p.ordinal <= ordinal;
+        for item in self.outbox.iter().filter(old) {
             self.marker_acks.insert(item.id.clone(), item.ordinal);
         }
         self.memo.markers = None;

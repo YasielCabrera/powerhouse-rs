@@ -490,13 +490,15 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     };
     let failed_transfers = transfers.len();
     transfers.truncate(SHOWN);
-    let channels:Vec<_>=channels.into_iter().map(|c|{
-        let info=c.info();
-        json!({"id":c.id,"name":c.name,"role":c.role,"progress":c.progress,"holds":c.holds.len(),"deadLetters":c.dead_letters.len(),
+    let mut shown = vec![];
+    for c in channels {
+        let info = c.info();
+        let blocked = sync.some_holds_of(&c, SHOWN).await?;
+        shown.push(json!({"id":c.id,"name":c.name,"role":c.role,"progress":c.progress,"holds":info.held,"deadLetters":c.dead_letters.len(),
             "collectionId":c.collection_id,"peerRevision":info.peer_manifest_revision,"pending":info.pending,
-            "blocked":c.holds.values().take(100).collect::<Vec<_>>(),
-            "failures":c.dead_letters.iter().take(100).map(|d|json!({"documentId":d.document_id,"branch":d.branch,"kind":d.error_type,"count":d.operation_count})).collect::<Vec<_>>()})
-    }).collect();
+            "blocked":blocked,
+            "failures":c.dead_letters.iter().take(100).map(|d|json!({"documentId":d.document_id,"branch":d.branch,"kind":d.error_type,"count":d.operation_count})).collect::<Vec<_>>()}));
+    }
     let packages=m.managed.manager().packages().iter().map(|p|json!({"name":p.name,"models":p.models().collect::<Vec<_>>(),
         "extensions":p.extensions.iter().map(|e|&e.kind).collect::<Vec<_>>(),"artifacts":p.approved_paths().len()})).collect::<Vec<_>>();
     let models=m.api.host.reactor.registry().iter().map(|m|json!({"id":m.id(),"version":m.version(),"name":m.definition()["model"]["name"],
@@ -507,7 +509,7 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     let mut workers = m.workers.status();
     workers.extend(m.managed.workers());
     Ok(
-        json!({"head":head,"subgraphs":m.api.routes(),"omittedSubgraphs":m.api.host.omitted.list(),"processors":processors,"channels":channels,
+        json!({"head":head,"subgraphs":m.api.routes(),"omittedSubgraphs":m.api.host.omitted.list(),"processors":processors,"channels":shown,
         "channelTotals":{"channels":totals.channels,"pending":totals.pending,"holds":totals.holds,"deadLetters":totals.dead_letters},
         "transfers":transfers,"failedTransfers":failed_transfers,"platform":platform,
         "workers":workers,"execution":execution,"uptime":m.start.elapsed().as_secs(),"requests":m.requests.get(),"errors":m.errors.get(),

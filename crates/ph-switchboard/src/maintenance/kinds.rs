@@ -97,7 +97,7 @@ impl Facts {
         let reactor = &self.reactor;
         let replay = reactor.config().replay;
         let channels = self.sync.states().await?;
-        let held: usize = channels.iter().map(|channel| channel.holds.len()).sum();
+        let held: usize = channels.iter().map(|channel| channel.held()).sum();
         #[allow(unused_mut)]
         let mut facts = json!({
             "head": reactor.store().head().await?,

@@ -75,7 +75,8 @@ pub struct Watched {
 }
 
 /// The next scan of this namespace tells `read` that it has its rows, and gives
-/// them back after `resume`.
+/// them back after `resume`. With `head`, the next question for the end of the
+/// log waits before it looks.
 #[derive(Clone)]
 pub struct Pause {
     pub namespace: &'static str,
@@ -333,6 +334,12 @@ impl Store for Watched {
     }
     async fn head(&self) -> Result<u64> {
         self.ask();
+        let paused = |pause: &mut Pause| pause.namespace == "head";
+        let pause = self.pause.lock().unwrap().take_if(paused);
+        if let Some(pause) = pause {
+            pause.read.notify_one();
+            pause.resume.notified().await;
+        }
         let head = self.inner().head().await?;
         if self.slow.load(SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

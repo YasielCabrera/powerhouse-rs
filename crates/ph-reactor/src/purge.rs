@@ -98,6 +98,8 @@ impl PurgeRecord {
 /// in the [`PurgeRecord`].
 #[derive(Debug, Clone)]
 pub struct Erased {
+    /// Its position in the log. Each erasure has its own.
+    pub ordinal: u64,
     pub id: Box<str>,
     pub source_peer: Option<Arc<str>>,
     /// Many documents have the same ones.
@@ -110,6 +112,7 @@ impl From<PurgeRecord> for Erased {
     fn from(record: PurgeRecord) -> Self {
         let signed = || ph_wire::parse_millis(&record.marker.action.timestamp_utc_ms);
         Self {
+            ordinal: record.ordinal,
             at: record.erased_at.or_else(|| signed().ok()).unwrap_or(0),
             id: record.document_id().into(),
             source_peer: record.source_peer.map(Into::into),
@@ -124,11 +127,37 @@ pub struct Erasures {
     epoch: u64,
     /// The list has every erasure up to this position of the log.
     through: u64,
-    pub documents: Vec<Erased>,
+    /// In the order of the log.
+    documents: Vec<Erased>,
+    /// The places in `documents` in the order of the ids.
+    by_id: Vec<u32>,
 }
 impl Erasures {
+    fn new(looked: Looked, mut documents: Vec<Erased>) -> Self {
+        documents.shrink_to_fit();
+        documents.sort_by_key(|erased| erased.ordinal);
+        let mut by_id: Vec<_> = (0..documents.len() as u32).collect();
+        by_id.sort_unstable_by_key(|at| &documents[*at as usize].id);
+        Self {
+            epoch: looked.epoch,
+            through: looked.through,
+            documents,
+            by_id,
+        }
+    }
     fn has(&self, looked: Looked) -> bool {
         self.epoch == looked.epoch && self.through >= looked.erased
+    }
+    /// The erasures after the first position, up to and with the second one.
+    pub fn between(&self, after: u64, through: u64) -> &[Erased] {
+        let place = |at: u64| self.documents.partition_point(|one| one.ordinal <= at);
+        let (first, end) = (place(after), place(through));
+        &self.documents[first..end.max(first)]
+    }
+    pub fn get(&self, id: &str) -> Option<&Erased> {
+        let one = |at: u32| &self.documents[at as usize];
+        let place = self.by_id.binary_search_by(|at| (*one(*at).id).cmp(id));
+        place.ok().map(|place| one(self.by_id[place]))
     }
 }
 /// A host with little memory reads a longer list again each time. The list
@@ -247,12 +276,7 @@ impl Reactor {
                 documents.push(erased);
             }
         }
-        documents.shrink_to_fit();
-        let list = Arc::new(Erasures {
-            epoch: looked.epoch,
-            through: looked.through,
-            documents,
-        });
+        let list = Arc::new(Erasures::new(looked, documents));
         let keep = self.access_cache().is_none() || list.documents.len() <= KEPT;
         *known.list() = keep.then(|| list.clone());
         Ok(list)

@@ -63,12 +63,10 @@ async fn negotiated_marker_releases_a_hold_scrubs_every_copy_and_prevents_reviva
         !serde_json::to_string(&a.reactor().store().export().await?)?.contains("do not retain")
     );
     old.sync(&remote, &source, LIMIT).await?;
-    assert_eq!(
-        hub.load(Role::Serve, "erase").await?.holds[id]
-            .reason
-            .protocol,
-        "document-purge"
-    );
+    let channel = hub.load(Role::Serve, "erase").await?;
+    let holds = hub.holds_of(&channel).await?;
+    assert_eq!((holds.len(), &holds[0].document_id), (1, id));
+    assert_eq!(holds[0].reason.protocol, "document-purge");
     assert!(b.read().get(&file.key()).await?.is_some());
     assert_eq!(
         states(hub.marker_pending(id).await?),

@@ -177,8 +177,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
             let name = args["remoteName"].as_str();
             let channels = if ctx.is_admin()? {
                 let named = |ch: &Channel| name.is_none_or(|name| ch.name == name);
-                sync.states_where(|ch| !ch.holds.is_empty() && named(ch))
-                    .await?
+                sync.states_where(|ch| ch.held() > 0 && named(ch)).await?
             } else {
                 let own = |ch: &Channel| {
                     name == Some(ch.name.as_str())
@@ -204,7 +203,7 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
                 if !readable(&channel.drive) {
                     continue;
                 }
-                for hold in channel.holds.into_values() {
+                for hold in sync.holds_of(&channel).await? {
                     if args["documentId"]
                         .as_str()
                         .is_none_or(|s| s == hold.document_id)

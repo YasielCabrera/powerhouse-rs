@@ -2,6 +2,7 @@
 //! local events. An incoming page is durably staged before invoking Reactor.
 //! Acknowledgements are advanced only after durable job completion.
 mod drives;
+mod erasures;
 mod health;
 pub use health::{Health, connection};
 mod inbox;
