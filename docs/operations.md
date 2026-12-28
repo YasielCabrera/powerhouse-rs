@@ -2389,6 +2389,19 @@ Pieces, and the token requests of [connection documents](#sign-in-with-oauth2), 
 
 A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph, which needs `WRITE` for the workflow. It stays the same across restarts.
 
+### Workflows with a schedule
+
+A `schedule` trigger needs a `mode`. Everything that TypeScript refuses is refused with the same text.
+
+| `mode` | Settings | Example |
+| --- | --- | --- |
+| `interval` | `every` and `unit` | `{ "mode": "interval", "every": 15, "unit": "minutes" }` |
+| `cron` | `cron` with five fields, and `timezone` | `{ "mode": "cron", "cron": "0 9 1-7 * 1", "timezone": "Europe/Madrid" }` |
+
+- **A day of the month and a day of the week must both match.** The example runs on the first Monday of each month. Many other cron programs, and earlier versions of this port, run on each day that matches one of them.
+- An empty `timezone` is UTC.
+- When the clocks go back, a time that comes twice runs once, at the first one. When they go forward, a time that does not exist runs as much later as the clocks moved.
+
 ### Deliveries that start a workflow
 
 Each accepted delivery of a workflow webhook starts a run, also when an equal one came just before. If the sender repeats deliveries, set `dedupeField` of the trigger to the field with the ID of the event:

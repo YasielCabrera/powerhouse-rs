@@ -1,8 +1,8 @@
 //! Compares the rules of the engine with TypeScript. The record comes from
 //! `interop/workflow-rules.mjs`.
 use crate::{
-    Action, Builder, Call, Failure, Outcome, Result, Step, StepStatus, Trigger, Value, Workflow,
-    async_trait, conditions, json, manual,
+    Action, Builder, Call, Failure, Outcome, Result, Schedule, Step, StepStatus, Trigger, Value,
+    Workflow, async_trait, conditions, json, manual,
     services::{accepts_position, is_position, plausible},
     sources::same_trigger,
     template::step_input,
@@ -199,6 +199,42 @@ async fn a_run_ends_at_its_deadline_as_in_typescript() -> Result<()> {
     futures::future::try_join_all(checks)
         .await
         .map(|_: Vec<()>| ())
+}
+
+#[test]
+fn a_schedule_fires_as_in_typescript() {
+    // The parsers of the two languages have texts of their own.
+    let shown = |error: anyhow::Error| {
+        let text = error.to_string();
+        let end = text.find("\": ").filter(|_| text.contains("invalid cron"));
+        text[..end.map_or(text.len(), |at| at + 1)].to_owned()
+    };
+    let at = |time: &Value| crate::dates::parse(time.as_str().unwrap()).unwrap() as u64;
+    let record = record();
+    let instants = record["instants"].as_array().unwrap();
+    let mut wrong = vec![];
+    for case in record["schedules"].as_array().unwrap() {
+        let config = &case["config"];
+        let times = Schedule::parse(config).and_then(|schedule| {
+            let times = instants.iter().map(|from| {
+                let mut from = at(from);
+                let times = (0..4).map(|_| {
+                    from = schedule.next(from)?;
+                    crate::blocks::iso(from)
+                });
+                times.collect::<Result<Vec<_>>>()
+            });
+            times.collect::<Result<Vec<_>>>()
+        });
+        let found = match times {
+            Ok(times) => json!({"config":config,"times":times}),
+            Err(error) => json!({"config":config,"error":shown(error)}),
+        };
+        if found != *case {
+            wrong.push(format!("{case}\nfound {found}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
