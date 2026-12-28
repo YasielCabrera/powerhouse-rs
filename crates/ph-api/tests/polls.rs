@@ -2,7 +2,7 @@
 //! affect them must take effect on the next poll.
 use crate::common;
 use anyhow::Result;
-use ph_api::{Api, Host, Identity, Request, sdk};
+use ph_api::{Api, FieldRequest, Host, Identity, ReactorGraph, Refusal, Request, Subgraph, sdk};
 use ph_identity::{Authorization, AuthorizationPolicy, Credentials, PermissionLevel};
 use ph_reactor::{PurgeOptions, Subject};
 use ph_store::{MemoryStore, Store};
@@ -20,6 +20,7 @@ use std::{
 use crate::watched;
 use watched::Watched;
 
+const ADMIN: &str = "0x000000000000000000000000000000000000aaaa";
 const BOB: &str = "0x000000000000000000000000000000000000bbbb";
 const SPRINT: &str = ph_examples::SPRINT;
 
@@ -47,7 +48,8 @@ impl Peers {
     async fn open(store: Arc<dyn Store>, policy: AuthorizationPolicy) -> Result<Self> {
         let reactor = common::builder(models()?).store(store).build()?;
         let protect = policy != AuthorizationPolicy::Open;
-        let settings = Authorization::new(policy, [], protect);
+        let admins = protect.then(|| ADMIN.to_owned());
+        let settings = Authorization::new(policy, admins, protect);
         let host = Host::new(reactor.clone(), settings, Credentials::default());
         host.recover().await?;
         let server = Client::new(reactor);
@@ -416,5 +418,46 @@ async fn the_channels_of_closed_clients_cost_little() -> Result<()> {
     let read = store.take().read;
     assert!(read < CLIENTS + 10, "{read}");
     assert!(peers.delivered(&file, "after the start").await?);
+    Ok(())
+}
+
+/// The agreement names every peer of a drive.
+#[tokio::test]
+async fn only_a_peer_of_the_drive_and_an_administrator_read_its_agreement() -> Result<()> {
+    const READER: &str = "0x000000000000000000000000000000000000cccc";
+    let rules = AuthorizationPolicy::DocumentPermissions;
+    let peers = Peers::open(Arc::new(MemoryStore::default()), rules).await?;
+    let id = peers.drive.document_id.clone();
+    let update = |rules: &mut Authorization| {
+        rules.grant(&id, READER, PermissionLevel::Read);
+    };
+    peers.host.edit_permissions(update).await?;
+    let collection = Remote::drive("open", &id).collection_id;
+    let ask = async |address: Option<&str>| {
+        let address = address.map(str::to_owned);
+        let ctx = peers.host.acting_for(Subject { address, key: None });
+        let request = FieldRequest {
+            parent_type: "Query".into(),
+            field: "peerAgreement".into(),
+            arguments: json!({"collectionId": collection}),
+            parent: json!(null),
+            selection: json!([]),
+            ..Default::default()
+        };
+        ReactorGraph.resolve(&ctx, request).await
+    };
+    let refused = async |address| {
+        let error = ask(address).await.expect_err("an agreement");
+        assert_eq!(Refusal::of(&error).code(), "FORBIDDEN");
+    };
+    refused(Some(BOB)).await;
+    peers.poll().await?;
+    for address in [BOB, ADMIN] {
+        let agreement = ask(Some(address)).await?;
+        assert_eq!(agreement["members"][0]["remoteName"], "open");
+        assert_eq!(agreement["members"].as_array().map(Vec::len), Some(1));
+    }
+    refused(Some(READER)).await;
+    refused(None).await;
     Ok(())
 }
