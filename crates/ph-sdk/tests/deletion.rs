@@ -1,11 +1,19 @@
+use crate::watched::{Pause, Watched};
 use anyhow::Result;
 use futures::StreamExt;
 use ph_sdk::{
     Action, Change, ChangeSearch, Client, Creation, DocumentKey, GLOBAL, Grant, Principal,
     Propagation, Reactor, Relationship, Subject, deletion_plan, document_changes,
 };
+use ph_store::{MemoryStore, Store};
 use serde_json::json;
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+    time::Duration,
+};
 use tokio::time::timeout;
 
 fn client() -> Result<Client> {
@@ -158,5 +166,95 @@ async fn events_recheck_access_after_enqueue_and_gate_both_ends_of_an_edge() -> 
     assert_eq!(event.documents[0].key(), public);
     assert!(event.documents[0].relationships.is_empty());
     assert!(!event.as_ph_event().to_string().contains(&child.document_id));
+    Ok(())
+}
+
+const INCOMING: &str = "reactor.link-incoming";
+
+async fn watched_drive(files: usize) -> Result<(Arc<Watched>, Client, DocumentKey)> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let reactor = Reactor::builder(ph_examples::registry()?)
+        .store(store.clone())
+        .build()?;
+    let c = Client::new(reactor);
+    let root = doc(&c, "Project").await?;
+    for n in 0..files {
+        let file = doc(&c, &format!("File {n}")).await?;
+        link(&c, &root, &file, "child").await?;
+    }
+    Ok((store, c, root))
+}
+
+#[tokio::test]
+async fn a_large_deletion_does_not_wait_for_a_pause_of_the_server() -> Result<()> {
+    const FILES: usize = 200;
+    let (store, c, root) = watched_drive(FILES).await?;
+    let busy = doc(&c, "Busy").await?;
+    let roots = std::slice::from_ref(&root);
+    let mut reads = vec![];
+    store.take_namespaces();
+    c.read()
+        .deletion_targets(roots, Propagation::Cascade)
+        .await?;
+    reads.push(store.take_namespaces()[INCOMING]);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let edits = tokio::spawn({
+        let (c, stop) = (c.clone(), stop.clone());
+        async move {
+            let mut edits = 0;
+            while !stop.load(SeqCst) {
+                let goal = Action::new("SET_GOAL", json!({"goal":edits.to_string()}));
+                c.execute(&busy, vec![goal])
+                    .await?
+                    .readable()
+                    .await?
+                    .ensure_applied()?;
+                edits += 1;
+            }
+            anyhow::Ok(edits)
+        }
+    });
+    let head = store.head().await?;
+    let view = c.read();
+    let targets = view.deletion_targets(roots, Propagation::Cascade);
+    assert_eq!(targets.await?.len(), FILES + 1);
+    assert!(store.head().await? > head, "nobody edited meanwhile");
+    reads.push(store.take_namespaces()[INCOMING]);
+    assert_eq!(reads[0], reads[1]);
+
+    c.delete(&root, Propagation::Cascade).await?;
+    stop.store(true, SeqCst);
+    assert!(edits.await?? > 0);
+    let left = c.read().find(&Default::default()).await?;
+    assert_eq!(left.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_document_that_gets_another_parent_meanwhile_stays() -> Result<()> {
+    let (store, c, root) = watched_drive(2).await?;
+    let other = doc(&c, "Other owner").await?;
+    let children = c.read().edges(&root, false, None).await?;
+    let pause = Pause {
+        namespace: INCOMING,
+        read: Arc::default(),
+        resume: Arc::default(),
+    };
+    *store.pause.lock().unwrap() = Some(pause.clone());
+    let view = c.read();
+    let targets = tokio::spawn({
+        let root = root.clone();
+        async move { view.deletion_targets(&[root], Propagation::Cascade).await }
+    });
+    pause.read.notified().await;
+    for child in &children {
+        let child = DocumentKey::main(&child.target_id);
+        link(&c, &other, &child, "child").await?;
+    }
+    pause.resume.notify_one();
+    let targets = targets.await??;
+    let targets: Vec<_> = targets.iter().map(|target| &target.key).collect();
+    assert_eq!(targets, [&root]);
     Ok(())
 }

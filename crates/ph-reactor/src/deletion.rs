@@ -49,18 +49,31 @@ impl Topology<'_> {
     }
     async fn incoming(&mut self, key: &DocumentKey) -> Result<&Vec<(DocumentKey, String)>> {
         if !self.incoming.contains_key(key) {
-            let mut links = self.reactor.incoming(key).await?;
-            links.retain(|link| link.edge.is_some());
-            // The deletion removes them in this order.
-            links.sort_by_cached_key(|link| {
-                let created = link.edge.as_ref().map(|edge| edge.created_at.clone());
-                (link.source.storage_key(), created)
-            });
-            let links = links.into_iter().map(|link| (link.source, link.kind));
-            let links = links.collect();
+            let links = self.stored_incoming(key).await?;
             self.incoming.insert(key.clone(), links);
         }
         Ok(&self.incoming[key])
+    }
+    async fn stored_incoming(&self, key: &DocumentKey) -> Result<Vec<(DocumentKey, String)>> {
+        let mut links = self.reactor.incoming(key).await?;
+        links.retain(|link| link.edge.is_some());
+        // The deletion removes them in this order.
+        links.sort_by_cached_key(|link| {
+            let created = link.edge.as_ref().map(|edge| edge.created_at.clone());
+            (link.source.storage_key(), created)
+        });
+        let links = links.into_iter().map(|link| (link.source, link.kind));
+        Ok(links.collect())
+    }
+    /// Whether a document that this deletes got or lost a relationship while
+    /// others were read. Edits of other documents do not matter.
+    async fn is_current(&self, targets: &[DocumentKey]) -> Result<bool> {
+        for key in targets {
+            if self.incoming.get(key) != Some(&self.stored_incoming(key).await?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     async fn children(&self, parent: &DocumentKey) -> Result<BTreeSet<DocumentKey>> {
         let (_, head) = self.reactor.linked_head(parent).await?;
@@ -111,8 +124,8 @@ impl Topology<'_> {
 }
 impl View {
     /// Return parent-first targets and the source and kind of each incoming
-    /// edge. Metadata and excluded parent IDs are not exposed. These are a
-    /// read snapshot. Write admission is still required for every job.
+    /// edge. Metadata and excluded parent IDs are not exposed. Later changes are
+    /// not in them, and write admission is still required for every job.
     pub async fn deletion_targets(
         &self,
         roots: &[DocumentKey],
@@ -123,8 +136,6 @@ impl View {
         }
         let branch = &roots[0].branch;
         for _ in 0..MAX_TRIES {
-            let store = self.reactor.store();
-            let head = store.head().await?;
             let mut ids = vec![];
             for key in roots {
                 ensure!(
@@ -145,7 +156,8 @@ impl View {
             };
             let mut result = vec![];
             let mut checked = BTreeSet::new();
-            for key in topology.expand(ids).await? {
+            let targets = topology.expand(ids).await?;
+            for key in targets.iter().cloned() {
                 ensure!(topology.live[&key], Fault::DOCUMENT_NOT_FOUND);
                 let mut incoming = topology.incoming(&key).await?.clone();
                 let sources = incoming.iter().map(|(source, _)| source.clone());
@@ -161,7 +173,7 @@ impl View {
                 }
                 result.push(DeleteTarget { key, incoming });
             }
-            if store.head().await? == head {
+            if topology.is_current(&targets).await? {
                 return Ok(result);
             }
         }
