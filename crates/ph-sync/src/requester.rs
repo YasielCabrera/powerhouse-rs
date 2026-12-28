@@ -116,7 +116,7 @@ impl Exchange {
     }
     fn describe(&mut self, ch: &Channel) {
         self.pending = ch.unsettled();
-        self.held = ch.holds.len();
+        self.held = ch.held();
         self.dead_letters = ch.dead_letters.len();
         self.processed = ch.progress.processed;
         self.acknowledged = ch.progress.acknowledged;
@@ -331,6 +331,7 @@ impl SyncManager {
                 signature_refusals: ch.progress.signature_refusals,
                 ..Default::default()
             };
+            ch.take_back_markers();
             ch.outbox.clear();
             ch.unsent = 0;
             ch.catch_up.clear();
@@ -583,8 +584,7 @@ impl SyncManager {
             for dead in page.dead_letters {
                 let letter: crate::DeadLetter = serde_json::from_value(dead)?;
                 if letter.error_type == "MARKER_REFUSED" {
-                    ch.marker_acks.remove(&letter.document_id);
-                    ch.marker_refusals.insert(letter.document_id.clone());
+                    ch.add_marker_refusal(letter.document_id.clone())?;
                 }
                 if letter.error_type == UNSUPPORTED {
                     // As in TypeScript, this is no failure: the document waits

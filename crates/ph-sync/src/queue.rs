@@ -1,7 +1,7 @@
 //! The operations that wait for a peer. The store has only those that the peer
 //! got and did not confirm. The others were never sent, so the log can give
 //! them again: the stored positions are the ones before the first of them.
-use crate::Channel;
+use crate::{Channel, erasures::Erasing};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -13,6 +13,8 @@ use std::{
 pub(crate) struct Pointer {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub marker: bool,
+    /// The position in the log. A marker that is sent out of its turn has 0,
+    /// and so has each marker of an earlier version.
     pub source: u64,
     pub ordinal: u64,
     pub id: String,
@@ -64,6 +66,7 @@ pub(crate) struct Derived {
     catch_up: BTreeMap<String, u64>,
     scanned: u64,
     allocated: u64,
+    erasures: Option<Erasing>,
     epoch: Option<u64>,
 }
 impl Derived {
@@ -80,6 +83,7 @@ impl Channel {
             catch_up: self.catch_up.clone(),
             scanned: self.progress.scanned,
             allocated: self.progress.allocated,
+            erasures: self.erasures,
             epoch: self.epoch,
         })
     }
@@ -89,6 +93,7 @@ impl Channel {
         self.catch_up = derived.catch_up.clone();
         self.progress.scanned = derived.scanned;
         self.progress.allocated = derived.allocated;
+        self.erasures = derived.erasures;
         self.epoch = derived.epoch;
     }
     /// Leave out what was never sent, and go back to the positions before it.
@@ -100,17 +105,25 @@ impl Channel {
     pub(crate) fn pack(&mut self) {
         let mut scanned = self.progress.scanned;
         let mut unsent = 0;
+        let mut markers = vec![];
         for pointer in self.outbox.iter().filter(|p| !p.sent) {
             unsent += 1;
             let before = pointer.source.saturating_sub(1);
             if pointer.marker {
-                // The list of the erasures has it.
+                markers.push((pointer.source, pointer.id.clone()));
             } else if pointer.late {
                 let from = self.catch_up.entry(pointer.id.clone()).or_insert(before);
                 *from = before.min(*from);
             } else {
                 scanned = scanned.min(before);
             }
+        }
+        for (source, id) in markers {
+            self.tell_again(source, id);
+        }
+        // The confirmations of an earlier version are below the position now.
+        if self.erasures.is_some_and(|now| now.told >= now.seen) {
+            self.marker_acks.clear();
         }
         if unsent > 0 {
             self.outbox.retain(|p| p.sent);
@@ -164,6 +177,7 @@ mod tests {
         assert_eq!(channel.progress.scanned, 40);
         assert_eq!(channel.progress.allocated, 2);
         assert_eq!(channel.catch_up, [("shared".to_owned(), 8)].into());
+        assert_eq!(channel.owed, ["erased".to_owned()].into());
         Ok(())
     }
 }

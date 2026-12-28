@@ -62,7 +62,7 @@ struct Opened {
     outbox: (u64, u64, usize),
 }
 impl Opened {
-    fn new(sync: &SyncManager, ch: Channel) -> Self {
+    async fn new(sync: &SyncManager, ch: Channel) -> anyhow::Result<Self> {
         let basis = sync.agreement_basis();
         let (_, peer) = announced(&ch);
         let theirs = match peer {
@@ -94,7 +94,7 @@ impl Opened {
         }
         let info = ch.info();
         let done = info.progress;
-        Self {
+        Ok(Self {
             protocols,
             inbox: (done.processed, done.seen, info.staged),
             outbox: (done.acknowledged, done.emitted, info.pending),
@@ -103,8 +103,8 @@ impl Opened {
                 .iter()
                 .map(|letter| (letter.clone(), ch.remedy(letter)))
                 .collect(),
-            holds: ch.holds.into_values().collect(),
-        }
+            holds: sync.holds_of(&ch).await?,
+        })
     }
 }
 
@@ -263,7 +263,7 @@ impl ChannelPage {
         let (sync, role, id) = (around.online.sync.clone(), self.role, self.id.clone());
         self.data.start(ctx, around, async move {
             let channel = sync.load(role, &id).await?;
-            Ok(Opened::new(&sync, channel))
+            Opened::new(&sync, channel).await
         });
     }
     fn repair(&mut self, ctx: &Context, around: &Around, job: String, retry: bool) {

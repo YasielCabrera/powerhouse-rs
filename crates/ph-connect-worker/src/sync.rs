@@ -230,22 +230,17 @@ impl Service {
                     .map(|c| c.info())
                     .collect::<Vec<_>>()
             ),
-            "listHolds" => json!(
-                self.sync
-                    .channels()
-                    .await?
-                    .into_iter()
-                    .flat_map(|c| c.holds.into_values())
-                    .filter(|h| {
-                        config["remoteName"]
-                            .as_str()
-                            .is_none_or(|n| n == h.remote_name)
-                            && config["documentId"]
-                                .as_str()
-                                .is_none_or(|id| id == h.document_id)
-                    })
-                    .collect::<Vec<_>>()
-            ),
+            "listHolds" => {
+                let name = config["remoteName"].as_str();
+                let id = config["documentId"].as_str();
+                let named = |ch: &ph_sync::Channel| name.is_none_or(|name| name == ch.name);
+                let mut holds = vec![];
+                for ch in self.sync.states_where(named).await? {
+                    holds.append(&mut self.sync.holds_of(&ch).await?);
+                }
+                holds.retain(|hold| id.is_none_or(|id| id == hold.document_id));
+                json!(holds)
+            }
             "statuses" => {
                 let ids: Vec<String> = serde_json::from_value(config.clone())?;
                 json!(self.sync.statuses(&ids).await?)

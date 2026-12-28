@@ -16,7 +16,7 @@ use std::{
 };
 
 /// Records that one commit writes or one request reads.
-const LOOKUP: usize = 512;
+pub(crate) const LOOKUP: usize = 512;
 
 /// The scopes of each document.
 pub(crate) type Visible = BTreeMap<String, BTreeSet<String>>;
@@ -61,9 +61,6 @@ pub(crate) struct Memo {
     /// The erasures that the channel handled.
     pub markers: Option<Handled>,
     pub letters: Option<Shown>,
-    /// The list of the erasures in which the channel searched for documents that
-    /// its peer made.
-    pub made: Option<(u64, u64)>,
 }
 /// The state of a channel after it handled a list of erasures. The same list
 /// changes nothing in the same state.

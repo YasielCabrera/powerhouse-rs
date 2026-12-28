@@ -1,11 +1,10 @@
 use crate::{
-    Channel, DeadLetter, Hold, Role, SyncManager,
-    queue::Pointer,
+    Channel, DeadLetter, Role, SyncManager,
     received::{pack, unpack},
 };
 use anyhow::{Result, ensure};
-use ph_reactor::{DocumentKey, Erased, Erasures, Looked};
-use ph_wire::{DOCUMENT, HoldReason, Refusal};
+use ph_reactor::{DocumentKey, Erased};
+use ph_wire::{DOCUMENT, Refusal};
 use std::{collections::BTreeSet, sync::Arc};
 
 /// A peer that did not confirm the deletion or the erasure of a document.
@@ -24,29 +23,16 @@ pub struct Unconfirmed {
     pub refused: bool,
 }
 
-impl Channel {
-    /// Whether the peer can have this erased document.
-    fn had(&self, id: &str) -> bool {
-        self.owed.contains(id)
-            || self.visible.contains_key(id)
-            || self.created.contains(id)
-            || self.rejected.contains_key(id)
-            || self.refused.contains(id)
-            || self.holds.contains_key(id)
-            || self.marker_refusals.contains(id)
-            || self.outbox.iter().any(|p| p.marker && p.id == id)
-    }
-}
-
 impl SyncManager {
-    fn unconfirmed(&self, ch: &Channel, id: &str) -> Unconfirmed {
+    /// `held` if the peer cannot take the change.
+    fn unconfirmed(&self, ch: &Channel, id: &str, held: bool) -> Unconfirmed {
         let health = self.health(&ch.id);
         let exchanged = ch.last_exchange_at.is_some();
         Unconfirmed {
             channel: ch.storage_key(),
             id: ch.id.clone(),
             name: ch.name.clone(),
-            state: match ch.holds.contains_key(id) {
+            state: match held {
                 true => "held",
                 false => crate::connection(ch.role, exchanged, health.as_ref()),
             },
@@ -90,17 +76,6 @@ impl SyncManager {
         Ok(self)
     }
 
-    fn relevant(&self, ch: &Channel, record: &Erased) -> bool {
-        let id = &*record.id;
-        ch.filter.branch == "main"
-            && record.source_peer.as_deref() != Some(&ch.storage_key())
-            && (ch.filter.document_id.is_empty() || ch.filter.document_id.iter().any(|d| d == id))
-            && (ch.had(id)
-                || record.collections.contains(&ch.drive)
-                    && (ch.role != Role::Serve
-                        || !record.hidden && self.access.read(&ch.owner, id)))
-    }
-
     /// Used by the erasure scheduler to retain the channel until each eligible
     /// peer confirms, or a host grace period ends.
     pub async fn marker_pending(&self, id: &str) -> Result<Vec<Unconfirmed>> {
@@ -112,28 +87,14 @@ impl SyncManager {
         self.recall_created(&mut channels, &[id]).await?;
         Ok(channels
             .iter()
-            .filter(|ch| self.relevant(ch, &record) && !ch.marker_acks.contains_key(id))
-            .map(|ch| self.unconfirmed(ch, id))
+            .filter(|ch| self.relevant(ch, &record) && !ch.knows(&record))
+            .map(|ch| {
+                let held = !ch.takes_markers() || ch.marker_refusals.contains(id);
+                self.unconfirmed(ch, id, held)
+            })
             .collect())
     }
 
-    /// Whether the peer did not confirm an erasure after this time, as in
-    /// `marker_pending`. `rows` gets the number of the records that this read.
-    pub(crate) async fn awaits_marker(
-        &self,
-        ch: &mut Channel,
-        since: i64,
-        rows: &mut usize,
-    ) -> Result<bool> {
-        let looked = self.reactor.structure().await?;
-        let erasures = self.reactor.erasures(looked).await?;
-        *rows += self.owe_created(ch, &erasures, looked).await?;
-        Ok(erasures.documents.iter().any(|record| {
-            record.at > since
-                && !ch.marker_acks.contains_key(&*record.id)
-                && self.relevant(ch, record)
-        }))
-    }
     /// Whether the peer has one of these documents and did not confirm its
     /// erasure. `rows` gets the number of the records that this read.
     pub(crate) async fn awaits_erasure(
@@ -142,9 +103,16 @@ impl SyncManager {
         ids: &BTreeSet<String>,
         rows: &mut usize,
     ) -> Result<bool> {
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let list = self
+            .reactor
+            .erasures(self.reactor.structure().await?)
+            .await?;
         let open = ids.iter().map(String::as_str);
         let open: Vec<_> = open
-            .filter(|id| !ch.marker_acks.contains_key(*id))
+            .filter(|id| list.get(id).is_none_or(|record| !ch.knows(record)))
             .collect();
         if open.iter().any(|id| ch.drive == *id || ch.had(id)) {
             return Ok(true);
@@ -180,113 +148,6 @@ impl SyncManager {
             }
         }
         Ok(false)
-    }
-    /// Find the erased documents that the peer made and maybe cannot read now.
-    /// Returns the number of records that this looked for.
-    async fn owe_created(
-        &self,
-        ch: &mut Channel,
-        erasures: &Erasures,
-        looked: Looked,
-    ) -> Result<usize> {
-        let list = Some((looked.epoch, looked.erased));
-        if ch.memo.made == list {
-            return Ok(0);
-        }
-        let ids = erasures.documents.iter().map(|record| &*record.id);
-        let ids: Vec<_> = ids
-            .filter(|id| !ch.marker_acks.contains_key(*id) && !ch.had(id))
-            .collect();
-        let known = std::mem::take(&mut ch.created);
-        let found = self.recall_created(std::slice::from_mut(ch), &ids).await;
-        ch.owed.extend(std::mem::replace(&mut ch.created, known));
-        found?;
-        ch.memo.made = list;
-        Ok(ids.len())
-    }
-    pub(crate) async fn queue_markers(&self, ch: &mut Channel, looked: Looked) -> Result<()> {
-        let erasures = self.reactor.erasures(looked).await?;
-        // Marker pointers are separate from the purged event stream. A peer
-        // created after erasure needs the marker even with no new log event.
-        let mut allowed = BTreeSet::new();
-        self.owe_created(ch, &erasures, looked).await?;
-        let had = std::mem::take(&mut ch.owed);
-        for record in &erasures.documents {
-            let id = &*record.id;
-            // The permissions of the document are gone, so this channel
-            // remembers that its peer needs the marker.
-            if !ch.marker_acks.contains_key(id) && (had.contains(id) || ch.had(id)) {
-                ch.owed.insert(id.to_owned());
-            }
-            ch.dead_letters
-                .retain(|d| d.document_id != id || d.error_type == "MARKER_REFUSED");
-            ch.catch_up.remove(id);
-            ch.refused.remove(id);
-            ch.rejected.remove(id);
-            ch.unconfirmed.forget(id);
-            if ch.quarantined.remove(id).is_some() {
-                self.discard(ch, id).await?;
-            }
-            if ch.marker_acks.contains_key(id) || !self.relevant(ch, record) {
-                continue;
-            }
-            let supports = ch
-                .peer
-                .as_ref()
-                .and_then(|m| m.protocols.get("document-purge"))
-                .cloned()
-                .unwrap_or_default();
-            if !supports.contains(&1) || ch.marker_refusals.contains(id) {
-                ch.holds.insert(
-                    id.into(),
-                    Hold {
-                        remote_name: ch.name.clone(),
-                        document_id: id.into(),
-                        branch: "main".into(),
-                        reason: HoldReason {
-                            protocol: "document-purge".into(),
-                            version: 1,
-                            peer_supports: supports,
-                        },
-                        held_at_utc_ms: ph_wire::timestamp(),
-                    },
-                );
-                continue;
-            }
-            ch.holds.remove(id);
-            allowed.insert(id.to_owned());
-        }
-        ch.outbox.retain(|p| !p.marker || allowed.contains(&p.id));
-        let queued: BTreeSet<_> = ch
-            .outbox
-            .iter()
-            .filter(|p| p.marker)
-            .map(|p| p.id.clone())
-            .collect();
-        for id in allowed.difference(&queued) {
-            if ch.outbox.len() >= self.max_buffered {
-                break;
-            }
-            let local = self
-                .reactor
-                .marker(id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("missing marker"))?;
-            let ordinal = (ch.progress.allocated + 1).max(local.ordinal);
-            ensure!(ordinal <= i32::MAX as u64, "ChannelOrdinalOverflowError");
-            ch.progress.allocated = ordinal;
-            ch.outbox.push_back(Pointer {
-                marker: true,
-                source: 0,
-                ordinal,
-                id: id.to_owned(),
-                scope: DOCUMENT.into(),
-                sent: false,
-                taken: false,
-                late: false,
-            });
-        }
-        Ok(())
     }
     pub(crate) fn refuse_marker(&self, ch: &mut Channel, id: &str, op: &str) {
         ch.dead_letters.retain(|d| d.document_id != id);
@@ -339,7 +200,8 @@ impl SyncManager {
                 continue;
             }
             if self.deletion_waits(&ch, id, &mut 0).await? {
-                pending.push(self.unconfirmed(&ch, id));
+                let held = ch.holds.contains_key(id);
+                pending.push(self.unconfirmed(&ch, id, held));
             }
         }
         Ok(pending)

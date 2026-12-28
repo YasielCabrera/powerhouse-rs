@@ -1,5 +1,7 @@
 use crate::{
-    Channel, Envelope, Hold, PAGE_BYTES, Role, Row, STATE, SyncManager, page_within,
+    Channel, Envelope, Hold, PAGE_BYTES, Role, Row, STATE, SyncManager,
+    erasures::Erasing,
+    page_within,
     queue::Pointer,
     visible::{Visible, Walk},
 };
@@ -202,6 +204,19 @@ impl SyncManager {
             *from = stored.min(*from);
         }
         ch.progress.scanned = ch.progress.scanned.min(stored.progress.scanned);
+        let told = ch.erasures.map_or(0, |now| now.told);
+        ch.erasures = stored.erasures.map(|now| {
+            let told = told.min(now.told);
+            Erasing {
+                told,
+                seen: told,
+                held: 0,
+                ..now
+            }
+        });
+        for (id, ordinal) in stored.marker_acks {
+            ch.marker_acks.entry(id).or_insert(ordinal);
+        }
         ch.memo = Default::default();
         Ok(())
     }
@@ -223,6 +238,7 @@ impl SyncManager {
         ch.epoch = Some(looked.epoch);
         // This look finds the operations that the store left out.
         ch.unsent = 0;
+        ch.hold_markers();
         let handled = basis.as_ref().map(|basis| basis.handled(ch));
         if let Some(basis) = basis.as_ref().filter(|basis| self.holds(ch, basis)) {
             // Nothing changed that decides which documents to exchange.
@@ -236,7 +252,20 @@ impl SyncManager {
             let (visible, walk) = self.visibility(ch).await?;
             ch.outbox
                 .retain(|p| p.marker || visible.get(&p.id).is_some_and(|s| s.contains(&p.scope)));
-            self.queue_markers(ch, looked).await?;
+            // The erasure of a document that is gone can be later than the first
+            // look. Only the earlier state tells that the peer had it.
+            let gone = ch.visible.keys().filter(|id| !visible.contains_key(*id));
+            let gone: Vec<_> = gone.cloned().collect();
+            let looked = match gone.is_empty() && ch.owed.is_empty() {
+                true => looked,
+                false => self.reactor.structure().await?,
+            };
+            if ch.epoch == Some(looked.epoch) {
+                self.queue_markers(ch, looked).await?;
+            } else {
+                // The next poll looks at the other log.
+                ch.owed.extend(gone);
+            }
             ch.catch_up.retain(|k, _| visible.contains_key(k));
             for (id, scopes) in &visible {
                 if ch.progress.scanned > 0 && ch.visible.get(id) != Some(scopes) {
@@ -245,7 +274,8 @@ impl SyncManager {
                     if ch.visible.contains_key(id) {
                         *from = 0;
                     }
-                    ch.outbox.retain(|p| p.id != *id);
+                    // The document can be erased since the walk.
+                    ch.outbox.retain(|p| p.marker || p.id != *id);
                 }
             }
             ch.show(visible);

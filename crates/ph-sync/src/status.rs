@@ -104,7 +104,10 @@ impl SyncManager {
             .extend(letters.chain(ch.rejected.keys()).cloned());
         let queued = ch.outbox.iter().map(|p| &p.id);
         let queued = queued.chain(ch.unconfirmed.documents());
-        mail.outgoing.extend(queued.chain(ch.holds.keys()).cloned());
+        mail.outgoing.extend(queued.cloned());
+        let holds = self.holds_of(&ch).await?;
+        mail.outgoing
+            .extend(holds.into_iter().map(|hold| hold.document_id));
         let (mut ids, visible) = (vec![], ch.visible.clone());
         match documents {
             None => ids.extend(visible.keys()),

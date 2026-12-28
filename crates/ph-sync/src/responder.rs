@@ -227,17 +227,12 @@ impl SyncManager {
         }
         channel.ack(input.outbox_ack)?;
         channel.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
+        let mut markers = vec![];
         for refusal in input.refusals.into_iter().flatten().take(TAKEN_REFUSALS) {
             channel.memo.markers = None;
             if refusal.kind.as_deref() == Some("marker") {
-                if refusal.branch == "main"
-                    && (channel.marker_acks.remove(&refusal.document_id).is_some()
-                        || channel
-                            .outbox
-                            .iter()
-                            .any(|p| p.marker && p.id == refusal.document_id))
-                {
-                    channel.marker_refusals.insert(refusal.document_id);
+                if refusal.branch == "main" {
+                    markers.push(refusal.document_id);
                 }
                 continue;
             }
@@ -248,6 +243,7 @@ impl SyncManager {
                 channel.refused.insert(refusal.document_id);
             }
         }
+        self.note_refusals(&mut channel, markers).await?;
         if !channel.dead_letters.is_empty() {
             let shown = self.shown_letters(&mut channel).await?;
             let letters = shown.iter().map(|place| &channel.dead_letters[*place]);
