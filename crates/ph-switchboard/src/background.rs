@@ -98,7 +98,7 @@ pub(crate) struct Silent {
     pub grace: Duration,
     /// It knows which erasures did not end.
     pub privacy: Option<ph_privacy::Privacy>,
-    /// The place in this round. A new start begins again.
+    /// The place in this round.
     pub place: tokio::sync::Mutex<Option<Round>>,
 }
 /// The pause between two rounds.

@@ -118,11 +118,16 @@ impl SyncManager {
     }
 
     /// Whether the peer did not confirm an erasure after this time, as in
-    /// `marker_pending`.
-    pub(crate) async fn awaits_marker(&self, ch: &mut Channel, since: i64) -> Result<bool> {
+    /// `marker_pending`. `rows` gets the number of the records that this read.
+    pub(crate) async fn awaits_marker(
+        &self,
+        ch: &mut Channel,
+        since: i64,
+        rows: &mut usize,
+    ) -> Result<bool> {
         let looked = self.reactor.structure().await?;
         let erasures = self.reactor.erasures(looked).await?;
-        self.owe_created(ch, &erasures, looked).await?;
+        *rows += self.owe_created(ch, &erasures, looked).await?;
         Ok(erasures.documents.iter().any(|record| {
             record.at > since
                 && !ch.marker_acks.contains_key(&*record.id)
@@ -130,11 +135,12 @@ impl SyncManager {
         }))
     }
     /// Whether the peer has one of these documents and did not confirm its
-    /// erasure.
+    /// erasure. `rows` gets the number of the records that this read.
     pub(crate) async fn awaits_erasure(
         &self,
         ch: &mut Channel,
         ids: &BTreeSet<String>,
+        rows: &mut usize,
     ) -> Result<bool> {
         let open = ids.iter().map(String::as_str);
         let open: Vec<_> = open
@@ -143,6 +149,7 @@ impl SyncManager {
         if open.iter().any(|id| ch.drive == *id || ch.had(id)) {
             return Ok(true);
         }
+        *rows += open.len();
         let known = std::mem::take(&mut ch.created);
         let found = self.recall_created(std::slice::from_mut(ch), &open).await;
         let made = !std::mem::replace(&mut ch.created, known).is_empty();
@@ -175,15 +182,16 @@ impl SyncManager {
         Ok(false)
     }
     /// Find the erased documents that the peer made and maybe cannot read now.
+    /// Returns the number of records that this looked for.
     async fn owe_created(
         &self,
         ch: &mut Channel,
         erasures: &Erasures,
         looked: Looked,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let list = Some((looked.epoch, looked.erased));
         if ch.memo.made == list {
-            return Ok(());
+            return Ok(0);
         }
         let ids = erasures.documents.iter().map(|record| &*record.id);
         let ids: Vec<_> = ids
@@ -194,7 +202,7 @@ impl SyncManager {
         ch.owed.extend(std::mem::replace(&mut ch.created, known));
         found?;
         ch.memo.made = list;
-        Ok(())
+        Ok(ids.len())
     }
     pub(crate) async fn queue_markers(&self, ch: &mut Channel, looked: Looked) -> Result<()> {
         let erasures = self.reactor.erasures(looked).await?;
