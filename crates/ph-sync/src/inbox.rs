@@ -523,11 +523,15 @@ impl SyncManager {
                 crate::responder::hidden()
             );
             seen.high = seen.high.max(row.context.ordinal);
+            // As in TypeScript, nobody has to be trusted for a second time.
+            let trusted = self.follows(state)
+                || self.is_authority(action)
+                || self.reactor.store().is_purged(&key.document_id).await?;
             if !supported
                 || key.branch != "main"
                 || action.input["documentType"] != row.context.document_type
                 || ph_reactor::validate_marker(&key.document_id, &row.operation).is_err()
-                || !(self.follows(state) || self.is_authority(action))
+                || !trusted
             {
                 self.refuse_marker(state, &key.document_id, &row.operation.id);
                 seen.signatures += 1;
@@ -926,19 +930,20 @@ impl SyncManager {
     ) -> Result<()> {
         let id = &marker.context.document_id;
         let already = self.reactor.store().is_purged(id).await?;
-        if let Err(error) = self.accept_marker(state, marker).await {
-            if temporary(&error) {
-                return Err(error);
+        let record = match self.accept_marker(state, marker, already).await {
+            Ok(record) => record,
+            Err(error) if temporary(&error) => return Err(error),
+            Err(error) => {
+                tracing::error!(
+                    document = id,
+                    "refused a purge marker: {}",
+                    ph_wire::reason(&error)
+                );
+                self.refuse_marker(state, id, &marker.operation.id);
+                receipt.rejected += rows;
+                return Ok(());
             }
-            tracing::error!(
-                document = id,
-                "refused a purge marker: {}",
-                ph_wire::reason(&error)
-            );
-            self.refuse_marker(state, id, &marker.operation.id);
-            receipt.rejected += rows;
-            return Ok(());
-        }
+        };
         match self.waiting {
             Some(_) => self.reactor.purge_later(),
             None => self.reactor.finish_purges().await?,
@@ -951,6 +956,7 @@ impl SyncManager {
         state.holds.remove(id);
         state.outbox.retain(|p| &p.id != id);
         state.catch_up.remove(id);
+        state.learn_from_peer(&record.into());
         receipt.applied += usize::from(!already);
         receipt.duplicates += usize::from(already);
         receipt.refused += rows - 1;

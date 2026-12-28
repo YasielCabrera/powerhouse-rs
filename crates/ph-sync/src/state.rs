@@ -145,8 +145,8 @@ pub struct Channel {
     /// erasure in `marker_acks` or `holds`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) erasures: Option<Erasing>,
-    /// Markers of an earlier version that the peer confirmed. They go when
-    /// `erasures` covers them.
+    /// Erasures that the peer knows, because it sent them or confirmed them in
+    /// an earlier version. They go when `erasures` covers them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) marker_acks: BTreeMap<String, u64>,
     #[serde(default)]

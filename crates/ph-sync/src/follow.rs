@@ -1,6 +1,7 @@
 //! Which erasures this side takes from a peer.
 use crate::{Channel, Role, Row, SyncManager};
 use anyhow::Result;
+use ph_reactor::PurgeRecord;
 use ph_wire::Action;
 use std::sync::Arc;
 
@@ -25,33 +26,48 @@ impl SyncManager {
         let signer = action.signer_key();
         signer.is_some_and(|key| self.purge_authorities.contains(key))
     }
-    pub(crate) async fn accept_marker(&self, ch: &mut Channel, marker: &Row) -> Result<()> {
+    /// `already` means that this store erased the document before.
+    pub(crate) async fn accept_marker(
+        &self,
+        ch: &mut Channel,
+        marker: &Row,
+        already: bool,
+    ) -> Result<PurgeRecord> {
         let id = &marker.context.document_id;
         let (operation, channel) = (&marker.operation, ch.storage_key());
-        if !self.follows(ch) || self.is_authority(&operation.action) {
-            let trusted = &self.purge_authorities;
-            let accepted = self
-                .reactor
-                .accept_marker(id, operation, &channel, &ch.drive, trusted);
-            return accepted.await.map(drop);
-        }
-        self.recall_created(std::slice::from_mut(ch), &[id.as_str()])
-            .await?;
-        let known = ch.visible.contains_key(id) || ch.created.contains(id);
+        let reactor = &self.reactor;
+        let follows = self.follows(ch) && !self.is_authority(&operation.action);
+        let is_drive = follows && *id == ch.drive;
         // The links of the drive go with it, and the erasures of its documents
         // can come later.
-        let below = match *id == ch.drive {
-            true => self.reactor.ever_below(id).await?,
+        let below = match is_drive {
+            true => reactor.ever_below(id).await?,
             false => Default::default(),
         };
-        let accepted = self
-            .reactor
-            .follow_marker(id, operation, &channel, &ch.drive, known);
-        accepted.await?;
-        if *id == ch.drive {
+        let record = if already {
+            // This erases nothing more, so any signer will do.
+            let signer = operation.action.signer_key();
+            let signer = signer.map(str::to_owned).into_iter().collect();
+            reactor
+                .accept_marker(id, operation, &channel, &ch.drive, &signer)
+                .await?
+        } else if follows {
+            self.recall_created(std::slice::from_mut(ch), &[id.as_str()])
+                .await?;
+            let known = ch.visible.contains_key(id) || ch.created.contains(id);
+            reactor
+                .follow_marker(id, operation, &channel, &ch.drive, known)
+                .await?
+        } else {
+            let trusted = &self.purge_authorities;
+            reactor
+                .accept_marker(id, operation, &channel, &ch.drive, trusted)
+                .await?
+        };
+        if is_drive {
             ch.created.extend(ch.visible.keys().cloned());
             ch.created.extend(below);
         }
-        Ok(())
+        Ok(record)
     }
 }

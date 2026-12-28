@@ -91,6 +91,30 @@ impl Channel {
             && record.source_peer.as_deref() != Some(&*self.storage_key())
             && (selected.is_empty() || selected.iter().any(|id| **id == *record.id))
     }
+    /// The peer sent this erasure, so it needs no marker from here.
+    pub(crate) fn learn_from_peer(&mut self, record: &Erased) {
+        let id = &*record.id;
+        self.owed.remove(id);
+        self.marker_refusals.remove(id);
+        if self.carries(record) {
+            // Until the position is behind it.
+            self.marker_acks.insert(id.to_owned(), record.ordinal);
+        }
+        if let Some(now) = &mut self.erasures
+            && now.held > 0
+        {
+            // It can be one of the held ones, so count them again.
+            (now.seen, now.held) = (now.told, 0);
+        }
+        self.memo.markers = None;
+    }
+    /// The peer knows each erasure up to here, also if the markers in the queue
+    /// come again.
+    pub(crate) fn settled(&self) -> u64 {
+        let markers = self.outbox.iter().filter(|p| p.marker && p.source > 0);
+        let first = markers.map(|p| p.source - 1).min();
+        first.map_or(self.told(), |first| first.min(self.told()))
+    }
     /// A marker leaves the queue without a confirmation. `source` is the one of
     /// its pointer.
     pub(crate) fn tell_again(&mut self, source: u64, id: String) {
@@ -187,7 +211,11 @@ impl Channel {
 impl SyncManager {
     /// Whether the peer hears of this erasure also if it never had the document.
     fn announces(&self, ch: &Channel, record: &Erased) -> bool {
-        record.collections.contains(&ch.drive)
+        // An app that has it from a server does not hold it for another one that
+        // never had the document.
+        let is_news = !self.follows(ch) || record.source_peer.is_none() || ch.takes_markers();
+        is_news
+            && record.collections.contains(&ch.drive)
             && (ch.role != Role::Serve || !record.hidden && self.access.read(&ch.owner, &record.id))
     }
     pub(crate) fn relevant(&self, ch: &Channel, record: &Erased) -> bool {
@@ -244,6 +272,10 @@ impl SyncManager {
                 holds.partition(|(_, hold)| hold.reason.protocol == PROTOCOL);
             ch.owed.extend(old.into_keys());
             ch.holds = holds;
+            // Its confirmations have the position in the queue.
+            for (id, ordinal) in &mut ch.marker_acks {
+                *ordinal = list.get(id).map_or(*ordinal, |record| record.ordinal);
+            }
             Erasing::default()
         });
         let end = now.seen.max(looked.through);

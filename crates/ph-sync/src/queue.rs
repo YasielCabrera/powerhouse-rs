@@ -121,9 +121,9 @@ impl Channel {
         for (source, id) in markers {
             self.tell_again(source, id);
         }
-        // The confirmations of an earlier version are below the position now.
-        if self.erasures.is_some_and(|now| now.told >= now.seen) {
-            self.marker_acks.clear();
+        if self.erasures.is_some() && !self.marker_acks.is_empty() {
+            let settled = self.settled();
+            self.marker_acks.retain(|_, ordinal| *ordinal > settled);
         }
         if unsent > 0 {
             self.outbox.retain(|p| p.sent);
