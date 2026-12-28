@@ -489,8 +489,6 @@ impl SyncManager {
             let page = transport.poll(poll).await?;
             result.polls += 1;
             budget.item();
-            let n = ch.refusals.len().min(MAX_POLLED_REFUSALS);
-            ch.refusals.drain(..n);
             let current = page.peer_manifest_revision.as_deref() == Some(&self.manifest().revision);
             if page.manifest_revision != announced
                 || !current && (held.is_none() || page.peer_manifest_revision != held)
@@ -506,6 +504,9 @@ impl SyncManager {
                 continue;
             }
             heard = true;
+            // A server reads nothing of a poll that it answers with a new manifest.
+            let n = ch.refusals.len().min(MAX_POLLED_REFUSALS);
+            ch.refusals.drain(..n);
             ch.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
             let before = ch.progress.acknowledged;
             ch.confirm(page.ack_ordinal)?;
