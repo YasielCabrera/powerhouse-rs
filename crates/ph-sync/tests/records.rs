@@ -1,0 +1,315 @@
+//! What the store has of a channel, and what the log gives again.
+use crate::watched::Watched;
+use anyhow::Result;
+use ph_reactor::{MemoryStore, Store};
+use ph_sdk::{Action, Client, DocumentKey, Propagation, Reactor, Subject};
+use ph_store::Commit;
+use ph_sync::{LocalPeer, Page, Poll, Remote, SyncManager, Touch, Transport};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+const TIME: Duration = Duration::from_secs(30);
+const ID: &str = "laptop";
+const CHANNEL: &str = "sync.channel";
+const KEY: &str = "serve:laptop";
+
+fn node(store: Arc<dyn Store>) -> Result<(Client, SyncManager)> {
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store);
+    let reactor = reactor.build()?;
+    Ok((reactor.clone().into(), SyncManager::new(reactor)))
+}
+/// Another process of the same server.
+fn restart(store: &Arc<dyn Store>, before: &SyncManager) -> Result<SyncManager> {
+    let (_, next) = node(store.clone())?;
+    next.with_purge_authorities([before.reactor().identity().did().into()])?
+        .with_manifest(before.manifest().clone())
+}
+fn goal(n: usize) -> Action {
+    Action::new("SET_GOAL", json!({"goal":format!("Goal {n}")}))
+}
+async fn add(client: &Client, drive: &DocumentKey, name: &str) -> Result<DocumentKey> {
+    let drive = client.drive(drive);
+    Ok(drive.create(ph_examples::SPRINT, name, None).await?.key())
+}
+async fn edit(client: &Client, key: &DocumentKey, count: usize) -> Result<()> {
+    let mut left = count;
+    while left > 0 {
+        let part = left.min(100);
+        let job = client.execute(key, (0..part).map(goal).collect()).await?;
+        job.document().await?;
+        left -= part;
+    }
+    Ok(())
+}
+async fn record(store: &Arc<dyn Store>, key: &str) -> Result<Value> {
+    Ok(store.get(CHANNEL, key).await?.value.expect("a channel"))
+}
+
+/// A client that keeps what it got.
+#[derive(Clone)]
+struct Laptop {
+    ack: u64,
+    /// How often each operation came, by its id.
+    got: BTreeMap<String, usize>,
+    /// The operation at each position.
+    places: BTreeMap<u64, String>,
+}
+impl Laptop {
+    async fn open(server: &SyncManager, drive: &DocumentKey) -> Result<Self> {
+        let touch: Touch = serde_json::from_value(json!({
+            "id": ID, "name": ID, "collectionId": format!("drive.main.{}", drive.document_id),
+            "filter": {"documentId": [], "scope": [], "branch": "main"},
+            "sinceTimestampUtcMs": "0", "manifest": server.manifest(),
+        }))?;
+        server.peer(Subject::default()).touch(touch).await?;
+        let (got, places) = Default::default();
+        Ok(Self {
+            ack: 0,
+            got,
+            places,
+        })
+    }
+    async fn page(&self, peer: &LocalPeer, server: &SyncManager) -> Result<Page> {
+        let poll: Poll = serde_json::from_value(json!({
+            "channelId": ID, "outboxAck": self.ack, "outboxLatest": self.ack,
+            "manifestRevision": server.manifest().revision,
+        }))?;
+        peer.poll(poll).await
+    }
+    /// Take the next operations. False if there were none.
+    async fn poll(&mut self, server: &SyncManager) -> Result<bool> {
+        let page = self.page(&server.peer(Subject::default()), server).await?;
+        let rows = page.envelopes.iter().flat_map(|e| e.rows());
+        let before = self.ack;
+        for row in rows {
+            assert!(row.context.ordinal > self.ack);
+            self.ack = row.context.ordinal;
+            self.places.insert(self.ack, row.operation.id.clone());
+            *self.got.entry(row.operation.id.clone()).or_default() += 1;
+        }
+        Ok(self.ack > before)
+    }
+}
+
+#[tokio::test]
+async fn a_long_queue_stays_out_of_the_record_of_the_channel() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let file = add(&host, &drive, "File").await?;
+    let mut laptop = Laptop::open(&server, &drive).await?;
+    while laptop.poll(&server).await? {}
+    let known = laptop.got.len();
+    edit(&host, &file, 8192).await?;
+    let mut largest = 0;
+    while laptop.poll(&server).await? {
+        let size = record(&store, KEY).await?.to_string().len();
+        largest = largest.max(size);
+    }
+    assert!(largest < 16 * 1024, "{largest}");
+    assert_eq!(laptop.got.len(), known + 8192);
+    assert!(laptop.got.values().all(|times| *times == 1));
+    Ok(())
+}
+
+/// The client asks again, because the answer did not arrive. The server that
+/// answers now has only the store.
+#[tokio::test]
+async fn another_process_sends_the_same_operations_at_the_same_places() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let mut laptop = Laptop::open(&server, &drive).await?;
+    for n in 0..4 {
+        let file = add(&host, &drive, &format!("File {n}")).await?;
+        edit(&host, &file, 100).await?;
+    }
+    laptop.poll(&server).await?;
+    let lost = laptop
+        .page(&server.peer(Subject::default()), &server)
+        .await?;
+    assert!(!lost.envelopes.is_empty());
+
+    // One process goes on, and with a copy of its store another one starts for
+    // each poll.
+    let copy = MemoryStore::default();
+    copy.restore(store.export().await?).await?;
+    let copy: Arc<dyn Store> = Arc::new(copy);
+    let mut other = laptop.clone();
+    let next = restart(&copy, &server)?;
+    let again = other.page(&next.peer(Subject::default()), &next).await?;
+    assert_eq!(json!(lost.envelopes), json!(again.envelopes));
+    while laptop.poll(&server).await? {}
+    while other.poll(&restart(&copy, &server)?).await? {}
+    assert!(laptop.places.len() > 400);
+    assert_eq!(laptop.places, other.places);
+    Ok(())
+}
+
+/// An earlier version stored the whole queue.
+#[tokio::test]
+async fn the_queue_of_an_earlier_version_goes_on() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let file = add(&host, &drive, "File").await?;
+    edit(&host, &file, 300).await?;
+    let mut laptop = Laptop::open(&server, &drive).await?;
+    laptop.poll(&server).await?;
+    laptop.poll(&server).await?;
+
+    let head = store.head().await?;
+    let mut old = record(&store, KEY).await?;
+    let first = old["progress"]["scanned"].as_u64().unwrap() + 1;
+    let mut last = old["progress"]["emitted"].as_u64().unwrap();
+    for event in store.events_at(&(first..=head).collect::<Vec<_>>()).await? {
+        last += 1;
+        let pointer = json!({"marker":false,"source":event.ordinal,"ordinal":last,
+            "id":event.stream.document_id,"scope":event.stream.scope,"sent":false});
+        old["outbox"].as_array_mut().unwrap().push(pointer);
+    }
+    old.as_object_mut().unwrap().remove("unsent");
+    old["progress"]["scanned"] = head.into();
+    old["progress"]["allocated"] = last.into();
+    // It also kept the documents that the client made.
+    let made: Vec<_> = (0..1000).map(|n| format!("made-{n}")).collect();
+    old["created"] = json!(made);
+    let mut batch = Commit::default();
+    batch.put(CHANNEL, KEY, old);
+    store.commit(batch).await?;
+
+    edit(&host, &file, 200).await?;
+    let server = restart(&store, &server)?;
+    while laptop.poll(&server).await? {}
+    let all: Vec<_> = (1..=store.head().await?).collect();
+    assert_eq!(laptop.got.len(), store.events_at(&all).await?.len());
+    assert!(laptop.got.values().all(|times| *times == 1));
+    assert!(record(&store, KEY).await?.to_string().len() < 16 * 1024);
+    let created = store.scan("sync.created", "", None, 2000).await?;
+    assert_eq!(created.len(), 1000);
+    assert!(
+        server
+            .peers_of_drive(&drive.document_id)
+            .await?
+            .created
+            .len()
+            == 1000
+    );
+    Ok(())
+}
+
+/// Documents come, go and change while the client takes page after page, and
+/// the server starts again at any time.
+#[tokio::test]
+async fn each_operation_arrives_once_whenever_the_server_starts_again() -> Result<()> {
+    for seed in 1..=12_u64 {
+        let mut state = seed * 0x9E37_79B9;
+        let mut next = |limit: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % limit
+        };
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+        let (host, server) = node(store.clone())?;
+        let mut server = server.with_page_size(8);
+        let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+        let mut laptop = Laptop::open(&server, &drive).await?;
+        let mut files = vec![add(&host, &drive, "First").await?];
+        let mut apart = vec![];
+        for step in 0..60 {
+            match next(8) {
+                0 => files.push(add(&host, &drive, &format!("File {step}")).await?),
+                1 => apart.push(host.create_named(ph_examples::SPRINT, "Apart").await?.key()),
+                2 if !apart.is_empty() => {
+                    // Its history begins before what the client has.
+                    let file = apart.remove(next(apart.len() as u64) as usize);
+                    let doc = host.read().require(&file).await?;
+                    host.drive(&drive).add(&doc, None).await?;
+                    files.push(file);
+                }
+                3 if !apart.is_empty() => {
+                    let file = &apart[next(apart.len() as u64) as usize];
+                    edit(&host, file, 5).await?;
+                }
+                4 => server = restart(&store, &server)?.with_page_size(8),
+                5 | 6 => drop(laptop.poll(&server).await?),
+                _ => {
+                    let file = &files[next(files.len() as u64) as usize];
+                    edit(&host, file, 1 + next(12) as usize).await?;
+                }
+            }
+        }
+        while laptop.poll(&server).await? {}
+        let mut expected = 0;
+        for key in files.iter().chain([&drive]) {
+            let events = store.document(&key.document_id, "main", 0, 10_000).await?;
+            for event in &events {
+                let times = laptop.got.get(&event.operation_id);
+                assert_eq!(times, Some(&1), "seed {seed}: {event:?}");
+            }
+            expected += events.len();
+        }
+        assert_eq!(laptop.got.len(), expected, "seed {seed}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_documents_that_a_client_made_stay_out_of_the_record() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let server = server.with_purge_authorities([host.reactor().identity().did().into()])?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let (client, sync) = node(Arc::new(MemoryStore::default()))?;
+    let sync = sync.with_purge_authorities([host.reactor().identity().did().into()])?;
+    let remote = Remote::drive(ID, &drive.document_id);
+    let exchange = async |server: &SyncManager| {
+        let peer = server.peer(Subject::default());
+        sync.sync(&remote, &peer, TIME).await
+    };
+    exchange(&server).await?;
+    let mut sizes = vec![];
+    let mut last = None;
+    for _ in 0..2 {
+        for n in 0..60 {
+            last = Some(add(&client, &drive, &format!("File {n}")).await?);
+        }
+        exchange(&server).await?;
+        exchange(&server).await?;
+        sizes.push(record(&store, KEY).await?.to_string().len());
+    }
+    assert!(sizes[0].abs_diff(sizes[1]) < 100, "{sizes:?}");
+    assert!(sizes[1] < 4096, "{sizes:?}");
+    let created = store.scan("sync.created", "", None, 1000).await?;
+    assert_eq!(created.len(), 120);
+
+    // The client made this document and left it. It still gets the marker.
+    let file = last.expect("a document");
+    host.delete(&file, Propagation::Orphan).await?;
+    let id = file.document_id;
+    let pending = server.delete_pending(&id).await?;
+    assert_eq!(pending.len(), 1);
+    exchange(&server).await?;
+    exchange(&server).await?;
+    assert!(server.delete_pending(&id).await?.is_empty());
+    host.reactor()
+        .purge_with(&id, ph_reactor::PurgeOptions::default())
+        .await?;
+    assert_eq!(server.marker_pending(&id).await?.len(), 1);
+    let server = restart(&store, &server)?.with_purge_authorities([host
+        .reactor()
+        .identity()
+        .did()
+        .into()])?;
+    exchange(&server).await?;
+    exchange(&server).await?;
+    assert!(sync.reactor().store().is_purged(&id).await?);
+    assert!(server.marker_pending(&id).await?.is_empty());
+
+    server.remove(ph_sync::Role::Serve, ID).await?;
+    for namespace in ["sync.created", "sync.visible", CHANNEL] {
+        assert!(store.scan(namespace, "", None, 1).await?.is_empty());
+    }
+    Ok(())
+}

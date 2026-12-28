@@ -16,7 +16,7 @@ const UNCONFIRMED: &str = "UNCONFIRMED";
 const MAX_ENTRIES: usize = 1024;
 
 /// Rows of one document and scope that were sent together.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Taken {
     id: String,
     scope: String,
@@ -28,7 +28,7 @@ struct Taken {
     rows: usize,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Unconfirmed {
     /// The start of the peer that took the rows.
@@ -72,7 +72,7 @@ impl Channel {
     pub(crate) fn unsettled(&self) -> usize {
         let taken = self.unconfirmed.taken.values();
         let open = taken.filter(|t| !self.rejected.contains_key(&t.id));
-        self.outbox.len() + open.map(|t| t.rows).sum::<usize>()
+        self.outbox.len() + self.unsent + open.map(|t| t.rows).sum::<usize>()
     }
     /// The peer tells what it applied. A lower position than before means that
     /// it tries an earlier row again, and holds back all confirmations for it.
@@ -204,7 +204,7 @@ impl Channel {
         let same = |id: &str, scope: &String| {
             id == letter.document_id && letter.scopes.iter().any(|s| s == scope)
         };
-        let known = |p: &&crate::state::Pointer| {
+        let known = |p: &&crate::queue::Pointer| {
             p.ordinal == first && p.sent && !p.marker && same(&p.id, &p.scope)
         };
         if self.outbox.iter().any(|p| known(&p)) {
@@ -321,7 +321,7 @@ impl Channel {
             let from = self.catch_up.entry(entry.id).or_insert(after);
             *from = after.min(*from);
         }
-        for pointer in &mut self.outbox {
+        for pointer in self.outbox.iter_mut() {
             pointer.taken = false;
         }
         for rejection in self.rejected.values_mut() {

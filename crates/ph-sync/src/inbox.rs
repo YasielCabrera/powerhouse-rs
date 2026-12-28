@@ -534,7 +534,7 @@ impl SyncManager {
         let parts: Vec<_> = steps
             .map(|step| Part::new(state.transport_id(), step))
             .collect();
-        self.clear(INBOX, &state.inbox_prefix()).await?;
+        self.clear(INBOX, &state.inbox_prefix(), 8).await?;
         let mut batch = Commit::default();
         for (n, part) in parts.iter().enumerate() {
             if n > 0 {

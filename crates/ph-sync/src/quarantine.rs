@@ -34,7 +34,7 @@ const PART_ROWS: usize = 256;
 const PART_BYTES: usize = 256 * 1024;
 
 /// The waiting rows of one document are in numbered parts of the store.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Quarantine {
     /// The job of its dead letter.
@@ -90,7 +90,7 @@ pub(crate) enum Cause {
 
 /// A document that the peer refuses. Access can be granted at any time, so an
 /// exchange tries it again now and then.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Rejection {
     /// The job of its dead letter.
@@ -512,11 +512,12 @@ impl SyncManager {
     }
     /// Delete the waiting rows of a purged document, or of the whole channel.
     pub(crate) async fn discard(&self, ch: &Channel, id: Option<&str>) -> Result<()> {
-        self.clear(QUARANTINE, &ch.quarantine_prefix(id)).await
+        self.clear(QUARANTINE, &ch.quarantine_prefix(id), 8).await
     }
-    pub(crate) async fn clear(&self, table: &str, prefix: &str) -> Result<()> {
+    pub(crate) async fn clear(&self, table: &str, prefix: &str, page: u32) -> Result<()> {
         loop {
-            let entries = self.reactor.store().scan(table, prefix, None, 8).await?;
+            let store = self.reactor.store();
+            let entries = store.scan(table, prefix, None, page).await?;
             if entries.is_empty() {
                 return Ok(());
             }
@@ -524,7 +525,7 @@ impl SyncManager {
             for entry in entries {
                 batch.delete(table, entry.key);
             }
-            self.reactor.store().commit(batch).await?;
+            store.commit(batch).await?;
         }
     }
     /// The peer refuses a local document. Stop sending it, so that the others

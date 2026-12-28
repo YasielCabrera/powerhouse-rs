@@ -1,10 +1,11 @@
 use crate::{
-    Channel, Envelope, Hold, PAGE_BYTES, Role, Row, SyncManager, page_within,
-    state::Pointer,
+    Channel, Envelope, Hold, PAGE_BYTES, Role, Row, STATE, SyncManager, page_within,
+    queue::Pointer,
     visible::{Visible, Walk},
 };
 use anyhow::{Context, Result, ensure};
 use ph_reactor::{DocumentKey, event_row, is_replay, may_send};
+use ph_store::StoreError;
 use ph_wire::HoldReason;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -150,7 +151,7 @@ impl SyncManager {
         let others = others.collect();
         Ok((result, Walk { others, groups }))
     }
-    fn queue_event(&self, ch: &mut Channel, event: ph_store::Event) -> Result<()> {
+    fn queue_event(&self, ch: &mut Channel, event: ph_store::Event, late: bool) -> Result<()> {
         if !ch.sends(&event)? {
             return Ok(());
         }
@@ -167,6 +168,7 @@ impl SyncManager {
             scope: event.stream.scope,
             sent: false,
             taken: false,
+            late,
         });
         Ok(())
     }
@@ -176,8 +178,27 @@ impl SyncManager {
         for event in events {
             ch.scanned_events = true;
             ch.progress.scanned = event.ordinal;
-            self.queue_event(ch, event)?;
+            self.queue_event(ch, event, false)?;
         }
+        Ok(())
+    }
+
+    /// The store lost its last commits, so the positions of the queue in memory
+    /// can belong to other operations now. Take the ones in the store.
+    async fn derive_again(&self, ch: &mut Channel) -> Result<()> {
+        let record = self.reactor.store().get(STATE, &ch.storage_key()).await?;
+        ensure!(
+            record.revision == ch.revision,
+            StoreError::Conflict(format!("the channel {} changed", ch.name))
+        );
+        let stored: Channel = serde_json::from_value(record.value.context("Channel not found")?)?;
+        ch.outbox = stored.outbox;
+        ch.outbox
+            .retain(|p| p.taken || p.ordinal > ch.progress.acknowledged);
+        ch.catch_up = stored.catch_up;
+        ch.progress.scanned = stored.progress.scanned;
+        ch.progress.allocated = stored.progress.allocated;
+        ch.memo = Default::default();
         Ok(())
     }
 
@@ -192,6 +213,12 @@ impl SyncManager {
             Some(basis) => basis.looked(),
             None => self.reactor.structure().await?,
         };
+        if ch.epoch.is_some_and(|epoch| epoch != looked.epoch) {
+            self.derive_again(ch).await?;
+        }
+        ch.epoch = Some(looked.epoch);
+        // This look finds the operations that the store left out.
+        ch.unsent = 0;
         let handled = basis.as_ref().map(|basis| basis.handled(ch));
         if let Some(basis) = basis.as_ref().filter(|basis| self.holds(ch, basis)) {
             // Nothing changed that decides which documents to exchange.
@@ -241,7 +268,7 @@ impl SyncManager {
                         break;
                     }
                     after = e.ordinal;
-                    self.queue_event(ch, e)?;
+                    self.queue_event(ch, e, true)?;
                 }
                 if done {
                     ch.catch_up.remove(&id);

@@ -291,7 +291,7 @@ impl SyncManager {
         let mut batch = Commit::default();
         batch.put(STAGING, state.storage_key(), json!(state.id));
         self.reactor.store().commit(batch).await?;
-        self.clear(INBOX, &state.inbox_prefix()).await?;
+        self.clear(INBOX, &state.inbox_prefix(), 8).await?;
         let last = steps.len().saturating_sub(1);
         let mut staged = 0;
         for (n, (documents, processed)) in steps.into_iter().enumerate() {
@@ -339,7 +339,7 @@ impl SyncManager {
                 if let Some(id) = found.as_ref().and_then(|id| id.as_str()) {
                     let (_, channel) = self.maybe(Role::Serve, id).await?;
                     if channel.is_none_or(|channel| channel.parts == 0) {
-                        self.clear(INBOX, &format!("{}\n", mark.key)).await?;
+                        self.clear(INBOX, &format!("{}\n", mark.key), 8).await?;
                     }
                     let mut batch = Commit::default();
                     batch.delete(STAGING, mark.key);

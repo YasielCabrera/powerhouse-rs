@@ -8,7 +8,6 @@ use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::protocols;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{sync::PoisonError, time::Duration};
 
 #[async_trait]
@@ -137,7 +136,7 @@ pub(crate) struct Session {
 /// What the store has of a channel. Another save moves its revision.
 struct Stored {
     revision: u64,
-    state: Value,
+    state: Channel,
 }
 impl Stored {
     fn of(ch: &mut Channel) -> Self {
@@ -332,6 +331,7 @@ impl SyncManager {
                 ..Default::default()
             };
             ch.outbox.clear();
+            ch.unsent = 0;
             ch.catch_up.clear();
             ch.unconfirmed = Default::default();
             reply = fresh;
