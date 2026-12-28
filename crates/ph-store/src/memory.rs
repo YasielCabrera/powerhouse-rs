@@ -738,3 +738,81 @@ impl MemoryStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Stream;
+    use serde_json::json;
+
+    fn event(ordinal: u64, document: &str, index: u64) -> Event {
+        Event {
+            ordinal,
+            stream: Stream::new(document, "main", "global"),
+            index,
+            operation_id: format!("operation-{ordinal}"),
+            source_peer: None,
+            payload: json!({ "ordinal": ordinal }),
+        }
+    }
+    fn record(key: &str) -> StoredRecord {
+        StoredRecord {
+            namespace: "jobs".into(),
+            key: key.into(),
+            revision: 1,
+            value: Some(json!(1)),
+        }
+    }
+    fn resumed(events: Vec<Event>, head: u64, purged: &[&str]) -> Result<MemoryStore> {
+        let mut resuming = Resuming::default();
+        for event in events {
+            resuming.event(event)?;
+        }
+        resuming.finish(head, purged.iter().map(|id| id.to_string()).collect())
+    }
+    fn refused<T>(result: Result<T>, reason: &str) {
+        match result {
+            Err(StoreError::Invalid(text)) => assert_eq!(text, reason),
+            Err(error) => panic!("{error}"),
+            Ok(_) => panic!("accepted: {reason}"),
+        }
+    }
+
+    #[test]
+    fn a_store_opens_again_only_with_a_complete_history() {
+        const HEAD: &str = "the head does not match the event history";
+        let history = || vec![event(1, "a", 0), event(2, "b", 0), event(3, "a", 1)];
+        assert!(resumed(history(), 3, &[]).is_ok());
+        assert!(resumed(vec![], 0, &[]).is_ok());
+
+        let order = vec![event(2, "a", 0), event(1, "b", 0)];
+        refused(resumed(order, 2, &[]), "inconsistent event ordinal");
+        let twice = vec![event(1, "a", 0), event(1, "b", 0)];
+        refused(resumed(twice, 1, &[]), "inconsistent event ordinal");
+        let index = vec![event(1, "a", 0), event(2, "a", 2)];
+        refused(resumed(index, 2, &[]), "non-contiguous stream index");
+
+        // Only the purge of a document leaves a gap, also at the end.
+        let gap = || vec![event(1, "a", 0), event(3, "a", 1)];
+        refused(resumed(gap(), 3, &[]), HEAD);
+        assert!(resumed(gap(), 3, &["b"]).is_ok());
+        refused(resumed(history(), 4, &[]), HEAD);
+        assert!(resumed(history(), 4, &["c"]).is_ok());
+        for purged in [&[][..], &["c"]] {
+            refused(resumed(history(), 2, purged), HEAD);
+        }
+
+        let present = resumed(history(), 3, &["b"]);
+        refused(present, "purged document in history");
+        let fences = resumed(history(), 3, &["c", "c"]);
+        refused(fences, "duplicate purge fence");
+    }
+
+    #[test]
+    fn a_store_opens_again_with_one_record_for_each_key() {
+        let mut resuming = Resuming::default();
+        resuming.record(record("a")).unwrap();
+        resuming.record(record("b")).unwrap();
+        refused(resuming.record(record("a")), "duplicate metadata record");
+    }
+}
