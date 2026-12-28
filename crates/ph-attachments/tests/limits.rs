@@ -243,6 +243,52 @@ async fn accounts_and_the_server_have_a_number_of_bytes(form: Form) -> Result<()
     Ok(())
 }
 
+async fn a_start_does_not_count_the_files_again(form: Form) -> Result<()> {
+    let (store, client, service) = open(form)?;
+    let nobody = Subject::default();
+    // What the first upload after a start reads.
+    let first = async |contents: &str| {
+        let service = form.open(client.reactor().clone());
+        store.take();
+        put(&service, &nobody, contents).await?;
+        anyhow::Ok(store.take())
+    };
+    first("a").await?;
+    let expected = first("b").await?;
+    for n in 0..600 {
+        put(&service, &nobody, &n.to_string()).await?;
+        put(&service, &user("0xa"), &format!("{n} of an account")).await?;
+    }
+    assert_eq!(first("c").await?, expected);
+    Ok(())
+}
+
+async fn a_server_with_limits_counts_what_one_without_them_did(form: Form) -> Result<()> {
+    let (_, client, _) = open(form)?;
+    let start = |bytes: u64| {
+        let mut service = form.open(client.reactor().clone());
+        service.max_anonymous_bytes = bytes;
+        service.max_account_bytes = bytes;
+        service
+    };
+    let everybody = [Subject::default(), user("0xa")];
+    let mut old = vec![];
+    for (user, contents) in everybody.iter().zip(["12", "34"]) {
+        put(&start(10), user, contents).await?;
+        let without = start(0);
+        old.push((put(&without, user, &contents.repeat(3)).await?, without));
+        let service = start(10);
+        assert!(put(&service, user, "abc").await.is_err());
+    }
+    for (user, (hash, without)) in everybody.iter().zip(&old) {
+        without.evict(hash).await?;
+        let contents = user.address.as_deref().unwrap_or("nobody");
+        put(&start(10), user, &format!("{contents:.<8}")).await?;
+        assert!(put(&start(10), user, "abc").await.is_err());
+    }
+    Ok(())
+}
+
 async fn files_without_a_document_are_removed_after_their_time(form: Form) -> Result<()> {
     let (store, client, mut service) = open(form)?;
     let user = user("0xa");
@@ -377,6 +423,8 @@ async fn an_interrupted_removal_returns_the_files_without_the_option(form: Form)
 
 over_all_forms!(
     accounts_and_the_server_have_a_number_of_bytes,
+    a_start_does_not_count_the_files_again,
+    a_server_with_limits_counts_what_one_without_them_did,
     files_without_a_document_are_removed_after_their_time,
     a_file_that_is_used_or_stored_during_its_removal_stays,
     an_interrupted_removal_returns_the_files_without_the_option,
