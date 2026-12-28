@@ -84,7 +84,13 @@ pub(crate) fn init_gtk() -> Result<()> {
 }
 #[cfg(all(feature = "webview", target_os = "linux"))]
 pub(crate) fn pump_gtk(ctx: &egui::Context) {
-    use std::time::Duration;
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+    thread_local! {
+        static WORKED: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
     // Keep WebKit's IPC and input responsive while egui is idle.
     // Bound each turn so a busy page cannot starve the shell.
     for _ in 0..64 {
@@ -92,8 +98,17 @@ pub(crate) fn pump_gtk(ctx: &egui::Context) {
             break;
         }
         gtk::main_iteration_do(false);
+        WORKED.set(Some(Instant::now()));
     }
-    ctx.request_repaint_after(Duration::from_millis(16));
+    // Each turn also draws the window, so a page that does nothing gets fewer.
+    // The first key, click or scroll after a pause can then wait for 100 ms.
+    let works = |at: Instant| at.elapsed() < Duration::from_millis(250);
+    let pause = if WORKED.get().is_some_and(works) {
+        16
+    } else {
+        100
+    };
+    ctx.request_repaint_after(Duration::from_millis(pause));
 }
 /// The version of the web view, if this build uses one and it is there.
 pub(crate) fn version() -> Option<&'static str> {
