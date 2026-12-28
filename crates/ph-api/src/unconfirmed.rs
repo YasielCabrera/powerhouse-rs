@@ -1,10 +1,13 @@
 //! What a caller has to look for after the server lost its store in the middle
 //! of a write.
 use crate::{
-    Kept, Refusal, RequestContext, STORE_UNAVAILABLE, WRITE_UNCONFIRMED, store_unavailable,
+    Kept, Refusal, RequestContext, STORE_MOVED, STORE_UNAVAILABLE, WRITE_UNCONFIRMED,
+    store_unavailable,
 };
 use anyhow::Error;
+use async_graphql::{Response, ServerError, Value as GraphqlValue};
 use ph_reactor::Unanswered;
+use ph_wire::Fault;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -46,6 +49,16 @@ impl Unconfirmed {
             fields.insert("documentIds".into(), json!(self.document_ids));
         }
         fields
+    }
+    /// The text of an error that does not say that a part is done.
+    fn before(&self, error: &str) -> String {
+        let job = self.job_id.iter().map(|job| format!("the job {job}"));
+        let new = self.document_ids.iter();
+        let new = new.map(|id| format!("the new document {id}"));
+        let all = job.chain(new).collect::<Vec<_>>().join(", ");
+        format!(
+            "The server did a part of this request already, so do not send all of it again. Look for {all} first, and send only what is missing. The other part failed: {error}"
+        )
     }
     pub(crate) fn text(&self) -> String {
         let new = match self.document_ids.as_slice() {
@@ -93,6 +106,30 @@ fn named(error: &Error) -> Unconfirmed {
         job_id: job.or(kept.and_then(|kept| kept.job.as_ref())).cloned(),
         document_ids: kept.map(|kept| kept.created.clone()).unwrap_or_default(),
     }
+}
+
+/// Whether clients send a request with this error again as a whole.
+fn is_repeated(error: &ServerError) -> bool {
+    let code = error.extensions.as_ref().and_then(|e| e.get("code"));
+    let Some(GraphqlValue::String(code)) = code else {
+        return false;
+    };
+    let faults = [
+        Fault::SERVER_BUSY,
+        Fault::TRUST_UNAVAILABLE,
+        Fault::DRIVE_MOVING,
+    ];
+    [STORE_UNAVAILABLE, STORE_MOVED].contains(&code.as_str())
+        || faults.iter().any(|fault| fault.name() == code)
+}
+/// Whether [`RequestContext::name_accepted`] changed an error of this answer.
+pub(crate) fn is_partly_done(response: &Response) -> bool {
+    let named = |error: &ServerError| {
+        let fields = error.extensions.as_ref();
+        fields.is_some_and(|e| e.get("jobId").is_some() || e.get("documentIds").is_some())
+    };
+    let mut errors = response.errors.iter();
+    errors.any(|error| is_repeated(error) && named(error))
 }
 
 /// What the store took for one request until now. Empty outside of a request,
@@ -181,6 +218,26 @@ impl RequestContext {
         match all == known {
             true => error,
             false => Refusal::unconfirmed(&all).into(),
+        }
+    }
+    /// Name what the store took in each error after which clients send the
+    /// whole request again. Its code stays.
+    pub(crate) fn name_accepted(&self, response: &mut Response) {
+        let known = self.accepted.get().and_then(|known| known.clone().known());
+        let Some(known) = known else {
+            return;
+        };
+        let errors = response.errors.iter_mut();
+        for error in errors.filter(|error| is_repeated(error)) {
+            error.message = known.before(&error.message);
+            let Some(extensions) = &mut error.extensions else {
+                continue;
+            };
+            for (name, value) in known.fields() {
+                if let Ok(value) = GraphqlValue::from_json(value) {
+                    extensions.set(name, value);
+                }
+            }
         }
     }
 }

@@ -242,7 +242,8 @@ fn run(
                 _=&mut deadline,if limit.is_some()=>{yield late(limit);break;}
                 _=&mut departure,if watched.is_some()=>{yield crate::objects::MOVING.payload();break;}
                 next=events.next()=>{
-                    let Some(event)=next else{break};
+                    let Some(mut event)=next else{break};
+                    ctx.name_accepted(&mut event);
                     if signed&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
                     yield event;
                     // The client has this one, because it asks for the next.

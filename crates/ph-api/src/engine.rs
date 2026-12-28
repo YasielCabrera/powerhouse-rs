@@ -414,7 +414,10 @@ impl Api {
     ) -> Result<Response> {
         let mut ctx = self.host.request(identity).one_request();
         ctx.origin = origin;
-        Ok(self.schema(route)?.execute(request.data(ctx)).await)
+        let request = request.data(ctx.clone());
+        let mut response = self.schema(route)?.execute(request).await;
+        ctx.name_accepted(&mut response);
+        Ok(response)
     }
     pub fn downgrade(&self) -> WeakApi {
         WeakApi {

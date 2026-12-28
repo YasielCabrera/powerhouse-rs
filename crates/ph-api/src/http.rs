@@ -564,7 +564,8 @@ fn answered(response: async_graphql::Response) -> Response {
     let refused =
         busy || unconfirmed || has(crate::STORE_UNAVAILABLE) || has(Fault::DRIVE_MOVING.name());
     let moved = has(crate::STORE_MOVED);
-    let status = if unconfirmed && !sync {
+    let done = unconfirmed || crate::unconfirmed::is_partly_done(&response);
+    let status = if done && !sync {
         StatusCode::OK
     } else if moved && !sync {
         StatusCode::MISDIRECTED_REQUEST
@@ -577,7 +578,10 @@ fn answered(response: async_graphql::Response) -> Response {
     };
     let answer = (status, json_of(&response)).into_response();
     drop(response);
-    if busy { later(answer) } else { answer }
+    match busy && status != StatusCode::OK {
+        true => later(answer),
+        false => answer,
+    }
 }
 /// JSON that needs only its own size, and not up to three times as much while
 /// it grows.

@@ -12,7 +12,8 @@ use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
 use ph_sdk::{Creation, DocumentKey};
-use ph_store::Store;
+use ph_store::{Store, StoreError};
+use ph_wire::Fault;
 use std::{
     sync::{Arc, atomic::Ordering::SeqCst},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -313,7 +314,8 @@ impl Subgraph for Reads {
         "reads"
     }
     fn sdl(&self) -> &str {
-        "type Mutation { newDocument(fenced: Boolean!): String newNote(fenced: Boolean!): Note }
+        "type Mutation { newDocument(fenced: Boolean!): String newNote(fenced: Boolean!): Note
+                         fails(code: String!): String }
          type Note { id: String text: String }
          type Query { reads: String }"
     }
@@ -325,6 +327,14 @@ impl Subgraph for Reads {
             let id = request.parent["id"].as_str().context("no note")?;
             let note = ctx.require(&DocumentKey::main(id)).await?;
             return Ok(json!(note.header.name));
+        }
+        if request.field == "fails" {
+            return Err(match request.arguments["code"].as_str() {
+                Some("SERVER_BUSY") => Fault::SERVER_BUSY.into(),
+                Some("TRUST_UNAVAILABLE") => Fault::TRUST_UNAVAILABLE.into(),
+                Some("DRIVE_MOVING") => Fault::DRIVE_MOVING.into(),
+                _ => StoreError::Moved("https://new.example".into()).into(),
+            });
         }
         let handle = ctx.create_handle(ph_examples::SPRINT, sprint()).await?;
         match request.arguments["fenced"] == true {
@@ -522,6 +532,34 @@ async fn an_error_names_what_the_other_fields_of_the_operation_wrote() -> Result
         (503, &json!("STORE_UNAVAILABLE")),
         "{answer}"
     );
+
+    // The other errors after which clients send the whole request again.
+    for (code, alone) in [
+        ("SERVER_BUSY", 503),
+        ("TRUST_UNAVAILABLE", 503),
+        ("DRIVE_MOVING", 503),
+        ("STORE_MOVED", 421),
+    ] {
+        let id = ctx.create(ph_examples::SPRINT, sprint()).await?.header.id;
+        let add = format!(r#"a:executeAsync(documentIdOrSlug:"{id}",actions:[{task}]){{id}}"#);
+        let fails = format!(r#"fails(code:"{code}")"#);
+        for (query, expected) in [(format!("{add} {fails}"), 200), (fails.clone(), alone)] {
+            let body = json!({ "query": format!("mutation{{{query}}}") });
+            let answer = client.post(&url).json(&body).send().await?;
+            let again = answer.headers().contains_key("retry-after");
+            let status = answer.status().as_u16();
+            let answer: Value = answer.json().await?;
+            assert_eq!(status, expected, "{answer}");
+            assert!(!(again && status == 200), "{answer}");
+            let error = &answer["errors"][0];
+            assert_eq!(error["extensions"]["code"], code, "{answer}");
+            let job = &error["extensions"]["jobId"];
+            assert_eq!(job, &answer["data"]["a"]["id"], "{answer}");
+            let text = error["message"].as_str().context("no text")?;
+            let named = job.as_str().is_some_and(|job| text.contains(job));
+            assert_eq!(named, status == 200, "{text}");
+        }
+    }
     Ok(())
 }
 
