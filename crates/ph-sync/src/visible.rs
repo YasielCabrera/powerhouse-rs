@@ -111,8 +111,7 @@ impl Shown {
     }
 }
 
-/// With more operations in the queues of all channels, a channel finds its own
-/// ones in the log again at each exchange. They need about 10 MB.
+/// The operations in the queues of all channels. They need about 10 MB.
 const MAX_QUEUED: usize = 65_536;
 
 /// What this process knows about the stored state of a channel.
@@ -132,12 +131,24 @@ impl Known {
 }
 /// The channels of closed clients stay in the store, but not in the memory of
 /// this process. A client that returns finds its documents again.
-#[derive(Default)]
 pub(crate) struct Memory {
     channels: BTreeMap<String, Known>,
+    /// Beyond this length of all queues, a channel finds its own operations in
+    /// the log again at each exchange.
+    most: usize,
     /// The length of all queues together.
     queued: usize,
     swept: Option<Instant>,
+}
+impl Default for Memory {
+    fn default() -> Self {
+        Self {
+            channels: BTreeMap::new(),
+            most: MAX_QUEUED,
+            queued: 0,
+            swept: None,
+        }
+    }
 }
 impl Memory {
     fn sweep(&mut self, now: Instant, after: Duration) {
@@ -150,7 +161,7 @@ impl Memory {
     }
     fn insert(&mut self, key: String, mut known: Known) {
         self.remove(&key);
-        if self.queued + known.queued() > MAX_QUEUED {
+        if self.queued + known.queued() > self.most {
             known.queue = None;
         }
         self.queued += known.queued();
@@ -334,6 +345,9 @@ impl SyncManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Remote;
+    use ph_reactor::{Reactor, Subject};
+    use ph_sdk::{Action, Client};
 
     #[test]
     fn a_closed_client_leaves_the_memory() {
@@ -363,5 +377,61 @@ mod tests {
             .collect();
         assert!(sizes.iter().all(|size| *size <= 22), "{sizes:?}");
         assert!(memory.channels.contains_key("serve:0"));
+    }
+
+    /// Each channel has a part of the common room for the queues, and loses its
+    /// queue when there is none left.
+    #[tokio::test]
+    async fn a_channel_without_room_for_its_queue_sends_each_operation_once() -> Result<()> {
+        const CLIENTS: usize = 3;
+        let node = || anyhow::Ok(SyncManager::new(Reactor::memory(ph_examples::registry()?)?));
+        let hub = node()?.with_page_size(4);
+        hub.known.lock().expect("a memory").most = 40;
+        let host = Client::new(hub.reactor.clone());
+        let drive = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+        let mut clients = vec![];
+        for n in 0..CLIENTS {
+            let client = node()?;
+            let remote = Remote::drive(&format!("client {n}"), &drive.document_id);
+            clients.push((client, remote));
+        }
+        let mut dropped = 0;
+        let files = host.drive(&drive);
+        for round in 0..3 {
+            let file = files.create(ph_examples::SPRINT, "File", None).await?.key();
+            for n in 0..30 {
+                let goal = json!({"goal": format!("Goal {round} {n}")});
+                host.apply(&file, Action::new("SET_GOAL", goal)).await?;
+            }
+            // Each of them looks at the log and takes only one page.
+            for (_, remote) in &clients {
+                if round == 0 {
+                    let peer = hub.peer(Subject::default());
+                    crate::Transport::touch(&peer, remote.touch(&hub)).await?;
+                }
+                let mut ch = hub.load(Role::Serve, &remote.id).await?;
+                hub.outgoing(&mut ch).await?;
+                hub.save(&mut ch, Commit::default()).await?;
+                let known = hub.known.lock().expect("a memory");
+                assert!(known.queued <= known.most);
+                let queues = known.channels.values().map(Known::queued);
+                assert_eq!(known.queued, queues.sum::<usize>());
+                dropped += known
+                    .channels
+                    .values()
+                    .filter(|k| k.queue.is_none())
+                    .count();
+            }
+            for (client, remote) in &clients {
+                let peer = hub.peer(Subject::default());
+                let time = Duration::from_secs(20);
+                client.sync(remote, &peer, time).await?;
+                let head = client.reactor.store().head().await?;
+                assert_eq!(head, hub.reactor.store().head().await?);
+            }
+        }
+        assert!(dropped > 0);
+        assert_eq!(hub.known.lock().expect("a memory").queued, 0);
+        Ok(())
     }
 }
