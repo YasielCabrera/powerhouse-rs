@@ -47,6 +47,7 @@ const parts = {
   rust: ["servers", "apps", "crates"],
   servers: ["ph-cli", "ph-switchboard"],
   worker: ["bundle", "adapters", "cell"],
+  cell: ["cell-alone", "cell-native"],
 };
 const partial = Object.values(parts).flat();
 if (values.help) {
@@ -91,9 +92,12 @@ const exe = (name) =>
   join(target, "debug", name + (process.platform === "win32" ? ".exe" : ""));
 const tests = [];
 // Steps in one lane run in order. Separate lanes share no output files and
-// may overlap. Builds run before every lane. Steps that open native windows
+// may overlap. Builds run before every other lane. Steps that open native windows
 // or observe input run alone afterwards.
 const BUILD = "build",
+  // A build in a folder of its own, beside those of BUILD. Only later lanes can
+  // need its result.
+  BESIDE = "build beside",
   DISPLAY = "display";
 let lane = BUILD;
 const add = (name, bin, args = [], extra = {}) =>
@@ -149,7 +153,11 @@ const pg = profiles.has("postgres");
 const source = profiles.has("source");
 const hosts = profiles.has("hosts");
 const packed = profiles.has("bundle");
-const cell = profiles.has("cell");
+// The tests of the Worker take equally long in both parts. Only the second one
+// needs the native programs.
+const alone = profiles.has("cell-alone");
+const native = profiles.has("cell-native");
+const cell = alone || native;
 // Each part takes about as long as the others. `crates` needs none of the crates
 // in the other two, which need most of each other.
 const rustParts = {
@@ -182,9 +190,14 @@ const everyTest = ["--all-features", "--tests"];
 const ignored = rust && pg && source;
 // These need no guests, bundles or separate executables of the workspace.
 const onlyRust = [...profiles].every((name) =>
-  ["rust", ...parts.rust, ...parts.servers, "worker", ...parts.worker].includes(
-    name,
-  ),
+  [
+    "rust",
+    ...parts.rust,
+    ...parts.servers,
+    "worker",
+    ...parts.worker,
+    ...parts.cell,
+  ].includes(name),
 );
 if (!values["no-build"]) {
   if (!onlyRust)
@@ -196,21 +209,34 @@ if (!values["no-build"]) {
       "--examples",
       "--bins",
     );
-  // The Worker exchanges files with a native server.
+  // The Worker exchanges files with a native server. One call, because another
+  // choice of crates changes their features, and Cargo builds them again.
   else if (cell)
     cargo(
-      "Native programs",
+      native ? "Native programs" : "Program that approves packages",
       "build",
-      ...["ph-switchboard", "ph-cli", "ph-extensions"].flatMap((name) => [
-        "-p",
-        name,
-      ]),
+      ...(native ? ["ph-switchboard", "ph-cli", "ph-extensions"] : [])
+        .concat("ph-packages")
+        .flatMap((name) => ["-p", name]),
+      ...(native ? ["--bins"] : []),
+      ...["--example", "lock", "--features", "ph-packages/quickjs"],
     );
   // Link the test binaries now. A later cargo test must not replace an
   // executable that another lane is starting.
   if (rust)
     cargo("Workspace tests", "test", ...tested, ...everyTest, "--no-run");
 }
+if (!values["no-build"] && alone)
+  cargo(
+    "Example models",
+    "build",
+    "-p",
+    "ph-examples",
+    "--example",
+    "example_models",
+    ...guest,
+    ...wasm,
+  );
 // The TypeScript Reactor that follows a drive of the Worker loads it too.
 if (!values["no-build"] && (!onlyRust || cell))
   cargo("Ledger", "build", "-p", "ledger", "--features", "guest", ...wasm);
@@ -628,51 +654,68 @@ if (profiles.has("adapters")) {
     js("Routes in WebAssembly", "crates/ph-rt/tests/hosts.mjs", "ph-api");
 }
 // Peers and browsers also talk to a Worker.
-if (cell || profiles.has("interop") || profiles.has("browser"))
+if (cell || profiles.has("interop") || profiles.has("browser")) {
+  lane = BESIDE;
   js(
     "Worker with the example models",
     "crates/ph-worker/js/build.mjs",
     "--examples",
     ...built,
   );
-if (cell) {
-  js("Edits in the Worker", "crates/ph-worker/tests/edit.mjs");
-  // Each of these has its own runtime, port and folder.
-  for (const [name, file, ...args] of [
-    ["Models in the Worker", "models", ...built],
-    ["Subscriptions of the Worker", "sockets"],
-    ["Host of the Worker", "host"],
-    ["Packages of the Worker", "packages"],
-    ["Tables of packages in the Worker", "tables"],
-    ["Companion of the Worker", "companion", "--no-build"],
-    ["Models that need Node", "node-models", ...built],
-    ["Container of the Worker", "container"],
-    ["Several objects of the Worker", "objects"],
-    ["Drives that move between objects", "moves"],
-    ["Uploads of packages", "uploads", ...built],
-    ["Files of the Worker", "files"],
-    ["Crash of the Worker", "crash"],
-    ["Alarm of the Worker", "alarm"],
-    ["Workflows of the Worker", "workflows"],
-    ["Pieces of the Worker", "pieces"],
-    ["Log and telemetry of the Worker", "telemetry"],
-    ["Large store of the Worker", "large"],
-    ["Large pushes to the Worker", "push"],
-    ["Memory of the Worker", "memory"],
-    ["Crash loop in the Worker", "loop"],
-    ["Purge in the Worker", "purge"],
-    ["Old operations of the Worker", "segments"],
-    ["Archives of the Worker", "archive"],
-    ["Move of a server to a Worker and back", "move"],
-    ["Maintenance of the Worker", "maintenance"],
-    ["Two versions of the Worker", "versions"],
-    ["Static files of the Worker", "site"],
-    ["Keys of the Worker", "keys"],
-    ["Deployment of the Worker", "cloud"],
-  ]) {
-    lane = "worker " + file;
-    js(name, `crates/ph-worker/tests/${file}.mjs`, ...args);
-  }
+}
+// Each of these has its own runtime, port and folder. The longest ones come
+// first, so that the short ones fill the gaps. Some build what they need when
+// they run alone, and take this option.
+const builders = ["companion", "models", "node-models", "objects", "uploads"];
+for (const [name, file] of [
+  ...(alone
+    ? [
+        ["Models in the Worker", "models"],
+        ["Host of the Worker", "host"],
+        ["Tables of packages in the Worker", "tables"],
+        ["Several objects of the Worker", "objects"],
+        ["Subscriptions of the Worker", "sockets"],
+        ["Crash of the Worker", "crash"],
+        ["Packages of the Worker", "packages"],
+        ["Alarm of the Worker", "alarm"],
+        ["Maintenance of the Worker", "maintenance"],
+        ["Keys of the Worker", "keys"],
+        ["Drives that move between objects", "moves"],
+        ["Pieces of the Worker", "pieces"],
+        ["Crash loop in the Worker", "loop"],
+        ["Purge in the Worker", "purge"],
+        ["Log and telemetry of the Worker", "telemetry"],
+        ["Large store of the Worker", "large"],
+        ["Workflows of the Worker", "workflows"],
+        ["Uploads of packages", "uploads"],
+        ["Two versions of the Worker", "versions"],
+        ["Edits in the Worker", "edit"],
+      ]
+    : []),
+  ...(native
+    ? [
+        ["Files of the Worker", "files"],
+        ["Large pushes to the Worker", "push"],
+        ["Old operations of the Worker", "segments"],
+        ["Deployment of the Worker", "cloud"],
+        ["Move of a server to a Worker and back", "move"],
+        ["Memory of the Worker", "memory"],
+        ["Container of the Worker", "container"],
+        ["Companion of the Worker", "companion"],
+        ["Models that need Node", "node-models"],
+        ["Archives of the Worker", "archive"],
+        ["Static files of the Worker", "site"],
+      ]
+    : []),
+]) {
+  lane = "worker " + file;
+  js(
+    name,
+    `crates/ph-worker/tests/${file}.mjs`,
+    ...(builders.includes(file) ? ["--no-build"] : []),
+  );
+}
+if (native) {
   lane = "worker switchboards";
   play("Behavior of the Worker", "switchboards.mjs", "--kind", "worker");
   lane = "worker switchboards with objects";
@@ -1122,10 +1165,14 @@ async function runLane(steps, overlapped) {
 const lanes = new Map();
 for (const test of tests)
   lanes.set(test.lane, [...(lanes.get(test.lane) ?? []), test]);
-const alone = [lanes.get(BUILD) ?? [], lanes.get(DISPLAY) ?? []];
-lanes.delete(BUILD);
-lanes.delete(DISPLAY);
-await runLane(alone[0], false);
+const [builds, beside, windows] = [BUILD, BESIDE, DISPLAY].map((name) => {
+  const steps = lanes.get(name) ?? [];
+  lanes.delete(name);
+  return steps;
+});
+if (jobs > 1)
+  await Promise.all([runLane(builds, false), runLane(beside, true)]);
+else for (const steps of [builds, beside]) await runLane(steps, false);
 // Start the longest lanes first so the short ones fill the gaps.
 const pending = [...lanes.values()].sort((a, b) => b.length - a.length);
 await Promise.all(
@@ -1133,7 +1180,7 @@ await Promise.all(
     while (pending.length) await runLane(pending.shift(), jobs > 1);
   }),
 );
-await runLane(alone[1], false);
+await runLane(windows, false);
 report.steps.sort(
   (a, b) =>
     tests.findIndex((t) => t.name === a.name) -
