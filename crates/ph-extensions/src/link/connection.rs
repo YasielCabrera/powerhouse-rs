@@ -25,6 +25,9 @@ const STREAM_METHODS: [&str; 7] = [
 ];
 /// Other calls that one part of a package runs at once.
 const MAX_CALLS: usize = 128;
+/// The ended operations that one request names. The next one names the others,
+/// so that a long list cannot make a request too large.
+const MAX_ENDED: usize = 1024;
 
 /// One part of a package in its place.
 pub(crate) struct Connection {
@@ -42,6 +45,9 @@ pub(crate) struct Connection {
     checked: Mutex<Option<Instant>>,
     /// The process ended, or this part of it.
     ended: CancellationToken,
+    /// The operations of clients whose context its code can forget. Another
+    /// process has none of them.
+    operations: ph_api::Ended,
 }
 struct Reply<'a> {
     transport: &'a Connection,
@@ -137,6 +143,7 @@ impl Connection {
             },
             checked: Mutex::new(None),
             ended: wire.ended.child_token(),
+            operations: ph_api::Ended::default(),
             place,
         })
     }
@@ -392,7 +399,7 @@ impl Connection {
             queued: self.queued.clone(),
         }
     }
-    pub(crate) async fn exchange_in(&self, request: Value, scope: Scope<'_>) -> Result<Value> {
+    pub(crate) async fn exchange_in(&self, mut request: Value, scope: Scope<'_>) -> Result<Value> {
         // The other answers are data that the package returns on purpose.
         let method = request["method"].as_str().unwrap_or_default();
         let reports = !matches!(method, "resolve" | "next" | "invoke");
@@ -423,10 +430,17 @@ impl Connection {
             .step(piece)
             .listeners(listeners);
         let access = services.access()?;
+        let mut told = Vec::new();
+        if let (Some(ctx), "resolve" | "subscribe") = (context, method) {
+            told = self.operations.take(MAX_ENDED);
+            request["operation"] = json!(ctx.operation().follow(&self.operations));
+            request["ended"] = json!(told);
+        }
         let text = serde_json::to_vec(
             &json!({"id":id,"part":self.part,"request":request,"user":subject,"write":write,"access":access}),
         )?;
         if text.len() >= limit {
+            self.operations.extend(told);
             return Err(HandlerFailed("extension request too large".into()).into());
         }
         // A processor batch has the allowance of its operations.
@@ -434,10 +448,10 @@ impl Connection {
         let alive = {
             let mut routes = self.wire().routes.lock();
             let own = |route: &&Route| !route.stream && route.part == self.part;
-            ensure!(
-                stream || routes.values().filter(own).count() < MAX_CALLS,
-                "extension concurrency limit reached"
-            );
+            if !stream && routes.values().filter(own).count() >= MAX_CALLS {
+                self.operations.extend(told);
+                bail!("extension concurrency limit reached");
+            }
             let alive = self.alive();
             if alive {
                 routes.insert(id, self.route(tx, stream, request["stream"].as_u64()));

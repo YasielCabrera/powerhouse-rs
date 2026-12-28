@@ -1,8 +1,8 @@
 // The resolvers of a subgraph: the context that the fields of one operation
 // share, the facts that GraphQL gives a resolver, and its result as JSON.
 
-/** The open operations of clients. The server names the ones that ended in its
- * next request for the same subgraph. */
+/** The open operations of clients by number, and in each one its subgraphs.
+ * The server names the ones that ended in its next request. */
 const operations = new Map();
 /** The requests of one operation, and the context that they share. */
 class Operation {
@@ -61,12 +61,13 @@ function callerClients(run, write) {
 /** Begin a request of an operation. `end` runs when it has its answer. */
 function enter(q, user) {
   const scope = local.getStore();
-  const name = (number) => `${q.pluginGraph ?? ""}:${number}`;
-  for (const number of q.ended ?? []) operations.delete(name(number));
-  let operation = operations.get(name(q.operation));
+  for (const number of q.ended ?? []) operations.delete(number);
+  const graphs = operations.get(q.operation) ?? new Map();
+  operations.set(q.operation, graphs);
+  let operation = graphs.get(q.pluginGraph);
   if (!operation) {
     operation = new Operation(q.stream);
-    operations.set(name(q.operation), operation);
+    graphs.set(q.pluginGraph, operation);
   }
   operation.requests.add(scope);
   scope.operation = operation;

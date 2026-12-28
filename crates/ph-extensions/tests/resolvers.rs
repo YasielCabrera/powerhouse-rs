@@ -13,6 +13,7 @@ on_each_host! {
     a_result_can_have_promises_methods_and_iterables,
     each_answer_of_a_method_has_its_own_arguments,
     a_failed_value_or_call_does_not_end_the_process,
+    many_failed_operations_do_not_make_the_next_request_too_large,
     a_type_resolver_names_the_type_of_a_value,
     the_info_tells_about_the_operation_and_the_field,
     enums_and_scalars_have_the_values_of_the_package,
@@ -26,11 +27,15 @@ struct Fixture {
 }
 impl Fixture {
     async fn open(place: Place, file: &str, export: &str) -> Result<Self> {
+        Self::with_limit(place, file, export, 16 << 20).await
+    }
+    async fn with_limit(place: Place, file: &str, export: &str, limit: usize) -> Result<Self> {
         let path = format!("./crates/ph-extensions/tests/fixtures/{file}.ts");
         let entry = place.entry(&path, export, "subgraph", json!({}))?;
         let options = NodeOptions {
             project_root: root(),
             output: ph_extensions::Output::Print,
+            max_frame_bytes: limit,
             ..Default::default()
         };
         let graph = NodeGraph::open(entry, options).await?;
@@ -170,6 +175,18 @@ async fn a_failed_value_or_call_does_not_end_the_process(place: Place) -> Result
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     // Another process would count from one again.
     assert_eq!(fixture.data("{ calls }").await?, json!({"calls": 2}));
+    fixture.graph.close().await
+}
+
+/// A request names the operations that have ended. An error is an answer too, so
+/// no later request names them again.
+async fn many_failed_operations_do_not_make_the_next_request_too_large(place: Place) -> Result<()> {
+    let fixture = Fixture::with_limit(place, "resolvers", "Resolvers", 8 * 1024).await?;
+    for _ in 0..2_000 {
+        let failed = fixture.error("{ failing { promised } }").await?;
+        assert_eq!(failed, "\"INTERNAL_SERVER_ERROR\" broken");
+    }
+    assert_eq!(fixture.data("{ calls }").await?, json!({"calls": 1}));
     fixture.graph.close().await
 }
 
