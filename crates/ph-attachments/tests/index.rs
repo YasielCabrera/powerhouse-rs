@@ -5,9 +5,12 @@ use ph_api::{Host, serve_router};
 use ph_attachment_core::Files;
 use ph_attachments::{Options, Routes, Service, hash, reference, router};
 use ph_examples::files;
+use ph_identity::AppKey;
 use ph_rt::duty::Budget;
 use ph_sdk::{AUTH, Action, Client, DocumentKey, GLOBAL, Propagation, Reactor, Registry};
+use ph_signing::{Identity, User};
 use ph_store::{Commit, MemoryStore, Moved, Store};
+use ph_wire::{Coordinates, Operation, Row};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -191,6 +194,57 @@ async fn a_model_can_come_after_the_operations() -> Result<()> {
     store.take_logs();
     assert!(files.is_named(id, &hash, None, false).await?);
     assert_eq!(store.take_logs(), [""; 0]);
+    Ok(())
+}
+
+/// A peer can send an operation that the permissions of the document refuse.
+#[tokio::test]
+async fn a_denied_operation_names_no_file() -> Result<()> {
+    let (store, client) = started()?;
+    let files = Files::new(client.reactor().clone());
+    let key = document(&client, "Notes").await?;
+    let reactor = client.reactor();
+    let grant = json!({"id":"own","effect":"allow","description":"",
+        "principal":{"address":reactor.identity().user().address},
+        "capability":{"can":"execute","scope":"*"}});
+    let auth = json!({"version":1,"grants":[grant]});
+    let mut auth = Action::new("INITIALIZE_AUTH", auth);
+    auth.scope = AUTH.into();
+    client.apply(&key, auth).await?;
+
+    let user = User {
+        address: "0xguest".into(),
+        ..reactor.identity().user().clone()
+    };
+    let guest = Identity::from_key(AppKey::generate().signing_key(), "guest", user);
+    let input = json!({"name":"note.txt","attachment":reference(&hash(FILE))?});
+    let mut action = Action::new("ADD_FILE", input);
+    guest.sign_for(&key.document_id, &key.branch, &mut action, "")?;
+    let row = Row {
+        context: Coordinates {
+            document_id: key.document_id.clone(),
+            document_type: files::ID.into(),
+            scope: action.scope.clone(),
+            branch: key.branch.clone(),
+            ordinal: 1,
+        },
+        operation: Operation::new(&key, action),
+    };
+    reactor.ingest("peer", &[row]).await?;
+    let stored = store.document(&key.document_id, "main", 0, 100).await?;
+    let last = &stored.last().context("no operation")?.payload["operation"];
+    assert!(last["deniedReason"].is_string() && last["error"].is_null());
+
+    let is_named = async || {
+        files
+            .is_named(&key.document_id, &hash(FILE), None, false)
+            .await
+    };
+    assert!(!is_named().await?);
+    read_all(&files).await?;
+    assert!(!is_named().await?);
+    // Its text still names the file, so nobody deletes that as an unused one.
+    assert_eq!(records(&store).await?.len(), 2);
     Ok(())
 }
 

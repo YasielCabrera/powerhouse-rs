@@ -44,6 +44,7 @@ routes = ["dep:axum", "dep:ph-api"]
 # The feature `aws` of object_store would add a second crypto library.
 s3 = ["native", "routes", "object_store/aws-base", "object_store/reqwest", "object_store/ring"]
 [dev-dependencies]
+ph-signing = { path = "../ph-signing" }
 reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 tempfile.workspace = true
 ph-api = { path = "../ph-api" }
