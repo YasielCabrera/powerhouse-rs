@@ -342,6 +342,12 @@ async function longAway() {
       "UPDATE ph_store_kv SET payload=? WHERE namespace='sync.channel' AND entry_key=?",
     ).run(JSON.stringify(channel), key);
   }
+  // The server looked for such channels until now. After a longer pause it
+  // gives all clients another week.
+  db.prepare(
+    `INSERT INTO ph_store_kv (namespace, entry_key, revision, payload)
+     VALUES ('sync.sweep', 'pass', 1, ?)`,
+  ).run(JSON.stringify({ at: Date.now(), from: 0 }));
   db.close();
 
   // Nobody asks at this address, so the client stays away.
