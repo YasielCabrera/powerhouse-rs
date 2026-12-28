@@ -1011,6 +1011,7 @@ impl Installation {
         }
         own_tasks.push(Arc::new(background::Resume {
             host: host.clone(),
+            packages: managed.clone(),
             regained: runtime.regained(),
         }));
         for proc in &runners {

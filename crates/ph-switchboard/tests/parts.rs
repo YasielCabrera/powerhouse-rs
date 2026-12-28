@@ -1,5 +1,6 @@
 //! A server that somebody assembles from its parts, without a listener, files
 //! or processes. A serverless host does this.
+use crate::outage::Outage;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     body::{Body, to_bytes},
@@ -308,6 +309,67 @@ fn approved(folder: &Path, name: &str, kinds: &[&str]) -> Result<Approved> {
     let mut approved = Approved::local(&manifest);
     approved.digest = Some(ph_packages::verify(&manifest)?.digest()?);
     Ok(approved)
+}
+
+/// The store takes a change of the packages, and its answer is lost.
+#[tokio::test]
+async fn a_package_change_without_an_answer_is_looked_up() -> Result<()> {
+    const PACKAGES: &str = "runtime.packages";
+    let folder = tempfile::tempdir()?;
+    let mut config = config();
+    let package = approved(folder.path(), "notes", &["subgraph"])?;
+    config.node.catalog.push(package);
+    let store = Outage::new();
+    let (key, node) = (AppKey::generate(), config.node.clone());
+    let parts = ph_runtime::Parts::in_store(store.clone(), key, None, Default::default(), node);
+    let runtime = Runtime::assemble(parts.await?).await?;
+    let mut parts = Parts::new(config, &runtime);
+    parts.packages = Some(Arc::new(Hosted(Default::default())));
+    let services = Services::build(parts).await?;
+    let token = sign_in(&services).await?;
+    let install = r#"mutation{Packages{installPackage(name:"notes"){package{name}}}}"#;
+    let remove = r#"mutation{Packages{uninstallPackage(name:"notes")}}"#;
+    let runs = async || graphql(&services, &token, "{notes}").await.is_ok();
+
+    // The store still answers other questions, so the caller learns the end.
+    store.lose(PACKAGES);
+    graphql(&services, &token, install).await?;
+    ensure!(runs().await);
+    store.lose(PACKAGES);
+    graphql(&services, &token, remove).await?;
+    ensure!(!runs().await);
+
+    // It is away for a while. The same request works then, and so does another.
+    store.leaves.store(true, SeqCst);
+    store.lose(PACKAGES);
+    ensure!(graphql(&services, &token, install).await.is_err());
+    store.heal();
+    graphql(&services, &token, install).await?;
+    ensure!(runs().await);
+    store.lose(PACKAGES);
+    ensure!(graphql(&services, &token, remove).await.is_err());
+    store.heal();
+    graphql(&services, &token, remove).await?;
+    ensure!(!runs().await);
+    store.lose(PACKAGES);
+    ensure!(graphql(&services, &token, install).await.is_err());
+    store.heal();
+    graphql(&services, &token, remove).await?;
+    ensure!(!runs().await);
+    // This one arrives only after the server has looked for it.
+    *store.late.lock().unwrap() = Some(PACKAGES);
+    ensure!(graphql(&services, &token, install).await.is_err());
+    *store.overtaken.lock().unwrap() = Some(PACKAGES);
+    graphql(&services, &token, remove).await?;
+    ensure!(!runs().await);
+    // It never got this one.
+    *store.unwritten.lock().unwrap() = (PACKAGES, 1);
+    ensure!(graphql(&services, &token, install).await.is_err());
+    ensure!(!runs().await);
+    graphql(&services, &token, install).await?;
+    ensure!(runs().await);
+    services.close().await?;
+    runtime.close().await
 }
 
 #[tokio::test]
