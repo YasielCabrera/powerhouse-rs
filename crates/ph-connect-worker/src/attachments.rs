@@ -142,63 +142,65 @@ impl Service {
             "send" | "finish" | "renew" => {}
             _ => anyhow::bail!("UnknownAttachmentMethod"),
         }
-        let mut pending = self
-            .files
-            .0
-            .lock()
-            .map_err(|_| anyhow::anyhow!("StorageClosed"))?;
-        pending.retain(|_, (_, r)| parse_millis(&r.expires_at_utc).is_ok_and(|end| end > now));
-        if let Some(digest) = requested {
-            let active = pending
-                .values()
-                .map(|(_, r)| r)
-                .find(|r| r.options.client_hash.as_ref() == Some(&digest));
-            return Ok(json!({"hash":digest,"reservation":active}));
-        }
-        let id = text(&args["reservationId"])?;
-        let (_, r) = pending
-            .get_mut(id)
-            .filter(|(s, _)| s == session)
-            .context("ReservationNotFound")?;
-        if method == "finish" {
-            pending.remove(id);
-            return Ok(Value::Null);
-        }
-        if method == "renew" {
-            r.expires_at_utc = millis_iso(now + RESERVATION_MS)?;
-            return Ok(Value::Null);
-        }
-        let opts = &r.options;
-        let size = data.len() as u64;
-        if let Some(declared) = opts.size_bytes
-            && declared != size
-        {
-            return Ok(json!({"error":"SizeMismatch","declared":declared,"actual":size}));
-        }
-        let digest = hash(data);
-        if let Some(claimed) = &opts.client_hash
-            && digest != *claimed
-        {
-            return Ok(json!({"error":"HashMismatch","claimed":claimed,"actual":digest}));
-        }
-        let header = Header {
-            hash: digest.clone(),
-            file_name: opts.file_name.clone(),
-            mime_type: opts.mime_type.clone(),
-            size_bytes: size,
-            extension: opts.extension.clone(),
-            source: "local".into(),
-            status: Status::Available,
-            created_at_utc: r.created_at_utc.clone(),
-            last_accessed_at_utc: time,
-            expires_at_utc: None,
+        let (digest, upload) = {
+            let mut pending = self
+                .files
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("StorageClosed"))?;
+            pending.retain(|_, (_, r)| parse_millis(&r.expires_at_utc).is_ok_and(|end| end > now));
+            if let Some(digest) = requested {
+                let active = pending
+                    .values()
+                    .map(|(_, r)| r)
+                    .find(|r| r.options.client_hash.as_ref() == Some(&digest));
+                return Ok(json!({"hash":digest,"reservation":active}));
+            }
+            let id = text(&args["reservationId"])?;
+            let (_, r) = pending
+                .get_mut(id)
+                .filter(|(s, _)| s == session)
+                .context("ReservationNotFound")?;
+            if method == "finish" {
+                pending.remove(id);
+                return Ok(Value::Null);
+            }
+            if method == "renew" {
+                r.expires_at_utc = millis_iso(now + RESERVATION_MS)?;
+                return Ok(Value::Null);
+            }
+            let opts = &r.options;
+            let size = data.len() as u64;
+            if let Some(declared) = opts.size_bytes
+                && declared != size
+            {
+                return Ok(json!({"error":"SizeMismatch","declared":declared,"actual":size}));
+            }
+            let digest = hash(data);
+            if let Some(claimed) = &opts.client_hash
+                && digest != *claimed
+            {
+                return Ok(json!({"error":"HashMismatch","claimed":claimed,"actual":digest}));
+            }
+            let header = Header {
+                hash: digest.clone(),
+                file_name: opts.file_name.clone(),
+                mime_type: opts.mime_type.clone(),
+                size_bytes: size,
+                extension: opts.extension.clone(),
+                source: "local".into(),
+                status: Status::Available,
+                created_at_utc: r.created_at_utc.clone(),
+                last_accessed_at_utc: time,
+                expires_at_utc: None,
+            };
+            let upload = json!(Upload {
+                hash: digest.clone(),
+                reference: reference(&digest)?,
+                header
+            });
+            (digest, upload)
         };
-        let upload = json!(Upload {
-            hash: digest.clone(),
-            reference: reference(&digest)?,
-            header
-        });
-        drop(pending);
         // The document that named it before is erased, and its successor comes.
         self.forget_erased(&[digest]).await?;
         Ok(upload)
