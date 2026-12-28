@@ -257,6 +257,8 @@ A binding checks the document type, version and digest of its particular specifi
 
 **Build a package with a Rust model again if an earlier version of this port built it.** Its model could change the last digit of a decimal number, such as `0.9999999999999999`, so its state differed from the one of a TypeScript peer or a native model. Give all servers and browsers that share documents the new package.
 
+**Change a Rust model that reads `ctx.document`, and build its package again before you update the server.** `ReducerContext` no longer has this field. A package that is built already gets `null` there, so its reducer can compute another state than the one that is stored. Put what the reducer needs into the input of the operation. A package that does not read the field works as before.
+
 ```sh
 cargo build --locked -p ph-sprint-example --example board_model \
   --features ph-model/guest --release --target wasm32-unknown-unknown
