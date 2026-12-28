@@ -33,6 +33,8 @@ mod index;
 pub use drives::{DrivePages, Page, Place};
 pub use index::{Summary, place_of};
 mod inspection;
+mod inventory;
+pub use inventory::Inventory;
 mod jobs;
 mod scheduler;
 mod states;
@@ -354,6 +356,8 @@ struct Inner {
     erasure: std::sync::OnceLock<Arc<dyn Erasure>>,
     /// See [`Reactor::purge_waits`].
     purges: tokio::sync::Notify,
+    /// The receipts that erasures look for, by document.
+    searches: std::sync::Mutex<std::collections::BTreeMap<String, purge::Search>>,
 }
 
 pub struct Builder {
@@ -446,6 +450,7 @@ impl Builder {
                 careful: self.restarts.map(careful::Careful::new),
                 erasure: Default::default(),
                 purges: Default::default(),
+                searches: Default::default(),
             }),
             Arc::new(LocalAuthor {
                 identity: self.identity.unwrap_or_else(Identity::ephemeral),

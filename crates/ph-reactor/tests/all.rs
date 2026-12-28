@@ -5,6 +5,7 @@ mod check;
 mod crashes;
 mod decided;
 mod distant;
+mod erasures;
 mod groups;
 mod growth;
 #[path = "../../ph-store/tests/common/host.rs"]

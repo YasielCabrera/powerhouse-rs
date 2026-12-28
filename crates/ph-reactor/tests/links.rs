@@ -151,7 +151,16 @@ async fn observe(r: &Reactor, keys: &BTreeMap<String, DocumentKey>) -> Result<Va
     let parents = r.parent_index();
     r.load_parents().await?;
     seen["parents"] = json!(parents.snapshot()?);
-    seen["purge"] = json!(r.purge_inventory().await?);
+    let mut inventory = r.inventory();
+    inventory
+        .read(keys.values().map(|key| &key.document_id))
+        .await?;
+    let mut purge = json!({});
+    for key in keys.values() {
+        let id = &key.document_id;
+        purge[id] = json!(inventory.get(id).context("missing candidate")?);
+    }
+    seen["purge"] = purge;
     Ok(seen)
 }
 

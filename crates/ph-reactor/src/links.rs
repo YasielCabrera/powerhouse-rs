@@ -716,18 +716,37 @@ impl Reactor {
         let slots = slots.context("the links of a document changed")?;
         Ok(slots.into_iter().map(|slot| slot.link).collect())
     }
-    /// The names of its entries for [`Self::purge_incoming`].
-    pub(crate) async fn incoming_names(
+    /// The relationships that start at a document, also the ended ones to its
+    /// former children, by the keys of their entries in the index by target.
+    pub(crate) async fn outgoing(
         &self,
         key: &DocumentKey,
         at: Linked,
-    ) -> Result<Vec<String>> {
-        let links = self.links_of(key, at).await?;
-        let mut rows = Commit::default();
-        for change in last(&links).into_values() {
-            insert(&mut rows, key, change);
+    ) -> Result<Vec<(String, Incoming)>> {
+        let mut found = vec![];
+        if let Some(slots) = self.slots(&key.storage_key(), at).await? {
+            let mut rows = Commit::default();
+            for change in last(slots.iter().map(|slot| &slot.link)).into_values() {
+                insert(&mut rows, key, change);
+            }
+            for (_, name, value) in rows.changes {
+                if let Some(value) = value {
+                    found.push((name, serde_json::from_value(value)?));
+                }
+            }
+            return Ok(found);
         }
-        Ok(rows.changes.into_iter().map(|(_, name, _)| name).collect())
+        // Its own entries changed since, or they are damaged.
+        let mut after = Some(String::new());
+        while let Some(page) = self.next_entries(INCOMING, &mut after).await? {
+            for row in page {
+                let link: Incoming = serde_json::from_value(row.value)?;
+                if link.source == *key {
+                    found.push((row.key, link));
+                }
+            }
+        }
+        Ok(found)
     }
     pub(crate) fn purge_incoming(&self, key: &str, batch: &mut Commit) {
         batch.delete(INCOMING, key);

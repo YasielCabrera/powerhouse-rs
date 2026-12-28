@@ -1,7 +1,7 @@
 use crate::{Privacy, scan};
 use anyhow::{Context, Result, ensure};
 use ph_rt::duty::{Budget, Duty, Moment, Next};
-use ph_sdk::reactor::{PurgeCandidate, PurgeOptions};
+use ph_sdk::reactor::{Inventory, PurgeOptions};
 use ph_store::{Commit, Lease, StoreError};
 use ph_sync::Unconfirmed;
 use ph_wire::Fault;
@@ -137,12 +137,15 @@ impl Privacy {
             !ids.is_empty() && ids.len() <= 4096,
             "invalid number of documents"
         );
-        let inventory = self.host.reactor.purge_inventory().await?;
+        for id in &ids {
+            validate_name(id)?;
+        }
+        let mut inventory = self.host.reactor.inventory();
+        inventory.read(&ids).await?;
         let mut sources = BTreeMap::new();
         for id in ids {
-            validate_name(&id)?;
             ensure!(
-                inventory.contains_key(&id) || self.host.reactor.store().is_purged(&id).await?,
+                inventory.get(&id).is_some() || self.host.reactor.store().is_purged(&id).await?,
                 Fault::DOCUMENT_NOT_FOUND
             );
             sources.insert(id, None);
@@ -152,15 +155,10 @@ impl Privacy {
         loop {
             let mut added = BTreeMap::new();
             for id in sources.keys() {
-                let Some(drive) = inventory.get(id) else {
-                    continue;
-                };
-                for child in &drive.children {
+                let children = inventory.get(id).map(|drive| &drive.children);
+                for child in children.into_iter().flatten() {
                     if !sources.contains_key(child)
-                        && inventory[child]
-                            .parents
-                            .iter()
-                            .all(|p| sources.contains_key(p))
+                        && inventory.parents(child).all(|p| sources.contains_key(p))
                     {
                         added.insert(child.clone(), Some(id.clone()));
                     }
@@ -169,6 +167,7 @@ impl Privacy {
             if added.is_empty() {
                 break;
             }
+            inventory.read(added.keys()).await?;
             sources.extend(added);
         }
         // Topologically order members before parents and references before
@@ -179,7 +178,7 @@ impl Privacy {
             let ready: Vec<_> = pending
                 .iter()
                 .filter(|id| {
-                    inventory.get(*id).is_none_or(|d| {
+                    inventory.get(id).is_none_or(|d| {
                         d.children.is_disjoint(&pending)
                             && d.group_referencers.is_disjoint(&pending)
                     })
@@ -551,11 +550,12 @@ impl Privacy {
         if open.is_empty() || matches!(items[at].status, ItemStatus::Purged) {
             return Ok(false);
         }
-        if turn.inventory.is_none() {
-            turn.inventory = Some(self.host.reactor.purge_inventory().await?);
-        }
-        let found = turn.inventory.as_ref();
-        let found = found.and_then(|all| all.get(&items[at].document_id));
+        let inventory = &mut turn.inventory;
+        let inventory = inventory.get_or_insert_with(|| self.host.reactor.inventory());
+        // The next items often have the same question.
+        let next = items[at..].iter().take(64);
+        inventory.read(next.map(|item| &item.document_id)).await?;
+        let found = inventory.get(&items[at].document_id);
         Ok(found.is_some_and(|this| {
             open.iter().any(|i| {
                 let id = &i.document_id;
@@ -606,6 +606,13 @@ impl Privacy {
                 let limit = Duration::from_millis(self.options.purge_timeout_ms);
                 let reactor = &self.host.reactor;
                 let purge = async {
+                    // This looks at the receipts of all documents, page by page.
+                    while reactor.search_receipts(id).await? {
+                        budget.rows(PURGE_ROWS);
+                        if budget.spent() {
+                            return Ok(None);
+                        }
+                    }
                     let marker = reactor.purge_in_pages(id, options).await?;
                     // Nobody sees the document any more. Its operations go in
                     // pages, and the store knows which ones are left.
@@ -954,7 +961,7 @@ struct Turn {
     /// Another host has the lease.
     away: bool,
     purging: bool,
-    inventory: Option<BTreeMap<String, PurgeCandidate>>,
+    inventory: Option<Inventory>,
 }
 struct Step {
     status: ItemStatus,

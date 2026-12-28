@@ -477,7 +477,7 @@ impl Reactor {
                 let document = &head.document;
                 head.index_references(&mut batch, true);
                 self.purge_keyframes(key, &mut batch).await?;
-                for name in self.incoming_names(key, head.links).await? {
+                for (name, _) in self.outgoing(key, head.links).await? {
                     self.purge_incoming(&name, &mut batch);
                 }
                 self.purge_links(document, &mut batch).await?;
