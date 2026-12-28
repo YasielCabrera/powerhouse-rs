@@ -3,7 +3,7 @@ use crate::{
     alarm::{Armed, Timer},
     bodies, exchange,
     files::{Bucket, Files, Segments, Uploads},
-    log, models, packages,
+    log, models, objects, packages,
     rest::{Rest, Vitals, limit_notice},
     restore,
     sockets::Sockets,
@@ -131,6 +131,24 @@ extern "C" {
     /// one and the static files of the deployment have it.
     #[wasm_bindgen(method, getter)]
     fn site(this: &Host) -> Option<String>;
+    /// The number of this object among those that are one server.
+    #[wasm_bindgen(method, getter)]
+    pub fn object(this: &Host) -> usize;
+    /// How many objects are this server.
+    #[wasm_bindgen(method, getter)]
+    pub fn objects(this: &Host) -> usize;
+    /// Call [`Server::answer`] of another one.
+    #[wasm_bindgen(method, catch)]
+    pub async fn ask(this: &Host, object: usize, question: &str) -> Result<JsValue, JsValue>;
+    /// Give another one the request of a client. `headers` has pairs.
+    #[wasm_bindgen(method, catch)]
+    pub async fn send(
+        this: &Host,
+        object: usize,
+        url: &str,
+        headers: &Array,
+        body: js_sys::Uint8Array,
+    ) -> Result<JsValue, JsValue>;
     /// The sockets that are open at the start, as pairs of a name and a socket.
     #[wasm_bindgen(method, getter)]
     pub fn sockets(this: &Host) -> Array;
@@ -147,6 +165,7 @@ pub struct Server {
     timer: Arc<Timer>,
     runtime: Runtime,
     router: Router,
+    services: Arc<Embedded>,
     sockets: Arc<Sockets>,
     /// Absent while a call of [`Server::work`] has it.
     work: RefCell<Option<Work>>,
@@ -287,6 +306,13 @@ impl Server {
         };
         tell(answer.status());
         exchange::outgoing(answer).await
+    }
+
+    /// Answer another object of this server, or the Worker in front, which asks
+    /// where a drive is.
+    pub async fn answer(&self, question: String) -> Result<String, JsError> {
+        let answer = self.services.answer_object(&question).await;
+        answer.map_err(|e| JsError::new(&redact(&format!("{e:#}"))))
     }
 
     /// A client sent this message over the socket with this name. The platform
@@ -632,6 +658,7 @@ async fn open(
     } = deployment(settings, bindings)?;
     let site = site(&config, host.site())?;
     config.server.connect = None;
+    config.for_object(host.object(), host.objects())?;
     let timer = Timer::new(&storage, host.alarm());
     let mut store = EmbeddedStore::open(Armed {
         database: ObjectDatabase::new(storage),
@@ -646,6 +673,7 @@ async fn open(
     }
     let store = Arc::new(store);
     let SigningKeys { key, other } = SigningKeys::choose(store.as_ref(), current, next).await?;
+    let objects = objects::join(&host, store.as_ref()).await?;
     let vitals = Arc::new(Vitals::open(store.clone(), timer.clone(), host.renewed())?);
     let numbers = vitals.clone();
     let reports = Reports::open(&config, move || numbers.numbers())?;
@@ -668,10 +696,11 @@ async fn open(
         None => Ending::Quiet,
     };
     let node = config.node.clone();
+    let others = host.object() != ph_api::HOME;
     let mut models = models::of(host.quickjs(), host.packages());
     models.files = host
         .uploads()
-        .map(|files| Arc::new(Uploads::new(files)) as _);
+        .map(|files| Arc::new(Uploads::new(files, others)) as _);
     models.companion = config.extensions.companion.on();
     let companion = packages::companion(models.companion, host.companion(), &host.name());
     let node_models = packages::models(&companion, store.clone(), OUTPUT);
@@ -713,7 +742,8 @@ async fn open(
         service.follow_erasures();
         service
     });
-    parts.site = site.map(Site::Published);
+    parts.objects = objects;
+    parts.site = site.filter(|_| !others).map(Site::Published);
     parts.step_limit = Some(STEP);
     parts.recovery = Some(RECOVERY);
     parts.output = OUTPUT;
@@ -724,6 +754,7 @@ async fn open(
     }
     let exported = host.tables();
     let databases: Databases = Arc::new(move |name| match exported {
+        _ if others => Err(NO_TABLES_HERE.into()),
         true => databases(name),
         false => Err(NO_TABLES.into()),
     });
@@ -754,7 +785,7 @@ async fn open(
     let isolates =
         isolates.map(|loader| packages::host(loader, companion, host.name(), store.clone()));
     parts.packages = isolates.clone().map(|isolates| isolates as _);
-    let services = Services::build(parts).await?;
+    let services = Arc::new(Services::build(parts).await?);
     if lacks_administrator {
         let found = services.api.host.stored_administrator(OWNERLESS).await?;
         ensure!(
@@ -790,8 +821,9 @@ async fn open(
         }),
         sockets,
         news: services.news(),
-        work: RefCell::new(Some(work(&runtime, services, extra.clone()).await?)),
+        work: RefCell::new(Some(work(&runtime, services.clone(), extra.clone()).await?)),
         extra,
+        services,
         more: Cell::new(false),
         bodies: RefCell::default(),
         rest: Rest::new(reports, vitals),
@@ -801,6 +833,9 @@ async fn open(
 /// The binding of the processes for Node.
 const COMPANION: &str = "COMPANION";
 const NO_COMPANION: &str = "extensions.companion is on, but the deployment has no binding COMPANION for the class Companion, or for a service with the secret PH_COMPANION_TOKEN, so code of packages that needs Node does not start";
+/// The place of a processor in the feed belongs to its tables, and each object
+/// has another feed.
+const NO_TABLES_HERE: &str = "Tables of packages are only for the documents of the first object. In the others, code that needs them does not start";
 const NO_TABLES: &str = "The main module of the deployment does not export the class Tables, so packages have no tables. Add it to the exports of worker.js, as docs/worker.md describes";
 /// What a package prints can have a secret, and everybody with access to the
 /// platform reads the log. The tests need it.
@@ -819,7 +854,7 @@ const OWNERLESS: usize = 1000;
 
 /// The background work of both. It keeps the services as long as the object
 /// lives, because the platform ends an object without a word.
-async fn work(runtime: &Runtime, services: Embedded, extra: Extra) -> Result<Work> {
+async fn work(runtime: &Runtime, services: Arc<Embedded>, extra: Extra) -> Result<Work> {
     let (news, own) = (services.news(), runtime.duties());
     let all = move || {
         let extra = extra.lock().unwrap_or_else(PoisonError::into_inner);

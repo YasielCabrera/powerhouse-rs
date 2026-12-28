@@ -1,7 +1,7 @@
 //! The files of the server in the R2 bucket of the platform. Only the bytes
 //! that the server itself moves come through here, for example the ones of a
 //! peer. The Worker in front does the rest.
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use bytes::Bytes;
 use futures::StreamExt;
 use js_sys::{Array, Reflect, Uint8Array};
@@ -156,29 +156,45 @@ impl Writer for Part {
 }
 
 /// The files of the packages, in another folder of the bucket.
-pub struct Uploads(Bucket);
+pub struct Uploads {
+    files: Bucket,
+    /// Whether the folder belongs to another object, which has the uploads.
+    borrowed: bool,
+}
 impl Uploads {
-    pub fn new(files: Files) -> Self {
-        Self(Bucket::new(files))
+    pub fn new(files: Files, borrowed: bool) -> Self {
+        let files = Bucket::new(files);
+        Self { files, borrowed }
     }
 }
 #[async_trait::async_trait]
 impl PackageFiles for Uploads {
     async fn read(&self, sha256: &str) -> Result<Option<Vec<u8>>> {
-        let found = SendWrapper::new(self.0.0.read(sha256)).await;
+        let found = SendWrapper::new(self.files.0.read(sha256)).await;
         let found = found.map_err(failed)?;
         Ok(found.dyn_ref::<Uint8Array>().map(Uint8Array::to_vec))
     }
     async fn write(&self, sha256: &str, bytes: Vec<u8>) -> Result<()> {
+        ensure!(!self.borrowed, "the first object takes the packages");
         let bytes = Uint8Array::from(&bytes[..]);
-        let done = SendWrapper::new(self.0.0.put(sha256, bytes)).await;
+        let done = SendWrapper::new(self.files.0.put(sha256, bytes)).await;
         done.map(drop).map_err(failed)
     }
+    /// The first object also removes what nobody uses any more.
     async fn remove(&self, sha256: &str) -> Result<()> {
-        self.0.delete(sha256).await
+        match self.borrowed {
+            true => Ok(()),
+            false => self.files.delete(sha256).await,
+        }
     }
     async fn list(&self, after: Option<String>) -> Result<StoredFiles> {
-        let Listed { files, after } = Blobs::list(&self.0, after).await?;
+        if self.borrowed {
+            return Ok(StoredFiles {
+                files: vec![],
+                after: None,
+            });
+        }
+        let Listed { files, after } = Blobs::list(&self.files, after).await?;
         Ok(StoredFiles { files, after })
     }
 }

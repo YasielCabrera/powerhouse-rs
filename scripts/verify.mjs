@@ -643,6 +643,7 @@ if (cell) {
     ["Companion of the Worker", "companion", "--no-build"],
     ["Models that need Node", "node-models", ...built],
     ["Container of the Worker", "container"],
+    ["Several objects of the Worker", "objects"],
     ["Uploads of packages", "uploads", ...built],
     ["Files of the Worker", "files"],
     ["Crash of the Worker", "crash"],
@@ -669,6 +670,12 @@ if (cell) {
   }
   lane = "worker switchboards";
   play("Behavior of the Worker", "switchboards.mjs", "--kind", "worker");
+  lane = "worker switchboards with objects";
+  play(
+    "Behavior of a Worker with two objects",
+    "switchboards.mjs",
+    ...["--kind", "worker", "--objects", "2"],
+  );
 }
 if (profiles.has("browser")) {
   lane = BUILD;

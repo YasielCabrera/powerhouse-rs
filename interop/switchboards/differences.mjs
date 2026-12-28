@@ -20,6 +20,12 @@ const points = read("docs/worker.md")
   .split("\n## ")[0]
   .split("\n")
   .filter((line) => line.startsWith("- "));
+/** What a Worker with several objects does in another way. */
+const several = read("docs/worker.md")
+  .split("## Several objects")[1]
+  .split("\n## ")[0]
+  .split("\n")
+  .filter((line) => /^(- |\| )/.test(line));
 /** What several servers with one store refuse. */
 const refusals = read("docs/operations.md")
   .split("### Several servers with one store")[1]
@@ -34,7 +40,9 @@ export function allowed(because) {
   if (marks.includes(because)) return;
   if (because.length > 15)
     if (
-      [...rows, ...points, ...refusals].some((text) => text.includes(because))
+      [...rows, ...points, ...several, ...refusals].some((text) =>
+        text.includes(because),
+      )
     )
       return;
   throw Error(

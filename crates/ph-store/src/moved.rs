@@ -30,6 +30,7 @@ const PROGRAM: &[&str] = &[
     "runtime.definitions",
     "runtime.due",
     "runtime.duties",
+    "runtime.objects",
     "runtime.used-models",
     "runtime.workers",
     "sync.manifest",
@@ -169,7 +170,7 @@ impl Commit {
 /// Whether an export leaves this record out, because it is about this store and
 /// not about its data.
 pub(crate) fn stays(namespace: &str) -> bool {
-    [NAMESPACE, layout::NAMESPACE].contains(&namespace)
+    [NAMESPACE, layout::NAMESPACE, "runtime.objects"].contains(&namespace)
 }
 /// The record of the mark, for a commit that needs its address.
 pub(crate) const RECORD: (&str, &str) = (NAMESPACE, KEY);

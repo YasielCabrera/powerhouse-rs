@@ -1,6 +1,6 @@
 # Run a Switchboard in a Durable Object
 
-[ph-worker](../crates/ph-worker) is a Switchboard for Cloudflare Workers. One Durable Object is one server: the program runs as WebAssembly in the object, and its documents are in the SQLite database of the object. This guide first runs it on your own computer in `workerd`, the open source runtime of Cloudflare Workers, without an account. Then it [deploys it](#deploy-it).
+[ph-worker](../crates/ph-worker) is a Switchboard for Cloudflare Workers. One Durable Object is one server, and [several can be one too](#several-objects): the program runs as WebAssembly in the object, and its documents are in the SQLite database of the object. This guide first runs it on your own computer in `workerd`, the open source runtime of Cloudflare Workers, without an account. Then it [deploys it](#deploy-it).
 
 **It is not ready for production yet.** It was only tested in `workerd` on one computer and never on a real account. [Some work does not run yet](#what-does-not-work-yet), and the settings and the data can still change without a way to move them.
 
@@ -102,7 +102,7 @@ ph-rs cloud rollback notes
 `rollback` deploys the version before the present one again, with the settings that it had. `--to VERSION` takes an earlier one from `deployments.json`. What happens to the store depends on the change:
 
 - **The version before can read the store.** Then the store stays as it is, and nobody loses an edit.
-- **It cannot read the store.** Then the whole store goes back to the moment before the upload, with the [point-in-time recovery](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api) of the platform. **Everything that people changed since then is lost.** The command names the moment and asks. `--yes` does not agree to that, only `--lose-newer-edits` does. The platform keeps 30 days. The server is closed until the earlier version is ready.
+- **It cannot read the store.** With [several objects](#several-objects), the command stops here, because they cannot go back to one moment. With one, the whole store goes back to the moment before the upload, with the [point-in-time recovery](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api) of the platform. **Everything that people changed since then is lost.** The command names the moment and asks. `--yes` does not agree to that, only `--lose-newer-edits` does. The platform keeps 30 days. The server is closed until the earlier version is ready.
 
 For the second case, the command first deploys the present version with the variable `PH_RETURN_TO`. The object then starts no server. It tells the platform the moment, and answers every request with status 503 and the code `SERVER_RETURNS`. Only then the command deploys the earlier version. If it stops in between, run it again. As soon as the earlier version runs, a second run does not take the store back again. A server whose store [moved away](operations.md#move-a-server-to-a-worker-or-back) does not go back: another server has the store now, and both would take changes. Then run `ph-rs cloud deploy`, which opens it as it was. The log has the bookmark of the store before the return, for a person who has to undo it.
 
@@ -154,6 +154,7 @@ The Worker reads these bindings:
 | `PH_ATTACHMENTS` | R2 bucket | Optional. The bucket for the [attachments](#attachments) and the [packages](#install-a-package). Without it, the server has no attachment routes and takes no packages, and its log has a warning |
 | `SENTRY_DSN` | Secret | Optional. Turns on [error reports](#logs-metrics-traces-and-error-reports). The other [variables of the telemetry](operations.md#metrics-traces-and-error-reports) can be text bindings |
 | `PH_SWITCHBOARD_NAME` | Text | Optional. The name of the object. The default is `switchboard`. **Another name is another, empty server** |
+| `PH_SWITCHBOARD_OBJECTS` | Number | Optional. [How many objects](#several-objects) are this server, from 1 to 32. The default is 1. **You can only increase it** |
 
 Every other secret has the name of the [environment variable](settings.md#environment-variables) that the settings ask for. A secret in `PH_CONFIG` would be readable for everybody who can see the deployment.
 
@@ -297,9 +298,74 @@ A TypeScript peer sends what it wrote offline in pushes of up to 10,000 operatio
 - If the object ends before the answer, it stores nothing of the push, and the peer sends it again. If it ends after the answer, it continues with the operations at the next start.
 - `server.requestSeconds` counts from the last progress. So a large push can take longer than 60 seconds, but a client that needs more than that for 1 MB of it gets status 504 and loses its place.
 
+## Several objects
+
+One object runs on one thread, and its database can have 10 GB. A larger server can have several objects behind one address. **Start with one.** It needs less memory and fewer calls of the platform, and you can add others later without a move. To get four objects, set this in `wrangler.jsonc` and deploy:
+
+```json
+"vars": { "PH_SWITCHBOARD_OBJECTS": 4 }
+```
+
+- **The first object is the one that you had before.** It has the name of `PH_SWITCHBOARD_NAME`, and keeps its documents. The others have this name with `-2`, `-3` and so on, and are empty at first.
+- **Each drive lives in one object, with all its documents.** The server selects the object when somebody makes the drive, by the hash of its ID. With 4 objects, each one gets about a quarter of the new drives. Documents without a drive are in the first object.
+- **The first object also has what all of them share:** the groups, the accepted credentials, the packages, the Connect site, and the drives, peers and workflows of the settings.
+- **You can only increase the number.** With a lower one, nobody would find the drives of the last objects, so the server does not start then.
+
+### What a client has to do
+
+Usually nothing. All objects have one address, and the server finds the object of a document. A few requests need the drive. A client names it in the header `Drive-Id`, or as `drive-id` in the query of the URL. **It is also faster**, because the request then goes directly to its object, and not first through another one.
+
+| Request | Without the drive |
+| --- | --- |
+| Queries and mutations of documents, also over MCP | The first object finds the documents and gives the request to their object |
+| `findDocuments` for a type, and `getDrives` | The first object asks all of them. The pages have the documents of one object after the other |
+| Links to a drive, and sync peers of it | They work. The answer of `/d/<drive>` has a GraphQL address with the drive |
+| Subscriptions | Status 400 with the code `DRIVE_NEEDED`. Open one for each drive |
+| Upload of a file | Needs the drive or `documentId` in its JSON. **The attachment client of TypeScript sends neither**, and gets status 400 with `DRIVE_NEEDED` |
+| Download of a file | Works, because it always names the document |
+| Webhooks and other pages of [workflows](#workflows) | Reach the first object only. Add `?drive-id=` to the address for a workflow document in another one |
+
+A request can also get one of these answers:
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `DRIVES_APART` | 400 | It names documents of several objects. Send one request for each drive. There is no job and no relation between them |
+| `WRONG_OBJECT` | 421 | It names a drive, and a document that is not in the object of this drive. Groups, credentials and packages need a request without a drive |
+| `wrong-shard` | 421 | No object has the drive, as [on a server of several](operations.md) that lacks it |
+| `TRUST_UNAVAILABLE` | 503, or 200 with this code in `errors` | The object needs another one for this decision, and gets no answer. It can be a group, a stored credential, or whether a new ID is free. Try again, and keep the credential |
+| `OBJECT_UNAVAILABLE` | 503 | One object gives no answer, and it can have the document. Try again. **The server never guesses**, so it does not say "not found" and does not create a document a second time |
+
+**IDs and slugs are unique in the whole server.** Before a document gets one, its object asks all others. So a new document needs an answer of each object, and it does not matter which way the document comes: from a client, a sync peer or a package. A document that another object already has is refused with `DocumentAlreadyExistsError`. For a sync peer, this is a dead letter with the reason, and its other documents go on.
+
+### Permissions
+
+**Each object checks each request itself**, with the credential of the caller, also if another object sent it. The objects ask each other only over a method that the platform gives to no client.
+
+- An object reads a [group](permissions.md) from the first one when a decision needs it, and asks again after 2 seconds. **So a member that you remove loses access everywhere within about 2 seconds.** The same holds for a credential that you revoke.
+- Without an answer of the first object, the others refuse everything that needs a group or a stored credential. The rest goes on.
+- You change a group only without a drive in the request. The other objects have a hidden copy.
+- Objects without requests ask nothing, and can sleep.
+
+### Run it
+
+- **Commands with `--url` reach the first object.** Add `/objects/2` to the address for the second one, for example `ph-rs doctor --url https://team.example.org/objects/2`.
+- **A backup has one object.** Without a number, `ph-rs backup` refuses to make one, because it would miss the others. Make one for each object, soon after each other: they are not from the same moment. To [restore](#restore-into-a-worker) them, take a new `PH_SWITCHBOARD_NAME` with the same number of objects, and each archive into the object with its number.
+- Packages install on the first object, and the others follow at once. If one does not, `installPackage` gives an error that says so, and the object tries again by itself.
+- Limits such as `attachments.maxTotalBytes`, the database size, the metrics and the analytics are for each object.
+
+These parts do not work with several objects:
+
+- To move a drive to another object, or a new drive to an object that you select.
+- `ph-rs cloud move`, and a `rollback` that has to take the store back.
+- [Tables](#tables-of-packages) and host plugins in the objects after the first one. Code of packages runs there, but only with the documents of its own object.
+- `documentChanges` and `userDocumentPermissions` for all drives in one request.
+- The settings `privacy`, `authorization.ownerClaim` and `authorization.offlineCredentials`. The server does not start with them.
+
+In our test, the first page of 100 from 500 documents in two objects needed 16 ms, and the last one 5 ms. A new document needed about 4 ms more than with one object, because its object asks the other one. Reads and edits with a known drive ask nobody, except about a group or a stored credential after 2 seconds.
+
 ## How it works
 
-- **The Worker in front has no state of its own.** It answers for [the pages of the Connect site](#the-connect-site), and gives each other request to the object with the configured name. A caller cannot choose the object. It removes the headers `Forwarded`, `X-Real-IP` and all `X-Forwarded-` ones of the caller. The server then takes the address of the client from `CF-Connecting-IP`, which the platform writes.
+- **The Worker in front has no state of its own.** It answers for [the pages of the Connect site](#the-connect-site), and gives each other request to the object with the configured name, or to the one of [several objects](#several-objects) that has the drive. A caller cannot choose the object. It removes the headers `Forwarded`, `X-Real-IP` and all `X-Forwarded-` ones of the caller. The server then takes the address of the client from `CF-Connecting-IP`, which the platform writes.
 - **Requests and answers are streams**, also server-sent events. The platform tells only at the next write that a client left. The Worker in front writes at least every 15 seconds, so a closed event stream can keep its place for that long.
 - **Each object has its own instance of the program.** The platform can put several objects into one isolate, but the storage of one must never serve another.
 - **An error that the program cannot survive ends the object.** The waiting requests get the status 503 with the code `SERVER_RESTARTED`, and the next request starts a new object. An edit that got this answer may be stored. Read the document before you send it again.
@@ -780,6 +846,7 @@ The server works without them, and only their downloads fail until you have copi
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
 - [Tables](#tables-of-packages) for code of packages that runs in [a companion](#code-that-needs-node).
+- The move of a drive between [several objects](#several-objects), and the other parts that the list there names.
 - Other commands of `ph-rs` that open a data directory. `doctor`, `compact`, `rebuild` and `processors` work with [`--url`](operations.md#maintain-a-running-server). For the others, [move the server to your computer](operations.md#move-a-server-to-a-worker-or-back).
 
 ## Size and speed
@@ -838,6 +905,7 @@ What a client can see is the same on each host, so one list has the tests for it
 
 ```sh
 node interop/switchboards.mjs --kind worker
+node interop/switchboards.mjs --kind worker --objects 2
 node interop/switchboards.mjs --kind native sockets
 node interop/switchboards.mjs --kind fleet
 PH_TOKEN=<token of an administrator> node interop/switchboards.mjs --kind url --url https://<your server>
@@ -863,6 +931,7 @@ The other tests look inside the object:
 - [loop.mjs](../crates/ph-worker/tests/loop.mjs) has a job and background work that end the program each time that they run.
 - [telemetry.mjs](../crates/ph-worker/tests/telemetry.mjs) reads each line of the log, compares the counters after a sleep and an end, and sends metrics, traces and one report about a panic to a server on the same computer. The object still sleeps.
 - [purge.mjs](../crates/ph-worker/tests/purge.mjs) erases a document with 20,000 operations, and kills the process three times in the middle of a page. Nobody sees the document in between.
+- [objects.mjs](../crates/ph-worker/tests/objects.mjs) runs [two objects](#several-objects) behind one address: requests with and without a drive, a search while somebody creates documents, a removed member while either one ends, files, and packages. At the end it counts that neither object writes anything without a request.
 - [versions.mjs](../crates/ph-worker/tests/versions.mjs) puts the Worker in front of the version before in front of the new object, with edits, an event stream and a file. It also starts the object with an order to take its store back.
 - [maintenance.mjs](../crates/ph-worker/tests/maintenance.mjs) checks and rebuilds 400 documents, or as many as you name. It kills the process three times during the rebuild and edits documents meanwhile.
 - [segments.mjs](../crates/ph-worker/tests/segments.mjs) moves [old operations](#old-operations) into the bucket and kills the process during a move and during an erasure. A new peer and a backup must get every operation with the same hash.

@@ -210,7 +210,7 @@ A Connect that stays open in a browser has a subscription, so one open tab keeps
 
 ## Spread drives over several servers
 
-One server holds a drive with all its documents. For more capacity, run several servers with a store each, and put the [load balancer of TypeScript](https://github.com/powerhouse-inc/powerhouse/tree/9d50bea2271f1350df2ad9ae87afeef76e9be629/apps/switchboard-lb) in front of them. It works with Rust servers without a change to its code. It selects a server from the `Drive-Id` header, so requests for one drive always reach the same server.
+One server holds a drive with all its documents. A Worker does this by itself with [several objects](worker.md#several-objects). For more capacity of native servers, run several servers with a store each, and put the [load balancer of TypeScript](https://github.com/powerhouse-inc/powerhouse/tree/9d50bea2271f1350df2ad9ae87afeef76e9be629/apps/switchboard-lb) in front of them. It works with Rust servers without a change to its code. It selects a server from the `Drive-Id` header, so requests for one drive always reach the same server.
 
 1. Give each server its own database and data directory. Two servers of one store do not share the work by default: [the second one only waits](operations.md#one-writer-for-each-store).
 2. List the servers in `conf/upstreams.conf` of the balancer, with `max_fails=0`. The balancer sends the name `switchboards` in the `Host` header. A Rust server accepts it, because it has no dot. Set `server.allowedHosts` if you use another name with a dot.

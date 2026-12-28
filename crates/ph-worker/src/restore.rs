@@ -46,6 +46,8 @@ const START: &[&str] = &[
     "runtime.layout",
     // A move that somebody gave up.
     "runtime.moved",
+    // How many objects are this server.
+    "runtime.objects",
     // The packages of the deployment. An uploaded one has other entries too.
     "runtime.packages",
     "runtime.segments",

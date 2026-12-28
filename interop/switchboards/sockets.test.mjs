@@ -87,7 +87,7 @@ const names = (id, events) =>
 export const tests = [
   [
     "A new document is news for each account that can read it",
-    { own: true },
+    { own: true, one: "Open one for each drive" },
     async ({ server }) => {
       const query = `subscription { documentChanges { type documents { id state } } }`;
       const watch = async (token) => {
@@ -140,7 +140,7 @@ export const tests = [
   ],
   [
     "The clients of the reference get each change once",
-    {},
+    { one: "Open one for each drive" },
     async ({ server }) => {
       const id = await server.create();
       const { authorization } = server.headers;
@@ -337,7 +337,7 @@ export const tests = [
   ],
   [
     "An account that ends",
-    { own: true },
+    { own: true, one: "Open one for each drive" },
     async ({ start }) => {
       // The server asks the service again after this time.
       const renown = { cacheTtlMs: 500 };

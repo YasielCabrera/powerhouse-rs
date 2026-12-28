@@ -23,7 +23,7 @@ pub fn incoming(request: &Request) -> Result<axum::extract::Request, StatusCode>
     let mut inner = axum::extract::Request::builder()
         .method(request.method().as_str())
         .uri(path)
-        .body(body(request))
+        .body(body(request.body()))
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     *inner.headers_mut() = headers(&request.headers());
     if let Some(name) = url.authority() {
@@ -48,8 +48,15 @@ fn headers(given: &Headers) -> HeaderMap {
     });
     pairs.collect()
 }
-fn body(request: &Request) -> Body {
-    let Some(body) = request.body() else {
+/// The answer of another object, whose body arrives as the client reads it.
+pub fn received(answer: &Response) -> anyhow::Result<axum::response::Response> {
+    let mut inner = axum::response::Response::new(body(answer.body()));
+    *inner.status_mut() = StatusCode::from_u16(answer.status())?;
+    *inner.headers_mut() = headers(&answer.headers());
+    Ok(inner)
+}
+fn body(body: Option<web_sys::ReadableStream>) -> Body {
+    let Some(body) = body else {
         return Body::empty();
     };
     let blocks = wasm_streams::ReadableStream::from_raw(body).into_stream();
@@ -57,7 +64,7 @@ fn body(request: &Request) -> Body {
         let block = block.and_then(|block| block.dyn_into::<Uint8Array>());
         block
             .map(|block| block.to_vec())
-            .map_err(|error| io::Error::other(format!("the request body ended early: {error:?}")))
+            .map_err(|error| io::Error::other(format!("the body ended early: {error:?}")))
     });
     Body::from_stream(SendWrapper::new(blocks))
 }
