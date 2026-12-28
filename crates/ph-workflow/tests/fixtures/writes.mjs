@@ -20,6 +20,17 @@ async function change({ reactor, propsValue: { how, id, actions } }) {
   if (how === "cascade") return reactor.deleteDocument(id, "cascade");
   if (how === "executeAsync")
     return { job: (await reactor.executeAsync(id, "main", actions)).status };
+  if (how === "addFolder") {
+    const { id: node, ...folder } = await reactor.drives.addFolder(
+      id,
+      "Folder",
+    );
+    return { ...folder, known: typeof node === "string" };
+  }
+  if (how === "addFile") {
+    const document = await reactor.newDocument("lab/sprint", { name: "New" });
+    return { name: (await reactor.drives.addFile(id, document)).header.name };
+  }
   if (how === "write") {
     const { readable } = await reactor.write.execute(id, "main", actions);
     const { job } = await readable;

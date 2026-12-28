@@ -7,7 +7,8 @@ use ph_wire::Fault;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-async fn create(ctx: &RequestContext, input: &Value) -> Result<Value> {
+async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
+    let input = &args["input"];
     check_versions(input)?;
     let name = required(&input["global"], "name")?;
     let mut doc = ctx.draft(
@@ -45,11 +46,12 @@ async fn create(ctx: &RequestContext, input: &Value) -> Result<Value> {
             .await?,
         );
     }
-    composite(ctx, h, extra, None).await
+    composite(ctx, args, h, extra, None).await
 }
 
 async fn copy(
     ctx: &RequestContext,
+    args: &Value,
     drive: &DrivePages<'_>,
     node: &str,
     parent: Option<&str>,
@@ -95,7 +97,7 @@ async fn copy(
         ids.insert(entry.id.clone(), id);
     }
     let (h, parts) = ctx.link_drafts(&drive.key(), changes, &drafts).await?;
-    composite(ctx, h, parts, ids.remove(node)).await
+    composite(ctx, args, h, parts, ids.remove(node)).await
 }
 
 pub(super) async fn service(
@@ -105,7 +107,7 @@ pub(super) async fn service(
     write: bool,
 ) -> Result<Value> {
     if method == "drive.create" && write {
-        return create(ctx, &args["input"]).await;
+        return create(ctx, args).await;
     }
     let asked = key(args)?;
     let drive = ctx.drive_pages(&asked).await?;
@@ -173,15 +175,12 @@ pub(super) async fn service(
                 model,
                 parent,
             )?;
-            let drafts = std::slice::from_ref(doc);
             if args["accepted"] == true {
+                let drafts = std::slice::from_ref(doc);
                 let (_, children) = ctx.submit_drafts(&key, changes, drafts).await?;
                 return accepted(children.first().context("missing child receipt")?).await;
             }
-            let (parent, mut children) = ctx.link_drafts(&key, changes, drafts).await?;
-            let h = children.pop().context("missing child receipt")?;
-            others.push(parent);
-            h
+            return writes::create_in(ctx, args, &key, changes, doc).await;
         }
         "drive.rename" => {
             let n = node()?;
@@ -229,9 +228,9 @@ pub(super) async fn service(
                 "copyNode cannot override protocolVersions"
             );
             check_versions(&args["options"])?;
-            return copy(ctx, &drive, &node()?.id, parent).await;
+            return copy(ctx, args, &drive, &node()?.id, parent).await;
         }
         _ => bail!("unknown drive service {method}"),
     };
-    composite(ctx, primary, others, node_id).await
+    composite(ctx, args, primary, others, node_id).await
 }

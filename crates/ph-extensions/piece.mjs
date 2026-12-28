@@ -30,24 +30,42 @@ function assertActionsApplied(job, actions) {
 function pieceWrites() {
   const landed = async (commit, actions) => {
     const written = await commit;
-    const { job } = await written.readable;
+    const { job, otherJobs } = await written.readable;
     assertActionsApplied(job, actions);
-    return { job, document: written.document };
+    for (const other of otherJobs) assertActionsApplied(other);
+    return { ...written, job };
   };
-  const read = async (commit, actions) =>
-    (await landed(commit, actions)).document();
+  const created = async (commit) => {
+    const written = await commit;
+    const { job, otherJobs } = await written.readable;
+    assertActionsApplied(job);
+    try {
+      for (const other of otherJobs) assertActionsApplied(other);
+      return await written.document();
+    } catch (error) {
+      error.message = `Document ${written.documentId} was created, but: ${error.message}`;
+      throw error;
+    }
+  };
   return {
-    create: (...args) => read(write.create(...args)),
-    createEmpty: (...args) => read(write.createEmpty(...args)),
-    execute: (id, branch, actions) =>
-      read(write.execute(id, branch, actions), actions),
+    create: (...args) => created(write.create(...args)),
+    createEmpty: (...args) => created(write.createEmpty(...args)),
+    execute: async (id, branch, actions) =>
+      (await landed(write.execute(id, branch, actions), actions)).document(),
     executeAsync: async (id, branch, actions) =>
       (await landed(write.execute(id, branch, actions), actions)).job,
     deleteDocument: async (...args) => {
       await landed(write.deleteDocument(...args));
     },
-    addFile: (...args) => read(write.drives.addFile(...args)),
-    addFolder: (...args) => read(write.drives.addFolder(...args)),
+    addFile: (...args) => created(write.drives.addFile(...args)),
+    addFolder: async (...args) => {
+      const { documentId, nodeId } = await landed(
+        write.drives.addFolder(...args),
+      );
+      const node = await read.drives.getNode(documentId, nodeId);
+      if (node.kind !== "folder") throw new Error("Folder creation failed");
+      return node;
+    },
   };
 }
 function pieceClient(writable) {

@@ -94,34 +94,57 @@ fn check_versions(options: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn receipt(ctx: &RequestContext, h: WriteHandle) -> Result<Value> {
-    composite(ctx, h, vec![], None).await
+async fn receipt(ctx: &RequestContext, args: &Value, h: WriteHandle) -> Result<Value> {
+    composite(ctx, args, h, vec![], None).await
 }
 
+/// Whether a piece called. It reads the outcome of each action of its write.
+fn of_piece(args: &Value) -> bool {
+    args[pieces::OUTCOMES] == true
+}
 async fn composite(
     ctx: &RequestContext,
+    args: &Value,
     primary: WriteHandle,
     others: Vec<WriteHandle>,
     node: Option<String>,
 ) -> Result<Value> {
     let mut tokens = vec![];
     let mut ids = vec![];
-    let mut job = Value::Null;
+    let mut jobs = vec![];
     for h in std::iter::once(&primary).chain(&others) {
-        let done = h.wait_status(true).await?;
+        let done = loop {
+            match h.wait_status(true).await {
+                // The limit of the step ends this wait.
+                Err(error)
+                    if of_piece(args)
+                        && Fault::JOB_TIMEOUT.caused(&error)
+                        && h.moved().is_none() =>
+                {
+                    ctx.valid()?;
+                }
+                done => break done?,
+            }
+        };
         done.ensure_success()
             .map_err(|error| FailedJob::of(&h.id, error))?;
-        let current = ctx.job(&h.id).await?;
-        if h.id == primary.id {
-            job = ph_sdk::job_info(&current);
-        }
-        tokens.push(current.consistency_token);
+        let mut current = ctx.job(&h.id).await?;
+        tokens.push(current.consistency_token.clone());
+        // Who made the write learns the outcome of each action, also of one in
+        // a scope that only others can read.
+        current.result = done.result;
+        jobs.push(ph_sdk::job_info(&current));
         ids.push(&h.id);
     }
+    let others = jobs.split_off(1);
+    let job = jobs.pop();
     let mut result = json!({"documentId":primary.key.document_id,"branch":primary.key.branch,"jobId":primary.id,
         "jobIds":ids,"token":ph_sdk::WriteSet::merge_tokens(tokens)?,"job":job});
     if let Some(id) = node {
         result["nodeId"] = json!(id);
+    }
+    if of_piece(args) {
+        result["otherJobs"] = json!(others);
     }
     Ok(result)
 }
@@ -428,7 +451,7 @@ pub(crate) async fn service(
             if args["accepted"] == true {
                 return accepted(&handle).await;
             }
-            receipt(ctx, handle).await
+            receipt(ctx, args, handle).await
         }
         "taken" if write => Ok(json!(ctx.is_taken(&key(args)?).await?)),
         method if method.starts_with("drive.") => drives::service(ctx, method, args, write).await,

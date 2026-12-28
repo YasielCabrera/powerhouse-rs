@@ -230,7 +230,9 @@ impl RequestContext {
             }
         }
         // Who may not even read the document learns nothing about its rules.
-        if self.can_read(&key.document_id) && self.host.reactor.config().replay.auth_enforcement {
+        if self.host.reactor.config().replay.auth_enforcement
+            && self.get_outline(&key).await?.is_some()
+        {
             let candidate =
                 |a: &Action| ActionCandidate::new(&a.scope, &a.kind, Some(a.input.clone()));
             let candidates: Vec<_> = actions.iter().map(candidate).collect();

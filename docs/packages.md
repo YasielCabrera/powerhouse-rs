@@ -673,11 +673,11 @@ A block with `requireReactor: "write"` gets `ctx.reactor` with the access of the
 | `ReactorActionsFailedError` | The document did not accept an action. The text has the type of each such action and its reason, and `error.rejected` has their outcomes |
 | `ReactorAccessDeniedError` | The person may not make this change. The text ends with the places of the actions, such as `denied action indexes: [0,2]`, which `deniedActionIndexes(error)` reads |
 | `ReactorJobFailedError` | The job failed |
-| `ReactorJobPendingError` | The job did not end in time, and can still end. The step is [`INDETERMINATE`](operations.md#settle-a-step-whose-outcome-is-unknown) |
+| `ReactorJobPendingError` | The server cannot say how the job ends, for example because its store moved to another server. The job can still end. The step is [`INDETERMINATE`](operations.md#settle-a-step-whose-outcome-is-unknown) |
 | `ReactorRequestClosedError` | The code used `ctx.reactor` after its step ended |
 | `DocumentModelUnavailableError` | The server does not have the model of the document |
 
-- **`execute`, `executeAsync` and the other writes of `ctx.reactor` fail if any action was not applied.** The actions before it stay. Those of `ctx.reactor.write` give the outcome of each action in `job.result.actions` instead.
+- **`execute`, `executeAsync` and the other writes of `ctx.reactor` fail if any action was not applied.** The actions before it stay. If a new document exists and only its place in the drive was not accepted, the text begins with `Document <id> was created, but:`. Those of `ctx.reactor.write` give the outcome of each action in `job.result.actions` instead.
 - **A piece cannot delete a document with `"cascade"`**, run an action of the lifecycle such as `DELETE_DOCUMENT` or `UPGRADE_DOCUMENT` with `execute`, or pass on an action with a signer. It gets a `ReactorAccessDeniedError`. To delete one document, use `deleteDocument(id)`.
 
 #### Pieces in a Worker
