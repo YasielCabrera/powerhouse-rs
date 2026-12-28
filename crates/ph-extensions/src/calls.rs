@@ -30,6 +30,8 @@ pub struct Services<'a> {
     write: bool,
     listeners: Option<&'a Listeners>,
     piece: Option<&'a dyn PieceHost>,
+    /// The request runs a workflow piece.
+    of_piece: bool,
 }
 
 impl<'a> Services<'a> {
@@ -40,6 +42,7 @@ impl<'a> Services<'a> {
             context,
             caller: context.filter(|_| has_caller(request)),
             write,
+            of_piece: request["method"] == "piece",
             ..Default::default()
         }
     }
@@ -85,7 +88,10 @@ impl<'a> Services<'a> {
                 .context("a live document listener needs a subscription resolver")?;
             return feeds.update(ctx, method, args);
         }
-        let value = crate::clients::service(ctx, &json!(method), args, self.write).await;
+        let value = match self.of_piece {
+            true => crate::clients::pieces::service(ctx, method, args, self.write).await,
+            false => crate::clients::service(ctx, &json!(method), args, self.write).await,
+        };
         let Some(host) = self.piece else {
             return value;
         };

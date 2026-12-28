@@ -1,7 +1,8 @@
 //! Shared, subject-bound services for subgraphs and package adapters.
 use crate::RequestContext;
 use anyhow::{Context, Result, ensure};
-use ph_sdk::{Client, Creation, DocumentKey, DrivePages, WriteHandle};
+use ph_reactor::Evaluation;
+use ph_sdk::{Action, ActionCandidate, Client, Creation, DocumentKey, DrivePages, WriteHandle};
 use ph_wire::Fault;
 use serde_json::Value;
 
@@ -202,10 +203,46 @@ impl RequestContext {
     pub async fn evaluate_actions(
         &self,
         key: &DocumentKey,
-        candidates: &[ph_sdk::ActionCandidate],
+        candidates: &[ActionCandidate],
     ) -> Result<ph_sdk::ActionEvaluations> {
         let doc = self.outline(key).await?;
         self.view.evaluate_actions(&doc.key(), candidates).await
+    }
+
+    /// The actions that the server may not apply for the caller, by their place
+    /// in the list, and why. It is for the text of an error: a write checks the
+    /// same again.
+    pub async fn denied_actions(
+        &self,
+        key: &DocumentKey,
+        actions: &[Action],
+    ) -> Result<Vec<(usize, String)>> {
+        let key = self.host.reactor.resolve(key).await?;
+        let mut reasons = vec![None; actions.len()];
+        for (action, reason) in actions.iter().zip(&mut reasons) {
+            let target = action.write_key(&key);
+            if !self.can_change(&key.document_id, &action.kind)
+                || !self.can_change(&target.document_id, &action.kind)
+            {
+                *reason = Some("insufficient permissions".to_owned());
+            } else if action.scope == "auth" {
+                *reason = Some("only a signed action changes permissions".to_owned());
+            }
+        }
+        // Who may not even read the document learns nothing about its rules.
+        if self.can_read(&key.document_id) && self.host.reactor.config().replay.auth_enforcement {
+            let candidate =
+                |a: &Action| ActionCandidate::new(&a.scope, &a.kind, Some(a.input.clone()));
+            let candidates: Vec<_> = actions.iter().map(candidate).collect();
+            let found = self.view.evaluate_actions(&key, &candidates).await?;
+            for (found, reason) in found.evaluations.into_iter().zip(&mut reasons) {
+                if let (Evaluation::Deny { reason: why }, None) = (found, &reason) {
+                    *reason = Some(why);
+                }
+            }
+        }
+        let reasons = reasons.into_iter().enumerate();
+        Ok(reasons.filter_map(|(n, why)| Some((n, why?))).collect())
     }
 
     pub async fn evaluate(

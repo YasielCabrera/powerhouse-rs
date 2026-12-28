@@ -1,3 +1,55 @@
+/** Throws unless each action of a write was applied. Without `actions`, the
+ * write is one of the server, and its outcomes name them. */
+function assertActionsApplied(job, actions) {
+  const outcomes = job.result?.actions ?? [];
+  const byId = new Map(outcomes.map((outcome) => [outcome.actionId, outcome]));
+  const expected =
+    actions?.map(({ id, type }, index) => ({
+      label: type,
+      // The server gives an action without an ID one.
+      outcome: id === undefined ? outcomes[index] : byId.get(id),
+    })) ?? outcomes.map((outcome) => ({ label: outcome.actionId, outcome }));
+  const failed = [];
+  const rejected = [];
+  for (const { label, outcome } of expected) {
+    if (!outcome) failed.push(`Action ${label} produced no operation`);
+    else if (outcome.kind === "reducer-error")
+      failed.push(`Action ${label} failed: ${outcome.message}`);
+    else if (outcome.kind === "denied")
+      failed.push(`Action ${label} was denied: ${outcome.reason}`);
+    else continue;
+    if (outcome) rejected.push(outcome);
+  }
+  if (failed.length)
+    throw Object.assign(new Error(failed.join("; ")), {
+      name: "ReactorActionsFailedError",
+      rejected,
+    });
+}
+/** The writes that answer when each action is applied. */
+function pieceWrites() {
+  const landed = async (commit, actions) => {
+    const written = await commit;
+    const { job } = await written.readable;
+    assertActionsApplied(job, actions);
+    return { job, document: written.document };
+  };
+  const read = async (commit, actions) =>
+    (await landed(commit, actions)).document();
+  return {
+    create: (...args) => read(write.create(...args)),
+    createEmpty: (...args) => read(write.createEmpty(...args)),
+    execute: (id, branch, actions) =>
+      read(write.execute(id, branch, actions), actions),
+    executeAsync: async (id, branch, actions) =>
+      (await landed(write.execute(id, branch, actions), actions)).job,
+    deleteDocument: async (...args) => {
+      await landed(write.deleteDocument(...args));
+    },
+    addFile: (...args) => read(write.drives.addFile(...args)),
+    addFolder: (...args) => read(write.drives.addFolder(...args)),
+  };
+}
 function pieceClient(writable) {
   const facade = fullClient();
   const client = {
@@ -19,15 +71,10 @@ function pieceClient(writable) {
   ])
     client[key] = facade[key];
   if (writable) {
-    for (const key of [
-      "newDocument",
-      "create",
-      "createEmpty",
-      "execute",
-      "executeAsync",
-      "deleteDocument",
-    ])
-      client[key] = facade[key];
+    client.newDocument = facade.newDocument;
+    const { addFile, addFolder, ...writes } = pieceWrites();
+    Object.assign(client, writes);
+    Object.assign(client.drives, { addFile, addFolder });
     const { create, createEmpty, execute, deleteDocument, drives } = write;
     client.write = Object.freeze({
       create,
@@ -39,8 +86,6 @@ function pieceClient(writable) {
         addFolder: drives.addFolder,
       }),
     });
-    client.drives.addFile = facade.drives.addFile;
-    client.drives.addFolder = facade.drives.addFolder;
   }
   Object.freeze(client.drives);
   return Object.freeze(client);

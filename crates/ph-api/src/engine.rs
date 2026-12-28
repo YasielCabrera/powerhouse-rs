@@ -996,6 +996,31 @@ impl std::fmt::Display for Consequence {
 }
 impl std::error::Error for Consequence {}
 
+/// The error of a job that failed, with the text that the job has.
+#[derive(Debug)]
+pub struct FailedJob {
+    pub id: String,
+    reason: String,
+}
+impl FailedJob {
+    pub fn of(id: &str, error: anyhow::Error) -> anyhow::Error {
+        let failed = Self {
+            id: id.to_owned(),
+            reason: error.to_string(),
+        };
+        match Fault::of(&error).is_some() {
+            true => error.context(failed),
+            false => failed.into(),
+        }
+    }
+}
+impl std::fmt::Display for FailedJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+impl std::error::Error for FailedJob {}
+
 /// Where a resolver error happened, in the names of the schema.
 struct Place<'a> {
     graph: &'a dyn Subgraph,
@@ -1068,6 +1093,7 @@ fn own_text(error: &anyhow::Error) -> Option<String> {
     let own = error.is::<&'static str>()
         || error.is::<String>()
         || error.is::<Consequence>()
+        || error.is::<FailedJob>()
         || error.is::<ModelUnavailable>()
         || error.is::<PolicyError>()
         || error.is::<SignatureError>()

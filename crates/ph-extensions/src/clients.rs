@@ -1,12 +1,13 @@
 use crate::{Result, Value, json};
 use anyhow::{Context, bail, ensure};
-use ph_api::RequestContext;
+use ph_api::{FailedJob, RequestContext};
 use ph_sdk::{Action, Document, DocumentKey, Filter, WriteHandle};
 use ph_wire::Fault;
 use std::{collections::BTreeSet, ops::Range};
 mod drives;
 #[cfg(test)]
 mod finding;
+pub(crate) mod pieces;
 mod writes;
 
 fn key(args: &Value) -> Result<DocumentKey> {
@@ -107,7 +108,9 @@ async fn composite(
     let mut ids = vec![];
     let mut job = Value::Null;
     for h in std::iter::once(&primary).chain(&others) {
-        h.readable().await?.ensure_success()?;
+        let done = h.wait_status(true).await?;
+        done.ensure_success()
+            .map_err(|error| FailedJob::of(&h.id, error))?;
         let current = ctx.job(&h.id).await?;
         if h.id == primary.id {
             job = ph_sdk::job_info(&current);

@@ -5,14 +5,17 @@ use super::{
     wire::{Frame, Kind, Packet, Place, Route, Wire},
     *,
 };
-use crate::calls::{Services, has_caller};
+use crate::{
+    calls::{Services, has_caller},
+    clients::pieces::ReactorError,
+};
 use ph_model_js::Secrets;
 use ph_processors::HandlerFailed;
 use ph_rt::time::Instant;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
 /// The requests of open subscriptions. The server limits the subscriptions,
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 /// and they must not take the places of other calls while they wait.
 const STREAM_METHODS: [&str; 7] = [
     "subscribe",
@@ -49,13 +52,13 @@ pub(crate) struct Connection {
     /// The operations of clients whose context its code can forget. Another
     /// process has none of them.
     operations: ph_api::Ended,
-}
-struct Reply<'a> {
-    transport: &'a Connection,
     /// The bytes that its code used after its last answer, if the place knows.
     heap: AtomicU64,
     /// How often it was given back to the pool of its piece.
     served: AtomicU32,
+}
+struct Reply<'a> {
+    transport: &'a Connection,
     id: u64,
     rx: mpsc::UnboundedReceiver<Packet>,
 }
@@ -149,11 +152,11 @@ impl Connection {
             checked: Mutex::new(None),
             ended: wire.ended.child_token(),
             operations: ph_api::Ended::default(),
+            heap: AtomicU64::new(0),
+            served: AtomicU32::new(0),
             place,
         })
     }
-            heap: AtomicU64::new(0),
-            served: AtomicU32::new(0),
 
     pub(super) fn wire(&self) -> &Wire {
         self.place.wire()
@@ -195,9 +198,6 @@ impl Connection {
     pub(crate) fn idle(&self) -> bool {
         self.alive() && self.wire().routes.lock().is_empty()
     }
-    /// End the process now. The token says when it has ended.
-    pub(crate) fn end(&self) -> CancellationToken {
-        self.wire().stop.cancel();
     /// Count a call of a piece. Returns whether another process should get the
     /// next one, as in TypeScript: this one can keep something of each call,
     /// and would end in the middle of one when its heap is full.
@@ -206,6 +206,9 @@ impl Connection {
         let heap = u64::from(options.heap_mb) << 20;
         served >= options.max_requests || self.heap.load(Ordering::Relaxed) > heap / 5 * 4
     }
+    /// End the process now. The token says when it has ended.
+    pub(crate) fn end(&self) -> CancellationToken {
+        self.wire().stop.cancel();
         self.wire().ended.clone()
     }
     /// Let the code of this part clean up. The last part ends the process.
@@ -358,6 +361,9 @@ impl Connection {
         if method.starts_with("piece.") {
             // For the author of the workflow. No client reads it.
             answer["error"] = json!(error.to_string());
+        } else if let Some(error) = error.downcast_ref::<ReactorError>() {
+            answer["error"] = json!(error.to_string());
+            answer["code"] = json!(error.name);
         } else {
             let refusal = ph_api::Refusal::of(&error);
             answer["error"] = json!(refusal.to_string());
@@ -543,15 +549,15 @@ impl Connection {
                 };
                 oversized |= !self.answer(id, call, value).await?;
             } else {
+                if let Some(heap) = result["heap"].as_u64() {
+                    self.heap.store(heap, Ordering::Relaxed);
+                }
                 if let Some(e) = result["error"].as_str() {
                     let e: String = self.secrets.redact(e).chars().take(2048).collect();
                     if oversized {
                         // Trying again would ask for the same answer.
                         return Err(HandlerFailed(e).into());
                     }
-                if let Some(heap) = result["heap"].as_u64() {
-                    self.heap.store(heap, Ordering::Relaxed);
-                }
                     if result["server"] == true {
                         return Err(anyhow::anyhow!(e));
                     }

@@ -664,6 +664,21 @@ A version without the action or trigger is skipped. `pieceVersion` must be a com
 
 Some actions have fields that depend on other fields, such as the body of an HTTP request. Put the resolved fields in the step's `propertySettings`. The engine uses them to refuse a missing required field and to open the files of a form upload. The [engine tests](../crates/ph-workflow/tests/activepieces.rs) and [server test](../crates/ph-switchboard/tests/workflow_pieces.rs) run five published packages. [Workflow limits and addresses](operations.md#workflow-limits-and-addresses) covers network access.
 
+#### Change documents from a piece
+
+A block with `requireReactor: "write"` gets `ctx.reactor` with the access of the person for whom the workflow runs. The rules and the names of the errors are those of TypeScript, so that code can compare `error.name` and a step can list a name in `retryOn`:
+
+| `error.name` | Reason |
+| --- | --- |
+| `ReactorActionsFailedError` | The document did not accept an action. The text has the type of each such action and its reason, and `error.rejected` has their outcomes |
+| `ReactorAccessDeniedError` | The person may not make this change. The text ends with the places of the actions, such as `denied action indexes: [0,2]`, which `deniedActionIndexes(error)` reads |
+| `ReactorJobFailedError` | The job failed |
+| `ReactorJobPendingError` | The job did not end in time, and can still end. The step is [`INDETERMINATE`](operations.md#settle-a-step-whose-outcome-is-unknown) |
+| `ReactorRequestClosedError` | The code used `ctx.reactor` after its step ended |
+| `DocumentModelUnavailableError` | The server does not have the model of the document |
+
+- **`execute`, `executeAsync` and the other writes of `ctx.reactor` fail if any action was not applied.** The actions before it stay. Those of `ctx.reactor.write` give the outcome of each action in `job.result.actions` instead.
+
 #### Pieces in a Worker
 
 [A server in a Worker](worker.md#pieces-of-workflows) runs a piece in an isolate and not in Node. `ph-rs package bundle` makes one file of the piece and its libraries, and its output says in `needsNode` if the file uses a part of Node that an isolate does not have. Such a piece runs only with [a companion](worker.md#code-that-needs-node). These were the ten most used pieces of npm that talk to a service, by their downloads in the 30 days before 26 December 2026. A [script](../interop/pieces.mjs) bundles each one, installs it into a Worker, and calls one action that reads from a stand-in for its service:

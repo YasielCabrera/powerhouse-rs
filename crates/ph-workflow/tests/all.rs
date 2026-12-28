@@ -20,6 +20,7 @@ mod support;
 #[path = "../../ph-store/tests/common/watched.rs"]
 mod watched;
 mod webhooks;
+mod writes;
 
 /// The program of the companion, if the tests start it. See `places`.
 #[tokio::test(flavor = "multi_thread")]
