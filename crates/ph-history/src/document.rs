@@ -420,8 +420,10 @@ impl Document {
             ("REMOVE_RELATIONSHIP", Some(index)) => {
                 Some(EdgeChange::Removed(self.relationships.remove(index)))
             }
-            // TypeScript accepts an update that arrives after the removal.
-            ("REMOVE_RELATIONSHIP" | "UPDATE_RELATIONSHIP", None) => None,
+            // TypeScript accepts an update that arrives after the removal, and
+            // keeps the metadata of a relationship that is added again.
+            ("REMOVE_RELATIONSHIP" | "UPDATE_RELATIONSHIP", None)
+            | ("ADD_RELATIONSHIP", Some(_)) => None,
             ("ADD_RELATIONSHIP", None) => {
                 let edge = Edge {
                     source_id: self.header.id.clone(),
@@ -434,7 +436,7 @@ impl Document {
                 self.relationships.push(edge.clone());
                 Some(EdgeChange::Added(edge))
             }
-            ("ADD_RELATIONSHIP" | "UPDATE_RELATIONSHIP", Some(index)) => {
+            ("UPDATE_RELATIONSHIP", Some(index)) => {
                 let edge = &mut self.relationships[index];
                 edge.metadata = metadata.clone();
                 edge.updated_at = a.timestamp_utc_ms.clone();

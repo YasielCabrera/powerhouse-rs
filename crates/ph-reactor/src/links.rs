@@ -14,7 +14,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ph_history::{EdgeChange, Link};
 use ph_store::{Commit, Entry};
-use ph_wire::DOCUMENT;
+use ph_wire::{DOCUMENT, Fault, Relationship};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,7 +35,9 @@ pub(crate) const TYPES: &str = "reactor.type";
 /// The version of the stored records, beside the replay profile. An earlier
 /// release refuses a version that it does not know.
 pub(crate) const RECORDS: &str = "records";
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
+/// The version before a relationship that is added again kept its metadata.
+const WITH_REPLACED: u32 = 6;
 /// The version before the nodes of a document-drive were apart from its state,
 /// and before an equal name kept the reason for its number. The one before it
 /// had no summaries of the documents in the index of the last changes.
@@ -399,6 +401,20 @@ impl Reactor {
             .into_iter()
             .map(|row| Ok(serde_json::from_value::<Incoming>(row.value)?.edge));
         edges.filter_map(Result::transpose).collect()
+    }
+    /// Refuse the update of a relationship that is not there. Its operation
+    /// would change nothing, and TypeScript refuses it before it writes.
+    pub async fn require_relationship(&self, edge: &Relationship) -> Result<()> {
+        let key = incoming_key(&edge.source, &edge.target, &edge.kind);
+        let (_, found) = self.record::<Incoming>(INCOMING, &key).await?;
+        ensure!(
+            found.is_some_and(|link| link.edge.is_some()),
+            Fault::RELATIONSHIP_NOT_FOUND.because(format!(
+                "No {} relationship from {} to {}. Add it first",
+                edge.kind, edge.source.document_id, edge.target
+            ))
+        );
+        Ok(())
     }
     /// The ones among these added relationships that are still there, as they
     /// are now. A relationship that ended and started again has two entries.
@@ -844,7 +860,7 @@ impl Reactor {
         let _only = self.0.upgrading.lock().await;
         loop {
             let (revision, version) = self.record::<u32>(SETTINGS, RECORDS).await?;
-            if let Some(old @ (WITH_LINKS..=WITH_SUMMARIES)) = version {
+            if let Some(old @ (WITH_LINKS..=WITH_REPLACED)) = version {
                 // First the version, so that an earlier release never reads a
                 // group whose record is gone, and never decides again.
                 let mut batch = Commit::default();
@@ -860,7 +876,10 @@ impl Reactor {
                 if old < WITH_SUMMARIES {
                     self.begin_pages(&mut batch);
                 }
-                self.begin_nodes(&mut batch);
+                if old < WITH_REPLACED {
+                    self.begin_nodes(&mut batch);
+                }
+                self.begin_repeated(&mut batch);
                 match self.store().commit(batch).await {
                     Err(e) if e.is_conflict() => continue,
                     result => result?,
@@ -876,6 +895,8 @@ impl Reactor {
                 self.decide_upgrades().await?;
                 Box::pin(self.separate_nodes()).await?;
                 Box::pin(self.prepare_pages()).await?;
+                // Last, because a replay changes the nodes and the pages.
+                self.repeat_links().await?;
                 self.0.records_checked.store(true, Ordering::Release);
                 return Ok(());
             }

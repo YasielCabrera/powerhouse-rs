@@ -107,6 +107,7 @@ impl ToolError {
                     Fault::DOCUMENT_NOT_FOUND,
                     Fault::DOCUMENT_PURGED,
                     Fault::MODEL_UNAVAILABLE,
+                    Fault::RELATIONSHIP_NOT_FOUND,
                 ]) {
                     Code::NotFound
                 } else if is(&[

@@ -198,6 +198,9 @@ impl Service {
                 if name != "removeRelationship" && !a[3].is_null() {
                     edge = edge.metadata(a[3].clone());
                 }
+                if name == "updateRelationship" {
+                    r.require_relationship(&edge).await?;
+                }
                 let op = edge.action(match name {
                     "addRelationship" => "ADD_RELATIONSHIP",
                     "updateRelationship" => "UPDATE_RELATIONSHIP",

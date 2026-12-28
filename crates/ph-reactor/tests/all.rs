@@ -23,6 +23,7 @@ mod receipts;
 mod recent;
 mod recovery;
 mod refused;
+mod repeated;
 mod retries;
 mod scheduler;
 mod signatures;

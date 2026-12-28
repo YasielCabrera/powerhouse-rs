@@ -316,9 +316,14 @@ impl RequestContext {
         let target = self.outline(target).await?;
         let mut edge = Relationship::new(&source.key(), &target.header.id, kind);
         edge.metadata = metadata;
-        let h = self
-            .submit(&source.key(), vec![edge.action(mutation)])
-            .await?;
+        let action = edge.action(mutation);
+        if mutation == "UPDATE_RELATIONSHIP" {
+            // Who may not write learns nothing else.
+            self.admission(&source.key(), std::slice::from_ref(&action))
+                .await?;
+            self.host.reactor.require_relationship(&edge).await?;
+        }
+        let h = self.submit(&source.key(), vec![action]).await?;
         h.readable().await?.ensure_applied()?;
         Ok(h)
     }
