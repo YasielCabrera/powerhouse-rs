@@ -1,11 +1,18 @@
 //! An app of a person takes the erasures of its servers.
 use anyhow::Result;
-use ph_reactor::{Admission, Reactor, Subject};
+use ph_identity::IdentityError;
+use ph_reactor::{Admission, Config, PURGE_ACTION, Reactor, Subject};
 use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Propagation};
 use ph_sync::{Access, Envelope, Remote, Role, Row, SyncManager};
 use ph_wire::{Coordinates, DOCUMENT, MAIN};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 const LIMIT: Duration = Duration::from_secs(6);
 
@@ -236,19 +243,44 @@ async fn a_host_that_asks_for_accounts_refuses_a_key_without_one() -> Result<()>
     let peer = hub.peer(Subject::default());
     let drive = server.create_named(ph_examples::DRIVE, "Team").await?.key();
     let gone = sprint(&server, &drive, "Gone").await?;
-    let trust = |action: &Action| {
-        anyhow::ensure!(action.kind != ph_reactor::PURGE_ACTION, "no account");
-        Ok(None::<String>)
+    let away = Arc::new(AtomicBool::new(true));
+    let is_away = away.clone();
+    let trust = move |action: &Action| {
+        if action.kind != PURGE_ACTION {
+            return Ok(None::<String>);
+        }
+        Err(match is_away.load(Ordering::SeqCst) {
+            true => IdentityError::Unavailable.into(),
+            false => IdentityError::NotAdmitted.into(),
+        })
+    };
+    let config = Config {
+        trust_retry: Duration::ZERO,
+        ..Default::default()
     };
     let reactor = Reactor::builder(ph_examples::registry()?)
         .trust(Arc::new(trust))
+        .config(config)
         .build()?;
     let client = Client::new(reactor.clone());
     let sync = SyncManager::new(reactor).follow_erasures();
     let remote = Remote::drive("team", &drive.document_id);
     sync.sync(&remote, &peer, LIMIT).await?;
     erase(&server, &gone).await?;
-    assert_eq!(sync.sync(&remote, &peer, LIMIT).await?.rejected, 1);
+    // Without an answer about the key, the same erasure comes again.
+    let error = sync.sync(&remote, &peer, LIMIT).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("TRUST_UNAVAILABLE"),
+        "{error:#}"
+    );
+    let state = sync.load(Role::Request, "team").await?;
+    assert_eq!(state.dead_letters, []);
+    away.store(false, Ordering::SeqCst);
+    // The page is here already, so this exchange receives nothing.
+    sync.sync(&remote, &peer, LIMIT).await?;
+    assert_eq!(sync.sync(&remote, &peer, LIMIT).await?.received, 0);
+    let state = sync.load(Role::Request, "team").await?;
+    assert_eq!(state.dead_letters[0].error_type, "MARKER_REFUSED");
     assert!(!is_erased(&client, &gone).await?);
     assert!(rows(&client, &gone).await? > 0);
     Ok(())
