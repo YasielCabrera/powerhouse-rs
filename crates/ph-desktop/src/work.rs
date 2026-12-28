@@ -189,7 +189,8 @@ pub(crate) async fn place(
     drive: &DocumentKey,
     folder: Option<String>,
 ) -> Result<()> {
-    client.read().get(drive).await?.with_context(|| {
+    let found = client.read().outline(drive, false).await?;
+    found.with_context(|| {
         let name = &document.header.name;
         format!("The drive was deleted, so {name} is only in the list of all documents")
     })?;
@@ -217,7 +218,7 @@ async fn import(
         format!("{name} is not one document. Drop an archive with folders on an open drive")
     })?;
     if let Some(drive) = &place.drive {
-        let found = client.read().get(drive).await?;
+        let found = client.read().outline(drive, false).await?;
         found.context("The drive was deleted, so the import stopped")?;
     }
     crate::uploads::check_version(&archive, &client.reactor().registry())?;
