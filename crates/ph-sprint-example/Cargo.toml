@@ -14,6 +14,11 @@ path = "examples/board.rs"
 crate-type = ["cdylib"]
 
 [[example]]
+name = "decimals_model"
+path = "examples/decimals.rs"
+crate-type = ["cdylib"]
+
+[[example]]
 name = "options_model"
 path = "examples/options.rs"
 crate-type = ["cdylib"]
