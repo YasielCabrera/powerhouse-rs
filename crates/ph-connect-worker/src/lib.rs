@@ -31,6 +31,7 @@ pub struct Service {
     ports: Mutex<BTreeMap<String, ph_sync::LocalChannel>>,
     pages: Mutex<BTreeMap<String, Page>>,
     exchanges: sync::Exchanges,
+    retractions: write::Retractions,
 }
 struct Page {
     method: String,
@@ -102,6 +103,7 @@ impl Service {
             ports: Default::default(),
             pages: Default::default(),
             exchanges: Default::default(),
+            retractions: Default::default(),
         }
     }
     pub fn models(&self) -> Value {
