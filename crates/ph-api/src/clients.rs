@@ -10,8 +10,9 @@ impl RequestContext {
     /// against current read permissions before delivering the envelope.
     pub async fn may_deliver(&self, row: &ph_reactor::Row) -> Result<bool> {
         self.valid()?;
-        let scopes = self.view.access(&row.context.key()).await?;
-        Ok(ph_reactor::may_send(&scopes, &row.operation))
+        let scopes = self.view.access(&row.context.key()).await;
+        let scopes = ph_reactor::unless_closed(scopes)?;
+        Ok(scopes.is_some_and(|scopes| ph_reactor::may_send(&scopes, &row.operation)))
     }
     pub async fn processor_document(
         &self,

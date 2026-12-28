@@ -1023,7 +1023,7 @@ The command converts the old records, deletes expired receipts, removes the empt
 
 Names and addresses lose the whitespace around them, and addresses are equal without regard to capital letters. A refused operation stays in the history with its error and changes nothing.
 
-- The first start replays each group in a small commit of its own, also in the browser and in a Worker. After a stop, the next start goes on. **A group that cannot be replayed has no members until it is repaired**, for example because one of its operations is damaged. The server starts, and the log says `this group has no members until it can be replayed`. Reads and edits of the documents that name the group fail with `cannot be replayed`. `ph-rs doctor` names the problem. After the repair, the next start replays the group.
+- The first start replays each group in a small commit of its own, also in the browser and in a Worker. After a stop, the next start goes on. **A group that cannot be replayed has no members until it is repaired**, for example because one of its operations is damaged. The server starts, and the log says `this group has no members until it can be replayed`. It tries the group again in the background. [Open a group again](#open-a-group-again) says what happens meanwhile and what to do if it stays closed.
 - If the members of a group change by this, the server also checks the documents that name the group, as after any other [change of a group](#change-a-group).
 - The signed operations stay as they are, with the state hashes that the earlier version stored, and `ph-rs document history` still shows them without an error. `ph-rs doctor`, `ph-rs document import` and `ph-rs hypercore import` accept such a hash after they replayed the group with the earlier model too. The last one also accepts the earlier decisions in a document that names such a group.
 - A store that moved to another server before this version takes no change. Its groups keep their earlier members, and `ph-rs doctor` checks them with the earlier model.
@@ -1558,7 +1558,7 @@ query { disclose(identifier: "0x…") { documents { documentId role } boundSyncR
 
 ### Erase documents
 
-`requestErasure` at `/graphql/privacy` removes deleted documents with their history, and needs an administrator and the `privacy` settings. Delete a document first, or the answer is an error. `erasurePlan` shows what a request would remove, for a drive also the documents that only this drive has.
+`requestErasure` at `/graphql/privacy` removes deleted documents with their history, and needs an administrator and the `privacy` settings. Delete a document first, or the answer is an error. Only a [group that cannot be replayed](#open-a-group-again) needs no deletion. `erasurePlan` shows what a request would remove, for a drive also the documents that only this drive has.
 
 ```graphql
 mutation { requestErasure(ids: ["<id>"]) { requestId status } }
@@ -1597,13 +1597,13 @@ query { erasureRequest(requestId: "<id>") { status items { documentId status las
 - **A document is `failed`** when its purge is not possible now. Its request is `failed` too. Remove the cause, and the next attempt succeeds and opens the request again. To erase a document with `PurgeTooLargeError`, raise `privacy.maxPurgeOperations`, or send a new request with `allowLarge`. The earlier request then finishes too.
 - **A drive waits for the documents in it, and a group for the documents that use it.** This includes a document that failed. Peers learn through the channels of the drive that its documents are gone, and an erased drive has no channels.
 
-Requests that failed before this version are also tried again after the upgrade. To keep such a document, do not delete it, because only deleted documents are erased.
+Requests that failed before this version are also tried again after the upgrade. To keep such a document, do not delete it, because a request takes only deleted documents and groups that cannot be replayed.
 
 One host at a time does this work. It renews its lease during a long purge, and the others wait.
 
 ### Repair one document of a channel
 
-A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, it is also tried again with each new operation. A new document that failed with `StoreFullError` waits until the [database has room](worker.md#a-database-that-is-nearly-full).
+A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, or for a [closed group](#open-a-group-again), it is also tried again with each new operation. A new document that failed with `StoreFullError` waits until the [database has room](worker.md#a-database-that-is-nearly-full).
 
 An operation whose signature does not verify is dropped, and the other operations of the page are applied. Its dead letter has the type `SIGNATURE_INVALID` and names the document, the scope and the operation. Only the peer that received the operation has this report. The report stays until the valid operation arrives or someone clears it. When the message has the code `SIGNER_UNAUTHORIZED`, the operations were not dropped. The signature is valid, but the server does not trust the signer, so the document waits as described above.
 
@@ -2780,7 +2780,7 @@ Error: found 2 problems:
 ```
 
 * **The head, the read view, a keyframe, a link or an index differs from the replay.** The operations are sound. Run `ph-rs rebuild` and check again.
-* **An operation is missing or its signature is wrong.** The document cannot be replayed. Restore a backup of the store.
+* **An operation is missing or its signature is wrong.** The document cannot be replayed. Restore a backup of the store. For a group, see [Open a group again](#open-a-group-again).
 * **The saved hash of an operation is wrong.** The replay does not use this hash, so the document is correct. The same line appears for one more cause: the reducer of an application changed without a new version of its model. A restore and an import accept such a store and only log the hash.
 
 The command compares the operations that count now. It does not compare the hash of a row that a later reorder replaced. A late operation in another scope can change the state behind rows that are stored already. These rows keep the hash of the time when they were written, and the command takes that into account. A later change of a group can decide again about earlier operations of a document. The command does not compare the hashes after such an operation. It also leaves out the hashes that [the new decision about an upgrade](#storage-growth-and-cleanup) replaced.
@@ -2788,6 +2788,23 @@ The command compares the operations that count now. It does not compare the hash
 A line that starts with `Note:` is not a failure either. It names a document that still waits for a check after [a change of a group](#change-a-group). The next start does this check.
 
 A line that starts with `Warning:` is not a failure. The saved hash differs, but an earlier version of the reducer could have written it, for example before a `rebuild`, or in a document-drive of an early build.
+
+### Open a group again
+
+After an upgrade, the server can have a group that it cannot replay, because the store does not answer or a row is damaged. Nobody knows the members of such a group, so it is closed:
+
+- A direct read or an edit of a document that names the group fails with `GroupClosedError`. Lists leave the document out, and so does the sync with other servers. All other documents work.
+- A read of the group itself still shows the members of the earlier version, without a sign. They have no rights. The log and `ph-rs doctor` name the group.
+- Received operations of a document that names the group wait in a [dead letter](#repair-one-document-of-a-channel).
+
+What to do, in this order:
+
+1. **Wait a few minutes.** The server tries the group again by itself, at first after less than a second, and then at most once a minute. In a Worker, the pause between two attempts grows up to one hour. When the replay works, the log says `the group has its members again`. The documents are then in the lists again, and sync sends all of their operations.
+2. **Run `ph-rs doctor`** if the group stays closed. It names the operation that is damaged or missing.
+3. **Restore a backup of the store** from before the damage. The next start replays the group.
+4. **If there is no such backup, erase the group.** An administrator of the server does this with [`requestErasure`](#erase-documents). The group needs no deletion first, and documents can still name it. This also erases the group on the servers that follow this one and trust its key for erasures.
+
+After an erasure, the documents that name the group take edits again, and their other permissions count as before. Nobody has a right from the erased group, and its rules that deny something have no effect. Edits that only the group allowed no longer count. Create a new group, add its members, and change the permissions of these documents to the new group.
 
 ### Clean up keyframes
 

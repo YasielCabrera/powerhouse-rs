@@ -36,6 +36,7 @@ faults! {
     ERASURE_REQUEST_NOT_FOUND = "ErasureRequestNotFoundError",
     EXCESSIVE_RESHUFFLE = "ExcessiveReshuffleError",
     FORBIDDEN = "FORBIDDEN",
+    GROUP_CLOSED = "GroupClosedError",
     GROUP_IN_USE = "GroupInUseError",
     INTERNAL = "INTERNAL_SERVER_ERROR",
     INVALID_OPERATION_TIMESTAMP = "InvalidOperationTimestampError",

@@ -3,10 +3,12 @@
 use crate::watched::Watched;
 use anyhow::{Context, Result};
 use ph_model::{Model, Registry};
-use ph_reactor::{Action, Config, Creation, DocumentKey, MemoryStore, Reactor, Store};
+use ph_reactor::{
+    Action, Config, Creation, DocumentKey, Filter, MemoryStore, Reactor, Store, Subject,
+};
 use ph_signing::{Identity, User};
 use ph_store::{Commit, Moved, Snapshot};
-use ph_wire::{AUTH, GLOBAL, Operation, millis_iso, parse_millis, timestamp};
+use ph_wire::{AUTH, Fault, GLOBAL, Operation, millis_iso, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering::SeqCst};
@@ -238,16 +240,21 @@ async fn an_earlier_store_gets_the_rules_and_their_decisions() -> Result<()> {
 
 /// The first group of the earlier store, with an event that some reads miss.
 fn damaged(failures: usize) -> Result<(Earlier, Arc<Watched>)> {
+    damaged_for_one(failures).map(|(earlier, store, _)| (earlier, store))
+}
+/// Also the same store without the damage, as another server sees it.
+fn damaged_for_one(failures: usize) -> Result<(Earlier, Arc<Watched>, Arc<MemoryStore>)> {
     let earlier: Earlier = serde_json::from_str(WITHOUT_RULES)?;
     let id = &earlier.keys[0].document_id;
     let of_group = |event: &&ph_store::Event| event.stream.document_id == *id;
     let last = earlier.store.events.iter().rfind(of_group);
     let last = last.context("no event")?.ordinal;
     let image = earlier.store.clone();
-    let store = Watched::new(Arc::new(MemoryStore::resume(image)?));
+    let sound = Arc::new(MemoryStore::resume(image)?);
+    let store = Watched::new(sound.clone());
     store.failures.store(failures, SeqCst);
     store.unreadable.store(last, SeqCst);
-    Ok((earlier, store))
+    Ok((earlier, store, sound))
 }
 
 #[tokio::test]
@@ -293,15 +300,57 @@ async fn a_group_without_a_replay_has_no_members() -> Result<()> {
             check.problems
         );
     }
-    // After a repair, the next start replays the group.
-    store.unreadable.store(0, SeqCst);
-    let r = open(store)?;
-    r.recover().await?;
+    // A list leaves out only the document that names the group.
+    let r = open(store.clone())?;
+    let free = r.create(ph_examples::SPRINT, Creation::default()).await?;
+    let free = free.document().await?.key();
+    let view = r.view(Subject::default());
+    let sprints = Filter {
+        document_type: Some(ph_examples::SPRINT.into()),
+        ..Filter::default()
+    };
+    let listed = async || {
+        let found = view.find(&sprints).await?;
+        let mut found: Vec<_> = found.iter().map(ph_reactor::Document::key).collect();
+        found.sort();
+        anyhow::Ok(found)
+    };
+    assert_eq!(listed().await?, std::slice::from_ref(&free));
+    let error = view.require(document).await.unwrap_err();
+    assert!(Fault::GROUP_CLOSED.caused(&error), "{error:#}");
     r.refresh_groups().await?;
+    assert!(r.is_closed_group(&group.document_id).await?);
+
+    // The background work opens the group again without a start.
+    store.unreadable.store(0, SeqCst);
+    r.refresh_groups().await?;
+    assert!(!r.is_closed_group(&group.document_id).await?);
+    let mut both = [free, document.clone()];
+    both.sort();
+    assert_eq!(listed().await?, both);
     let state = r.local().unrestricted().require(document).await?.state;
     let groups = r.groups(&state).await?;
     assert_eq!(groups[&group.document_id]["members"], json!(["0xCd"]));
     r.check().await?.passed()
+}
+
+/// Two servers share the store. Only the first one cannot read the group.
+#[tokio::test]
+async fn a_group_that_another_server_replayed_stays_open() -> Result<()> {
+    let (earlier, store, sound) = damaged_for_one(usize::MAX)?;
+    let group = &earlier.keys[0].document_id;
+    let (r, other) = (open(store)?, open(sound)?);
+    // The first server still waits for its store when the other one is done.
+    let (first, second) = tokio::join!(r.recover(), async {
+        ph_rt::time::sleep(std::time::Duration::from_millis(100)).await;
+        other.recover().await
+    });
+    first.and(second)?;
+    assert!(!r.is_closed_group(group).await?);
+    let state = r.local().unrestricted().require(&earlier.keys[2]).await?;
+    let groups = r.groups(&state.state).await?;
+    assert_eq!(groups[group]["members"], json!(["0xCd"]));
+    Ok(())
 }
 
 /// The import of a log compares each operation with the one of the source.

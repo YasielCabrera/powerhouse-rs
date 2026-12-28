@@ -9,7 +9,10 @@ use ph_store::{Commit, StoreError, Stream};
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, MAIN};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::Ordering::Relaxed,
+};
 
 /// The upgraded documents. An earlier version used the revisions of an upgrade
 /// for the order of the permissions. Now, as in TypeScript, they only select the
@@ -23,6 +26,9 @@ const RULES: &str = "group-rules";
 /// How often a replay is tried again after an error of the store. A row that is
 /// damaged fails each time, with an error like the one of a lost connection.
 const TRIES: u32 = 4;
+/// All documents of one start wait so many milliseconds together. A closed group
+/// is tried again in the background, and the others at the next start.
+const PATIENCE: u32 = 10_000;
 
 /// How far the documents of an earlier version are decided again. The record
 /// stays, because the check of a store must know which rows came before it.
@@ -209,7 +215,7 @@ impl Reactor {
     /// Without a replay, the document keeps its result. No later operation
     /// continues from it, so a write decides about the complete history. Only a
     /// group does not keep its members, because the rules can take the rights of
-    /// one of them away.
+    /// one of them away. It stays closed, see `is_closed_group`.
     async fn decide_upgraded(
         &self,
         setting: &str,
@@ -228,8 +234,9 @@ impl Reactor {
                 Err(e) if conflict(&e) => continue,
                 // A model on another computer can stay away for a long time.
                 Err(e) if is_passing(&e) && !is_away(&e) => {
-                    if tries < TRIES {
-                        wait(50 << tries).await;
+                    let pause = 50 << tries;
+                    if tries < TRIES && self.0.upgrade_waits.fetch_add(pause, Relaxed) < PATIENCE {
+                        wait(pause).await;
                         tries += 1;
                         continue;
                     }
@@ -245,9 +252,12 @@ impl Reactor {
                 return Ok(());
             };
             let mut batch = Commit::default();
-            if setting == RULES && key.branch == MAIN {
+            let closed = setting == RULES && key.branch == MAIN;
+            if closed {
+                if !self.try_group_again(&key.document_id, &mut batch).await? {
+                    return Ok(());
+                }
                 tracing::error!(document = %name, "this group has no members until it can be replayed: {error:#}");
-                self.close_members(&key.document_id, &mut batch).await?;
             } else {
                 tracing::warn!(document = %name, "a document of an earlier version keeps its stored result until it can be replayed: {error:#}");
             }
@@ -266,8 +276,25 @@ impl Reactor {
                     result => result?,
                 };
             }
-            left.insert(name);
+            if !closed {
+                left.insert(name);
+            }
             return Ok(());
+        }
+    }
+    /// Replay a closed group. False if that is still not possible.
+    pub(crate) async fn open_group(&self, group: &str) -> Result<bool> {
+        let this = Self(self.0.clone(), self.1.clone(), State::Converting, None);
+        let done = this.decide_task(DocumentKey::main(group)).await;
+        match self.readable(done).await? {
+            Ok(()) => {
+                tracing::info!(group, "the group has its members again");
+                Ok(true)
+            }
+            Err(error) => {
+                tracing::debug!(group, "the group stays closed: {error:#}");
+                Ok(false)
+            }
         }
     }
     /// A named type, because a replay also asks for the version of the store.

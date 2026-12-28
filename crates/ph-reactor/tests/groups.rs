@@ -880,7 +880,10 @@ async fn an_unreadable_member_list_is_not_an_empty_group() -> Result<()> {
     };
     let edit = lab.fold(1)?;
     let refused = lab.send(&key, vec![edit.clone()]).await.unwrap_err();
-    assert!(refused.to_string().contains("cannot be read"), "{refused}");
+    assert!(
+        refused.to_string().contains("cannot be replayed"),
+        "{refused}"
+    );
     lab.r.rebuild(&group).await?;
     lab.send(&key, vec![edit]).await?;
     assert_eq!(lab.denied(&key).await?, 0);
