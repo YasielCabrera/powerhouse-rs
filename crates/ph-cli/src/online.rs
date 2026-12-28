@@ -80,6 +80,7 @@ impl Server {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
+            .pool_idle_timeout(ph_http::IDLE)
             .redirect(reqwest::redirect::Policy::none());
         // A proxy from the environment would get the token in plain text.
         Ok(match ph_sync_graphql::is_loopback(&self.base) {

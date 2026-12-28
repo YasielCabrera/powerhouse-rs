@@ -88,6 +88,7 @@ impl Client {
             .user_agent(concat!("powerhouse-rs/", env!("CARGO_PKG_VERSION")))
             .redirect(redirect::Policy::none())
             .timeout(Duration::from_secs(60))
+            .pool_idle_timeout(ph_http::IDLE)
             .build()?;
         Ok(Self {
             base,
