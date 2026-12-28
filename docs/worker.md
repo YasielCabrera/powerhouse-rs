@@ -654,7 +654,7 @@ A sign-in with OAuth ends at `/workflows/oauth/callback` of `server.publicUrl`. 
 "workflowOauth": { "apps": [{ "id": "mail", "clients": { "web": "MAIL_CLIENT" } }], "connections": [] }
 ```
 
-`ph-rs cloud deploy` tells when the secret is missing. The tokens are encrypted in the database.
+`ph-rs cloud deploy` tells when the secret is missing. The server then starts without this client, and a sign-in with it fails with the reason. The tokens are encrypted in the database.
 
 ## Install a package
 
