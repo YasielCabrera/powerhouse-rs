@@ -239,6 +239,7 @@ impl Remote {
             Options::new(&meta.file_name, &meta.mime_type).hash_first(hash, meta.size_bytes);
         opts.extension = meta.extension;
         opts.document_id = Some(document_id.to_owned());
+        let opts = opts.mended();
         let created = &meta.created_at_utc;
         if meta.size_bytes > LARGE {
             let direct = match self.bucket_file(document_id, hash, meta.size_bytes).await {
@@ -314,6 +315,7 @@ impl Remote {
         let mut options = Options::new(&h.file_name, &h.mime_type).hash_first(hash, h.size_bytes);
         options.extension = h.extension;
         options.document_id = document_id.map(str::to_owned);
+        let options = options.mended();
         let root = self.base.join("attachments/reservations")?;
         let mut body = serde_json::to_value(&options)?;
         body.as_object_mut()

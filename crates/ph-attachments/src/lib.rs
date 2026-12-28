@@ -186,7 +186,7 @@ impl Service {
     async fn reserve_inner(
         &self,
         user: &Subject,
-        options: Options,
+        mut options: Options,
         disclose: bool,
         direct: bool,
         drive: Option<String>,

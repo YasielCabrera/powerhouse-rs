@@ -50,8 +50,12 @@ impl Service {
                 );
                 let mut options = Options::new(&header.file_name, &header.mime_type)
                     .hash_first(&header.hash, header.size_bytes);
-                options.extension = header.extension.clone();
+                options.extension = header.extension.take();
+                let mut options = options.mended();
                 options.validate()?;
+                header.file_name = options.file_name;
+                header.mime_type = options.mime_type;
+                header.extension = options.extension;
                 parse_millis(&header.created_at_utc)?;
                 header.last_accessed_at_utc = time;
                 header.expires_at_utc = None;
@@ -100,7 +104,7 @@ impl Service {
                 requested = Some(digest);
             }
             "reserve" => {
-                let opts: Options = serde_json::from_value(args.clone())?;
+                let mut opts: Options = serde_json::from_value(args.clone())?;
                 opts.validate()?;
                 ensure!(
                     opts.size_bytes

@@ -302,16 +302,7 @@ async fn reserve(
         // The body is too large, or it did not arrive.
         Err(other) => return Ok(other.into_response()),
     };
-    match &mut opts.client_hash {
-        Some(claim) => claim.make_ascii_lowercase(),
-        // A size alone announces nothing.
-        None => opts.size_bytes = None,
-    }
     opts.validate().map_err(|_| Error::Invalid(BODY))?;
-    let unnamed = |end: &String| end.is_empty() || end.contains(['/', '\\']);
-    if opts.extension.as_ref().is_some_and(unnamed) {
-        return Err(Error::Invalid(BODY).into());
-    }
     // The host in front can remember an earlier object of the document.
     let drive = headers.get("drive-id").and_then(|id| id.to_str().ok());
     let document = opts.document_id.as_deref().or(drive);
