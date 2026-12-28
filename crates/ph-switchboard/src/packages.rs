@@ -127,6 +127,8 @@ struct State {
     active: Mutex<BTreeMap<String, Running>>,
     /// The packages whose code starts after the server.
     waiting: Mutex<Vec<Arc<VerifiedPackage>>>,
+    /// Those whose code did not start, and the host tries it again.
+    retried: Mutex<BTreeSet<String>>,
     permanent: OnceLock<BTreeSet<String>>,
     manager: PackageManager,
     approvals: Approvals,
@@ -165,6 +167,7 @@ impl Packages {
             reactor: runtime.reactor().clone(),
             active: Default::default(),
             waiting: Default::default(),
+            retried: Default::default(),
             permanent: Default::default(),
             timeout: config.drain(),
             models: config.server.model_graphs,
@@ -218,6 +221,33 @@ impl Packages {
             }
         }
         Ok(None)
+    }
+    /// A package that does not run, so nobody can ask it for its tables. True if
+    /// it can start without an operator.
+    pub fn unknown_tables(&self) -> Option<(String, bool)> {
+        let omitted = &self.0.host.omitted;
+        // These come first. A package that leaves the lists after this is in the
+        // middle of a change, or it runs already.
+        let mut later = self.retried().clone();
+        later.extend(omitted.waiting());
+        let changes = self.0.changes.try_lock().is_err();
+        // Their files cannot be read, so they can have everything.
+        let unread = omitted.list().into_iter();
+        let unread = unread.filter(|omission| omission.part == "package");
+        let unread = unread.map(|omission| omission.package);
+        let packages = self.manager().packages();
+        let active = self.active();
+        let stopped = packages.iter().filter(|package| {
+            let mut parts = package.extensions.iter();
+            self.0.provision.hosted()
+                && package.has(TABLES_LIBRARY)
+                && parts.any(|part| part.kind == "processor")
+                && !active.get(&package.name).is_some_and(|p| p.has_tables)
+        });
+        let stopped = stopped.map(|package| package.name.clone());
+        let name = unread.chain(stopped).next()?;
+        let starts = changes || later.contains(&name);
+        Some((name, starts))
     }
     pub fn runners(&self) -> Vec<Runner> {
         self.active()
@@ -365,6 +395,7 @@ impl Packages {
                 Started::Fails(error) => {
                     if error.is::<TriesLater>() {
                         self.waiting().push(p.clone());
+                        self.retried().insert(p.name.clone());
                     }
                     Err(error)
                 }
@@ -412,6 +443,9 @@ impl Packages {
     }
     fn waiting(&self) -> std::sync::MutexGuard<'_, Vec<Arc<VerifiedPackage>>> {
         self.0.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn retried(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.0.retried.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// The work that starts the packages of [`Packages::restore`] which wait.
     pub fn late(&self) -> Result<Vec<Arc<dyn Task>>> {
@@ -656,6 +690,11 @@ impl Packages {
     /// The code of this package did not start.
     fn set_aside(&self, package: &VerifiedPackage, error: anyhow::Error) {
         self.0.host.omitted.forget(&package.name);
+        if error.is::<TriesLater>() {
+            self.retried().insert(package.name.clone());
+        } else {
+            self.retried().remove(&package.name);
+        }
         // It cannot fail, because the server runs.
         let _ = self.0.failures.running().set_aside(&package.name, error);
         if let Some(pieces) = &self.0.provision.pieces {

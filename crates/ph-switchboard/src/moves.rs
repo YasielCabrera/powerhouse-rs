@@ -687,9 +687,21 @@ impl Moves {
             json!(documents).to_string().len() < LIST,
             refused("The drive has too many documents for a move.")
         );
-        if self.0.objects.is_home()
-            && let Some(package) = self.0.packages.tables_of_drive(drive).await?
-        {
+        if !self.0.objects.is_home() {
+            return Ok(documents);
+        }
+        // First, because a package can start during the next question.
+        if let Some((package, starts)) = self.0.packages.unknown_tables() {
+            let package = format!("The package {package} can have tables about this drive");
+            if starts {
+                let reason = format!("{package}, and it has not started yet. Try again later.");
+                return Err(Fault::SERVER_BUSY.because(reason).into());
+            }
+            return Err(refused(format!(
+                "{package}, but it does not run now. Move the drive when it runs again, or uninstall the package first."
+            )));
+        }
+        if let Some(package) = self.0.packages.tables_of_drive(drive).await? {
             return Err(refused(format!(
                 "The package {package} keeps tables about this drive, and only the first object has tables. The drive has to stay there."
             )));

@@ -393,6 +393,7 @@ The number is the one from `/objects/2`, and the first object is 1. The answer c
 - a drive that the settings name in `node.drives`, or that this server gets from another server
 - a drive with operations of a peer that wait for a decision of the operator
 - a drive for which a processor failed, or for which a package keeps [tables](#tables-of-packages) in the first object
+- a drive of the first object, while a package that can have tables does not run there. The error names the package. If the server still starts it, the error has the code `SERVER_BUSY`, so send the same request again later. Otherwise repair the package or uninstall it
 - a drive with so many documents that the list of their IDs is larger than 1 MB, so about 12,000
 
 These parts do not work with several objects:
