@@ -1,6 +1,7 @@
 // The rules of the TypeScript workflow engine: conditions, assertions, dates,
 // inputs of a manual trigger, what a step can read of the steps before it, the
-// time limit of a run, and when a trigger keeps its position.
+// time limit of a run, the way into the body of a loop, when a schedule fires,
+// when a trigger keeps its position, and what the history has of a document.
 // `--record` writes the results of TypeScript to workflow-rules.json. Without
 // it, the script checks that record.
 // crates/ph-workflow/src/rules.rs compares Rust with the record.
@@ -23,6 +24,8 @@ const result = await build({
       from("BRANCH_OPERATORS", pieces, "core/branch-operators.ts"),
       from("corePiece", pieces, "core/index.ts"),
       from("runWorkflow", pieces, "engine/coordinator.ts"),
+      from("loopStructure", pieces, "engine/loops.ts"),
+      from("parseScheduleConfig, nextFireAt", reactor, "schedule.ts"),
       from("resolveStepInput", pieces, "engine/step-input.ts"),
       from("unavailableValue", pieces, "engine/expressions.ts"),
       from(
@@ -30,6 +33,8 @@ const result = await build({
         framework,
         "workflow/manual-inputs.ts",
       ),
+      from("referenceDocuments", framework, "workflow/document-reference.ts"),
+      from("fieldsFromSdl", reactor, "output-tree.ts"),
       from("createPieceStorePort", reactor, "piece-store-port.ts"),
       from("configHash", reactor, "trigger-binding.ts"),
       from("splitPollInterval", reactor, "service.ts"),
@@ -611,6 +616,215 @@ async function limited(flow) {
   }
 }
 
+/** Whether the loops of a workflow can run. */
+const loops = [
+  {
+    name: "a second way into a body",
+    steps: [["loop"], ["B"], ["A"]],
+    edges: [
+      ["start", "next", "loop"],
+      ["loop", "each", "A"],
+      ["start", "next", "B"],
+      ["B", "next", "A"],
+    ],
+  },
+  {
+    name: "a body that joins the steps after the loop",
+    steps: [["loop"], ["row"], ["last"]],
+    edges: [
+      ["start", "next", "loop"],
+      ["loop", "each", "row"],
+      ["row", "next", "last"],
+      ["loop", "next", "last"],
+    ],
+  },
+  {
+    name: "a body that leads back",
+    steps: [["loop"], ["one"], ["two"]],
+    edges: [
+      ["start", "next", "loop"],
+      ["two", "next", "loop"],
+      ["loop", "each", "one"],
+      ["one", "next", "two"],
+      ["one", "error", "loop"],
+    ],
+  },
+  {
+    name: "a trigger that starts the body",
+    steps: [["loop"], ["row"]],
+    edges: [
+      ["start", "next", "loop"],
+      ["loop", "each", "row"],
+      ["start", "next", "row"],
+    ],
+  },
+  {
+    name: "an inner loop that leaves the outer one",
+    steps: [["outer"], ["inner"], ["row"], ["after"]],
+    edges: [
+      ["start", "next", "outer"],
+      ["outer", "each", "inner"],
+      ["inner", "each", "row"],
+      ["inner", "next", "after"],
+      ["outer", "next", "after"],
+    ],
+  },
+  {
+    name: "a loop in a loop",
+    steps: [["outer"], ["inner"], ["row"], ["count"], ["after"]],
+    edges: [
+      ["start", "next", "outer"],
+      ["outer", "each", "inner"],
+      ["inner", "each", "row"],
+      ["inner", "next", "count"],
+      ["outer", "next", "after"],
+    ],
+  },
+].map(({ name, steps, edges }) => {
+  const flow = definition({
+    steps: steps.map(([id]) => [
+      id,
+      ["loop", "outer", "inner"].includes(id) ? "loop" : "assert",
+      { value: "x", items: [1] },
+    ]),
+    edges,
+  });
+  const { violation } = ts.loopStructure(flow);
+  return { name, definition: flow, violation: violation ?? null };
+});
+
+/** The times after which a schedule fires, or why it cannot. */
+const instants = [
+  "2026-01-01T00:00:00.000Z",
+  "2026-03-28T23:30:00.000Z",
+  "2026-10-24T23:30:00.000Z",
+];
+const crons = [
+  // The first Monday of a month, and others with both days.
+  "0 9 1-7 * 1",
+  "0 9 13 * FRI",
+  "30 6 */10 * 1-5",
+  "0 0 29 2 *",
+  "0 12 1,15 JAN-JUN SUN",
+  "*/15 8-17 * * MON-FRI",
+  "5 4 * * *",
+  "  0   9 *\t* 7 ",
+  "0 0 L * *",
+  "0 9 ? * 1",
+  "30 2 * * *",
+  "30 1 * * *",
+  "15 * * * *",
+  "0 ? * * *",
+  "0 ?/6 ? ? 1",
+];
+const schedules = [
+  ...crons.flatMap((cron) => [
+    { mode: "cron", cron },
+    { mode: "cron", cron, timezone: "Europe/Lisbon" },
+  ]),
+  { mode: "cron", cron: "0 9 1-7 * 1", timezone: "America/New_York" },
+  { mode: "cron", cron: "0 9 * * *", timezone: "" },
+  { mode: "cron", cron: "0 9 * * *", timezone: null },
+  { mode: "interval", every: 90, unit: "minutes", timezone: "" },
+  { mode: "interval", every: 2, unit: "days" },
+  // Each of these is refused.
+  { cron: "0 9 * * *" },
+  { mode: "daily", cron: "0 9 * * *" },
+  { mode: null, cron: "0 9 * * *" },
+  { mode: "cron" },
+  { mode: "cron", cron: " " },
+  { mode: "cron", cron: "0 9 * *" },
+  { mode: "cron", cron: "0 0 9 * * *" },
+  { mode: "cron", cron: "0 9 * * 5#2" },
+  { mode: "cron", cron: "0 9 * * +5" },
+  { mode: "cron", cron: "0 9 1- * *" },
+  { mode: "cron", cron: "0 9 ,1 * *" },
+  { mode: "cron", cron: "@daily" },
+  { mode: "cron", cron: "0 9 30 2 *" },
+  { mode: "cron", cron: "0 9 * * *", timezone: "Mars/Olympus" },
+  { mode: "cron", cron: "0 9 * * *", timezone: 1 },
+  { mode: "interval", every: 0, unit: "days" },
+  { mode: "interval", every: 1.5, unit: "days" },
+  { mode: "interval", every: "2", unit: "days" },
+  { mode: "interval", every: 1, unit: "weeks" },
+  // The rest of these texts comes from the parser of each language.
+  { mode: "cron", cron: "60 9 * * *" },
+  { mode: "cron", cron: "0 9 * * MOO" },
+  { mode: "cron", cron: "0 9 7-1 * *" },
+].map((config) => {
+  try {
+    const schedule = ts.parseScheduleConfig(config);
+    const times = instants.map((from) => {
+      let at = new Date(from);
+      return Array.from({ length: 4 }, () => {
+        at = ts.nextFireAt(schedule, at);
+        return at.toISOString();
+      });
+    });
+    return { config, times };
+  } catch (error) {
+    return {
+      config,
+      error: error.message.replace(/(invalid cron "[^"]*").*/, "$1"),
+    };
+  }
+});
+
+/** What the history has of an output with documents. */
+const header = {
+  id: "doc",
+  documentType: "lab/sprint",
+  branch: "main",
+  revision: { global: 3, auth: 1 },
+  createdAtUtcIso: "2026-01-01T00:00:00.000Z",
+  lastModifiedAtUtcIso: "2026-01-02T00:00:00.000Z",
+  name: "Sprint",
+  slug: "sprint",
+};
+const document = { header, state: { global: { goal: "secret" } } };
+const documents = [
+  document,
+  { ...document, initialState: {}, operations: {}, clipboard: [] },
+  { ...document, extractedFrom: { page: 1, inner: document } },
+  { results: [document, { header }], nextCursor: null },
+  { state: {}, header: { ...header, revision: {} } },
+  // Each of these is something else.
+  { header },
+  { header, state: "text" },
+  { header, state: null },
+  { header, state: [] },
+  { ...document, header: { ...header, id: "" } },
+  { ...document, header: { ...header, documentType: "" } },
+  { ...document, header: { ...header, branch: "" } },
+  { ...document, header: { ...header, branch: null } },
+  { ...document, header: { ...header, revision: { global: "3" } } },
+  { ...document, header: { ...header, revision: [1] } },
+  { ...document, header: { ...header, createdAtUtcIso: 1 } },
+  { ...document, header: { ...header, lastModifiedAtUtcIso: undefined } },
+  { $documentRef: { documentId: "doc" } },
+  "text",
+  null,
+]
+  .map(plain)
+  .map((value) => [value, plain(ts.referenceDocuments(value))]);
+
+/** The fields that the picker of the editor shows of a state. */
+const states = [
+  [
+    "Sprint",
+    `type SprintState { goal: String! items: [Item!]! "The owner" by: Person }
+     type Item { id: OID! parts: [[Item]] } input Other { a: Int }`,
+  ],
+  ["To-do List", "type todolistGlobalState { done: Boolean }"],
+  ["Sprint", "type Another { goal: String }"],
+  ["Sprint", "type SprintState {"],
+  ["Sprint", ""],
+].map(([model, schema]) => [
+  model,
+  schema,
+  plain(ts.fieldsFromSdl(schema, { state: model })),
+]);
+
 /** What a trigger has as its position after it stores a value. TypeScript warns
  * about each value that it refuses. */
 const now = 1_800_000_000_000;
@@ -824,6 +1038,11 @@ const observed = plain({
     })),
   ),
   late: [],
+  loops,
+  instants,
+  schedules,
+  documents,
+  states,
   positions: await positions(),
   edits: edits(),
   truncation: await truncation(),
